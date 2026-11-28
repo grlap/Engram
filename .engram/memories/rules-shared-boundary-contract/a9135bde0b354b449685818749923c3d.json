@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-shared-boundary-contract",
+    "revision_id": "a9135bde0b354b449685818749923c3d",
+    "previous": "e76bd36145784136949ce460b5fb6992",
+    "body_sha256": "a1553c3c0f4ef2ab3a8a6138bf0e873c48b95d573f555f89734995bf82753d19",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:44:06.957666400Z"
+    }
+  },
+  "body": "Engram and TermAl share one producer-owned wire contract. For each crossing field, record its meaning, producer, supported wire form, equality/normalization, scope and consumers. Reuse existing types and one validator per semantic kind at each boundary. Engram record IDs are opaque minted identifiers; preserve historical 64-hex IDs and links. Fingerprints compare content and do not mint or replace IDs.\n\nTermAl executes and captures; Engram records actual receipts and TermAl exposes them. Preserve applicable project/store, source host/session, work/run/claim/fence, root generation and result/attempt scope. Use the existing lifecycle and supported authentication and preserve identity across normal, recovery, reload and carry paths. An unknown result is reconciled with its original intent/key. A receipt, process exit or closed grant alone cannot create evidence or authority. OFF observations create no gated authority or check credit.\n\nOrdinary Git data exchange is Engram-owned and separate from code and TermAl control. Preserve host-private/live claims and evidence provenance. Defer incoming changes to any task with an active local claim or run until that work ends. Use a real common basis, explicit conflicts and atomic import and progress. Two independently populated active stores must exchange both ways without discarding unsent work or revoking local claims; empty bootstrap is a separate supported case. If sync cannot avoid touching a live run, raise the concrete scenario to Greg.\n\nDesign-only origin and successor work stays on its owned items. Explicitly enrolled stores use one logical origin; ordinary opens do not enroll. A copied UUID is not physical-file proof. SQLite owns progress, while pending Git intent/refs supply custody. Detect actual continuity loss within the observed boundary, never assume a complete rollback of all witnesses is locally detectable or re-enroll silently. Successor authority needs validated predecessor and explicit scoped consent. Design, migration impact and release status belong to the owning items. Use real producer wire and existing conformance suites, covering identity distinctions, malformed/scope errors, restart, replay and duplicate/out-of-order delivery. Preserve the exact TermAl journal cap decision on w-fda929a2565c note 06bec236fbdf4ea19ee8c40cb7f5c6b7.\n\nComplete prior text, exact provenance and case records are on w-d7826c4f78ec note 8b12019f8d524a9fbe5371e6dcbb69c0."
+}

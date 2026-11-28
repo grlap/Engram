@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-operation-timeouts-60s-2026-11-11",
+    "revision_id": "8c97f5b347184c0492e58fc426e55c66",
+    "previous": "cba5785a34bc41c98e9dc95e34d2b1b6",
+    "body_sha256": "12c91e91fcfed5f43ab5c1c5e5b07846fec74edb4a2fc7a4b908fc905b92ba2e",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:44:58.718428700Z"
+    }
+  },
+  "body": "Greg's current operation budget has one bounded warning after 10 seconds and at least 60 seconds before an abort or reset. A warning names the operation, work or attempt and elapsed time without a full source_id; it is non-blocking and stays out of machine JSON. Preserve any longer existing limit and reject an explicit override below 60 seconds. A real problem with the floor goes to Greg. Retry cadence, logging/flush intervals, stop escalation after a requested stop, independent test guards and immediate second-instance refusal are separate.\n\nFor caller-driven work the caller owns the warning and budget. Engram cooperates with the deadline, stops its own children and returns the typed deadline; it adds no independent hidden caller floor. CLI warning is opt-in. Reporting a queued warning at exit is best effort within the implementation's own short bound. A crossed soft limit is for investigation, not a failure verdict.\n\nA timeout leaves the operation outcome unknown, distinct from never_started. Lock retry keeps the same absolute deadline. Read back the exact operation before retry; only an explicitly idempotent request may be replayed with the same key, source and verdicts. Preserve any real persisted result and never duplicate a settled action. The TermAl adapter and Engram limit changes track their actual deployed evidence on their own items.\n\nComplete prior wording and provenance on w-8f127d78e960 note 4bbff18b0af54d84b245924c62fdea07."
+}

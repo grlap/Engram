@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "task-sync-multihost-procedure",
+    "revision_id": "459125659f24487ca7e44fa1ea2344ee",
+    "previous": "b779ea8a62ce4c6586da744ebe05baf4",
+    "body_sha256": "ff7b3ab441e8e76a14063771c0ccba141f15229526e270791afdfc5242a5a24e",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:44:58.701060Z"
+    }
+  },
+  "body": "Use the current engram-use skill for ordinary multi-host task and project-memory exchange. Enrolled stores share a project, notes profile and memory profile. Each local data worktree has one named writer at a time. Its own acknowledged head and SQLite cut supply the incremental basis; the peer's project.json feed cut belongs to that peer.\n\nUse a clean committed data root and ordinary sync with --no-push for disclosure review. Opt in with --include-memories only when enabling that profile. For a manual exchange, fetch and import the incoming committed tip, export with the active profile, commit, confirm the exact local commit by ordinary import and publish only its checked fast-forward. If a task is held or refused or a memory import is partial, resolve the named problem before export or publication. With divergence retain both parents and resolve real task and memory conflicts; when only project.json conflicts and profiles agree, retain the merging host's envelope. Routine sync uses the recorded basis without --rebuild. The named recovery after an Unbound rebuild uses the recipient's own saved envelope, dry run first. See the exact procedure in the archived note and owning work.\n\nPublish only through the project's dedicated engram-data grant. Keep notes off under the current public Engram and TermAl profile. Check outgoing history for secrets, credentials and private personal data. Comovo and Phoenix have separate recorded grants. Follow a code push with data sync under its separate authority. Keep local claims, execution and verification credit local. Evidence exchange is a wider design target; consult the shipped inventory for current support.\n\nCheck the project/data worktree, actual local changes, expected tip before effects, disclosure and real conflicts. Git owns merge/history. A Windows attribute workaround applies only to builds that still need it; see the owning issue w-b534c27ad852. The ordinary sync result belongs on the work item, not in this rule.\n\nComplete prior wording and provenance on w-6ea6f92ccffc note 06ac22764a0643f7a83282cb89fe94b6."
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-post-completion-cleanup",
+    "revision_id": "eb67ceab3c6e4b2db5b3c4bf28cd3e6a",
+    "previous": "730f29182f794ee38a4f38fcc730d32c",
+    "body_sha256": "8b1b62adbea6613b67ea9f6b7c09112f5e88bb56fb1dc4f622cce9869105eff5",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:49:18.280663Z"
+    }
+  },
+  "body": "Use the checked-in repository cleanup instructions and Engram repository skill. The owner or integration owner accounts for cleanup after merge and closure; Codex executes directory and worktree removals. For all-closed work, Greg authorized ordinary cleanup without asking again. Keep only a concrete active retention need with owner and end condition. Keep Cargo output between required legs on the same input; remove exact unused output after the last leg and evidence recovery, or when superseded.\n\nBefore removal check the exact absolute in-repository path, no escaping link, all associated runs terminal and outcomes recovered, no live claim/work, pending evidence, frozen input, shared dependency or unique unpushed commit. Preserve only independently needed artifacts under .evidence and update their citations before removal; leave run directories with their worktree for its lifetime. Start non-forced. Follow the checked-in native Windows retry rule only for its exact permitted failure. A lock, link escape or policy refusal stops that target; never switch tool, interpreter or session to bypass it. Outside-repository cleanup requires Greg's explicit word. Record the exact results and actual reclaimed size. A non-Codex owner hands off only the exact owned path.\n\nFind current cleanup owners and releases on the relevant WinB/DL560 or Central work item. Named historical lane details and the operator's dated copy hold belong in the original evidence; verify any actual live custody before removal.\n\nComplete original and exact provenance on w-4797cc0ea45b note 7b0e19995b6449858b133b9ee1069e0b."
+}
