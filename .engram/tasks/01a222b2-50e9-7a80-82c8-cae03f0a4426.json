@@ -25,12 +25,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "cancelled",
   "parent_id": "01a222ad-4a43-7fe0-8ed1-fda929a2565c",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
-  "disposal_reason": null,
+  "disposal_reason": "Greg #621 confirmed the full catalog remains required and targeted-only recovery stays on HOLD; the real problem is memory write hygiene. This required child is therefore obsolete. Existing owner11334 explicitly concurred in note bd8b134d3b71461b84ca50ddb89bd1aa/mailbox105. No native test, review, landing or evaluation passed; the typed test obligation remains unmet and is not waived as a PASS. Preserve candidate 90f4b0e4 and host-injection/source notes as analysis evidence only. Parent w-fda still requires independent acceptance evaluation.",
   "completion": null
 }

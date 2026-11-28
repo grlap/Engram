@@ -18,12 +18,12 @@
   ],
   "assigned_to": "Engram::Coder-MacosFixSol",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "cancelled",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
-  "disposal_reason": null,
+  "disposal_reason": "Cancel the required targeted-only recovery child because its acceptance conflicts with Greg's current direction to retain full unfiltered catalog recovery; the direction is recorded through Asistant #621, and Kimi plus the prior implementation owner concur the candidate must remain analysis-only with no prototype or pass. Preserve clean candidate 90f4b0e4 and the existing analysis/host-injection provenance. This resolves only the obsolete child obligation; the parent still needs its own independent acceptance evaluation.",
   "completion": null
 }
