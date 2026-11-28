@@ -3,12 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-phoenix-exchange-branch-2026-11-14",
   "head": {
-    "state": "active",
-    "chain": [
-      "680a172262774cd1b5b65689bbaaef6e",
-      "4e226c03f5a24bcdbbfef8826b968d88",
-      "f4d5171102cc43bdad932bfbd2a12765",
-      "791fe598384a4552bc18b0f346186fd4"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:21:19.841330Z"
+    }
   }
 }

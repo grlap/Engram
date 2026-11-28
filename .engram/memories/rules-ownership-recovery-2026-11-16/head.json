@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-ownership-recovery-2026-11-16",
   "head": {
-    "state": "active",
-    "chain": [
-      "aff687b0b6884ac390a1b4aa40b39f19"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:23:42.981253900Z"
+    }
   }
 }

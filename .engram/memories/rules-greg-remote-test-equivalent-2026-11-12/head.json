@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-remote-test-equivalent-2026-11-12",
   "head": {
-    "state": "active",
-    "chain": [
-      "71c3484df3e5450b9ff8f1486ae29f45",
-      "872e04eed7b64c1e96008dc54615ffe0"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:26:04.644116100Z"
+    }
   }
 }

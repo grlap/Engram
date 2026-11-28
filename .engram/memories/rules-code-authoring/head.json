@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-code-authoring",
   "head": {
-    "state": "active",
-    "chain": [
-      "71060e06235f439f8d0ea8151b4db93f",
-      "902f7110971141d38c8370911b2a51d4",
-      "3da634ade126420fb578a72975a4fee9"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:26:04.439128800Z"
+    }
   }
 }

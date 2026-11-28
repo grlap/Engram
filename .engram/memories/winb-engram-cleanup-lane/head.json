@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "winb-engram-cleanup-lane",
   "head": {
-    "state": "active",
-    "chain": [
-      "bfc5b79291a14cb4a350880c4e00da28"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:58.975917600Z"
+    }
   }
 }

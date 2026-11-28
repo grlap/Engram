@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-author-test-refs-2026-11-09",
   "head": {
-    "state": "active",
-    "chain": [
-      "6c0f4edaea07482a87e05b899ab8923b",
-      "68031ba7ac0d4c4bb13ce233188f52e2",
-      "a458161979624a71ba988bca23a3666e"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:38:20.105241500Z"
+    }
   }
 }

@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-dl560-engram-install-2026-11-06",
   "head": {
-    "state": "active",
-    "chain": [
-      "ffdf53446da4445bb75ea988ad948448",
-      "07d47f7ba562433ab92a4dd3f6727e29",
-      "3bc0977753d342e491d3be9152f4e49f"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:26:04.562161800Z"
+    }
   }
 }

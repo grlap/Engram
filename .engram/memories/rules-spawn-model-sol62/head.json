@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-spawn-model-sol62",
   "head": {
-    "state": "active",
-    "chain": [
-      "c5052a02fe7540248d4cdba7cc569915",
-      "063d7e162625447ebbc480a1a4f5b666"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:21:19.977258200Z"
+    }
   }
 }

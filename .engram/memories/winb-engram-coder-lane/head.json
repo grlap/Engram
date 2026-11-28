@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "winb-engram-coder-lane",
   "head": {
-    "state": "active",
-    "chain": [
-      "bd0b42981900478c83c35e9b63b7dd2b",
-      "1dfc2f60f8f64426955669c8165257e8"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:58.935607900Z"
+    }
   }
 }

@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-decides-via-asistant-2026-11-02",
   "head": {
-    "state": "active",
-    "chain": [
-      "c588687d77f044c981ed71e071b218f5"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:40:29.517574200Z"
+    }
   }
 }

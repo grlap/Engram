@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-authority-and-landing",
+    "revision_id": "cbdb64f4249141c7bc721d9b3cbaeb92",
+    "previous": "a802f2654c6c40ce8a2e9438662bb2cf",
+    "body_sha256": "56d3ed41c2e4a7480624033ac742e9ac1d821136ef2503dd8e5e7e0464f006d4",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:25:56.662846500Z"
+    }
+  },
+  "body": "Use the current AGENTS.md/CLAUDE.md Authority and Git, Required Quality Gates and Review Cadence, and /review-changes. They govern landing, remote refs and installation. A memory records provenance and cannot widen authority.\n\nGreg's standing approval allows the Merger to fast-forward the exact eligible candidate, push, install the exact build and report. Required reviews, criterion evidence, exact gate and current store/cutover conditions must hold. Use the Markdown-only link exception where applicable. Mac and WinB evidence and completion can qualify under the same criteria and local evaluation policy. Record the original review pair, use the allowed single Kimi stand-in on an actual refusal, and respect the temporary pause of an optional third review until Greg lifts it. A clean carry adopts the relevant review under the documented proof; the adopted review carries no gate or evaluation.\n\nIndependent acceptance evaluation is active in Engram and TermAl under separately recorded words. Engram Central, Engram WinB and TermAl Central applied independent_session with asserted mechanical basis and no policy source-freshness requirement. Verify actual local policy for a new store. A missing live criterion needs the actual result; ordinary landing-only exceptions follow the repository text.\n\nFor authority edits, retain both applicable concurrences on exact wording, exact prelanding notice to Greg and the required final-diff audit. A widening separately needs Greg's own recorded word. He owns TermAl restart, deployment and global settings; Git rewrites and migrations use their actual explicit permission rules. A relayed word follows the exact acting-session requirements. Commit means push and install in its stated scope. Preserve closure/cutover evidence.\n\nGreg's subsequent land-then-fix directive defers only scoped Medium-or-lower findings accepted by the decision owner when the gate is green, criteria remain met and there is no data loss, corruption or security exposure. File and assign the immediate follow-up with a behavioral regression test and disclose the deferral before/properly at landing. High, Critical, data loss and security do not defer on this wording. Apply within the actual repository grant; exact scoped words and instructions on w-45fe538db32a note caab2fe2f1c041298d8371b4f5567448. Full previous authority record, direct words, case evidence and evaluation chronology on w-fda929a2565c note 7ad3f90cec0d4868b00c256a30815e9b."
+}

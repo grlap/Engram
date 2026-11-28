@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-post-sync-workflow-2026-11-17",
   "head": {
-    "state": "active",
-    "chain": [
-      "a8cbff0e837649dbaa5039eaa409d507",
-      "d96cda9d211a4201baba964eaddeeee6"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:23:43.194727100Z"
+    }
   }
 }

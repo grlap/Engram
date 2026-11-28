@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-explicit-result-handoff-2026-11-15",
   "head": {
-    "state": "active",
-    "chain": [
-      "748cc86f280340cba267acdb37e7b3d3"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/kimi",
+      "actor_kind": "agent",
+      "actor_context": "agent=kimi;model=kimi-code/k3.1-pro",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:28:08.126947700Z"
+    }
   }
 }

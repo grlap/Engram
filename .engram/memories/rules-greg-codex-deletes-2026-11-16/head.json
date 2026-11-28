@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-codex-deletes-2026-11-16",
   "head": {
-    "state": "active",
-    "chain": [
-      "dca5a6c20005400d936f37f7b49bbff9",
-      "fe77ce63121a4150917853915cb71d6a"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T16:09:04.603365700Z"
+    }
   }
 }

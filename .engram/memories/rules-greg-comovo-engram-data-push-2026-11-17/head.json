@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-comovo-engram-data-push-2026-11-17",
   "head": {
-    "state": "active",
-    "chain": [
-      "089d49966b9e4b7a8169f59d7005987c",
-      "0e24401b9ecf4c478895c09d9ddfbcbe"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:21:19.803451600Z"
+    }
   }
 }

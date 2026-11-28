@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "bd032bc0514a48e2ba9c07e6d53620de",
+    "previous": "38df4b85e56b4622a05cc1eb2e723b82",
+    "body_sha256": "994ac1b1a178484094024e5c5fb32dea6258287d13774650416b1f27b189bcd4",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:25:56.807650100Z"
+    }
+  },
+  "body": "Run tests in the tested project's registered native session on the right host and its own exact worktree. Send exact input and command through authenticated native mail or an approved exact test ref/bundle. The runner starts its local registered launcher in the granted slot. Main current routes: Central scheduler named capacity, WinB under its coordinator (see winb-engram-lane-procedure), DL560 Engram native session-4, Mac Engram native session-6201. Read the current host limits and toolchain; no SSH shell, cross-project run or retry for network/output delay. A never-started run is confirmed by its owner.\n\nRemote and local qualifying runs have equal weight for the exact applicable purpose. A recognized remote focused test can support the matching criterion; it is not full landing validation. A remote FULL needs the applicable registered landing scope, exact current clean input, complete equal original source_id and platform coverage as required by current AGENTS.md. Use the native host-recorded result if available, or the existing authorized owner evidence route. Do not invent check credit. Greg's older scoped remedy for a remote-only test binding must be read in full and used only when still applicable with preserved originals and independent judgment. It is not a standing loophole.\n\nPreserve original run/request/completion, exact host/run, commit/tree, admitted and boundary source IDs, outcome, actual completion time and required counts. Retain artifacts and delete test refs under their approved grants. Use a compatible exact source owner, installed or explicitly pinned per command when needed, no build or use of mismatched pins by guess. The remote-verification target shares one identity/settlement path and local association; implementation status stays on its work items, not inferred from these directions.\n\nOriginal lane records, result equivalence and remote verification design on w-180d6f507470 note 7f144e40c0134f1e98d1bac6b3f70723; w-180d6f507470 note 6087bb4372a14387b408615750ced5aa; w-180d6f507470 note 7f179ca039ab40178b9a8a16de29366a."
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-merger-role",
+    "revision_id": "3050d7d6cf744a9ea7025327bebb7df1",
+    "previous": "de1250a3a7f94f07ad4369ca508e3654",
+    "body_sha256": "063e2cc04374d074cddc581c747660e826423e079a8b348f520f91fd9ba2db52",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:23:15.491644300Z"
+    }
+  },
+  "body": "Current Engram Merger pointers. AGENTS.md, /review-changes and the evidence-based-delivery skill govern the complete READY, adopted review, exact validation, landing and closure. Preserve original review attempts and results; don't use compact-only findings. Coder owns fixes; Merger carries unchanged reviewed contributions and does not author product/test changes. Verify identity and real dependency seams. Greg asks for batching independent READY changes where the reviewed contributions can be combined correctly.\n\nOperational cases still tracked\n- Prepare one complete READY on the item, label ready-to-land only when no registered record is pending, and wake the Merger with the locator. If returned or abandoned, record why before removing the label. Validate ownership and scope before taking the item.\n- Register required native credit through the launcher or an admitted host-captured declared route. Record the actual run id and source. A bare command supplies no registered record. Keep the claim and named root live (pre-launch claim renewal up to 3 h for long runs) and avoid planning edits or handoff while the required registered record is pending; see w-8d0243f80d1a, w-e999c592a373 and w-97e822bbbf07. Separate root per claim. A typed testRequest is sent by the real holder of the targets to a different runner; do not self-send or rely on scheduler claims.\n- Fast-forward the main checkout with normal Git so its index and files move together. Verify the push before install. Use a release build from the exact landed commit, named installation window free of active launcher runs, backup and installed readiness. Follow rules-install-and-cutover for live stores and Greg-controlled restart.\n- Account for every item carried by a landing and its current closure owner. Data sync follows the code push. After completion, ordinary cleanup applies; cite any active retention need.\n- Useful landing evidence includes exact original run/check and review records, holder-authored criterion evidence, exact carried authority audit when applicable and contemporaneous install proof. Keep pinned producer identity for performance measurements; if host verification is refused, recover evidence and don't rerun for paperwork. The older technical lessons and dependency details stay on the work notes cited below.\n\nFull former role records and live-case provenance: w-89709bab749b note ea31e3d10ac94d4f9f2c30eb80026531; w-89709bab749b note 55e9dc0ca0ba4014a23e26a1af0d572d; prior day-to-day practice w-89709bab749b note cf736f1d026c47afb192ef7ef9db8a1f."
+}

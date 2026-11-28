@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-waits-and-wakes",
+    "revision_id": "cfa6aae400814bd084e8957343ce231d",
+    "previous": "b62d23d622304ec6bba4cbd769b01f20",
+    "body_sha256": "2a65453f4efd893a0a9905d531b9d809bb2558374d7f3da6c4177b4ba95eebba",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:23:15.547731100Z"
+    }
+  },
+  "body": "Use the team-coordination and coder-test-execution skills for wait and result handoffs. Save one WAIT on the item with the precise dependency, current owner, named actual wake and route, next action and agreed UTC expectation. A note or a handoff offer by itself wakes nobody. The finisher directly wakes the next owner, and a scheduler hands off the next admitted slot on END with observed capacity. Use native exact IDs, exact original message status, and identical intent/key/route for a necessary retry. A compact or send-time receipt is not a terminal result.\n\nUse indexed test completion, native delegation/evaluator fan-in or the named native remote runner END. A registered check waiting for settlement keeps its source and pending required evidence unchanged; confirm the actual record or refusal. Unregistered or unsupported runs don't produce ordinary check credit. Preserve original runs, do not rerun for missing delivery. If a binding takes effect on another turn, name the work and send its actual continuation, then retry only the refused operation on the confirmed root.\n\nOn an actual wake, coordinator checks affected P0 work and open handoffs. A stale note or idle display alone grants no takeover. Older practical references: coordination request around 20 min before a single query, 40 min to assess recovery after checking exact message, active run, claim and fence. Never take over healthy runs for elapsed time. If neither regular coordinator can act, use the actual council/deputy route with recorded authority, acceptance and explicit handback. No agent watcher. A one-shot named deadline exists only for an agreed timed event under the live rules. Greg acts through Asistant, and restart/cutover follows rules-install-and-cutover.\n\nFull wait and handoff sources: w-42326f439344 note ea167b1ee9c8491e862d44febdd7cd50; w-42326f439344 note fdd83c7e489a4b69a09fa298bc64e128; w-dd205a1454a3 note 28836b07dbc24d8b9de2b1fbe8662e05."
+}

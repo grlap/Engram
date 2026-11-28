@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-roadmap-direction-2026-11-16",
   "head": {
-    "state": "active",
-    "chain": [
-      "4a5a5880af8d49ad82e0200e452247e6"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T16:57:46.852160600Z"
+    }
   }
 }

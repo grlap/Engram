@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "termal-host-workarounds",
+    "revision_id": "09ff74fd256e446f9c3c6e5670691c74",
+    "previous": "5dd8307e10624d2bab834651dd414f59",
+    "body_sha256": "37c1bc90a7e265660e209c6bf70f3e2ade975d8074287bd1498952cb96d92db2",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:19:30.694356800Z"
+    }
+  },
+  "body": "Engram's index to TermAl host limitations. Apply current repository instructions and the owning fix record; archived incident text is provenance, not a standing procedure or proof that an old defect is still live.\n\nReview findings: read and pin each original exact attempt/result, including all pages, and recheck any queued compact-only conclusion (TermAl w-1bcc77607388). Set the review brief separately from the command and read it back; use actual reviewer mode for read-only Claude. For WinB result publication gaps see w-861e2f34bc13; recover the existing original through its owner, rather than running a new review solely for transport.\n\nAfter an ambiguous Engram write or unknown run outcome, read back the exact original operation or run before retrying. Use the registered launcher and normal detached completion route; keep native original artifacts, named root and matching input. A result's credit requires what the current host actually records. Distinguish native check credit from landing validation. For test recognition/settlement see TermAl w-e0df41e91371, w-b90ae6537553 and w-a29561736a4b. For evaluator admission after a named root change, see w-e638e92ffc11 and the owning item; preserve original runs and evidence.\n\nRoot sessions own mail, capacity and tracker handoffs. A child cannot be woken by ordinary mailbox. Use the supported completion or relay route. Inspect an exact mail receipt for current progress; retry only the same unresolved intent and key on the same route. Named roots take effect on a supported later turn. Observe active-run holds at the next step boundary. Use the normal repo cleanup rules, no broad git clean or bypass of a tool refusal; WinB exact cleanup incident TermAl w-989c203d4e7f.\n\nComplete incident and workaround sources are under Engram w-fda929a2565c:\n- Compact review findings defect → note fd7370584a534101acd175d92fa030df\n- Host workaround collection → note 385b0f627d4d430a93cb59ce4d556dd0\n- Host workaround collection-2 → note 4a19bc6770e040ab82fc4a0b62751649\n- Host workaround collection-3 → note 68cccde1dcee403d9bf8b2d86a2f636a\n- Host workaround collection-4 → note ce763e1f631848cc80605f5cba2646e2\n- Host workaround collection-5 → note 2a1ccb0269a840ca82733623ff74befd\n- Host workaround collection-6 → note 0ffd847cb128485985ef33466fb637e0"
+}

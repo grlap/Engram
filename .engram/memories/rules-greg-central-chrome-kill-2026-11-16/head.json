@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-central-chrome-kill-2026-11-16",
   "head": {
-    "state": "active",
-    "chain": [
-      "7a49e1c76feb4a3b913d27a044a1aa0b"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:26:04.523538900Z"
+    }
   }
 }

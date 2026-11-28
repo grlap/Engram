@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-review-carry-identical-diff-2026-11-06",
   "head": {
-    "state": "active",
-    "chain": [
-      "915cdbf04eb74656b4e79a5140200522"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/kimi",
+      "actor_kind": "agent",
+      "actor_context": "agent=kimi;model=kimi-code/k3.1-pro",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:16:19.678198400Z"
+    }
   }
 }

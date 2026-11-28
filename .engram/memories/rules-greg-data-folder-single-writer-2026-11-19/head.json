@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-data-folder-single-writer-2026-11-19",
   "head": {
-    "state": "active",
-    "chain": [
-      "df04a6595af7456680bbf05521ac7796",
-      "7d2f38f1a8194837a3aaeb960752fa97"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:21:19.767862900Z"
+    }
   }
 }
