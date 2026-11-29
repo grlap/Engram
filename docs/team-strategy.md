@@ -11,10 +11,11 @@ restates this strategy, the wording here governs Engram roots.
 1. **Roots:** one independent ready package per coding root, with its own claim,
    worktree, evidence and landing under its project's rule. Engram implementers
    land under the [Authority and Git](../AGENTS.md#authority-and-git) rules;
-   TermAl producers hand off to the integration owner. Codex `gpt-6.1-sol` is
-   the coordinators' default model for new coding roots, with exceptions
-   recorded. A root is created through a route documented on TermAl's
-   [root-session page](https://github.com/grlap/TermAl/blob/536c17a16aaa1df6e5f6d6089bde4884b5d46280/docs/features/root-coding-sessions.md#choosing-a-route),
+   TermAl producers hand off to the integration owner. The latest Codex Sol
+   model advertised by the target host's actual catalog is the coordinators'
+   default for new coding roots, with exceptions recorded. Do not pin a retired
+   Sol release after the catalog has moved. A root is created through a route documented on TermAl's
+   [root-session page](https://github.com/grlap/TermAl/blob/master/docs/features/root-coding-sessions.md#choosing-a-route),
    which owns that contract. The coordinator who creates a root records
    creator, project and cwd, explicit model, purpose and creation receipt on
    the package's item.
