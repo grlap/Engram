@@ -1,0 +1,29 @@
+{
+  "id": "01a224c9-b4da-7d21-be8f-c00cd413e16e",
+  "external_ref": null,
+  "title": "Let ordinary task sync publish independent changes beside retained planning holds",
+  "outcome": "Let ordinary task sync publish independent changes beside retained planning holds",
+  "acceptance": [
+    "Ordinary sync can advance independent task and permitted memory changes when only previously retained local_planning_unpublished tasks remain. The receipt distinguishes publication of the applicable subset from unresolved holds.",
+    "Held task bytes, pending retry identity and unpublished local planning stay recoverable. The outgoing task graph and memory dependencies pass the existing admission checks. Other refusal reasons keep their current behavior.",
+    "A CLI regression with two stores and a local Git remote proves unrelated updates advance and a dependent or invalid update cannot bypass the existing refusal. It verifies pending retry and retained local data on a subsequent invocation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
