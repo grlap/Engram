@@ -1,0 +1,26 @@
+{
+  "id": "01a225e9-1fee-7410-bc97-6667275d919a",
+  "external_ref": null,
+  "title": "Make the positional task-document test explain its dependency on field order",
+  "outcome": "Make the positional task-document test explain its dependency on field order",
+  "acceptance": [
+    "A future field-order change is handled automatically or the test explains the expected update while retaining the wire-limit assertion."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

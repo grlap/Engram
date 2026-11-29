@@ -1,0 +1,26 @@
+{
+  "id": "01a225e9-1ef1-7330-8d27-3e866fc2eb3a",
+  "external_ref": null,
+  "title": "Document the next-hop invariant in task-sync hold diagnostics",
+  "outcome": "Document the next-hop invariant in task-sync hold diagnostics",
+  "acceptance": [
+    "The route construction explains why the next step exists in the selected view, or handles a missing step safely."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

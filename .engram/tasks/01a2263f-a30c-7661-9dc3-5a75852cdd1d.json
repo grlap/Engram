@@ -1,0 +1,27 @@
+{
+  "id": "01a2263f-a30c-7661-9dc3-5a75852cdd1d",
+  "external_ref": null,
+  "title": "Explain supported comparison and resolution paths on POSIX",
+  "outcome": "Explain supported comparison and resolution paths on POSIX",
+  "acceptance": [
+    "For relative parent components and symlinked ancestors, both operations either use the intended safe parent or explain the restriction and provide a working path."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

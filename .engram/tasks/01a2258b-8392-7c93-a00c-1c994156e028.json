@@ -1,0 +1,27 @@
+{
+  "id": "01a2258b-8392-7c93-a00c-1c994156e028",
+  "external_ref": null,
+  "title": "Bound memory used to read task-sync resolution manifests",
+  "outcome": "Keep locally selected task resolution files within the comparison format limits while accepting every supported emitted comparison.",
+  "acceptance": [
+    "The reader bounds decoded operands and aggregate memory, and valid emitted multi-document comparisons above 16 MiB still round-trip.",
+    "Behavioral tests cover a supported large escaped comparison and a manifest that exceeds the shared producer and reader limit."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

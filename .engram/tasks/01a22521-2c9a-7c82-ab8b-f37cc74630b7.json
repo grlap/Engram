@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Integrated the carried hiring guidance. Fresh independent evaluation 9fe50d0c984e40f3b3d20a15272b46d6 passed 3/3 on the clean carried candidate. The exact Markdown link check passed; the release binary was built from d5babc928c4ed6999b5036b4f67d9e6978d2fe37, fast-forwarded to origin/master, installed with the prior executable retained as a backup and readiness passed on all seven existing stores with installed build fingerprint 76e6c341ef7aee8736f4267f4b95292ee17dfa43b3fce03f916e524d4645b2c7.",
+    "completed_at": "2026-11-29T05:18:24.239080Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

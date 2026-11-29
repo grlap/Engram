@@ -1,0 +1,27 @@
+{
+  "id": "01a225f2-20be-79a1-bc49-1d0dd1588a1b",
+  "external_ref": null,
+  "title": "Explain how to recover a discarded first export after a selected removal is refused",
+  "outcome": "Explain how to recover a discarded first export after a selected removal is refused",
+  "acceptance": [
+    "Identify the unpublished task and explain that importing the removal without the selection retains the native task for export."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

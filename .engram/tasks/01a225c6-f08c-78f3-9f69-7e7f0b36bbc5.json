@@ -1,0 +1,26 @@
+{
+  "id": "01a225c6-f08c-78f3-9f69-7e7f0b36bbc5",
+  "external_ref": null,
+  "title": "Report readable Git conflict stages when a synthetic merge base exceeds the normal task file limit",
+  "outcome": "Report readable Git conflict stages when a synthetic merge base exceeds the normal task file limit",
+  "acceptance": [
+    "A synthetic over-limit stage remains identifiable and readable conflicts remain reportable on the original merge."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

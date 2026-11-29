@@ -1,0 +1,27 @@
+{
+  "id": "01a225f2-2444-7863-a07f-9b5394667e21",
+  "external_ref": null,
+  "title": "Return structured task-sync refusal codes for invalid resolution manifests and moved incoming operands",
+  "outcome": "Return structured task-sync refusal codes for invalid resolution manifests and moved incoming operands",
+  "acceptance": [
+    "JSON import callers receive a stable code and remedy for moved incoming text, wrong parent or commit context and invalid selected rows."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,27 @@
+{
+  "id": "01a225f2-21f0-7a32-b290-3c342fddc0d6",
+  "external_ref": null,
+  "title": "Document how to keep a merged task file within the Git import size limit",
+  "outcome": "Document how to keep a merged task file within the Git import size limit",
+  "acceptance": [
+    "The physical comparison workflow explains the 1 MiB raw file limit and how to compact the chosen JSON while preserving the selected planning."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

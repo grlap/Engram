@@ -1,0 +1,26 @@
+{
+  "id": "01a225e9-1dc4-78b2-bb56-5b51cb812309",
+  "external_ref": null,
+  "title": "Report all unresolved paths when task sync leaves a Git merge open",
+  "outcome": "Report all unresolved paths when task sync leaves a Git merge open",
+  "acceptance": [
+    "Mixed task and non-task conflicts identify outstanding paths; a task-stage read error explains that the merge remains open."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

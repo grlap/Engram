@@ -1,0 +1,26 @@
+{
+  "id": "01a225cd-4022-7a01-9e49-2ab5119b0b79",
+  "external_ref": null,
+  "title": "Allow retry at the same comparison directory after an interrupted task file write",
+  "outcome": "Allow retry at the same comparison directory after an interrupted task file write",
+  "acceptance": [
+    "After an operand or manifest write fails, a retry can publish the complete comparison at the requested path while preserving any pre-existing user output."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
