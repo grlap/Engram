@@ -186,7 +186,8 @@ Where they are silent, ask the operator, as above.
   to prepare the exchange of planning and any memories the branch carries.
   Add `--include-memories` to enable the memory profile for its first
   publication. Follow the [disclosure check](#disclosure-check) to publish
-  the reviewed commit.
+  the reviewed commit. Sync can prepare applicable changes while listing
+  tasks that remain held in its receipt.
 - When the export or any check in this procedure fails, or the merge cannot
   be reconciled, leave the data unpublished and report the cause, the owner
   and the remedy; never force or bypass the failure. When nothing changed,
@@ -261,8 +262,11 @@ Every push, including one made by sync, requires this check first.
 
 For routine sync, prepare the local commits with
 `engram task-sync sync --no-push --json`, using the intended remote and branch.
-Use the successful receipt's exact commit IDs for `REMOTE_HEAD` and
-`LOCAL_HEAD` below.
+Use the receipt's `remote_head` and `local_head` for `REMOTE_HEAD` and
+`LOCAL_HEAD` below. Exit 0 reports completion. Exit 3 with a sync receipt
+containing `held_tasks`, `local_head`, `remote_head` and `pushed: false`
+reports the prepared subset and the outstanding holds. Use the same disclosure
+check for that subset. Matching tips mean there is nothing to publish.
 
 For a manual exchange, review the staged diff before committing with
 `git -C .engram-data add .engram` and
@@ -435,9 +439,11 @@ exports from this host keep the note selection of the folder it imported.
 
 On an enrolled host, run `engram task-sync sync --no-push --json` from the
 main checkout. It exchanges tasks and any memories the branch carries.
-Resolve any reported Git conflict or incomplete import and rerun the
-original command with its options. After a successful run, follow the
+For a completed or partially prepared sync receipt, follow the
 [disclosure check](#disclosure-check) to push the reviewed commit.
+Retry outstanding holds when their reported cause is resolved. If sync
+stops on a Git conflict or an import refusal before producing a receipt,
+resolve the reported issue and rerun the original command with its options.
 
 #### Manual recovery
 

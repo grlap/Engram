@@ -76,6 +76,309 @@ fn remote_tip(remote: &Path) -> String {
     String::from_utf8(output).unwrap().trim().to_owned()
 }
 
+fn retained_planning_hosts(
+    root: &Path,
+    include_memories: bool,
+) -> (
+    Host,
+    Host,
+    std::path::PathBuf,
+    engram::WorkId,
+    engram::WorkId,
+) {
+    let (local, peer, remote) = enrolled_hosts(root, &[]);
+    let committed_id = |title: &str| {
+        let snapshot = engram::task_sync::git::read_task_snapshot(
+            &remote,
+            &ProjectId(PROJECT.into()),
+            &remote_tip(&remote),
+        )
+        .unwrap();
+        snapshot
+            .tree
+            .tasks
+            .iter()
+            .find(|task| task.title == title)
+            .unwrap()
+            .id
+    };
+    let parent = committed_id("Shared task").0.to_string();
+    local.work(&["add", "Held", "--under", &parent]);
+    local.work(&["add", "Sibling", "--under", &parent]);
+    let flags: &[&str] = if include_memories {
+        &["--include-memories"]
+    } else {
+        &[]
+    };
+    assert_eq!(run_sync(&local, flags)["pushed"], true);
+    run_sync(&peer, &[]);
+    let held = committed_id("Held");
+    let sibling = committed_id("Sibling");
+    local.work(&["claim", &held.0.to_string()]);
+    // Share the claim's activity before the peer edits the task, so that
+    // receiving its edit fast-forwards the data branch to the held commit.
+    run_sync(&local, &[]);
+    run_sync(&peer, &[]);
+    assert_eq!(local.head(), peer.head());
+    peer.work(&["update", &held.0.to_string(), "--title", "Held on peer"]);
+    peer.work(&[
+        "update",
+        &held.0.to_string(),
+        "--after",
+        &sibling.0.to_string(),
+    ]);
+    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    let first = ordinary_sync_output(&local, &[]);
+    let error = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        !first.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(first.stdout, b"");
+    assert_eq!(local.head(), remote_tip(&remote));
+    assert_eq!(local.title(held), "Held");
+    (local, peer, remote, held, sibling)
+}
+
+#[test]
+fn one_command_preserves_retained_planning_while_advancing_independent_changes() {
+    for (no_push, include_memories) in [(false, true), (true, true), (false, false)] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote, held, sibling) =
+            retained_planning_hosts(fixture.path(), include_memories);
+        let held_ref = held.0.to_string();
+        let held_file = format!(".engram/tasks/{held_ref}.json");
+        let peer_task = peer.add_ref("Unrelated peer advance");
+        assert_eq!(run_sync(&peer, &[])["pushed"], true);
+        let peer_tip = remote_tip(&remote);
+        let held_bytes = fs::read(local.data().join(&held_file)).unwrap();
+        assert_eq!(held_bytes, fs::read(peer.data().join(&held_file)).unwrap());
+
+        local.work(&["update", &sibling.0.to_string(), "--title", "Local sibling"]);
+        let independent = local.add_ref("Independent task");
+        if include_memories {
+            local.work(&["remember", "Independent rule", "--key", "independent-rule"]);
+        }
+        let args: &[&str] = if no_push { &["--no-push"] } else { &[] };
+        let output = ordinary_sync_output(&local, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Task {held_ref} still held:")),
+            "{stderr}"
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let local_tip = local.head();
+        assert_ne!(local_tip, peer_tip);
+        let expected_tip = if no_push { &peer_tip } else { &local_tip };
+        assert_eq!(remote_tip(&remote), *expected_tip);
+        assert_eq!(receipt["pushed"], !no_push);
+        assert_eq!(receipt["local_head"], local_tip);
+        assert_eq!(receipt["remote_head"], expected_tip.as_str());
+        let held_tasks = receipt["held_tasks"].as_array().unwrap();
+        assert_eq!(held_tasks.len(), 1, "{receipt}");
+        assert_eq!(held_tasks[0]["task"], held_ref);
+        assert_eq!(held_tasks[0]["status"], "held");
+        assert_eq!(held_tasks[0]["reason"], "active_run");
+        assert_eq!(fs::read(local.data().join(&held_file)).unwrap(), held_bytes);
+        assert_eq!(local.title(held), "Held");
+        assert_eq!(local.title(sibling), "Local sibling");
+        let imported = work(&local.home, &local.marker, &["show", &peer_task, "--json"]);
+        let imported: Value = serde_json::from_slice(&imported.stdout).unwrap();
+        assert_eq!(
+            imported["status"]["work"]["title"],
+            "Unrelated peer advance"
+        );
+
+        if !no_push {
+            assert_eq!(run_sync(&peer, &[])["pushed"], false);
+            assert_eq!(peer.title(sibling), "Local sibling");
+            if include_memories {
+                assert_eq!(memory_body(&peer, "independent-rule"), "Independent rule");
+            }
+        }
+        let retry = ordinary_sync_output(&local, args);
+        let error = String::from_utf8_lossy(&retry.stderr);
+        assert!(
+            !retry.status.success() && error.contains("active_run"),
+            "{error}"
+        );
+        assert_eq!(retry.stdout, b"");
+        assert_eq!(local.head(), local_tip);
+        assert_eq!(remote_tip(&remote), *expected_tip);
+
+        local.work(&[
+            "update",
+            &held_ref,
+            "--release",
+            "--reason",
+            "Finish local work",
+        ]);
+        let completed = run_sync(&local, &[]);
+        assert!(completed.get("held_tasks").is_none(), "{completed}");
+        assert_eq!(local.title(held), "Held on peer");
+        assert_eq!(local.title(sibling), "Local sibling");
+        assert_eq!(fs::read(local.data().join(&held_file)).unwrap(), held_bytes);
+        run_sync(&peer, &[]);
+        let shown = work(&peer.home, &peer.marker, &["show", &independent, "--json"]);
+        let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(shown["status"]["work"]["title"], "Independent task");
+        if include_memories {
+            assert_eq!(memory_body(&peer, "independent-rule"), "Independent rule");
+        }
+    }
+}
+
+#[test]
+fn one_command_keeps_the_comparison_for_a_retained_task_edited_on_both_hosts() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, _, remote, held, _) = retained_planning_hosts(fixture.path(), true);
+    let held_ref = held.0.to_string();
+    let tip = remote_tip(&remote);
+    local.work(&["update", &held_ref, "--title", "Local  title"]);
+    local.add_ref("Independent change");
+
+    let plain = command(&local.home, &local.marker)
+        .args(["task-sync", "sync", "--no-push"])
+        .output()
+        .unwrap();
+    assert!(!plain.status.success(), "{plain:?}");
+    let error = String::from_utf8(plain.stderr).unwrap();
+    let (_, inline) = error.split_once("task_text_overlaps=").unwrap();
+    // The CLI prints retry instructions after the inline JSON value.
+    let inline: Vec<Value> =
+        serde::Deserialize::deserialize(&mut serde_json::Deserializer::from_str(inline)).unwrap();
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0]["task"], held_ref);
+    assert_eq!(inline[0]["local"]["title"], "Local  title");
+    assert_eq!(inline[0]["incoming"]["title"], "Held on peer");
+
+    let directory = fixture.path().join("comparison");
+    let output = ordinary_sync_output(&local, &["--comparison-dir", directory.to_str().unwrap()]);
+    assert!(!output.status.success(), "{output:?}");
+    let manifest = directory.join(&tip).join("resolution.json");
+    let comparison: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(comparison["overlaps"], serde_json::json!(inline));
+    assert_eq!(remote_tip(&remote), tip);
+    assert_eq!(local.head(), tip);
+    assert_eq!(local.title(held), "Local  title");
+}
+
+#[test]
+fn one_command_preserves_retained_planning_when_the_outgoing_graph_is_invalid() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, _, remote, held, sibling) = retained_planning_hosts(fixture.path(), true);
+    let original = local.task_file(sibling);
+    let original_held = local.task_file(held);
+    let tip = local.head();
+    local.work(&[
+        "update",
+        &sibling.0.to_string(),
+        "--after",
+        &held.0.to_string(),
+    ]);
+    local.work(&["add", "Independent task"]);
+
+    let output = ordinary_sync_output(&local, &[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("would publish an inconsistent task graph"),
+        "{error}"
+    );
+    assert_eq!(output.stdout, b"");
+    assert_eq!(remote_tip(&remote), tip);
+    assert_eq!(local.head(), tip);
+    assert_eq!(local.task_file(sibling), original);
+    assert_eq!(local.task_file(held), original_held);
+    assert_eq!(local.title(held), "Held");
+}
+
+#[test]
+fn one_command_retries_a_rejected_partial_push_with_the_same_held_bytes() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(root, false);
+    let pending = local.task_file(held);
+    let peer_task = peer.add_ref("Peer at first push");
+    run_sync(&peer, &["--no-push"]);
+    advance_remote_on_first_push(root, &local, &peer, None);
+    local.work(&["update", &sibling.0.to_string(), "--title", "Local sibling"]);
+
+    let output = ordinary_sync_output(&local, &[]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["pushed"], true);
+    assert_eq!(receipt["held_tasks"][0]["task"], held.0.to_string());
+    assert_eq!(remote_tip(&remote), local.head());
+    assert_eq!(
+        fs::read_to_string(root.join("receive-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(local.task_file(held), pending);
+    assert_eq!(local.title(held), "Held");
+    let shown = work(&local.home, &local.marker, &["show", &peer_task, "--json"]);
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["status"]["work"]["title"], "Peer at first push");
+}
+
+#[test]
+fn one_command_keeps_a_changed_task_held_when_local_planning_changes_during_push() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(root, false);
+    peer.work(&["update", &held.0.to_string(), "--title", "Changed on peer"]);
+    run_sync(&peer, &["--no-push"]);
+    local.work(&["update", &sibling.0.to_string(), "--title", "Before push"]);
+    advance_remote_on_first_push(root, &local, &peer, Some(sibling));
+
+    let output = ordinary_sync_output(&local, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("local_planning_unpublished"),
+        "{output:?}"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(local.title(sibling), "Edited during push");
+    assert_eq!(local.title(held), "Held");
+    assert_eq!(local.task_file(held)["title"], "Changed on peer");
+    assert_eq!(remote_tip(&remote), peer.head());
+    assert_eq!(
+        fs::read_to_string(root.join("receive-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn one_command_refuses_a_changed_pending_task_after_merging() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(fixture.path(), false);
+    let held_ref = held.0.to_string();
+    peer.work(&["update", &held_ref, "--title", "New incoming text"]);
+    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    let incoming = remote_tip(&remote);
+    local.work(&["update", &sibling.0.to_string(), "--title", "Local sibling"]);
+    local.add_ref("Independent task");
+
+    let output = ordinary_sync_output(&local, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("active_run"),
+        "{stderr}"
+    );
+    assert_eq!(output.stdout, b"");
+    assert_eq!(remote_tip(&remote), incoming);
+    assert_eq!(local.task_file(held)["title"], "New incoming text");
+    assert_eq!(local.title(held), "Held");
+    assert_eq!(local.title(sibling), "Local sibling");
+}
+
 #[test]
 fn one_command_opts_in_then_exchanges_memories_without_a_flag() {
     let fixture = test_support::temp_home().unwrap();
@@ -682,26 +985,26 @@ fn one_command_does_not_import_an_ignored_memory_tombstone() {
     assert_eq!(fs::read(loose).unwrap(), tombstone);
 }
 
-#[test]
-fn one_command_refetches_after_a_rejected_push() {
-    let fixture = test_support::temp_home().unwrap();
-    let root = fixture.path();
-    let (local, peer, remote) = enrolled_hosts(root, &[]);
+fn advance_remote_on_first_push(
+    root: &Path,
+    local: &Host,
+    peer: &Host,
+    edit_during_push: Option<engram::WorkId>,
+) {
     local.git(&["remote", "set-url", "origin", "../data.git"]);
-    let seed = local.head();
-    peer.work(&["add", "Peer task"]);
-    peer.work(&["remember", "Peer rule", "--key", "peer-rule"]);
-    let prepared = run_sync(&peer, &["--no-push", "--include-memories"]);
-    assert_eq!(prepared["pushed"], false);
-    let peer_tip = peer.head();
-    assert_ne!(peer_tip, seed);
     let fixture_script = root.join("receive-pack.cjs");
     fs::write(&fixture_script, include_str!("receive-pack.cjs")).unwrap();
     fs::write(
         root.join("incoming.json"),
         serde_json::to_vec(&serde_json::json!({
             "checkout": peer.data(),
-            "commit": peer_tip,
+            "commit": peer.head(),
+            "localEdit": edit_during_push.map(|task| serde_json::json!({
+                "binary": env!("CARGO_BIN_EXE_engram"),
+                "home": local.home,
+                "marker": local.marker,
+                "task": task.0.to_string(),
+            })),
         }))
         .unwrap(),
     )
@@ -713,6 +1016,21 @@ fn one_command_refetches_after_a_rejected_push() {
         .replace('\'', "'\\''");
     let receiver = format!("node '{script_path}'");
     local.git(&["config", "--local", "remote.origin.receivepack", &receiver]);
+}
+
+#[test]
+fn one_command_refetches_after_a_rejected_push() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote) = enrolled_hosts(root, &[]);
+    let seed = local.head();
+    peer.work(&["add", "Peer task"]);
+    peer.work(&["remember", "Peer rule", "--key", "peer-rule"]);
+    let prepared = run_sync(&peer, &["--no-push", "--include-memories"]);
+    assert_eq!(prepared["pushed"], false);
+    let peer_tip = peer.head();
+    assert_ne!(peer_tip, seed);
+    advance_remote_on_first_push(root, &local, &peer, None);
 
     local.work(&["add", "Local task"]);
     local.work(&["remember", "Local rule", "--key", "local-rule"]);

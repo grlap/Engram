@@ -11,7 +11,15 @@ function git(args, stdio) {
 }
 fs.appendFileSync(path.join(__dirname, "receive-count"), "receive\n");
 if (fs.existsSync(pending)) {
-  const { checkout, commit } = JSON.parse(fs.readFileSync(pending, "utf8"));
+  const { checkout, commit, localEdit } = JSON.parse(fs.readFileSync(pending, "utf8"));
+  if (localEdit) {
+    const edit = spawnSync(localEdit.binary, [
+      "--home", localEdit.home, "--project-file", localEdit.marker,
+      "work", "--actor-id", "author", "--session-id", "concurrent-editor",
+      "update", localEdit.task, "--title", "Edited during push",
+    ], { stdio: ["ignore", "ignore", "inherit"] });
+    if (edit.error || edit.status !== 0) process.exit(edit.status || 1);
+  }
   git(["-C", repo, "fetch", "--no-tags", checkout, commit], "ignore");
   git(["-C", repo, "update-ref", "refs/heads/engram-data", commit], "ignore");
   fs.renameSync(pending, pending + ".done");

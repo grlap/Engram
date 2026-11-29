@@ -63,8 +63,21 @@ outgoing commits before publishing.
 When the tips diverge, it keeps both parents in a Git merge commit, imports
 the resulting committed task files, and exports any remaining local changes.
 Git can combine edits to separate parts of the same task file. Sync stops
-before publication on a Git conflict, a held or refused task, or an incomplete
-memory import.
+before publication on a Git conflict, a task refusal, or an incomplete memory
+import. When the only unapplied tasks are already pending and set aside for
+unpublished local planning, sync can export and publish the applicable changes
+after the normal task graph and memory checks. A task from that set can remain
+held by its active run when sync confirms its own export. When a fetched tip
+advances, including after a rejected push, that allowance survives the merge
+only for previously held task files whose contents or absence are unchanged
+from the pre-merge local tip. Fresh imports still stop on other hold reasons.
+If holds remain after sync, it exits 3 and lists
+them in `held_tasks` in the JSON receipt. The `pushed` field says whether
+the remote advanced, and `--no-push` leaves it unchanged. To publish prepared
+changes, use the [disclosure check](../skills/engram-use/SKILL.md#disclosure-check)
+with the receipt's exact `local_head` and `remote_head`. A new sync starts by
+retrying the held tasks. If that import reports an active run, resolve the hold
+before preparing further changes.
 When resolving a Git conflict, preserve each fetched memory's revision history
 and keep its tombstone if it was retired. Sync accepts new revisions that
 extend the fetched history and retirements of active histories the local store

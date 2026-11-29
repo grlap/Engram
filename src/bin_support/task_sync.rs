@@ -9,7 +9,7 @@ use engram::{
         directory, folder_resolution::TaskComparisonOutput, memories::ImportOutcome, setup,
     },
     terminal_error_line,
-    work_service::{FolderGitConflict, FolderSyncOptions},
+    work_service::{FolderGitConflict, FolderSyncOptions, FolderSyncReceipt},
 };
 use std::process::ExitCode;
 use std::{
@@ -503,18 +503,19 @@ async fn run_observed(
             for withheld in &receipt.withheld_memories {
                 eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
             }
-            attribution.print_notices();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
-            } else if no_push && receipt.remote_head.as_deref() != Some(receipt.local_head.as_str())
-            {
-                println!(
-                    "Project task data prepared at {}; push skipped",
-                    receipt.local_head
+            for task in &receipt.held_tasks {
+                eprint!(
+                    "Task {} still held: {}",
+                    task.task.0,
+                    terminal_error_line(task.reason.as_deref().unwrap_or("reason unavailable"))
                 );
-            } else {
-                println!("Project task data synchronized at {}", receipt.local_head);
+                if !json && let Some(detail) = &task.detail {
+                    eprint!(" {}", engram::terminal_error_command(detail));
+                }
+                eprintln!();
             }
+            attribution.print_notices();
+            return print_sync_receipt(&receipt, no_push, json);
         }
         TaskSyncCommand::Step { request } => {
             let request = crate::parse_bounded_json_input::<engram::task_sync::driver::StepRequest>(
@@ -687,6 +688,36 @@ async fn run_observed(
                 operation,
             );
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_sync_receipt(receipt: &FolderSyncReceipt, no_push: bool, json: bool) -> Result<ExitCode> {
+    let push_skipped =
+        no_push && receipt.remote_head.as_deref() != Some(receipt.local_head.as_str());
+    if json {
+        println!("{}", serde_json::to_string_pretty(receipt)?);
+    } else if !receipt.held_tasks.is_empty() {
+        if receipt.pushed {
+            println!("Published applicable changes at {}", receipt.local_head);
+        } else if push_skipped {
+            println!(
+                "Applicable changes prepared at {}; push skipped",
+                receipt.local_head
+            );
+        } else {
+            println!("No push needed at {}", receipt.local_head);
+        }
+    } else if push_skipped {
+        println!(
+            "Project task data prepared at {}; push skipped",
+            receipt.local_head
+        );
+    } else {
+        println!("Project task data synchronized at {}", receipt.local_head);
+    }
+    if !receipt.held_tasks.is_empty() {
+        return Ok(ExitCode::from(PARTIAL_IMPORT_EXIT));
     }
     Ok(ExitCode::SUCCESS)
 }

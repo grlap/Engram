@@ -2,7 +2,8 @@
 
 use super::{FolderMemoryExport, LocalWorkService, MemoryImport};
 use crate::{
-    storage::TaskSyncTaskStatus,
+    WorkId,
+    storage::{TaskSyncTaskResult, TaskSyncTaskStatus},
     task_sync::{
         data_worktree::{Budget, DataWorktree},
         directory,
@@ -16,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
     io,
     path::Path,
@@ -42,6 +43,8 @@ pub struct FolderSyncReceipt {
     pub local_head: String,
     pub remote_head: Option<String>,
     pub pushed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held_tasks: Vec<TaskSyncTaskResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub withheld_memories: Vec<WithheldKey>,
 }
@@ -113,8 +116,9 @@ impl LocalWorkService {
     /// Reports each applied memory retirement as soon as its import commits.
     ///
     /// # Errors
-    /// Refuses a dirty data worktree, incomplete import, Git conflict or failed
-    /// publication. Local commits stay available when publication fails.
+    /// Refuses a dirty data worktree, an import blocked by anything other than
+    /// retained planning holds, a Git conflict or failed publication. Local
+    /// commits stay available when publication fails.
     pub async fn sync_task_folder(
         &self,
         marker: &Path,
@@ -215,12 +219,12 @@ impl LocalWorkService {
                 }
             }
         }
-        // Finish a prior commit whose import did not complete. The same import
-        // owner also refuses unresolved planning before a new publication.
-        self.import_sync_folder(
+        // Retry pending tasks before exporting independent changes.
+        let mut held_tasks = self.import_sync_folder(
             &data,
             basis.memory_capable,
             &on_retirement,
+            None,
             comparisons.as_deref_mut(),
         )?;
         let mut sync_memories = basis.memory_capable;
@@ -230,6 +234,7 @@ impl LocalWorkService {
                 &profile,
                 sync_memories,
                 &on_retirement,
+                &mut held_tasks,
                 comparisons.as_deref_mut(),
             )
             .await?;
@@ -251,6 +256,10 @@ impl LocalWorkService {
                 }
                 incoming
             };
+            let before_merge = data
+                .head_commit()
+                .context("missing data commit")?
+                .to_owned();
             let merged_profile = match incoming.as_deref() {
                 Some(incoming) => merge(&mut data, incoming, &basis, sync_memories).await?,
                 None => None,
@@ -262,10 +271,12 @@ impl LocalWorkService {
                     self.require_sync_memory_publication(&data, incoming, local)?;
                     admitted = Some((incoming.clone(), local.to_owned()));
                 }
-                self.import_sync_folder(
+                let unchanged = unchanged_held_tasks(&data, &before_merge, local, &held_tasks)?;
+                held_tasks = self.import_sync_folder(
                     &data,
                     sync_memories,
                     &on_retirement,
+                    Some(&unchanged),
                     comparisons.as_deref_mut(),
                 )?;
             }
@@ -279,6 +290,7 @@ impl LocalWorkService {
                         &profile,
                         sync_memories,
                         &on_retirement,
+                        &mut held_tasks,
                         comparisons.as_deref_mut(),
                     )
                     .await?;
@@ -298,6 +310,7 @@ impl LocalWorkService {
                     local_head: local.into(),
                     remote_head: incoming,
                     pushed: false,
+                    held_tasks,
                     withheld_memories,
                 });
             }
@@ -307,6 +320,7 @@ impl LocalWorkService {
                     local_head: local.into(),
                     remote_head: Some(local.into()),
                     pushed: true,
+                    held_tasks,
                     withheld_memories,
                 });
             }
@@ -336,8 +350,9 @@ impl LocalWorkService {
         data: &DataWorktree,
         include_memories: bool,
         on_retirement: &impl Fn(&ImportOutcome),
+        confirming_holds: Option<&BTreeSet<WorkId>>,
         comparisons: Option<&mut TaskComparisonOutput>,
-    ) -> Result<()> {
+    ) -> Result<Vec<TaskSyncTaskResult>> {
         let receipt = if include_memories {
             let fence = memory_directory::publication_lock(data)?;
             let head = data.head_commit().context("missing data commit")?;
@@ -372,6 +387,29 @@ impl LocalWorkService {
                 Utc::now(),
             )?
         };
+        let unapplied_tasks = receipt
+            .result
+            .tasks
+            .into_iter()
+            .filter(|task| task.status != TaskSyncTaskStatus::Applied)
+            .collect::<Vec<_>>();
+        if !receipt.memory_partial
+            && unapplied_tasks.iter().all(|task| {
+                task.status == TaskSyncTaskStatus::Held
+                    // Only the initial import can establish which tasks this
+                    // sync may leave held. A concurrent planning edit can
+                    // change a hold's reason after the merge changed its file.
+                    && match (confirming_holds, task.reason.as_deref()) {
+                        (None, Some("local_planning_unpublished")) => true,
+                        (Some(allowed), Some("local_planning_unpublished" | "active_run")) => {
+                            allowed.contains(&task.task)
+                        }
+                        _ => false,
+                    }
+            })
+        {
+            return Ok(unapplied_tasks);
+        }
         let mut memory_issues = String::new();
         for result in &receipt.memories {
             let (key, reason) = match result {
@@ -387,7 +425,7 @@ impl LocalWorkService {
             )?;
         }
         let mut task_issues = String::new();
-        for task in &receipt.result.tasks {
+        for task in &unapplied_tasks {
             let status = match task.status {
                 TaskSyncTaskStatus::Applied => continue,
                 TaskSyncTaskStatus::Held => "held",
@@ -403,9 +441,6 @@ impl LocalWorkService {
                 write!(task_issues, " {}", super::terminal_error_line(detail))?;
             }
             task_issues.push('\n');
-        }
-        if !receipt.memory_partial && task_issues.is_empty() {
-            return Ok(());
         }
         let mut unapplied = String::new();
         if receipt.memory_partial {
@@ -440,6 +475,7 @@ impl LocalWorkService {
         profile: &ExportProfile,
         include_memories: bool,
         on_retirement: &impl Fn(&ImportOutcome),
+        held_tasks: &mut Vec<TaskSyncTaskResult>,
         comparisons: Option<&mut TaskComparisonOutput>,
     ) -> Result<Vec<WithheldKey>> {
         let withheld = if include_memories {
@@ -468,9 +504,58 @@ impl LocalWorkService {
         stage_folder(data).await?;
         data.commit_folder("Export project task data").await?;
         // Confirm this export while its single-parent commit is still HEAD.
-        self.import_sync_folder(data, include_memories, on_retirement, comparisons)?;
+        // Publishing local planning may expose the underlying active run on a
+        // task this sync already set aside. No newly held task gets that exception.
+        let confirming_holds = held_tasks.iter().map(|task| task.task).collect();
+        *held_tasks = self.import_sync_folder(
+            data,
+            include_memories,
+            on_retirement,
+            Some(&confirming_holds),
+            comparisons,
+        )?;
         Ok(withheld)
     }
+}
+
+/// A merge may retry an already accepted hold only while the committed
+/// path still has the same bytes (or is still absent).
+fn unchanged_held_tasks(
+    data: &DataWorktree,
+    before: &str,
+    after: &str,
+    held: &[TaskSyncTaskResult],
+) -> Result<BTreeSet<WorkId>> {
+    if held.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let paths = git::query_listing(
+        &data.checkout,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            "--no-commit-id",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            before,
+            after,
+            "--",
+            ".engram/tasks",
+        ],
+        crate::operation_time::MINIMUM,
+        git::MAX_LISTING_BYTES,
+    )?;
+    let changed: BTreeSet<_> = std::str::from_utf8(&paths)?
+        .split_terminator('\0')
+        .collect();
+    Ok(held
+        .iter()
+        .map(|row| row.task)
+        .filter(|id| !changed.contains(format!(".engram/tasks/{}.json", id.0).as_str()))
+        .collect())
 }
 
 fn folder_command(data: &DataWorktree, args: &[&str]) -> Result<Command> {
