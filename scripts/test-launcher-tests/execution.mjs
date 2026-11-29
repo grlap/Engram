@@ -180,6 +180,24 @@ for (const platform of ["win32", "linux"]) {
         // Cargo arguments select their own tests, so no isolated pass follows.
         assertCalls(["--lib", "contract", "--", "--exact"], [["--", "cargo", "test", "--lib", "contract", "--", "--exact"]]);
         assertCalls(["--PHASE", "ordinary"], [["--", "cargo", "test", "--PHASE", "ordinary"]]);
+        if (platform === "win32") {
+          for (const [flags, requested] of [
+            [["--help", "--test-threads=0"], "0"],
+            [["--list", "--test-threads", "17"], "17"],
+            [["--skip", "--test-threads=3", "--", "--test-threads=5"], undefined],
+            [["-Z", "--test-threads=3", "--help"], undefined],
+            [["-qZ", "--test-threads=3", "--help"], undefined],
+            [["-qZunstable-options", "--test-threads=3", "--help"], "3"],
+          ]) {
+            const args = ["--lib", "--", ...flags];
+            const { result, calls } = invoke(args);
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(calls, [{ args: ["--", "cargo", "test", ...args], cwd: root, threads: "2" }]);
+            assert.match(result.stdout, /test thread default=2/u);
+            assert.doesNotMatch(result.stdout, /test threads=/u);
+            assert.equal(result.stdout.match(/^Libtest requested threads=(.*)$/mu)?.[1], requested);
+          }
+        }
         // A failed ordinary run ends the phase before any isolated pass.
         {
           if (existsSync(fixture.callsPath)) unlinkSync(fixture.callsPath);

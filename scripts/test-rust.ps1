@@ -40,7 +40,28 @@ if (-not [int]::TryParse($testThreads, [ref]$parsedTestThreads) -or $parsedTestT
 Push-Location $repoRoot
 try {
     $env:RUST_TEST_THREADS = $testThreads
-    Write-Output "Rust test gate: fd soft limit=n/a (Windows), test threads=$testThreads"
+    $harnessSeparator = [Array]::IndexOf($cargoArgs, "--")
+    if ($harnessSeparator -lt 0) {
+        Write-Output "Rust test gate: fd soft limit=n/a (Windows), test threads=$testThreads"
+    } else {
+        Write-Output "Rust test gate: fd soft limit=n/a (Windows), test thread default=$testThreads"
+        # Report the request without interpreting it. Libtest handles the
+        # arguments, including help and listing, before it runs any tests.
+        for ($i = $harnessSeparator + 1; $i -lt $cargoArgs.Count; $i++) {
+            $arg = $cargoArgs[$i]
+            if ($arg -ceq "--") { break }
+            if ($arg -cmatch '^--test-threads=(.*)$') {
+                Write-Output "Libtest requested threads=$($Matches[1])"
+            } elseif (($arg -cmatch '^-[hq]*Z$' -or
+                       $arg -cin @("--test-threads", "--skip", "--logfile", "--format", "--color", "--shuffle-seed")) -and
+                      $i + 1 -lt $cargoArgs.Count) {
+                if ($arg -ceq "--test-threads") {
+                    Write-Output "Libtest requested threads=$($cargoArgs[$i + 1])"
+                }
+                $i++
+            }
+        }
+    }
 
     foreach ($phase in $phases) {
         switch ($phase) {
