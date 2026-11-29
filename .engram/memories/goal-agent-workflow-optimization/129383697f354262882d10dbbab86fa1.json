@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "129383697f354262882d10dbbab86fa1",
+    "previous": "80b7cb70568d452a81849a5fff7d2221",
+    "body_sha256": "1b0069ff107147d268a1969fda51debd039528c75d29238f88c6aedf32643b82",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.771655500Z"
+    }
+  },
+  "body": "Greg chce, aby zespół dowoził sprawdzone wyniki przy mniejszej liczbie przerw, powtórek i mniejszym zużyciu kontekstu. „każdy feature ma przypisanego owner’a”. Jedna osoba podejmuje decyzję również wtedy, gdy praca obejmuje oba projekty. Pytania do Grega mają być krótkie i niemodalne. Niezależna praca może iść dalej.\n\nBieżące priorytety, obsada i kolejki należą do zadań. Podział ról i zasady przekazywania decyzji zapisano na w-89709bab749b / 6fc8a908673f4c4a8c1f4044053cdd23. Cel, źródła słów Grega, ustalenia produktowe i sposób odzyskiwania pamięci: w-89709bab749b / 8d21b1d739cc43df833f84b8ad90a4f7."
+}

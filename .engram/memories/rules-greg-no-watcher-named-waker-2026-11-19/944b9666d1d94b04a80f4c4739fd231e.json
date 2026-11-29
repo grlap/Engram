@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-watcher-named-waker-2026-11-19",
+    "revision_id": "944b9666d1d94b04a80f4c4739fd231e",
+    "previous": "5d5085192586474e83da1825a9e0afd5",
+    "body_sha256": "89b6b13c65851c8a96a52ae7bdd58dac5405a57205c797d33951b5a28a965800",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.539990300Z"
+    }
+  },
+  "body": "Every wait names the result, the person or session that will deliver it and the person or session to wake. The finisher sends the result directly to the waiter. Use the named wake without a watcher. Send an unresolved decision to its owner. A delivery receipt confirms receipt only.\n\nGreg's words were relayed by Asistant in mailbox 43498a6e, message #1587. The team-coordination and coder-test-execution skills cover handoffs. Sources and specific cases are on w-42326f439344 / 6c829655477b4da4a07883f9125ccad3."
+}

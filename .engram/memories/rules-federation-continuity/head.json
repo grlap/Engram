@@ -3,13 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-federation-continuity",
   "head": {
-    "state": "active",
-    "chain": [
-      "c2c9989845e44271a6e83c41b55a901b",
-      "659d353bb4604aecad9a782f136d1101",
-      "5971eb4cd74f4b95a59a487ed53c9576",
-      "286f1053f86c4e7c8801d881cd84a5ff",
-      "af07ce8cd60b4738bbd1690f3eca0cd8"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-29T01:55:21.218576800Z"
+    }
   }
 }

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-watcher-named-waker-2026-11-19",
+    "revision_id": "5d5085192586474e83da1825a9e0afd5",
+    "previous": "67ce885abf854bd2b43d0b452e776b21",
+    "body_sha256": "21e2bf9ef2122cb4eb4db4b725dff349f0429957c7fced740257942f8479d6ec",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.845008400Z"
+    }
+  },
+  "body": "Greg przez Asistant, 43498a6e #1587: „+ Kimi, ktos cos czekal. to nie powinno byc tak, BEZ WATCHERA, musi byc wiadomo, kto co ma wznowic”. Przy oczekiwaniu wskaż konkretny wynik, kto go dostarczy i kogo wznowi. Osoba kończąca wysyła wynik bezpośrednio czekającemu. Otwarta decyzja trafia do osoby, która może ją podjąć. Odbiór wiadomości i wykonanie pracy to oddzielne zdarzenia.\n\nSposób przekazania wyniku jest w umiejętnościach team-coordination i coder-test-execution. Źródła oraz przypadki szczególne: w-42326f439344 / 6c829655477b4da4a07883f9125ccad3."
+}

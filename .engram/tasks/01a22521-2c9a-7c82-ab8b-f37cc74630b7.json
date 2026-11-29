@@ -1,0 +1,29 @@
+{
+  "id": "01a22521-2c9a-7c82-ab8b-f37cc74630b7",
+  "external_ref": null,
+  "title": "Add a hiring skill for session creation and model-role selection",
+  "outcome": "Add a hiring skill for session creation and model-role selection",
+  "acceptance": [
+    "The hiring skill explains how to create and resume ordinary root sessions through the supported UI or POST /api/sessions route, distinguishes bounded child delegation, and gives a verified current-document reference instead of inventing a sessions-create CLI.",
+    "It records Greg's role policy: runners use only OpenAI Codex Sol or Terra according to the intelligence required with explicit reasoning; coding uses Codex Sol latest, Opus latest or Gemini Neon with high reasoning, subject to actual host availability and the project's existing substitution authority.",
+    "It requires checking the target host's actual catalog and the created session's returned identity, project, workdir, model and reasoning before assignment, with capacity/ownership and no speculative or duplicate sessions. It links the existing root-session and team-coordination contracts without pinning current session IDs as reusable examples."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "coordination",
+    "skills"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

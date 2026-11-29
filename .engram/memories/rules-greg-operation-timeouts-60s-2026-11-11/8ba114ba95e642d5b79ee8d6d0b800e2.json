@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-operation-timeouts-60s-2026-11-11",
+    "revision_id": "8ba114ba95e642d5b79ee8d6d0b800e2",
+    "previous": "8c97f5b347184c0492e58fc426e55c66",
+    "body_sha256": "b06e05a12dfb9e1775ac52ffd702e0a692ce8b3b96bff3523facf78e6c330179",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.860439200Z"
+    }
+  },
+  "body": "Po 10 sekundach operacji przewidziano jedno nieblokujące ostrzeżenie. Przerwanie lub reset może nastąpić najwcześniej po 60 sekundach. Zachowaj dłuższy obowiązujący limit. Greg przez Asistant, 43498a6e #927: „Min 1 minuta.” Przy operacji uruchamianej przez launcher to wywołujący pilnuje budżetu, a Engram współpracuje przy zatrzymaniu. Po przekroczeniu czasu wynik może być nieznany. Przed ponowieniem zapisu sprawdź wynik pierwotnego żądania.\n\nPełne słowa Grega, zakres ostrzeżenia i zasady bezpiecznego ponowienia: w-8f127d78e960 / 4bbff18b0af54d84b245924c62fdea07."
+}

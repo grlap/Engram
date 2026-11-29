@@ -1,0 +1,25 @@
+{
+  "id": "01a22571-c88a-7e10-b0ef-d9aec65e585b",
+  "external_ref": null,
+  "title": "Keep stale-holder transfer guidance specific and bound the displayed operator reason",
+  "outcome": "A refused former-holder operation points CLI and MCP callers to the correct work and release event with bounded diagnostics, independently of the operator's reason text.",
+  "acceptance": [
+    "Classify the transfer refusal using its typed work and release event identifiers; words such as 'does not exist' inside an operator reason must not select missing-item guidance.",
+    "Keep CLI and MCP reason previews bounded for long valid reasons and preserve the complete reason in the canonical event. Cover both guidance and retrieval of the original reason."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

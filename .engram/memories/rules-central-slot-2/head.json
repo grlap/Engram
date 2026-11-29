@@ -3,18 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-central-slot-2",
   "head": {
-    "state": "active",
-    "chain": [
-      "e93adad5e0bf4a6eab098f743e3aaca8",
-      "ac231808595b424db8f6ac49ae2ab047",
-      "7f93359ffd2843ef86f40624bb2a1446",
-      "cc114e0fd8e44a8184865dbe786fc484",
-      "25a7738d094647f3988a81b1d0bb3b33",
-      "54d8bced03a940f7a9ab5df297a1f64b",
-      "a6418ba1c4b44d2ab6f4fe1e308f49a9",
-      "1481b7ed52fd423793a50a916f76f630",
-      "ada6f44d26e14652aec82dfca2832a8c",
-      "f69452c92b1140f6aca91ccc549411c7"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-29T01:55:21.205874800Z"
+    }
   }
 }

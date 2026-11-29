@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-post-completion-cleanup",
+    "revision_id": "4fe0fa000aeb44a69436c41021b65ee0",
+    "previous": "14921ea8192d43a5aeb22ee292eb5a53",
+    "body_sha256": "02d14c43706719779d51704e3cf5312a730e921a6157b4efedef0fdb2619279c",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.568564300Z"
+    }
+  },
+  "body": "Clean up without asking Greg again once the last task using the material is closed. The owner accounts for cleanup. Codex removes directories and worktrees after checking the exact path, confirming the work is finished and preserving needed results. If material must be retained, record the reason and removal condition on an open item. Follow “Cleanup deletions” in AGENTS.md for scope and permissions.\n\nGreg's instruction was relayed by Asistant in mailbox 588693a8, message #2781. The original wording and related decisions are on w-4797cc0ea45b / 7b0e19995b6449858b133b9ee1069e0b."
+}

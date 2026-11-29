@@ -2,10 +2,11 @@
   "id": "01a21c35-9112-7150-95d5-4fac80a1eca2",
   "external_ref": null,
   "title": "Give a held removal beside an unexported local task that names it a working task-sync exit instead of a release-and-import loop",
-  "outcome": "Give a held removal beside an unexported local task that names it a working task-sync exit instead of a release-and-import loop",
+  "outcome": "Expose exact unpublished local task-text overlaps and import the agent's compared committed resolution through ordinary task sync.",
   "acceptance": [
-    "When another host removed a task this host holds, and an unexported local task names it (a child or prerequisite), the export refusal and the import's held-task detail name an exit that succeeds: for example, apply the held removal or drop the reference here, then export; following the printed guidance no longer cycles between import and export",
-    "A CLI test drives a held pending removal through the printed set-aside: import, export, commit, revert, release and import, and checks that the removal lands and both hosts converge"
+    "For a true SQLite/Git task-text overlap, ordinary sync identifies the differing task UUID and exposes its exact agreed base, current local and incoming task text, marking absent operands explicitly and preserving both original sides and Git's existing merge stages and parents. For a dependent local_planning_unpublished hold, it names the actual unpublished UUID/edge and graph path instead of presenting each dependent hold as a separate text conflict.",
+    "An agent can commit the resolved task text with normal Git. Incremental import admits the exact compared final text only while its operands still match, under existing graph and execution admission, and resolves only that overlap while other holds stay in effect.",
+    "Disposable CLI coverage proves the overlap operands and dependent-hold diagnosis, a valid agent-committed result applies, moved comparison inputs or invalid graph changes refuse while unrelated holds remain, and the existing held-removal/set-aside and two-store convergence regressions continue to pass."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -21,18 +22,7 @@
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
-  "blockers": [
-    {
-      "blocker_id": "01a21cbc-bd8b-7ee0-b774-f8ebbed425da",
-      "kind": "manual",
-      "detail": "Removed from separate WinB implementation. Its held-removal export guidance and remedy are covered in w-c39164e2c07b round 5. Await verified landing before recording the covered-by disposition.",
-      "created_by": {
-        "actor_id": "dev/codex",
-        "actor_kind": "agent"
-      },
-      "created_at": "2026-11-27T11:21:01.062990500Z"
-    }
-  ],
+  "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
   "completion": null

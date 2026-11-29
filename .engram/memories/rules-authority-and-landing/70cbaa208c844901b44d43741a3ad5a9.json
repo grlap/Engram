@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-authority-and-landing",
+    "revision_id": "70cbaa208c844901b44d43741a3ad5a9",
+    "previous": "cbdb64f4249141c7bc721d9b3cbaeb92",
+    "body_sha256": "d5f9111eb6eb903c32427c16e0667c77cbc9ab870b250026cdfeb583b06cdec9",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.796503300Z"
+    }
+  },
+  "body": "Uprawnienia do Git, instalacji i migracji określa aktualne AGENTS.md („Authority and Git”) i /review-changes. „Commit” dla przedstawionej zmiany obejmuje push i instalację w jej zakresie. Merger może połączyć niezależne, poprawnie przeniesione i sprawdzone zmiany. Greg sam restartuje TermAl. Komunikat o restarcie podaje zamierzony commit main, po starcie sprawdza się działający build. Zmiana trwałych danych wymaga zgody na migrację. Zmiany uprawnień podlegają warunkom repozytorium.\n\nŹródła decyzji o akceptacji i wydaniach: w-fda929a2565c / 7ad3f90cec0d4868b00c256a30815e9b. Zakres zgody na odroczenie części usterek w task-sync: w-45fe538db32a / caab2fe2f1c041298d8371b4f5567448. Przy faktycznej instalacji lub restarcie szczegóły uzgodnionej procedury: w-d5c7acf76b9f / 0164964dde494079867a462b96834c64, późniejsze rozstrzygnięcie w-761908cf1e2a / 0f718d12eff2436fb737712f9e571061. Przekazanie do integracji i źródła: w-89709bab749b / ac807f99db8845fba044cec59e99764b."
+}

@@ -3,20 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "winb-engram-lane-procedure",
   "head": {
-    "state": "active",
-    "chain": [
-      "d5d1405231b64136a18f637b5122f24c",
-      "12e8f717118148d396c13b86f059189e",
-      "f69f4a58bbec43a5bc2105e611d2b21b",
-      "ca7ae43e07f244438287f1ab8e287321",
-      "c1a78af86e424ea4a14da68875f0cca3",
-      "573355b3357541d48ee6015b5f9ff701",
-      "8bde657b730344bcadf8dc78d3d65937",
-      "3f18e7b238d844e19b4044c4e32c7908",
-      "24538ce940eb40f28854bf14db441be9",
-      "cc472a2790124d908cfddd7ef8638bbd",
-      "15832c4bccac4ccc8f09ee6018694eae",
-      "45d37a06a0bb4c63b02dfe6f1eb6acca"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-29T01:55:21.325998200Z"
+    }
   }
 }
