@@ -29,6 +29,7 @@ use crate::{
         TaskSyncRefusal,
         data_worktree::DataWorktree,
         directory::{self, DestinationBasis},
+        folder_resolution::{TaskComparisonOutput, TaskTextOverlap, TaskTextResolution},
         inventory::InventoryRoot,
         memories::{
             ImportOptions, ImportOutcome, KeyHistory, KeyImportResult, directory::PublicationLock,
@@ -132,6 +133,50 @@ impl LocalWorkService {
         memories: Option<&MemoryImport<'_>>,
         now: DateTime<Utc>,
     ) -> Result<FolderImportReceipt> {
+        self.import_task_sync_data_folder_with_resolution(
+            data, basis, rebuild, dry_run, memories, None, now,
+        )
+    }
+
+    /// Import an ordinary committed folder with optional compared task text.
+    ///
+    /// # Errors
+    /// A resolution requires incremental admission of its exact commit and
+    /// may resolve only the supplied, still-current task comparisons.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "ordinary import options plus explicit task resolution"
+    )]
+    pub fn import_task_sync_data_folder_with_resolution(
+        &self,
+        data: &DataWorktree,
+        basis: Option<&DestinationBasis>,
+        rebuild: bool,
+        dry_run: bool,
+        memories: Option<&MemoryImport<'_>>,
+        resolution: Option<&TaskTextResolution>,
+        now: DateTime<Utc>,
+    ) -> Result<FolderImportReceipt> {
+        self.import_task_sync_data_folder_observed(
+            data, basis, rebuild, dry_run, memories, resolution, None, now,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "an incremental import can return comparisons beside its mutation result"
+    )]
+    pub(super) fn import_task_sync_data_folder_observed(
+        &self,
+        data: &DataWorktree,
+        basis: Option<&DestinationBasis>,
+        rebuild: bool,
+        dry_run: bool,
+        memories: Option<&MemoryImport<'_>>,
+        resolution: Option<&TaskTextResolution>,
+        comparisons: Option<&mut TaskComparisonOutput>,
+        now: DateTime<Utc>,
+    ) -> Result<FolderImportReceipt> {
         self.require_task_sync_writer()?;
         self.require_task_sync_enabled()?;
         let _lock = lock_folder(data)?;
@@ -200,6 +245,10 @@ impl LocalWorkService {
         // fresh head; without one, a head that names an imported commit
         // continues incrementally.
         let incremental = !rebuild && basis.is_none() && !rewritten && import_basis.is_some();
+        anyhow::ensure!(
+            incremental || resolution.is_none(),
+            "compared task text can only be applied by the incremental import of a committed folder"
+        );
         if incremental {
             let (id, head) = recorded.context("incremental import without a head")?;
             let receipt = self.import_incremental(
@@ -213,6 +262,8 @@ impl LocalWorkService {
                 options,
                 memories.map_or(0, |memories| memories.bytes),
                 confirmation,
+                resolution,
+                comparisons,
                 now,
             )?;
             report_retirements(memories, &receipt.memories, dry_run);
@@ -370,6 +421,8 @@ impl LocalWorkService {
         memory_options: &BTreeMap<String, ImportOptions>,
         memory_bytes: u64,
         confirmation: Option<&FolderExportConfirmation>,
+        resolution: Option<&TaskTextResolution>,
+        comparisons: Option<&mut TaskComparisonOutput>,
         now: DateTime<Utc>,
     ) -> Result<FolderImportReceipt> {
         let incoming = data.committed_folder()?.ok_or_else(|| {
@@ -377,10 +430,15 @@ impl LocalWorkService {
                 "commit the merged folder in the data worktree before importing; an incremental import reads the commit, not loose files. Or run `engram task-sync import --rebuild --basis OWN_EXPORT/project.json` to import the complete folder",
             )
         })?;
+        let resolutions = match resolution {
+            Some(resolution) => self.read_task_resolution(data, &incoming, resolution)?,
+            None => BTreeMap::new(),
+        };
         // A head with files an export wrote is never unchanged: when they were
         // discarded with no commit since, this import is what owes them again.
         // Selected memories are always imported.
         if incoming == source.commit
+            && resolutions.is_empty()
             && head.pending.is_empty()
             && !matches!(head.disk, FolderDisk::Written { .. })
             && memories.is_empty()
@@ -453,7 +511,7 @@ impl LocalWorkService {
             .collect::<std::collections::BTreeMap<_, _>>();
         let (discarded, mut written) = match &head.disk {
             FolderDisk::Written { from, files } => {
-                discarded_writes(&data.checkout, &from.commit, &incoming, files)?
+                discarded_writes(&data.checkout, &from.commit, &incoming, files, &resolutions)?
             }
             _ => (BTreeSet::new(), WrittenDocuments::new()),
         };
@@ -588,14 +646,15 @@ impl LocalWorkService {
                 }
             }
         }
-        // The tasks the last import held are read again at the incoming
-        // commit, whether or not it changed them, so a resolved hold applies.
+        // Reread held and explicitly resolved tasks even if the final file
+        // (or its absence) matches what the last imported commit held.
         let reread = head
             .pending
             .keys()
+            .chain(resolutions.keys())
             .copied()
             .filter(|id| !changes.contains_key(id))
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         changes.extend(crate::task_sync::git::read_tasks_at(
             &data.checkout,
             &self.project_id,
@@ -631,14 +690,72 @@ impl LocalWorkService {
                     now,
                 },
                 confirmation,
+                &resolutions,
+                comparisons,
                 || data.check_head(),
             )?;
         Ok(FolderImportReceipt {
-            route: "incremental",
+            route: if outcome.head == *head {
+                "unchanged"
+            } else {
+                "incremental"
+            },
             result: outcome.result,
             memories: outcome.memories,
             memory_partial: outcome.memory_partial,
         })
+    }
+
+    fn read_task_resolution<'a>(
+        &self,
+        data: &DataWorktree,
+        commit: &str,
+        resolution: &'a TaskTextResolution,
+    ) -> Result<BTreeMap<WorkId, &'a TaskTextOverlap>> {
+        use crate::task_sync::git;
+
+        anyhow::ensure!(
+            commit == resolution.resolved_commit && !resolution.overlaps.is_empty(),
+            "task resolution must name the exact checked-out commit and at least one task comparison"
+        );
+        let parents = git::query(
+            &data.checkout,
+            &["rev-list", "--parents", "-n", "1", commit],
+            false,
+            None,
+            GIT_DEADLINE,
+        )?;
+        let parents = std::str::from_utf8(&parents)?
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        let [_, parent] = parents.as_slice() else {
+            return Err(TaskSyncRefusal::CommitContextRequired
+                .invalid("the resolved task commit must have exactly one parent, the compared incoming commit")
+                .into());
+        };
+        let mut overlaps = BTreeMap::new();
+        for overlap in &resolution.overlaps {
+            anyhow::ensure!(
+                overlap.incoming_commit == *parent
+                    && overlaps.insert(overlap.task, overlap).is_none(),
+                "task resolution must name each task once and use the resolved commit's sole parent as the compared input"
+            );
+        }
+        let incoming = git::read_tasks_at(
+            &data.checkout,
+            &self.project_id,
+            parent,
+            overlaps.keys().copied(),
+            GIT_DEADLINE,
+        )?;
+        for (id, overlap) in &overlaps {
+            anyhow::ensure!(
+                incoming.get(id) == Some(&overlap.incoming),
+                "compared incoming task text for {} differs from its Git parent; compare again",
+                id.0
+            );
+        }
+        Ok(overlaps)
     }
 }
 
@@ -659,14 +776,21 @@ fn discarded_writes(
     from: &str,
     incoming: &str,
     files: &std::collections::BTreeMap<WorkId, Option<String>>,
+    resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
 ) -> Result<(BTreeSet<WorkId>, WrittenDocuments)> {
     let query = |args: &[&str], missing: bool| {
         crate::task_sync::git::query(repository, args, missing, None, GIT_DEADLINE)
     };
-    let range = format!("{from}..{incoming}");
     let mut discarded = BTreeSet::new();
     let mut written_documents = WrittenDocuments::new();
     for (&id, written) in files {
+        // The selected result does not publish the old write retroactively.
+        // Validate its comparison at the parent; the final selected bytes
+        // enter the baseline through ordinary resolved-task admission.
+        let compared = resolutions
+            .get(&id)
+            .map_or(incoming, |row| row.incoming_commit.as_str());
+        let range = format!("{from}..{compared}");
         let path = format!(".engram/tasks/{}.json", id.0);
         let commits = String::from_utf8(query(
             &[

@@ -154,6 +154,66 @@ fn conflict_with_memory_enablement(
     (local, peer, remote, task, enabled_tip)
 }
 
+#[test]
+fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, _) = enrolled_hosts(fixture.path(), &[]);
+    let task = directory::read_folder(&local.folder()).unwrap().tree.tasks[0].id;
+    let task_ref = task.0.to_string();
+    let path = format!(".engram/tasks/{task_ref}.json");
+    let base = fs::read_to_string(local.data().join(&path)).unwrap();
+    let local_title = "Local  change résumé\u{7f}";
+    local.work(&["update", &task_ref, "--title", local_title]);
+    peer.git(&["rm", "--", &path]);
+    peer.commit("Remove the shared task");
+    push(&peer);
+    let peer_tip = peer.head();
+
+    let output = ordinary_sync_output(&local, &["--no-push"]);
+    let refusal = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{refusal}");
+    let (_, details) = refusal.split_once("git_task_conflicts=").unwrap();
+    assert!(details.contains("Local  change"));
+    assert!(!details.contains('\u{7f}'));
+    let local_stage = data_worktree::git(&local.data(), &["show", &format!(":2:{path}")]);
+    let local_text = String::from_utf8(local_stage).unwrap();
+    let parsed: Value = serde_json::from_str(&local_text).unwrap();
+    assert_eq!(parsed["title"], local_title);
+    let conflicts: Value = serde_json::from_str(details).unwrap();
+    assert_eq!(
+        conflicts,
+        serde_json::json!([{
+            "task": task_ref,
+            "base": base,
+            "local": local_text,
+            "incoming": null
+        }])
+    );
+
+    let local_tip = local.head();
+    let merge_head = data_worktree::git(&local.data(), &["rev-parse", "MERGE_HEAD"]);
+    assert_eq!(String::from_utf8(merge_head).unwrap().trim(), peer_tip);
+    local.git(&[
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+        &path,
+    ]);
+    local.commit("Resolve the task by keeping the local file");
+    let parents = data_worktree::git(&local.data(), &["show", "-s", "--format=%P", "HEAD"]);
+    assert_eq!(
+        String::from_utf8(parents)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        [local_tip.as_str(), peer_tip.as_str()]
+    );
+    assert_eq!(run_sync(&local, &["--no-push"])["pushed"], false);
+    assert_eq!(local.title(task), local_title);
+}
+
 fn resolve_conflict_with_local_memories(local: &Host, task: engram::WorkId, envelope_from: &str) {
     local.git(&[
         "restore",

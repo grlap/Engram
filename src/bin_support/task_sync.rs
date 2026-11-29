@@ -5,13 +5,16 @@ use anyhow::{Context, Result};
 use engram::{
     LocalWorkService, ProjectId, SessionId,
     storage::{TaskSyncImportResult, TaskSyncTaskStatus},
-    task_sync::{directory, memories::ImportOutcome, setup},
+    task_sync::{
+        directory, folder_resolution::TaskComparisonOutput, memories::ImportOutcome, setup,
+    },
     terminal_error_line,
-    work_service::FolderSyncOptions,
+    work_service::{FolderGitConflict, FolderSyncOptions},
 };
 use std::process::ExitCode;
 use std::{
     collections::BTreeMap,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -56,6 +59,10 @@ enum TaskSyncCommand {
         /// Prepare local commits for disclosure review without pushing.
         #[arg(long)]
         no_push: bool,
+        /// Write true task-text comparison files to a new directory outside
+        /// the shared data worktree instead of embedding operands in errors.
+        #[arg(long)]
+        comparison_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -237,6 +244,9 @@ enum TaskSyncCommand {
         /// Consume the advertised memory component after task application.
         #[arg(long)]
         include_memories: bool,
+        /// Import a committed agent resolution against its exact task-text comparisons.
+        #[arg(long, value_name = "JSON", conflicts_with_all = ["basis", "empty_basis", "rebuild"])]
+        task_resolution: Option<PathBuf>,
         /// Per-key compared merge inputs or seed manifests as bounded JSON.
         #[arg(long, requires = "include_memories")]
         memory_resolution: Option<PathBuf>,
@@ -445,10 +455,12 @@ async fn run_observed(
             origin_machine,
             include_memories,
             no_push,
+            comparison_dir,
             json,
         } => {
             eprintln!("{REDACTOR_NOTICE}");
-            let receipt = Box::pin(service.sync_task_folder(
+            let mut comparisons = comparison_dir.clone().map(TaskComparisonOutput::new);
+            let result = Box::pin(service.sync_task_folder_with_comparisons(
                 project_file,
                 &FolderSyncOptions {
                     remote: &remote,
@@ -458,8 +470,36 @@ async fn run_observed(
                     include_memories,
                 },
                 print_memory_retirement,
+                comparisons.as_mut(),
             ))
-            .await?;
+            .await;
+            if let Some((directory, output)) = comparison_dir.as_ref().zip(comparisons.as_ref()) {
+                match output.write() {
+                    Ok(true) => eprintln!(
+                        "Task comparison files written to {}",
+                        engram::terminal_error_command(&directory.display().to_string())
+                    ),
+                    Ok(false) => {}
+                    Err(error) => eprintln!(
+                        "Could not write task comparison files: {}",
+                        terminal_error_line(&error.to_string())
+                    ),
+                }
+            }
+            let receipt = match result {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    let Some(conflict) = error.downcast_ref::<FolderGitConflict>() else {
+                        return Err(error);
+                    };
+                    let mut output = io::BufWriter::new(io::stderr().lock());
+                    write!(output, "error: {conflict} git_task_conflicts=")?;
+                    conflict.write_json(&mut output)?;
+                    writeln!(output)?;
+                    output.flush()?;
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
             for withheld in &receipt.withheld_memories {
                 eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
             }
@@ -796,6 +836,7 @@ fn run_folder_exchange(
             rebuild,
             dry_run,
             include_memories,
+            task_resolution,
             memory_resolution,
             mark_untagged_seeds,
             json,
@@ -825,8 +866,12 @@ fn run_folder_exchange(
                     options.mark_untagged_seed = mark_untagged_seeds && options.seed.is_some();
                 }
                 let basis = destination_basis(basis, empty_basis)?;
+                let task_resolution = task_resolution
+                    .as_deref()
+                    .map(engram::task_sync::folder_resolution::TaskTextResolution::read)
+                    .transpose()?;
                 data.revalidate()?;
-                let receipt = service.import_task_sync_data_folder(
+                let receipt = service.import_task_sync_data_folder_with_resolution(
                     &data,
                     basis.as_ref(),
                     rebuild,
@@ -841,6 +886,7 @@ fn run_folder_exchange(
                             on_retirement: Some(&print_memory_retirement),
                         })
                         .as_ref(),
+                    task_resolution.as_ref(),
                     chrono::Utc::now(),
                 )?;
                 attribution.print_notices();

@@ -23,6 +23,7 @@ mod verified;
 pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
+pub(crate) use verified::{GitTaskConflict, read_unmerged_task_text};
 
 const BOUND: Duration = crate::operation_time::MINIMUM;
 pub(super) const MAX_DELTA_BYTES: usize = 128 * 1024 * 1024;

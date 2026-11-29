@@ -15,8 +15,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_TASKS: usize = 100_000;
+pub(crate) const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TASKS: usize = 100_000;
 
 mod envelope;
 mod evidence;

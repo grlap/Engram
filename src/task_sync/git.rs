@@ -14,8 +14,8 @@ pub use delta::{
     read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use delta::{
-    ExportParentPaths, matches_export_commit, memory_publication_retirements,
-    require_immutable_memory_revisions,
+    ExportParentPaths, GitTaskConflict, matches_export_commit, memory_publication_retirements,
+    read_unmerged_task_text, require_immutable_memory_revisions,
 };
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;

@@ -26,6 +26,7 @@ pub mod evidence;
 pub mod exchange;
 pub(crate) mod file_lock;
 pub mod folder_plan;
+pub mod folder_resolution;
 pub mod notes;
 pub mod origin;
 pub use activity::TaskSyncExportOptions;

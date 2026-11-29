@@ -1621,6 +1621,50 @@ Engram validates the resulting graph and applies the selected final state.
 The resolved task tree must be committed; import progress names exactly that
 commit, including a locally created merge commit, not an arbitrary fetched tip.
 
+When Git stops the merge with an unmerged task file, ordinary sync includes
+`git_task_conflicts=` followed by a JSON array. Each row names the task UUID
+and carries the exact file text from index stages 1, 2 and 3 as `base`,
+`local` and `incoming`. An absent stage is JSON null. The merge remains
+open so you can select the final files and commit with both parents.
+
+When unpublished SQLite planning and incoming Git planning both differ from
+the agreed base, run `engram task-sync sync --comparison-dir COMPARISONS`
+to write the exact comparisons to a new directory outside the data worktree.
+Each compared commit has a subdirectory with `base`, `local`, and `incoming`
+task files named by task UUID. They use the same multiline JSON as exported
+tasks, so an agent can compare or merge them with `git merge-file`.
+Its `resolution.json` records each comparison
+and uses JSON null for an absent operand, which has no file.
+Without the directory option, the refusal or held row includes
+`task_text_overlaps=` followed by the exact comparison documents.
+A dependent hold instead reports a path of local,
+baseline, or incoming relations to the task whose planning is unpublished.
+For a long path, the receipt shows its first eight edges and the exact
+blocking task UUID. Each held task has its own entry. Follow the labeled
+edges in the local task graph, the last agreed folder, or the incoming
+commit to trace the rest.
+Comparison rows use the recorded local note alias. If this host has never selected an
+alias by exporting, its unpublished notes wait for its first export.
+Comparisons and manifests allow up to 100,000 rows, 2 MiB of compact JSON
+per operand, and 256 MiB per side. The file byte limit allows for JSON
+escaping and row identifiers, so saving the emitted text keeps it readable.
+If a comparison exceeds a limit, its diagnostic points to the ordinary
+set-aside and Git workflow. A held task still lets unrelated changes apply.
+
+Resolve the selected task files and commit them with Git directly on the
+compared incoming commit as the resolution's sole parent. If the selected
+files already have the desired bytes, use `git commit --allow-empty` to
+record that choice. Put the full new commit ID in `resolved_commit` in the
+generated `resolution.json`. Keep the selected comparison rows unchanged
+and remove any rows you did not resolve. From the project run
+`engram task-sync import .engram-data/.engram --task-resolution COMPARISONS/INCOMING_COMMIT/resolution.json`.
+Use the usual memory option for a memory-enabled folder. If any compared
+operand moved, inspect the new comparison before importing the resolution.
+Existing graph and execution checks still decide whether the compared task
+can apply. If a selected task is held or refused, the import rolls back so
+you can retry the same committed resolution after addressing the refusal.
+Other held tasks keep their own admission rules.
+
 Apply import and advance its local receipt/cursor atomically. Match each
 affected task's captured local basis under the write transaction; if a local
 agent changed that basis while the merge was prepared, preserve the candidate

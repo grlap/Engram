@@ -7,15 +7,18 @@
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use super::{
-    Reader, evidence_path, memory_path, parse_changes, policy_path, query_error, task_path,
+    BatchRefusal, Reader, evidence_path, memory_path, nul_records, parse_changes, policy_path,
+    query_error, task_path,
 };
 use crate::{
     ProjectId, WorkId,
     task_sync::{
-        self, TaskDocument, TaskSyncRefusal, directory::FolderBasis, inventory::InventoryRoot,
+        self, TaskDocument, TaskSyncRefusal,
+        directory::{self, FolderBasis},
+        inventory::InventoryRoot,
     },
 };
 
@@ -25,6 +28,81 @@ use crate::{
 pub struct ChangedTask {
     pub before: Option<TaskDocument>,
     pub after: Option<TaskDocument>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct GitTaskConflict {
+    task: WorkId,
+    base: Option<String>,
+    local: Option<String>,
+    incoming: Option<String>,
+}
+
+/// Read the exact task blobs named by the unmerged index stages. The stage
+/// IDs also identify the base when Git synthesized it from multiple ancestors.
+pub(crate) fn read_unmerged_task_text(
+    repository: &Path,
+    project: &ProjectId,
+    deadline: Duration,
+) -> Result<Vec<GitTaskConflict>> {
+    let reader = Reader::bounded(repository, project, deadline)?;
+    let raw = reader.listing(&["ls-files", "--unmerged", "-z", "--", ".engram/tasks"])?;
+    let mut stages = Vec::new();
+    for record in nul_records(&raw)? {
+        let (header, path) = record
+            .split_once('\t')
+            .context("invalid Git conflict stage entry")?;
+        let fields = header.split(' ').collect::<Vec<_>>();
+        ensure!(
+            fields.len() == 3 && fields[0] == "100644",
+            "invalid task conflict stage"
+        );
+        let index = match fields[2] {
+            "1" => 0,
+            "2" => 1,
+            "3" => 2,
+            _ => anyhow::bail!("invalid Git conflict stage number"),
+        };
+        task_sync::ledger::oid(fields[1])?;
+        stages.push((task_path(path)?, index, fields[1], path));
+    }
+    let wanted = stages
+        .iter()
+        .map(|&(_, _, oid, path)| (oid, path))
+        .collect::<Vec<_>>();
+    // The unmerged index can name blobs from all three folder sides.
+    let blobs = reader.batch(
+        &wanted,
+        directory::MAX_FILE_BYTES,
+        3 * directory::MAX_TREE_BYTES,
+        super::super::QueryStderrPolicy::ErrorOnly,
+        &|refusal| match refusal {
+            BatchRefusal::File(path) => {
+                anyhow::anyhow!("Git conflict stage for {path} exceeds the task file limit")
+            }
+            BatchRefusal::Missing(path) => {
+                anyhow::anyhow!("a Git conflict stage blob for {path} is missing")
+            }
+            BatchRefusal::Output | BatchRefusal::Total => anyhow::anyhow!(
+                "Git task conflict stages exceed the combined three-folder byte limit"
+            ),
+        },
+    )?;
+    let mut tasks = BTreeMap::<WorkId, [Option<String>; 3]>::new();
+    for ((task, index, _, _), text) in stages.into_iter().zip(blobs) {
+        let slot = &mut tasks.entry(task).or_default()[index];
+        ensure!(slot.is_none(), "duplicate Git task conflict stage");
+        *slot = Some(String::from_utf8(text).context("invalid UTF-8 task conflict stage")?);
+    }
+    Ok(tasks
+        .into_iter()
+        .map(|(task, [base, local, incoming])| GitTaskConflict {
+            task,
+            base,
+            local,
+            incoming,
+        })
+        .collect())
 }
 
 /// The changed tasks between two commits and the incoming root they imply.

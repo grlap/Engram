@@ -6,6 +6,7 @@ use crate::{
     task_sync::{
         data_worktree::{Budget, DataWorktree},
         directory,
+        folder_resolution::TaskComparisonOutput,
         git::{self, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey, directory as memory_directory},
         progress::ExportProfile,
@@ -14,10 +15,17 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt::Write, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    fmt::{self, Write},
+    io,
+    path::Path,
+    process::Command,
+};
 
 const DROPPED_MEMORY_PROFILE: &str =
     "the data history drops its memory profile. Restore the profile before syncing";
+const DATA_MERGE_CONFLICT: &str = "the data merge has conflicts; resolve them through the existing folder workflow before publishing.";
 
 /// Parameters for an ordinary folder sync.
 pub struct FolderSyncOptions<'a> {
@@ -38,6 +46,67 @@ pub struct FolderSyncReceipt {
     pub withheld_memories: Vec<WithheldKey>,
 }
 
+/// An open Git merge with task files still unmerged.
+pub struct FolderGitConflict {
+    tasks: Vec<git::GitTaskConflict>,
+}
+
+impl fmt::Debug for FolderGitConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FolderGitConflict")
+            .field("task_count", &self.tasks.len())
+            .finish()
+    }
+}
+
+impl fmt::Display for FolderGitConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(DATA_MERGE_CONFLICT)
+    }
+}
+
+impl std::error::Error for FolderGitConflict {}
+
+impl FolderGitConflict {
+    /// Stream the exact stage text as a single JSON array.
+    ///
+    /// # Errors
+    /// Returns serialization or output errors.
+    pub fn write_json(&self, output: impl io::Write) -> serde_json::Result<()> {
+        self.tasks
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                output,
+                TerminalConflictJson,
+            ))
+    }
+}
+
+/// Keep Unicode and DEL escapes without allocating an expanded stage or
+/// replacing ordinary spaces. The JSON serializer emits the other escapes.
+struct TerminalConflictJson;
+
+impl serde_json::ser::Formatter for TerminalConflictJson {
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        output: &mut W,
+        text: &str,
+    ) -> io::Result<()> {
+        let mut start = 0;
+        for (index, character) in text.char_indices() {
+            if character.is_ascii_graphic() || character == ' ' {
+                continue;
+            }
+            output.write_all(&text.as_bytes()[start..index])?;
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                write!(output, "\\u{unit:04x}")?;
+            }
+            start = index + character.len_utf8();
+        }
+        output.write_all(&text.as_bytes()[start..])
+    }
+}
+
 impl LocalWorkService {
     /// Export and reconcile an enrolled data folder, then publish by fast-forward.
     /// A memory-capable folder exchanges memories automatically.
@@ -52,10 +121,30 @@ impl LocalWorkService {
         options: &FolderSyncOptions<'_>,
         on_retirement: impl Fn(&ImportOutcome),
     ) -> Result<FolderSyncReceipt> {
+        self.sync_task_folder_with_comparisons(marker, options, on_retirement, None)
+            .await
+    }
+
+    /// Sync and collect typed task comparisons for a selected output directory.
+    ///
+    /// # Errors
+    /// Refuses an unusable output directory and the same conflicts and
+    /// publication failures as an ordinary sync. The caller can write any
+    /// comparisons even if task admission refused.
+    pub async fn sync_task_folder_with_comparisons(
+        &self,
+        marker: &Path,
+        options: &FolderSyncOptions<'_>,
+        on_retirement: impl Fn(&ImportOutcome),
+        mut comparisons: Option<&mut TaskComparisonOutput>,
+    ) -> Result<FolderSyncReceipt> {
         self.require_task_sync_writer()?;
         self.require_task_sync_enabled()?;
         self.validate_read_attribution(Utc::now())?;
         let mut data = DataWorktree::observe_project(marker, &self.project_id, options.branch)?;
+        if let Some(output) = comparisons.as_deref_mut() {
+            output.validate_destination(&data.checkout)?;
+        }
         ensure!(
             clean_data(&data).await?,
             "finish the existing data merge or preserve uncommitted data files before syncing"
@@ -128,10 +217,21 @@ impl LocalWorkService {
         }
         // Finish a prior commit whose import did not complete. The same import
         // owner also refuses unresolved planning before a new publication.
-        self.import_sync_folder(&data, basis.memory_capable, &on_retirement)?;
+        self.import_sync_folder(
+            &data,
+            basis.memory_capable,
+            &on_retirement,
+            comparisons.as_deref_mut(),
+        )?;
         let mut sync_memories = basis.memory_capable;
         let mut withheld_memories = self
-            .export_sync_folder(&mut data, &profile, sync_memories, &on_retirement)
+            .export_sync_folder(
+                &mut data,
+                &profile,
+                sync_memories,
+                &on_retirement,
+                comparisons.as_deref_mut(),
+            )
             .await?;
         for _ in 0..2 {
             let incoming = if let Some(incoming) = first_fetch.take() {
@@ -162,14 +262,25 @@ impl LocalWorkService {
                     self.require_sync_memory_publication(&data, incoming, local)?;
                     admitted = Some((incoming.clone(), local.to_owned()));
                 }
-                self.import_sync_folder(&data, sync_memories, &on_retirement)?;
+                self.import_sync_folder(
+                    &data,
+                    sync_memories,
+                    &on_retirement,
+                    comparisons.as_deref_mut(),
+                )?;
             }
             // Check the committed tips before enabling the profile so an
             // opt-in cannot hide a merge that discarded an established one.
             if merged_profile.is_some() || (options.include_memories && !sync_memories) {
                 sync_memories |= options.include_memories;
                 withheld_memories = self
-                    .export_sync_folder(&mut data, &profile, sync_memories, &on_retirement)
+                    .export_sync_folder(
+                        &mut data,
+                        &profile,
+                        sync_memories,
+                        &on_retirement,
+                        comparisons.as_deref_mut(),
+                    )
                     .await?;
             }
             let local = data.head_commit().context("missing data commit")?;
@@ -225,6 +336,7 @@ impl LocalWorkService {
         data: &DataWorktree,
         include_memories: bool,
         on_retirement: &impl Fn(&ImportOutcome),
+        comparisons: Option<&mut TaskComparisonOutput>,
     ) -> Result<()> {
         let receipt = if include_memories {
             let fence = memory_directory::publication_lock(data)?;
@@ -238,9 +350,27 @@ impl LocalWorkService {
                 bytes: u64::try_from(bytes)?,
                 on_retirement: Some(on_retirement),
             };
-            self.import_task_sync_data_folder(data, None, false, false, Some(&memory), Utc::now())?
+            self.import_task_sync_data_folder_observed(
+                data,
+                None,
+                false,
+                false,
+                Some(&memory),
+                None,
+                comparisons,
+                Utc::now(),
+            )?
         } else {
-            self.import_task_sync_data_folder(data, None, false, false, None, Utc::now())?
+            self.import_task_sync_data_folder_observed(
+                data,
+                None,
+                false,
+                false,
+                None,
+                None,
+                comparisons,
+                Utc::now(),
+            )?
         };
         let mut memory_issues = String::new();
         for result in &receipt.memories {
@@ -310,6 +440,7 @@ impl LocalWorkService {
         profile: &ExportProfile,
         include_memories: bool,
         on_retirement: &impl Fn(&ImportOutcome),
+        comparisons: Option<&mut TaskComparisonOutput>,
     ) -> Result<Vec<WithheldKey>> {
         let withheld = if include_memories {
             let fence = memory_directory::publication_lock(data)?;
@@ -337,7 +468,7 @@ impl LocalWorkService {
         stage_folder(data).await?;
         data.commit_folder("Export project task data").await?;
         // Confirm this export while its single-parent commit is still HEAD.
-        self.import_sync_folder(data, include_memories, on_retirement)?;
+        self.import_sync_folder(data, include_memories, on_retirement, comparisons)?;
         Ok(withheld)
     }
 }
@@ -484,7 +615,13 @@ async fn merge(
         return Ok(Some(incoming_memories));
     }
 
-    merge_divergent(data, incoming, incoming_memories && !local_memories).await?;
+    merge_divergent(
+        data,
+        &local_basis.project_id,
+        incoming,
+        incoming_memories && !local_memories,
+    )
+    .await?;
     Ok(Some(local_memories || incoming_memories))
 }
 
@@ -500,6 +637,7 @@ async fn merge_base(data: &DataWorktree, local: &str, incoming: &str) -> Result<
 
 async fn merge_divergent(
     data: &mut DataWorktree,
+    project: &crate::ProjectId,
     incoming: &str,
     take_incoming_envelope: bool,
 ) -> Result<()> {
@@ -564,10 +702,15 @@ async fn merge_divergent(
         );
         // The importer recomputes the shared basis from the merged commit.
         // Keep the local envelope unless the incoming side enabled memories.
-        ensure!(
-            unmerged == b".engram/project.json\0",
-            "the data merge has conflicts; resolve them through the existing folder workflow before publishing"
-        );
+        if unmerged != b".engram/project.json\0" {
+            let conflicts = git::read_unmerged_task_text(
+                &data.checkout,
+                project,
+                crate::operation_time::MINIMUM,
+            )?;
+            ensure!(!conflicts.is_empty(), DATA_MERGE_CONFLICT);
+            return Err(FolderGitConflict { tasks: conflicts }.into());
+        }
         let envelope = if take_incoming_envelope {
             "--theirs"
         } else {

@@ -1,6 +1,8 @@
 //! The ordinary route between two hosts with their own checkouts: export,
 //! commit, merge, commit, import, writing and reading only changed tasks.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 #[path = "ordinary.rs"]
@@ -64,7 +66,7 @@ impl Host {
     fn refusal(&self, operation: &str, extra: &[&str]) -> (String, String) {
         let output = self.sync(operation, extra);
         assert!(!output.status.success(), "{operation} {extra:?}");
-        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let error = refusal_json(&output);
         (
             error["error"]["code"].as_str().unwrap().to_owned(),
             error["error"]["message"].as_str().unwrap().to_owned(),
@@ -1265,6 +1267,866 @@ fn published_on_a(root: &Path, plan: impl FnOnce(&Host)) -> (Host, Host) {
     (a, b)
 }
 
+fn task_overlap(message: &str) -> Value {
+    let (_, comparison) = message.split_once("task_text_overlaps=").unwrap();
+    let mut comparisons: Vec<Value> = serde_json::from_str(comparison).unwrap();
+    assert_eq!(comparisons.len(), 1);
+    comparisons.pop().unwrap()
+}
+
+fn fixture_author() -> engram::ActorContext {
+    engram::ActorContext {
+        actor_id: "author".into(),
+        actor_kind: "test_agent".into(),
+        assurance: engram::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(engram::SessionId("author-session".into())),
+        source_tool: None,
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "prepare task-sync fixture".into(),
+    }
+}
+
+fn commit_task_resolution(
+    host: &Host,
+    task: engram::WorkId,
+    final_text: &[u8],
+    comparison: &Value,
+) -> std::path::PathBuf {
+    let tasks = host.folder().join("tasks");
+    fs::create_dir_all(&tasks).unwrap();
+    fs::write(tasks.join(format!("{}.json", task.0)), final_text).unwrap();
+    host.commit("Resolve compared task text");
+    write_task_resolution(host, comparison)
+}
+
+fn write_task_resolution(host: &Host, comparison: &Value) -> std::path::PathBuf {
+    let manifest = host.checkout().join("task-resolution.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "resolved_commit": host.head(),
+            "overlaps": [comparison]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+fn sync_comparison_files(host: &Host, directory: &Path) -> std::path::PathBuf {
+    let output = command(&host.home, &host.marker)
+        .args(["task-sync", "sync", "--no-push", "--comparison-dir"])
+        .arg(directory)
+        .output()
+        .unwrap();
+    let detail = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(detail.contains("Task comparison files written"), "{detail}");
+    directory.join(host.head())
+}
+
+fn bind_resolution_file(path: &Path, host: &Host) {
+    let mut template: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(template["resolved_commit"], "");
+    template["resolved_commit"] = Value::from(host.head());
+    fs::write(path, serde_json::to_vec(&template).unwrap()).unwrap();
+}
+
+#[test]
+fn task_sync_cli_imports_only_the_compared_resolution_and_keeps_an_unrelated_hold() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+        a.add_ref("Other");
+    });
+    let task = exported_id(&a, "Shared");
+    let other = exported_id(&a, "Other");
+    let task_ref = task.0.to_string();
+    let other_ref = other.0.to_string();
+    let base_path = format!(".engram/tasks/{task_ref}.json");
+    let base_text = fs::read(a.data().join(&base_path)).unwrap();
+    let base: Value = serde_json::from_slice(&base_text).unwrap();
+    let base_commit = a.head();
+    let local_title = "Local  résumé\u{7f}";
+    a.work(&["claim", &other_ref]);
+    a.work(&["update", &task_ref, "--title", local_title]);
+    b.work(&["update", &task_ref, "--priority", "3"]);
+    b.work(&["update", &other_ref, "--title", "Other on B"]);
+    assert_eq!(b.receipt("export", &[])["written"], 2);
+    b.commit("Publish the incoming planning");
+    a.merge_from(&b);
+
+    let (code, message) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&message);
+    assert_eq!(comparison["task"], task_ref);
+    assert_eq!(comparison["incoming_commit"], a.head());
+    assert_eq!(comparison["base"], base);
+    assert_eq!(comparison["local"]["title"], local_title);
+    assert_eq!(comparison["incoming"], a.task_file(task));
+    assert_eq!(a.title(task), local_title);
+    let sync = command(&a.home, &a.marker)
+        .args(["task-sync", "sync", "--no-push"])
+        .output()
+        .unwrap();
+    assert!(!sync.status.success(), "{sync:?}");
+    let refusal = String::from_utf8(sync.stderr).unwrap();
+    assert_eq!(task_overlap(&refusal), comparison);
+
+    let inside_data = a.folder().join("comparison files");
+    let refused = command(&a.home, &a.marker)
+        .args(["task-sync", "sync", "--no-push", "--comparison-dir"])
+        .arg(&inside_data)
+        .output()
+        .unwrap();
+    let detail = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && detail.contains("outside the data worktree"),
+        "{detail}"
+    );
+    assert!(!inside_data.exists());
+
+    let files = sync_comparison_files(&a, &a.checkout().join("comparison files"));
+    let task_file = format!("{task_ref}.json");
+    for side in ["base", "local", "incoming"] {
+        let bytes = fs::read(files.join(side).join(&task_file)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            comparison[side]
+        );
+        assert!(!files.join(side).join(format!("{other_ref}.json")).exists());
+    }
+    let merge = Command::new("git")
+        .current_dir(&files)
+        .args(["merge-file", "--stdout"])
+        .args(["local", "base", "incoming"].map(|side| Path::new(side).join(&task_file)))
+        .output()
+        .unwrap();
+    assert!(merge.status.success(), "{merge:?}");
+    let merged: Value = serde_json::from_slice(&merge.stdout).unwrap();
+    assert_eq!(merged["title"], local_title);
+    assert_eq!(merged["priority"], 3);
+    let manifest = files.join("resolution.json");
+    let generated: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(generated["overlaps"], serde_json::json!([comparison]));
+
+    // Select the exact original Git bytes, proving a resolution can net to
+    // the base even though the generated normalized document is equivalent.
+    fs::write(a.data().join(&base_path), &base_text).unwrap();
+    a.commit("Resolve compared task text from the base");
+    bind_resolution_file(&manifest, &a);
+    assert_eq!(
+        data_worktree::git(
+            &a.data(),
+            &[
+                "diff",
+                "--name-only",
+                &base_commit,
+                "HEAD",
+                "--",
+                &base_path
+            ]
+        ),
+        b"".as_slice()
+    );
+    let options = ["--task-resolution", manifest.to_str().unwrap()];
+
+    // Plain import sees only the unrelated held change and reaches the
+    // resolution commit without seeing the task whose file nets to base.
+    assert_eq!(a.sync("import", &[]).status.code(), Some(3));
+    assert_eq!(a.title(task), local_title);
+
+    a.work(&["update", &task_ref, "--title", "Moved after comparison"]);
+    let (code, message) = a.refusal("import", &options);
+    assert_eq!(code, "task_sync_divergent_planning");
+    assert!(message.contains("no longer matches"), "{message}");
+    assert_eq!(a.title(task), "Moved after comparison");
+    assert_eq!(a.title(other), "Other");
+
+    a.work(&["update", &task_ref, "--title", local_title]);
+    for _ in 0..2 {
+        let output = a.sync("import", &options);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["route"], "incremental");
+        assert!(
+            receipt["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["task"] == other_ref && row["status"] == "held" })
+        );
+        assert_eq!(a.title(task), "Shared");
+        assert_eq!(a.title(other), "Other");
+    }
+}
+
+#[test]
+fn task_sync_cli_rolls_back_a_held_resolution_before_a_plain_successor_import() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+        a.add_ref("Other");
+    });
+    let task = exported_id(&a, "Shared");
+    let other = exported_id(&a, "Other");
+    let task_ref = task.0.to_string();
+    a.work(&["update", &task_ref, "--title", "Local"]);
+    b.work(&["update", &task_ref, "--title", "Incoming"]);
+    b.work(&["update", &other.0.to_string(), "--title", "Incoming other"]);
+    assert_eq!(b.receipt("export", &[])["written"], 2);
+    b.commit("Publish incoming planning");
+    a.merge_from(&b);
+    let (_, detail) = a.refusal("import", &[]);
+    let comparison = task_overlap(&detail);
+
+    // Keeping the incoming bytes still takes one explicit resolution commit.
+    a.git(&["commit", "--allow-empty", "-m", "Select incoming task text"]);
+    let manifest = write_task_resolution(&a, &comparison);
+    let mut options = vec!["--task-resolution", manifest.to_str().unwrap()];
+    a.work(&["claim", &task_ref]);
+    let (code, detail) = a.refusal("import", &options);
+    assert_eq!(code, "task_sync_import_conflict");
+    assert!(
+        detail.contains(&task_ref) && detail.contains("rolled back"),
+        "{detail}"
+    );
+    assert_eq!(a.title(task), "Local");
+    assert_eq!(a.title(other), "Other");
+    a.work(&[
+        "update",
+        &task_ref,
+        "--release",
+        "--reason",
+        "Resume task import",
+    ]);
+
+    options.push("--dry-run");
+    let retry = a.receipt("import", &options);
+    assert!(
+        retry["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task"] == task_ref && row["status"] == "applied" })
+    );
+    assert_eq!(a.title(task), "Local");
+
+    let mut successor = a.task_file(task);
+    successor["title"] = Value::from("Unselected successor");
+    fs::write(
+        a.folder().join("tasks").join(format!("{task_ref}.json")),
+        serde_json::to_vec(&successor).unwrap(),
+    )
+    .unwrap();
+    a.commit("Change the compared task again");
+    let (code, detail) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    assert_eq!(
+        task_overlap(&detail)["incoming"]["title"],
+        "Unselected successor"
+    );
+    assert_eq!(a.title(task), "Local");
+    assert_eq!(a.title(other), "Other");
+}
+
+#[test]
+fn task_sync_cli_resolution_reader_round_trips_large_escaped_operands() {
+    use engram::task_sync::folder_resolution::{TaskTextOverlap, TaskTextResolution};
+    use std::io::{BufWriter, Write};
+
+    let fixture = test_support::temp_home().unwrap();
+    let host = Host::new(fixture.path(), "a");
+    host.add_ref("Shared");
+    host.receipt("export", &[]);
+    host.commit("Record the compared folder");
+    let compared = host.head();
+    host.git(&["commit", "--allow-empty", "-m", "Select incoming task text"]);
+    let resolved = host.head();
+    let mut document = directory::read_folder(&host.folder())
+        .unwrap()
+        .tree
+        .tasks
+        .remove(0);
+    let text = "é\"\\\n".repeat(120_000);
+    document.outcome = format!("{text}Base");
+    assert!(serde_json::to_vec(&document).unwrap().len() < 1024 * 1024);
+    let mut overlaps = Vec::new();
+    for _ in 0..6 {
+        document.id = engram::WorkId(uuid::Uuid::new_v4());
+        let mut local = document.clone();
+        local.outcome = format!("{text}Local");
+        let mut incoming = document.clone();
+        incoming.outcome = format!("{text}Incoming");
+        overlaps.push(TaskTextOverlap {
+            task: document.id,
+            incoming_commit: compared.clone(),
+            base: Some(document.clone()),
+            local: Some(local),
+            incoming: Some(incoming),
+        });
+    }
+    let manifest = host.checkout().join("large-resolution.json");
+    {
+        let mut file = BufWriter::new(fs::File::create(&manifest).unwrap());
+        write!(file, "{{\"resolved_commit\":\"{resolved}\",\"overlaps\":").unwrap();
+        serde_json::to_writer(&mut file, &overlaps).unwrap();
+        file.write_all(b"}").unwrap();
+        file.flush().unwrap();
+    }
+    assert!(fs::metadata(&manifest).unwrap().len() > 16 * 1024 * 1024);
+    let read = TaskTextResolution::read(&manifest).unwrap();
+    assert_eq!(read.resolved_commit, resolved);
+    assert_eq!(read.overlaps.len(), overlaps.len());
+    // Report the first changed row without printing megabytes of task text.
+    assert_eq!(
+        read.overlaps
+            .iter()
+            .zip(&overlaps)
+            .position(|(row, expected)| row != expected),
+        None
+    );
+
+    document.outcome = "x".repeat(2 * 1024 * 1024);
+    let excess = TaskTextOverlap {
+        task: document.id,
+        incoming_commit: compared,
+        base: None,
+        local: Some(document),
+        incoming: None,
+    };
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "resolved_commit": resolved, "overlaps": [excess]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let error = TaskTextResolution::read(&manifest).unwrap_err();
+    assert!(
+        error.to_string().contains("operand exceeds 2 MiB"),
+        "{error:#}"
+    );
+
+    // Serde accepts the same document as a positional struct. Its compact
+    // size stays legal while padding pushes it over the wire limit.
+    let doc = read.overlaps[0].base.as_ref().unwrap();
+    let mut fields = serde_json::to_value(doc).unwrap();
+    fields["notes"] = serde_json::json!([]);
+    fields["activity"] = serde_json::json!({});
+    let positional = Value::Array(
+        [
+            "id",
+            "external_ref",
+            "title",
+            "outcome",
+            "acceptance",
+            "acceptance_bindings",
+            "evaluation_mode",
+            "kind",
+            "priority",
+            "labels",
+            "assigned_to",
+            "deferred_until",
+            "lifecycle",
+            "parent_id",
+            "child_requirement",
+            "prerequisites",
+            "blockers",
+            "superseded_by",
+            "disposal_reason",
+            "completion",
+            "notes",
+            "activity",
+        ]
+        .iter()
+        .map(|key| fields[*key].take())
+        .collect(),
+    );
+    let parsed: engram::task_sync::TaskDocument =
+        serde_json::from_value(positional.clone()).unwrap();
+    assert_eq!(&parsed, doc);
+    let bytes = serde_json::to_vec(&positional).unwrap();
+    {
+        let mut file = BufWriter::new(fs::File::create(&manifest).unwrap());
+        write!(file,
+            "{{\"resolved_commit\":\"{resolved}\",\"overlaps\":[{{\"task\":\"{}\",\"incoming_commit\":\"{}\",\"base\":null,\"local\":[",
+            doc.id.0, read.overlaps[0].incoming_commit,
+        ).unwrap();
+        file.write_all(&vec![b' '; 12 * 1024 * 1024]).unwrap();
+        file.write_all(&bytes[1..]).unwrap();
+        file.write_all(b",\"incoming\":null}]}").unwrap();
+        file.flush().unwrap();
+    }
+    let error = TaskTextResolution::read(&manifest).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("operand exceeds its encoded byte limit"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn task_sync_cli_resolves_with_the_discarded_export_and_replays_without_a_new_head() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+    });
+    let task = exported_id(&a, "Shared");
+    let task_ref = task.0.to_string();
+    let file = a.folder().join("tasks").join(format!("{task_ref}.json"));
+    a.work(&["update", &task_ref, "--title", "Local export"]);
+    assert_eq!(a.receipt("export", &[])["written"], 1);
+    let chosen = fs::read(&file).unwrap();
+    a.git(&["restore", "--worktree", "--", ".engram"]);
+
+    b.work(&["update", &task_ref, "--title", "Incoming"]);
+    assert_eq!(b.receipt("export", &[])["written"], 1);
+    b.commit("Publish incoming planning");
+    a.merge_from(&b);
+    let (code, detail) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&detail);
+    assert_eq!(comparison["base"]["title"], "Shared");
+    assert_eq!(comparison["local"]["title"], "Local export");
+    assert_eq!(comparison["incoming"]["title"], "Incoming");
+
+    let manifest = commit_task_resolution(&a, task, &chosen, &comparison);
+    let options = ["--task-resolution", manifest.to_str().unwrap()];
+    assert_eq!(a.receipt("import", &options)["route"], "incremental");
+    assert_eq!(a.title(task), "Local export");
+    let folder_head = || {
+        let project = ProjectId(PROJECT.into());
+        SqliteStore::open(project_database_path(&a.home, &project))
+            .unwrap()
+            .task_sync_folder_head(
+                &project,
+                &engram::task_sync::progress::ExportProfile {
+                    include_notes: false,
+                    origin_machine: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let admitted = folder_head();
+    let replay = a.receipt("import", &options);
+    assert_eq!(replay["route"], "unchanged");
+    assert_eq!(folder_head(), admitted);
+}
+
+#[test]
+fn task_sync_cli_selected_removal_keeps_a_discarded_first_export_owed() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+    });
+    a.add_ref("Local only");
+    assert_eq!(a.receipt("export", &[])["written"], 1);
+    let task = exported_id(&a, "Local only");
+    let path = format!(".engram/tasks/{}.json", task.0);
+    let mut incoming = a.task_file(task);
+    incoming["title"] = Value::from("Peer version");
+    fs::remove_file(a.data().join(&path)).unwrap();
+    a.git(&["restore", "--worktree", "--", ".engram"]);
+    fs::write(b.data().join(&path), serde_json::to_vec(&incoming).unwrap()).unwrap();
+    b.commit("Commit the peer version of a loose task file");
+    a.merge_from(&b);
+    let (code, detail) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&detail);
+    assert_eq!(comparison["base"], Value::Null);
+    assert_eq!(comparison["local"]["title"], "Local only");
+    assert_eq!(comparison["incoming"]["title"], "Peer version");
+
+    a.git(&["rm", "--", &path]);
+    a.commit("Select absence in the shared folder");
+    let manifest = write_task_resolution(&a, &comparison);
+    let (code, _) = a.refusal("import", &["--task-resolution", manifest.to_str().unwrap()]);
+    assert_eq!(code, "task_sync_import_conflict");
+    a.receipt("import", &[]);
+    assert_eq!(a.title(task), "Local only");
+    assert_eq!(a.receipt("export", &[])["written"], 1);
+    assert_eq!(a.task_file(task)["title"], "Local only");
+}
+
+#[test]
+fn task_sync_cli_rejects_a_resolution_merge_over_a_newer_held_peer_edit() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+    });
+    let task = exported_id(&a, "Shared");
+    let task_ref = task.0.to_string();
+    a.work(&["claim", &task_ref]);
+    b.work(&["update", &task_ref, "--title", "First incoming"]);
+    assert_eq!(b.receipt("export", &[])["written"], 1);
+    b.commit("Publish the first peer edit");
+    let compared = b.head();
+    a.merge_from(&b);
+    assert_eq!(a.sync("import", &[]).status.code(), Some(3));
+    a.work(&["update", &task_ref, "--title", "Local"]);
+    let output = a.sync("import", &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let held: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let comparison = task_overlap(held["tasks"][0]["detail"].as_str().unwrap());
+    assert_eq!(comparison["incoming_commit"], compared);
+
+    b.work(&["update", &task_ref, "--title", "Newer incoming"]);
+    assert_eq!(b.receipt("export", &[])["written"], 1);
+    b.commit("Publish a newer peer edit");
+    let newer = b.head();
+    a.merge_from(&b);
+    assert_eq!(a.sync("import", &[]).status.code(), Some(3));
+    a.work(&[
+        "update",
+        &task_ref,
+        "--release",
+        "--reason",
+        "Review held planning",
+    ]);
+
+    // Make a forward-only merge whose first parent was compared, but whose
+    // second parent carries the newer held edit. Reuse the older task tree.
+    let merged = data_worktree::git(
+        &a.data(),
+        &identity(&[
+            "commit-tree",
+            &format!("{compared}^{{tree}}"),
+            "-p",
+            &compared,
+            "-p",
+            &newer,
+            "-m",
+            "Select the older task tree",
+        ]),
+    );
+    let merged = std::str::from_utf8(&merged).unwrap().trim();
+    a.git(&["merge", "--ff-only", merged]);
+    let manifest = write_task_resolution(&a, &comparison);
+    let (_, detail) = a.refusal("import", &["--task-resolution", manifest.to_str().unwrap()]);
+    assert!(detail.contains("must have exactly one parent"), "{detail}");
+    assert_eq!(a.title(task), "Local");
+}
+
+#[test]
+fn task_sync_cli_compares_a_held_task_and_refuses_an_invalid_resolved_edge() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        a.add_ref("Shared");
+    });
+    let task = exported_id(&a, "Shared");
+    let task_ref = task.0.to_string();
+    a.work(&["claim", &task_ref]);
+    b.work(&["update", &task_ref, "--title", "Incoming"]);
+    assert_eq!(b.receipt("export", &[])["written"], 1);
+    b.commit("Publish task change");
+    a.merge_from(&b);
+    assert_eq!(a.sync("import", &[]).status.code(), Some(3));
+
+    a.work(&["update", &task_ref, "--title", "Local"]);
+    a.work(&[
+        "update",
+        &task_ref,
+        "--release",
+        "--reason",
+        "Compare task text",
+    ]);
+    let output = a.sync("import", &[]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &receipt["tasks"][0];
+    assert_eq!(row["reason"], "local_planning_changed");
+    let comparison = task_overlap(row["detail"].as_str().unwrap());
+    assert_eq!(comparison["task"], task_ref);
+    assert_eq!(comparison["base"]["title"], "Shared");
+    assert_eq!(comparison["local"]["title"], "Local");
+    assert_eq!(comparison["incoming"]["title"], "Incoming");
+
+    let mut final_text = a.task_file(task);
+    final_text["prerequisites"] = serde_json::json!([task_ref]);
+    let manifest = commit_task_resolution(
+        &a,
+        task,
+        &serde_json::to_vec(&final_text).unwrap(),
+        &comparison,
+    );
+    let (code, _) = a.refusal("import", &["--task-resolution", manifest.to_str().unwrap()]);
+    assert_eq!(code, "task_sync_invalid_graph");
+    assert_eq!(a.title(task), "Local");
+}
+
+#[test]
+fn task_sync_cli_resolves_an_incoming_removal_and_keeps_a_local_note_owed() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b, task) = noted_exchange(fixture.path());
+    let task_ref = task.0.to_string();
+    let path = format!(".engram/tasks/{task_ref}.json");
+    let base_text = fs::read(a.data().join(&path)).unwrap();
+    a.work(&["claim", &task_ref]);
+    a.work(&["note", "Local note still needs export"]);
+    a.work(&["update", &task_ref, "--title", "Locally edited"]);
+    a.work(&[
+        "update",
+        &task_ref,
+        "--release",
+        "--reason",
+        "Resolve task planning",
+    ]);
+
+    b.git(&["rm", "--", &path]);
+    b.commit("Remove incoming task");
+    a.merge_from(&b);
+    let (code, detail) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&detail);
+    assert_eq!(comparison["task"], task_ref);
+    assert!(
+        comparison
+            .as_object()
+            .unwrap()
+            .get("incoming")
+            .is_some_and(Value::is_null)
+    );
+    let manifest = commit_task_resolution(&a, task, &base_text, &comparison);
+
+    assert_eq!(
+        a.receipt("import", &["--task-resolution", manifest.to_str().unwrap()])["route"],
+        "incremental"
+    );
+    assert_eq!(a.title(task), "Shared");
+    assert_eq!(a.receipt("export", &NOTES_A)["written"], 1);
+    let exported = a.task_file(task);
+    assert!(
+        exported["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| { note["body"] == "Local note still needs export" }),
+        "{exported}"
+    );
+}
+
+#[test]
+fn task_sync_cli_compares_unpublished_notes_without_borrowing_the_peer_alias() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b, task) = noted_exchange(fixture.path());
+    let task_ref = task.0.to_string();
+    b.work(&["claim", &task_ref]);
+    b.work(&["note", "Native note from B"]);
+    b.work(&["update", &task_ref, "--title", "Title on B"]);
+    b.work(&[
+        "update",
+        &task_ref,
+        "--release",
+        "--reason",
+        "Resolve planning",
+    ]);
+    a.work(&["update", &task_ref, "--title", "Title on A"]);
+    assert_eq!(a.receipt("export", &NOTES_A)["written"], 1);
+    a.commit("Publish A's title");
+    b.merge_from(&a);
+
+    let (code, detail) = b.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&detail);
+    assert_eq!(comparison["local"]["title"], "Title on B");
+    assert!(comparison["local"]["notes"].is_null(), "{comparison}");
+    let chosen = serde_json::to_vec(&comparison["local"]).unwrap();
+    let manifest = commit_task_resolution(&b, task, &chosen, &comparison);
+    assert_eq!(
+        b.receipt("import", &["--task-resolution", manifest.to_str().unwrap()])["route"],
+        "incremental"
+    );
+
+    assert_eq!(b.receipt("export", &NOTES_B)["written"], 1);
+    let exported = b.task_file(task);
+    assert!(
+        exported["notes"].as_array().unwrap().iter().any(|note| {
+            note["body"] == "Native note from B" && note["origin_machine"] == "host-b"
+        }),
+        "{exported}"
+    );
+}
+
+#[test]
+fn task_sync_cli_reintroduced_retired_resolution_is_an_id_collision() {
+    let fixture = test_support::temp_home().unwrap();
+    let (publisher, receiver) = published_on_a(fixture.path(), |origin| {
+        origin.add_ref("Shared");
+    });
+    let task = exported_id(&receiver, "Shared");
+    let task_ref = task.0.to_string();
+    let path = format!(".engram/tasks/{task_ref}.json");
+    let original = fs::read(receiver.data().join(&path)).unwrap();
+    let mut store = SqliteStore::open(project_database_path(
+        &receiver.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    // Native creation starts a run on the publisher. The receiver imported only planning.
+    assert!(store.latest_work_run(task).unwrap().is_none());
+    let revision = store.get_work_item(task).unwrap().revision;
+    store
+        .revise_work(
+            &engram::ReviseWorkRequest {
+                work_id: task,
+                expected_revision: revision,
+                patch: engram::WorkRevisionPatch {
+                    title: Some("Local".into()),
+                    ..Default::default()
+                },
+                authority: engram::WorkPlanningAuthority::Project,
+                actor: fixture_author(),
+                idempotency_key: format!("retirement-fixture-{}", task.0),
+                updated_at: chrono::Utc::now(),
+            },
+            &engram::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    drop(store);
+    publisher.git(&["rm", "--", &path]);
+    publisher.commit("Remove the shared task");
+    receiver.merge_from(&publisher);
+    let (code, detail) = receiver.refusal("import", &[]);
+    assert_eq!(code, "task_sync_divergent_planning");
+    let comparison = task_overlap(&detail);
+    assert!(comparison["incoming"].is_null(), "{comparison}");
+    let files = sync_comparison_files(&receiver, &receiver.checkout().join("removal comparison"));
+    let name = format!("{task_ref}.json");
+    assert!(files.join("base").join(&name).is_file());
+    assert!(files.join("local").join(&name).is_file());
+    assert!(!files.join("incoming").join(&name).exists());
+    let manifest = files.join("resolution.json");
+    let generated: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(generated["overlaps"], serde_json::json!([comparison]));
+    receiver.git(&["commit", "--allow-empty", "-m", "Select the removal"]);
+    bind_resolution_file(&manifest, &receiver);
+    assert_eq!(
+        receiver.receipt("import", &["--task-resolution", manifest.to_str().unwrap()])["route"],
+        "incremental"
+    );
+
+    fs::create_dir_all(receiver.folder().join("tasks")).unwrap();
+    fs::write(receiver.data().join(&path), original).unwrap();
+    receiver.commit("Reintroduce the retired task file");
+    let output = receiver.sync("import", &[]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        receipt["tasks"].as_array().unwrap().iter().any(|row| {
+            row["task"] == task_ref && row["status"] == "refused" && row["reason"] == "id_collision"
+        }),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.to_string().contains("task_text_overlaps="),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn task_sync_cli_large_held_comparison_preserves_unrelated_import() {
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b, task) = noted_exchange(fixture.path());
+    let task_ref = task.0.to_string();
+    b.add_ref("First smaller overlap");
+    b.add_ref("Second smaller overlap");
+    b.receipt("export", &NOTES_B);
+    b.commit("Publish tasks for the combined comparison");
+    a.merge_from(&b);
+    a.receipt("import", &[]);
+    let first = exported_id(&b, "First smaller overlap");
+    let second = exported_id(&b, "Second smaller overlap");
+    for id in [task, first, second] {
+        let reference = id.0.to_string();
+        a.work(&["claim", &reference]);
+        b.work(&["update", &reference, "--title", "Incoming"]);
+    }
+    assert_eq!(b.receipt("export", &NOTES_B)["written"], 3);
+    b.commit("Publish the held edits");
+    a.merge_from(&b);
+    assert_eq!(a.sync("import", &[]).status.code(), Some(3));
+    let body = "sample ".repeat(8_250);
+    for (task, count) in [(task, 40), (first, 26), (second, 26)] {
+        a.work(&["update", &task.0.to_string(), "--title", "Local"]);
+        let mut store =
+            SqliteStore::open(project_database_path(&a.home, &ProjectId(PROJECT.into()))).unwrap();
+        let revision = store.get_work_item(task).unwrap().revision;
+        let claim = store.current_work_claim(task).unwrap().unwrap();
+        for index in 0..count {
+            store
+                .record_work_evidence(
+                    &engram::RecordWorkEvidenceRequest {
+                        work_id: task,
+                        run_id: claim.run_id,
+                        expected_work_revision: revision,
+                        holder: claim.holder.clone(),
+                        claim_id: claim.claim_id,
+                        claim_fence: claim.fence,
+                        summary: format!("Planning note {index} {body} end"),
+                        refs: Vec::new(),
+                        actor: fixture_author(),
+                        idempotency_key: format!("large-held-comparison-{}-{index}", task.0),
+                        recorded_at: chrono::Utc::now(),
+                    },
+                    &engram::DevelopmentNoopRedactor,
+                )
+                .unwrap();
+        }
+    }
+
+    b.add_ref("Unrelated");
+    let exported = b.receipt("export", &NOTES_B);
+    assert_eq!(exported["written"], 1);
+    let unrelated = exported_id(&b, "Unrelated");
+    b.commit("Publish unrelated planning");
+    a.merge_from(&b);
+    let output = a.sync("import", &[]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = receipt["tasks"].as_array().unwrap();
+    let held = rows.iter().find(|row| row["task"] == task_ref).unwrap();
+    assert_eq!(held["status"], "held");
+    let detail = held["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("operand exceeds 2 MiB") && detail.contains("set-aside"),
+        "{detail}"
+    );
+    assert_eq!(a.title(task), "Local");
+    let details: Vec<_> = [first, second]
+        .iter()
+        .map(|id| {
+            let row = rows
+                .iter()
+                .find(|row| row["task"] == id.0.to_string())
+                .unwrap();
+            assert_eq!(row["status"], "held");
+            row["detail"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        details
+            .iter()
+            .filter(|d| d.contains("task_text_overlaps="))
+            .count(),
+        1
+    );
+    assert_eq!(
+        details
+            .iter()
+            .filter(|d| d.contains("inline task comparisons exceed"))
+            .count(),
+        1
+    );
+    assert_eq!(a.title(unrelated), "Unrelated");
+}
+
 /// Publish `host`'s data branch to the shared remote, fast-forward only.
 fn push(host: &Host) {
     host.git(&["push", "origin", "HEAD:refs/heads/engram-data"]);
@@ -1300,6 +2162,7 @@ fn run_printed_set_aside(
     held: engram::WorkId,
     held_change: impl FnOnce(&Host) -> Vec<&'static str>,
     unpublished: impl FnOnce(&Host),
+    expected_paths: impl FnOnce(&[engram::WorkId]) -> Vec<String>,
     newcomer_parent: engram::WorkId,
 ) -> (engram::WorkId, Vec<engram::WorkId>) {
     a.work(&["claim", &held.0.to_string()]);
@@ -1333,16 +2196,26 @@ fn run_printed_set_aside(
         String::from_utf8_lossy(&imported.stderr)
     );
     let imported: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    let paths = expected_paths(&waiting);
+    assert_eq!(paths.len(), waiting.len());
+    let paths = waiting
+        .iter()
+        .map(|id| id.0.to_string())
+        .zip(paths)
+        .collect::<std::collections::BTreeMap<_, _>>();
     let still_held = imported["tasks"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|task| task["status"] == "held")
         .map(|task| {
-            (
-                task["task"].as_str().unwrap().to_owned(),
-                task["reason"].clone(),
-            )
+            let detail = task["detail"].as_str().unwrap();
+            let id = task["task"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("{} (unpublished task", paths[id])),
+                "{detail}"
+            );
+            (id.to_owned(), task["reason"].clone())
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(
@@ -1421,6 +2294,12 @@ fn task_sync_cli_the_printed_set_aside_works_beside_a_held_task() {
                 "Sibling, edited on A",
             ]);
         },
+        |_| {
+            vec![format!(
+                "{} --local parent--> {} <--local parent-- {}",
+                held.0, parent.0, sibling.0
+            )]
+        },
         parent,
     );
     assert_eq!(a.title(held), "Held, edited on B");
@@ -1460,6 +2339,12 @@ fn task_sync_cli_the_printed_set_aside_works_beside_a_dropped_prerequisite() {
                 &held.0.to_string(),
             ]);
         },
+        |_| {
+            vec![format!(
+                "{} <--baseline prerequisite-- {}",
+                held.0, dependent.0
+            )]
+        },
         dependent,
     );
     assert_eq!(a.title(held), "Held, edited on B");
@@ -1480,6 +2365,7 @@ fn task_sync_cli_the_printed_set_aside_works_beside_a_dropped_prerequisite() {
 /// under that addition, which this host's graph would otherwise lack.
 #[test]
 fn task_sync_cli_the_printed_set_aside_keeps_additions_under_a_held_task_together() {
+    const ADDITIONS: [&str; 2] = ["Child", "Grandchild"];
     let fixture = test_support::temp_home().unwrap();
     let (a, b) = published_on_a(fixture.path(), |a| {
         let parent = a.add_ref("Parent");
@@ -1496,15 +2382,17 @@ fn task_sync_cli_the_printed_set_aside_keeps_additions_under_a_held_task_togethe
         &b,
         held,
         |b| {
-            let output = work(
-                &b.home,
-                &b.marker,
-                &["add", "Child", "--under", &held.0.to_string(), "--json"],
-            );
-            let child: Value = serde_json::from_slice(&output.stdout).unwrap();
-            let child = child["work"]["short_ref"].as_str().unwrap();
-            b.work(&["add", "Grandchild", "--under", child]);
-            vec!["Child", "Grandchild"]
+            let mut under = held.0.to_string();
+            for title in ADDITIONS {
+                let output = work(
+                    &b.home,
+                    &b.marker,
+                    &["add", title, "--under", &under, "--json"],
+                );
+                let child: Value = serde_json::from_slice(&output.stdout).unwrap();
+                under = child["work"]["short_ref"].as_str().unwrap().to_owned();
+            }
+            ADDITIONS.to_vec()
         },
         |a| {
             a.work(&[
@@ -1514,11 +2402,93 @@ fn task_sync_cli_the_printed_set_aside_keeps_additions_under_a_held_task_togethe
                 "Sibling, edited on A",
             ]);
         },
+        |waiting| {
+            (0..waiting.len())
+                .map(|index| {
+                    let mut path = waiting[index].0.to_string();
+                    let next = waiting[..index]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .chain([held, parent, sibling]);
+                    for (edge, id) in next.take(8).enumerate() {
+                        let arrow = if edge < index + 1 {
+                            " --incoming parent--> "
+                        } else if id == parent {
+                            " --local parent--> "
+                        } else {
+                            " <--local parent-- "
+                        };
+                        path.push_str(arrow);
+                        path.push_str(&id.0.to_string());
+                    }
+                    if index + 3 > 8 {
+                        write!(path, " ... {}", sibling.0).unwrap();
+                    }
+                    path
+                })
+                .collect()
+        },
         parent,
     );
     let titles = added.iter().map(|id| a.title(*id)).collect::<Vec<_>>();
-    assert_eq!(titles, ["Child", "Grandchild"]);
+    assert_eq!(titles, ADDITIONS);
     assert_eq!(b.title(sibling), "Sibling, edited on A");
+}
+
+#[test]
+fn task_sync_cli_reports_the_blocking_task_at_the_end_of_a_long_prerequisite_route() {
+    const CHAIN: [&str; 10] = [
+        "Held",
+        "First",
+        "Second",
+        "Third",
+        "Fourth",
+        "Fifth",
+        "Sixth",
+        "Seventh",
+        "Eighth",
+        "Unpublished",
+    ];
+    let fixture = test_support::temp_home().unwrap();
+    let (a, b) = published_on_a(fixture.path(), |a| {
+        let mut previous = a.add_ref(CHAIN[0]);
+        for title in &CHAIN[1..] {
+            let task = a.add_ref(title);
+            a.work(&["update", &task, "--after", &previous]);
+            previous = task;
+        }
+    });
+    let ids = CHAIN.map(|title| exported_id(&a, title));
+    let held = ids[0];
+    let unpublished = ids[9];
+    run_printed_set_aside(
+        &a,
+        &b,
+        held,
+        |b| {
+            b.work(&["update", &held.0.to_string(), "--title", "Edited on B"]);
+            vec!["Edited on B"]
+        },
+        |a| {
+            a.work(&[
+                "update",
+                &unpublished.0.to_string(),
+                "--title",
+                "Edited on A",
+            ]);
+        },
+        |_| {
+            let mut route = held.0.to_string();
+            for id in &ids[1..=8] {
+                write!(route, " <--local prerequisite-- {}", id.0).unwrap();
+            }
+            write!(route, " ... {}", unpublished.0).unwrap();
+            vec![route]
+        },
+        unpublished,
+    );
+    assert_eq!(a.title(held), "Edited on B");
 }
 
 /// A task this host changed and has not exported is never held back with a
