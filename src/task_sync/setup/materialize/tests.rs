@@ -156,7 +156,8 @@ impl Fixture {
         .unwrap();
         let root = owned.path().join("repository");
         fs::create_dir(&root).unwrap();
-        git(&root, &["init", "--initial-branch=code"]);
+        git(&root, &["init", "--template=", "--initial-branch=code"]);
+        fs::create_dir_all(root.join(".git/info")).unwrap();
         git(&root, &["config", "core.autocrlf", "false"]);
         git(
             &root,
@@ -302,7 +303,7 @@ impl Fixture {
             },
         )
         .unwrap();
-        let documents = crate::task_sync::directory::read_documents(&candidate_directory).unwrap();
+        let documents = tree.documents().unwrap();
         let selection = MaterializeSelection {
             repository: root.clone(),
             setup_operation: setup.operation,
@@ -545,10 +546,24 @@ fn task_materialize_publishes_task_bytes_and_project_envelope_with_exact_repeat(
             [".gitignore", ".gitattributes"].map(|name| fs::read(fixture.code.join(name)).unwrap());
         let first = fixture.run();
         assert!(!first.repeated);
-        let completion: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.private().join("complete")).unwrap()).unwrap();
+        let completed = fs::read(fixture.private().join("complete")).unwrap();
+        let completion: serde_json::Value = serde_json::from_slice(&completed).unwrap();
         assert_eq!(completion["operation"], first.operation.to_string());
         fixture.assert_output();
+        let published = snapshot(&fixture.root.join(".engram"));
+        let second = fixture.run();
+        assert!(second.repeated);
+        assert_eq!(second.operation, first.operation);
+        assert_eq!(second.attribution, first.attribution);
+        assert_eq!(snapshot(&fixture.root.join(".engram")), published);
+        assert_eq!(
+            fs::read(fixture.private().join("complete")).unwrap(),
+            completed
+        );
+        assert_eq!(
+            fs::read(&fixture.store).unwrap(),
+            b"not SQLite; source changes independently"
+        );
         assert_eq!(fs::read(fixture.admin.join("index")).unwrap(), index);
         assert_eq!(fs::read(fixture.common.join("config")).unwrap(), config);
         assert_eq!(git(&fixture.root, &["rev-parse", "HEAD"]), head);
@@ -582,11 +597,5 @@ fn task_materialize_publishes_task_bytes_and_project_envelope_with_exact_repeat(
                 b"private preserved bytes"
             );
         }
-        let before = snapshot(fixture.owned.path());
-        let second = fixture.run();
-        assert!(second.repeated);
-        assert_eq!(second.operation, first.operation);
-        assert_eq!(second.attribution, first.attribution);
-        assert_eq!(snapshot(fixture.owned.path()), before);
     }
 }

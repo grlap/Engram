@@ -6,8 +6,7 @@ use super::*;
     reason = "one scenario proves snapshot determinism, identity, audit order, and feed isolation"
 )]
 fn consecutive_idle_saves_keep_body_cut_digest_and_order() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot/project with spaces".into());
     let root = create_root(&mut store, &project, "Snapshot root", "snapshot-root");
     store
@@ -131,8 +130,7 @@ fn consecutive_idle_saves_keep_body_cut_digest_and_order() {
 
 #[test]
 fn unkeyed_project_scope_memory_does_not_enter_the_keyed_snapshot_section() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-unkeyed-project-memory".into());
     create_root(&mut store, &project, "Snapshot root", "snapshot-root");
     store
@@ -179,8 +177,7 @@ fn unkeyed_project_scope_memory_does_not_enter_the_keyed_snapshot_section() {
 
 #[test]
 fn save_refuses_work_projection_that_disagrees_with_canonical_feed_history() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-work-integrity".into());
     let root = create_root(&mut store, &project, "Snapshot root", "snapshot-root");
     let projected_bytes: Vec<u8> = store
@@ -225,8 +222,7 @@ fn save_refuses_work_projection_that_disagrees_with_canonical_feed_history() {
 
 #[test]
 fn save_refuses_project_memory_state_position_drift() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-memory-state-integrity".into());
     store
         .remember_project_memory(
@@ -273,8 +269,7 @@ fn save_refuses_project_memory_state_position_drift() {
 
 #[test]
 fn save_refuses_project_memory_head_projection_drift() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-memory-head-integrity".into());
     store
         .remember_project_memory(

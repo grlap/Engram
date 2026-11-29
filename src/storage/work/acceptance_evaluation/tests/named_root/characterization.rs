@@ -283,8 +283,8 @@ fn evaluation(
 }
 
 /// The named root at `workspace-B`, generation 9, not yet sighted.
-fn unsighted_root(name: &str) -> (Fixture, WorkItem, WorkClaim, HostSession) {
-    let mut fixture = fixture(name);
+fn unsighted_root(name: &str) -> (Fixture<()>, WorkItem, WorkClaim, HostSession) {
+    let mut fixture = in_memory_fixture(name);
     let (work, claim) = (fixture.work.clone(), fixture.claim.clone());
     let store = &mut fixture.store;
     enable(
@@ -406,7 +406,7 @@ fn apply(
     }
 }
 
-fn start(start: Start, name: &str) -> (Fixture, WorkItem, WorkClaim, HostSession) {
+fn start(start: Start, name: &str) -> (Fixture<()>, WorkItem, WorkClaim, HostSession) {
     match start {
         Start::Sighted => sighted_root(name),
         Start::Unsighted => unsighted_root(name),

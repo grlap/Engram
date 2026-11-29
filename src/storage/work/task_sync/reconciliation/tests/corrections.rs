@@ -804,8 +804,7 @@ fn abandon_zero_run_hold(
 fn reconciliation_legacy_folder_heads_track_edits_and_removed_membership_without_native_adoption() {
     use crate::storage::TaskSyncFolderApply;
     use crate::task_sync::{progress::ExportProfile, reconciliation::ImportedBaseline};
-    let home = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(home.path().join("work.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let mut tree = candidate();
     let mut task = tree
         .tasks
@@ -1188,8 +1187,7 @@ pub(super) fn assert_receipt_delta(store: &SqliteStore, id: &ObjectId, event: &E
 
 #[test]
 fn reconciliation_keyed_head_read_does_not_scan_unselected_baselines_or_exchange_history() {
-    let home = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(home.path().join("work.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let tree = candidate();
     let profile = crate::task_sync::progress::ExportProfile {
         include_notes: tree.project.notes_included,

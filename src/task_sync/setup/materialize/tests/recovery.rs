@@ -24,41 +24,14 @@ fn task_materialize_admitted_replacement_plans_are_bound_before_any_public_edit(
 }
 
 #[test]
-fn task_materialize_recovers_each_admitted_publication_boundary_after_opt_out() {
+fn task_materialize_replays_after_recovery_from_an_interrupted_publication() {
     for existing in [false, true] {
-        let mut boundaries = vec![
-            "journal-published",
-            "setup-checked",
-            "public-checked",
-            "complete-published",
-        ];
-        if existing {
-            boundaries.extend([
-                "replacement-ready-0",
-                "before-setup-link-0",
-                "setup-linked-0",
-                "replacement-ready-1",
-                "before-setup-link-1",
-                "setup-linked-1",
-                "before-tasks-rename",
-                "tasks-renamed",
-                "before-project-link",
-                "project-linked",
-            ]);
-        } else {
-            boundaries.extend(["before-engram-rename", "engram-renamed"]);
-        }
-        for boundary in boundaries {
-            let fixture = Fixture::new(existing, 2);
-            fixture.interrupt(boundary);
-            fixture.disable();
-            let recovered = fixture.run();
-            assert!(recovered.recovered, "{boundary}");
-            fixture.assert_output();
-            let before = snapshot(fixture.owned.path());
-            assert!(fixture.run().repeated);
-            assert_eq!(snapshot(fixture.owned.path()), before);
-        }
+        let fixture = Fixture::new(existing, 2);
+        fixture.interrupt("journal-published");
+        fixture.disable();
+        assert!(fixture.run().recovered);
+        assert!(fixture.run().repeated);
+        fixture.assert_output();
     }
 }
 

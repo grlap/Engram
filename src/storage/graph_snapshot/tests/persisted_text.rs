@@ -228,9 +228,8 @@ fn hostile_text_the_store_admits_round_trips_byte_exact_and_renders_escaped() {
 // the operator who saves or loads never applies to recorded history.
 #[test]
 fn a_historical_actor_the_write_path_admits_round_trips_unchanged() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-historical-actor".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source");
+    let mut source = SqliteStore::open_in_memory().expect("source");
     let mut author = actor("historical-session");
     author.actor_id = " agent \u{1b}[31mred".into();
     author.actor_kind = String::new();
@@ -261,8 +260,7 @@ fn a_historical_actor_the_write_path_admits_round_trips_unchanged() {
     });
     assert!(carried, "the saved history keeps the actor byte exact");
 
-    let mut destination =
-        SqliteStore::open(directory.path().join("destination.db")).expect("destination");
+    let mut destination = SqliteStore::open_in_memory().expect("destination");
     destination
         .load_work_graph_snapshot(
             &project,
@@ -297,9 +295,8 @@ fn a_historical_actor_the_write_path_admits_round_trips_unchanged() {
 // so a dry run refuses exactly what the real load would, before any write.
 #[test]
 fn a_memory_actor_the_store_could_not_hold_is_refused_by_dry_run_and_load() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-memory-actor".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source");
+    let mut source = SqliteStore::open_in_memory().expect("source");
     insert_classified_project_memory(
         &mut source,
         &project,
@@ -339,8 +336,7 @@ fn a_memory_actor_the_store_could_not_hold_is_refused_by_dry_run_and_load() {
         )
         .expect("save")
         .document;
-    let mut destination =
-        SqliteStore::open(directory.path().join("destination.db")).expect("destination");
+    let mut destination = SqliteStore::open_in_memory().expect("destination");
     let before = crate::storage::test_database_shape_snapshot(&destination.connection);
     // A blank actor kind and a blank reason both pass the work-history actor
     // rule; neither is an attribution a project-memory record can hold.

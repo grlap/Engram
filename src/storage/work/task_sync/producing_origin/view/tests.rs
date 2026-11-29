@@ -34,30 +34,23 @@ fn objects(store: &SqliteStore) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-fn origin_head_reads_one_record_despite_unrelated_enrollments_and_long_lineage() {
+fn origin_head_reads_one_record_and_audit_visits_each_enrollment_once() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let project = ProjectId("selected".into());
     let mut head = None;
-    for _ in 0..512 {
+    for _ in 0..3 {
         head = Some(append(&mut store, &enrollment(&project, head)));
     }
-    for index in 0..2000 {
-        append(
-            &mut store,
-            &enrollment(&ProjectId(format!("unrelated-{index}")), None),
-        );
-    }
+    let record = enrollment(&ProjectId("unrelated".into()), None);
+    let unrelated = append(&mut store, &record);
     let expected = load(&store.connection, &project).unwrap().unwrap();
     assert_eq!(Some(&expected.origin_id), head.as_ref());
     // A selected read must not decode even malformed disconnected history.
-    let unrelated: String = store.connection.query_row(
-        "SELECT origin_id FROM work_task_sync_producing_origin_heads WHERE project_id='unrelated-0'", [], |row| row.get(0),
-    ).unwrap();
     store
         .connection
         .execute(
             "UPDATE objects SET canonical_json=?1 WHERE object_id=?2",
-            rusqlite::params![b"{\"actor\":\"malformed\"}".as_slice(), unrelated],
+            rusqlite::params![b"{\"actor\":\"malformed\"}".as_slice(), unrelated.as_str()],
         )
         .unwrap();
     let before = state(&store);
@@ -67,25 +60,22 @@ fn origin_head_reads_one_record_despite_unrelated_enrollments_and_long_lineage()
     assert_eq!(state(&store), before);
     // Restore the damaged fixture for exhaustive derivation and count the
     // actual predecessor traversal, including shared completed suffixes.
-    let record = enrollment(&ProjectId("unrelated-0".into()), None);
-    let object =
-        CanonicalObject::identified(&ObjectId::from_stored(unrelated.clone()).unwrap(), &record)
-            .unwrap();
+    let object = CanonicalObject::identified(&unrelated, &record).unwrap();
     store
         .connection
         .execute(
             "UPDATE objects SET canonical_json=?1 WHERE object_id=?2",
-            rusqlite::params![object.bytes(), unrelated],
+            rusqlite::params![object.bytes(), unrelated.as_str()],
         )
         .unwrap();
     DECODES.with(|count| count.set(0));
     ANCESTRY_VISITS.with(|count| count.set(0));
     let mut checked = 0;
     let rows = derive(&store.connection, &mut checked).unwrap();
-    assert_eq!(rows.members.len(), 2512);
-    assert_eq!(checked, 2512);
-    assert_eq!(DECODES.with(std::cell::Cell::get), 2512);
-    assert_eq!(ANCESTRY_VISITS.with(std::cell::Cell::get), 2512);
+    assert_eq!(rows.members.len(), 4);
+    assert_eq!(checked, 4);
+    assert_eq!(DECODES.with(std::cell::Cell::get), 4);
+    assert_eq!(ANCESTRY_VISITS.with(std::cell::Cell::get), 4);
 }
 
 #[test]

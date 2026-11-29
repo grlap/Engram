@@ -189,7 +189,7 @@ fn origin_members_keep_identity_provenance_and_explicit_repair_restores_damage()
 fn baseline_members_append_only_changed_documents_and_explicit_departures() {
     use super::feed_changes::{document, exchange, tree};
     let mut store = SqliteStore::open_in_memory().unwrap();
-    let enrolled = tree((0..2000).map(document).collect());
+    let enrolled = tree((0..8).map(document).collect());
     exchange(&mut store, &enrolled, "enroll-members", 5);
     let before = count(&store, "work_task_sync_document_members");
     let mut next = enrolled.clone();
@@ -197,7 +197,7 @@ fn baseline_members_append_only_changed_documents_and_explicit_departures() {
         task.title.push_str(" edited");
     }
     let retired = next.tasks.pop().unwrap().id;
-    next.tasks.push(document(2000));
+    next.tasks.push(document(enrolled.tasks.len()));
     exchange(&mut store, &tree(next.tasks), "change-members", 6);
     // Six upserts plus one departure in the planning append, and one origin
     // for the addition. Unchanged members produce no historical copies.

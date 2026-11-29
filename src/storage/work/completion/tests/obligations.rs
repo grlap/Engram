@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn completion_records_an_untested_source_change_as_a_sealed_waiver() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = store
         .create_work(
             &root_request("project-untested-change", "create-untested-work", 1),
@@ -94,8 +93,7 @@ fn completion_records_an_untested_source_change_as_a_sealed_waiver() {
 
 #[test]
 fn a_recovery_answer_never_names_the_untested_waivers_it_rolls_back() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = store
         .create_work(
             &root_request("project-untested-recovery", "create-untested-recovery", 1),

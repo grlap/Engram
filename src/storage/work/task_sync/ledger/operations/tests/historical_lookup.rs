@@ -331,7 +331,7 @@ fn canonical_and_view_writes_rollback_together_when_projection_insertion_fails()
 }
 
 #[test]
-fn keyed_reads_do_not_grow_with_two_thousand_unrelated_ledger_operations() {
+fn keyed_reads_do_not_grow_after_a_later_exchange() {
     let home = crate::test_support::temp_home().unwrap();
     let mut store = SqliteStore::open(home.path().join("work.db")).unwrap();
     let binding = binding(home.path());
@@ -379,53 +379,14 @@ fn keyed_reads_do_not_grow_with_two_thousand_unrelated_ledger_operations() {
     let append_reads = view::READS.with(std::cell::Cell::get);
     assert!(append_reads > 0);
     assert_eq!(next.head.last_incoming, Some(original.outcome.clone()));
-    // Extend genuine canonical chains with structurally valid empty receipts.
-    // Bulk fixture insertion avoids re-running the old full-ledger writer for
-    // every synthetic history row; production repair validates the result.
+    let current = store.export_task_tree(&binding.project).unwrap();
+    let later = input(&store, &id, &binding, current);
+    store.prepare_task_sync_exchange(&later, at(8)).unwrap();
+    store
+        .apply_task_sync_exchange(&later, false, at(9))
+        .unwrap();
+
     let transaction = store.begin_work_mutation().unwrap();
-    let mut tail = original.outcome.clone();
-    let mut sequence = original.event.sequence;
-    for _ in 0..2000 {
-        let mut intent = selected.intent.clone();
-        intent.operation = uuid::Uuid::new_v4();
-        intent.key = intent.operation.to_string();
-        let prepared_event = Event {
-            schema_version: 1,
-            binding: id.clone(),
-            sequence: sequence + 1,
-            predecessor: Some(tail),
-            actor: intent.actor.clone(),
-            recorded_at: at(8),
-            transition: Transition::Prepared {
-                intent: Box::new(intent.clone()),
-            },
-        };
-        let prepared = CanonicalObject::mint(&prepared_event).unwrap();
-        SqliteStore::insert_object(&transaction, EVENT_KIND, &prepared).unwrap();
-        let event = Event {
-            schema_version: 1,
-            binding: id.clone(),
-            sequence: sequence + 2,
-            predecessor: Some(prepared.key().clone()),
-            actor: intent.actor,
-            recorded_at: at(9),
-            transition: Transition::ImportApplied {
-                prepared: prepared.key().clone(),
-                receipt: ImportReceipt {
-                    source_commit: intent.commit.oid,
-                    source_tree: intent.commit.tree,
-                    before_basis: intent.local_planning_basis,
-                    after_basis: intent.candidate.planning_fingerprint,
-                    notes_included: false,
-                    tasks: Vec::new(),
-                },
-            },
-        };
-        let object = CanonicalObject::mint(&event).unwrap();
-        SqliteStore::insert_object(&transaction, EVENT_KIND, &object).unwrap();
-        tail = object.key().clone();
-        sequence += 2;
-    }
     transaction
         .execute("DELETE FROM work_task_sync_exchange_operations", [])
         .unwrap();

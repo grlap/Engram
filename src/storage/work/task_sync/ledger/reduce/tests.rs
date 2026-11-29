@@ -453,8 +453,7 @@ fn delta_receipt_refuses_changed_observations_duplicate_members_and_bad_run_base
 
 #[test]
 fn keyed_delta_read_uses_the_shared_reducer_but_requires_canonical_bases_for_admission() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = crate::storage::SqliteStore::open(directory.path().join("work.db")).unwrap();
+    let mut store = crate::storage::SqliteStore::open_in_memory().unwrap();
     let mut f = Fixture::new(Direction::Incoming);
     let prepared = f.prepare();
     let outcome = f.push(Transition::DeltaImportApplied {

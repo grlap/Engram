@@ -695,8 +695,7 @@ fn detach_keeps_a_pinned_check_owed_by_the_successor() {
         AcceptanceBinding, VerificationKind, VerificationRequirement, VerificationResult,
         WorkObligationState,
     };
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let root = store
         .create_work(
             &root_request("detach-pinned", "root", 0),
@@ -849,8 +848,7 @@ fn detach_keeps_a_bound_criterion_owed_by_the_successor() {
         AcceptanceBinding, FeedId, VerificationKind, VerificationRequirement, VerificationResult,
         WorkObligationState,
     };
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let root = store
         .create_work(
             &root_request("detach-bound", "root", 0),

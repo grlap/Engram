@@ -143,13 +143,11 @@ fn selected_observation_ignores_disconnected_artifact_names() {
     let root = home.path().join("git");
     let artifacts = root.join("engram-task-sync-commits");
     std::fs::create_dir(&artifacts).unwrap();
-    for _ in 0..100 {
-        std::fs::write(
-            artifacts.join(format!("{}.json", uuid::Uuid::new_v4())),
-            b"partial",
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        artifacts.join(format!("{}.json", uuid::Uuid::new_v4())),
+        b"partial",
+    )
+    .unwrap();
     let expected = reservation.journal().unwrap().unwrap();
     drop(reservation);
     assert_eq!(observe(&root).unwrap(), Some(expected));

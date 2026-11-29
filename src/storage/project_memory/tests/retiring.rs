@@ -177,8 +177,7 @@ pub(in crate::storage::project_memory) fn insert_raw_version(
 
 #[test]
 fn an_explicit_clear_is_recorded_and_needs_a_revise_and_a_current_target() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let key = "cleared-note";
 
     let refused = remember(
@@ -249,8 +248,7 @@ fn an_explicit_clear_is_recorded_and_needs_a_revise_and_a_current_target() {
 
 #[test]
 fn a_target_dropped_without_a_clear_is_disclosed_until_restored() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let key = "dropped-note";
     remember(
         &mut store,
@@ -313,8 +311,7 @@ fn a_target_dropped_without_a_clear_is_disclosed_until_restored() {
 /// nothing left to remove.
 #[test]
 fn a_clear_acknowledges_a_dropped_target() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let key = "acknowledged-note";
     remember(
         &mut store,
@@ -379,8 +376,7 @@ fn a_clear_acknowledges_a_dropped_target() {
 
 #[test]
 fn the_retiring_target_takes_part_in_replay_equality() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let key = "replayed-note";
     remember(
         &mut store,
@@ -416,8 +412,7 @@ fn the_retiring_target_takes_part_in_replay_equality() {
 /// item, whose read adds the forget-candidate reminder and command.
 #[test]
 fn admission_judges_a_local_target_in_its_completed_read_form() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let work = create_item(&mut store, PROJECT, "Retiring fix");
     let seen = std::cell::RefCell::new(Vec::new());
     let key = "admitted-note";
@@ -492,8 +487,7 @@ fn a_clear_marker_must_follow_a_targeted_version() {
 /// it before the target is resolved or anything is written.
 #[test]
 fn the_redactor_inspects_retiring_target_text() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let redactor = MatchingRedactor("secret-shaped-text");
     for target in [
         ProjectMemoryRetiringTargetInput::External {
@@ -528,8 +522,7 @@ fn the_redactor_inspects_retiring_target_text() {
 /// failing later reads.
 #[test]
 fn doctor_reports_a_local_target_that_names_no_item_of_its_project() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let item = create_item(&mut store, PROJECT, "Retiring fix");
     let foreign = create_item(&mut store, "another-project", "Foreign fix");
     let local = |work_id, work_ref: &str| {
@@ -581,8 +574,7 @@ fn doctor_reports_a_local_target_that_names_no_item_of_its_project() {
 /// never candidates, and more than the listed bound keeps its exact total.
 #[test]
 fn candidates_are_the_current_active_heads_of_this_project_only() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let item = create_item(&mut store, PROJECT, "Retiring fix");
     let other = create_item(&mut store, PROJECT, "Other fix");
     let local = |work: &crate::WorkItem| {
@@ -717,8 +709,7 @@ fn a_full_store_import_refuses_a_local_target_that_names_no_item() {
 /// fails the shape check that doctor and snapshot load apply.
 #[test]
 fn external_target_text_is_limited_to_shell_safe_characters() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("store.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     for (project, reference) in [
         ("Other Tracker", "bug-12"),
         ("other-tracker", "bug 12"),

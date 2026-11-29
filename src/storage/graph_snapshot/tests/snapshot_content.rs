@@ -5,10 +5,8 @@ use super::*;
 // evaluator may accept the task.
 #[test]
 fn snapshot_carries_the_pinned_evaluation_mode() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-evaluation-mode".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("pinned-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let pinned = source
         .create_work(
             &CreateWorkRequest {
@@ -95,10 +93,8 @@ fn snapshot_carries_the_pinned_evaluation_mode() {
 // repeated criterion is refused.
 #[test]
 fn snapshot_keeps_the_typed_order_of_acceptance() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-typed-acceptance".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("typed-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let mut create = |acceptance: &[&str], key: &str| {
         let mut request = CreateWorkRequest {
             acceptance: acceptance.iter().map(|text| (*text).to_owned()).collect(),
@@ -269,10 +265,8 @@ fn initial_note_order_survives_snapshot_recreation() {
 fn load_uses_body_semantics_and_exact_typed_source_bytes() {
     type SourceMutation = (&'static str, fn(&mut serde_json::Value));
 
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-source-validation".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("source-validation.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let (imported, original_source) = create_imported_root(&mut source, &project);
     let saved = source
         .save_work_graph_snapshot(
@@ -296,8 +290,7 @@ fn load_uses_body_semantics_and_exact_typed_source_bytes() {
 
     let mut manifest_retimestamped = saved.document.clone();
     manifest_retimestamped.manifest.exported_at = at(0);
-    let mut destination =
-        SqliteStore::open(directory.path().join("manifest-time.db")).expect("destination store");
+    let mut destination = SqliteStore::open_in_memory().expect("destination store");
     destination
         .load_work_graph_snapshot(
             &project,
@@ -343,17 +336,19 @@ fn load_uses_body_semantics_and_exact_typed_source_bytes() {
             Some(&stored_id)
         );
         rebind_snapshot_body(&mut document);
-        let mut destination =
-            SqliteStore::open(directory.path().join(format!("{name}.db"))).expect("destination");
-        assert!(matches!(
-            destination.load_work_graph_snapshot(
-                &project,
-                &actor("load-session"),
-                &snapshot_bytes(&document),
-                false,
-                at(4), &DevelopmentNoopRedactor,),
-            Err(StoreError::InvalidGraphSnapshot(message))
-                if message.contains("exactly preserved")
-        ));
+        let mut destination = SqliteStore::open_in_memory().expect("destination");
+        assert!(
+            matches!(
+                destination.load_work_graph_snapshot(
+                    &project,
+                    &actor("load-session"),
+                    &snapshot_bytes(&document),
+                    false,
+                    at(4), &DevelopmentNoopRedactor,),
+                Err(StoreError::InvalidGraphSnapshot(message))
+                    if message.contains("exactly preserved")
+            ),
+            "{name}"
+        );
     }
 }

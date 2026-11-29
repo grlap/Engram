@@ -217,6 +217,10 @@ fn task_materialize_process_exit_recovers_every_publication_phase_from_retained_
                 serde_json::from_slice(&fs::read(fixture.private().join("complete")).unwrap())
                     .unwrap();
             assert_eq!(completion["operation"], response["receipt"]["operation"]);
+            assert_eq!(
+                response["receipt"]["recovered"], true,
+                "{existing}/{boundary}"
+            );
             fixture.assert_output();
         }
     }

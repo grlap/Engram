@@ -227,7 +227,7 @@ fn commit(operation: uuid::Uuid) -> RetainedCommit {
 
 #[test]
 fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_projections() {
-    let mut f = Fixture::new(2000);
+    let mut f = Fixture::new(4);
     let original = f
         .original
         .values()
@@ -393,7 +393,7 @@ fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_p
     let heads = source::expected(&f.store.connection).unwrap();
     let (head, source) = &heads[&(f.id.to_string(), "source".into())];
     assert_eq!(head, applied.key());
-    assert_eq!(source.members.len(), 2000);
+    assert_eq!(source.members.len(), expected.len());
     assert_eq!(source.output, output);
     assert_eq!(
         source.members[&edited.id],

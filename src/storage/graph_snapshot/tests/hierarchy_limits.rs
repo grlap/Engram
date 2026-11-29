@@ -206,9 +206,7 @@ struct Shape {
     reason = "one scenario compares every shape against the same bound"
 )]
 fn restore_validation_visits_each_item_once_whatever_the_root_count() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut source =
-        SqliteStore::open(directory.path().join("shapes-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let shapes = [
         Shape {
             name: "wide-forest",
@@ -303,10 +301,8 @@ fn restore_validation_visits_each_item_once_whatever_the_root_count() {
 // still visiting them, and leaves no partial state behind a refusal.
 #[test]
 fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-open-limit".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("limit-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(&mut source, &project, "Full root", "full-root");
     let closed = open_children(&mut source, &root, 16, "closed", 2);
     for child in &closed {
@@ -378,10 +374,8 @@ fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() 
 // count runs.
 #[test]
 fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-defect-order".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("order-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(&mut source, &project, "Ordered root", "ordered-root");
     let other = create_root(&mut source, &project, "Other root", "other-root");
     let live = open_children(&mut source, &root, OPEN_LIMIT, "ordered", 2);
@@ -448,10 +442,8 @@ fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
 // visits nothing.
 #[test]
 fn an_empty_graph_restores_without_a_hierarchy_visit() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-empty-graph".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("empty-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let document = save(&mut source, &project, 2);
     assert_eq!(document.body.items.len(), 0);
     let (result, visits, _destination) = load_counting_visits(&project, &document);

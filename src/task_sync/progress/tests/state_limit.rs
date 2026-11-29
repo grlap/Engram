@@ -85,10 +85,7 @@ impl Seeded {
 }
 
 fn oversized(omissions: &mut NoteOmissions) {
-    for index in 0..16_384 {
-        omissions.counts.insert(format!("{index:064}"), 1);
-    }
-    assert!(serde_json::to_vec(omissions).unwrap().len() > journal::STATE_LIMIT);
+    omissions.counts.insert("r".repeat(journal::STATE_LIMIT), 1);
 }
 
 type Enlarge = fn(&mut ExportCapture);

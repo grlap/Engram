@@ -16,8 +16,7 @@ mod snapshots;
 
 #[test]
 fn reconciliation_scope_lookups_use_the_shared_index() {
-    let home = crate::test_support::temp_home().unwrap();
-    let store = SqliteStore::open(home.path().join("work.db")).unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
     // Discover the index from its live definition, rather than pinning a query
     // plan or a separate hand-maintained identity for the schema object.
     let index: String = store.connection.query_row(

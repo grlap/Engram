@@ -54,9 +54,8 @@ fn snapshot_memory_history_import_decodes_linearly() {
 
 #[test]
 fn snapshot_retains_live_memory_revisions_but_never_carries_retired_bodies() {
-    let directory = crate::test_support::temp_home().unwrap();
     let project = ProjectId("revision-snapshot".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).unwrap();
+    let mut source = SqliteStore::open_in_memory().unwrap();
     let retiring_work = create_root(&mut source, &project, "Retiring fix", "retiring-fix");
     let bodies = [
         "first attributed belief",
@@ -133,7 +132,7 @@ fn snapshot_retains_live_memory_revisions_but_never_carries_retired_bodies() {
             ..
         }
     ));
-    let mut destination = SqliteStore::open(directory.path().join("destination.db")).unwrap();
+    let mut destination = SqliteStore::open_in_memory().unwrap();
     destination
         .load_work_graph_snapshot(
             &project,
@@ -178,7 +177,7 @@ fn snapshot_retains_live_memory_revisions_but_never_carries_retired_bodies() {
     assert_eq!(resaved.document.body.memories, saved.document.body.memories);
     let observed = destination.verify_all().unwrap().invalid_objects;
     assert!(observed.is_empty(), "{observed:?}");
-    let mut corrupt_store = SqliteStore::open(directory.path().join("corrupt.db")).unwrap();
+    let mut corrupt_store = SqliteStore::open_in_memory().unwrap();
     let before = crate::storage::test_database_shape_snapshot(&corrupt_store.connection);
     for mutate in 0..6 {
         let mut document = saved.document.clone();
@@ -253,7 +252,7 @@ fn snapshot_retains_live_memory_revisions_but_never_carries_retired_bodies() {
     for body in bodies {
         assert!(!text.contains(body));
     }
-    let mut retired = SqliteStore::open(directory.path().join("retired.db")).unwrap();
+    let mut retired = SqliteStore::open_in_memory().unwrap();
     retired
         .load_work_graph_snapshot(
             &project,

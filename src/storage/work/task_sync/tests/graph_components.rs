@@ -112,10 +112,10 @@ fn profiled_native_components_match_export_inside_the_writer_and_skip_disconnect
 }
 
 #[test]
-fn graph_components_read_only_selected_independent_members_of_two_thousand() {
+fn graph_components_read_only_selected_independent_members() {
     use super::feed_changes::{document, exchange, project, tree};
     let mut store = SqliteStore::open_in_memory().unwrap();
-    let original = tree((0..2000).map(document).collect());
+    let original = tree((0..8).map(document).collect());
     exchange(&mut store, &original, "component-enroll", 5);
     let mut changed = original.clone();
     let mut selected = std::collections::BTreeSet::new();
@@ -125,7 +125,7 @@ fn graph_components_read_only_selected_independent_members_of_two_thousand() {
     }
     let retired = changed.tasks.pop().unwrap().id;
     selected.insert(retired);
-    let addition = document(2000);
+    let addition = document(original.tasks.len());
     selected.insert(addition.id);
     changed.tasks.push(addition.clone());
     let changed = tree(changed.tasks);

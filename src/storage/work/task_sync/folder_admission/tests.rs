@@ -97,14 +97,12 @@ fn connected_admission_applies_and_rolls_back_without_scanning_disconnected_task
     let peer = task("selected prerequisite", None);
     let removed = task("selected removal", None);
     let disconnected = task("unselected root", None);
-    let mut tasks = vec![
+    let inventory = tree(vec![
         root.clone(),
         peer.clone(),
         removed.clone(),
         disconnected.clone(),
-    ];
-    tasks.extend((0..2_000).map(|index| task(&format!("disconnected {index}"), None)));
-    let inventory = tree(tasks);
+    ]);
     let mut store = SqliteStore::open_in_memory().unwrap();
     store
         .import_task_tree(

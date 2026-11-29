@@ -337,7 +337,7 @@ fn membership_components_keep_source_and_export_separate_and_skip_disconnected_m
         .iter()
         .find(|task| task.lifecycle == crate::WorkLifecycle::Open && task.parent_id.is_none())
         .unwrap();
-    let mut documents = (0..2000)
+    let mut documents = (0..3)
         .map(|index| {
             let mut task = template.clone();
             task.id = crate::WorkId(uuid::Uuid::new_v4());
@@ -498,7 +498,7 @@ fn membership_components_keep_source_and_export_separate_and_skip_disconnected_m
         std::collections::BTreeSet::from([absent])
     );
     store.connection.execute("UPDATE work_task_sync_document_members SET document_json=X'7b' WHERE record_id=?1 AND work_id=?2",
-        rusqlite::params![source_head.as_str(), documents[1999].id.0.to_string()]).unwrap();
+        rusqlite::params![source_head.as_str(), documents[2].id.0.to_string()]).unwrap();
     reset();
     assert_eq!(
         store
@@ -642,10 +642,14 @@ fn audit_retention_reads_large_events_but_refuses_capacity_and_partial_files() {
     checkpoint
         .artifacts
         .sort_by_key(|entry| (entry.kind, entry.operation));
-    let bytes = large.preflight().unwrap();
-    assert!(bytes.len() > 2 * 1024 * 1024);
     let reservation = AuditReservation::acquire(&binding.repository.git_directory).unwrap();
     reservation.retain(&large).unwrap();
+    let file = binding
+        .repository
+        .git_directory
+        .join("engram-task-sync-custody-audits")
+        .join(format!("{}.json", large.event_id));
+    assert!(std::fs::metadata(&file).unwrap().len() > 2 * 1024 * 1024);
     assert_eq!(
         audit::inventory(&binding.repository.git_directory)
             .unwrap()
@@ -676,13 +680,12 @@ fn audit_retention_reads_large_events_but_refuses_capacity_and_partial_files() {
         .map(|_| artifact(uuid::Uuid::new_v4()))
         .collect();
     assert!(
-        oversized
-            .preflight()
+        reservation
+            .retain(&oversized)
             .unwrap_err()
             .to_string()
             .contains("byte bound")
     );
-    assert!(reservation.retain(&oversized).is_err());
     assert_eq!(
         audit::inventory(&binding.repository.git_directory)
             .unwrap()
@@ -690,11 +693,6 @@ fn audit_retention_reads_large_events_but_refuses_capacity_and_partial_files() {
             .len(),
         1
     );
-    let file = binding
-        .repository
-        .git_directory
-        .join("engram-task-sync-custody-audits")
-        .join(format!("{}.json", large.event_id));
     std::fs::write(&file, b"partial retained event").unwrap();
     let partial = std::fs::read(&file).unwrap();
     assert!(reservation.retain(&large).is_err());

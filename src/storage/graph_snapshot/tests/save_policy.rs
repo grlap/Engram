@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn redactor_refusal_returns_before_the_save_audit() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-redaction".into());
     create_root(
         &mut store,
@@ -36,8 +35,7 @@ fn redactor_refusal_returns_before_the_save_audit() {
 
 #[test]
 fn widened_save_records_reason_even_when_current_project_memories_are_internal() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-sensitive-memory".into());
     create_root(&mut store, &project, "Snapshot root", "snapshot-root");
     store

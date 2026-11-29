@@ -1621,8 +1621,8 @@ fn a_foreign_report_under_a_named_root_does_not_unlock_a_failure() {
 
 /// A named-root claim whose root was last sighted, changed and tested, at
 /// `R1`, with an evaluated same-session policy and obligation rules on.
-fn sighted_root(name: &str) -> (Fixture, WorkItem, WorkClaim, HostSession) {
-    let mut fixture = fixture(name);
+fn sighted_root(name: &str) -> (Fixture<()>, WorkItem, WorkClaim, HostSession) {
+    let mut fixture = in_memory_fixture(name);
     let (work, claim) = (fixture.work.clone(), fixture.claim.clone());
     let store = &mut fixture.store;
     enable(

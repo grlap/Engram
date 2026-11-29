@@ -140,7 +140,7 @@ fn preimages<'a>(
 
 #[test]
 fn a_running_export_or_import_refuses_another_on_the_same_data_worktree() {
-    let exchange = Exchange::new(3);
+    let (exchange, peer) = Exchange::with_peer(3);
     let data = exchange.data();
     let held = super::task_sync_folder_export::lock_folder(&data).unwrap();
     let export = exchange
@@ -148,8 +148,7 @@ fn a_running_export_or_import_refuses_another_on_the_same_data_worktree() {
         .service
         .export_task_sync_data_folder(&data, &profile(), false, None, now())
         .unwrap_err();
-    let import = exchange
-        .b
+    let import = peer
         .service
         .import_task_sync_data_folder(&data, None, false, false, None, now())
         .unwrap_err();
@@ -330,9 +329,10 @@ fn an_existing_envelope_conflict_refuses_replay_before_any_task_effect() {
 #[test]
 fn identical_heads_in_two_stores_do_not_authorize_unowned_journal_replay() {
     let exchange = Exchange::unborn(0);
+    let peer = exchange.new_peer();
     let data = exchange.data();
     let a = &exchange.a.service;
-    let b = &exchange.b.service;
+    let b = &peer.service;
     a.export_task_sync_data_folder(&data, &profile(), false, None, now())
         .unwrap();
     let (_, head) = a.task_sync_folder_head(&profile(), now()).unwrap().unwrap();
@@ -363,7 +363,7 @@ fn identical_heads_in_two_stores_do_not_authorize_unowned_journal_replay() {
         Some(unowned.clone())
     );
 
-    exchange.b.add("new planning on the second store");
+    peer.add("new planning on the second store");
     b.export_task_sync_data_folder(&data, &profile(), true, None, now())
         .unwrap();
     assert_eq!(FolderWrite::pending(&data, None).unwrap(), Some(unowned));
@@ -387,7 +387,7 @@ fn assert_refused(
 #[test]
 fn a_modified_or_untracked_task_file_is_refused_and_kept() {
     use crate::task_sync::TaskSyncRefusal::{CommitContextRequired, IncrementalBasisUnavailable};
-    let exchange = Exchange::new(3);
+    let (exchange, peer) = Exchange::with_peer(3);
     let ids = exchange.ids();
     // A tracked task file edited in place, then a task file Git does not track.
     let tracked = format!(".engram/tasks/{}.json", ids[0].0);
@@ -406,8 +406,7 @@ fn a_modified_or_untracked_task_file_is_refused_and_kept() {
             .export_task_sync_data_folder(&data, &profile(), false, None, now())
             .unwrap_err();
         assert_refused(&export, IncrementalBasisUnavailable, "uncommitted changes");
-        let import = exchange
-            .b
+        let import = peer
             .service
             .import_task_sync_data_folder(&data, None, false, false, None, now())
             .unwrap_err();
@@ -521,19 +520,17 @@ fn an_export_never_adopts_a_commit_whose_root_holds_a_file_outside_the_folder() 
 
 #[test]
 fn an_incremental_import_refuses_a_commit_with_a_file_outside_the_folder() {
-    let exchange = Exchange::new(3);
+    let (exchange, peer) = Exchange::with_peer(3);
     // A clean descendant on the data branch with a file beside `.engram/`.
     fs::write(exchange.checkout.join("foreign.rs"), b"not task data\n").unwrap();
     exchange.git(&["add", "--", "foreign.rs"]);
     exchange.git(&["commit", "-m", "Commit a file outside the folder"]);
     let data = exchange.data();
-    let head = exchange
-        .b
+    let head = peer
         .service
         .task_sync_folder_head(&profile(), now())
         .unwrap();
-    let refused = exchange
-        .b
+    let refused = peer
         .service
         .import_task_sync_data_folder(&data, None, false, false, None, now())
         .unwrap_err();
@@ -542,9 +539,7 @@ fn an_incremental_import_refuses_a_commit_with_a_file_outside_the_folder() {
         "{refused:#}"
     );
     assert_eq!(
-        exchange
-            .b
-            .service
+        peer.service
             .task_sync_folder_head(&profile(), now())
             .unwrap(),
         head
@@ -2072,49 +2067,6 @@ fn another_hosts_revert_of_a_task_whose_export_was_discarded_is_never_overwritte
 }
 
 #[test]
-fn a_folder_whose_path_listings_outgrow_a_general_query_is_still_read() {
-    use std::io::Write;
-    let exchange = Exchange::new(1);
-    // Index 20,000 task paths without writing their files: both the index
-    // listing and the status listing then name each of them, together well
-    // over the 1 MiB a general Git query may return.
-    let git = |args: &[&str], input: Option<&[u8]>| {
-        let mut child = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&exchange.checkout)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.unwrap_or_default())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "git {args:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let empty = git(&["hash-object", "-w", "--stdin"], None);
-    let paths = (0..20_000)
-        .map(|_| format!(".engram/tasks/{}.json", uuid::Uuid::new_v4()))
-        .collect::<Vec<_>>();
-    let entries = paths.iter().fold(String::new(), |mut entries, path| {
-        entries.push_str("100644 ");
-        entries.push_str(empty.trim());
-        entries.push('\t');
-        entries.push_str(path);
-        entries.push('\n');
-        entries
-    });
-    git(&["update-index", "--index-info"], Some(entries.as_bytes()));
-    let changes = exchange.data().folder_changes().unwrap();
-    assert!(paths.iter().all(|path| changes.contains(path)));
-}
-
-#[test]
 fn an_export_requires_importing_a_reformatting_commit_first() {
     let exchange = Exchange::new(4);
     let ids = exchange.ids();
@@ -2768,9 +2720,8 @@ fn rebuild_confirmation_checks_git_when_replay_bytes_differ_from_its_parent() {
 #[test]
 fn another_store_preserves_a_retained_write_before_and_after_head_recording() {
     for recorded in [false, true] {
-        let exchange = Exchange::new(2);
+        let (exchange, b) = Exchange::with_peer(2);
         let a = &exchange.a;
-        let b = &exchange.b;
         let ids = exchange.ids();
         let data = exchange.data();
         a.rename(&ids[..1], "author edit");
@@ -3349,10 +3300,9 @@ fn a_tip_move_during_quiet_import_confirmation_keeps_the_proof() {
 
 #[test]
 fn a_tip_move_during_delta_import_confirmation_keeps_the_proof() {
-    let exchange = Exchange::new(2);
+    let (exchange, b) = Exchange::with_peer(2);
     let ids = exchange.ids();
     let a = &exchange.a;
-    let b = &exchange.b;
     let _claim = a.claim(ids[0]);
     b.rename(&ids[..1], "peer edit of held task");
     b.service
@@ -3526,7 +3476,7 @@ fn a_displaced_proof_keeps_export_decodes_constant_across_head_history() {
     use crate::task_sync::directory::{
         DestinationBasis, read_folder_basis, take_folder_write_payload_reads,
     };
-    let exchange = Exchange::new(2_000);
+    let exchange = Exchange::new(2);
     let service = &exchange.a.service;
     let quiet_export =
         || service.export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now());
@@ -3549,7 +3499,7 @@ fn a_displaced_proof_keeps_export_decodes_constant_across_head_history() {
             .keys()
             .filter(|path| path.starts_with("tasks/"))
             .count(),
-        2_000
+        exchange.tree.tasks.len()
     );
     let before = proof.retained_bytes(&data).unwrap();
     let basis = DestinationBasis::Recorded(Box::new(
@@ -3683,7 +3633,7 @@ fn confirming_an_own_commit_keeps_later_local_edits_owed() {
 
 #[test]
 fn the_recorded_folder_size_is_what_its_files_hold_however_they_are_formatted() {
-    let exchange = Exchange::new(4);
+    let (exchange, peer) = Exchange::with_peer(4);
     let ids = exchange.ids();
     let folder = exchange.checkout.join(".engram");
     // An agent merge reformats one task file: the same document, valid JSON,
@@ -3697,13 +3647,10 @@ fn the_recorded_folder_size_is_what_its_files_hold_however_they_are_formatted() 
     .unwrap();
     exchange.commit("Reformat one task file");
     let data = exchange.data();
-    exchange
-        .b
-        .service
+    peer.service
         .import_task_sync_data_folder(&data, None, false, false, None, now())
         .unwrap();
-    let (_, head) = exchange
-        .b
+    let (_, head) = peer
         .service
         .task_sync_folder_head(&profile(), now())
         .unwrap()

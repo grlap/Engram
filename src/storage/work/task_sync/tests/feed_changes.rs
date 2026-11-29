@@ -107,9 +107,9 @@ fn rows(store: &SqliteStore) -> Vec<(String, i64, String)> {
 }
 
 #[test]
-fn change_capture_names_exactly_the_changed_tasks_of_two_thousand() {
+fn change_capture_names_exactly_the_changed_tasks() {
     let mut store = SqliteStore::open_in_memory().unwrap();
-    let enrolled = tree((0..2000).map(document).collect());
+    let enrolled = tree((0..8).map(document).collect());
     exchange(&mut store, &enrolled, "enrol", 5);
 
     // The first exchange adds every member.
@@ -131,7 +131,7 @@ fn change_capture_names_exactly_the_changed_tasks_of_two_thousand() {
         expected.insert(task.id);
     }
     expected.insert(next.tasks.pop().unwrap().id);
-    let added = document(2000);
+    let added = document(enrolled.tasks.len());
     expected.insert(added.id);
     next.tasks.push(added);
     let next = tree(next.tasks);

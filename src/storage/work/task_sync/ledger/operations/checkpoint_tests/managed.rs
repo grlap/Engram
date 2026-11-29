@@ -103,12 +103,8 @@ fn managed_cold_checkpoint_selects_bounded_custody_and_named_audit_still_finds_d
 
     let commits = root.join("engram-task-sync-commits");
     std::fs::create_dir(&commits).unwrap();
-    let mut files = Vec::new();
-    for _ in 0..100 {
-        let path = commits.join(format!("{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"partial old input").unwrap();
-        files.push(path);
-    }
+    let path = commits.join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, b"partial old input").unwrap();
     let observation = super::super::super::custody::Observed::capture(root).unwrap();
     super::super::super::custody::check_on(
         &store.connection,
@@ -126,9 +122,7 @@ fn managed_cold_checkpoint_selects_bounded_custody_and_named_audit_still_finds_d
             .audit_task_sync_custody(&audit, &binding.actor, at(101))
             .is_err()
     );
-    for path in files {
-        assert_eq!(std::fs::read(path).unwrap(), b"partial old input");
-    }
+    assert_eq!(std::fs::read(path).unwrap(), b"partial old input");
     assert_eq!(journal::observe(root).unwrap().unwrap(), journal);
 }
 

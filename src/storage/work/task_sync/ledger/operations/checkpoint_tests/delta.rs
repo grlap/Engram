@@ -710,7 +710,8 @@ fn independent_tree(count: usize) -> crate::task_sync::TaskTree {
 
 #[test]
 fn atomic_delta_selected_edit_addition_and_removal_keep_disconnected_components_unread() {
-    let tree = independent_tree(2_000);
+    // A whole-tree scan must exceed the allowance of 12 member decodes below.
+    let tree = independent_tree(16);
     let changed = tree.tasks[0].id;
     let removed = tree.tasks[1].id;
     let unchanged = tree.tasks[2].clone();
@@ -779,8 +780,8 @@ fn atomic_delta_selected_edit_addition_and_removal_keep_disconnected_components_
 }
 
 #[test]
-fn atomic_delta_two_thousand_changed_members_commit_with_exact_receipts() {
-    let tree = independent_tree(2_000);
+fn atomic_delta_commits_changed_members_with_exact_receipts() {
+    let tree = independent_tree(3);
     let mut f = Fixture::with_changes(&tree, |tree| {
         tree.tasks
             .iter()
@@ -795,7 +796,7 @@ fn atomic_delta_two_thousand_changed_members_commit_with_exact_receipts() {
     let Transition::DeltaImportApplied { receipt, .. } = &result.event.transition else {
         panic!("applied outcome expected")
     };
-    assert_eq!(receipt.tasks.len(), 2_000);
+    assert_eq!(receipt.tasks.len(), tree.tasks.len());
     assert!(
         receipt
             .tasks

@@ -6,8 +6,7 @@ use super::*;
     reason = "one round trip proves open planning relations, notes, memories, inert history, and resumed execution"
 )]
 fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let project = ProjectId("snapshot-round-trip".into());
     let root = create_root(&mut source, &project, "Snapshot root", "snapshot-root");
     let prerequisite = create_root(
@@ -116,8 +115,7 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
     assert_eq!(history.notes[0].refs, ["review:open-item"]);
     let bytes = serde_json::to_vec_pretty(&saved.document).expect("serialize snapshot");
 
-    let mut restored =
-        SqliteStore::open(directory.path().join("restored.db")).expect("restored store");
+    let mut restored = SqliteStore::open_in_memory().expect("restored store");
     let preview = restored
         .load_work_graph_snapshot(
             &project,
@@ -349,8 +347,7 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
     ));
     let bytes_again =
         serde_json::to_vec_pretty(&saved_again.document).expect("serialize restored snapshot");
-    let mut restored_again = SqliteStore::open(directory.path().join("restored-again.db"))
-        .expect("second restored store");
+    let mut restored_again = SqliteStore::open_in_memory().expect("second restored store");
     restored_again
         .load_work_graph_snapshot(
             &project,
@@ -432,10 +429,8 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
     reason = "one blocked graph fixture exercises all three runless planning mutations and integrity"
 )]
 fn runless_restored_work_supports_blocked_planning_and_disposal() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-runless-planning".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("runless-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let empty = source
         .save_work_graph_snapshot(
             &project,
@@ -502,8 +497,7 @@ fn runless_restored_work_supports_blocked_planning_and_disposal() {
     }
     let bytes = snapshot_bytes(&saved.document);
 
-    let mut cancelled =
-        SqliteStore::open(directory.path().join("runless-cancel.db")).expect("cancel store");
+    let mut cancelled = SqliteStore::open_in_memory().expect("cancel store");
     cancelled
         .load_work_graph_snapshot(
             &project,
@@ -547,8 +541,7 @@ fn runless_restored_work_supports_blocked_planning_and_disposal() {
             .is_healthy()
     );
 
-    let mut superseded =
-        SqliteStore::open(directory.path().join("runless-supersede.db")).expect("supersede store");
+    let mut superseded = SqliteStore::open_in_memory().expect("supersede store");
     superseded
         .load_work_graph_snapshot(
             &project,
@@ -583,8 +576,7 @@ fn runless_restored_work_supports_blocked_planning_and_disposal() {
             .is_healthy()
     );
 
-    let mut decomposed =
-        SqliteStore::open(directory.path().join("runless-decompose.db")).expect("decompose store");
+    let mut decomposed = SqliteStore::open_in_memory().expect("decompose store");
     decomposed
         .load_work_graph_snapshot(
             &project,
@@ -672,10 +664,8 @@ fn runless_restored_work_supports_blocked_planning_and_disposal() {
     reason = "one round trip creates terminal fanout above the live open-descendant envelope"
 )]
 fn terminal_direct_children_above_the_open_envelope_round_trip() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-terminal-fanout".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("terminal-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(
         &mut source,
         &project,
@@ -809,8 +799,7 @@ fn terminal_direct_children_above_the_open_envelope_round_trip() {
         assert_eq!(final_event.reason, child.disposal_reason);
     }
     let bytes = snapshot_bytes(&saved.document);
-    let mut destination = SqliteStore::open(directory.path().join("terminal-destination.db"))
-        .expect("destination store");
+    let mut destination = SqliteStore::open_in_memory().expect("destination store");
     let structural_size = relation_bases::graph_validation_size(&saved.document);
     GRAPH_VALIDATION_WORK.with(|work| work.set(0));
     destination

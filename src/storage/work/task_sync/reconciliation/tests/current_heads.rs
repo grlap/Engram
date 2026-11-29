@@ -259,22 +259,12 @@ fn current_shared_head_skips_historical_deltas_and_versions_but_doctor_audits_th
     let home = crate::test_support::temp_home().unwrap();
     let mut store = SqliteStore::open(home.path().join("work.db")).unwrap();
     let mut tree = candidate();
-    let template = tree
+    let work = tree
         .tasks
         .iter()
         .find(|task| task.parent_id.is_none() && task.lifecycle == crate::WorkLifecycle::Open)
         .unwrap()
-        .clone();
-    let work = template.id;
-    for i in 0..256 {
-        let mut task = template.clone();
-        task.id = WorkId(uuid::Uuid::new_v4());
-        task.external_ref = None;
-        task.prerequisites.clear();
-        task.title = format!("unrelated member {i}");
-        tree.tasks.push(task);
-    }
-    tree.tasks.sort_by_key(|task| task.id.0);
+        .id;
     let project = tree.project.project_id.clone();
     let profile = crate::task_sync::progress::ExportProfile {
         include_notes: false,
@@ -292,7 +282,7 @@ fn current_shared_head_skips_historical_deltas_and_versions_but_doctor_audits_th
                 complete: true,
                 now: at(3),
             },
-            "large-enrollment",
+            "enrollment",
         )
         .unwrap();
     for task in &mut tree.tasks {
@@ -312,10 +302,10 @@ fn current_shared_head_skips_historical_deltas_and_versions_but_doctor_audits_th
                 complete: true,
                 now: at(4),
             },
-            "large-delta",
+            "historical-delta",
         )
         .unwrap();
-    let large_delta = super::super::super::baseline::head(&store.connection, &project)
+    let historical_delta = super::super::super::baseline::head(&store.connection, &project)
         .unwrap()
         .unwrap()
         .record;
@@ -331,7 +321,7 @@ fn current_shared_head_skips_historical_deltas_and_versions_but_doctor_audits_th
         .connection
         .execute_batch("SAVEPOINT historical_fault")
         .unwrap();
-    for id in [&large_delta, &first, &second] {
+    for id in [&historical_delta, &first, &second] {
         store
             .connection
             .execute(

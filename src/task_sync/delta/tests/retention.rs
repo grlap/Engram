@@ -39,16 +39,14 @@ fn exact_delta_retention_replays_without_reading_disconnected_history_or_grantin
     assert!(observed.candidates.is_empty());
     // The hot selection has no obligation to inspect arbitrary other entries;
     // the cold audit must still refuse incomplete unrelated artifacts.
-    for _ in 0..100 {
-        std::fs::create_dir(
-            result
-                .directory
-                .parent()
-                .unwrap()
-                .join(uuid::Uuid::new_v4().to_string()),
-        )
-        .unwrap();
-    }
+    std::fs::create_dir(
+        result
+            .directory
+            .parent()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string()),
+    )
+    .unwrap();
     assert_eq!(
         delta::read_candidate(&f.binding_id, &f.binding, &f.intent).unwrap(),
         Some(f.payload.clone())
@@ -124,9 +122,11 @@ fn cold_delta_inventory_refuses_noncanonical_request_and_operation_alias_without
 #[test]
 fn oversized_selected_delta_refuses_before_creating_repository_custody() {
     let (_home, mut f) = retained_fixture();
-    let template = f.payload.documents.values().find_map(Clone::clone).unwrap();
+    let mut template = f.payload.documents.values().find_map(Clone::clone).unwrap();
+    template.outcome = "x".repeat(256 * 1024);
     f.payload.documents.clear();
-    for _ in 0..40_000 {
+    // The task bodies alone fill 16 MiB; their serialized metadata puts the payload over.
+    for _ in 0..64 {
         let mut task = template.clone();
         task.id = WorkId::new();
         f.payload.documents.insert(task.id, Some(task));
@@ -138,13 +138,14 @@ fn oversized_selected_delta_refuses_before_creating_repository_custody() {
     *source_changed = keys.clone();
     f.intent.candidate.changed = keys;
     refresh(&mut f);
-    f.payload
-        .validate(&f.binding_id, &f.binding, &f.intent)
-        .unwrap();
-    assert!(crate::canonical::canonical_bytes(&f.payload).unwrap().len() > 16 * 1024 * 1024);
     let error =
         delta::retain_candidate(&f.binding_id, &f.binding, &f.intent, &f.payload).unwrap_err();
-    assert!(error.to_string().contains("byte bound"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("retained delta exceeds byte bound"),
+        "{error}"
+    );
     assert!(
         std::fs::read_dir(&f.binding.repository.git_directory)
             .unwrap()

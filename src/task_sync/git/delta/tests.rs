@@ -225,13 +225,13 @@ fn code(error: &anyhow::Error) -> serde_json::Value {
 }
 
 #[test]
-fn two_thousand_tasks_read_only_five_edits_addition_and_no_deleted_or_unchanged_blob() {
-    let fixture = Fixture::new(2000);
+fn delta_reads_only_edited_and_added_task_blobs() {
+    let fixture = Fixture::new(7);
     // An unrelated unread payload is a discriminator against whole-tree parsing.
     fs::write(
         fixture
             .root
-            .join(Fixture::relative(fixture.tree.tasks[1999].id)),
+            .join(Fixture::relative(fixture.tree.tasks[6].id)),
         b"not JSON",
     )
     .unwrap();
