@@ -71,6 +71,16 @@ pub struct ProjectId(pub String);
 #[serde(transparent)]
 pub struct SessionId(pub String);
 
+/// Recognizes project-scoped peer labels when an operator or agent supplies a recipient.
+pub(crate) fn is_peer_display_label(value: &str) -> bool {
+    value
+        .strip_prefix("peer-actor-")
+        .or_else(|| value.strip_prefix("peer-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 impl SessionId {
     /// Bounded live admission excludes historical attribution markers.
     /// Construction and serde stay unrestricted.

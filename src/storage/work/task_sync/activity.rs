@@ -71,6 +71,63 @@ pub(super) fn capture(
     Ok(activity)
 }
 
+fn operator_acquisition(event: &WorkEvent) -> bool {
+    event.actor.source_tool.as_deref() == Some(crate::domain::CLAIM_TRANSFER_SOURCE_TOOL)
+        && event.actor.actor_kind == "host_operator"
+}
+
+pub(super) fn successor_action(transition: &WorkTransition) -> bool {
+    matches!(
+        transition,
+        WorkTransition::ClaimRenewed { .. }
+            | WorkTransition::Checkpointed { .. }
+            | WorkTransition::EvidenceAdded { .. }
+            | WorkTransition::TypedEvidenceAdded { .. }
+    )
+}
+
+/// Both local publication and the foreign witness use the first worker-authored
+/// action at the transferred fence to identify the start.
+#[derive(Default)]
+pub(super) struct PendingSuccessor(Option<WorkClaim>);
+
+impl PendingSuccessor {
+    pub(super) fn waiting_claim(&self) -> Option<&WorkClaim> {
+        self.0.as_ref()
+    }
+
+    pub(super) fn observe(&mut self, event: &WorkEvent) -> Option<WorkClaim> {
+        match &event.transition {
+            WorkTransition::Claimed { claim, .. } => {
+                self.0 = operator_acquisition(event).then(|| claim.clone());
+            }
+            transition
+                if successor_action(transition)
+                    && self.0.as_ref().is_some_and(|pending| {
+                        pending.work_id == event.work_id
+                            && Some(pending.run_id) == event.run_id
+                            && event.actor.session_id.as_ref() == Some(&pending.holder)
+                            && event.claim.as_ref().is_some_and(|claim| {
+                                claim.claim_id == pending.claim_id
+                                    && claim.fence == pending.fence
+                                    && claim.holder == pending.holder
+                            })
+                    }) =>
+            {
+                return self.0.take();
+            }
+            WorkTransition::HandedOff { .. }
+            | WorkTransition::Released { .. }
+            | WorkTransition::Completed { .. }
+            | WorkTransition::CompletionReported { .. }
+            | WorkTransition::Disposed { .. }
+            | WorkTransition::SupersededByImport { .. } => self.0 = None,
+            _ => {}
+        }
+        None
+    }
+}
+
 pub(super) fn native(
     item: &WorkItem,
     records: &[(ObjectId, WorkEvent)],
@@ -78,13 +135,23 @@ pub(super) fn native(
 ) -> Result<std::collections::BTreeMap<ObjectId, ActivityNotice>, StoreError> {
     let mut entries = std::collections::BTreeMap::new();
     let mut current: Option<(ObjectId, WorkClaim)> = None;
+    let mut pending = PendingSuccessor::default();
     for (id, event) in records {
         if event.project_id != item.project_id || event.work_id != item.work_id {
             return Err(invalid("activity event belongs to another task"));
         }
+        if let Some(claim) = pending.observe(event) {
+            start(&mut entries, &mut current, id, event, &claim, machine)?;
+        }
         match &event.transition {
             WorkTransition::Claimed { claim, .. } => {
-                start(&mut entries, &mut current, id, event, claim, machine)?;
+                if operator_acquisition(event) {
+                    // The operator chose the successor. Only the successor's
+                    // own event supplies the worker attribution for export.
+                    current = None;
+                } else {
+                    start(&mut entries, &mut current, id, event, claim, machine)?;
+                }
             }
             WorkTransition::HandedOff { from, claim_id, .. } => {
                 if let Some((activity_id, claim)) = &current
@@ -125,20 +192,20 @@ pub(super) fn native(
                     current = None;
                 }
             }
-            // Renewal, inferred expiry, notes and checkpoints carry no shared change.
-            WorkTransition::Created { .. }
+            // These transitions carry no shared activity change.
+            WorkTransition::ClaimRenewed { .. }
+            | WorkTransition::EvidenceAdded { .. }
+            | WorkTransition::Created { .. }
             | WorkTransition::Decomposed { .. }
             | WorkTransition::Revised { .. }
             | WorkTransition::PrerequisiteAdded { .. }
             | WorkTransition::PrerequisiteRemoved { .. }
             | WorkTransition::Blocked { .. }
             | WorkTransition::Unblocked { .. }
-            | WorkTransition::ClaimRenewed { .. }
             | WorkTransition::Checkpointed { .. }
             | WorkTransition::HandoffOffered { .. }
             | WorkTransition::HandoffExpired { .. }
             | WorkTransition::HandoffCancelled { .. }
-            | WorkTransition::EvidenceAdded { .. }
             | WorkTransition::MemoryCaptured { .. }
             | WorkTransition::TypedEvidenceAdded { .. }
             | WorkTransition::RequiredChildWaived { .. }
@@ -198,7 +265,17 @@ fn start(
     if claim.work_id != event.work_id || Some(claim.run_id) != event.run_id {
         return Err(invalid("activity start claim binding differs"));
     }
-    let notice = ActivityNotice {
+    let notice = started_notice(id, event, machine);
+    if entries.insert(id.clone(), notice).is_some() {
+        return Err(invalid("duplicate activity start event"));
+    }
+    // Recovery records a new start, never an inferred end to the old episode.
+    *current = Some((id.clone(), claim.clone()));
+    Ok(())
+}
+
+pub(super) fn started_notice(id: &ObjectId, event: &WorkEvent, machine: &str) -> ActivityNotice {
+    ActivityNotice {
         activity_id: id.clone(),
         task_id: event.work_id,
         origin_machine: machine.into(),
@@ -206,13 +283,7 @@ fn start(
         state: ActivityState::Started,
         state_revision: 1,
         event_id: id.clone(),
-    };
-    if entries.insert(id.clone(), notice).is_some() {
-        return Err(invalid("duplicate activity start event"));
     }
-    // Recovery records a new start, never an inferred end to the old episode.
-    *current = Some((id.clone(), claim.clone()));
-    Ok(())
 }
 
 fn close(

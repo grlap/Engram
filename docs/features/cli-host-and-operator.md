@@ -1266,3 +1266,44 @@ projections omit its reason. That surface separation is not authentication:
 the shell command has no credential or run-binding check, so any local process
 with the binary and store access can invoke it. Removing the host-private
 operation does not make the retained shell command authenticated.
+
+
+### Recover a live claim from a stopped holder
+
+Use `engram authority transfer-claim REF --inspect` to read the current
+holder, claim ID, fence and claim revision. Confirm in the host that the
+holder is stopped or paused. Use the observed claim values and record the
+host evidence in `--reason`:
+
+```text
+engram authority transfer-claim REF --claim-id CLAIM_ID --fence FENCE --claim-revision REVISION --by OPERATOR --reason "TermAl reports the holder is paused after a provider refusal" --idempotency-key RETRY_KEY --to SUCCESSOR_SESSION
+```
+
+This command uses the selected project and store. `--by` is asserted local
+operator attribution, recorded with a synthetic operator session for the action.
+The command checks the claim basis and expiry, while the operator checks the
+host state. Give the successor's real session ID. Omit
+`--to` to release the claim. A successor takes over the same live run.
+Active blockers, incomplete prerequisites and the deferral time continue to
+apply after either operation. After a claim basis mismatch,
+inspect the claim and confirm the holder's state again before submitting a
+new request. For an uncertain result, retry the same arguments and key.
+
+If the outgoing claim has an open handoff offer, the operator command cancels
+it with the operator's attribution and reason. It records the cancellation,
+release and optional recovery in one transaction. An accepted offer changes
+the claim fence, so a transfer based on the earlier inspection fails.
+If the outgoing holder still owes a contribution, the operator waives that
+contribution with the supplied reason. This also applies when releasing a
+claim without a successor. In the receipt, `release.waiver_recorded` is true
+when the command recorded a waiver for the outgoing holder.
+`work show REF --history` and `work next` report the change. The release
+ends the prior holder's named-root and registered-verification bindings.
+Inspection opens the existing store read-only. A transfer checks expiry after
+acquiring the store writer. A renewal already in progress remains bound to the
+claim it observed. Shared activity identifies the successor when the successor
+renews the claim, checkpoints progress, or records evidence at that fence.
+Earlier evidence stays in the run. The successor claims its usual focus and
+names its own root before a registered check. If an open cooperative handoff
+already names that successor, the recipient can use the existing
+`work handoff REF --accept` path.

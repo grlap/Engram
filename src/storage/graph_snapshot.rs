@@ -1286,6 +1286,19 @@ fn snapshot_event_on(
         WorkTransition::Unblocked { blocker_id } => {
             ("unblocked", Some(blocker_id.clone()), None, None, None)
         }
+        WorkTransition::Claimed { .. }
+            if event.actor.source_tool.as_deref()
+                == Some(crate::domain::CLAIM_TRANSFER_SOURCE_TOOL)
+                && event.actor.actor_kind == "host_operator" =>
+        {
+            (
+                "claimed",
+                Some("operator transferred live claim".into()),
+                None,
+                None,
+                None,
+            )
+        }
         WorkTransition::Claimed { recovered, .. } => (
             "claimed",
             recovered.then(|| "recovered lapsed claim".into()),

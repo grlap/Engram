@@ -28,7 +28,10 @@ pub(super) fn create_schema(connection: &Connection) -> std::result::Result<(), 
              object_id TEXT NOT NULL REFERENCES objects(object_id),
              segment_id TEXT NOT NULL REFERENCES objects(object_id),
              PRIMARY KEY(project_id,origin_id,feed,position)
-         ) STRICT;",
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS work_task_sync_feed_event_position
+             ON work_task_sync_evidence_feed_members(project_id,origin_id,feed,object_id,position)
+             WHERE object_kind='work_event';",
     )?;
     Ok(())
 }

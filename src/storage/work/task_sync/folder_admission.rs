@@ -367,6 +367,7 @@ pub(super) fn apply_on(
     let mut conflicts = BTreeMap::new();
     let mut batch = Vec::new();
     let mut reads = HeldReads::new(now);
+    let mut witnessed = super::evidence::WitnessedStarts::default();
     let additions = plan.additions().collect::<Vec<_>>();
     if !additions.is_empty() && origins.is_none() {
         return Err(StoreError::InvalidWorkProjection(
@@ -415,6 +416,7 @@ pub(super) fn apply_on(
                     transaction,
                     &item,
                     prospective.resolved_task(task.id)?,
+                    &mut witnessed,
                 ))
             }
             _ => None,

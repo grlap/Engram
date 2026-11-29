@@ -7,9 +7,9 @@ use super::feeds::load_typed_work_object;
 use super::notes::{NOTE_OBJECTS, WorkNoteRecord, load_note};
 use super::query::{load_work_claim_optional, restored_records_with_id_for_item};
 use super::record_windows::{RestoredMember, WorkRecordAddress};
-use crate::domain::{StatusNoteRole, status_note_role};
+use crate::domain::{CLAIM_TRANSFER_SOURCE_TOOL, StatusNoteRole, status_note_role};
 use crate::storage::{SqliteStore, StoreError};
-use crate::{ObjectId, WorkClaimState, WorkEvent, WorkItem};
+use crate::{ObjectId, SessionId, WorkClaim, WorkClaimState, WorkEvent, WorkItem, WorkTransition};
 
 /// Verified, immutable capture qualification; project-feed order selects native
 /// notes, after inherited generation/member order. Capture time is not order.
@@ -94,8 +94,41 @@ impl SqliteStore {
         let Some(claim) = claim else {
             return Ok(item.assigned_to.clone());
         };
-        // A session spelling is not an actor principal. Resolve the actor from
-        // this claim epoch's verified claim/renewal/accepted-handoff event.
+        // A session spelling is not an actor principal. The operator's
+        // recovery event names the successor but still attributes the action
+        // to the operator. Wait for evidence authored by the successor at
+        // this fence, or for its ordinary renewal to establish the status owner.
+        let event = self
+            .status_claim_event(item, &claim, None)?
+            .ok_or_else(|| invalid("live claim has no accountable actor event"))?;
+        let operator_acquisition = matches!(
+            event.transition,
+            WorkTransition::Claimed {
+                recovered: true,
+                ..
+            }
+        ) && event.actor.actor_kind == "host_operator"
+            && event.actor.source_tool.as_deref() == Some(CLAIM_TRANSFER_SOURCE_TOOL);
+        let event = if operator_acquisition {
+            let Some(event) = self.status_claim_event(item, &claim, Some(&claim.holder))? else {
+                return Ok(None);
+            };
+            event
+        } else {
+            event
+        };
+        if event.actor.session_id.as_ref() != Some(&claim.holder) {
+            return Err(invalid("status owner event differs from its claim binding"));
+        }
+        Ok(Some(event.actor.actor_id))
+    }
+
+    fn status_claim_event(
+        &self,
+        item: &WorkItem,
+        claim: &WorkClaim,
+        evidence_from: Option<&SessionId>,
+    ) -> Result<Option<WorkEvent>, StoreError> {
         let record_id: Option<String> = self
             .connection
             .query_row(
@@ -105,32 +138,40 @@ impl SqliteStore {
                AND entry.work_id = ?2 AND entry.object_kind = 'work_event'
                AND json_extract(object.canonical_json, '$.claim.claim_id') = ?3
                AND json_extract(object.canonical_json, '$.claim.fence') = ?4
-               AND json_extract(object.canonical_json, '$.transition.kind')
-                   IN ('claimed', 'claim_renewed', 'handed_off')
+               AND (
+                 (?5 IS NULL AND json_extract(object.canonical_json, '$.transition.kind')
+                   IN ('claimed', 'claim_renewed', 'handed_off'))
+                 OR (?5 IS NOT NULL
+                     AND json_extract(object.canonical_json, '$.transition.kind') IN ('evidence_added', 'typed_evidence_added')
+                     AND json_extract(object.canonical_json, '$.actor.session_id') = ?5)
+               )
              ORDER BY entry.position DESC LIMIT 1",
                 params![
                     item.project_id.0,
                     item.work_id.0.to_string(),
                     claim.claim_id.0.to_string(),
-                    claim.fence
+                    claim.fence,
+                    evidence_from.map(|session| session.0.as_str())
                 ],
                 |row| row.get(0),
             )
             .optional()?;
-        let record_id =
-            record_id.ok_or_else(|| invalid("live claim has no accountable actor event"))?;
+        let Some(record_id) = record_id else {
+            return Ok(None);
+        };
         let event: WorkEvent =
             load_typed_work_object(&self.connection, &parse_record_id(record_id)?, "work_event")?;
         if event.project_id != item.project_id
             || event.work_id != item.work_id
-            || event.actor.session_id.as_ref() != Some(&claim.holder)
             || !event.claim.as_ref().is_some_and(|stored| {
-                stored.claim_id == claim.claim_id && stored.fence == claim.fence
+                stored.claim_id == claim.claim_id
+                    && stored.fence == claim.fence
+                    && stored.holder == claim.holder
             })
         {
             return Err(invalid("status owner event differs from its claim binding"));
         }
-        Ok(Some(event.actor.actor_id))
+        Ok(Some(event))
     }
 
     fn select_status_note(

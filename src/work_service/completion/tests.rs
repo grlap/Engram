@@ -1294,7 +1294,7 @@ fn capture_completion_replays_after_evidence_or_checkpoint_commit() {
         let work = basis.focused_work.clone().expect("focused work");
         assert_eq!(work.work_id, root.work_id);
         let claim = service
-            .live_protocol_claim(&basis, &work, at(2))
+            .require_protocol_claim(&store, &basis, &work, at(2))
             .expect("live completion claim");
         let capture = input.capture.as_ref().expect("completion capture");
         let evidence = store

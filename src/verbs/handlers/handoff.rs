@@ -21,7 +21,7 @@ impl AgentVerbs {
         if let HandoffAction::Offer { to, .. } = &input.action {
             let forwarded = to.trim();
             crate::storage::admit_session_id_text(forwarded)?;
-            if crate::work_service::identity::is_display_label(forwarded) {
+            if crate::domain::is_peer_display_label(forwarded) {
                 return Err(StoreError::InvalidWork(
                     super::super::attribution::HANDOFF_DISPLAY_TARGET_REFUSAL.into(),
                 )

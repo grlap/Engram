@@ -40,6 +40,7 @@ use crate::{
 mod tests;
 
 mod authority;
+pub(super) use authority::claim_transfer_refusal_on;
 mod contributors;
 mod normalization;
 mod persistence;
@@ -1089,10 +1090,10 @@ fn revise_work_on(
     mutation.check(transaction, request.work_id)?;
     let _ = validate_revision_patch(&request.patch)?;
     let mut item = load_work_item(transaction, request.work_id)?;
-    assert_revision(&item, request.expected_revision)?;
     mutation.authority(
         transaction,
         &item,
+        request.expected_revision,
         &request.authority,
         &request.actor,
         request.updated_at,
@@ -1179,10 +1180,10 @@ fn add_work_blocker_on(
     )?;
     let mut item = load_work_item(transaction, request.work_id)?;
     require_work_item_relation_integrity(transaction, item.work_id)?;
-    assert_revision(&item, request.expected_work_revision)?;
     mutation.authority(
         transaction,
         &item,
+        request.expected_work_revision,
         &request.authority,
         &request.actor,
         request.blocked_at,
@@ -1270,10 +1271,10 @@ fn clear_work_blocker_on(
     mutation.check(transaction, request.work_id)?;
     let mut item = load_work_item(transaction, request.work_id)?;
     require_work_item_relation_integrity(transaction, item.work_id)?;
-    assert_revision(&item, request.expected_work_revision)?;
     mutation.authority(
         transaction,
         &item,
+        request.expected_work_revision,
         &request.authority,
         &request.actor,
         request.cleared_at,

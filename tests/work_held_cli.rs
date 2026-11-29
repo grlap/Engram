@@ -116,3 +116,267 @@ fn core_held_lists_the_sessions_claims_with_their_bindings() {
         Some(&Value::Null)
     );
 }
+
+fn claim_transfer_command(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--home")
+        .arg(home)
+        .args(["authority", "transfer-claim"])
+        .args(args)
+        .output()
+        .expect("operator command")
+}
+
+fn word(home: &Path, session: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--home")
+        .arg(home)
+        .args([
+            "work",
+            "--json",
+            "--actor-id",
+            "host-test",
+            "--session-id",
+            session,
+        ])
+        .args(args)
+        .output()
+        .expect("agent word")
+}
+
+fn refuse_with(output: &Output, text: &str) {
+    assert!(!output.status.success(), "{output:?}");
+    let body = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(body.contains(text), "expected {text:?} in {body}");
+}
+
+#[test]
+fn operator_claim_transfer_reuses_recovery_and_rejects_the_previous_holder() {
+    let directory = test_support::temp_home().expect("temp");
+    let home = directory.path();
+    let init = Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--home")
+        .arg(home)
+        .arg("init")
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "{init:?}");
+    let work = propose_root(home, "transfer");
+    success(&word(home, "holder", &["claim", &work]));
+
+    let inspected = success(&claim_transfer_command(home, &[&work, "--inspect"]));
+    let claim_id = inspected["claim_id"].as_str().unwrap();
+    let fence = inspected["fence"].as_i64().unwrap().to_string();
+    let revision = inspected["revision"].as_i64().unwrap().to_string();
+    let reason = "TermAl confirmed the holder's provider pause";
+    let mut args = vec![
+        &work,
+        "--claim-id",
+        claim_id,
+        "--fence",
+        &fence,
+        "--claim-revision",
+        &revision,
+        "--by",
+        "test-operator",
+        "--reason",
+        reason,
+        "--idempotency-key",
+        "transfer",
+        "--to",
+        "successor",
+    ];
+    success(&word(
+        home,
+        "holder",
+        &["note", &work, "retained holder evidence"],
+    ));
+    let renewed = success(&claim_transfer_command(home, &[&work, "--inspect"]));
+    assert_ne!(renewed["revision"], inspected["revision"]);
+    refuse_with(
+        &claim_transfer_command(home, &args),
+        "claim transfer basis changed",
+    );
+    assert_eq!(
+        success(&claim_transfer_command(home, &[&work, "--inspect"])),
+        renewed,
+    );
+    let revision = renewed["revision"].as_i64().unwrap().to_string();
+    args[6] = &revision;
+    for label in [
+        "peer-0123456789abcdef01234567",
+        "peer-actor-0123456789abcdef01234567",
+    ] {
+        *args.last_mut().unwrap() = label;
+        refuse_with(&claim_transfer_command(home, &args), "peer display label");
+        assert_eq!(
+            success(&claim_transfer_command(home, &[&work, "--inspect"])),
+            renewed
+        );
+    }
+    *args.last_mut().unwrap() = "successor";
+    let transfer = success(&claim_transfer_command(home, &args));
+    assert_eq!(transfer["release"]["holder"], "holder");
+    assert_eq!(transfer["successor"]["holder"], "successor");
+    assert_eq!(transfer["successor"]["run_id"], inspected["run_id"]);
+    assert_eq!(
+        transfer["release"]["fence"].as_i64(),
+        inspected["fence"].as_i64().map(|fence| fence + 1)
+    );
+    assert_eq!(
+        transfer["successor"]["fence"].as_i64(),
+        inspected["fence"].as_i64().map(|fence| fence + 2)
+    );
+    assert_eq!(success(&claim_transfer_command(home, &args)), transfer);
+
+    let locator = transfer["release_event"].as_str().unwrap();
+    for command in [
+        vec!["gate", "--work-ref", &work, "former-holder"],
+        vec!["done", &work, "former holder completion"],
+        vec!["handoff", &work, "--to", "other-peer"],
+        vec!["claim", &work],
+    ] {
+        let output = word(home, "holder", &command);
+        refuse_with(&output, "operator claim transfer");
+        refuse_with(&output, locator);
+    }
+
+    success(&word(
+        home,
+        "holder",
+        &["note", &work, "a new non-holder observation"],
+    ));
+    let observed = success(&word(home, "successor", &["show", &work, "--notes"]));
+    let rows = observed["notes"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["summary"] == "retained holder evidence")
+    );
+    assert!(rows.iter().any(|row| {
+        row["summary"] == "a new non-holder observation" && row["non_holder"] == true
+    }));
+    let history = success(&word(home, "successor", &["show", &work, "--history"]));
+    let history = history["history"]["items"].to_string();
+    let next = delivered_change_summaries(home, "successor");
+    for display in [history, next.join("\n")] {
+        assert!(
+            display.contains("operator released claim from"),
+            "{display}"
+        );
+        assert!(display.contains(reason), "{display}");
+        assert!(
+            display.contains("operator transferred claim to"),
+            "{display}"
+        );
+    }
+    success(&word(
+        home,
+        "successor",
+        &["note", "--status", &work, "successor contribution"],
+    ));
+    let status = success(&word(home, "successor", &["show", &work]));
+    assert_eq!(
+        status["current_status"]["body_or_first_line"],
+        "successor contribution"
+    );
+    success(&word(
+        home,
+        "successor",
+        &["done", &work, "successor completed"],
+    ));
+    assert!(
+        success(&word(home, "successor", &["show", &work]))
+            .to_string()
+            .contains("completed")
+    );
+}
+
+fn delivered_change_summaries(home: &Path, session: &str) -> Vec<String> {
+    let mut summaries = Vec::new();
+    let mut position = 0;
+    loop {
+        let page = success(&word(home, session, &["next", "--verbose", "--limit", "2"]));
+        let changes = page["changes"].as_array().expect("verbose change rows");
+        for change in changes {
+            let next = change["entry"]["position"]["position"].as_i64().unwrap();
+            assert!(next > position, "change delivery repeated position {next}");
+            position = next;
+            summaries.push(change["delivery"]["summary"].as_str().unwrap().to_owned());
+        }
+        if changes.is_empty() {
+            return summaries;
+        }
+    }
+}
+
+#[test]
+fn operator_claim_transfer_inspection_leaves_an_empty_home_untouched() {
+    let directory = test_support::temp_home().expect("temp");
+    let home = directory.path();
+    let result = claim_transfer_command(home, &["w-000000000001", "--inspect"]);
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+}
+
+#[test]
+fn operator_claim_transfer_without_successor_releases_the_item() {
+    let directory = test_support::temp_home().expect("temp");
+    let home = directory.path();
+    let init = Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--home")
+        .arg(home)
+        .arg("init")
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "{init:?}");
+    let work = propose_root(home, "release");
+    success(&word(home, "holder", &["claim", &work]));
+    let claim = success(&claim_transfer_command(home, &[&work, "--inspect"]));
+    let reason = format!(
+        "TermAl confirmed the holder's stop. {}",
+        "Provider pause. ".repeat(30)
+    );
+    let result = success(&claim_transfer_command(
+        home,
+        &[
+            &work,
+            "--claim-id",
+            claim["claim_id"].as_str().unwrap(),
+            "--fence",
+            &claim["fence"].as_i64().unwrap().to_string(),
+            "--claim-revision",
+            &claim["revision"].as_i64().unwrap().to_string(),
+            "--by",
+            "test-operator",
+            "--reason",
+            &reason,
+            "--idempotency-key",
+            "release",
+        ],
+    ));
+    assert!(result["successor"].is_null());
+    assert_eq!(result["release"]["state"], "released");
+    assert_eq!(result["release"]["waiver_recorded"], true);
+    let changes = delivered_change_summaries(home, "observer");
+    let released = changes
+        .iter()
+        .find(|line| line.contains("operator released claim from"))
+        .unwrap();
+    assert!(
+        released.contains("TermAl confirmed the holder's stop"),
+        "{released}"
+    );
+    assert!(released.contains("Held target release"), "{released}");
+    refuse_with(
+        &claim_transfer_command(home, &[&work, "--inspect"]),
+        "no live claim",
+    );
+    success(&word(home, "next-holder", &["claim", &work]));
+    let recovered = success(&claim_transfer_command(home, &[&work, "--inspect"]));
+    assert_eq!(recovered["holder"], "next-holder");
+    assert_eq!(recovered["run_id"], claim["run_id"]);
+}

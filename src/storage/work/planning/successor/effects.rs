@@ -125,6 +125,7 @@ fn derive_in_snapshot(
     }
     let mut effects = Vec::new();
     let mut depths = BTreeMap::new();
+    let mut witnessed = crate::storage::work::task_sync::evidence::WitnessedStarts::default();
     for &work in selected {
         let document = payload.documents.get(&work).ok_or_else(|| {
             StoreError::InvalidWorkProjection(
@@ -161,7 +162,12 @@ fn derive_in_snapshot(
             &mut omissions,
             &mut activity_omissions,
         )?;
-        super::super::super::task_sync::shared::validate_update(connection, &item, document)?;
+        super::super::super::task_sync::shared::validate_update(
+            connection,
+            &item,
+            document,
+            &mut witnessed,
+        )?;
         let reopen = document.lifecycle == WorkLifecycle::Open
             && (item.lifecycle == WorkLifecycle::Completed
                 || super::super::super::completion::is_import_retired_on(connection, &item)?);

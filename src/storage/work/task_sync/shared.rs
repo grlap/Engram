@@ -270,10 +270,11 @@ pub(super) fn validate_identities(
     Ok(())
 }
 
-pub(super) fn validate_native_echoes(
+fn validate_native_echoes(
     connection: &Connection,
     item: &WorkItem,
     incoming: &TaskDocument,
+    witnessed: &mut super::evidence::WitnessedStarts,
 ) -> Result<(), StoreError> {
     let events = super::query::canonical_work_event_records_for_item(connection, item.work_id)?;
     let known = retained_for_capture(connection, item)?;
@@ -331,13 +332,19 @@ pub(super) fn validate_native_echoes(
                         return Err(TaskSyncRefusal::IdCollision
                             .invalid("activity start names a foreign event for another task"));
                     }
-                    let original = super::activity::native(item, &[(id.clone(), event)], machine)?;
-                    let start = original.get(id).ok_or_else(|| {
+                    let start = if super::activity::successor_action(&event.transition) {
+                        witnessed
+                            .contains(connection, id, &event)?
+                            .then(|| super::activity::started_notice(id, &event, machine))
+                    } else {
+                        super::activity::native(item, &[(id.clone(), event)], machine)?.remove(id)
+                    };
+                    let start = start.ok_or_else(|| {
                         TaskSyncRefusal::IdCollision.invalid(
                             "activity id names a foreign event that did not start its episode",
                         )
                     })?;
-                    crate::task_sync::shared::advance(start, notice).map_err(refusal)?;
+                    crate::task_sync::shared::advance(&start, notice).map_err(refusal)?;
                     continue;
                 }
                 let held: bool = connection.query_row(
@@ -383,12 +390,13 @@ pub(in crate::storage::work) fn validate_update(
     connection: &Connection,
     item: &WorkItem,
     incoming: &TaskDocument,
+    witnessed: &mut super::evidence::WitnessedStarts,
 ) -> Result<(), StoreError> {
     if let Some(before) = retained_for_capture(connection, item)? {
         crate::task_sync::shared::retains(&before, incoming).map_err(refusal)?;
     }
     validate_identities(connection, incoming, &item.project_id)?;
-    validate_native_echoes(connection, item, incoming)
+    validate_native_echoes(connection, item, incoming, witnessed)
 }
 
 pub(in crate::storage) struct NoteMember {

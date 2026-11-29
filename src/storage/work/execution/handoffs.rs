@@ -469,7 +469,7 @@ impl SqliteStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let mut offer = offer_row
+        let offer = offer_row
             .map(|row| load_handoff_offer_projection(&transaction, row))
             .transpose()?
             .ok_or_else(|| StoreError::InvalidWork("handoff offer does not exist".into()))?;
@@ -507,42 +507,14 @@ impl SqliteStore {
             true,
         )?;
         renew_holder_claim(&transaction, &mut claim, request.cancelled_at)?;
-        offer.state = WorkHandoffState::Cancelled;
-        let offer_object = CanonicalObject::mint(&offer)?;
-        SqliteStore::insert_object(&transaction, "work_handoff_offer", &offer_object)?;
-        transaction.execute(
-            "UPDATE work_handoff_offers
-             SET state = 'cancelled', offer_object_id = ?2, offer_json = ?3
-             WHERE offer_id = ?1 AND state = 'offered'",
-            params![
-                offer.offer_id.0.to_string(),
-                offer_object.key().as_str(),
-                serde_json::to_vec(&offer)?
-            ],
+        let offer = Self::record_handoff_cancellation(
+            &transaction,
+            offer,
+            (&item, &run, &claim),
+            &request.actor,
+            reason,
+            request.cancelled_at,
         )?;
-        let root_execution = load_root_execution(&transaction, run.root_execution_id)?;
-        let event = WorkEventDraft {
-            schema_version: SCHEMA_VERSION,
-            project_id: item.project_id.clone(),
-            root_id: item.root_id,
-            work_id: item.work_id,
-            run_id: Some(run.run_id),
-            revision: item.revision,
-            work: item,
-            run: Some(run),
-            root_execution: Some(root_execution),
-            claim: Some(claim),
-            handoff_offer: Some(offer.clone()),
-            blocker: None,
-            transition: WorkTransition::HandoffCancelled {
-                offer_id: offer.offer_id,
-                offer: offer_object.key().clone(),
-                reason,
-            },
-            actor: request.actor.clone(),
-            created_at: request.cancelled_at,
-        };
-        append_work_event(&transaction, &event)?;
         persist_operation_result(
             &transaction,
             "cancel_work_handoff",
@@ -567,6 +539,69 @@ impl SqliteStore {
                 binding,
             );
         }
+        Ok(offer)
+    }
+
+    pub(super) fn record_handoff_cancellation(
+        transaction: &super::Transaction<'_>,
+        mut offer: WorkHandoffOffer,
+        basis: (&super::WorkItem, &super::WorkRun, &WorkClaim),
+        actor: &super::ActorContext,
+        reason: String,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<WorkHandoffOffer, StoreError> {
+        let (item, run, claim) = basis;
+        if offer.work_id != item.work_id
+            || offer.run_id != run.run_id
+            || offer.claim_id != claim.claim_id
+            || offer.claim_fence != claim.fence
+            || offer.from != claim.holder
+        {
+            return Err(StoreError::InvalidWorkProjection(
+                "pending handoff differs from its outgoing claim".into(),
+            ));
+        }
+        offer.state = WorkHandoffState::Cancelled;
+        let offer_object = CanonicalObject::mint(&offer)?;
+        SqliteStore::insert_object(transaction, "work_handoff_offer", &offer_object)?;
+        let changed = transaction.execute(
+            "UPDATE work_handoff_offers
+             SET state = 'cancelled', offer_object_id = ?2, offer_json = ?3
+             WHERE offer_id = ?1 AND state = 'offered'",
+            params![
+                offer.offer_id.0.to_string(),
+                offer_object.key().as_str(),
+                serde_json::to_vec(&offer)?
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidWorkProjection(
+                "handoff offer changed during cancellation".into(),
+            ));
+        }
+        let root_execution = load_root_execution(transaction, run.root_execution_id)?;
+        let event = WorkEventDraft {
+            schema_version: SCHEMA_VERSION,
+            project_id: item.project_id.clone(),
+            root_id: item.root_id,
+            work_id: item.work_id,
+            run_id: Some(run.run_id),
+            revision: item.revision,
+            work: item.clone(),
+            run: Some(run.clone()),
+            root_execution: Some(root_execution),
+            claim: Some(claim.clone()),
+            handoff_offer: Some(offer.clone()),
+            blocker: None,
+            transition: WorkTransition::HandoffCancelled {
+                offer_id: offer.offer_id,
+                offer: offer_object.key().clone(),
+                reason,
+            },
+            actor: actor.clone(),
+            created_at: now,
+        };
+        append_work_event(transaction, &event)?;
         Ok(offer)
     }
 }

@@ -88,6 +88,9 @@ fn transition_detail(
         let simple = id.0.simple().to_string();
         format!("w-{}", simple.get(20..).unwrap_or(&simple))
     };
+    if let Some(detail) = claim_transfer_detail(event) {
+        return detail;
+    }
     match &event.transition {
         T::Created { .. }
             if event
@@ -225,6 +228,25 @@ fn agent_work_event_summary_with(
     }
 }
 
+fn claim_transfer_detail(event: &WorkEvent) -> Option<String> {
+    use crate::domain::CLAIM_TRANSFER_SOURCE_TOOL;
+    if event.actor.source_tool.as_deref() != Some(CLAIM_TRANSFER_SOURCE_TOOL) {
+        return None;
+    }
+    let claim = event.claim.as_ref()?;
+    let holder = super::identity::pseudonym(&event.project_id, "session", &claim.holder.0);
+    match &event.transition {
+        WorkTransition::Released { reason, .. } => Some(format!(
+            "operator released claim from {holder} because {}",
+            compact_text_to(reason, MAX_HISTORY_DETAIL_BYTES)
+        )),
+        WorkTransition::Claimed {
+            recovered: true, ..
+        } => Some(format!("operator transferred claim to {holder}")),
+        _ => None,
+    }
+}
+
 /// One blocker as history names it: its selector first, whole, then its kind
 /// and a bounded preview of the detail it was raised with.
 fn history_blocker(blocker_id: &str, blocker: Option<&crate::WorkBlocker>) -> String {
@@ -259,6 +281,9 @@ fn work_transition_summary(
 ) -> String {
     let title = compact_text_to(&event.work.title, MAX_HISTORY_TITLE_BYTES);
     let detail = |value: &str| compact_text_to(value, MAX_HISTORY_DETAIL_BYTES);
+    if let Some(transfer) = claim_transfer_detail(event) {
+        return format!("{transfer} for {title}");
+    }
     match &event.transition {
         WorkTransition::Created { .. }
             if event

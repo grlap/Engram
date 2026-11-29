@@ -145,7 +145,7 @@ pub(super) fn commit_completion_core_without_finishing(
         .expect("pending completion attempt");
     let work = basis.focused_work.clone().expect("focused completion work");
     let claim = service
-        .live_protocol_claim(&basis, &work, now)
+        .require_protocol_claim(&store, &basis, &work, now)
         .expect("completion claim");
     let actor = service.actor("work_complete", "complete ambient local work");
     let evidence_basis =

@@ -437,138 +437,164 @@ fn same_holder_plain_claim_retakes_a_lapsed_claim_and_replays_exactly() {
     assert!(store.verify_all().expect("integrity").is_healthy());
 }
 
+#[derive(Clone, Copy)]
+enum Restriction {
+    Blocker,
+    Prerequisite,
+    Deferral,
+}
+
+fn restricted_live_claim(
+    restriction: Restriction,
+) -> (SqliteStore, WorkItem, WorkClaim, WorkAvailability) {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let work = store
+        .create_work(
+            &root_request("restricted-transfer", "work", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let held = claim(&mut store, &work, "holder", "initial", 1, 300);
+    let authority = WorkPlanningAuthority::Claim {
+        run_id: held.run_id,
+        holder: held.holder.clone(),
+        claim_id: held.claim_id,
+        claim_fence: held.fence,
+    };
+    let availability = match restriction {
+        Restriction::Blocker => {
+            store
+                .add_work_blocker(
+                    &AddWorkBlockerRequest {
+                        work_id: work.work_id,
+                        expected_work_revision: work.revision,
+                        kind: crate::domain::WorkBlockerKind::Manual,
+                        detail: "await decision".into(),
+                        authority,
+                        actor: actor("holder"),
+                        idempotency_key: "block".into(),
+                        blocked_at: at(2),
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            WorkAvailability::Blocked
+        }
+        Restriction::Prerequisite => {
+            let prerequisite = store
+                .create_work(
+                    &root_request("restricted-transfer", "prerequisite", 0),
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            store
+                .add_work_prerequisite(
+                    &crate::domain::ChangeWorkPrerequisiteRequest {
+                        work_id: work.work_id,
+                        prerequisite_id: prerequisite.work_id,
+                        expected_revision: work.revision,
+                        authority,
+                        actor: actor("holder"),
+                        idempotency_key: "require".into(),
+                        changed_at: at(2),
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            WorkAvailability::Blocked
+        }
+        Restriction::Deferral => {
+            store
+                .revise_work(
+                    &ReviseWorkRequest {
+                        work_id: work.work_id,
+                        expected_revision: work.revision,
+                        patch: WorkRevisionPatch {
+                            deferred_until: Some(at(2_000_000)),
+                            ..WorkRevisionPatch::default()
+                        },
+                        authority,
+                        actor: actor("holder"),
+                        idempotency_key: "defer".into(),
+                        updated_at: at(2),
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            WorkAvailability::Deferred
+        }
+    };
+    let held = store.current_work_claim(work.work_id).unwrap().unwrap();
+    let work = store.get_work_item(work.work_id).unwrap();
+    (store, work, held, availability)
+}
+
+#[test]
+fn operator_claim_transfer_preserves_scheduling_restrictions_on_the_live_run() {
+    for restriction in [
+        Restriction::Blocker,
+        Restriction::Prerequisite,
+        Restriction::Deferral,
+    ] {
+        let (mut store, work, live, availability) = restricted_live_claim(restriction);
+        let before = store.inspect_work(work.work_id, at(3)).unwrap();
+        assert_eq!(before.availability, availability);
+        let request = crate::domain::TransferWorkClaimRequest {
+            project_id: work.project_id,
+            work_id: work.work_id,
+            claim_id: live.claim_id,
+            claim_fence: live.fence,
+            claim_revision: live.revision,
+            successor: Some(SessionId("successor".into())),
+            by: "coordinator".into(),
+            reason: "holder session stopped".into(),
+            idempotency_key: "transfer".into(),
+        };
+        let transfer = store
+            .transfer_work_claim(&request, || at(3), &DevelopmentNoopRedactor)
+            .unwrap();
+        let successor = transfer.successor.as_ref().unwrap();
+        assert_eq!(successor.holder, SessionId("successor".into()));
+        assert_eq!(successor.run_id, live.run_id);
+        assert!(transfer.release.claim.fence > live.fence);
+        assert!(successor.fence > transfer.release.claim.fence);
+        assert_eq!(
+            store.current_work_claim(work.work_id).unwrap().as_ref(),
+            Some(successor)
+        );
+        assert_eq!(store.inspect_work(work.work_id, at(3)).unwrap(), before);
+        assert_eq!(
+            store
+                .transfer_work_claim(&request, || at(4), &DevelopmentNoopRedactor)
+                .unwrap(),
+            transfer
+        );
+        assert!(store.verify_all().unwrap().is_healthy());
+    }
+}
+
 #[test]
 fn same_holder_plain_retake_refuses_blocked_and_deferred_work() {
-    let mut store = SqliteStore::open_in_memory().expect("store");
-    let blocked = store
-        .create_work(
-            &root_request("retake-readiness", "blocked-root", 0),
-            &DevelopmentNoopRedactor,
-        )
-        .expect("blocked root");
-    let blocked_claim = store
-        .claim_work(
+    for restriction in [Restriction::Blocker, Restriction::Deferral] {
+        let (mut store, work, live, availability) = restricted_live_claim(restriction);
+        let refused = store.claim_work(
             &ClaimWorkRequest {
-                work_id: blocked.work_id,
-                expected_work_revision: blocked.revision,
-                expected_run_id: Some(blocked.active_run_id.expect("active run")),
-                holder: SessionId("holder".into()),
-                ttl_seconds: 1,
+                work_id: work.work_id,
+                expected_work_revision: work.revision,
+                expected_run_id: Some(live.run_id),
+                holder: live.holder,
+                ttl_seconds: 60,
                 recovery_reason: None,
                 actor: actor("holder"),
-                idempotency_key: "blocked-claim".into(),
-                claimed_at: at(1),
+                idempotency_key: "plain-retake".into(),
+                claimed_at: live.expires_at,
             },
             &DevelopmentNoopRedactor,
-        )
-        .expect("blocked candidate claim");
-    store
-        .add_work_blocker(
-            &AddWorkBlockerRequest {
-                work_id: blocked.work_id,
-                expected_work_revision: blocked.revision,
-                kind: crate::domain::WorkBlockerKind::Manual,
-                detail: "retake must respect this blocker".into(),
-                authority: WorkPlanningAuthority::Claim {
-                    run_id: blocked_claim.run_id,
-                    holder: blocked_claim.holder.clone(),
-                    claim_id: blocked_claim.claim_id,
-                    claim_fence: blocked_claim.fence,
-                },
-                actor: actor("holder"),
-                idempotency_key: "block-before-retake".into(),
-                blocked_at: at(1),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect("block claimed work");
-    let blocked = store.get_work_item(blocked.work_id).expect("blocked work");
-    let blocked_claim = store
-        .current_work_claim(blocked.work_id)
-        .expect("blocked claim")
-        .expect("current blocked claim");
-    let refused = store.claim_work(
-        &ClaimWorkRequest {
-            work_id: blocked.work_id,
-            expected_work_revision: blocked.revision,
-            expected_run_id: Some(blocked_claim.run_id),
-            holder: blocked_claim.holder.clone(),
-            ttl_seconds: 60,
-            recovery_reason: None,
-            actor: actor("holder"),
-            idempotency_key: "blocked-plain-retake".into(),
-            claimed_at: blocked_claim.expires_at,
-        },
-        &DevelopmentNoopRedactor,
-    );
-    assert!(matches!(refused, Err(StoreError::InvalidWork(reason)) if reason.contains("Blocked")));
-
-    let deferred = store
-        .create_work(
-            &root_request("retake-readiness", "deferred-root", 10),
-            &DevelopmentNoopRedactor,
-        )
-        .expect("deferred root");
-    let deferred_claim = store
-        .claim_work(
-            &ClaimWorkRequest {
-                work_id: deferred.work_id,
-                expected_work_revision: deferred.revision,
-                expected_run_id: Some(deferred.active_run_id.expect("active run")),
-                holder: SessionId("holder".into()),
-                ttl_seconds: 1,
-                recovery_reason: None,
-                actor: actor("holder"),
-                idempotency_key: "deferred-claim".into(),
-                claimed_at: at(11),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect("deferred candidate claim");
-    store
-        .revise_work(
-            &ReviseWorkRequest {
-                work_id: deferred.work_id,
-                expected_revision: deferred.revision,
-                patch: WorkRevisionPatch {
-                    deferred_until: Some(at(2_000_000)),
-                    ..WorkRevisionPatch::default()
-                },
-                authority: WorkPlanningAuthority::Claim {
-                    run_id: deferred_claim.run_id,
-                    holder: deferred_claim.holder.clone(),
-                    claim_id: deferred_claim.claim_id,
-                    claim_fence: deferred_claim.fence,
-                },
-                actor: actor("holder"),
-                idempotency_key: "defer-before-retake".into(),
-                updated_at: at(11),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect("defer claimed work");
-    let deferred = store
-        .get_work_item(deferred.work_id)
-        .expect("deferred work");
-    let deferred_claim = store
-        .current_work_claim(deferred.work_id)
-        .expect("deferred claim")
-        .expect("current deferred claim");
-    let refused = store.claim_work(
-        &ClaimWorkRequest {
-            work_id: deferred.work_id,
-            expected_work_revision: deferred.revision,
-            expected_run_id: Some(deferred_claim.run_id),
-            holder: deferred_claim.holder.clone(),
-            ttl_seconds: 60,
-            recovery_reason: None,
-            actor: actor("holder"),
-            idempotency_key: "deferred-plain-retake".into(),
-            claimed_at: deferred_claim.expires_at,
-        },
-        &DevelopmentNoopRedactor,
-    );
-    assert!(matches!(refused, Err(StoreError::InvalidWork(reason)) if reason.contains("Deferred")));
+        );
+        assert!(
+            matches!(refused, Err(StoreError::InvalidWork(reason)) if reason.contains(&format!("{availability:?}")))
+        );
+    }
 }
 
 #[test]

@@ -119,6 +119,9 @@ impl LocalWorkService {
             )?;
             return self.focus_result(&mut store, target, Ok(result), now);
         }
+        if !basis_matches {
+            self.refuse_pending_holder_transfer(&store, attempt.basis.as_ref())?;
+        }
         ensure_protocol_basis(basis_matches, &protocol_operation, &raw_key, false)?;
         let work = basis.focused_work.clone().ok_or_else(|| {
             StoreError::InvalidWorkProjection("handoff attempt has no bound focused work".into())
@@ -177,7 +180,7 @@ impl LocalWorkService {
                 checkpoint_summary,
                 idempotency_key: _,
             } => {
-                let claim = self.live_protocol_claim(basis, work, now)?;
+                let claim = self.require_protocol_claim(store, basis, work, now)?;
                 let offer = store.offer_work_handoff(
                     &OfferWorkHandoffRequest {
                         work_id: work.work_id,
@@ -239,7 +242,7 @@ impl LocalWorkService {
                         .cloned(),
                     "outgoing",
                 )?;
-                let claim = self.live_protocol_claim(basis, work, now)?;
+                let claim = self.require_protocol_claim(store, basis, work, now)?;
                 let offer = store.cancel_work_handoff(
                     &CancelWorkHandoffRequest {
                         work_id: work.work_id,

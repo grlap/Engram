@@ -421,9 +421,18 @@ pub(in crate::storage::work) fn validate_live_claim_for_item_in_scope(
     scope: Option<&crate::storage::work::RootReadScope<'_>>,
 ) -> Result<(WorkItem, WorkRun, WorkClaim), StoreError> {
     let work_id = item.work_id;
-    assert_revision(&item, expected_work_revision)?;
+    let refusal = |fallback| {
+        Ok::<_, StoreError>(
+            claim_transfer_refusal_on(connection, work_id, run_id, holder, Some(claim_fence))?
+                .unwrap_or(fallback),
+        )
+    };
+    if let Err(error) = assert_revision(&item, expected_work_revision) {
+        return Err(refusal(error)?);
+    }
+    let claim_mismatch = || refusal(StoreError::WorkClaimMismatch { work: work_id });
     if item.lifecycle != WorkLifecycle::Open || item.active_run_id != Some(run_id) {
-        return Err(StoreError::WorkClaimMismatch { work: work_id });
+        return Err(claim_mismatch()?);
     }
     let run = load_work_run(connection, run_id)?;
     if run.work_id != work_id
@@ -433,7 +442,7 @@ pub(in crate::storage::work) fn validate_live_claim_for_item_in_scope(
             connection, &item, &run, scope,
         )?
     {
-        return Err(StoreError::WorkClaimMismatch { work: work_id });
+        return Err(claim_mismatch()?);
     }
     let claim = load_work_claim_optional(connection, run_id)?
         .ok_or(StoreError::WorkClaimMismatch { work: work_id })?;
@@ -451,7 +460,7 @@ pub(in crate::storage::work) fn validate_live_claim_for_item_in_scope(
         });
     }
     if !exact_authority_basis {
-        return Err(StoreError::WorkClaimMismatch { work: work_id });
+        return Err(claim_mismatch()?);
     }
     if !allow_pending_handoff
         && let Some(offer) =
@@ -462,6 +471,70 @@ pub(in crate::storage::work) fn validate_live_claim_for_item_in_scope(
         });
     }
     Ok((item, run, claim))
+}
+
+/// Explain a fenced holder's refusal from the existing audited release event,
+/// without changing ordinary claims or reading event bodies on the happy path.
+pub(in crate::storage::work) fn claim_transfer_refusal_on(
+    connection: &Connection,
+    work_id: WorkId,
+    run_id: WorkRunId,
+    holder: &SessionId,
+    previous_fence: Option<i64>,
+) -> Result<Option<StoreError>, StoreError> {
+    use crate::domain::{CLAIM_TRANSFER_SOURCE_TOOL, WorkEvent, WorkTransition};
+    use rusqlite::OptionalExtension as _;
+    let fence = previous_fence.map(|fence| fence.saturating_add(1));
+    // A retained attempt names an exact release fence. For a fresh call,
+    // consider the holder's last acquisition or release in this run.
+    let record: Option<(String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT entry.object_id, object.canonical_json
+             FROM work_feed_entries entry
+             JOIN objects object ON object.object_id = entry.object_id
+             WHERE entry.feed_kind = 'run_execution' AND entry.feed_id = ?1
+               AND entry.work_id = ?2 AND entry.object_kind = 'work_event'
+               AND json_extract(object.canonical_json, '$.claim.holder') = ?3
+               AND (json_extract(object.canonical_json, '$.transition.kind') = 'released'
+                    OR (?4 IS NULL AND json_extract(object.canonical_json, '$.transition.kind')
+                        IN ('claimed', 'handed_off')))
+               AND (?4 IS NULL OR json_extract(object.canonical_json, '$.claim.fence') = ?4)
+             ORDER BY entry.position DESC LIMIT 1",
+            params![
+                run_id.0.to_string(),
+                work_id.0.to_string(),
+                &holder.0,
+                fence
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, bytes)) = record else {
+        return Ok(None);
+    };
+    let id = crate::ObjectId::from_stored(id.clone()).ok_or(StoreError::InvalidStoredKey(id))?;
+    let event: WorkEvent = crate::CanonicalObject::stored(&id, bytes)?.decode()?;
+    if event.actor.source_tool.as_deref() != Some(CLAIM_TRANSFER_SOURCE_TOOL) {
+        return Ok(None);
+    }
+    let WorkTransition::Released { reason, .. } = event.transition else {
+        return Ok(None);
+    };
+    Ok(Some(StoreError::InvalidWork(format!(
+        "operator claim transfer ended this holder's claim because {reason} (release event {id}); show the item to see its current holder"
+    ))))
+}
+
+impl crate::SqliteStore {
+    pub(crate) fn claim_transfer_refusal(
+        &self,
+        work_id: WorkId,
+        run_id: WorkRunId,
+        holder: &SessionId,
+        previous_fence: Option<i64>,
+    ) -> Result<Option<StoreError>, StoreError> {
+        claim_transfer_refusal_on(&self.connection, work_id, run_id, holder, previous_fence)
+    }
 }
 
 pub(in crate::storage) fn validate_control_work_binding_on(

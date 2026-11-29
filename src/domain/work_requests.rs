@@ -263,6 +263,30 @@ pub struct ReleaseWorkRequest {
     pub released_at: DateTime<Utc>,
 }
 
+/// An exact operator-directed release, optionally followed by a recovery claim.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TransferWorkClaimRequest {
+    pub project_id: crate::domain::ProjectId,
+    pub work_id: WorkId,
+    pub claim_id: WorkClaimId,
+    pub claim_fence: i64,
+    pub claim_revision: i64,
+    pub successor: Option<SessionId>,
+    pub by: String,
+    pub reason: String,
+    pub idempotency_key: String,
+}
+
+pub(crate) const CLAIM_TRANSFER_SOURCE_TOOL: &str = "cli_authority_transfer_claim";
+
+/// The historical release and any successor claim committed with it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkClaimTransfer {
+    pub release: WorkRelease,
+    pub release_event: crate::ObjectId,
+    pub successor: Option<WorkClaim>,
+}
+
 /// A released claim and whether that release recorded its holder's
 /// participant waiver. It is stored as the release's operation result, so a
 /// replay or a recovered receipt reports the same decision.

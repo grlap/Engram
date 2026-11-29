@@ -555,6 +555,9 @@ impl LocalWorkService {
             )?;
             return self.focus_completion_result(&mut store, target, result, now);
         }
+        if !basis_matches {
+            self.refuse_pending_holder_transfer(&store, attempt.basis.as_ref())?;
+        }
         if !basis_matches && !input.links.is_empty() {
             return Err(StoreError::WorkCriterionLinkInvalid {
                 criterion: None,
@@ -569,14 +572,14 @@ impl LocalWorkService {
             // A refused refresh grants no authority and changes no pending row.
             // Preserve the claim guidance a fresh keyless attempt would return,
             // rather than asking its caller to supply a different derived key.
-            self.live_protocol_claim(&basis, work, now)?;
+            self.require_protocol_claim(&store, &basis, work, now)?;
         }
         ensure_protocol_basis(basis_matches, "work_complete", &raw_key, false)?;
         let work = basis.focused_work.clone().ok_or_else(|| {
             StoreError::InvalidWorkProjection("completion attempt has no bound focused work".into())
         })?;
         let actor = self.actor("work_complete", "complete ambient local work");
-        let claim = self.live_protocol_claim(&basis, &work, now)?;
+        let claim = self.require_protocol_claim(&store, &basis, &work, now)?;
         let remedy_modes = CompletionRemedyModes {
             mark: work.evaluation_mode,
             admitted: store.acceptance_evaluation_policy()?.allowed_modes,

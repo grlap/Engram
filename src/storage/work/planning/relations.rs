@@ -7,8 +7,8 @@ use super::{
     CanonicalObject, ChangeWorkPrerequisiteRequest, Connection, MAX_WORK_PREREQUISITES_PER_ITEM,
     ObjectId, OptionalExtension, PlanRelationBasis, PlanningValidation, SCHEMA_VERSION, StoreError,
     Transaction, WorkBlocker, WorkEventDraft, WorkId, WorkItem, WorkLifecycle, WorkRelationBasis,
-    WorkTransition, active_run_snapshot, assert_revision, load_work_item, params,
-    persist_work_item, rebase_planning_claim, work_is_ancestor_of,
+    WorkTransition, active_run_snapshot, load_work_item, params, persist_work_item,
+    rebase_planning_claim, work_is_ancestor_of,
 };
 
 /// Refuses a prerequisite set larger than one item may hold. The count is
@@ -107,10 +107,10 @@ pub(super) fn change_work_prerequisite_native_on(
     } else {
         Some(checked_work_relation_basis(transaction, item.work_id)?)
     };
-    assert_revision(&item, request.expected_revision)?;
     mutation.authority(
         transaction,
         &item,
+        request.expected_revision,
         &request.authority,
         &request.actor,
         request.changed_at,
