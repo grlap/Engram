@@ -17,6 +17,7 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_evidence_terminals"),
     ("table", "work_task_sync_evidence_execution_keys"),
     ("index", "work_task_sync_feed_event_position"),
+    ("index", "work_task_sync_feed_run_position"),
     ("table", "work_task_sync_evidence_feed_members"),
     ("table", "work_task_sync_evidence_witnesses"),
     ("index", "work_task_sync_evidence_members_original"),

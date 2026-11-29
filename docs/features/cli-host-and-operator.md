@@ -1112,6 +1112,10 @@ from verified durable rows in one transaction, and then runs full integrity
 verification. It never recreates
 missing durable state or rewrites canonical objects.
 
+Stores whose retained evidence feed projection lacks the work/run position
+index require this explicit repair. The repair derives the stream keys from
+the retained original events.
+
 For the one-time addition of an absent public-note index,
 `doctor --build-note-search-index` instead builds and verifies only that index,
 preserving every other projection and advertisement. It refuses existing or
@@ -1303,6 +1307,7 @@ Inspection opens the existing store read-only. A transfer checks expiry after
 acquiring the store writer. A renewal already in progress remains bound to the
 claim it observed. Shared activity identifies the successor when the successor
 renews the claim, checkpoints progress, or records evidence at that fence.
+Those actions also establish the successor's actor as the live status owner.
 Earlier evidence stays in the run. The successor claims its usual focus and
 names its own root before a registered check. If an open cooperative handoff
 already names that successor, the recipient can use the existing

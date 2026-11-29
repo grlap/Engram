@@ -1,6 +1,80 @@
 use super::*;
 
 #[test]
+fn operator_claim_transfer_checkpoint_establishes_status_owner_at_live_fence() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let work = store
+        .create_work(
+            &root_request("status-transfer", "create", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let previous = claim(&mut store, &work, "runner", "claim", 1, 100);
+    let status = "Runner's recorded status";
+    store
+        .record_work_note(
+            &crate::domain::RecordWorkNoteRequest {
+                status: true,
+                work_id: work.work_id,
+                run_id: previous.run_id,
+                expected_work_revision: work.revision,
+                holder: previous.holder.clone(),
+                claim_id: previous.claim_id,
+                claim_fence: previous.fence,
+                summary: status.into(),
+                refs: vec![],
+                actor: actor("runner"),
+                idempotency_key: "status".into(),
+                recorded_at: at(2),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    checkpoint(&mut store, &work, &previous, "runner", "prior", 3, &[]);
+
+    let transfer = |store: &mut SqliteStore, from: &WorkClaim, to: &str, second| {
+        store
+            .transfer_work_claim(
+                &crate::domain::TransferWorkClaimRequest {
+                    project_id: work.project_id.clone(),
+                    work_id: work.work_id,
+                    claim_id: from.claim_id,
+                    claim_fence: from.fence,
+                    claim_revision: from.revision,
+                    successor: Some(SessionId(to.into())),
+                    by: "dispatcher".into(),
+                    reason: "holder paused".into(),
+                    idempotency_key: to.into(),
+                },
+                || at(second),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap()
+            .successor
+            .unwrap()
+    };
+    let previous = store.current_work_claim(work.work_id).unwrap().unwrap();
+    let other = transfer(&mut store, &previous, "other", 4);
+    let current = transfer(&mut store, &other, "runner", 5);
+
+    let item = store.get_work_item(work.work_id).unwrap();
+    assert!(
+        store
+            .current_status_notes(&item, at(6))
+            .unwrap()
+            .0
+            .is_none()
+    );
+    checkpoint(&mut store, &item, &current, "runner", "current", 7, &[]);
+    let item = store.get_work_item(work.work_id).unwrap();
+    let (selected, peer) = store.current_status_notes(&item, at(8)).unwrap();
+    let note = selected.unwrap().note;
+    assert_eq!(note.summary, status);
+    assert_eq!(note.actor.actor_id, "runner");
+    assert!(peer.is_none());
+}
+
+#[test]
 fn status_markers_are_refused_for_work_notes_and_never_promote_host_evidence() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let work = store

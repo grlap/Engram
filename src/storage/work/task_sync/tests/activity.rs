@@ -360,10 +360,26 @@ fn reopen_work_with_prior_activity(store: &mut SqliteStore, project: &ProjectId)
 }
 
 #[test]
-fn operator_claim_transfer_project_witness_decodes_each_relevant_prefix_once() {
+fn operator_claim_transfer_project_witness_seeks_each_successive_endpoint() {
+    let baseline = measure_project_witness(0);
+    let noisy = measure_project_witness(32);
+    eprintln!("witness VM steps by endpoint: baseline={baseline:?}, noisy={noisy:?}");
+    for (baseline, noisy) in baseline.into_iter().zip(noisy) {
+        assert!(
+            noisy <= baseline + 16,
+            "witness endpoint visited unrelated or later rows: baseline={baseline}, noisy={noisy}"
+        );
+    }
+}
+
+fn measure_project_witness(noise: usize) -> [usize; 4] {
     use super::super::evidence::{
         WITNESS_EVENT_DECODES, WitnessedStarts,
         test_support::{capture_feeds_roundtrip, project_store},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     let home = crate::test_support::temp_home().unwrap();
     let project = ProjectId("bounded-witness".into());
@@ -410,6 +426,16 @@ fn operator_claim_transfer_project_witness_decodes_each_relevant_prefix_once() {
     let first = transfer(&mut store, "first", 9);
     checkpoint(&mut store, &work, &first, "first", "first-action", 10, &[]);
     claim(&mut store, &work, "first", "non-start-action", 11, 100);
+    for i in 0..noise {
+        let key = format!("unrelated-{i}");
+        let unrelated = store
+            .create_work(
+                &root_request(&project.0, &key, 11),
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        claim(&mut store, &unrelated, &key, &key, 11, 100);
+    }
     let second = transfer(&mut store, "second", 12);
     checkpoint(
         &mut store,
@@ -421,6 +447,16 @@ fn operator_claim_transfer_project_witness_decodes_each_relevant_prefix_once() {
         &[],
     );
     claim(&mut store, &work, "second", "later-event", 14, 100);
+    for i in 0..noise {
+        claim(
+            &mut store,
+            &work,
+            "second",
+            &format!("later-event-{i}"),
+            14,
+            100,
+        );
+    }
 
     let events =
         query::canonical_work_event_records_for_item(&store.connection, work.work_id).unwrap();
@@ -437,6 +473,7 @@ fn operator_claim_transfer_project_witness_decodes_each_relevant_prefix_once() {
         (non_start_id, non_start_action),
         (second_id, second_action),
         _,
+        ..,
     ] = actions.as_slice()
     else {
         panic!("expected two starts, each followed by another worker action");
@@ -465,19 +502,43 @@ fn operator_claim_transfer_project_witness_decodes_each_relevant_prefix_once() {
 
     WITNESS_EVENT_DECODES.with(|count| count.set(0));
     let mut witness = WitnessedStarts::default();
-    let mut corroborates = |id, event| witness.contains(&receiver.connection, id, event).unwrap();
-    assert!(corroborates(first_id, first_action));
+    // Count the production endpoint probes, range scans and canonical lookups.
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    receiver
+        .connection
+        .progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let mut corroborates = |id, event, expected| {
+        assert_eq!(
+            witness.contains(&receiver.connection, id, event).unwrap(),
+            expected
+        );
+        steps.swap(0, Ordering::Relaxed)
+    };
+    let first_steps = corroborates(first_id, first_action, true);
     assert_eq!(
         WITNESS_EVENT_DECODES.with(std::cell::Cell::get),
         prefix_len(first_id)
     );
-    assert!(corroborates(second_id, second_action));
-    assert!(!corroborates(non_start_id, non_start_action));
-    assert!(corroborates(first_id, first_action));
+    let second_steps = corroborates(second_id, second_action, true);
+    let non_start_steps = corroborates(non_start_id, non_start_action, false);
+    let cached_steps = corroborates(first_id, first_action, true);
     assert_eq!(
         WITNESS_EVENT_DECODES.with(std::cell::Cell::get),
         prefix_len(second_id)
     );
+    receiver
+        .connection
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    [first_steps, second_steps, non_start_steps, cached_steps]
 }
 
 #[test]

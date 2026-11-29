@@ -96,7 +96,7 @@ impl SqliteStore {
         };
         // A session spelling is not an actor principal. The operator's
         // recovery event names the successor but still attributes the action
-        // to the operator. Wait for evidence authored by the successor at
+        // to the operator. Wait for a checkpoint or evidence authored by the successor at
         // this fence, or for its ordinary renewal to establish the status owner.
         let event = self
             .status_claim_event(item, &claim, None)?
@@ -142,7 +142,8 @@ impl SqliteStore {
                  (?5 IS NULL AND json_extract(object.canonical_json, '$.transition.kind')
                    IN ('claimed', 'claim_renewed', 'handed_off'))
                  OR (?5 IS NOT NULL
-                     AND json_extract(object.canonical_json, '$.transition.kind') IN ('evidence_added', 'typed_evidence_added')
+                     AND json_extract(object.canonical_json, '$.transition.kind')
+                       IN ('checkpointed', 'evidence_added', 'typed_evidence_added')
                      AND json_extract(object.canonical_json, '$.actor.session_id') = ?5)
                )
              ORDER BY entry.position DESC LIMIT 1",

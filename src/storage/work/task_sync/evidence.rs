@@ -277,6 +277,7 @@ impl WitnessProgress {
         let endpoint: Option<i64> = connection
             .prepare_cached(
                 "SELECT position FROM work_task_sync_evidence_feed_members
+             INDEXED BY work_task_sync_feed_event_position
              WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND position>?4
                AND object_kind='work_event' AND object_id=?5 ORDER BY position LIMIT 1",
             )?
@@ -288,15 +289,14 @@ impl WitnessProgress {
         let Some(endpoint) = endpoint else {
             return Ok(false);
         };
-        // Start with this task's indexed events. For each one, seek its
-        // positions in the requested feed interval before reading its body.
+        // Seek just the next interval of this work/run in the producing feed.
         let mut statement = connection.prepare_cached(
-            "SELECT member.object_id, object.canonical_json FROM objects object INDEXED BY objects_work_event_work_id
-             CROSS JOIN work_task_sync_evidence_feed_members member ON member.object_id=object.object_id
+            "SELECT member.object_id, object.canonical_json
+             FROM work_task_sync_evidence_feed_members member INDEXED BY work_task_sync_feed_run_position
+             CROSS JOIN objects object ON object.object_id=member.object_id
              WHERE member.project_id=?1 AND member.origin_id=?2 AND member.feed=?3
                AND member.position>?4 AND member.position<=?5 AND member.object_kind='work_event'
-               AND object.object_kind='work_event' AND json_extract(object.canonical_json,'$.work_id')=?6
-               AND json_extract(object.canonical_json,'$.run_id')=?7
+               AND member.work_id=?6 AND member.run_id=?7 AND object.object_kind='work_event'
              ORDER BY member.position",
         )?;
         let mut rows = statement.query(params![
@@ -316,6 +316,8 @@ impl WitnessProgress {
             WITNESS_EVENT_DECODES.with(|count| count.set(count.get() + 1));
             let event: WorkEvent = serde_json::from_slice(bytes)?;
             if event.project_id != action.project_id
+                || event.work_id != action.work_id
+                || event.run_id != action.run_id
                 || matches!(feed, FeedId::RootWork(root) if event.root_id != *root)
             {
                 return Err(invalid(

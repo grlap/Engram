@@ -27,10 +27,15 @@ pub(super) fn create_schema(connection: &Connection) -> std::result::Result<(), 
              object_kind TEXT NOT NULL,
              object_id TEXT NOT NULL REFERENCES objects(object_id),
              segment_id TEXT NOT NULL REFERENCES objects(object_id),
+             work_id TEXT,
+             run_id TEXT,
              PRIMARY KEY(project_id,origin_id,feed,position)
          ) STRICT;
          CREATE INDEX IF NOT EXISTS work_task_sync_feed_event_position
              ON work_task_sync_evidence_feed_members(project_id,origin_id,feed,object_id,position)
+             WHERE object_kind='work_event';
+         CREATE INDEX IF NOT EXISTS work_task_sync_feed_run_position
+             ON work_task_sync_evidence_feed_members(project_id,origin_id,feed,work_id,run_id,position)
              WHERE object_kind='work_event';",
     )?;
     Ok(())
@@ -173,7 +178,15 @@ fn validate_segment(
             _ => {}
         }
         if writing {
-            connection.execute("INSERT INTO work_task_sync_evidence_feed_members(project_id,origin_id,feed,position,object_kind,object_id,segment_id) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project_id,origin_id,feed,position) DO NOTHING",
+            connection.prepare_cached(
+                "INSERT INTO work_task_sync_evidence_feed_members
+                    (project_id,origin_id,feed,position,object_kind,object_id,segment_id,work_id,run_id)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,
+                    CASE WHEN ?5='work_event' THEN json_extract(canonical_json,'$.work_id') END,
+                    CASE WHEN ?5='work_event' THEN json_extract(canonical_json,'$.run_id') END
+                 FROM objects WHERE object_id=?6
+                 ON CONFLICT(project_id,origin_id,feed,position) DO NOTHING",
+            )?.execute(
                 params![project.0,record.origin().as_str(),feed_key(&segment.source)?,entry.position,entry.object_kind,entry.object_id.as_str(),record.object_id().as_str()])?;
         }
     }
@@ -417,6 +430,20 @@ pub(super) fn verify_counts(connection: &Connection) -> Result<()> {
         return Err(invalid(
             "evidence witness projection contains unrelated rows",
         ));
+    }
+    let different_event_keys: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM work_task_sync_evidence_feed_members member
+            JOIN objects original ON original.object_id=member.object_id
+            WHERE member.work_id IS NOT CASE WHEN member.object_kind='work_event'
+                    THEN json_extract(original.canonical_json,'$.work_id') END
+               OR member.run_id IS NOT CASE WHEN member.object_kind='work_event'
+                    THEN json_extract(original.canonical_json,'$.run_id') END)",
+        [],
+        |row| row.get(0),
+    )?;
+    if different_event_keys {
+        return Err(invalid("evidence feed event stream keys differ"));
     }
     // Entry equality alone does not qualify an extra row under another source.
     // Check once per segment/scope, rather than decoding it for every entry.
