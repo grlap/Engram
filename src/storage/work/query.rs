@@ -14,6 +14,7 @@ pub(in crate::storage) use canonical::{
     any_canonical_claim_epoch_event, canonical_work_events_for_item,
     canonical_work_mark_events_for_item, verified_work_identity,
 };
+pub(super) use canonical::{canonical_work_event_at_position, visit_acceptance_revisions_reverse};
 use canonical::{
     decode_canonical_work_event, latest_canonical_work_event_on_feed,
     latest_canonical_work_event_on_snapshot, load_work_item_on_snapshot,
@@ -31,8 +32,8 @@ pub(super) use execution_state::{
 #[cfg(test)]
 pub(in crate::storage) use restored::latest_restored_record_hash;
 pub(super) use restored::{
-    latest_restored_record, restored_records_for_item, restored_records_with_id_for_item,
-    work_completed_by_restored_record_on,
+    latest_restored_record, restored_record_before_report, restored_records_for_item,
+    restored_records_with_id_for_item, work_completed_by_restored_record_on,
 };
 use restored::{restored_record_binds_work, restored_work_evidence_for_item};
 mod references;

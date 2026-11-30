@@ -1,15 +1,16 @@
 use crate::domain::{
     AcceptanceBasis, AcceptanceEvaluation, AcceptanceEvaluationPolicy, AcceptanceSourceBasis,
-    AcceptanceStaleReason, AcceptanceVerdict, NamedRootBindingEvent, NamedRootBindingKind,
-    SCHEMA_VERSION, WorkEvent, WorkEvidence, WorkTransition,
+    AcceptanceStaleReason, AcceptanceVerdict, CompletionSeal, NamedRootBindingEvent,
+    NamedRootBindingKind, SCHEMA_VERSION, WorkEvent, WorkEvidence, WorkTransition,
 };
+use crate::storage::work::acceptance_evaluation::contract::same_contract;
 use crate::storage::work::task_sync::evidence::acceptance::{
     History, Refusal, Result, params, same_governing,
 };
 use crate::storage::work::task_sync::evidence::verification::applicability::{
-    Destination, VerificationUse, eligible_for_on,
+    Destination, VerificationUse,
 };
-use crate::{CanonicalObject, FeedId, ObjectId};
+use crate::{CanonicalObject, FeedId, ObjectId, WorkItem};
 
 pub(super) fn inspect(
     history: &History<'_>,
@@ -18,6 +19,7 @@ pub(super) fn inspect(
     source: &crate::source::SourceId,
     evaluation: &ObjectId,
     witness: &ObjectId,
+    sealed: Option<(&CompletionSeal, &WorkItem)>,
 ) -> Result<Option<Refusal>> {
     let record: AcceptanceEvaluation = history.load(evaluation, "acceptance_evaluation")?;
     let Some(governing) = history.governing(evaluation, &record, witness)? else {
@@ -27,7 +29,7 @@ pub(super) fn inspect(
         || record.project_id != *history.project
         || record.root_id != governing.root_id
         || record.criteria != governing.acceptance
-        || !same_governing(&governing, &destination.item)?
+        || (sealed.is_none() && !same_governing(&governing, &destination.item)?)
     {
         return Ok(Some(Refusal::GoverningContentDiffers));
     }
@@ -35,8 +37,25 @@ pub(super) fn inspect(
     let Some(cut) = history.cut(&feed) else {
         return Ok(Some(Refusal::OriginContextUnavailable));
     };
+    // A standalone evaluation matches the destination's full planning text.
+    // For sealed use that check belongs to the seal's own accepted snapshot.
+    let through = if let Some((seal, accepted)) = sealed {
+        if seal.completion_cut.feed != feed
+            || seal.work_id != record.work_id
+            || seal.run_id != record.run_id
+            || seal.root_id != record.root_id
+        {
+            return Ok(Some(Refusal::OriginContextDiffers));
+        }
+        if !same_contract(&governing, accepted) {
+            return Ok(Some(Refusal::GoverningContentDiffers));
+        }
+        seal.completion_cut.position
+    } else {
+        cut.through
+    };
     if record.evaluated_cut.feed != feed
-        || !history.member(&feed, evaluation, "acceptance_evaluation", cut.through)?
+        || !history.member(&feed, evaluation, "acceptance_evaluation", through)?
     {
         return Ok(Some(Refusal::OriginContextDiffers));
     }
@@ -72,7 +91,14 @@ pub(super) fn inspect(
     if let Some(refusal) = cited_gate_superseded(history, &record, &feed)? {
         return Ok(Some(refusal));
     }
-    assess_citations(history, destination, &record, source, &feed)
+    let proof_cut = crate::FeedPosition {
+        feed: feed.clone(),
+        position: match sealed {
+            Some((seal, _)) => seal.completion_cut.position,
+            None => super::movement::position(history, &feed, evaluation)?,
+        },
+    };
+    assess_citations(history, destination, &record, source, &proof_cut)
 }
 
 /// A newer record of a gate a passing verdict cites replaces that citation,
@@ -127,7 +153,7 @@ fn assess_standing(
     evaluation: &ObjectId,
     feed: &FeedId,
 ) -> Result<Option<Refusal>> {
-    let mut events = Vec::new();
+    let mut seen_event = false;
     let mut holder = None;
     let mut executor = None;
     let mut holders = Vec::new();
@@ -170,7 +196,7 @@ fn assess_standing(
                     }
                     _ => {}
                 }
-                events.push(event);
+                seen_event = true;
             }
             "acceptance_evaluation" if id != evaluation => {
                 let later: AcceptanceEvaluation = history.load(id, kind)?;
@@ -191,7 +217,7 @@ fn assess_standing(
     })? {
         return Ok(Some(Refusal::OriginContextUnavailable));
     }
-    if invalid_event || events.is_empty() {
+    if invalid_event || !seen_event {
         return Ok(Some(Refusal::OriginContextDiffers));
     }
     if superseded {
@@ -227,7 +253,7 @@ fn assess_citations(
     destination: &Destination,
     record: &AcceptanceEvaluation,
     source: &crate::source::SourceId,
-    feed: &FeedId,
+    proof_cut: &crate::FeedPosition,
 ) -> Result<Option<Refusal>> {
     let governing = CanonicalObject::freeze(&destination.item)?.key().clone();
     for (index, verdict) in record.verdicts.iter().enumerate() {
@@ -250,16 +276,35 @@ fn assess_citations(
                 &history.request.origin,
                 id,
             )?;
-            if !history.member(feed, id, &kind, record.evaluated_cut.position)? {
+            if !history.member(&proof_cut.feed, id, &kind, record.evaluated_cut.position)? {
                 return Ok(Some(Refusal::CitationUnavailable));
             }
+            if kind == crate::task_sync::evidence::consumption::CONSUMPTION_KIND {
+                let Some(citation) = super::imported::validated_citation(
+                    history,
+                    &destination.item,
+                    source,
+                    record,
+                    id,
+                    proof_cut,
+                )?
+                else {
+                    return Ok(Some(Refusal::CitationIneligible));
+                };
+                supports |= match verdict.basis {
+                    AcceptanceBasis::Observed => super::imported::supporting_verification(
+                        history,
+                        destination,
+                        source,
+                        &citation,
+                        binding,
+                    )?,
+                    AcceptanceBasis::Judgment => true,
+                    AcceptanceBasis::Asserted | AcceptanceBasis::HumanRequired => false,
+                };
+                continue;
+            }
             match verdict.basis {
-                AcceptanceBasis::Observed
-                    if kind == crate::task_sync::evidence::consumption::CONSUMPTION_KIND =>
-                {
-                    supports |=
-                        super::imported::verification(history, destination, source, id, binding)?;
-                }
                 AcceptanceBasis::Observed if kind == "verification_evidence" => {
                     let context = VerificationUse {
                         project: history.project,
@@ -273,7 +318,7 @@ fn assess_citations(
                         source,
                     };
                     for decision in &history.request.verification_decisions {
-                        supports |= eligible_for_on(history.connection, decision, &context)?;
+                        supports |= history.verification_supports(decision, &context)?;
                     }
                 }
                 AcceptanceBasis::Asserted if kind == "work_evidence" => {
@@ -282,12 +327,6 @@ fn assess_citations(
                         .gate
                         .as_ref()
                         .is_some_and(|gate| gate.failed.is_empty());
-                }
-                AcceptanceBasis::Judgment
-                    if kind == crate::task_sync::evidence::consumption::CONSUMPTION_KIND =>
-                {
-                    supports |=
-                        super::imported::judgment(history, destination, source, record, id)?;
                 }
                 AcceptanceBasis::Judgment => {
                     supports |= matches!(

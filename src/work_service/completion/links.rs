@@ -72,14 +72,6 @@ pub(super) fn acceptance(
         return Ok(input.acceptance.clone());
     }
     let first = input.links[0].criterion;
-    // The caller must send the basis it READ. A fresh internal read or a
-    // remembered read-side session value would not guard positional intent.
-    if input.link_basis != Some(work.revision) {
-        return Err(StoreError::WorkCriterionLinkInvalid {
-            criterion: (first > 0).then_some(first),
-            reason: BASIS_CHANGED,
-        });
-    }
     let mut results = LocalWorkService::prevalidate_completion_acceptance(
         work,
         None,
@@ -88,6 +80,14 @@ pub(super) fn acceptance(
         actor.assurance,
         &actor.actor_id,
     )?;
+    // The caller must send the basis it READ. A fresh internal read or a
+    // remembered read-side session value would not guard positional intent.
+    if input.link_basis != Some(store.acceptance_basis(work)?) {
+        return Err(StoreError::WorkCriterionLinkInvalid {
+            criterion: (first > 0).then_some(first),
+            reason: BASIS_CHANGED,
+        });
+    }
     let index = store.work_record_index(
         &work.project_id,
         work.work_id,
@@ -196,9 +196,8 @@ pub(super) fn frozen(input: &WorkCompleteInput) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// A pending request is not a committed receipt. Recover only its original
-/// read/claim basis and complete requested acceptance mapping, never whatever
-/// different completion happened to seal the run after a refusal.
+/// Check the frozen claim and links after the exact request's core result
+/// has been matched to this seal. The link basis was checked on admission.
 pub(super) fn validate_recovered_seal(
     basis: &super::WorkProtocolBasis,
     input: &WorkCompleteInput,
@@ -214,8 +213,7 @@ pub(super) fn validate_recovered_seal(
     };
     let work = basis.focused_work.as_ref().ok_or_else(refuse)?;
     let claim = basis.claim.as_ref().ok_or_else(refuse)?;
-    if input.link_basis != Some(seal.accepted_work_revision)
-        || work.revision != seal.accepted_work_revision
+    if work.revision != seal.accepted_work_revision
         || claim.run_id != seal.run_id
         || claim.claim_id != seal.claim_id
         || claim.fence != seal.claim_fence

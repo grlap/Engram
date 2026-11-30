@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { fixtureHome, removeFixtureHomes, registerFixtureChild, tempSnapshot, assertTempClean } from "./test-temp.mjs";
 import { FixtureChild, finishFixture } from "./fixture-child.mjs";
-import { labelledSourceId, observeSource, recordCheck, ensureRoot } from "./work-session-fixture.mjs";
+import { labelledSourceId, observeSource, recordCheck, ensureRoot, prepareRegisteredCheck } from "./work-session-fixture.mjs";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 
@@ -735,7 +735,7 @@ test("projection repair is explicit and ordinary doctor never mutates", (t) => {
   }
 });
 
-test("retained ordinary observations owe checks and registered evidence satisfies them", async (t) => {
+test("a deferred registered check satisfies an ordinary observation after a label edit", async (t) => {
   const home = fixtureHome("engram-observation-work-", t);
   const actor = "ordinary-runner";
   let client;
@@ -760,7 +760,15 @@ test("retained ordinary observations owe checks and registered evidence satisfie
     await observeSource({ request, policy, binding, key: "ordinary-mutation", source, changed: true });
     let focus = cliWorkFocus(home, actor, item.work.short_ref);
     assert.equal(focus.obligation_page.items.filter((row) => row.state === "open").length, 1);
-    const recorded = await recordCheck({ request, binding, session: actor, key: "ordinary-check", source });
+    const pending = await prepareRegisteredCheck({ request, binding, session: actor, key: "ordinary-check", source });
+    cliWork(home, actor, "update", { kind: "revise", patch: { add_labels: ["ready-to-land"] },
+      idempotency_key: "ordinary-label" });
+    const currentBinding = cliWorkFocus(home, actor, item.work.short_ref).control_binding;
+    assert.ok(currentBinding.work_revision > binding.work_revision);
+    assert.equal(currentBinding.claim_id, binding.claim_id);
+    assert.equal(currentBinding.claim_fence, binding.claim_fence);
+    const recorded = await request(pending);
+    assert.deepEqual(await request(pending), recorded);
     const verification = recorded.verifications[0].record_id;
     focus = cliWorkFocus(home, actor, item.work.short_ref);
     assert.equal(focus.obligation_page.items[0].state, "satisfied");
@@ -780,6 +788,80 @@ test("retained ordinary observations owe checks and registered evidence satisfie
     assert.equal(doctor.status, 0, doctor.stderr);
   } catch (error) { failure = error; }
   finally { await finishFixture(failure, [client], () => removeFixtureHomes(home)); }
+});
+
+test("deferred registered delivery distinguishes planning edits from contract and authority changes", async (t) => {
+  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
+  assert.equal(built.status, 0, built.stderr);
+  for (const [scenario, expectedField] of [
+    ["title-and-priority", null],
+    ["acceptance", "work_revision"],
+    ["acceptance-reverted", "work_revision"],
+    ["claim", "claim"],
+    ["root", "root"],
+  ]) {
+    await t.test(scenario, async () => {
+      const home = fixtureHome("engram-pending-check-", t);
+      const actor = "pending-check-runner";
+      let client;
+      let failure;
+      try {
+        const initialized = spawnNative(["--home", home, "init"], { cwd: root, encoding: "utf8" });
+        assert.equal(initialized.status, 0, initialized.stderr);
+        const criteria = ["The registered check passes"];
+        cliWork(home, actor, "propose", { kind: "root", title: "Pending check",
+          outcome: "Preserve the evidence of an admitted run", acceptance: criteria,
+          work_kind: "chore", idempotency_key: "pending-root" });
+        const update = (action, key) => cliWork(home, actor, "update", {
+          ...action, idempotency_key: key,
+        });
+        const claim = (key) => update({ kind: "claim", ttl_seconds: 300 }, key).receipt.control_binding;
+        const binding = claim("pending-claim");
+        client = new ControlClient(home, actor);
+        const request = async (frame) => ok(await client.request(frame));
+        const source = { workspace_id: "pending-workspace", source_id: labelledSourceId("pending-input") };
+        const pending = await prepareRegisteredCheck({ request, binding, session: actor, key: "pending", source });
+        const revise = (patch, key) => update({ kind: "revise", patch }, key);
+        switch (scenario) {
+          case "title-and-priority":
+            revise({ title: "Renamed work", priority: 2 }, "planning-edit");
+            break;
+          case "acceptance":
+          case "acceptance-reverted":
+            revise({ acceptance: ["A different result is required"] }, "contract-edit");
+            if (scenario === "acceptance-reverted") revise({ acceptance: criteria }, "revert-contract");
+            break;
+          case "claim": {
+            update({
+              kind: "release",
+              reason: "Release the admitted claim",
+              waiver_reason: "The fixture releases the claim before recording any contribution",
+            }, "release");
+            const reclaimed = claim("reclaim");
+            assert.equal(reclaimed.claim_id, binding.claim_id);
+            assert.ok(reclaimed.claim_fence > binding.claim_fence);
+            break;
+          }
+          case "root":
+            await request({ operation: "named_root_bind", claim_id: binding.claim_id,
+              claim_fence: binding.claim_fence, workspace_id: "different-workspace", generation: 2,
+              named_at: new Date().toISOString(), kind: "bound", idempotency_key: "move-root" });
+            break;
+        }
+        const delivered = await client.request(pending);
+        if (expectedField === null) {
+          const receipt = ok(delivered);
+          assert.equal(receipt.run_outcome, "passed");
+          assert.equal(receipt.verifications.length, 1);
+        } else {
+          assert.equal(delivered.status, "error", JSON.stringify(delivered));
+          assert.equal(delivered.error.code, "verification_record_refused");
+          assert.equal(delivered.error.details.field, expectedField);
+        }
+      } catch (error) { failure = error; }
+      finally { await finishFixture(failure, [client], () => removeFixtureHomes(home)); }
+    });
+  }
 });
 
 test("evaluation admission causes survive the native CLI and host-recorded evidence", async (t) => {

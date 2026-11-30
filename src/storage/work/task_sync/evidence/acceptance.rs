@@ -35,6 +35,8 @@ fn source_refusal(comparison: Option<bool>) -> Option<Refusal> {
     }
 }
 
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+
 /// All originals are resolved in one explicit origin, never by UUID alone.
 struct History<'a> {
     connection: &'a Connection,
@@ -42,6 +44,11 @@ struct History<'a> {
     request: &'a AcceptanceUseRequest,
     cuts: Vec<OriginFeedCut>,
     retiring: bool,
+    decision_issuer: Option<ObjectId>,
+    depth: usize,
+    // A consumption fixes the entire historical qualification context. Nested
+    // branches of this read share successful checks in the same SQLite snapshot.
+    qualified_citations: Rc<RefCell<BTreeSet<(ObjectId, ObjectId)>>>,
 }
 
 impl<'a> History<'a> {
@@ -56,6 +63,9 @@ impl<'a> History<'a> {
             request,
             cuts: Vec::new(),
             retiring: false,
+            decision_issuer: None,
+            depth: 0,
+            qualified_citations: Rc::default(),
         };
         let mut feeds = Vec::new();
         for id in &request.origin_cuts {
@@ -72,6 +82,31 @@ impl<'a> History<'a> {
             history.cuts.push(cut);
         }
         Ok(history)
+    }
+
+    fn nested<'b>(&'b self, request: &'b AcceptanceUseRequest) -> Result<History<'b>> {
+        let mut nested = History::new(self.connection, self.project, request)?;
+        nested.retiring = self.retiring;
+        nested.depth = self.depth + 1;
+        nested
+            .qualified_citations
+            .clone_from(&self.qualified_citations);
+        nested.decision_issuer.clone_from(&self.decision_issuer);
+        Ok(nested)
+    }
+
+    fn verification_supports(
+        &self,
+        id: &ObjectId,
+        context: &super::verification::applicability::VerificationUse<'_>,
+    ) -> Result<bool> {
+        use super::verification::applicability;
+        match &self.decision_issuer {
+            Some(issuer) => {
+                applicability::historical_decision_matches_on(self.connection, issuer, id, context)
+            }
+            None => applicability::eligible_for_on(self.connection, id, context),
+        }
     }
 
     fn bytes(&self, id: &ObjectId, expected: &str) -> Result<Vec<u8>> {
@@ -284,17 +319,7 @@ fn inspect(
     policy: &AcceptanceEvaluationPolicy,
     source: &crate::source::SourceId,
 ) -> Result<Option<Refusal>> {
-    inspect_at(history, destination, policy, source, 0)
-}
-
-fn inspect_at(
-    history: &History<'_>,
-    destination: &super::verification::applicability::Destination,
-    policy: &AcceptanceEvaluationPolicy,
-    source: &crate::source::SourceId,
-    depth: usize,
-) -> Result<Option<Refusal>> {
-    if depth > 1_024 {
+    if history.depth > 1_024 {
         return Ok(Some(Refusal::IncompleteClosure));
     }
     match &history.request.proof {
@@ -308,6 +333,7 @@ fn inspect_at(
             source,
             evaluation,
             governing_witness,
+            None,
         ),
         HistoricalProof::NativeCompletion {
             seal,
@@ -319,7 +345,6 @@ fn inspect_at(
             source,
             seal,
             governing_witness.as_ref(),
-            depth,
         ),
     }
 }

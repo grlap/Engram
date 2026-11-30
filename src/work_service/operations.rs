@@ -368,8 +368,8 @@ pub struct WorkEvaluateInput {
     pub work_ref: Option<String>,
     /// `same_session`, `sub_agent`, or `independent_session`.
     pub mode: String,
-    /// The item revision whose criteria the verdicts address, as printed by
-    /// `show`; a different current revision refuses.
+    /// The `acceptance_basis` printed by `show` for the item's uninterrupted
+    /// acceptance contract. A change to that basis refuses the submission.
     pub acceptance_basis: i64,
     /// The run-feed position the evaluator read through, as printed by
     /// `show` (`evidence_basis`). A host check after it asks for a

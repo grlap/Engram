@@ -84,6 +84,14 @@ fn scenario(name: &str) -> Scenario {
 }
 
 impl Scenario {
+    fn acceptance_basis(&self, second: i64) -> i64 {
+        self.service
+            .work_focus_for_agent(&self.root.short_ref, at(second))
+            .expect("show the acceptance contract")
+            .acceptance_basis
+            .expect("acceptance basis")
+    }
+
     fn revision(&self) -> i64 {
         self.store()
             .get_work_item(self.root.work_id)
@@ -141,7 +149,7 @@ impl Scenario {
                 supersedes: supersedes.map(|id| id.as_str().to_owned()),
                 ..evaluate_input(
                     &self.root.short_ref,
-                    self.revision(),
+                    self.acceptance_basis(second),
                     completion_run_feed_head(&self.service, self.root.work_id),
                     vec![verdict(1, verdict_word, "judgment", &evidence)],
                 )
@@ -181,7 +189,7 @@ impl Scenario {
                 supersedes: supersedes.map(|id| id.as_str().to_owned()),
                 ..evaluate_input(
                     &self.root.short_ref,
-                    self.revision(),
+                    self.acceptance_basis(second),
                     completion_run_feed_head(&reviewer, self.root.work_id),
                     vec![verdict(1, verdict_word, "judgment", &evidence)],
                 )
@@ -203,7 +211,7 @@ impl Scenario {
                 supersedes: supersedes.map(|id| id.as_str().to_owned()),
                 ..evaluate_input(
                     &self.root.short_ref,
-                    self.revision(),
+                    self.acceptance_basis(second),
                     completion_run_feed_head(&self.service, self.root.work_id),
                     vec![verdict(1, verdict_word, "judgment", &self.citation)],
                 )
@@ -240,7 +248,7 @@ impl Scenario {
                 supersedes: Some(supersedes.as_str().to_owned()),
                 ..evaluate_input(
                     &self.root.short_ref,
-                    self.revision(),
+                    self.acceptance_basis(second),
                     completion_run_feed_head(service, self.root.work_id),
                     vec![verdict(1, "pass", "judgment", &self.citation)],
                 )
@@ -1157,6 +1165,7 @@ fn only_a_revision_of_the_judged_criteria_carries_the_failure() {
         .evaluate("fail", None, 4)
         .expect("failing evaluation")
         .evaluation;
+    let judged_basis = scenario.acceptance_basis(4);
     scenario
         .service
         .work_update(
@@ -1170,6 +1179,7 @@ fn only_a_revision_of_the_judged_criteria_carries_the_failure() {
             at(5),
         )
         .expect("retitle");
+    assert_eq!(scenario.acceptance_basis(5), judged_basis);
     assert!(
         scenario.carried().is_none(),
         "a title change carries nothing"
@@ -1195,8 +1205,8 @@ fn only_a_revision_of_the_judged_criteria_carries_the_failure() {
         .expect("the original criteria evaluate as before");
 }
 
-// B55: a blocker added and cleared after a failure bumps the revision, which
-// retires the evaluation, but changes no criterion, so nothing is carried.
+// B55: blocking and unblocking advance the planning revision while the
+// acceptance basis and the evaluation on that basis stay current.
 #[test]
 fn a_blocker_after_a_failure_carries_nothing() {
     let scenario = scenario("blocker");
@@ -1205,6 +1215,7 @@ fn a_blocker_after_a_failure_carries_nothing() {
         .expect("failing evaluation")
         .evaluation;
     let judged = scenario.revision();
+    let judged_basis = scenario.acceptance_basis(4);
     scenario
         .service
         .work_update(
@@ -1230,6 +1241,7 @@ fn a_blocker_after_a_failure_carries_nothing() {
         scenario.revision() > judged,
         "the blocker bumped the revision"
     );
+    assert_eq!(scenario.acceptance_basis(6), judged_basis);
     assert!(scenario.carried().is_none(), "a blocker carries nothing");
     assert_nothing_to_supersede(&scenario, &failed, 6, "blocked and unblocked");
     // The blocker is bookkeeping, not evidence: the failure stands until a

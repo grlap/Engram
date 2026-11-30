@@ -161,10 +161,12 @@ impl LocalWorkService {
             });
         }
         if input.acceptance_basis < 1 {
-            return Err(StoreError::WorkRevisionConflict {
+            return Err(StoreError::AcceptanceEvaluationRefused {
                 work: work.work_id,
-                expected: input.acceptance_basis,
-                current: work.revision,
+                reason: format!(
+                    "acceptance basis {} must be positive; use the acceptance_basis printed by show",
+                    input.acceptance_basis
+                ),
             });
         }
         // A fresh process-default session registers inside the evaluation's
@@ -289,11 +291,12 @@ impl LocalWorkService {
                 now,
             );
         }
-        if work.revision != input.acceptance_basis {
-            return Err(StoreError::WorkRevisionConflict {
+        let acceptance_basis = store.acceptance_basis(&work)?;
+        if acceptance_basis != input.acceptance_basis {
+            return Err(StoreError::AcceptanceBasisConflict {
                 work: work.work_id,
                 expected: input.acceptance_basis,
-                current: work.revision,
+                current: acceptance_basis,
             });
         }
         if work.active_run_id != Some(run_id) {

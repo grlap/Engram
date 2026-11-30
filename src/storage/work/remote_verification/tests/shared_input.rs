@@ -31,6 +31,162 @@ fn equal(f: &mut Fixture, source: &SourceId) {
     f.request.completion.input = endpoints(Some(source.clone()), Some(source.clone()));
 }
 
+fn revise_destination(f: &mut Fixture, patch: WorkRevisionPatch, key: &str, second: i64) -> i64 {
+    let binding = &f.request.association.binding;
+    let item = f.store.get_work_item(binding.work_id).unwrap();
+    f.store
+        .revise_work(
+            &ReviseWorkRequest {
+                work_id: item.work_id,
+                expected_revision: item.revision,
+                patch,
+                authority: WorkPlanningAuthority::Claim {
+                    run_id: binding.run_id,
+                    holder: f.session.clone(),
+                    claim_id: binding.claim_id,
+                    claim_fence: binding.claim_fence,
+                },
+                actor: actor("runner"),
+                idempotency_key: key.into(),
+                updated_at: at(second),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap()
+        .revision
+}
+
+#[test]
+fn remote_shared_pending_delivery_preserves_its_original_contract_binding() {
+    for change_contract in [false, true] {
+        let mut f = fixture();
+        equal(&mut f, &source(false));
+        let captured = f.request.association.binding.clone();
+        let revised = revise_destination(
+            &mut f,
+            WorkRevisionPatch {
+                add_labels: vec!["ready-to-land".into()],
+                acceptance: change_contract.then(|| vec!["A different result".into()]),
+                ..Default::default()
+            },
+            "planning-edit",
+            10,
+        );
+        assert!(revised > captured.work_revision);
+        let receipt = f.record_at(11).unwrap();
+        if change_contract {
+            assert_eq!(
+                receipt.qualification.reason,
+                Some(RemoteVerificationReason::AssociationStale)
+            );
+            let detail = receipt.qualification.detail.unwrap();
+            assert!(detail.contains("check=acceptance_contract"), "{detail}");
+            assert!(
+                detail.contains(&format!(
+                    "observed_work_revision={}",
+                    captured.work_revision
+                )),
+                "{detail}"
+            );
+            assert!(
+                detail.contains(&format!("expected_revision_range={revised}..={revised}")),
+                "{detail}"
+            );
+            assert_eq!(receipt.verifications, []);
+        } else {
+            assert!(receipt.qualification.credited, "{receipt:?}");
+            let evidence = f
+                .store
+                .load_verification_evidence(&receipt.verifications[0].record_id)
+                .unwrap();
+            assert_eq!(evidence.binding, captured);
+            assert_eq!(f.record_at(12).unwrap(), receipt);
+        }
+        f.assert_healthy();
+    }
+}
+
+#[test]
+fn remote_shared_duplicate_deliveries_across_metadata_revisions_return_the_first_receipt() {
+    for newer_first in [false, true] {
+        let mut f = fixture();
+        equal(&mut f, &source(false));
+        let captured = f.request.association.binding.work_revision;
+        let revised = revise_destination(
+            &mut f,
+            WorkRevisionPatch {
+                add_labels: vec!["ready-to-land".into()],
+                ..Default::default()
+            },
+            "label-edit",
+            10,
+        );
+        assert!(revised > captured);
+        let (first, second) = if newer_first {
+            (revised, captured)
+        } else {
+            (captured, revised)
+        };
+        f.request.association.binding.work_revision = first;
+        let receipt = f.record_at(11).unwrap();
+        assert!(receipt.qualification.credited);
+        assert_eq!(receipt.verifications.len(), 1);
+        let run_head = f.run_head();
+        let project_head = f.project_head();
+        f.request.operation_key = "remote:test-remote:another-key".into();
+        f.request.association.binding.work_revision = second;
+        assert_eq!(f.record_at(12).unwrap(), receipt);
+        assert_eq!(f.record_at(13).unwrap(), receipt);
+        assert_eq!(f.run_head(), run_head);
+        assert_eq!(f.project_head(), project_head);
+        assert_eq!(f.count(REMOTE_VERIFICATION_ASSOCIATION_KIND), 1);
+        assert_eq!(f.count("verification_evidence"), 1);
+        let evidence = f
+            .store
+            .load_verification_evidence(&receipt.verifications[0].record_id)
+            .unwrap();
+        assert_eq!(evidence.binding.work_revision, first);
+        revise_destination(
+            &mut f,
+            WorkRevisionPatch {
+                acceptance: Some(vec!["A different result".into()]),
+                ..Default::default()
+            },
+            "later-contract-edit",
+            14,
+        );
+        assert_eq!(f.record_at(15).unwrap(), receipt);
+        f.assert_healthy();
+    }
+}
+
+#[test]
+fn remote_shared_delivery_does_not_replay_a_receipt_from_before_a_contract_change() {
+    let mut f = fixture();
+    equal(&mut f, &source(false));
+    let first = f.record_at(10).unwrap();
+    assert!(first.qualification.credited);
+
+    let revised = revise_destination(
+        &mut f,
+        WorkRevisionPatch {
+            acceptance: Some(vec!["A different result".into()]),
+            ..Default::default()
+        },
+        "contract-edit",
+        11,
+    );
+    f.request.operation_key = "remote:test-remote:revised-contract".into();
+    f.request.association.binding.work_revision = revised;
+
+    let second = f.record_at(12).unwrap();
+    assert!(second.qualification.credited);
+    assert_eq!(first.origin, second.origin);
+    assert_ne!(first.operation, second.operation);
+    assert_eq!(f.count("verification_evidence"), 2);
+    f.assert_healthy();
+}
+
 #[test]
 fn remote_shared_equal_clean_and_dirty_qualify_for_both_purposes() {
     for dirty in [false, true] {

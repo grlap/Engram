@@ -564,6 +564,10 @@ continue:
   was.
 - When the record arrives, the initiating session holds the claim live with
   no handoff offer open.
+- The registered revision belongs to the current uninterrupted acceptance
+  contract. A label, title or priority edit preserves it. Changing the outcome,
+  criteria, verification bindings or evaluation mode invalidates a pending
+  record from the earlier contract.
 
 `work_session_read` advertises `verification_record_v1` in its capabilities.
 Missing means unsupported: retain the result without sending. Install the
@@ -734,9 +738,10 @@ qualification: {credited, reason?, detail?}}`, where `stage` is the run's mode,
 record, and `origin` names the run's terminal record or is null. An exact retry
 under the same key returns the same receipt before its destination is judged
 again, even after the claim or root has moved; a changed request under the same
-key conflicts. The same result delivered to the same destination for the same use
-under another key returns the existing delivery, so one result earns one credit
-there.
+key conflicts. The same result delivered under another key for the same
+destination and use returns the existing delivery when both revisions belong
+to the same uninterrupted acceptance contract. This preserves the original
+receipt and credit across metadata edits.
 
 ### One terminal, many deliveries
 
@@ -778,7 +783,7 @@ the current launcher records complete `source_id` values instead.
 
 1. `producer_unsupported`: this build does not read the completion's
    `schema_version`.
-2. `association_stale`: the destination's item, revision, claim, fence, run or
+2. `association_stale`: the destination's item, acceptance contract, claim, fence, run or
    named root has moved.
 3. `result_conflict`: the run already has different terminal facts.
 4. `untracked_debris_pending_disposition`: an authoritative terminal native FAIL

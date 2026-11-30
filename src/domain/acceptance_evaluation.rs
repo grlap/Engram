@@ -438,7 +438,7 @@ impl AcceptanceEvaluation {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceptanceStaleReason {
-    /// The work revision (criteria or other planning fields) changed.
+    /// The acceptance contract no longer matches the uninterrupted judged basis.
     Revision,
     /// The evaluated run is not the completing run.
     Run,
@@ -516,7 +516,10 @@ pub struct CriterionVerdictInput {
 pub struct RecordAcceptanceEvaluationRequest {
     pub project_id: ProjectId,
     pub work_id: WorkId,
-    /// The acceptance basis the evaluator read; a changed revision refuses.
+    /// The basis printed by show or returned by
+    /// [`SqliteStore::acceptance_basis`](crate::storage::SqliteStore::acceptance_basis).
+    /// Exact retries retain the submitted basis. The evaluation record stores
+    /// the full judged revision.
     pub expected_work_revision: i64,
     /// The run-feed position the evaluator read through (the evidence
     /// basis printed by `show`). A host check after it asks for a

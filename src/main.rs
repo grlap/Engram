@@ -684,7 +684,7 @@ enum WorkCommand {
         /// same-session, sub-agent, or independent-session; the project policy lists the allowed modes.
         #[arg(long, value_name = "MODE")]
         mode: String,
-        /// The item revision whose criteria the verdicts address, as printed by show.
+        /// The start of the current acceptance contract, as printed by show.
         #[arg(long, value_name = "REVISION")]
         acceptance_basis: i64,
         /// The run-feed position the evaluator read through, as printed by show.
@@ -824,7 +824,7 @@ enum WorkCommand {
             requires = "link_basis"
         )]
         links: Vec<String>,
-        /// `acceptance_basis` from show; required with links and refuses any intervening work revision.
+        /// `acceptance_basis` from show; required with links and refuses an intervening acceptance-contract change.
         #[arg(long, requires = "links")]
         link_basis: Option<i64>,
         /// An optional item ref and what was delivered.

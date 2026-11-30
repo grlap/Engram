@@ -234,7 +234,10 @@ fn evaluate_word_records_verdicts_and_the_other_words_disclose_them() {
         )
         .expect_err("the pin bumped the revision; the printed basis is stale");
     assert!(
-        matches!(stale_basis.error, StoreError::WorkRevisionConflict { .. }),
+        matches!(
+            stale_basis.error,
+            StoreError::AcceptanceBasisConflict { .. }
+        ),
         "{stale_basis:?}"
     );
     let shown = verbs.show(&work_ref, at(6)).expect("show");

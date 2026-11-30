@@ -229,7 +229,7 @@ pub(super) struct EvaluateArgs {
     pub(super) work_ref: Option<String>,
     /// same-session, sub-agent, or independent-session; the project policy lists the allowed modes.
     pub(super) mode: String,
-    /// The item revision whose criteria the verdicts address, as printed by show.
+    /// The start of the current acceptance contract, as printed by show.
     pub(super) acceptance_basis: i64,
     /// The run-feed position the evaluator read through, as printed by show. A host check after it asks for a resubmission, unless it passed on the identity given as `source_id`; a source change after it voids the evaluation, unless it is to that identity.
     pub(super) evidence_basis: i64,
@@ -331,7 +331,7 @@ pub(super) struct NoteArgs {
 pub(super) struct DoneArgs {
     /// At most 64 explicit author links, not verification: criterion position and an existing note/gate locator.
     pub(super) links: Option<Vec<crate::work_service::WorkCriterionLinkInput>>,
-    /// Required with links; pass `acceptance_basis` from show. Any work revision change refuses.
+    /// Required with links; pass `acceptance_basis` from show. An acceptance-contract change refuses.
     pub(super) link_basis: Option<i64>,
     /// Item to complete; defaults to the focus.
     pub(super) work_ref: Option<String>,

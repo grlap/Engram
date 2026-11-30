@@ -45,6 +45,7 @@ pub(crate) const KIND: &str = "acceptance_evaluation";
 const OPERATION: &str = "record_acceptance_evaluation";
 const MAX_ATTEMPT_KEY_BYTES: usize = 256;
 
+pub(super) mod contract;
 mod historical;
 pub(crate) mod movement;
 pub(crate) use historical::{historical_evaluation_fault, historical_evaluation_mark_author};
@@ -185,8 +186,9 @@ impl SqliteStore {
     /// record; [`CarriedFailureRefusal::SelfAcknowledged`], naming it too,
     /// when an executor of the run names the failure its executor's revision
     /// carried; [`CarriedFailureRefusal::NothingToSupersede`] when nothing is
-    /// carried); and other [`StoreError`] values for stale
-    /// revisions, closed work, damaged projections, or persistence failures.
+    /// carried); [`StoreError::AcceptanceBasisConflict`] for a stale acceptance
+    /// basis; and other [`StoreError`] values for closed work, damaged
+    /// projections, or persistence failures.
     /// Nothing is appended on refusal.
     pub fn record_acceptance_evaluation<R: Redactor>(
         &mut self,
@@ -334,11 +336,12 @@ impl SqliteStore {
         if item.lifecycle != WorkLifecycle::Open {
             return Err(StoreError::WorkNotOpen(item.work_id));
         }
-        if item.revision != request.expected_work_revision {
-            return Err(StoreError::WorkRevisionConflict {
+        let acceptance_basis = contract::basis_on(&transaction, &item)?;
+        if acceptance_basis != request.expected_work_revision {
+            return Err(StoreError::AcceptanceBasisConflict {
                 work: item.work_id,
                 expected: request.expected_work_revision,
-                current: item.revision,
+                current: acceptance_basis,
             });
         }
         let run_id = item
@@ -352,7 +355,7 @@ impl SqliteStore {
             run_id,
             &imported_citations,
             false,
-            imported_uses.as_ref(),
+            imported_uses,
         )? {
             let claim = claim.as_ref().ok_or_else(|| {
                 refused(item.work_id, "imported citations require the current claim")
@@ -381,6 +384,7 @@ impl SqliteStore {
                 &imported_citations,
                 Some(declared),
                 request.recorded_at,
+                super::task_sync::evidence::consumption::ProofSelection::Evaluation,
             )?;
         }
         let policy = SqliteStore::load_acceptance_evaluation_policy_on(&transaction)?;
@@ -1094,7 +1098,10 @@ pub(crate) fn validate_completion_seal_acceptance_evaluation_on(
     }
     validate_evaluation_input_witness_on(connection, &evaluation)?;
     match citation_position(connection, seal.run_id, hash)? {
-        Some(position) if position <= seal.completion_cut.position => {}
+        Some(position)
+            if position <= seal.completion_cut.position
+                && evaluation.evaluated_cut.feed == FeedId::RunExecution(seal.run_id)
+                && (0..position).contains(&evaluation.evaluated_cut.position) => {}
         _ => {
             return Err(invalid(
                 "is not on the sealed run feed at or before the completion cut",
@@ -1114,11 +1121,37 @@ pub(crate) fn validate_completion_seal_acceptance_evaluation_on(
             "is not the newest evaluation on the run feed at the completion cut",
         ));
     }
-    let assurance = seal
-        .acceptance
-        .first()
-        .map_or(AssuranceLevel::Asserted, |result| result.assurance);
-    if derive_acceptance_results(&evaluation, assurance) != seal.acceptance {
+    for citation in evaluation
+        .verdicts
+        .iter()
+        .flat_map(|verdict| &verdict.evidence)
+    {
+        if citation_position(connection, seal.run_id, citation)?
+            .is_none_or(|position| position > evaluation.evaluated_cut.position)
+        {
+            return Err(invalid("cites evidence outside the evaluated cut"));
+        }
+    }
+    let accepted: WorkItem = load_typed_work_object(
+        connection,
+        &seal.accepted_work_revision_hash,
+        "work_item_revision",
+    )?;
+    let cut = seal.completion_cut.position;
+    if seal.completion_cut.feed != FeedId::RunExecution(seal.run_id)
+        || accepted.revision != seal.accepted_work_revision
+        || accepted.root_id != seal.root_id
+        || accepted.active_run_id != Some(seal.run_id)
+        || work_snapshot_before(connection, seal.run_id, seal.work_id, cut.saturating_add(1))?
+            .as_ref()
+            != Some(&accepted)
+        || !contract::judgment_is_current(connection, &accepted, seal.run_id, hash, &evaluation)?
+    {
+        return Err(invalid(
+            "does not judge the acceptance contract at the completion cut",
+        ));
+    }
+    if !seal_acceptance_matches_evaluation(seal, &evaluation) {
         return Err(invalid("does not derive the sealed acceptance vector"));
     }
     Ok(Some(evaluation))
@@ -1926,7 +1959,9 @@ fn staleness_named_live(
     } else {
         &legacy
     };
-    if let Some(reason) = staleness_before_move(connection, item, run_id, policy, record)? {
+    if let Some(reason) =
+        staleness_before_move(connection, item, run_id, policy, evaluation, record)?
+    {
         return Ok((Some(reason), StaleRecoveryContext::default()));
     }
     let evaluated_root = named_root_at_on(connection, run_id, record.evaluated_cut.position)?;
@@ -1986,17 +2021,26 @@ fn staleness_before_move(
     item: &WorkItem,
     run_id: WorkRunId,
     policy: &AcceptanceEvaluationPolicy,
+    evaluation: &ObjectId,
     record: &AcceptanceEvaluation,
 ) -> Result<Option<AcceptanceStaleReason>, StoreError> {
     if record.run_id != run_id {
         return Ok(Some(AcceptanceStaleReason::Run));
     }
-    if record.work_revision != item.revision
-        || record.work_revision_hash != *CanonicalObject::freeze(item)?.key()
-        || record.criteria != item.acceptance
-    {
+    if !contract::judgment_is_current(connection, item, run_id, evaluation, record)? {
         return Ok(Some(AcceptanceStaleReason::Revision));
     }
+    staleness_after_contract(connection, item, run_id, policy, record)
+}
+
+/// Policy and identity consumption checks after canonical contract currency.
+fn staleness_after_contract(
+    connection: &Connection,
+    item: &WorkItem,
+    run_id: WorkRunId,
+    policy: &AcceptanceEvaluationPolicy,
+    record: &AcceptanceEvaluation,
+) -> Result<Option<AcceptanceStaleReason>, StoreError> {
     match assess_named_root_binding(
         RootPhase::Consumption,
         record.named_root_binding.as_ref(),
@@ -2290,6 +2334,20 @@ pub(super) fn assess_live_on(
             },
         },
     )
+}
+
+/// The native and imported seal checks use the same frozen result derivation.
+pub(super) fn seal_acceptance_matches_evaluation(
+    seal: &CompletionSeal,
+    evaluation: &AcceptanceEvaluation,
+) -> bool {
+    !record_verdicts_malformed(evaluation)
+        && evaluation
+            .verdicts
+            .iter()
+            .flat_map(|verdict| &verdict.evidence)
+            .all(|id| evaluation.evidence_basis.contains(id))
+        && derive_acceptance_results(evaluation, seal.actor.assurance) == seal.acceptance
 }
 
 /// The sealed acceptance vector derived from a passing evaluation.

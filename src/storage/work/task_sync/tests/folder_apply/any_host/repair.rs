@@ -10,6 +10,59 @@ fn complete(task: &mut TaskDocument) {
 }
 
 #[test]
+fn historical_acceptance_basis_survives_a_later_reported_completion() {
+    for graph_restore in [false, true] {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut task = document("work before a reported completion", None);
+        task.acceptance_bindings
+            .push(crate::domain::AcceptanceBinding {
+                criterion: 1,
+                requirement: crate::VerificationRequirement {
+                    check_kind: crate::VerificationKind::Test,
+                    check_fingerprint: None,
+                },
+            });
+        let mut initial = fixture().tree;
+        initial.tasks = vec![task.clone()];
+        exchange(&mut store, &initial, "initial-import", 5).unwrap();
+        if graph_restore {
+            let saved = store
+                .save_work_graph_snapshot(
+                    &project(),
+                    &actor("snapshot-saver"),
+                    None,
+                    crate::WorkGraphSnapshotDestinationKind::Stdout,
+                    at(6),
+                    &crate::DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            let bytes = serde_json::to_vec(&saved.document).unwrap();
+            store = SqliteStore::open_in_memory().unwrap();
+            store
+                .load_work_graph_snapshot(
+                    &project(),
+                    &actor("snapshot-loader"),
+                    &bytes,
+                    false,
+                    at(7),
+                    &crate::DevelopmentNoopRedactor,
+                )
+                .unwrap();
+        }
+        let held = store.get_work_item(task.id).unwrap();
+        assert_eq!(held.revision, 1);
+        assert_eq!(store.acceptance_basis(&held).unwrap(), 1);
+        let incoming = edited(&exported(&store), task.id, complete);
+        exchange(&mut store, &incoming, "later-report", 8).unwrap();
+        let current = store.get_work_item(task.id).unwrap();
+        assert_eq!(current.lifecycle, WorkLifecycle::Completed);
+        assert_eq!(current.revision, 2);
+        assert_eq!(store.acceptance_basis(&current).unwrap(), 1);
+        assert_eq!(store.acceptance_basis(&held).unwrap(), 1);
+    }
+}
+
+#[test]
 fn an_expired_unreleased_claim_keeps_its_cancelled_run_fence_in_sync() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let original = store

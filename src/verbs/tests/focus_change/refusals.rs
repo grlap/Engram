@@ -462,7 +462,7 @@ fn an_evaluation_refused_after_input_checks_preserves_navigation() {
     assert!(
         matches!(
             error.error,
-            StoreError::WorkRevisionConflict {
+            StoreError::AcceptanceBasisConflict {
                 expected: 2,
                 current: 1,
                 ..

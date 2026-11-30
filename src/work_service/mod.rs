@@ -710,25 +710,26 @@ fn retry_stable_basis_matches(
 }
 
 fn completion_basis_refresh_is_safe(
+    store: &SqliteStore,
     stored: &WorkProtocolBasis,
     current: &WorkProtocolBasis,
     session_id: &SessionId,
-    unlinked_keyless: bool,
-) -> bool {
-    if unlinked_keyless {
+    input: &WorkCompleteInput,
+) -> Result<bool, StoreError> {
+    if input.links.is_empty() && input.idempotency_key.trim().is_empty() {
         let (Some(stored_work), Some(current_work), Some(current_claim)) = (
             stored.focused_work.as_ref(),
             current.focused_work.as_ref(),
             current.claim.as_ref(),
         ) else {
-            return false;
+            return Ok(false);
         };
         // No authority is inferred from this key. Refresh only onto this
         // session's active claim in the same open run; the mutation still
         // validates the live fence, evidence, and current acceptance.
         // An earlier foreign or released claim could only have refused before
         // core execution. It must not poison this session's later valid retry.
-        return stored_work.work_id == current_work.work_id
+        return Ok(stored_work.work_id == current_work.work_id
             && stored_work.lifecycle == WorkLifecycle::Open
             && current_work.lifecycle == WorkLifecycle::Open
             && stored.completion_run_id() == Some(current_claim.run_id)
@@ -738,7 +739,7 @@ fn completion_basis_refresh_is_safe(
             && current_claim.state == WorkClaimState::Active
             && stored.claim.as_ref().is_none_or(|claim| {
                 claim.work_id == stored_work.work_id && claim.run_id == current_claim.run_id
-            });
+            }));
     }
     let (Some(stored_work), Some(current_work), Some(stored_claim), Some(current_claim)) = (
         stored.focused_work.as_ref(),
@@ -746,10 +747,24 @@ fn completion_basis_refresh_is_safe(
         stored.claim.as_ref(),
         current.claim.as_ref(),
     ) else {
-        return false;
+        return Ok(false);
     };
 
-    stored_work == current_work
+    let work_matches = if input.links.is_empty() {
+        stored_work == current_work
+    } else {
+        stored_work.work_id == current_work.work_id
+            && stored_work.lifecycle == WorkLifecycle::Open
+            && stored_work.active_run_id == Some(current_claim.run_id)
+            && current_work.active_run_id == Some(current_claim.run_id)
+            && stored_claim.claim_id == current_claim.claim_id
+            && stored_claim.fence == current_claim.fence
+            && input
+                .link_basis
+                .is_some_and(|basis| basis <= stored_work.revision)
+            && input.link_basis == Some(store.acceptance_basis(current_work)?)
+    };
+    Ok(work_matches
         && current_work.lifecycle == WorkLifecycle::Open
         && stored_claim.work_id == current_work.work_id
         && current_claim.work_id == current_work.work_id
@@ -757,7 +772,7 @@ fn completion_basis_refresh_is_safe(
         && stored_claim.holder == *session_id
         && current_claim.holder == *session_id
         && stored_claim.state == WorkClaimState::Active
-        && current_claim.state == WorkClaimState::Active
+        && current_claim.state == WorkClaimState::Active)
 }
 
 #[allow(

@@ -25,7 +25,7 @@ fn criterion_links_pending_basis_refusal_never_discloses_derived_key() {
             Some(&reference),
             WorkUpdateInput::Revise {
                 patch: crate::WorkRevisionPatch {
-                    title: Some("Changed work".into()),
+                    outcome: Some("Changed work".into()),
                     ..Default::default()
                 },
                 idempotency_key: "revise".into(),
@@ -135,6 +135,15 @@ fn criterion_links_refused_intent_cannot_recover_another_completion() {
 
 #[test]
 fn criterion_links_same_mapping_does_not_prove_the_same_completion_intent() {
+    pending_child_completion(false);
+}
+
+#[test]
+fn criterion_links_pending_completion_retries_after_parent_label_edit() {
+    pending_child_completion(true);
+}
+
+fn pending_child_completion(retry_after_label: bool) {
     let (_home, verbs, _, _) = fixture();
     let reference = setup(&verbs);
     note(&verbs, &reference, "Original evidence", 2);
@@ -154,7 +163,9 @@ fn criterion_links_same_mapping_does_not_prove_the_same_completion_intent() {
         .unwrap()
         .to_owned();
     let mut request = input(&reference, basis(&verbs, &reference), 2, &locator);
-    request.summary = None;
+    if !retry_after_label {
+        request.summary = None;
+    }
     // The valid mapping is first refused by a real required-child barrier.
     assert!(verbs.done(request.clone(), at(5)).unwrap().owed);
     verbs
@@ -181,6 +192,33 @@ fn criterion_links_same_mapping_does_not_prove_the_same_completion_intent() {
             .unwrap()
             .owed
     );
+    if retry_after_label {
+        verbs
+            .service
+            .work_update_on(
+                Some(&reference),
+                WorkUpdateInput::Revise {
+                    patch: crate::WorkRevisionPatch {
+                        add_labels: vec!["ready-to-land".into()],
+                        ..Default::default()
+                    },
+                    idempotency_key: "label-parent".into(),
+                },
+                at(8),
+            )
+            .unwrap();
+        let done = verbs.done(request.clone(), at(9)).unwrap();
+        assert!(!done.owed, "{}", done.text());
+        assert_eq!(
+            done.value["acceptance_evidence"]["links"][0]["locator"],
+            locator
+        );
+        assert_eq!(
+            verbs.done(request, at(10)).unwrap().value["acceptance_evidence"],
+            done.value["acceptance_evidence"]
+        );
+        return;
+    }
     let mut other = request.clone();
     other.summary = Some("Different intent captures and checkpoints".into());
     assert!(!verbs.done(other, at(8)).unwrap().owed);

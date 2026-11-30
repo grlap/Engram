@@ -9,6 +9,80 @@ use crate::storage::concurrent_commit::{ITEM_FEED_HEAD, read_across_a_concurrent
 mod ancestor_diagnostics;
 mod concurrency;
 
+#[test]
+fn acceptance_basis_sql_work_seeks_past_repeated_evidence_instead_of_scanning_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let work = store
+        .create_work(
+            &root_request("acceptance-seek-cost", "root", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let held = claim(&mut store, &work, "holder", "claim", 1, 3600);
+    let work = store.get_work_item(work.work_id).unwrap();
+    let measure = |store: &SqliteStore| {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&steps);
+        store
+            .connection
+            .progress_handler(
+                1,
+                Some(move || {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        reset_work_event_decode_count();
+        let result = store.acceptance_basis(&work);
+        store
+            .connection
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            work_event_decode_count(),
+            1,
+            "decode creation once, not every repeated snapshot"
+        );
+        steps.load(Ordering::Relaxed)
+    };
+    for index in 0..16 {
+        evidence(
+            &mut store,
+            &work,
+            &held,
+            "holder",
+            &format!("note-{index}"),
+            2 + index,
+        );
+    }
+    let small = measure(&store);
+    for index in 16..64 {
+        evidence(
+            &mut store,
+            &work,
+            &held,
+            "holder",
+            &format!("note-{index}"),
+            2 + index,
+        );
+    }
+    let large = measure(&store);
+    assert!(
+        large < small * 2,
+        "four times the history must not cause linear SQL work: {small} -> {large} VM steps"
+    );
+    assert!(
+        large < 10_000,
+        "bounded indexed-seek fixture used {large} VM steps"
+    );
+}
+
 fn latest_event_id(store: &SqliteStore, work_id: WorkId) -> String {
     store
         .connection
@@ -185,7 +259,9 @@ fn claim_epoch_lookup_stops_at_the_newest_event_as_history_grows() {
                 work.work_id.0.to_string(),
                 held.accepted_work_revision,
                 held.claim_id.0.to_string(),
-                held.fence
+                held.fence,
+                1_i64,
+                i64::MAX,
             ])
             .expect("run the lookup");
         rows.next()

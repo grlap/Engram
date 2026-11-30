@@ -37,7 +37,7 @@ fn remote_receipt_diagnostics_revision_names_carried_and_current_values() {
     f.request.association.binding.work_revision = carried;
     let detail = refusal_detail(&mut f, RemoteVerificationReason::AssociationStale);
     assert!(detail.contains(&format!("observed_work_revision={carried}")));
-    assert!(detail.contains(&format!("expected_work_revision={current}")));
+    assert!(detail.contains(&format!("expected_revision_range={current}..={current}")));
 }
 
 #[test]

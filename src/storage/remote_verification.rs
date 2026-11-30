@@ -43,15 +43,20 @@ pub(super) fn row_matches(
         &receipt.operation,
         REMOTE_VERIFICATION_ASSOCIATION_KIND,
     )?;
-    // A repeated delivery under another key reports the delivery it repeats,
-    // so the record's own key may differ; everything else is the same request.
+    // A repeated delivery uses the original receipt. Its key and general
+    // revision can differ while the destination and its contract agree.
     if record.project_id != intent.project_id
         || record.session_id != intent.session_id
         || record.request.completion != intent.request.completion
-        || record.request.association != intent.request.association
         || record.origin != receipt.origin
         || record.qualification != receipt.qualification
         || receipt.verifications.len() != usize::from(record.qualification.credited)
+        || !super::work::retained_remote_association_matches_on(
+            connection,
+            &intent.project_id,
+            &record.request.association,
+            &intent.request.association,
+        )?
     {
         return Ok(false);
     }

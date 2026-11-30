@@ -49,6 +49,7 @@ fn historical_input_decision_cannot_hide_a_newer_failed_check_inside_its_cut() {
         &mut fixture,
         root.path(),
         true,
+        VerificationKind::Test,
         selected.check_fingerprint,
     );
     let request = request_at_current_tail(&mut fixture, &request, &failed.operation);
@@ -214,6 +215,7 @@ fn record_later_check(
         fixture,
         root,
         failed,
+        VerificationKind::Test,
         ObjectId::from_canonical_bytes(b"cargo test --lib"),
     )
 }
@@ -223,16 +225,22 @@ fn history_object<T: serde::de::DeserializeOwned>(fixture: &Fixture, id: &Object
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn record_later_check_with_fingerprint(
+pub(super) fn record_later_check_with_fingerprint(
     fixture: &mut Fixture,
     root: &std::path::Path,
     failed: bool,
+    kind: VerificationKind,
     fingerprint: ObjectId,
 ) -> crate::domain::RegisteredVerificationReceipt {
     let outcome = if failed {
         RegisteredVerificationOutcome::Failed
     } else {
         RegisteredVerificationOutcome::Passed
+    };
+    let command = if kind == VerificationKind::Lint {
+        "cargo clippy"
+    } else {
+        "cargo test --lib"
     };
     let source_id = source(root);
     let request = RegisteredVerificationRequest {
@@ -255,15 +263,15 @@ fn record_later_check_with_fingerprint(
         },
         run: RegisteredVerificationRun {
             mode: "focused".into(),
-            command: "cargo test --lib".into(),
+            command: command.into(),
             started_at: at(26),
             finished_at: at(29),
             outcome,
         },
         checks: vec![RegisteredVerificationCheck {
             stage: "focused".into(),
-            check_kind: VerificationKind::Test,
-            command: "cargo test --lib".into(),
+            check_kind: kind,
+            command: command.into(),
             check_fingerprint: fingerprint,
             started_at: Some(at(27)),
             completed_at: Some(at(29)),

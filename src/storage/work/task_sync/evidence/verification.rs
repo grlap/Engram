@@ -73,6 +73,50 @@ pub(crate) fn union_on(connection: &Connection, key: &ExecutionKey) -> Result<Ex
     })
 }
 
+/// Read the terminal union for the producer of a native verification used at completion.
+pub(crate) fn producer_terminal_conflicted_on(
+    connection: &Connection,
+    producer: &ObjectId,
+) -> Result<bool> {
+    let (kind, bytes) = object_on(connection, producer)?
+        .ok_or_else(|| invalid("verification producer is missing"))?;
+    producer_terminal_conflicted(connection, producer, &kind, &bytes)
+}
+
+/// The caller has resolved the producer in the native or retained namespace.
+pub(super) fn producer_terminal_conflicted(
+    connection: &Connection,
+    producer: &ObjectId,
+    kind: &str,
+    bytes: &[u8],
+) -> Result<bool> {
+    if kind != crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND {
+        return Ok(false);
+    }
+    let fact = TerminalFact::from_bytes(
+        producer.clone(),
+        RecordKind::RemoteVerificationAssociation,
+        bytes,
+    )?
+    .ok_or_else(|| invalid("remote verification lacks a terminal result"))?;
+    // Require this exact association in the index for its recorded execution.
+    connection
+        .query_row(
+            "SELECT k.conflicted FROM work_task_sync_evidence_execution_keys k
+         JOIN work_task_sync_evidence_terminals t USING(project_id,host_id,run_id)
+         WHERE k.project_id=?1 AND k.host_id=?2 AND k.run_id=?3 AND t.object_id=?4",
+            params![
+                fact.key.project.0,
+                fact.key.host,
+                fact.key.run,
+                producer.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| invalid("remote verification has no indexed terminal"))
+}
+
 fn append_fact(connection: &Connection, fact: &TerminalFact) -> Result<()> {
     let key = &fact.key;
     let representative: Option<String> = connection.query_row(

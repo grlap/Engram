@@ -92,6 +92,7 @@ fn commit_linked_completion_without_finishing(
                 completed_at: now,
             },
             &DevelopmentNoopRedactor,
+            &[],
         )
         .expect("completion core commits")
     {
@@ -274,6 +275,10 @@ fn how_the_host_found_a_change_is_shown_on_its_obligation_open_and_waived() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one interrupted linked completion covers its planning revision and waiver cut"
+)]
 fn interrupted_no_capture_completion_with_links_replays_after_an_untested_change() {
     let directory = crate::test_support::temp_home().expect("temp directory");
     let database = directory.path().join("engram.sqlite3");
@@ -325,12 +330,24 @@ fn interrupted_no_capture_completion_with_links_replays_after_an_untested_change
     .expect("evidence id");
     service
         .work_update(
+            WorkUpdateInput::Revise {
+                patch: crate::WorkRevisionPatch {
+                    add_labels: vec!["ready-to-land".into()],
+                    ..Default::default()
+                },
+                idempotency_key: "untested-links-metadata".into(),
+            },
+            at(4),
+        )
+        .expect("revise label without changing acceptance");
+    service
+        .work_update(
             WorkUpdateInput::Checkpoint {
                 summary: "acknowledge the completion evidence".into(),
                 evidence: None,
                 idempotency_key: "untested-links-checkpoint".into(),
             },
-            at(4),
+            at(5),
         )
         .expect("checkpoint");
     let input = WorkCompleteInput {
@@ -342,8 +359,10 @@ fn interrupted_no_capture_completion_with_links_replays_after_an_untested_change
         capture: None,
         ..completion_input("no capture", "untested-links-completion")
     };
-    let seal = commit_linked_completion_without_finishing(&service, &input, at(5));
+    let seal = commit_linked_completion_without_finishing(&service, &input, at(6));
+    assert_ne!(input.link_basis, Some(seal.accepted_work_revision));
     let store = service.store().expect("sealed store");
+    let seal_id = store.stored_seal_id(&seal);
     let checkpoint: crate::domain::WorkCheckpoint = store
         .get(seal.checkpoint.as_ref().expect("sealed checkpoint"))
         .expect("load checkpoint")
@@ -357,12 +376,21 @@ fn interrupted_no_capture_completion_with_links_replays_after_an_untested_change
     );
     drop(store);
 
+    let changed_intent = WorkCompleteInput {
+        link_basis: Some(seal.accepted_work_revision),
+        ..input.clone()
+    };
+    assert!(matches!(
+        service.work_complete(changed_intent, at(7)),
+        Err(StoreError::WorkOperationIdempotencyConflict { .. })
+    ));
     let replay = service
-        .work_complete(input, at(6))
+        .work_complete(input, at(8))
         .expect("the interrupted completion replays");
     let WorkCompleteResult::Completed(receipt) = replay else {
         panic!("an interrupted completion must replay its seal");
     };
+    assert_eq!(receipt.seal, seal_id);
     assert_eq!(receipt.run_id, seal.run_id);
     assert_eq!(receipt.obligation_page.untested_total, 1);
     assert!(

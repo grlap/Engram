@@ -200,6 +200,7 @@ pub(super) fn commit_completion_core_without_finishing(
                 completed_at: now,
             },
             &DevelopmentNoopRedactor,
+            &[],
         )
         .expect("completion core commits")
     {

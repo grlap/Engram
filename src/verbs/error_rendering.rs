@@ -217,6 +217,16 @@ pub fn store_error_value(error: &StoreError) -> Value {
             "current_revision": current,
             "remedy": "run show for the affected item before retrying with a new idempotency_key",
         }),
+        StoreError::AcceptanceBasisConflict {
+            work,
+            expected,
+            current,
+        } => json!({
+            "work_id": work,
+            "expected_acceptance_basis": expected,
+            "current_acceptance_basis": current,
+            "remedy": "run show for the affected item and use its acceptance_basis for a new evaluation attempt",
+        }),
         StoreError::WorkOperationIdempotencyConflict { operation, key } => json!({
             "operation": operation,
             "idempotency_key": key,
@@ -420,6 +430,7 @@ fn error_code(error: &StoreError) -> &'static str {
         StoreError::InvalidWorkProjection(_) => "work_projection_invalid",
         StoreError::TaskSyncRefused { refusal, .. } => refusal.code(),
         StoreError::WorkRevisionConflict { .. } => "work_revision_conflict",
+        StoreError::AcceptanceBasisConflict { .. } => "acceptance_basis_conflict",
         StoreError::WorkOperationIdempotencyConflict { .. } => "work_idempotency_conflict",
         StoreError::WorkDecompositionRetryConflict { .. } => "work_decomposition_retry_conflict",
         StoreError::WorkDependencyCycle => "work_dependency_cycle",

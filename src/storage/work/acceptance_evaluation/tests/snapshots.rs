@@ -77,7 +77,7 @@ fn revise_and_re_evaluate(
             &work,
             &claim,
             WorkRevisionPatch {
-                title: Some("revised partway through the read".into()),
+                acceptance: Some(vec!["revised acceptance during the read".into()]),
                 ..empty_patch()
             },
             "snapshot-revise",

@@ -41,13 +41,8 @@ pub(super) fn inspect(
     if let Some(refusal) = super::source_refusal(comparison) {
         return Ok(Some(refusal));
     }
-    let live_commit = if let Some(decision) = &record.registered_input_decision {
-        validate_input(history, record, root, feed, decision)?;
-        true
-    } else {
-        false
-    };
-    let witnessed_after = super::witness::validate(history, record, root, feed)?;
+    let live_commit = record.registered_input_decision.is_some();
+    let witnessed_after = recorded_input_at_cut(history, record, root, feed)?;
     let mut current = history.current_source(feed, root)?;
     if current
         .as_ref()
@@ -75,12 +70,17 @@ pub(super) fn inspect(
                 id,
             )?;
             if kind == "verification_evidence" {
-                let (check, producer, _) = candidate_facts_on(
+                let (check, producer, execution) = candidate_facts_on(
                     history.connection,
                     history.project,
                     &history.request.origin,
                     id,
                 )?;
+                if let Some(key) = execution
+                    && super::super::verification::union_on(history.connection, &key)?.conflicted
+                {
+                    return Ok(Some(Refusal::CitationIneligible));
+                }
                 git_input |= producer.registered_git_basis(&check).is_some()
                     || producer.registered_source_id_basis(&check).is_some();
             }
@@ -273,6 +273,20 @@ pub(super) fn latest_root(
     Ok(selected.as_ref() == expected)
 }
 
+/// The recorded source proof is checked at the evaluation's own cut even
+/// when a parent is the only seal the receiver requested.
+pub(super) fn recorded_input_at_cut(
+    history: &History<'_>,
+    record: &AcceptanceEvaluation,
+    root: &NamedRootBindingEvent,
+    feed: &FeedId,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if let Some(decision) = &record.registered_input_decision {
+        validate_input(history, record, root, feed, decision)?;
+    }
+    super::witness::validate(history, record, root, feed)
+}
+
 fn validate_input(
     history: &History<'_>,
     record: &AcceptanceEvaluation,
@@ -300,10 +314,10 @@ fn validate_input(
         history,
         feed,
         decision,
-        record.work_id,
-        record.run_id,
+        (record.work_id, record.run_id),
         record.evaluated_cut.position,
         None,
+        true,
     )?;
     Ok(())
 }
@@ -312,10 +326,10 @@ pub(super) fn validate_decision(
     history: &History<'_>,
     feed: &FeedId,
     decision: &RegisteredInputDecision,
-    work: WorkId,
-    run: WorkRunId,
+    (work, run): (WorkId, WorkRunId),
     cut: i64,
     requirement: Option<&VerificationRequirement>,
+    check_terminal: bool,
 ) -> Result<VerificationEvidence> {
     let (check, producer, execution) = candidate_facts_on(
         history.connection,
@@ -353,7 +367,8 @@ pub(super) fn validate_decision(
             .map_err(super::super::store_error)
         },
     )?;
-    if let Some(key) = execution
+    if check_terminal
+        && let Some(key) = execution
         && super::super::verification::union_on(history.connection, &key)?.conflicted
     {
         return Err(invalid("historical input terminal execution is conflicted"));

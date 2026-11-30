@@ -9,7 +9,12 @@ use crate::storage::work::completion::{ForeignChange, foreign_change_may_match};
 use crate::storage::work::task_sync::evidence::acceptance::movement;
 use crate::storage::work::task_sync::evidence::acceptance::{History, Result, invalid};
 use crate::storage::work::task_sync::evidence::verification;
+use crate::task_sync::evidence::consumption::{
+    CONSUMPTION_KIND, ConsumedProof, ImportedEvidenceConsumption,
+};
 use crate::{FeedId, ObjectId};
+
+mod replacement;
 
 pub(super) fn validate(
     history: &History<'_>,
@@ -18,6 +23,7 @@ pub(super) fn validate(
     definition: &WorkObligation,
     resolution: &WorkObligationResolutionEvent,
     position: i64,
+    requires_current_credit: bool,
 ) -> Result<bool> {
     match &resolution.resolution {
         WorkObligationResolution::Satisfied {
@@ -40,6 +46,7 @@ pub(super) fn validate(
                     evidence,
                     evaluated_cut,
                     position,
+                    requires_current_credit,
                 );
             }
             if evaluated_cut.feed != *feed
@@ -55,7 +62,15 @@ pub(super) fn validate(
             {
                 return Ok(false);
             }
-            if let Some(decision) = &resolution.registered_input_decision {
+            let select_native = requires_current_credit
+                && crate::control::acceptance_binding_criterion(&definition.rule).is_some();
+            let check_terminal = (requires_current_credit && !select_native)
+                || seal.acceptance_evaluation.is_none()
+                || seal
+                    .acceptance
+                    .iter()
+                    .any(|result| result.evidence.contains(evidence));
+            let valid = if let Some(decision) = &resolution.registered_input_decision {
                 if &decision.verification != evidence {
                     return Ok(false);
                 }
@@ -63,10 +78,10 @@ pub(super) fn validate(
                     history,
                     feed,
                     decision,
-                    seal.work_id,
-                    seal.run_id,
+                    (seal.work_id, seal.run_id),
                     evaluated_cut.position,
                     Some(&definition.requirement),
+                    check_terminal,
                 )?;
                 let root = context::root_at(
                     history,
@@ -77,13 +92,24 @@ pub(super) fn validate(
                 if !source_allowed(history, feed, definition, root.as_ref())? {
                     return Ok(false);
                 }
-                return Ok(
-                    crate::control::acceptance_binding_criterion(&definition.rule).is_none()
-                        || movement::position(history, feed, evidence)?
-                            > definition.trigger_position.position,
-                );
+                crate::control::acceptance_binding_criterion(&definition.rule).is_none()
+                    || movement::position(history, feed, evidence)?
+                        > definition.trigger_position.position
+            } else {
+                ordinary(
+                    history,
+                    feed,
+                    definition,
+                    evidence,
+                    evaluated_cut,
+                    check_terminal,
+                    None,
+                )?
+            };
+            if !valid || !select_native {
+                return Ok(valid);
             }
-            ordinary(history, feed, definition, evidence, evaluated_cut)
+            replacement::native_binding_at_completion(history, seal, definition, evidence)
         }
         WorkObligationResolution::Waived { waived_by, reason } => {
             Ok(resolution.registered_input_decision.is_none()
@@ -129,10 +155,8 @@ fn imported(
     id: &ObjectId,
     cut: &FeedPosition,
     position: i64,
+    requires_current_credit: bool,
 ) -> Result<bool> {
-    use crate::task_sync::evidence::consumption::{
-        CONSUMPTION_KIND, ConsumedProof, ImportedEvidenceConsumption,
-    };
     let record: ImportedEvidenceConsumption = history.load(id, CONSUMPTION_KIND)?;
     // The same immutable structural validator as native doctor; it never asks
     // foreign claim ids to acquire live authority in this store.
@@ -147,6 +171,31 @@ fn imported(
         || !history.member(feed, id, CONSUMPTION_KIND, cut.position)?
         || movement::position(history, feed, id)? <= definition.trigger_position.position
     {
+        return Ok(false);
+    }
+    if !matches_imported(
+        history,
+        feed,
+        definition,
+        &record,
+        seal.acceptance_evaluation.is_none(),
+    )? {
+        return Ok(false);
+    }
+    if requires_current_credit {
+        return replacement::supports_at_completion(history, seal, definition, &record);
+    }
+    Ok(true)
+}
+
+fn matches_imported(
+    history: &History<'_>,
+    feed: &FeedId,
+    definition: &WorkObligation,
+    record: &ImportedEvidenceConsumption,
+    check_terminal: bool,
+) -> Result<bool> {
+    if record.destination_cut < definition.trigger_position.position {
         return Ok(false);
     }
     let root = context::root_at(
@@ -181,16 +230,16 @@ fn imported(
             if requirement != &definition.requirement {
                 return Ok(false);
             }
-            // The consumption remains a valid historical fact. A NEW onward
-            // use must still resolve its original execution against today's
-            // terminal union, just as an ordinary verification does below.
+            // Always resolve the original producer. Check later terminal facts
+            // when this resolution supplies verification credit at completion.
             let (check, _, execution) = verification::applicability::candidate_facts_on(
                 history.connection,
                 history.project,
                 origin,
                 original,
             )?;
-            if let Some(key) = execution
+            if check_terminal
+                && let Some(key) = execution
                 && verification::union_on(history.connection, &key)?.conflicted
             {
                 return Ok(false);
@@ -242,6 +291,8 @@ fn ordinary(
     definition: &WorkObligation,
     evidence: &ObjectId,
     cut: &FeedPosition,
+    check_terminal: bool,
+    measured_input: Option<&crate::source::SourceId>,
 ) -> Result<bool> {
     let (check, producer, execution) = verification::applicability::candidate_facts_on(
         history.connection,
@@ -249,7 +300,8 @@ fn ordinary(
         &history.request.origin,
         evidence,
     )?;
-    if let Some(key) = execution
+    if check_terminal
+        && let Some(key) = execution
         && verification::union_on(history.connection, &key)?.conflicted
     {
         return Ok(false);
@@ -264,8 +316,20 @@ fn ordinary(
     if !source_allowed(history, feed, definition, root.as_ref())? {
         return Ok(false);
     }
-    let sources = context::sources(history, feed, root.as_ref(), cut.position)?;
+    let mut sources = context::sources(history, feed, root.as_ref(), cut.position)?;
     let binding_rule = crate::control::acceptance_binding_criterion(&definition.rule).is_some();
+    // A registered check on the measured input remains applicable after a
+    // change and restore. Reconstruct the same decision as the binding writer.
+    let live_input = binding_rule
+        && root.is_some()
+        && producer.has_registered_live_input(&check)
+        && measured_input.is_some_and(|source| check.source_basis.matches_measured_input(source));
+    if live_input {
+        sources.latest_mutation = None;
+        sources.latest_sighting = None;
+        sources.unknown_change = None;
+        sources.measured = None;
+    }
     let trigger = if binding_rule {
         None
     } else {
@@ -306,7 +370,7 @@ fn ordinary(
     if assessment != crate::control::ObligationAssessment::Matches {
         return Ok(false);
     }
-    if binding_rule && check.source_basis.source_id().is_none() {
+    if binding_rule && !live_input && check.source_basis.source_id().is_none() {
         let mut barrier = false;
         if !history.walk(feed, cut.position, |at, id, kind| {
             if kind != "unadmitted_execution_observation" {

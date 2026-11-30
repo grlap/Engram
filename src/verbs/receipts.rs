@@ -800,6 +800,10 @@ impl VerbError {
                 vec!["the item changed underneath this call; look again and repeat it".into()],
                 vec![format!("engram work show {target}")],
             ),
+            StoreError::AcceptanceBasisConflict { .. } => (
+                vec!["read show again and use its acceptance_basis for a new evaluation attempt".into()],
+                vec![format!("engram work show {target}")],
+            ),
             _ => (vec![message], Vec::new()),
         };
         Guidance { reminders, next }

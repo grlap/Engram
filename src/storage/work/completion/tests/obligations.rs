@@ -140,6 +140,7 @@ fn a_recovery_answer_never_names_the_untested_waivers_it_rolls_back() {
         .complete_work_for_protocol(
             &completion_request(&work, &claim, "runner", &generic, "recovery-completion", 7),
             &DevelopmentNoopRedactor,
+            &[],
         )
         .expect("a missing contributor is a typed recovery");
     let CompleteWorkStorageResult::Recovery(snapshot) = answer else {

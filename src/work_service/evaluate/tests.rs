@@ -312,7 +312,7 @@ fn evaluate_records_under_policy_and_completion_consumes_it() {
         )
         .expect_err("a different acceptance basis refuses");
     assert!(
-        matches!(stale_basis, StoreError::WorkRevisionConflict { .. }),
+        matches!(stale_basis, StoreError::AcceptanceBasisConflict { .. }),
         "{stale_basis:?}"
     );
     let unknown_mode = service

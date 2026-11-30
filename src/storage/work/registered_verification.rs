@@ -196,7 +196,11 @@ fn validate_association(
     validate_root_lineage(tx, registration)?;
     // A lost claim, closed ancestor or moved root is named before an edit
     // that may have come with it.
-    if item.revision != binding.work_revision {
+    if !super::acceptance_evaluation::contract::revision_is_current(
+        tx,
+        &item,
+        binding.work_revision,
+    )? {
         return Err(refused("work_revision", "work changed since registration"));
     }
     let live = super::query::load_work_claim_optional(tx, binding.run_id)?.is_some_and(|claim| {

@@ -486,6 +486,7 @@ fn a_missing_session_reads_after_earlier_reasons_and_before_later_ones() {
     );
     let mut revised = work.clone();
     revised.revision += 1;
+    revised.acceptance = vec!["a changed acceptance contract".into()];
     assert_eq!(
         assess(
             &revised,
@@ -513,24 +514,22 @@ fn a_missing_session_reads_after_earlier_reasons_and_before_later_ones() {
     );
     let mut unmarked = work.clone();
     unmarked.evaluation_mode = None;
-    let mut unmarked_missing = missing.clone();
-    unmarked_missing.work_revision_hash = CanonicalObject::freeze(&unmarked)
-        .expect("unmarked revision")
-        .key()
-        .clone();
     let both = policy(
         &[Mode::SameSession, Mode::IndependentSession],
         MechanicalBasis::Asserted,
         false,
     );
     assert_eq!(
-        assess(
+        // As in the mode/pin matrix, this synthetic unmarked input targets
+        // policy precedence after currency, without fabricating history.
+        staleness_after_contract(
+            &fx.store.connection,
             &unmarked,
             held.run_id,
             &both,
-            &unmarked_missing,
-            SourceCheck::Unmeasured
-        ),
+            &missing,
+        )
+        .expect("unmarked policy assessment"),
         Some(AcceptanceStaleReason::Policy)
     );
     // Later: a source fingerprint that does not match.
@@ -796,6 +795,7 @@ fn a_malformed_record_reads_after_earlier_reasons_and_identity() {
     );
     let mut revised = work.clone();
     revised.revision += 1;
+    revised.acceptance = vec!["a changed acceptance contract".into()];
     assert_eq!(
         assess(&revised, &admitted, &malformed),
         Some(AcceptanceStaleReason::Revision)

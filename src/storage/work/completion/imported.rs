@@ -50,17 +50,11 @@ pub(super) fn derive_on(
 pub(super) fn select_on(
     connection: &Connection,
     request: &crate::domain::CompleteWorkRequest,
-    uses: Option<&consumption::LiveUses>,
+    uses: Option<consumption::LiveUses>,
+    selected_evidence: &[ObjectId],
+    native_results: Option<&[crate::domain::AcceptanceResult]>,
 ) -> Result<consumption::SelectedUses> {
-    let Some(uses) = consumption::reselect_on(
-        connection,
-        request.work_id,
-        request.run_id,
-        &request.evidence,
-        true,
-        uses,
-    )?
-    else {
+    let Some(uses) = uses else {
         return Ok(consumption::SelectedUses::default());
     };
     let run = super::load_work_run(connection, request.run_id)?;
@@ -75,9 +69,13 @@ pub(super) fn select_on(
     let selected = uses.validate_on(
         connection,
         &binding,
-        &request.evidence,
+        selected_evidence,
         request.source_id.as_ref(),
         request.completed_at,
+        native_results.map_or(
+            consumption::ProofSelection::Completion,
+            consumption::ProofSelection::EvaluatedCompletion,
+        ),
     )?;
     Ok(selected)
 }
@@ -138,6 +136,25 @@ pub(in crate::storage::work) fn append_on(
         }
     }
     Ok(())
+}
+
+/// A later imported check may carry the obligation only when this completion
+/// qualified it, includes it in the seal, and the original matcher admits it.
+pub(super) fn has_replacement_on(
+    connection: &Connection,
+    uses: &consumption::SelectedUses,
+    obligation: &WorkObligation,
+    cut: &FeedPosition,
+    included: &[ObjectId],
+    after: i64,
+) -> Result<bool> {
+    uses.has_replacement_on(connection, included, |record| {
+        let id = &record.request.consumption;
+        Ok(
+            run_feed_position_for_object_on(connection, obligation.run_id, id)?.position > after
+                && matches_obligation_on(connection, record, obligation, cut)?,
+        )
+    })
 }
 
 /// Check an immutable resolution against its original local selection cut.

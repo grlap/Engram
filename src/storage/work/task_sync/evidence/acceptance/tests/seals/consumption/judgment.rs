@@ -5,10 +5,24 @@ use crate::task_sync::evidence::consumption::{
     CONSUMPTION_KIND, ConsumedProof, ImportedEvidenceConsumption,
 };
 
-fn judge(
+pub(super) fn judge(
     target: &mut Fixture,
     root: &std::path::Path,
     cited: &ObjectId,
+) -> crate::storage::work::acceptance_evaluation::AcceptanceEvaluationReceipt {
+    judge_citations(
+        target,
+        root,
+        std::slice::from_ref(cited),
+        AcceptanceBasis::Judgment,
+    )
+}
+
+pub(super) fn judge_citations(
+    target: &mut Fixture,
+    root: &std::path::Path,
+    citations: &[ObjectId],
+    basis: AcceptanceBasis,
 ) -> crate::storage::work::acceptance_evaluation::AcceptanceEvaluationReceipt {
     enable(&mut target.store);
     let cut = crate::storage::work::feeds::current_run_feed_cut_on(
@@ -16,13 +30,15 @@ fn judge(
         target.binding.run_id,
     )
     .unwrap();
+    let work = target.store.get_work_item(target.binding.work_id).unwrap();
+    let acceptance_basis = target.store.acceptance_basis(&work).unwrap();
     target
         .store
         .record_acceptance_evaluation_registering(
             &RecordAcceptanceEvaluationRequest {
                 project_id: project(),
                 work_id: target.binding.work_id,
-                expected_work_revision: target.binding.work_revision,
+                expected_work_revision: acceptance_basis,
                 evaluated_through: cut.position,
                 mode: AcceptanceEvaluationMode::IndependentSession,
                 execution_identity: None,
@@ -37,9 +53,9 @@ fn judge(
                 verdicts: vec![CriterionVerdictInput {
                     criterion: 1,
                     verdict: AcceptanceVerdict::Pass,
-                    basis: AcceptanceBasis::Judgment,
+                    basis,
                     rationale: "judged the consumed imported check".into(),
-                    evidence: vec![cited.clone()],
+                    evidence: citations.to_vec(),
                 }],
                 evaluator: actor("reviewer"),
                 attempt_key: Some("judged-consumption".into()),

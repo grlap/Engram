@@ -103,21 +103,81 @@ pub(in crate::storage::work) fn latest_restored_record(
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    row.map(|(generation_index, stored_hash)| {
-        let hash = ObjectId::from_stored(stored_hash.clone())
-            .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-        let record: RestoredRecord =
-            load_typed_work_object(connection, &hash, "work_restored_record")?;
-        if record.work_id != work_id
-            || i64::try_from(record.generation_index).ok() != Some(generation_index)
-        {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "restored record for {work_id:?} differs from its projection binding"
-            )));
+    row.map(|(generation, id)| read_restored_record(connection, work_id, generation, id))
+        .transpose()
+}
+
+/// The newest layer installed at revision one. A graph load can install
+/// several layers at once; a later local completion report adds a layer.
+pub(in crate::storage::work) fn restored_record_before_report(
+    connection: &Connection,
+    item: &WorkItem,
+    first_report: Option<&ObjectId>,
+) -> Result<Option<(ObjectId, RestoredRecord)>, StoreError> {
+    let work_id = item.work_id;
+    let first_report = if let Some(report) = first_report {
+        Some(report.as_str().to_owned())
+    } else {
+        let has_later_revision = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_items WHERE work_id = ?1 AND revision > ?2)",
+            params![work_id.0.to_string(), item.revision],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_later_revision {
+            return latest_restored_record(connection, work_id);
         }
-        Ok((hash, record))
-    })
-    .transpose()
+        // The historical revision walk can stop before a report that is
+        // already present. Find the first local report outside that cutoff.
+        connection
+            .query_row(
+                "SELECT json_extract(object.canonical_json, '$.transition.record')
+                 FROM work_feed_entries entry INDEXED BY work_feed_entries_work_event_item
+                 JOIN objects object ON object.object_id = entry.object_id
+                 WHERE entry.feed_kind = 'project' AND entry.work_id = ?1
+                   AND entry.work_id IS NOT NULL AND entry.object_kind = 'work_event'
+                   AND object.object_kind = 'work_event'
+                   AND json_extract(object.canonical_json, '$.transition.kind') = 'completion_reported'
+                 ORDER BY entry.position LIMIT 1",
+                [work_id.0.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    };
+    let Some(first_report) = first_report else {
+        return latest_restored_record(connection, work_id);
+    };
+    let row = connection
+        .query_row(
+            "SELECT previous.generation_index, previous.record_id
+             FROM work_restored_records report
+             JOIN work_restored_records previous ON previous.work_id = report.work_id
+               AND previous.generation_index = report.generation_index - 1
+             WHERE report.work_id = ?1 AND report.record_id = ?2",
+            params![work_id.0.to_string(), first_report],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    row.map(|(generation, id)| read_restored_record(connection, work_id, generation, id))
+        .transpose()
+}
+
+fn read_restored_record(
+    connection: &Connection,
+    work_id: WorkId,
+    generation_index: i64,
+    stored_id: String,
+) -> Result<(ObjectId, RestoredRecord), StoreError> {
+    let id =
+        ObjectId::from_stored(stored_id.clone()).ok_or(StoreError::InvalidStoredKey(stored_id))?;
+    let record: RestoredRecord = load_typed_work_object(connection, &id, "work_restored_record")?;
+    if record.work_id != work_id
+        || i64::try_from(record.generation_index).ok() != Some(generation_index)
+    {
+        return Err(StoreError::InvalidWorkProjection(format!(
+            "restored record for {work_id:?} differs from its projection binding"
+        )));
+    }
+    Ok((id, record))
 }
 
 pub(in crate::storage::work) fn restored_records_for_item(

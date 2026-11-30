@@ -19,7 +19,9 @@ mod projections;
 mod selection;
 pub(in crate::storage::work) use projections::expected_projection_on;
 pub(crate) use projections::{rebuild, verify};
-pub(crate) use selection::{LiveUses, SelectedUses, measure_selected_on, reselect_on};
+pub(crate) use selection::{
+    LiveUses, ProofSelection, SelectedUses, measure_selected_on, reselect_on,
+};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -254,6 +256,7 @@ fn destination_current_on(
     record: &ImportedEvidenceConsumption,
     binding: &ControlWorkBinding,
     measured: &MeasuredDestination,
+    use_contract_basis: bool,
 ) -> Result<bool> {
     let item = crate::storage::work::query::load_work_item(connection, binding.work_id)?;
     let run = crate::storage::work::query::load_work_run(connection, binding.run_id)?;
@@ -264,7 +267,11 @@ fn destination_current_on(
         binding.claim_id,
         i64::MAX,
     )?;
-    Ok(record.request.binding == *binding
+    let mut expected = record.request.binding.clone();
+    if use_contract_basis {
+        expected.work_revision = binding.work_revision;
+    }
+    Ok(expected == *binding
         && item.active_run_id == Some(binding.run_id)
         && run.generation == record.generation
         && !run.is_finished()
@@ -276,7 +283,8 @@ fn destination_current_on(
         && root.is_some_and(|(_, id, event)| {
             id == record.named_root && event.kind == crate::domain::NamedRootBindingKind::Bound
         })
-        && CanonicalObject::freeze(&item)?.key() == &record.governing_fingerprint
+        && (record.governing == item
+            || use_contract_basis && consumption_contract_current(connection, record, &item)?)
         && measured.source == record.source)
 }
 
@@ -286,11 +294,17 @@ pub(crate) fn current_on(
     binding: &ControlWorkBinding,
     measured: &MeasuredDestination,
     now: DateTime<Utc>,
+    use_contract_basis: bool,
 ) -> Result<Option<Vec<crate::domain::AcceptanceResult>>> {
-    if record.request.binding != *binding {
+    let original = &record.request.binding;
+    let mut expected = original.clone();
+    if use_contract_basis {
+        expected.work_revision = binding.work_revision;
+    }
+    if expected != *binding {
         return Err(invalid("imported consumption belongs to another claim"));
     }
-    let destination = binding_destination_on(
+    let mut destination = binding_destination_on(
         connection,
         &record.project_id,
         &record.session_id,
@@ -301,6 +315,14 @@ pub(crate) fn current_on(
     )
     .map_err(store_error)?;
     let run = crate::storage::work::query::load_work_run(connection, binding.run_id)?;
+    if original.work_revision != binding.work_revision {
+        if !consumption_contract_current(connection, record, &destination.item)? {
+            return Err(invalid("imported evidence acceptance contract moved"));
+        }
+        // Live authority, root and source were admitted above. Requalify the
+        // immutable decision using the planning snapshot on which it was made.
+        destination.item.clone_from(&record.governing);
+    }
     if run.generation != record.generation
         || destination.root != record.named_root
         || CanonicalObject::freeze(&destination.item)?.key() != &record.governing_fingerprint
@@ -315,7 +337,7 @@ pub(crate) fn current_on(
             let qualified = super::verification::applicability::qualify_consumption_on(
                 connection,
                 &record.request.decision,
-                binding,
+                original,
                 &destination,
                 &measured.source,
             )
@@ -357,7 +379,7 @@ pub(crate) fn current_on(
             let (proof, results) = super::acceptance::qualify_consumption_on(
                 connection,
                 &record.request.decision,
-                binding,
+                original,
                 &destination,
                 &measured.source,
                 &record.actor,
@@ -369,6 +391,21 @@ pub(crate) fn current_on(
             Ok(Some(results))
         }
     }
+}
+
+fn consumption_contract_current(
+    connection: &Connection,
+    record: &ImportedEvidenceConsumption,
+    item: &crate::WorkItem,
+) -> Result<bool> {
+    use crate::storage::work::acceptance_evaluation::contract;
+    let binding = &record.request.binding;
+    if item.revision == binding.work_revision {
+        return Ok(record.governing == *item);
+    }
+    Ok(record.governing.revision == binding.work_revision
+        && contract::same_contract(&record.governing, item)
+        && contract::revision_is_current(connection, item, binding.work_revision)?)
 }
 
 /// A read-only currency predicate for native evaluation citations. Actual new
@@ -396,7 +433,14 @@ pub(crate) fn verification_current_on(
         || run.generation != record.generation
         || run.is_finished()
         || source != &record.source
-        || CanonicalObject::freeze(&item)?.key() != &record.governing_fingerprint
+        || !consumption_contract_current(connection, record, &item)?
+        || crate::storage::work::query::load_work_claim_optional(connection, binding.run_id)?
+            .is_none_or(|claim| {
+                claim.claim_id != binding.claim_id
+                    || claim.fence != binding.claim_fence
+                    || claim.holder != record.session_id
+                    || claim.state != crate::domain::WorkClaimState::Active
+            })
     {
         return Ok(false);
     }

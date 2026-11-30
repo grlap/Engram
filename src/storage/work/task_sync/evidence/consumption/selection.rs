@@ -11,16 +11,85 @@ use crate::domain::{AcceptanceResult, ControlWorkBinding, WorkId, WorkRunId};
 use crate::storage::work::registered_commit_currency::LiveCurrency;
 use crate::task_sync::evidence::consumption::CONSUMPTION_KIND;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProofSelection<'a> {
+    Completion,
+    Evaluation,
+    EvaluatedCompletion(&'a [AcceptanceResult]),
+}
+
 pub(crate) struct LiveUses {
-    measured: Option<MeasuredDestination>,
+    measured: Result<Option<MeasuredDestination>>,
     records: Vec<ImportedEvidenceConsumption>,
 }
 
 #[derive(Default)]
 pub(crate) struct SelectedUses {
     pub acceptance: Option<SelectedAcceptance>,
-    pub current_verification: bool,
+    pub current_verifications: Vec<ImportedEvidenceConsumption>,
     pub retired_imports: Vec<ObjectId>,
+    replacements: Option<ReplacementCandidates>,
+}
+
+/// Included checks that supplied no verdict or original obligation. Consult
+/// them only when an obligation actually needs a replacement.
+struct ReplacementCandidates {
+    records: Vec<ImportedEvidenceConsumption>,
+    binding: ControlWorkBinding,
+    measured: MeasuredDestination,
+    now: chrono::DateTime<chrono::Utc>,
+}
+
+impl SelectedUses {
+    pub(crate) fn has_replacement_on(
+        &self,
+        connection: &Connection,
+        included: &[ObjectId],
+        matches: impl Fn(&ImportedEvidenceConsumption) -> Result<bool>,
+    ) -> Result<bool> {
+        // The seal retains this order. Pick the first structurally eligible
+        // import, then qualify that exact producer without switching on conflict.
+        for id in included {
+            let locate = |records: &[ImportedEvidenceConsumption]| {
+                records
+                    .binary_search_by(|record| record.request.consumption.cmp(id))
+                    .ok()
+            };
+            if let Some(index) = locate(&self.current_verifications) {
+                if matches(&self.current_verifications[index])? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let Some(candidates) = &self.replacements else {
+                continue;
+            };
+            let Some(index) = locate(&candidates.records) else {
+                continue;
+            };
+            let record = &candidates.records[index];
+            if matches(record)?
+                && super::destination_current_on(
+                    connection,
+                    record,
+                    &candidates.binding,
+                    &candidates.measured,
+                    true,
+                )?
+            {
+                current_on(
+                    connection,
+                    record,
+                    &candidates.binding,
+                    &candidates.measured,
+                    candidates.now,
+                    true,
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 pub(crate) struct SelectedAcceptance {
@@ -116,22 +185,24 @@ pub(crate) fn measure_selected_on(
             measure_binding_destination_reusing(connection, binding, Some(currency))
                 .map_err(store_error)
         })
-        .transpose()?;
+        .transpose();
     Ok(Some(LiveUses { measured, records }))
 }
 
 /// Recheck selection completeness at the caller's writer snapshot, including
 /// an initially empty selection, before qualifying any captured use.
-pub(crate) fn reselect_on<'a>(
+pub(crate) fn reselect_on(
     connection: &Connection,
     work: WorkId,
     run: WorkRunId,
     citations: &[ObjectId],
     include_satisfied: bool,
-    measured: Option<&'a LiveUses>,
-) -> Result<Option<&'a LiveUses>> {
+    measured: Option<LiveUses>,
+) -> Result<Option<LiveUses>> {
     let records = selected_records_on(connection, work, run, citations, include_satisfied)?;
-    let captured = measured.map_or(&[][..], |uses| uses.records.as_slice());
+    let captured = measured
+        .as_ref()
+        .map_or(&[][..], |uses| uses.records.as_slice());
     if records != captured {
         return Err(invalid(
             "selected imported uses changed; read the current evidence and retry",
@@ -140,20 +211,104 @@ pub(crate) fn reselect_on<'a>(
     Ok(measured)
 }
 
+/// Evidence supplying current obligation credit for the native evaluation.
+fn obligation_evidence_on(
+    connection: &Connection,
+    binding: &ControlWorkBinding,
+) -> Result<std::collections::BTreeSet<ObjectId>> {
+    use crate::storage::work::completion::{
+        binding_obligation, load_complete_work_obligation_records_on,
+    };
+    let item = crate::storage::work::query::load_work_item(connection, binding.work_id)?;
+    let records = load_complete_work_obligation_records_on(connection, binding.run_id)?;
+    let bound = item
+        .acceptance_bindings
+        .iter()
+        .filter_map(|binding| binding_obligation(&records, binding));
+    let stock = records
+        .iter()
+        .filter(|r| crate::control::acceptance_binding_criterion(&r.obligation.rule).is_none());
+    Ok(stock
+        .chain(bound)
+        .filter_map(|record| match &record.resolution.as_ref()?.resolution {
+            crate::domain::WorkObligationResolution::Satisfied { evidence, .. } => {
+                Some(evidence.clone())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 impl LiveUses {
+    pub(crate) fn has_selected_acceptance(&self, selected: &[ObjectId]) -> bool {
+        self.records.iter().any(|record| {
+            matches!(record.proof, ConsumedProof::Acceptance { .. })
+                && selected.contains(&record.request.consumption)
+        })
+    }
+
     pub(crate) fn validate_on(
-        &self,
+        self,
         connection: &Connection,
         binding: &ControlWorkBinding,
         selected: &[ObjectId],
         declared: Option<&crate::source::SourceId>,
         now: chrono::DateTime<chrono::Utc>,
+        selection: ProofSelection<'_>,
     ) -> Result<SelectedUses> {
         let mut selected_uses = SelectedUses::default();
-        for record in &self.records {
-            let explicitly_selected = selected.contains(&record.request.consumption);
-            // Check immutable context and the terminal union even when a local
-            // movement retires implicit credit. A conflict is never currency.
+        let mut credit = Vec::new();
+        let mut replacements = Vec::new();
+        let obligation_evidence = if matches!(selection, ProofSelection::EvaluatedCompletion(_))
+            && !self.records.is_empty()
+        {
+            obligation_evidence_on(connection, binding)?
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        for record in self.records {
+            let id = &record.request.consumption;
+            let verification = matches!(record.proof, ConsumedProof::Verification { .. });
+            let cited = match selection {
+                ProofSelection::EvaluatedCompletion(results) => {
+                    results.iter().any(|result| result.evidence.contains(id))
+                }
+                _ => selected.contains(id),
+            };
+            // Default done retains all run evidence. For native evaluated work,
+            // only the verdict citations and satisfied obligations use verification credit.
+            if matches!(selection, ProofSelection::EvaluatedCompletion(_))
+                && !cited
+                && !obligation_evidence.contains(id)
+            {
+                if verification && selected.contains(id) {
+                    replacements.push(record);
+                }
+                continue;
+            }
+            let use_contract_basis =
+                !matches!(selection, ProofSelection::Completion) && (verification || cited);
+            credit.push((record, cited, use_contract_basis));
+        }
+        if credit.is_empty() {
+            return Ok(selected_uses);
+        }
+        // Measurement precedes the writer. Its result governs only the proof
+        // that contributes credit at the writer's snapshot.
+        let measured = self.measured?;
+        for (record, explicitly_selected, use_contract_basis) in credit {
+            let current = match measured.as_ref() {
+                Some(measured) => super::destination_current_on(
+                    connection,
+                    &record,
+                    binding,
+                    measured,
+                    use_contract_basis,
+                )?,
+                None => false,
+            };
+            // The binding writer will qualify the later check. A conflicting
+            // original cannot supply a verdict, stock obligation or replacement.
             if let ConsumedProof::Verification {
                 execution: Some(key),
                 ..
@@ -162,17 +317,26 @@ impl LiveUses {
                     .map_err(store_error)?
                     .conflicted
             {
+                if !explicitly_selected
+                    && matches!(selection, ProofSelection::EvaluatedCompletion(_))
+                    && crate::storage::work::completion::bound_import_superseded_on(
+                        connection,
+                        binding,
+                        &record.request.consumption,
+                    )?
+                {
+                    if !current {
+                        selected_uses
+                            .retired_imports
+                            .push(record.request.consumption.clone());
+                    }
+                    continue;
+                }
                 return Err(invalid("imported verification terminal facts conflict"));
             }
-            let current = match &self.measured {
-                Some(measured) => {
-                    super::destination_current_on(connection, record, binding, measured)?
-                }
-                None => false,
-            };
             if !explicitly_selected && !current {
                 if matches!(record.proof, ConsumedProof::Acceptance { .. }) {
-                    super::super::acceptance::validate_retirement_on(connection, record)
+                    super::super::acceptance::validate_retirement_on(connection, &record)
                         .map_err(store_error)?;
                 }
                 selected_uses
@@ -180,8 +344,7 @@ impl LiveUses {
                     .push(record.request.consumption.clone());
                 continue;
             }
-            let measured = self
-                .measured
+            let measured = measured
                 .as_ref()
                 .ok_or_else(|| invalid("selected imported use has no current named root"))?;
             if declared.is_some_and(|declared| declared != &measured.source) {
@@ -189,12 +352,18 @@ impl LiveUses {
                     "completion declaration differs from its imported proof source",
                 ));
             }
-            let results = current_on(connection, record, binding, measured, now)?;
-            if matches!(record.proof, ConsumedProof::Verification { .. }) {
-                selected_uses.current_verification = true;
-            }
+            let results = current_on(
+                connection,
+                &record,
+                binding,
+                measured,
+                now,
+                use_contract_basis,
+            )?;
+
             if let Some(mut results) = results
                 && explicitly_selected
+                && matches!(selection, ProofSelection::Completion)
             {
                 if selected_uses.acceptance.is_some() {
                     return Err(invalid("select only one imported acceptance proof"));
@@ -204,6 +373,21 @@ impl LiveUses {
                 }
                 selected_uses.acceptance = Some(SelectedAcceptance { results });
             }
+            if matches!(record.proof, ConsumedProof::Verification { .. }) {
+                selected_uses.current_verifications.push(record);
+            }
+        }
+        if !selected_uses.retired_imports.is_empty()
+            && !replacements.is_empty()
+            && let Some(measured) = measured
+            && declared.is_none_or(|source| source == &measured.source)
+        {
+            selected_uses.replacements = Some(ReplacementCandidates {
+                records: replacements,
+                binding: binding.clone(),
+                measured,
+                now,
+            });
         }
         Ok(selected_uses)
     }

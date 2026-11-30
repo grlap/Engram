@@ -334,6 +334,22 @@ pub(super) fn for_item(
     Ok(Some(origin))
 }
 
+/// The immutable local revision-one bindings; later shared heads are not
+/// the baseline against which native acceptance changes are compared.
+pub(in crate::storage::work) fn original_acceptance_bindings(
+    connection: &Connection,
+    item: &WorkItem,
+    record_id: &ObjectId,
+) -> Result<Vec<crate::domain::AcceptanceBinding>, StoreError> {
+    let Some(origin) = for_item(connection, item)? else {
+        return Ok(Vec::new());
+    };
+    if &origin.record_id != record_id {
+        return Err(invalid(RECORD_BINDING_DIFFERS));
+    }
+    Ok(origin.task.acceptance_bindings)
+}
+
 pub(in crate::storage::work) fn validate_item_origin(
     connection: &Connection,
     record_id: &ObjectId,

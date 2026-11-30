@@ -17,6 +17,7 @@ fn refused_work(error: &StoreError) -> Option<crate::domain::WorkId> {
         | StoreError::WorkNotOpen(work)
         | StoreError::WorkPrerequisiteAlreadySatisfied(work)
         | StoreError::WorkRevisionConflict { work, .. }
+        | StoreError::AcceptanceBasisConflict { work, .. }
         | StoreError::WorkClaimMismatch { work }
         | StoreError::WorkClaimLapsed { work, .. }
         | StoreError::WorkReleaseWaiverRequired { work }

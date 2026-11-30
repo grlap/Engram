@@ -515,7 +515,8 @@ fn an_independent_evaluator_who_becomes_the_holder_cannot_consume_its_own_pass()
     assert_ne!(sibling_claim.run_id, runner.run_id);
     let independent = record(
         store,
-        &request(
+        &request_on(
+            store,
             &work,
             cut(store, &work),
             "second",
@@ -2158,7 +2159,8 @@ fn reopening_starts_a_run_without_an_evaluation_and_the_same_payload_records_fre
         store,
         &RecordAcceptanceEvaluationRequest {
             attempt_key: Some("attempt-1".into()),
-            ..request(
+            ..request_on(
+                store,
                 &work,
                 cut(store, &work),
                 "runner",
@@ -2174,7 +2176,8 @@ fn reopening_starts_a_run_without_an_evaluation_and_the_same_payload_records_fre
     assert_ne!(restarted.evaluation, explicit_first.evaluation);
     let again = record(
         store,
-        &request(
+        &request_on(
+            store,
             &work,
             cut(store, &work),
             "runner",

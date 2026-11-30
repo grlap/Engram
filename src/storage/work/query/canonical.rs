@@ -72,6 +72,134 @@ pub(in crate::storage) fn canonical_work_events_for_item(
     item_events(connection, work_id, "")
 }
 
+/// The fields needed to compare acceptance across a work revision. Other
+/// event payloads, including root execution state, stay on disk.
+#[derive(serde::Deserialize)]
+pub(in crate::storage::work) struct AcceptanceRevision {
+    pub work_id: WorkId,
+    pub project_id: crate::ProjectId,
+    pub item_id: WorkId,
+    pub item_project: crate::ProjectId,
+    pub revision: i64,
+    pub outcome: String,
+    pub acceptance: Vec<String>,
+    pub acceptance_bindings: Option<Vec<crate::domain::AcceptanceBinding>>,
+    pub evaluation_mode: Option<crate::domain::AcceptanceEvaluationMode>,
+    pub transition: String,
+    pub report: Option<ObjectId>,
+}
+
+/// Visit the first snapshot at each general revision, newest revision first.
+/// Indexed seeks skip repeated note and gate snapshots. Project only the
+/// acceptance fields here so metadata revisions do not decode full events.
+pub(in crate::storage::work) fn visit_acceptance_revisions_reverse(
+    connection: &Connection,
+    work_id: WorkId,
+    through_revision: i64,
+    mut visit: impl FnMut(i64, AcceptanceRevision) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let work = work_id.0.to_string();
+    let mut end = i64::MAX;
+    while let Some((position, revision)) = event_revision_at(connection, &work, end)? {
+        if revision > through_revision {
+            end = first_event_at_revision(connection, &work, through_revision + 1, position)? - 1;
+            continue;
+        }
+        let first = first_event_at_revision(connection, &work, revision, position)?;
+        let projected: String = query_row_with_cost(
+            connection,
+            "acceptance_revision_snapshot",
+            "SELECT json_object(
+                 'work_id', json_extract(object.canonical_json, '$.work_id'),
+                 'project_id', json_extract(object.canonical_json, '$.project_id'),
+                 'item_id', json_extract(object.canonical_json, '$.work.work_id'),
+                 'item_project', json_extract(object.canonical_json, '$.work.project_id'),
+                 'revision', json_extract(object.canonical_json, '$.work.revision'),
+                 'outcome', object.canonical_json -> '$.work.outcome',
+                 'acceptance', json_extract(object.canonical_json, '$.work.acceptance'),
+                 'acceptance_bindings', json_extract(object.canonical_json, '$.work.acceptance_bindings'),
+                 'evaluation_mode', json_extract(object.canonical_json, '$.work.evaluation_mode'),
+                 'transition', json_extract(object.canonical_json, '$.transition.kind'),
+                 'report', json_extract(object.canonical_json, '$.transition.record'))
+             FROM work_feed_entries entry INDEXED BY work_feed_entries_work_event_item
+             JOIN objects object ON object.object_id = entry.object_id
+             WHERE entry.feed_kind = 'project' AND entry.work_id = ?1
+               AND entry.work_id IS NOT NULL AND entry.object_kind = 'work_event'
+               AND object.object_kind = 'work_event' AND entry.position = ?2",
+            params![&work, first],
+            |row| row.get(0),
+        )?;
+        if !visit(first, serde_json::from_str(&projected)?)? {
+            break;
+        }
+        end = first - 1;
+    }
+    Ok(())
+}
+
+pub(in crate::storage::work) fn canonical_work_event_at_position(
+    connection: &Connection,
+    work_id: WorkId,
+    position: i64,
+) -> Result<WorkEvent, StoreError> {
+    let stored = query_row_with_cost(
+        connection,
+        "acceptance_basis_event",
+        "SELECT object.object_id, object.canonical_json
+         FROM work_feed_entries entry INDEXED BY work_feed_entries_work_event_item
+         JOIN objects object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project' AND entry.work_id = ?1
+           AND entry.work_id IS NOT NULL
+           AND entry.object_kind = 'work_event' AND object.object_kind = 'work_event'
+           AND entry.position = ?2",
+        params![work_id.0.to_string(), position],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    decode_canonical_work_event(stored)
+}
+
+fn event_revision_at(
+    connection: &Connection,
+    work: &str,
+    through: i64,
+) -> Result<Option<(i64, i64)>, StoreError> {
+    Ok(query_row_with_cost(
+        connection,
+        "work_event_revision_probe",
+        "SELECT entry.position, json_extract(object.canonical_json, '$.work.revision')
+         FROM work_feed_entries entry INDEXED BY work_feed_entries_work_event_item
+         JOIN objects object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project' AND entry.work_id = ?1
+           AND entry.work_id IS NOT NULL AND entry.object_kind = 'work_event'
+           AND object.object_kind = 'work_event' AND entry.position <= ?2
+         ORDER BY entry.position DESC LIMIT 1",
+        params![work, through],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?)
+}
+
+/// Search positions where the newest event's revision is at least the target.
+/// The caller has already observed such an event at `end`.
+fn first_event_at_revision(
+    connection: &Connection,
+    work: &str,
+    revision: i64,
+    end: i64,
+) -> Result<i64, StoreError> {
+    let (mut low, mut high) = (1, end);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if event_revision_at(connection, work, middle)?.is_some_and(|(_, found)| found >= revision)
+        {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Ok(low)
+}
+
 /// The item's canonical events that can bear on its evaluation-mode mark, in
 /// order: its first event, the baseline that tells a mark carried in by
 /// restored history from one set here, and every creation or revision after
@@ -122,15 +250,17 @@ fn item_events(
 /// without a sort, so a reader that stops at its first match reads no older
 /// rows.
 pub(super) const CLAIM_EPOCH_EVENTS_SQL: &str = "SELECT object.object_id, object.canonical_json
-     FROM objects object
-     JOIN work_feed_entries entry ON entry.object_id = object.object_id
+     FROM work_feed_entries entry INDEXED BY work_feed_entries_work_event_item
+     JOIN objects object ON entry.object_id = object.object_id
      WHERE object.object_kind = 'work_event'
        AND entry.feed_kind = 'project'
        AND entry.object_kind = 'work_event'
        AND entry.work_id = ?1
+       AND entry.work_id IS NOT NULL
        AND json_extract(object.canonical_json, '$.work.revision') = ?2
        AND json_extract(object.canonical_json, '$.claim.claim_id') = ?3
        AND json_extract(object.canonical_json, '$.claim.fence') = ?4
+       AND entry.position BETWEEN ?5 AND ?6
      ORDER BY entry.position DESC";
 
 /// Whether any canonical event of `work_id` that carries claim `claim_id`
@@ -138,8 +268,8 @@ pub(super) const CLAIM_EPOCH_EVENTS_SQL: &str = "SELECT object.object_id, object
 /// Only such events can match. The read goes newest first and stops at the
 /// first match, which is normally the item's newest event while the claim is
 /// live, so the rows read and the events decoded do not grow with the item's
-/// history. When nothing matches, as for a binding bind refuses, it reads
-/// the item's whole event index but decodes only that epoch's events.
+/// history. An older captured work revision is bounded by indexed seeks
+/// before searching the claim, so later notes and gates do not enter the scan.
 pub(in crate::storage) fn any_canonical_claim_epoch_event(
     connection: &Connection,
     work_id: WorkId,
@@ -148,20 +278,48 @@ pub(in crate::storage) fn any_canonical_claim_epoch_event(
     claim_fence: i64,
     mut recorded: impl FnMut(&WorkEvent) -> bool,
 ) -> Result<bool, StoreError> {
+    let work = work_id.0.to_string();
+    let Some((head, revision)) = event_revision_at(connection, &work, i64::MAX)? else {
+        return Ok(false);
+    };
+    let (first, through) = match work_revision.cmp(&revision) {
+        std::cmp::Ordering::Less => {
+            let through = first_event_at_revision(connection, &work, work_revision + 1, head)? - 1;
+            let Some((position, revision)) = event_revision_at(connection, &work, through)? else {
+                return Ok(false);
+            };
+            if revision != work_revision {
+                return Ok(false);
+            }
+            (
+                first_event_at_revision(connection, &work, work_revision, position)?,
+                position,
+            )
+        }
+        std::cmp::Ordering::Equal => (1, head),
+        std::cmp::Ordering::Greater => return Ok(false),
+    };
     let mut statement = connection.prepare(CLAIM_EPOCH_EVENTS_SQL)?;
     let mut rows = statement.query(params![
-        work_id.0.to_string(),
+        &work,
         work_revision,
         claim_id.0.to_string(),
-        claim_fence
+        claim_fence,
+        first,
+        through,
     ])?;
+    let mut found = false;
     while let Some(row) = rows.next()? {
         let event = decode_canonical_work_event((row.get(0)?, row.get(1)?))?;
         if recorded(&event) {
-            return Ok(true);
+            found = true;
+            break;
         }
     }
-    Ok(false)
+    drop(rows);
+    #[cfg(test)]
+    super::super::cost::sql("claim_epoch_events", &statement);
+    Ok(found)
 }
 
 pub(super) fn latest_canonical_work_event_on_feed(

@@ -1438,10 +1438,10 @@ completion, under a self-asserted policy, the holder's `show` and `gate`
 receipt name the criteria without a link while linking is still possible
 (see the [agent link contract](cli-and-mcp.md#using-engram-as-an-agent)). Optional
 `--link POSITION=LOCATOR` inputs explicitly select existing current-run
-note/gate evidence; `--link-basis` is required and carries the work revision
-from the author's `show` read. Any revision drift refuses before new evidence
-capture. The internal completion fence protects only the in-call interval;
-it cannot protect an earlier read unless that basis travels with the write.
+note/gate evidence. `--link-basis` is required and carries the acceptance basis
+from the author's `show` read. Contract changes and reopening the item refuse
+an earlier basis before new evidence capture. The internal completion fence
+continues to protect the in-call interval.
 No read-side state is introduced. See the
 [agent link contract](cli-and-mcp.md#using-engram-as-an-agent) for syntax,
 readback, and non-member refusals. Core explicit acceptance stays available

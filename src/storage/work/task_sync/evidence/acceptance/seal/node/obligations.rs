@@ -16,6 +16,7 @@ type Resolutions =
 pub(super) fn validate(
     history: &History<'_>,
     seal: &CompletionSeal,
+    bindings: &[crate::domain::AcceptanceBinding],
     feed: &FeedId,
     budget: &mut crate::task_sync::evidence::limits::StagingBudget,
 ) -> Result<Option<Refusal>> {
@@ -57,6 +58,19 @@ pub(super) fn validate(
     {
         return Ok(Some(Refusal::IncompleteClosure));
     }
+    // All historical resolutions remain in the seal. Only the obligation
+    // selected by a binding in the accepted snapshot supplies that criterion.
+    let current_bindings: std::collections::BTreeSet<_> = bindings
+        .iter()
+        .filter_map(|binding| {
+            crate::storage::work::completion::newest_binding_obligation(
+                definitions
+                    .values()
+                    .map(|(_, _, definition)| (definition, definition.obligation_id.0)),
+                binding,
+            )
+        })
+        .collect();
     let mut displaced = Vec::new();
     for binding in &seal.obligations {
         let Some((definition_position, definition_id, definition)) =
@@ -107,6 +121,9 @@ pub(super) fn validate(
             definition,
             resolution,
             *resolution_position,
+            seal.acceptance_evaluation.is_some()
+                && (crate::control::acceptance_binding_criterion(&definition.rule).is_none()
+                    || current_bindings.contains(&definition.obligation_id.0)),
         )? {
             return Ok(Some(Refusal::IncompleteClosure));
         }

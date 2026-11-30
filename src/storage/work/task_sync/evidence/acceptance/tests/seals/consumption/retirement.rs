@@ -117,7 +117,17 @@ fn move_destination(data: &mut Selected, fault: &str) -> (String, i64) {
     ("runner".into(), 26)
 }
 
-fn fresh_native(data: &mut Selected, holder: &str, second: i64) -> ObjectId {
+pub(super) fn fresh_native(data: &mut Selected, holder: &str, second: i64) -> ObjectId {
+    let input = source(data.root.path());
+    fresh_native_on(data, holder, second, input)
+}
+
+pub(super) fn fresh_native_on(
+    data: &mut Selected,
+    holder: &str,
+    second: i64,
+    source: crate::source::SourceId,
+) -> ObjectId {
     let item = data
         .target
         .store
@@ -179,10 +189,9 @@ fn fresh_native(data: &mut Selected, holder: &str, second: i64) -> ObjectId {
     } else {
         generation
     };
-    let source = source(data.root.path());
     let mut request = data.target.request.clone();
-    request.operation_key = "fresh-native".into();
-    request.completion.run_id = "fresh-native-execution".into();
+    request.operation_key = format!("fresh-native-{second}");
+    request.completion.run_id = format!("fresh-native-execution-{second}");
     request.completion.input = RemoteRunInput::SourceId(Box::new(RemoteSourceIdInput::new(
         Some(source.clone()),
         Some(source.clone()),
@@ -218,6 +227,50 @@ fn fresh_native(data: &mut Selected, holder: &str, second: i64) -> ObjectId {
         .expect("credited native check has verification")
         .record_id
         .clone()
+}
+
+pub(super) fn conflict_with_native(target: &mut Fixture, check: &ObjectId) -> ObjectId {
+    let receipt = conflicting_receipt(target, check, 28);
+    assert_eq!(
+        receipt.qualification.reason,
+        Some(crate::domain::RemoteVerificationReason::ResultConflict)
+    );
+    receipt.operation
+}
+
+pub(super) fn conflicting_receipt(
+    target: &mut Fixture,
+    check: &ObjectId,
+    second: i64,
+) -> RemoteVerificationReceipt {
+    use crate::storage::work::feeds::load_typed_work_object;
+    let evidence: crate::domain::VerificationEvidence =
+        load_typed_work_object(&target.store.connection, check, "verification_evidence").unwrap();
+    let association: crate::domain::RemoteVerificationAssociationRecord = load_typed_work_object(
+        &target.store.connection,
+        &evidence.producer_observation,
+        crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND,
+    )
+    .unwrap();
+    let mut request = association.request;
+    request.operation_key.push_str("-conflicting-result");
+    request.completion.result.verdict = RemoteRunVerdict::Fail;
+    target.token = target
+        .store
+        .resume_work_connection(&session(), at(second))
+        .unwrap();
+    target
+        .store
+        .record_remote_verification(
+            &project(),
+            &session(),
+            &target.token,
+            HostSessionAuthority::Work,
+            &actor("runner"),
+            &request,
+            at(second),
+        )
+        .unwrap()
 }
 
 fn finish(

@@ -57,6 +57,7 @@ fn done_recovery(
         .complete_work_for_protocol(
             &completion_request(work, claim, "runner", &generic, "complete", second + 2),
             &DevelopmentNoopRedactor,
+            &[],
         )
         .expect("an open obligation is a typed recovery");
     let CompleteWorkStorageResult::Recovery(snapshot) = answer else {

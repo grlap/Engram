@@ -3,6 +3,96 @@ use crate::work_service::test_support::{at, completion_input, proposed_root, roo
 use crate::work_service::{MAX_CRITERION_LINKS, WorkCriterionLinkInput, WorkUpdateInput};
 
 #[test]
+fn criterion_links_recovery_requires_the_matching_seal() {
+    let home = crate::test_support::temp_home().unwrap();
+    let path = home.path().join("work.db");
+    let service = LocalWorkService::new(
+        path.clone(),
+        crate::ProjectId("saved-link-basis".into()),
+        "agent".into(),
+        crate::SessionId("agent".into()),
+        None,
+    );
+    let work = proposed_root(
+        service
+            .work_propose(root_input("Saved links", "root"), at(0))
+            .unwrap(),
+    );
+    service
+        .work_update(
+            WorkUpdateInput::Claim {
+                ttl_seconds: Some(300),
+                recovery_reason: None,
+                idempotency_key: "claim".into(),
+            },
+            at(1),
+        )
+        .unwrap();
+    let note: ObjectId = serde_json::from_value(
+        service
+            .work_update(
+                WorkUpdateInput::Evidence {
+                    summary: "Original evidence".into(),
+                    refs: vec![],
+                    attach: None,
+                    idempotency_key: "evidence".into(),
+                },
+                at(2),
+            )
+            .unwrap()
+            .receipt
+            .result,
+    )
+    .unwrap();
+    service
+        .work_update(
+            WorkUpdateInput::Revise {
+                patch: crate::WorkRevisionPatch {
+                    add_labels: vec!["ready-to-land".into()],
+                    ..Default::default()
+                },
+                idempotency_key: "metadata".into(),
+            },
+            at(3),
+        )
+        .unwrap();
+    let store = SqliteStore::open(path).unwrap();
+    let item = store.get_work_item(work.work_id).unwrap();
+    let saved = service
+        .protocol_basis(&store, true, false, Some(work.work_id), at(4))
+        .unwrap();
+    let mut input = completion_input("Delivered", "complete");
+    let inspected = service.work_inspect(&work.short_ref, at(4)).unwrap();
+    input.link_basis = serde_json::to_value(inspected).unwrap()["acceptance_basis"].as_i64();
+    assert_eq!(input.link_basis, Some(work.revision));
+    input.links = vec![WorkCriterionLinkInput {
+        criterion: 1,
+        locator: note.to_string(),
+    }];
+    assert_ne!(input.link_basis, Some(item.revision));
+    service.work_complete(input.clone(), at(5)).unwrap();
+    let run = store.latest_work_run(work.work_id).unwrap().unwrap();
+    let seal: crate::CompletionSeal = store
+        .get(run.completion_seal.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let actor = service.actor("work_complete", "complete ambient local work");
+    validate_recovered_seal(&saved, &input, &seal, &actor).unwrap();
+    input.links[0].criterion = 2;
+    assert!(matches!(
+        validate_recovered_seal(&saved, &input, &seal, &actor),
+        Err(StoreError::WorkCriterionLinkInvalid { .. })
+    ));
+    assert_eq!(
+        store
+            .get::<crate::CompletionSeal>(run.completion_seal.as_ref().unwrap())
+            .unwrap()
+            .unwrap(),
+        seal
+    );
+}
+
+#[test]
 fn criterion_links_recovery_matches_unlinked_acceptance_recovery() {
     let home = crate::test_support::temp_home().unwrap();
     let path = home.path().join("work.db");

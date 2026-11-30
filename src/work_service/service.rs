@@ -1637,6 +1637,10 @@ impl LocalWorkService {
         let title_truncated = matches!(text, FocusText::Full)
             && compact_text(&status.work.title) != status.work.title;
         let outcome_stored_bytes = status.work.outcome.len();
+        let acceptance_basis = (status.work.lifecycle == crate::WorkLifecycle::Open
+            && !status.work.acceptance.is_empty())
+        .then(|| store.acceptance_basis(&status.work))
+        .transpose()?;
         let mut status = ready_work_summary(status);
         if matches!(text, FocusText::Full) {
             (status.work.current_status, status.work.status_observation) =
@@ -1647,6 +1651,7 @@ impl LocalWorkService {
             status.work.acceptance = acceptance;
         }
         let view = WorkFocusView {
+            acceptance_basis,
             sealed_source: (status.work.lifecycle == crate::WorkLifecycle::Completed
                 && !completed_by_record)
                 .then(|| run.as_ref().and_then(|run| run.completion_seal.as_ref()))

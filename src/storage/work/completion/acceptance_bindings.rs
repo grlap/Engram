@@ -7,6 +7,183 @@ use super::{
     named_root_context_on, run_feed_position_for_object_on, satisfied_binding,
 };
 
+/// A historical resolution remains in the seal. When the imported check that
+/// supplied it has retired, a non-criterion obligation still needs current
+/// evidence. Criterion-bound obligations perform their own check below.
+pub(super) fn check_retired_obligations_on(
+    connection: &Connection,
+    claim: &WorkClaim,
+    imports: &super::super::task_sync::evidence::consumption::SelectedUses,
+    evidence: &[ObjectId],
+    currency: &super::super::registered_commit_currency::LiveCurrency,
+) -> Result<bool, StoreError> {
+    if imports.retired_imports.is_empty() {
+        return Ok(false);
+    }
+    let cut = super::current_run_feed_cut_on(connection, claim.run_id)?;
+    let root = named_root_context_on(connection, claim.run_id, claim.claim_id, cut.position)?;
+    let mut live_input = false;
+    for record in load_complete_work_obligation_records_on(connection, claim.run_id)? {
+        let obligation = &record.obligation;
+        if crate::control::acceptance_binding_criterion(&obligation.rule).is_some() {
+            continue;
+        }
+        let Some(super::WorkObligationResolution::Satisfied {
+            evidence: original, ..
+        }) = record.resolution.as_ref().map(|event| &event.resolution)
+        else {
+            continue;
+        };
+        if !imports.retired_imports.contains(original) {
+            continue;
+        }
+        if crate::control::is_source_change_obligation(&obligation.rule) {
+            let change = super::super::feeds::load_source_observation_on(
+                connection,
+                &obligation.triggering_observation,
+            )?;
+            if super::named_root::classify_change_on(
+                connection,
+                root.as_ref(),
+                &change,
+                obligation.trigger_position.position,
+            )? == super::named_root::ForeignChange::Displaced
+            {
+                // The original resolution records the old workspace. Completion
+                // in the new workspace takes no current verification credit for it.
+                continue;
+            }
+        }
+        let floor = run_feed_position_for_object_on(connection, claim.run_id, original)?.position;
+        let newest = newest_verification_of_kind_on(
+            connection,
+            claim.run_id,
+            &obligation.requirement,
+            &cut,
+            root.as_ref(),
+        )?;
+        let replacement_floor = newest
+            .as_ref()
+            .map_or(floor, |(position, _, _)| floor.max(*position));
+        if super::imported::has_replacement_on(
+            connection,
+            imports,
+            obligation,
+            &cut,
+            evidence,
+            replacement_floor,
+        )? {
+            live_input = true;
+            continue;
+        }
+        if let Some((position, id, check)) = newest
+            && position > floor
+            && evidence.contains(&id)
+            && check.binding.claim_id == claim.claim_id
+            && check.binding.claim_fence == claim.fence
+            && check.result == crate::domain::VerificationResult::Passed
+        {
+            let current = currency.check_on(connection, &id)?;
+            if replacement_matches_on(connection, obligation, check, &id, &cut)? {
+                live_input |= current;
+                continue;
+            }
+        }
+        return Err(StoreError::WorkCompletionRefused {
+            work: claim.work_id,
+            reason: format!(
+                "obligation {} needs a current passing check after its imported verification retired; record and include a passing check",
+                obligation.obligation_id.0
+            ),
+        });
+    }
+    Ok(live_input)
+}
+
+/// A conflicted, uncited import can stay in history when every obligation
+/// using it is a bound criterion whose selector must examine a later check.
+pub(in crate::storage::work) fn bound_import_superseded_on(
+    connection: &Connection,
+    binding: &crate::domain::ControlWorkBinding,
+    original: &ObjectId,
+) -> Result<bool, StoreError> {
+    let item = super::super::query::load_work_item(connection, binding.work_id)?;
+    let records = load_complete_work_obligation_records_on(connection, binding.run_id)?;
+    for record in &records {
+        if crate::control::acceptance_binding_criterion(&record.obligation.rule).is_none()
+            && let Some(super::WorkObligationResolution::Satisfied { evidence, .. }) =
+                record.resolution.as_ref().map(|event| &event.resolution)
+            && evidence == original
+        {
+            return Ok(false);
+        }
+    }
+    let cut = super::current_run_feed_cut_on(connection, binding.run_id)?;
+    let root = named_root_context_on(connection, binding.run_id, binding.claim_id, cut.position)?;
+    let original_at =
+        run_feed_position_for_object_on(connection, binding.run_id, original)?.position;
+    let mut used = false;
+    for criterion in &item.acceptance_bindings {
+        if satisfied_binding(&records, criterion) != Some(original) {
+            continue;
+        }
+        used = true;
+        let newest = newest_verification_of_kind_on(
+            connection,
+            binding.run_id,
+            &criterion.requirement,
+            &cut,
+            root.as_ref(),
+        )?;
+        if newest.is_none_or(|(at, _, _)| at <= original_at) {
+            return Ok(false);
+        }
+    }
+    Ok(used)
+}
+
+pub(super) fn require_clear_terminal_on(
+    connection: &Connection,
+    work: super::WorkId,
+    id: &ObjectId,
+    producer: &ObjectId,
+) -> Result<(), StoreError> {
+    use super::super::task_sync::evidence;
+    if evidence::verification::producer_terminal_conflicted_on(connection, producer)
+        .map_err(evidence::store_error)?
+    {
+        return Err(StoreError::WorkCompletionRefused {
+            work,
+            reason: format!(
+                "verification {id} has conflicting terminal results; record a passing check from a new execution and re-evaluate"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A native replacement supplies credit only if its producer still supports
+/// the result when the completing writer rechecks the obligation.
+fn replacement_matches_on(
+    connection: &Connection,
+    obligation: &crate::domain::WorkObligation,
+    check: VerificationEvidence,
+    id: &ObjectId,
+    cut: &FeedPosition,
+) -> Result<bool, StoreError> {
+    require_clear_terminal_on(
+        connection,
+        check.binding.work_id,
+        id,
+        &check.producer_observation,
+    )?;
+    Ok(
+        assessment::VerificationAtCut::load_on(connection, check, id, cut.clone())?
+            .assess_on(connection, obligation)?
+            == crate::control::ObligationAssessment::Matches,
+    )
+}
+
 /// Holds each bound criterion to its obligation at the completion cut. The
 /// obligation is resolved there, or completion refused before this; a
 /// satisfied one is contradicted when the newest verification of its kind at
@@ -28,7 +205,7 @@ pub(super) fn bind_acceptance_to_obligations_on(
     claim: &WorkClaim,
     cut: &FeedPosition,
     completion_evidence: &[ObjectId],
-    retired_imports: &[ObjectId],
+    imports: &super::super::task_sync::evidence::consumption::SelectedUses,
     evaluated: bool,
     source_id: Option<&crate::source::SourceId>,
     mut acceptance: Vec<AcceptanceResult>,
@@ -86,6 +263,24 @@ pub(super) fn bind_acceptance_to_obligations_on(
                 cut,
                 root.as_ref(),
             )?;
+            if evaluated
+                && imports.retired_imports.contains(satisfying)
+                && let Some(obligation) = super::binding_obligation(&records, binding)
+            {
+                let floor = newer
+                    .as_ref()
+                    .map_or(position, |(at, _, _)| position.max(*at));
+                if super::imported::has_replacement_on(
+                    connection,
+                    imports,
+                    &obligation.obligation,
+                    cut,
+                    completion_evidence,
+                    floor,
+                )? {
+                    continue;
+                }
+            }
             if let Some((newer_position, _, checked)) = &newer
                 && *newer_position > position
                 && checked.result != crate::domain::VerificationResult::Passed
@@ -95,7 +290,7 @@ pub(super) fn bind_acceptance_to_obligations_on(
                     reason: "a later local check failed after the imported verification use".into(),
                 });
             }
-            if !retired_imports.contains(satisfying)
+            if !imports.retired_imports.contains(satisfying)
                 && newer
                     .as_ref()
                     .is_none_or(|(newer_position, _, _)| *newer_position <= position)
@@ -156,15 +351,14 @@ pub(super) fn bind_acceptance_to_obligations_on(
                 let obligation = super::binding_obligation(&records, binding).ok_or_else(|| {
                     StoreError::InvalidWorkProjection("bound obligation is missing".into())
                 })?;
-                let assessment = assessment::VerificationAtCut::load_on(
-                    connection,
-                    evidence.clone(),
-                    &newest,
-                    cut.clone(),
-                )?
-                .assess_on(connection, &obligation.obligation)?;
                 if position <= import_floor
-                    || assessment != crate::control::ObligationAssessment::Matches
+                    || !replacement_matches_on(
+                        connection,
+                        &obligation.obligation,
+                        evidence.clone(),
+                        &newest,
+                        cut,
+                    )?
                 {
                     return Err(StoreError::WorkCompletionRefused {
                         work: item.work_id,
@@ -325,7 +519,7 @@ pub(super) fn bind_acceptance_to_obligations_on(
                 // ran, and the record that satisfied the obligation stays.
                 carried_by = newest;
             }
-        } else if root.is_some() || retired_imports.contains(satisfying) {
+        } else if root.is_some() || imports.retired_imports.contains(satisfying) {
             return Err(StoreError::WorkCompletionRefused {
                 work: item.work_id,
                 reason: format!(
@@ -333,6 +527,16 @@ pub(super) fn bind_acceptance_to_obligations_on(
                     binding.criterion
                 ),
             });
+        }
+        if evaluated && !imported {
+            let check: VerificationEvidence =
+                load_typed_work_object(connection, &carried_by, "verification_evidence")?;
+            require_clear_terminal_on(
+                connection,
+                item.work_id,
+                &carried_by,
+                &check.producer_observation,
+            )?;
         }
         // An evaluation's citations are its own and are sealed as recorded.
         // An asserted criterion cites the verification that carried it when

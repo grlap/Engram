@@ -6,6 +6,66 @@ use crate::domain::{
 use chrono::{DateTime, Utc};
 
 #[test]
+fn typed_store_reads_and_submits_the_acceptance_basis_after_a_label_edit() {
+    let mut fixture = fixture("typed-acceptance-basis");
+    let store = &mut fixture.store;
+    enable(
+        store,
+        &[Mode::IndependentSession],
+        MechanicalBasis::Asserted,
+        false,
+        "enable-typed-basis",
+        5,
+    );
+    let original_basis = store.acceptance_basis(&fixture.work).unwrap();
+    let work = revise(
+        store,
+        &fixture.work,
+        &fixture.claim,
+        WorkRevisionPatch {
+            add_labels: vec!["ready-to-land".into()],
+            ..empty_patch()
+        },
+        "label-only",
+        6,
+    )
+    .unwrap();
+    let observed = store.get_work_item(work.work_id).unwrap();
+    let basis = store.acceptance_basis(&observed).unwrap();
+    assert_eq!(basis, original_basis);
+    assert!(observed.revision > basis);
+
+    let mut input = request(
+        &observed,
+        cut(store, &observed),
+        "reviewer",
+        Mode::IndependentSession,
+        super::review::pass_judgment(&fixture.evidence),
+        7,
+    );
+    let before = test_database_shape_snapshot(&store.connection).unwrap();
+    let refusal = store
+        .record_acceptance_evaluation(&input, &DevelopmentNoopRedactor)
+        .expect_err("a general planning revision is not the acceptance basis");
+    assert!(matches!(
+        refusal,
+        StoreError::AcceptanceBasisConflict { work, expected, current }
+            if work == observed.work_id && expected == observed.revision && current == basis
+    ));
+    assert_eq!(
+        test_database_shape_snapshot(&store.connection).unwrap(),
+        before
+    );
+
+    input.expected_work_revision = basis;
+    let receipt = store
+        .record_acceptance_evaluation(&input, &DevelopmentNoopRedactor)
+        .expect("record on the basis read by the typed client");
+    assert_eq!(receipt.record.work_revision, observed.revision);
+    assert!(receipt.record.all_pass());
+}
+
+#[test]
 fn new_fingerprint_evaluation_is_refused_without_recording() {
     let mut fixture = fixture("retired-evaluation-source");
     let (host, source_id) = shared_host(

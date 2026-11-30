@@ -177,6 +177,10 @@ fn exact_retries_replay_after_a_revision_and_after_completion() {
         .get_work_item(root.work_id)
         .expect("item");
     assert!(revised.revision > root.revision);
+    let current_basis = verbs.show(&work_ref, at(6)).expect("show").value["acceptance_basis"]
+        .as_i64()
+        .expect("acceptance basis");
+    assert_eq!(current_basis, explicit.acceptance_basis);
     // A replay or a refusal changes neither the run feed head nor the
     // newest evaluation; the snapshot is taken before each group.
     let snapshot = || {
@@ -213,12 +217,16 @@ fn exact_retries_replay_after_a_revision_and_after_completion() {
     );
     let stale = service
         .work_evaluate_on(
-            &submission(root.revision, None, "a new attempt on the old basis"),
+            &submission(
+                revised.revision,
+                None,
+                "a new attempt using the planning revision",
+            ),
             at(8),
         )
-        .expect_err("a fresh submission on the old basis refuses");
+        .expect_err("the planning revision is not the acceptance basis");
     assert!(
-        matches!(stale, StoreError::WorkRevisionConflict { .. }),
+        matches!(stale, StoreError::AcceptanceBasisConflict { .. }),
         "{stale:?}"
     );
     assert_eq!(
@@ -227,12 +235,13 @@ fn exact_retries_replay_after_a_revision_and_after_completion() {
         "a refused fresh submission has no effect"
     );
 
-    // A fresh pass on the current revision seals the item; afterwards every
+    // A fresh pass on the unchanged basis seals the item; afterwards every
     // exact resend, old or new, still replays and nothing new is admitted.
-    let fresh = submission(revised.revision, None, "fresh pass after the revision");
+    let fresh = submission(current_basis, None, "fresh pass after the revision");
     let fresh_first = service
         .work_evaluate_on(&fresh, at(9))
-        .expect("fresh record on the current revision");
+        .expect("fresh record on the unchanged acceptance basis");
+    assert!(!fresh_first.replayed);
     let completed = service
         .work_complete(
             completion_input("done after the fresh pass", "complete-retried"),
@@ -259,20 +268,11 @@ fn exact_retries_replay_after_a_revision_and_after_completion() {
         before_completion_replays,
         "replays after completion have no effect"
     );
-    // Completion bumped the revision once more; a new payload at the current
-    // revision is refused for the lack of an active run, not for staleness.
-    let completed_revision = SqliteStore::open(&database)
-        .expect("store")
-        .get_work_item(root.work_id)
-        .expect("item")
-        .revision;
+    // The contract is unchanged at completion. An attempt on that basis
+    // still needs an active run.
     let refused = service
         .work_evaluate_on(
-            &submission(
-                completed_revision,
-                None,
-                "a new attempt on a completed item",
-            ),
+            &submission(current_basis, None, "a new attempt on a completed item"),
             at(12),
         )
         .expect_err("a new attempt on a completed item refuses");

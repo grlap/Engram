@@ -17,7 +17,6 @@ pub(super) fn inspect(
     source: &crate::source::SourceId,
     id: &ObjectId,
     witness: Option<&ObjectId>,
-    depth: usize,
 ) -> Result<Option<Refusal>> {
     let (kind, _) = super::super::verification::applicability::qualified_bytes(
         history.connection,
@@ -45,33 +44,40 @@ pub(super) fn inspect(
         let Some(witness) = witness else {
             return Ok(Some(Refusal::GoverningSnapshotUnavailable));
         };
-        if let Some(refusal) =
-            super::evaluation::inspect(history, destination, policy, source, evaluation, witness)?
-        {
+        if let Some(refusal) = super::evaluation::inspect(
+            history,
+            destination,
+            policy,
+            source,
+            evaluation,
+            witness,
+            Some((&seal, &governing)),
+        )? {
             return Ok(Some(refusal));
         }
     }
     let mut imported_acceptance = false;
-    for evidence in &seal.evidence {
-        let (kind, _) = super::super::verification::applicability::qualified_bytes(
-            history.connection,
-            history.project,
-            &history.request.origin,
-            evidence,
-        )?;
-        if kind == crate::task_sync::evidence::consumption::CONSUMPTION_KIND
-            && let Some(refusal) = super::imported::acceptance(
-                history,
-                destination,
-                policy,
-                source,
-                &seal,
+    if seal.acceptance_evaluation.is_none() {
+        for evidence in &seal.evidence {
+            let (kind, _) = super::super::verification::applicability::qualified_bytes(
+                history.connection,
+                history.project,
+                &history.request.origin,
                 evidence,
-                depth,
-                &mut imported_acceptance,
-            )?
-        {
-            return Ok(Some(refusal));
+            )?;
+            if kind == crate::task_sync::evidence::consumption::CONSUMPTION_KIND
+                && let Some(refusal) = super::imported::acceptance(
+                    history,
+                    destination,
+                    policy,
+                    source,
+                    &seal,
+                    evidence,
+                    &mut imported_acceptance,
+                )?
+            {
+                return Ok(Some(refusal));
+            }
         }
     }
     if policy.is_evaluated() && seal.acceptance_evaluation.is_none() && !imported_acceptance {
@@ -133,6 +139,9 @@ pub(super) fn inspect(
                         source,
                         evidence,
                         Some(binding),
+                        seal.acceptance_evaluation
+                            .as_ref()
+                            .map(|_| &seal.completion_cut),
                     )?;
                 continue;
             }
@@ -148,11 +157,7 @@ pub(super) fn inspect(
                 source,
             };
             for decision in &history.request.verification_decisions {
-                eligible |= super::super::verification::applicability::eligible_for_on(
-                    history.connection,
-                    decision,
-                    &context,
-                )?;
+                eligible |= history.verification_supports(decision, &context)?;
             }
         }
         if !eligible {

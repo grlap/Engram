@@ -157,6 +157,7 @@ fn show_drops_whole_criteria_from_the_end_with_exact_omission_counts() {
     // manufacturing a native contract storage does not admit.
     source.status.work.acceptance.clear();
     source.status.work.acceptance_count = 0;
+    source.acceptance_basis = None;
     let empty = verbs.render_show(&source, at(2)).unwrap();
     assert!(empty.value.get("acceptance_basis").is_none());
     assert!(!empty.text().contains("--link-basis"));

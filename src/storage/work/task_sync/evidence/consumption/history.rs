@@ -41,7 +41,7 @@ pub(super) fn validate_on(
             {
                 return Err(invalid("consumed verification decision binding differs"));
             }
-            let (evidence, producer, _) =
+            let (evidence, producer, original_execution) =
                 super::super::verification::applicability::candidate_in_context(
                     connection,
                     &record.project_id,
@@ -50,6 +50,11 @@ pub(super) fn validate_on(
                     origin_cut,
                 )
                 .map_err(store_error)?;
+            if &original_execution != execution {
+                return Err(invalid(
+                    "consumed execution differs from its original producer",
+                ));
+            }
             crate::control::check_verification_result(&evidence, &producer, requirement)
                 .map_err(|_| invalid("consumed original does not qualify"))?;
             if evidence.source_basis.source_id() != Some(&record.source) {

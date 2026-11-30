@@ -213,6 +213,43 @@ pub(crate) fn eligible_for_on(
         return Ok(false);
     }
     let decision: Decision = serde_json::from_slice(&bytes)?;
+    decision_matches_on(connection, &decision, context)
+}
+
+/// Recheck a decision solely as evidence for an already recorded judgment
+/// on its issuing host. It supplies no local applicability decision.
+pub(crate) fn historical_decision_matches_on(
+    connection: &Connection,
+    issuer: &ObjectId,
+    id: &ObjectId,
+    context: &VerificationUse<'_>,
+) -> Result<bool> {
+    let (kind, bytes) = qualified_bytes(connection, context.project, issuer, id)?;
+    if kind != APPLICABILITY_KIND {
+        return Ok(false);
+    }
+    let decision: Decision = serde_json::from_slice(&bytes)?;
+    if !decision_matches_on(connection, &decision, context)? {
+        return Ok(false);
+    }
+    let (check, producer, execution) = candidate_in_context(
+        connection,
+        context.project,
+        context.origin,
+        context.original,
+        &decision.origin_cut,
+    )?;
+    Ok(execution == decision.execution
+        && check.source_basis.source_id() == Some(context.source)
+        && crate::control::check_verification_result(&check, &producer, &decision.requirement)
+            .is_ok())
+}
+
+fn decision_matches_on(
+    connection: &Connection,
+    decision: &Decision,
+    context: &VerificationUse<'_>,
+) -> Result<bool> {
     if decision.project_id != *context.project
         || decision.origin != *context.origin
         || decision.binding != *context.binding
@@ -228,8 +265,8 @@ pub(crate) fn eligible_for_on(
     {
         return Ok(false);
     }
-    Ok(match decision.execution {
-        Some(key) => !union_on(connection, &key)?.conflicted,
+    Ok(match &decision.execution {
+        Some(key) => !union_on(connection, key)?.conflicted,
         None => true,
     })
 }

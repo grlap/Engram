@@ -310,7 +310,7 @@ impl McpServer {
     /// Record one attributed acceptance evaluation on an item's active run.
     #[tool(
         name = "evaluate",
-        description = "Record one immutable acceptance evaluation on the targeted item's active run: one verdict per criterion with basis, rationale, and run-evidence citations; work_ref defaults to focus and acceptance_basis is the revision printed by show"
+        description = "Record one immutable acceptance evaluation on the targeted item's active run: one verdict per criterion with basis, rationale, and run-evidence citations; work_ref defaults to focus. Supply the acceptance_basis printed by show."
     )]
     pub(super) fn evaluate(&self, Parameters(args): Parameters<EvaluateArgs>) -> CallToolResult {
         self.verb(self.verbs().evaluate(

@@ -14,6 +14,7 @@ mod corrections;
 mod criteria_required;
 mod host_checks;
 mod identity_shape;
+mod imported_basis;
 mod mark_author;
 mod named_root;
 pub(crate) use named_root::{SealedSourceTransportFixture, sealed_source_transport_fixture};
@@ -137,6 +138,23 @@ fn record(
     request: &RecordAcceptanceEvaluationRequest,
 ) -> Result<AcceptanceEvaluationReceipt, StoreError> {
     store.seed_historical_acceptance_evaluation(request, &DevelopmentNoopRedactor)
+}
+
+/// Read the public acceptance currency when metadata moved the general CAS
+/// revision. The request helper above still permits explicit stale inputs.
+fn request_on(
+    store: &SqliteStore,
+    work: &WorkItem,
+    evaluated_through: i64,
+    session: &str,
+    mode: Mode,
+    verdicts: Vec<CriterionVerdictInput>,
+    second: i64,
+) -> RecordAcceptanceEvaluationRequest {
+    RecordAcceptanceEvaluationRequest {
+        expected_work_revision: store.acceptance_basis(work).expect("acceptance basis"),
+        ..request(work, evaluated_through, session, mode, verdicts, second)
+    }
 }
 
 fn refusal(result: Result<AcceptanceEvaluationReceipt, StoreError>) -> String {
@@ -1443,10 +1461,10 @@ fn completion_consumes_only_a_fresh_passing_evaluation() {
         &work,
         &claim,
         WorkRevisionPatch {
-            title: Some("Ship local work, revised".into()),
+            acceptance: Some(vec!["revised root accepted".into()]),
             ..empty_patch()
         },
-        "revise-title",
+        "revise-acceptance",
         11,
     )
     .expect("revise the item");
@@ -1508,7 +1526,7 @@ fn completion_consumes_only_a_fresh_passing_evaluation() {
     assert_eq!(seal.acceptance_evaluation, Some(renewed.evaluation.clone()));
     assert_eq!(seal.acceptance.len(), 1);
     assert!(seal.acceptance[0].satisfied);
-    assert_eq!(seal.acceptance[0].criterion, "root accepted");
+    assert_eq!(seal.acceptance[0].criterion, "revised root accepted");
     assert_eq!(seal.acceptance[0].evidence, vec![gate_pass]);
     assert!(seal.acceptance[0].note.starts_with("pass (asserted)"));
     let replay = checkpoint_then_complete(

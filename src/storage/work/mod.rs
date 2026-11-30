@@ -112,9 +112,11 @@ pub(in crate::storage) use registered_verification::record_registered_verificati
 #[cfg(test)]
 pub(in crate::storage) use registered_verification::seed_historical_registered_verification_on;
 mod remote_verification;
-pub(in crate::storage) use remote_verification::record_remote_verification_on;
 #[cfg(test)]
 pub(in crate::storage) use remote_verification::seed_historical_remote_verification_on;
+pub(in crate::storage) use remote_verification::{
+    record_remote_verification_on, retained_remote_association_matches_on,
+};
 #[cfg(test)]
 pub(crate) use verification_bind::bound_assessment_fixture;
 pub(in crate::storage) use verification_bind::bound_receipt_matches_on;

@@ -19,6 +19,22 @@ whether that judgment may enter the run; completion consumes the newest
 record under current requirements. A previously admitted record is not a
 permanent authorization to complete.
 
+`show` reports an `acceptance_basis` derived from the general work revision
+where the item's uninterrupted acceptance contract began. The contract
+contains the outcome, ordered criteria, verification bindings, and optional
+evaluation mode. Title, kind, label, priority, assignment, deferral and
+external-reference edits preserve the basis. Each contract change advances it,
+including a revert. Reopening starts a new basis for the replacement run.
+Evaluation, explicit completion links and verification delivery use this
+contract while retaining their own live checks.
+
+Stored evaluations still identify the exact full work revision they judged.
+Freshness validates that original snapshot at the evaluation's append position,
+then compares its acceptance contract and continuity with the current item.
+Ordinary work revisions and planning concurrency checks are unchanged. This
+read-time derivation rewrites no stored evaluation, seal, record id or link;
+source, evidence, policy and named-root checks retain their separate guards.
+
 ```mermaid
 flowchart TD
     H[Host records checks] --> C[Host reads the run and builds evidence through its read cut]
@@ -97,9 +113,10 @@ displaced obligations have separate checks. Observation filtering waives neither
 Two neighboring invariants also have distinct horizons. The service's
 run/revision preflight can reject a stale request before assembling its
 receipt; `record_acceptance_evaluation` owns the authoritative check inside
-the write transaction. Consumption's `staleness` compares the stored run,
-revision, item fingerprint and criteria with current state, so a later
-revision retires an admitted judgment. For selection, live completion uses
+the write transaction. Consumption's `staleness` validates the stored full
+revision snapshot and compares its acceptance contract and continuity with
+current state, so a later contract change retires an admitted judgment.
+For selection, live completion uses
 `latest_on`; sealed-binding validation uses `newest_evaluation_through` at
 the immutable completion cut. That historical check must exclude evaluations
 appended after the seal. These differences preserve transaction authority

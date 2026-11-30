@@ -38,6 +38,7 @@ pub(in crate::storage) mod shared;
 pub(in crate::storage) use ledger::verify_exchange;
 pub(crate) use origin::OriginScopeGuard;
 pub(in crate::storage) use origin::enter_origin_scope;
+pub(super) use origin::original_acceptance_bindings;
 pub(super) use origin::validate_item_origin;
 pub(in crate::storage) use origin::verify_origins;
 pub(in crate::storage) use origin::with_origin_scope;

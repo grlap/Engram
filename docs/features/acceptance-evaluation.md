@@ -411,10 +411,17 @@ Every rule refuses the write before any effect; nothing is appended on refusal.
   that mode.
 - **R2 target.** The work is open with an active run; the evaluation binds to
   that run. A claim is not required to evaluate.
-- **R3 criteria.** The submitted `acceptance_basis` (the work revision read from
-  `show`) equals the current revision and the verdict list covers every current
-  criterion exactly once, by position. A revised item refuses with "re-read
-  show".
+- **R3 criteria.** The submitted `acceptance_basis` from `show` equals the
+  general revision where the item's uninterrupted acceptance contract began.
+  The contract contains the outcome, ordered criteria, verification bindings and
+  optional evaluation mode. Metadata edits preserve the basis. A contract edit
+  or reopen advances it, including when a later edit restores the earlier
+  contract. The verdict list covers every current criterion exactly once, by
+  position. A stale basis returns `acceptance_basis_conflict` with
+  `expected_acceptance_basis` and `current_acceptance_basis`. Read `show`
+  again before starting a new attempt. Rust callers can read the token with
+  `SqliteStore::acceptance_basis(&item)` and submit it in
+  `RecordAcceptanceEvaluationRequest::expected_work_revision`.
 - **R3b evaluated cut.** The submission names the run-feed position the
   evaluator read through (`evidence_basis` from `show`). It must be a position
   on the run's feed, no host-observed mutation or check (the F3 kinds) may
@@ -593,7 +600,7 @@ Every rule refuses the write before any effect; nothing is appended on refusal.
   completion refuses likewise, so the evaluation classification adds no read
   path softer or stricter than that contract. `doctor` names the row for
   repair, and restoring the column restores the read and the observed pass.
-- **R11 carried failure.** A revision retires the newest evaluation (F1), so
+- **R11 carried failure.** A contract revision retires the newest evaluation (F1), so
   without this rule an executor could reword the criteria an evaluation failed
   and complete on a fresh pass of the new wording, with the failure gone from
   every surface. When the newest evaluation on the run does not pass
@@ -674,8 +681,14 @@ Completion consults the newest evaluation on the run feed. It is **fresh** only
 when all of the following hold; otherwise it is treated as absent with the
 stale reason named.
 
-- **F1 revision.** `work_revision_hash` equals the current item's; any revision
-  (criteria, outcome, title, mode, or other planning fields) invalidates.
+- **F1 revision.** The recorded full revision and `work_revision_hash` still
+  identify the exact item snapshot judged. Validate that snapshot at the
+  evaluation's append position, then compare its acceptance contract with the
+  current uninterrupted contract. Metadata revisions preserve the evaluation.
+  Outcome, criteria, binding or mode changes retire it, including a revert.
+  For cross-host use, a standalone evaluation also requires the destination
+  planning text and labels to match the judged snapshot. A sealed evaluation
+  instead compares destination planning with the snapshot accepted at completion.
 - **F2 run.** `run_id` is the completing run; a new run generation starts
   without an evaluation.
 - **F3 host-observed mutation.** With no named root, no execution observation
@@ -893,6 +906,18 @@ Under an evaluated policy `done`:
    without a seal also reports `provenance: unavailable`; criterion-evidence
    diagnostics retain the specific read failure when available.
 
+By default, the completion checkpoint and seal retain the run's evidence.
+The native evaluation supplies the verdict citations. Imported records carried
+only as history receive no verification credit. A judgment may cite an imported acceptance across a label edit. The receiving
+host rechecks its original proof at the recorded destination. When an obligation's
+original resolution has retired, a stock obligation needs a later included check.
+A criterion bound to verification can use the newest eligible native check on
+the run feed even when an explicit evidence list omits it. Onward use checks
+that replacement at the sealed cut, including later terminal conflicts on
+the producing execution. A removed or superseded criterion binding keeps its
+original resolution as history. A later conflict on that check affects completion
+when a surviving binding, another obligation or the verdict still relies on it.
+
 Refusals extend the typed recovery causes; each carries one recovery command:
 
 | Cause | Meaning | Recovery |
@@ -1076,7 +1101,7 @@ tests cite the row identifier in a nearby comment.
 | B15 | `insufficient_evidence` | accepted; `done` refuses `AcceptanceInsufficientEvidence`; after evidence and a new evaluation, seal |
 | B16 | `needs_human` | accepted; `done` refuses `AcceptanceNeedsHuman`; `update --accept` revises → old evaluation stale (F1) and carried (R11); new evaluation seals, naming it with `--supersedes` from an evaluator that never held the run when the run's executor revised |
 | B17 | citation from another run, another item, or a non-holder observation | refuse at write |
-| B18 | verdict list missing a criterion, duplicate position, or `acceptance_basis` behind the current revision | refuse at write with "re-read show" |
+| B18 | verdict list missing a criterion, duplicate position, or `acceptance_basis` behind the current acceptance contract | refuse at write with "re-read show" |
 | B19 | criteria revised after a passing evaluation | `done` refuses `AcceptanceEvaluationStale { revision }` |
 | B20 | a turn's admitted `source_changed` observation after the evaluation to another revision than the judged one, or the newest execution observation after it that carries a revision shows another revision than the judged one, even when it reports no change / an accounted change the host observed without admission after the evaluation, whatever revision it reports | `done` refuses `AcceptanceEvaluationStale { mutation }` / refuses `AcceptanceEvaluationStale { unadmitted_change }`, naming the observation and both revisions |
 | B21 | `require_source_freshness` without a live registered decision; `done` without `source_id` / with a different `source_id` / with the matching complete `source_id` | refuse (missing) / refuse `AcceptanceEvaluationStale { source }` / seal |
@@ -1155,7 +1180,7 @@ engram work evaluate [REF] --mode MODE --acceptance-basis N --evidence-basis M \
 ```
 
 `POSITION` is the one-based criterion position, `--acceptance-basis` the
-revision from `show` (exactly as `done --link`), `--evidence-basis` the
+acceptance basis from `show` (exactly as `done --link`), `--evidence-basis` the
 run-feed position `show` prints beside it under an evaluated policy, which the
 evaluator read through, and `LOCATOR` a note/gate locator from `show --notes
 --gates` or the full id of host-minted verification or environment evidence

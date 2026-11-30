@@ -1070,7 +1070,7 @@ fn completion_carries_the_deciding_observation_beside_the_unchanged_cause() {
         request.evidence = all;
         request.acceptance = Vec::new();
         match store
-            .complete_work_for_protocol(&request, &DevelopmentNoopRedactor)
+            .complete_work_for_protocol(&request, &DevelopmentNoopRedactor, &[])
             .expect("the protocol path answers with a recovery")
         {
             crate::storage::work::CompleteWorkStorageResult::Recovery(snapshot) => {

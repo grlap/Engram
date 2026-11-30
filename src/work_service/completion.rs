@@ -504,14 +504,8 @@ impl LocalWorkService {
         let mut basis_matches =
             retry_stable_basis_matches(attempt.basis_matches, attempt.basis.as_ref(), &basis)?;
         if !basis_matches
-            && stored_basis.as_ref().is_some_and(|stored| {
-                completion_basis_refresh_is_safe(
-                    stored,
-                    &basis,
-                    &self.session_id,
-                    input.links.is_empty() && input.idempotency_key.trim().is_empty(),
-                )
-            })
+            && let Some(stored) = stored_basis.as_ref()
+            && completion_basis_refresh_is_safe(&store, stored, &basis, &self.session_id, &input)?
         {
             let expected_basis = attempt.basis.as_ref().ok_or_else(|| {
                 StoreError::InvalidWorkProjection(
@@ -585,6 +579,13 @@ impl LocalWorkService {
             admitted: store.acceptance_evaluation_policy()?.allowed_modes,
         };
         let mut evidence_basis = Self::completion_evidence_basis(&store, &claim, &input.evidence)?;
+        // A checkpoint may retain every run record. Only caller-selected
+        // imported acceptance may take the place of the native evaluation.
+        let explicit_evidence = if input.evidence.is_empty() {
+            Vec::new()
+        } else {
+            evidence_basis.clone()
+        };
         let validated_acceptance =
             links::validated_acceptance(&store, &work, &claim, &input, &actor, &evidence_basis);
         let acceptance = match validated_acceptance {
@@ -674,6 +675,7 @@ impl LocalWorkService {
                 completed_at: now,
             },
             &DevelopmentNoopRedactor,
+            &explicit_evidence,
         );
         let result = match completion? {
             CompleteWorkStorageResult::Completed(seal) => completion_result(&store, &seal)?,

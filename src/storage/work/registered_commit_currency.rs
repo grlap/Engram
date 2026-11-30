@@ -167,18 +167,7 @@ impl LiveCurrency {
         self.roots
             .get(&basis.workspace_id)
             .and_then(|result| result.as_ref().ok())
-            .is_some_and(|measured| {
-                let current = &measured.source_id;
-                if let Some(source_id) = basis.source_id() {
-                    current.compare(source_id) == Some(true)
-                } else {
-                    current.is_clean()
-                        && basis
-                            .legacy_revision()
-                            .and_then(|revision| revision.strip_prefix("git-commit:"))
-                            == Some(current.commit.as_str())
-                }
-            })
+            .is_some_and(|measured| basis.matches_measured_input(&measured.source_id))
     }
 
     /// The sole live commit currency decision. `false` means the record

@@ -1335,9 +1335,10 @@ Rules that matter:
   locator: "..."}]` and `link_basis: N`. Criterion positions are one-based in
   the displayed acceptance order. Both open and completed `show` number their
   criteria instead of dash bullets, so the author can select a position and
-  compare the same position in sealed readback. This basis is the work revision,
-  exposed only as a read-concurrency token: any intervening work revision
-  refuses and asks for a fresh read. Reads do not save a basis or steer writes.
+  compare the same position in sealed readback. The basis identifies the
+  current acceptance contract. Changes to that contract or reopening the item
+  require a fresh read. Label edits preserve the basis. The author supplies
+  the token from their own read.
   A basis is mandatory with links and is refused without them.
   Find the evidence in `show REF --notes --gates`; reuse its native note/gate
   locator (a unique prefix of at least eight hex digits or its full identity),

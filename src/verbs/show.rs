@@ -1298,18 +1298,16 @@ pub(super) fn show_lines(
     } else {
         lines.push("acceptance:".into());
     }
-    if work.lifecycle == WorkLifecycle::Open && work.acceptance_count > 0 {
+    if let Some(basis) = view.acceptance_basis {
         // Under an evaluated policy done refuses explicit links and seals the
         // evaluation's citations; the basis is what evaluate takes.
         lines.push(if view.evaluated_policy {
             format!(
-                "  acceptance basis: {} (evaluated: done takes no --link; pass --acceptance-basis with evaluate)",
-                work.revision
+                "  acceptance basis: {basis} (evaluated: done takes no --link; pass --acceptance-basis with evaluate)"
             )
         } else {
             format!(
-                "  acceptance basis: {} (pass --link-basis with --link)",
-                work.revision
+                "  acceptance basis: {basis} (pass --link-basis with --link)"
             )
         });
         if let Some(position) = view.evidence_basis {
@@ -1613,8 +1611,7 @@ pub(super) fn show_receipt_value(
                 .map(|notice| notice.recorded_at),
             detail: source_detail(&source.source_key),
         }),
-        acceptance_basis: (work.lifecycle == WorkLifecycle::Open && work.acceptance_count > 0)
-            .then_some(work.revision),
+        acceptance_basis: view.acceptance_basis,
         acceptance_placeholder: view.acceptance_placeholder.is_some(),
         unlinked_criteria,
         evidence_basis: view.evidence_basis,

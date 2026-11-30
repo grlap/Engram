@@ -1147,6 +1147,7 @@ pub fn store_error_code(error: &StoreError) -> &'static str {
             "acceptance_evaluation_refused"
         }
         StoreError::AcceptanceEvaluationBasisMoved { moved, .. } => moved.code(),
+        StoreError::AcceptanceBasisConflict { .. } => "acceptance_basis_conflict",
         StoreError::DifferentBuildSchema | StoreError::InvalidControlProjection(_) => {
             "control_projection_invalid"
         }

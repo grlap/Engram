@@ -41,9 +41,14 @@ fn setup_named(verbs: &AgentVerbs, title: &str) -> String {
 }
 
 fn basis(verbs: &AgentVerbs, reference: &str) -> i64 {
-    verbs.show(reference, at(4)).unwrap().value["acceptance_basis"]
-        .as_i64()
-        .unwrap()
+    let shown = verbs.show(reference, at(4)).unwrap();
+    shown
+        .text()
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("acceptance basis: "))
+        .and_then(|basis| basis.split_whitespace().next())
+        .and_then(|basis| basis.parse().ok())
+        .expect("a basis from the public text receipt")
 }
 
 fn input(reference: &str, basis: i64, criterion: usize, locator: &str) -> DoneInput {
@@ -310,7 +315,7 @@ fn criterion_links_many_bindings_keep_exact_omissions_in_both_twins() {
 }
 
 #[test]
-fn criterion_links_require_the_authors_read_basis_not_a_fresh_internal_read() {
+fn criterion_links_preserve_metadata_edits_but_refuse_changed_acceptance() {
     for change_acceptance in [false, true] {
         let (_home, verbs, path, project) = fixture();
         let reference = setup(&verbs);
@@ -325,6 +330,7 @@ fn criterion_links_require_the_authors_read_basis_not_a_fresh_internal_read() {
                     patch: crate::WorkRevisionPatch {
                         acceptance: change_acceptance.then(|| vec!["Replacement criterion".into()]),
                         title: (!change_acceptance).then(|| "Different title".into()),
+                        add_labels: vec!["ready-to-land".into()],
                         ..Default::default()
                     },
                     idempotency_key: "revise-between-read-and-done".into(),
@@ -335,6 +341,21 @@ fn criterion_links_require_the_authors_read_basis_not_a_fresh_internal_read() {
         let store = SqliteStore::open(&path).unwrap();
         let work = store.resolve_work_ref(&project, &reference).unwrap();
         assert_ne!(work.revision, old_basis);
+        if !change_acceptance {
+            assert_eq!(basis(&verbs, &reference), old_basis);
+            let request = input(&reference, old_basis, 1, &locator);
+            let completed = verbs.done(request.clone(), at(6)).unwrap();
+            assert!(!completed.owed);
+            assert_eq!(
+                completed.value["acceptance_evidence"]["links"][0]["locator"],
+                locator
+            );
+            assert_eq!(
+                verbs.done(request, at(7)).unwrap().value["acceptance_evidence"],
+                completed.value["acceptance_evidence"]
+            );
+            continue;
+        }
         let evidence = store
             .work_run_evidence(work.active_run_id.unwrap())
             .unwrap();
@@ -356,6 +377,54 @@ fn criterion_links_require_the_authors_read_basis_not_a_fresh_internal_read() {
         assert!(matches!(verbs.done(missing, at(6)).unwrap_err().error,
             StoreError::WorkCriterionLinkInvalid { reason, .. } if reason.contains("require link_basis")));
     }
+}
+
+#[test]
+fn criterion_links_refuse_a_legacy_basis_from_another_completion_intent() {
+    let (_home, verbs, path, project) = fixture();
+    let reference = setup(&verbs);
+    note(&verbs, &reference, "Already recorded evidence", 2);
+    verbs
+        .update(
+            UpdateInput {
+                work_ref: Some(reference.clone()),
+                action: serde_json::from_value(
+                    json!({"action":"revise", "labels":["ready-to-land"]}),
+                )
+                .unwrap(),
+            },
+            at(3),
+        )
+        .unwrap();
+    let store = SqliteStore::open(&path).unwrap();
+    let work = store.resolve_work_ref(&project, &reference).unwrap();
+    let locator = locators(&verbs, &reference).remove(0);
+    let current_basis = basis(&verbs, &reference);
+    assert_ne!(current_basis, work.revision);
+    // An old general revision and the modern contract basis name different
+    // intents. A refusal cannot adopt the seal of the successful other intent.
+    let legacy = input(&reference, work.revision, 1, &locator);
+    assert!(
+        matches!(verbs.done(legacy.clone(), at(4)).unwrap_err().error,
+        StoreError::WorkCriterionLinkInvalid { reason, .. } if reason.contains("basis changed"))
+    );
+    let completed = verbs
+        .done(input(&reference, current_basis, 1, &locator), at(5))
+        .unwrap();
+    assert!(!completed.owed);
+    assert!(matches!(verbs.done(legacy, at(6)).unwrap_err().error,
+        StoreError::WorkCriterionLinkInvalid { reason, .. } if reason.contains("completion is frozen")));
+    let run = store.latest_work_run(work.work_id).unwrap().unwrap();
+    let seal: crate::CompletionSeal = store
+        .get(run.completion_seal.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(seal.accepted_work_revision, work.revision);
+    assert!(
+        verbs
+            .done(input(&reference, work.revision + 1, 1, &locator), at(7))
+            .is_err()
+    );
 }
 
 #[test]
@@ -401,6 +470,68 @@ fn criterion_links_refusals_distinguish_observation_checkpoint_and_wrong_locator
         assert_eq!(store.get_work_item(work.work_id).unwrap(), work);
         assert_eq!(store.work_run_evidence(run.run_id).unwrap(), evidence);
     }
+}
+
+#[test]
+fn criterion_links_keep_the_restored_acceptance_basis_across_label_edits() {
+    let (home, verbs, path, project) = fixture();
+    let reference = setup(&verbs);
+    let document = super::review::snapshot(&path, &project, &reference);
+    let (restored, store, _) = super::review::load(home.path(), &document);
+    let original_basis = restored.show(&reference, at(102)).unwrap().value["acceptance_basis"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(original_basis, 1);
+    restored
+        .claim(
+            ClaimInput {
+                work_ref: reference.clone(),
+                ttl_seconds: Some(3600),
+                recover: None,
+            },
+            at(103),
+        )
+        .unwrap();
+    restored
+        .update(
+            UpdateInput {
+                work_ref: Some(reference.clone()),
+                action: serde_json::from_value(json!({
+                    "action": "revise", "labels": ["ready-to-land"]
+                }))
+                .unwrap(),
+            },
+            at(104),
+        )
+        .unwrap();
+    assert_eq!(
+        restored.show(&reference, at(105)).unwrap().value["acceptance_basis"],
+        original_basis
+    );
+    assert_eq!(
+        store
+            .resolve_work_ref(&project, &reference)
+            .unwrap()
+            .revision,
+        2
+    );
+    note(
+        &restored,
+        &reference,
+        "Evidence from the new local run",
+        106,
+    );
+    let locator = locators(&restored, &reference)
+        .into_iter()
+        .find(|locator| !locator.contains(':'))
+        .expect("native note");
+    let done = restored
+        .done(input(&reference, original_basis, 1, &locator), at(107))
+        .unwrap();
+    assert_eq!(
+        done.value["acceptance_evidence"]["links"][0]["locator"],
+        locator
+    );
 }
 
 #[test]
@@ -473,12 +604,11 @@ fn criterion_links_do_not_promote_prior_run_or_inherited_evidence() {
             at(7),
         )
         .unwrap();
-    let work = SqliteStore::open(&path)
-        .unwrap()
-        .resolve_work_ref(&project, &reference)
-        .unwrap();
     let error = verbs
-        .done(input(&reference, work.revision, 1, &original), at(8))
+        .done(
+            input(&reference, basis(&verbs, &reference), 1, &original),
+            at(8),
+        )
         .unwrap_err();
     assert!(
         matches!(error.error, StoreError::WorkCriterionLinkInvalid { reason, .. } if reason.contains("earlier run"))

@@ -567,18 +567,44 @@ pub(in crate::storage) fn validate_control_work_binding_in_scope(
         }
         Err(error) => return Err(error),
     };
-    if &item.project_id != project_id
-        || !control_work_binding_was_valid_on(connection, project_id, session_id, binding)?
-    {
+    if &item.project_id != project_id {
+        return Err(StoreError::WorkClaimMismatch {
+            work: binding.work_id,
+        });
+    }
+    validate_control_work_binding_for_item_in_scope(
+        connection,
+        item,
+        session_id,
+        binding,
+        binding.work_revision,
+        now,
+        scope,
+    )
+    .map(|_| ())
+}
+
+/// Prove the recorded binding at its captured revision, then check that its
+/// authority still holds at the revision required by the caller.
+pub(in crate::storage::work) fn validate_control_work_binding_for_item_in_scope(
+    connection: &Connection,
+    item: WorkItem,
+    session_id: &SessionId,
+    binding: &ControlWorkBinding,
+    live_revision: i64,
+    now: DateTime<Utc>,
+    scope: Option<&crate::storage::work::RootReadScope<'_>>,
+) -> Result<WorkItem, StoreError> {
+    if !control_work_binding_was_valid_on(connection, &item.project_id, session_id, binding)? {
         return Err(StoreError::WorkClaimMismatch {
             work: binding.work_id,
         });
     }
     match validate_live_claim_for_item_in_scope(
         connection,
-        load_work_item(connection, binding.work_id)?,
+        item,
         binding.run_id,
-        binding.work_revision,
+        live_revision,
         session_id,
         binding.claim_id,
         binding.claim_fence,
@@ -586,7 +612,7 @@ pub(in crate::storage) fn validate_control_work_binding_in_scope(
         false,
         scope,
     ) {
-        Ok(_) => Ok(()),
+        Ok((item, _, _)) => Ok(item),
         Err(
             StoreError::WorkRevisionConflict { .. }
             | StoreError::WorkClaimMismatch { .. }

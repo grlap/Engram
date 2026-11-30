@@ -366,6 +366,7 @@ fn expired_handoff_is_swept_before_progress_and_terminal_completion() {
             6,
         ),
         &DevelopmentNoopRedactor,
+        &[],
     );
     assert!(matches!(
         refused_completion,

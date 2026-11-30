@@ -1454,6 +1454,14 @@ pub enum StoreError {
         expected: i64,
         current: i64,
     },
+    #[error(
+        "acceptance basis changed for {work:?}: expected {expected}, current acceptance basis is {current}"
+    )]
+    AcceptanceBasisConflict {
+        work: crate::domain::WorkId,
+        expected: i64,
+        current: i64,
+    },
     #[error("work operation {operation} key {key:?} was reused for a different intent")]
     WorkOperationIdempotencyConflict { operation: String, key: String },
     #[error("decomposition retry refused for {parent_ref}: {reason}")]

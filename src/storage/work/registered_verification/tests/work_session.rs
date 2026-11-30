@@ -13,6 +13,71 @@ fn ordinary_fixture(store: SqliteStore) -> Fixture {
 }
 
 #[test]
+fn registered_verification_delayed_binding_search_skips_later_evidence_events() {
+    use crate::storage::work::{cost, test_support::evidence};
+
+    let measure = |later_events| {
+        let mut fixture = ordinary_fixture(SqliteStore::open_in_memory().unwrap());
+        let captured = fixture.request.registration.binding.clone();
+        let work = fixture
+            .store
+            .revise_work(
+                &ReviseWorkRequest {
+                    work_id: captured.work_id,
+                    expected_revision: captured.work_revision,
+                    patch: WorkRevisionPatch {
+                        add_labels: vec!["ready-to-land".into()],
+                        ..Default::default()
+                    },
+                    authority: WorkPlanningAuthority::Claim {
+                        run_id: captured.run_id,
+                        holder: fixture.session.clone(),
+                        claim_id: captured.claim_id,
+                        claim_fence: captured.claim_fence,
+                    },
+                    actor: actor("runner"),
+                    idempotency_key: "label".into(),
+                    updated_at: at(11),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let claim = fixture.store.claim_fixture(work.work_id);
+        for i in 0..later_events {
+            evidence(
+                &mut fixture.store,
+                &work,
+                &claim,
+                "runner",
+                &format!("later-evidence-{i}"),
+                12 + i,
+            );
+        }
+        cost::start();
+        let receipt = fixture.store.record_registered_verification(
+            &fixture.project,
+            &fixture.session,
+            &fixture.connection,
+            HostSessionAuthority::Work,
+            &actor("runner"),
+            &fixture.request,
+            at(300),
+        );
+        let sql = cost::finish();
+        let receipt = receipt.unwrap();
+        let stored = fixture
+            .store
+            .load_verification_evidence(&receipt.verifications[0].record_id)
+            .unwrap();
+        assert_eq!(stored.binding, captured);
+        sql["total"]["sql"]["claim_epoch_events"]["vm_steps"]
+            .as_u64()
+            .expect("measure the query used to admit the delivery")
+    };
+    assert_eq!(measure(0), measure(128));
+}
+
+#[test]
 fn work_session_receipt_audit_checks_scoped_key_and_frozen_intent() {
     let mut f = ordinary_fixture(SqliteStore::open_in_memory().unwrap());
     f.store

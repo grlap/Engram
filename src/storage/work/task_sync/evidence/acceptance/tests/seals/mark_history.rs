@@ -60,13 +60,14 @@ fn evaluate_marked(fixture: &mut Fixture, root: &std::path::Path, second: i64) -
         .store
         .work_feed_head(&FeedId::RunExecution(fixture.binding.run_id))
         .unwrap();
+    let acceptance_basis = fixture.store.acceptance_basis(&work).unwrap();
     fixture
         .store
         .record_acceptance_evaluation_registering(
             &RecordAcceptanceEvaluationRequest {
                 project_id: project(),
                 work_id: work.work_id,
-                expected_work_revision: work.revision,
+                expected_work_revision: acceptance_basis,
                 evaluated_through: cut,
                 mode: AcceptanceEvaluationMode::SameSession,
                 execution_identity: None,
@@ -312,6 +313,14 @@ fn an_unchanged_mark_keeps_its_outside_author_when_an_evaluated_task_reopens() {
     let accepted = summary(&mut fixture, &before, 22);
     assert!(accepted.currently_eligible, "before reopen: {accepted:?}");
     let reopened = reopen(&mut fixture, root.path(), &first);
+    let work = fixture
+        .store
+        .get_work_item(fixture.binding.work_id)
+        .unwrap();
+    assert_eq!(
+        fixture.store.acceptance_basis(&work).unwrap(),
+        work.revision
+    );
     let second = evaluate_marked(&mut fixture, root.path(), 40);
     let after = captured_use(
         &mut fixture,

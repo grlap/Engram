@@ -187,6 +187,19 @@ impl VerificationSourceBasis {
         self.identity.source_id()
     }
 
+    /// Match the complete source measured for a live registered input.
+    pub(crate) fn matches_measured_input(&self, measured: &SourceId) -> bool {
+        if let Some(source) = self.source_id() {
+            measured.compare(source) == Some(true)
+        } else {
+            measured.is_clean()
+                && self
+                    .legacy_revision()
+                    .and_then(|revision| revision.strip_prefix("git-commit:"))
+                    == Some(measured.commit.as_str())
+        }
+    }
+
     #[must_use]
     pub fn legacy_basis(&self) -> Option<ExecutionSourceBasis> {
         let VerificationSourceIdentity::Legacy {

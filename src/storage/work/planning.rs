@@ -48,7 +48,8 @@ mod persistence;
 pub(crate) use authority::claim_expiry;
 pub(super) use authority::{
     assert_actor_session, assert_revision, renew_holder_claim,
-    validate_live_claim_for_item_in_scope, validate_live_claim_for_item_on, validate_live_claim_on,
+    validate_control_work_binding_for_item_in_scope, validate_live_claim_for_item_in_scope,
+    validate_live_claim_for_item_on, validate_live_claim_on,
 };
 pub(in crate::storage) use authority::{
     control_work_binding_was_valid_on, validate_control_work_binding_in_scope,

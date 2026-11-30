@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn acceptance_basis_uses_the_latest_layer_installed_by_a_second_graph_load() {
+    let project = ProjectId("snapshot-acceptance-basis".into());
+    let mut source = SqliteStore::open_in_memory().unwrap();
+    let root = create_root(&mut source, &project, "Graph root", "graph-basis");
+    let restore = |from: &mut SqliteStore, second| {
+        let saved = from
+            .save_work_graph_snapshot(
+                &project,
+                &actor("save-session"),
+                None,
+                WorkGraphSnapshotDestinationKind::Stdout,
+                at(second),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let mut restored = SqliteStore::open_in_memory().unwrap();
+        restored
+            .load_work_graph_snapshot(
+                &project,
+                &actor("load-session"),
+                &serde_json::to_vec(&saved.document).unwrap(),
+                false,
+                at(second + 1),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        restored
+    };
+    let revise = |store: &mut SqliteStore, key: &str, patch, second| {
+        let work = store.get_work_item(root.work_id).unwrap();
+        store
+            .revise_work(
+                &crate::ReviseWorkRequest {
+                    work_id: root.work_id,
+                    expected_revision: work.revision,
+                    patch,
+                    authority: WorkPlanningAuthority::Project,
+                    actor: actor("planner-session"),
+                    idempotency_key: key.into(),
+                    updated_at: at(second),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap()
+    };
+    let mut first = restore(&mut source, 2);
+    let edited = revise(
+        &mut first,
+        "new-criterion",
+        crate::WorkRevisionPatch {
+            acceptance: Some(vec!["the revised criterion holds".into()]),
+            ..Default::default()
+        },
+        4,
+    );
+    assert_eq!(first.acceptance_basis(&edited).unwrap(), 2);
+    let mut second = restore(&mut first, 5);
+    let loaded = second.get_work_item(root.work_id).unwrap();
+    assert_eq!(loaded.acceptance, edited.acceptance);
+    assert_eq!(loaded.revision, 1);
+    assert_eq!(second.acceptance_basis(&loaded).unwrap(), 1);
+    let labelled = revise(
+        &mut second,
+        "add-label",
+        crate::WorkRevisionPatch {
+            add_labels: vec!["queued".into()],
+            ..Default::default()
+        },
+        7,
+    );
+    assert_eq!(labelled.revision, 2);
+    assert_eq!(second.acceptance_basis(&labelled).unwrap(), 1);
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one round trip proves open planning relations, notes, memories, inert history, and resumed execution"

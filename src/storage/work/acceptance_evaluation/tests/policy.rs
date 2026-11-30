@@ -103,16 +103,12 @@ fn mode_and_pin_matrix_preserves_admission_and_freshness() {
         let policy = policy(admitted, MechanicalBasis::Asserted, false);
         for (index, mode) in modes.into_iter().enumerate() {
             for pin in pins {
-                // These are assessment inputs, not rewritten durable rows:
-                // keep revision binding coherent so this matrix reaches the
-                // policy check. Ordinary pin edits retire the old revision.
+                // These are policy assessment inputs, not canonical history.
+                // Actual pin edits retire evaluations in the public-word
+                // contract tests; this matrix starts after that check.
                 let mut item = marked.clone();
                 item.evaluation_mode = pin;
                 let mut evaluation = recorded.record.clone();
-                evaluation.work_revision_hash = CanonicalObject::freeze(&item)
-                    .expect("matrix work revision")
-                    .key()
-                    .clone();
                 evaluation.mode = mode;
                 evaluation.evaluator = actor(if mode == Mode::SameSession {
                     "runner"
@@ -178,17 +174,14 @@ fn mode_and_pin_matrix_preserves_admission_and_freshness() {
                 let expected_freshness = (expected.is_err() || unmarked_affiliation)
                     .then_some(AcceptanceStaleReason::Policy);
                 assert_eq!(
-                    staleness_named(
+                    staleness_after_contract(
                         &store.connection,
                         &item,
                         held.run_id,
                         &policy,
-                        &recorded.evaluation,
                         &evaluation,
-                        SourceCheck::Unmeasured,
                     )
-                    .expect("matrix freshness assessment")
-                    .0,
+                    .expect("matrix freshness assessment"),
                     expected_freshness,
                     "{cell}"
                 );

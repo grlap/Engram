@@ -798,6 +798,9 @@ pub(crate) enum SessionFocus {
 /// Full bounded context for the ambient focused item.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorkFocusView {
+    /// General revision where the current acceptance contract began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_basis: Option<i64>,
     #[serde(skip)]
     pub(crate) sealed_source: Option<super::SealedSourceView>,
     /// Agent `show` only: the reading session's selected navigation focus,

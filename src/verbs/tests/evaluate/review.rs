@@ -1,5 +1,7 @@
 //! Word-level regression cases from the first review pair.
 
+mod acceptance_basis;
+
 use super::*;
 use crate::domain::FeedId;
 use crate::{NextInput, NoteInput};
@@ -811,13 +813,21 @@ fn the_word_replays_exact_resends_after_a_revision_and_after_done() {
         before_replays,
         "word replays after the revision have no effect"
     );
-    // Fresh submission on the old basis with a different payload: refused
-    // through the word, nothing recorded.
+    let shown = verbs.show(&item.work_ref, at(8)).expect("show");
+    let current = shown.value["acceptance_basis"].as_i64().expect("basis");
+    let planning_revision = SqliteStore::open(&database)
+        .expect("store")
+        .get_work_item(item.work_id)
+        .expect("item")
+        .revision;
+    assert_eq!(current, explicit.acceptance_basis);
+    assert!(planning_revision > current);
+    // A fresh submission with the general planning revision is refused.
     let stale = verbs
-        .evaluate(other_payload(1), at(8))
-        .expect_err("a fresh submission on the old basis refuses");
+        .evaluate(other_payload(planning_revision), at(8))
+        .expect_err("the planning revision is not the acceptance basis");
     assert!(
-        matches!(stale.error, StoreError::WorkRevisionConflict { .. }),
+        matches!(stale.error, StoreError::AcceptanceBasisConflict { .. }),
         "{stale:?}"
     );
     assert_eq!(
@@ -825,8 +835,6 @@ fn the_word_replays_exact_resends_after_a_revision_and_after_done() {
         before_replays,
         "a refused fresh submission through the word has no effect"
     );
-    let shown = verbs.show(&item.work_ref, at(8)).expect("show");
-    let current = shown.value["acceptance_basis"].as_i64().expect("basis");
     let fresh = EvaluateInput {
         acceptance_basis: current,
         ..evaluate_input(
@@ -837,7 +845,8 @@ fn the_word_replays_exact_resends_after_a_revision_and_after_done() {
     };
     let fresh_first = verbs
         .evaluate(fresh.clone(), at(9))
-        .expect("fresh record on the current revision");
+        .expect("fresh record on the unchanged acceptance basis");
+    assert_eq!(fresh_first.value["evaluation"]["replayed"], false);
     let completed = verbs
         .done(done_input(&item.work_ref), at(10))
         .expect("done on the fresh pass");
@@ -870,15 +879,9 @@ fn the_word_replays_exact_resends_after_a_revision_and_after_done() {
         before_done_replays,
         "word replays after done have no effect"
     );
-    // A new payload on the completed item, at its current revision: refused
-    // through the word, nothing recorded.
-    let completed_revision = SqliteStore::open(&database)
-        .expect("store")
-        .get_work_item(item.work_id)
-        .expect("item")
-        .revision;
+    // The unchanged contract still cannot admit a new attempt after done.
     let refused = verbs
-        .evaluate(other_payload(completed_revision), at(12))
+        .evaluate(other_payload(current), at(12))
         .expect_err("a new attempt on a completed item refuses");
     assert!(
         matches!(&refused.error, StoreError::AcceptanceEvaluationRefused { reason, .. } if reason.contains("no active run")),

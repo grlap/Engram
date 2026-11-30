@@ -498,7 +498,8 @@ fn sealed_source_late_child_report_does_not_rewrite_parent_acceptance_or_child_s
         "parent-note",
         52,
     );
-    let input = request(
+    let input = request_on(
+        &fixture.store,
         &root,
         cut(&fixture.store, &root),
         "runner",

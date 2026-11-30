@@ -53,11 +53,16 @@ export async function ensureRoot({ request, binding, key, source }) {
 // A new registration states its input as a complete source_id; the commit
 // input is retired.
 export async function recordCheck({ request, binding, session, key, source, checkFingerprint }) {
+  const record = await prepareRegisteredCheck({ request, binding, session, key, source, checkFingerprint });
+  return request(record);
+}
+
+export async function prepareRegisteredCheck({ request, binding, session, key, source, checkFingerprint }) {
   const root = await ensureRoot({ request, binding, key, source });
   const time = new Date().toISOString();
   const command = "fixture registered check";
   const hostRun = `test-${key}`;
-  return request({
+  return {
     operation: "verification_record", operation_key: `termal-run:${hostRun}`,
     registration: { host_run_id: hostRun, request_identity: key, registered_at: time,
       initiating_session_id: session, owning_session_id: session, binding,
@@ -68,5 +73,5 @@ export async function recordCheck({ request, binding, session, key, source, chec
       check_fingerprint: checkFingerprint ?? createHash("sha256").update(command).digest("hex"),
       started_at: time, completed_at: time, outcome: "passed", summary: "fixture host check", refs: [] }],
     post_run: { source_id: source.source_id },
-  });
+  };
 }

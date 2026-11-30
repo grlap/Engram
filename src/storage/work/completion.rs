@@ -64,6 +64,7 @@ use crate::{
 };
 
 mod acceptance_bindings;
+pub(super) use acceptance_bindings::bound_import_superseded_on;
 mod binding_construction;
 #[cfg(test)]
 use acceptance_bindings::binding_freshness_mismatch;
@@ -143,7 +144,7 @@ impl SqliteStore {
         request: &CompleteWorkRequest,
         redactor: &R,
     ) -> Result<CompletionSeal, StoreError> {
-        match self.complete_work_internal(request, redactor, false)? {
+        match self.complete_work_internal(request, redactor, None)? {
             CompleteWorkStorageResult::Completed(seal) => Ok(*seal),
             CompleteWorkStorageResult::Recovery(_) => Err(StoreError::InvalidWorkProjection(
                 "core completion unexpectedly returned an ambient recovery receipt".into(),
@@ -155,16 +156,18 @@ impl SqliteStore {
         &mut self,
         request: &CompleteWorkRequest,
         redactor: &R,
+        explicit_evidence: &[ObjectId],
     ) -> Result<CompleteWorkStorageResult, StoreError> {
-        self.complete_work_internal(request, redactor, true)
+        self.complete_work_internal(request, redactor, Some(explicit_evidence))
     }
 
     fn complete_work_internal<R: Redactor>(
         &mut self,
         request: &CompleteWorkRequest,
         redactor: &R,
-        return_recovery: bool,
+        protocol_evidence: Option<&[ObjectId]>,
     ) -> Result<CompleteWorkStorageResult, StoreError> {
+        let return_recovery = protocol_evidence.is_some();
         inspect_work_request(redactor, request, &request.actor)?;
         assert_actor_session(&request.actor, &request.holder)?;
         if let Some(landing) = &request.landing {
@@ -308,14 +311,20 @@ impl SqliteStore {
             });
         }
         let acceptance_policy = SqliteStore::load_acceptance_evaluation_policy_on(&transaction)?;
-        let selected_imports = imported::select_on(&transaction, request, imported_uses.as_ref())?;
-        let imported_acceptance = &selected_imports.acceptance;
-        let (acceptance_results, acceptance_evaluation) = if let Some(imported) =
-            &imported_acceptance
+        let imported_uses = super::task_sync::evidence::consumption::reselect_on(
+            &transaction,
+            request.work_id,
+            request.run_id,
+            &evidence,
+            true,
+            imported_uses,
+        )?;
+        let explicit_evidence = protocol_evidence.unwrap_or(&evidence);
+        let native_evaluation = if acceptance_policy.is_evaluated()
+            && !imported_uses
+                .as_ref()
+                .is_some_and(|uses| uses.has_selected_acceptance(explicit_evidence))
         {
-            let derived = imported::derive_on(&item, request, &evidence, &imported.results)?;
-            (derived, None)
-        } else if acceptance_policy.is_evaluated() {
             if !request.acceptance.is_empty() {
                 return Err(StoreError::WorkCompletionRefused {
                     work: item.work_id,
@@ -377,7 +386,7 @@ impl SqliteStore {
                         request.actor.assurance,
                     )?;
                     ensure_acceptance_citations_within(&item, &evidence, &derived)?;
-                    (derived, Some(hash))
+                    Some((derived, hash))
                 }
                 Err((cause, context)) if return_recovery => {
                     let recovery = completion_recovery_snapshot_on(
@@ -398,31 +407,56 @@ impl SqliteStore {
                 }
             }
         } else {
-            let results = match validate_acceptance(
-                &item,
-                &evidence,
-                &request.acceptance,
-                request.actor.assurance,
-            ) {
-                Ok(value) => value,
-                Err(StoreError::WorkCompletionRecoveryRequired { cause, context, .. })
-                    if return_recovery =>
-                {
-                    let recovery = completion_recovery_snapshot_on(
-                        &transaction,
-                        &item,
-                        run.run_id,
-                        cause,
-                        *context,
-                    )?;
-                    return Ok(CompleteWorkStorageResult::Recovery(recovery));
-                }
-                Err(error) => return Err(error),
-            };
-            (results, None)
+            None
         };
+        let selected_imports = imported::select_on(
+            &transaction,
+            request,
+            imported_uses,
+            if acceptance_policy.is_evaluated() && native_evaluation.is_none() {
+                explicit_evidence
+            } else {
+                &evidence
+            },
+            native_evaluation
+                .as_ref()
+                .map(|(results, _)| results.as_slice()),
+        )?;
+        let imported_acceptance = &selected_imports.acceptance;
+        let (acceptance_results, acceptance_evaluation) =
+            if let Some((derived, hash)) = native_evaluation {
+                (derived, Some(hash))
+            } else if let Some(imported) = imported_acceptance {
+                (
+                    imported::derive_on(&item, request, &evidence, &imported.results)?,
+                    None,
+                )
+            } else {
+                let results = match validate_acceptance(
+                    &item,
+                    &evidence,
+                    &request.acceptance,
+                    request.actor.assurance,
+                ) {
+                    Ok(value) => value,
+                    Err(StoreError::WorkCompletionRecoveryRequired { cause, context, .. })
+                        if return_recovery =>
+                    {
+                        let recovery = completion_recovery_snapshot_on(
+                            &transaction,
+                            &item,
+                            run.run_id,
+                            cause,
+                            *context,
+                        )?;
+                        return Ok(CompleteWorkStorageResult::Recovery(recovery));
+                    }
+                    Err(error) => return Err(error),
+                };
+                (results, None)
+            };
         let acceptance = acceptance_results;
-        let mut live_commit_consumed = acceptance_evaluation
+        let evaluation = acceptance_evaluation
             .as_ref()
             .map(|id| {
                 load_typed_work_object::<crate::domain::AcceptanceEvaluation>(
@@ -431,9 +465,35 @@ impl SqliteStore {
                     "acceptance_evaluation",
                 )
             })
-            .transpose()?
-            .is_some_and(|evaluation| evaluation.registered_input_decision.is_some());
-        live_commit_consumed |= selected_imports.current_verification;
+            .transpose()?;
+        let mut live_commit_consumed = !selected_imports.current_verifications.is_empty();
+        if let Some(evaluation) = &evaluation {
+            live_commit_consumed |= evaluation.registered_input_decision.is_some();
+            // The evaluation's source witness can be independent of both the
+            // verdict citations and the verification selected by a binding.
+            if let Some(witness) = evaluation
+                .registered_input_decision
+                .as_ref()
+                .map(|decision| &decision.verification)
+                .or(evaluation.registered_input_witness.as_ref())
+            {
+                let checked: VerificationEvidence =
+                    load_typed_work_object(&transaction, witness, "verification_evidence")?;
+                acceptance_bindings::require_clear_terminal_on(
+                    &transaction,
+                    item.work_id,
+                    witness,
+                    &checked.producer_observation,
+                )?;
+            }
+            live_commit_consumed |= acceptance_bindings::check_retired_obligations_on(
+                &transaction,
+                &claim,
+                &selected_imports,
+                &evidence,
+                &currency,
+            )?;
+        }
         for citation in acceptance
             .iter()
             .filter(|result| result.satisfied)
@@ -446,12 +506,25 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if kind.as_deref() == Some("verification_evidence")
-                && currency.check_on(&transaction, citation)?
-            {
+            if kind.as_deref() != Some("verification_evidence") {
+                continue;
+            }
+            let live = currency.check_on(&transaction, citation)?;
+            if !live && evaluation.is_none() {
+                continue;
+            }
+            let checked: VerificationEvidence =
+                load_typed_work_object(&transaction, citation, "verification_evidence")?;
+            if evaluation.is_some() {
+                acceptance_bindings::require_clear_terminal_on(
+                    &transaction,
+                    item.work_id,
+                    citation,
+                    &checked.producer_observation,
+                )?;
+            }
+            if live {
                 live_commit_consumed = true;
-                let checked: VerificationEvidence =
-                    load_typed_work_object(&transaction, citation, "verification_evidence")?;
                 let declared = crate::domain::AcceptanceSourceBasis::from_declaration(
                     request.source_id.clone(),
                 );
@@ -684,7 +757,7 @@ impl SqliteStore {
             &claim,
             &completion_cut,
             &evidence,
-            &selected_imports.retired_imports,
+            &selected_imports,
             acceptance_evaluation.is_some() || imported_acceptance.is_some(),
             request.source_id.as_ref(),
             acceptance,
@@ -2037,13 +2110,29 @@ pub(super) fn binding_obligation<'a>(
     records: &'a [WorkObligationRecord],
     binding: &crate::domain::AcceptanceBinding,
 ) -> Option<&'a WorkObligationRecord> {
+    newest_binding_obligation(
+        records.iter().map(|record| (&record.obligation, record)),
+        binding,
+    )
+}
+
+/// Select the same obligation from native rows or witnessed feed definitions.
+pub(super) fn newest_binding_obligation<'a, T>(
+    definitions: impl Iterator<Item = (&'a WorkObligation, T)>,
+    binding: &crate::domain::AcceptanceBinding,
+) -> Option<T> {
     let rule = binding_rule(binding.criterion);
-    records
-        .iter()
-        .filter(|record| {
-            record.obligation.rule == rule && record.obligation.requirement == binding.requirement
+    definitions
+        .filter(|(obligation, _)| {
+            obligation.rule == rule && obligation.requirement == binding.requirement
         })
-        .max_by_key(|record| record.obligation.trigger_position.position)
+        .max_by_key(|(obligation, _)| {
+            (
+                obligation.trigger_position.position,
+                obligation.obligation_id.0,
+            )
+        })
+        .map(|(_, selected)| selected)
 }
 
 /// The verification that satisfied a binding's newest obligation, when that

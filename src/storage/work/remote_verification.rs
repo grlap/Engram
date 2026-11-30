@@ -9,10 +9,11 @@ use crate::domain::{
     ExecutionOutcome, ExecutionSourceBasis, NamedRootBindingKind, REMOTE_COMPLETION_SCHEMA_VERSION,
     REMOTE_TERMINAL_ORIGIN_KIND, REMOTE_VERIFICATION_ASSOCIATION_KIND,
     RegisteredVerificationRecord, RemoteRunCompletion, RemoteRunInput, RemoteRunMode,
-    RemoteTerminalOrigin, RemoteVerificationAssociationRecord, RemoteVerificationQualification,
-    RemoteVerificationReason, RemoteVerificationReceipt, RemoteVerificationRequest, SCHEMA_VERSION,
-    SourceRootState, VerificationEvidence, VerificationKind, VerificationProducerFacts,
-    VerificationResult, VerificationSourceBasis, VerificationSourceIdentity,
+    RemoteTerminalOrigin, RemoteVerificationAssociation, RemoteVerificationAssociationRecord,
+    RemoteVerificationQualification, RemoteVerificationReason, RemoteVerificationReceipt,
+    RemoteVerificationRequest, SCHEMA_VERSION, SourceRootState, VerificationEvidence,
+    VerificationKind, VerificationProducerFacts, VerificationResult, VerificationSourceBasis,
+    VerificationSourceIdentity, WorkItem,
 };
 use crate::storage::{SqliteStore, StoreError};
 use crate::{ActorContext, ObjectId, ProjectId, SessionId};
@@ -137,10 +138,10 @@ fn write_remote_verification_on(
             |(reason, detail)| RemoteVerificationQualification::refused(reason, detail),
         ),
     };
-    if destination.is_ok()
+    if let Ok(item) = &destination
         && !conflict
         && let Some(origin) = &origin
-        && let Some(receipt) = repeated_delivery(tx, session, request, origin)?
+        && let Some(receipt) = repeated_delivery(tx, session, request, origin, item)?
     {
         return Ok(receipt);
     }
@@ -324,21 +325,35 @@ fn validate_destination(
             binding.work_id.0, project.0,
         )));
     }
-    if item.revision != binding.work_revision {
+    if !super::acceptance_evaluation::contract::revision_is_current(
+        tx,
+        &item,
+        binding.work_revision,
+    )? {
         return Ok(Err(format!(
-            "check=work_revision observed_work_revision={} expected_work_revision={}; remedy=read this item and re-deliver the same retained terminal with its current item revision and binding",
-            binding.work_revision, item.revision,
+            "check=acceptance_contract observed_work_revision={} expected_revision_range={}..={}; remedy=read the current acceptance contract and register a check against its current binding",
+            binding.work_revision,
+            super::acceptance_evaluation::contract::basis_on(tx, &item)?,
+            item.revision,
         )));
     }
-    match super::planning::validate_control_work_binding_on(tx, project, session, binding, now) {
-        Ok(()) => {}
+    let item = match super::planning::validate_control_work_binding_for_item_in_scope(
+        tx,
+        item.clone(),
+        session,
+        binding,
+        item.revision,
+        now,
+        None,
+    ) {
+        Ok(item) => item,
         Err(StoreError::ControlWorkBindingStale { .. } | StoreError::WorkClaimMismatch { .. }) => {
             return Ok(Err(control_binding_detail(
                 tx, session, binding, &item, now,
             )?));
         }
         Err(error) => return Err(error),
-    }
+    };
     let root = &request.association.root;
     let current =
         super::latest_named_root_event_on(tx, binding.run_id, binding.claim_id, i64::MAX)?
@@ -566,8 +581,10 @@ fn repeated_delivery(
     session: &SessionId,
     request: &RemoteVerificationRequest,
     origin: &ObjectId,
+    item: &WorkItem,
 ) -> Result<Option<RemoteVerificationReceipt>, StoreError> {
-    let run = request.association.binding.run_id.0.to_string();
+    let binding = &request.association.binding;
+    let run = binding.run_id.0.to_string();
     let mut statement = tx.prepare(
         "SELECT object_id FROM work_feed_entries
          WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_kind = ?2
@@ -578,6 +595,7 @@ fn repeated_delivery(
             row.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut acceptance_basis = None;
     for id in ids {
         let id = ObjectId::from_stored(id).ok_or_else(|| {
             StoreError::InvalidWorkProjection("a run feed names an invalid record id".into())
@@ -587,9 +605,29 @@ fn repeated_delivery(
         if record.origin.as_ref() != Some(origin)
             || record.session_id != *session
             || record.request.completion != request.completion
-            || record.request.association != request.association
         {
             continue;
+        }
+        let recorded_revision = record.request.association.binding.work_revision;
+        if !same_association_except_revision(&record.request.association, &request.association)
+            || recorded_revision > item.revision
+        {
+            continue;
+        }
+        // The incoming revision already passed admission. A stored revision at
+        // or above it is in the same uninterrupted contract. For older rows,
+        // find that contract's lower bound once, even if several rows match.
+        if recorded_revision < binding.work_revision {
+            let basis = if let Some(basis) = acceptance_basis {
+                basis
+            } else {
+                let basis = super::acceptance_evaluation::contract::basis_on(tx, item)?;
+                acceptance_basis = Some(basis);
+                basis
+            };
+            if recorded_revision < basis {
+                continue;
+            }
         }
         let mut statement = tx.prepare(
             "SELECT evidence_id FROM work_run_evidence
@@ -618,6 +656,63 @@ fn repeated_delivery(
         }));
     }
     Ok(None)
+}
+
+fn same_association_except_revision(
+    recorded: &RemoteVerificationAssociation,
+    requested: &RemoteVerificationAssociation,
+) -> bool {
+    let mut comparable = requested.clone();
+    comparable.binding.work_revision = recorded.binding.work_revision;
+    *recorded == comparable
+}
+
+/// Verify a persisted retry receipt against the contract at the later of its
+/// two submitted revisions. Later planning must never invalidate the receipt.
+pub(in crate::storage) fn retained_remote_association_matches_on(
+    connection: &Connection,
+    project: &ProjectId,
+    recorded: &RemoteVerificationAssociation,
+    requested: &RemoteVerificationAssociation,
+) -> Result<bool, StoreError> {
+    if recorded == requested {
+        return Ok(true);
+    }
+    if !same_association_except_revision(recorded, requested) {
+        return Ok(false);
+    }
+    let recorded_revision = recorded.binding.work_revision;
+    let requested_revision = requested.binding.work_revision;
+    let newer = recorded_revision.max(requested_revision);
+    let older = recorded_revision.min(requested_revision);
+    let work_id = requested.binding.work_id;
+    let mut newer_position = None;
+    super::query::visit_acceptance_revisions_reverse(
+        connection,
+        work_id,
+        newer,
+        |position, snapshot| {
+            newer_position = (snapshot.revision == newer).then_some(position);
+            Ok(false)
+        },
+    )?;
+    let Some(position) = newer_position else {
+        return Ok(false);
+    };
+    let event = super::query::canonical_work_event_at_position(connection, work_id, position)?;
+    if event.work_id != work_id
+        || event.project_id != *project
+        || event.work.work_id != work_id
+        || event.work.project_id != *project
+        || event.work.revision != newer
+    {
+        return Ok(false);
+    }
+    super::acceptance_evaluation::contract::native_revision_is_current_at(
+        connection,
+        &event.work,
+        older,
+    )
 }
 
 /// The facts the one matcher consumes. The execution time is the run's own
