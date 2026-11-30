@@ -142,11 +142,20 @@ fn doctor_checks_event_stream_keys_and_explicitly_repairs_the_old_feed_schema() 
         )
         .unwrap();
     let claim = claim(&mut producer, &work, "holder", "claim", 1, 100);
+    let root_event: String = producer
+        .connection
+        .query_row(
+            "SELECT object_id FROM work_feed_entries
+             WHERE feed_kind='project' AND feed_id=?1 ORDER BY position DESC LIMIT 1",
+            [&project.0],
+            |row| row.get(0),
+        )
+        .unwrap();
     let packs = capture_feeds_roundtrip(
         &mut producer,
         &project,
         vec![crate::FeedId::Project(project.clone())],
-        vec![],
+        vec![ObjectId::from_stored(root_event).unwrap()],
     );
     let admissions = packs.iter().map(|_| ObjectId::mint()).collect::<Vec<_>>();
     let database = directory.path().join("stream-keys.db");
