@@ -1,0 +1,30 @@
+{
+  "id": "01a22b73-ca3b-7040-a973-5cb7ddc924ad",
+  "external_ref": null,
+  "title": "Import selected synced tasks without applying unrelated memory changes",
+  "outcome": "Allow a host to import selected existing task identities from a memory-capable data branch without applying unrelated memory retirements or discarding local planning.",
+  "acceptance": [
+    "An agent can import specified existing task IDs from a committed memory-capable data folder without consuming unrelated memory changes, preserving task identity, relations, and other local data.",
+    "The command reports unresolved dependencies or conflicts and can be retried without changing unrelated task or memory state.",
+    "A focused two-host regression covers a selected import while unrelated incoming memory retirements exist."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,27 @@
+{
+  "id": "01a22d87-4edb-7030-859a-9087b71808d0",
+  "external_ref": null,
+  "title": "Recover exact task export published through a merge parent",
+  "outcome": "Recover exact task export published through a merge parent",
+  "acceptance": [
+    "Recover exact task export published through a merge parent is done"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

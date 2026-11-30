@@ -1,0 +1,30 @@
+{
+  "id": "01a22ab8-e717-7d12-9342-e7eea075364e",
+  "external_ref": null,
+  "title": "Show progress during projection repair and full verification",
+  "outcome": "An operator can tell whether a slow doctor command is rebuilding projections or running full verification during a live cutover, while tools still receive the existing machine-readable result.",
+  "acceptance": [
+    "Long-running `engram doctor --repair-projections` emits a non-blocking progress indication on stderr while work is in flight, naming projection rebuild or full verification as appropriate and honoring the existing slow-operation warning rule.",
+    "Both default repair and `--verify-all` report the phases they actually execute. `--json` keeps a single final machine-readable result on stdout and preserves current health, exit and refusal semantics.",
+    "Focused coverage verifies the stderr phase/progress output and clean JSON stdout for the relevant modes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "doctor",
+    "observability"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

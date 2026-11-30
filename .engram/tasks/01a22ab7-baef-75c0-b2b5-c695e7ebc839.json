@@ -1,0 +1,31 @@
+{
+  "id": "01a22ab7-baef-75c0-b2b5-c695e7ebc839",
+  "external_ref": null,
+  "title": "Fix verify_all() multi-terabyte O(N^2) read thrashing and 2 MB SQLite cache on multi-GB stores",
+  "outcome": "SqliteStore::verify_all() completes in minutes rather than hours with bounded logical I/O on multi-gigabyte live stores (2.7–3.5 GB), eliminating multi-terabyte ReadFile thrashing and O(N^2) row-by-row queries.",
+  "acceptance": [
+    "SqliteStore::verify_all() sets an explicit maintenance SQLite cache_size/mmap_size (not the 2 MB default) and eliminates the O(N^2) / repeated full-scan row-by-row queries causing multi-terabyte logical reads.",
+    "Running `engram doctor` (and `engram doctor --repair-projections --verify-all`) on a 2.67 GB+ live Engram store completes in under 5 minutes with logical read transfer bounded to a small multiple of database size (not terabytes).",
+    "All existing doctor/integrity tests and full Engram quality gate pass without weakening any integrity check or refusal contract."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "doctor",
+    "greg-directed",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a22b86-40ae-7523-b9c5-1694a1d23055",
+  "external_ref": null,
+  "title": "Clarify projection-repair rustdoc Errors section and full-audit finding-label phrasing in docs",
+  "outcome": "Align projection-repair rustdoc and operator docs wording for verify_all=false durable input checks and full-audit bare object-ID findings.",
+  "acceptance": [
+    "`SqliteStore::repair_rebuildable_projections_with_verify` rustdoc Errors section describes checked schema/durable inputs explicitly and ties other integrity findings to `verify_all = true`.",
+    "`docs/features/sqlite-store.md` and `docs/shipped.md` scope the typed-label example to unprojectable restored records and describe full-audit output as reporting the audit's findings (including bare stored object IDs)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "doctor"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

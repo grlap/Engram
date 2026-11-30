@@ -1,0 +1,27 @@
+{
+  "id": "01a22d45-80a7-7a43-bd13-cf97515faa56",
+  "external_ref": null,
+  "title": "Isolate fixture actor and session IDs in readiness_cli projection-repair test",
+  "outcome": "tests/readiness_cli.rs fixture setup does not depend on ambient ENGRAM_SESSION_ID length.",
+  "acceptance": [
+    "The work add seed command in tests/readiness_cli.rs passes explicit fixture actor and session IDs (or removes inherited ENGRAM_SESSION_ID/ENGRAM_ACTOR_ID) so ambient session IDs over 64 UTF-8 bytes cannot fail fixture setup."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

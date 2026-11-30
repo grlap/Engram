@@ -1,0 +1,37 @@
+{
+  "id": "01a22dce-c946-7cb0-9b33-3ce12f67a8de",
+  "external_ref": null,
+  "title": "Rehearse the Central sync candidate on a verified private store copy",
+  "outcome": "Establish what the reviewed candidate does on a coherent copy of current Central, including seven review exposures and old/new store compatibility.",
+  "acceptance": [
+    "A verified Central store copy made by the installed Engram has a recorded capture cut, its fingerprint, and the observed Git data input.",
+    "The exact candidate is tested only on isolated copies and Git input, with each open Medium's observed or unverified applicability, the applicable conversion path, and rollback limits recorded."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "cutover",
+    "greg-directed",
+    "task-sync",
+    "verification"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Captured and verified a private current Central backup paired with Git data commit 80aee612, then rehearsed exact candidate 14230dd9 offline. Installed and candidate dry-runs matched, and the candidate import kept 2496 tasks and the store cut unchanged. Both builds reported readiness after the replay. Independent evaluation passed 2/2 on the exact source.",
+    "completed_at": "2026-11-30T20:03:01.568528200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

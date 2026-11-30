@@ -1,0 +1,30 @@
+{
+  "id": "01a22d51-1b4e-7fc1-8788-ecdf19bc91cf",
+  "external_ref": null,
+  "title": "Keep distinct completion episodes separate when actor and timestamp match",
+  "outcome": "Bind completion text revisions and supersession to the correct completion episode through task sync, local history and graph transfer.",
+  "acceptance": [
+    "Two distinct reported completions with the same actor and timestamp remain separate, including after graph round trips.",
+    "A correction is attributed to the correct completion and does not suppress or relabel unrelated evidence or history.",
+    "The reproduced regression and relevant import, disclosure and history tests pass."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

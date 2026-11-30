@@ -1,0 +1,38 @@
+{
+  "id": "01a22ab9-c089-77d3-8959-92c9d3d0bf34",
+  "external_ref": null,
+  "title": "Make full verify_all opt-in via --verify-all during doctor --repair-projections",
+  "outcome": "`engram doctor --repair-projections` skips exhaustive `verify_all()` by default (opt-in via `--verify-all`) and uses a 256 MB SQLite maintenance cache so projection repair on multi-GB stores finishes in ~1–2 minutes.",
+  "acceptance": [
+    "`engram doctor --repair-projections` adds an opt-in `--verify-all` CLI flag (default off, requiring `--repair-projections`) so default repair skips `verify_all()`, emits `full_audit: \"not_run\"`, and returns the post-repair snapshot while `--verify-all` runs the full verification audit (`full_audit: \"passed\"`).",
+    "Projection maintenance opens SQLite with `PRAGMA cache_size = -262144` (256 MB) and `diagnostics_cli` / `readiness_cli` tests plus `docs/features/cli-host-and-operator.md` cover both default repair and `--verify-all`.",
+    "The clean candidate commit passes the full Engram quality gate and independent Codex + Claude read-only review with no outstanding in-scope Medium-or-higher findings."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "doctor",
+    "greg-directed",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Delivered opt-in --verify-all flag for `engram doctor --repair-projections` (default skips verify_all() and emits full_audit: \"not_run\" + verified_snapshot; --verify-all runs full verification audit with full_audit: \"passed\") and 256 MB SQLite maintenance cache (PRAGMA cache_size = -262144), covered by diagnostics_cli, readiness_cli, storage tests, and operator docs. Landed cleanly on master in 5241f1b04aaa60a0ee6151d8854423a27e19b61e (R10 Codex+Claude CLEAN, 12/12 full gate test-af1b897e PASS) and 9805aafb09c8584a091c1c1bf969b537bbfccd9d (R11 Codex+Claude CLEAN, 12/12 full gate test-30b23ea8 PASS, independent acceptance evaluation 1f838d46e3dc4ad1a86893d93438f96c 3/3 PASS), installed release build ee26dbf1627146f9305bb839f2c4dab6ddf41b74cc08498721b0d7e8a1ec5e3a (ready: true on 7/7 live stores, unchanged schema). Low review follow-ups filed as w-1694a1d23055 and w-cf97515faa56.",
+    "completed_at": "2026-11-30T20:05:15.255220200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}
