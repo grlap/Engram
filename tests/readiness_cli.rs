@@ -361,6 +361,17 @@ fn remote_association_index_upgrade_is_projection_repair_on_a_copied_store() {
         String::from_utf8_lossy(&repaired.stdout),
         String::from_utf8_lossy(&repaired.stderr)
     );
+    let repaired_json: Value = serde_json::from_slice(&repaired.stdout).unwrap();
+    assert_eq!(repaired_json["healthy"], true, "{repaired_json}");
+    assert_eq!(repaired_json["full_audit"], "not_run", "{repaired_json}");
+    assert!(
+        repaired_json.get("checked_objects").is_none(),
+        "{repaired_json}"
+    );
+    assert!(
+        repaired_json.get("verified_snapshot").is_some(),
+        "{repaired_json}"
+    );
     let ready = receipt(&run(copied.path(), &["readiness", "--json"]), true);
     assert_eq!(
         fs::read(&original).unwrap(),
@@ -369,4 +380,73 @@ fn remote_association_index_upgrade_is_projection_repair_on_a_copied_store() {
     );
     println!("copied store readiness before repair: {refused}");
     println!("copied store readiness after repair: {ready}");
+}
+
+#[test]
+fn projection_repair_with_verify_all_restores_readiness_and_runs_full_audit() {
+    let source = test_support::temp_home().unwrap();
+    let original = setup(source.path());
+    let added = run(source.path(), &["work", "add", "Readiness verify-all item"]);
+    assert!(
+        added.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let connection = rusqlite::Connection::open(&original).unwrap();
+    connection
+        .execute_batch("DROP INDEX objects_work_remote_association_item")
+        .unwrap();
+    drop(connection);
+    let original_bytes = fs::read(&original).unwrap();
+    let copied = test_support::temp_home().unwrap();
+    fs::copy(
+        source.path().join(".engram-project"),
+        copied.path().join(".engram-project"),
+    )
+    .unwrap();
+    let database = project_database_path(
+        &copied.path().join("home"),
+        &ProjectId("readiness-fixture".into()),
+    );
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::copy(&original, &database).unwrap();
+    let before = fs::read(&database).unwrap();
+    let refused = receipt(&run(copied.path(), &["readiness", "--json"]), false);
+    assert_eq!(refused["code"], "projection_repair_required", "{refused}");
+    assert_eq!(
+        fs::read(&database).unwrap(),
+        before,
+        "readiness is read-only"
+    );
+    let repaired = run(
+        copied.path(),
+        &["doctor", "--repair-projections", "--verify-all", "--json"],
+    );
+    assert!(
+        repaired.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&repaired.stdout),
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+    let repaired_json: Value = serde_json::from_slice(&repaired.stdout).unwrap();
+    assert_eq!(repaired_json["healthy"], true, "{repaired_json}");
+    assert_eq!(repaired_json["full_audit"], "passed", "{repaired_json}");
+    assert!(
+        repaired_json["checked_objects"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{repaired_json}"
+    );
+    assert!(
+        repaired_json.get("verified_snapshot").is_some(),
+        "{repaired_json}"
+    );
+    let ready = receipt(&run(copied.path(), &["readiness", "--json"]), true);
+    assert_eq!(
+        fs::read(&original).unwrap(),
+        original_bytes,
+        "source store remains untouched"
+    );
+    println!("copied store readiness after --verify-all repair: {ready}");
 }
