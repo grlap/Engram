@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-shared-boundary-contract",
+    "revision_id": "43363cce56d5493a80e468f0fdba479b",
+    "previous": "e6387f4c47264954978d8231c9084e70",
+    "body_sha256": "1c2e4d53c412043e15a85ef336ded7532af8931cce4cdd5d617faf03962677c3",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.605366200Z"
+    }
+  },
+  "body": "Engram–TermAl technical agreement. The producer owns the meaning and format of shared data. TermAl observes execution and Engram records the result. Preserve original identifiers, scope and evidence provenance. Engram provides the shared source_id for reviews and runs. See docs/development.md for the format and w-ff34628d24a7 / c5c7fe63e0cf46d38ad9baad5ef140da for the agreed scope.\n\nSync preserves unsent work on both hosts and each host's local execution authority. Defer incoming changes to an active task until its execution ends. The contract and related design decisions are on w-d7826c4f78ec / 8b12019f8d524a9fbe5371e6dcbb69c0."
+}

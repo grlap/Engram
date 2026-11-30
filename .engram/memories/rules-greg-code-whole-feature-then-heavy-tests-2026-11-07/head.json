@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-code-whole-feature-then-heavy-tests-2026-11-07",
   "head": {
-    "state": "active",
-    "chain": [
-      "1eecf60937ca4e1794acba079a5f8891"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:38:20.351216700Z"
+    }
   }
 }

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-operation-timeouts-60s-2026-11-11",
+    "revision_id": "2dc0278d62c34e318758f9e9bfea8ceb",
+    "previous": "8ba114ba95e642d5b79ee8d6d0b800e2",
+    "body_sha256": "2441e3941ab792fb79f14cb94cbd93109333c6a59238ad7dd1bded4fac083d51",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.554077400Z"
+    }
+  },
+  "body": "Issue one non-blocking warning after 10 seconds. Allow at least 60 seconds before aborting or resetting an operation. Preserve any longer limit. For a launcher-initiated operation, the caller owns the time budget and Engram cooperates with cancellation. After a timeout, check the outcome of the original write before retrying it.\n\nGreg clarified the minimum through Asistant in mailbox 43498a6e, message #927. His original wording, warning scope and retry rules are on w-8f127d78e960 / 4bbff18b0af54d84b245924c62fdea07."
+}

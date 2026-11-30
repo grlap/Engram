@@ -1,0 +1,27 @@
+{
+  "id": "01a22598-302b-7551-a349-cd87078c812d",
+  "external_ref": null,
+  "title": "Link hiring model exceptions to their eligibility criteria",
+  "outcome": "Link hiring model exceptions to their eligibility criteria",
+  "acceptance": [
+    "The hiring skill points coordinators choosing Opus or Gemini Neon to the Coordinator ownership and record section that defines when a model exception applies, without weakening the recorded-exception rule."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "documentation",
+    "skills"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

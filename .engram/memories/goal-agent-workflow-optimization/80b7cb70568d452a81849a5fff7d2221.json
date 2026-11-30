@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "80b7cb70568d452a81849a5fff7d2221",
+    "previous": "17a613f7591246098e6ab3e680edab0f",
+    "body_sha256": "329a793be8f25329a2355a84ca19147c93b46845cc7a5ef05ec74a405d5d7a48",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:44:06.618119800Z"
+    }
+  },
+  "body": "Greg's shared Engram–TermAl goal is correct accepted work with fewer interruptions, tokens and delays. Measure outcomes and actual cost, and improve the tool or procedure that owns the cost. Keep authorized independent work moving and use the existing result and wake routes. Track the work with one decision owner per feature; Kimi drives procedure simplification with both teams through those owners. This appointment does not grant Git or approval authority.\n\nBaseline measurable criteria early. A routine operation should scale with changed or pending work. Justify and bound full reads; ordinary task-sync Git process counts stay constant as the project or change set grows. Distinguish direct and relayed evidence, report only what was verified and reuse original retained results. Close or cancel obsolete items using their actual disposition and applicable policy.\n\nThe current product focus is simple Git task sync, execution observability, lower context/KV overhead and a readable operator view. Mobile, Telegram/files, detachable federation and other designs follow their scoped user decisions. Prioritize correctness, recovery and debt before unapproved feature work. For the recorded builder design, Greg wants the work ref and branch as the small agent interface; exact test-branch preparation/push and source_id scope stays in the design record, with no separate deletion grant.\n\nOn new or restored context, retain full unfiltered memory discovery through continuation and relevant full current reads. Ordinary discovery, search and recovery show only valid current entries, including after sync. Historical versions are explicit inspection. No runtime recovery change was approved by this cleanup.\n\nComplete prior text, exact provenance and case records are on w-89709bab749b note 8d21b1d739cc43df833f84b8ad90a4f7."
+}

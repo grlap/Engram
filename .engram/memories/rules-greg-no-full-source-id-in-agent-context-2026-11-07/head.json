@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-no-full-source-id-in-agent-context-2026-11-07",
   "head": {
-    "state": "active",
-    "chain": [
-      "b17bc1887cbb4d4f98f01c6b5b34890c",
-      "210bb3abd6824190bf2ac49b15c37bcf"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:16:24.802247100Z"
+    }
   }
 }

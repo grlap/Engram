@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "1a1ee791402e4c3a9518509df4cf684b",
+    "previous": "31d51f0ad0384dddb7e5a82cf2c48b3c",
+    "body_sha256": "7eb18790ced6c28c7faa3f847e84a417336a4720851a827cda67b867da04c61e",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.584920500Z"
+    }
+  },
+  "body": "Use the project's registered native session and the approved Git route for remote work. Greg prohibits side-channel SSH or SCP. Report a broken connection to its owner. After a restart or address change, compatible hosts should recover the authenticated link using a stable hostname without manual pairing. See w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nReuse the original result. Local and remote runs carry equal weight for the same input and purpose under the platform and full-validation requirements in AGENTS.md. The host owner provides the current session and capacity grant. For host-specific agreements, see Central on w-35449bdd4eff / 6ea8f9ac477a47cc841da8674ade0b75, WinB on w-b534c27ad852 / 1975f4c4d6ef4d3ab68126644cc03bda, and DL560 and Mac on w-180d6f507470 / 560b2f5bef9e4b15b4d59440e738c045. The DL560 installation grant is on w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b."
+}

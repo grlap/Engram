@@ -1,0 +1,26 @@
+{
+  "id": "01a225d4-62b6-7312-9958-066f245fa9fe",
+  "external_ref": null,
+  "title": "Preserve the fresh inline comparison when another task already has a held overlap",
+  "outcome": "Preserve the fresh inline comparison when another task already has a held overlap",
+  "acceptance": [
+    "A fresh divergence returns the exact compared operands whenever they fit the emitted inline refusal, including when an independent held task has a large comparison."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

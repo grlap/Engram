@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-source-id-git-diff-first-2026-11-06",
   "head": {
-    "state": "active",
-    "chain": [
-      "d81627e7a5574e7ca46752303c713077",
-      "f3a567e5c67c4d82ab0c5e898f178c4e"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/kimi",
+      "actor_kind": "agent",
+      "actor_context": "agent=kimi;model=kimi-code/k3.1-pro",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:11:31.848424600Z"
+    }
   }
 }

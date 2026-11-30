@@ -1,0 +1,25 @@
+{
+  "id": "01a2257c-9cba-7663-8d80-d070f9eb507b",
+  "external_ref": null,
+  "title": "Document when an operator-transferred claim starts a shared activity episode",
+  "outcome": "The task-planning and Git task-sync contracts explain how to identify the first published activity of a transferred claim.",
+  "acceptance": [
+    "Both feature guides distinguish ordinary claim/recovery and renewal from operator-authored recovery followed by a successor-authored renewal or evidence event.",
+    "The guides identify which event supplies the episode ID and revision-1 start, including the case in which no successor activity is published."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

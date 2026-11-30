@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-commit-messages",
   "head": {
-    "state": "active",
-    "chain": [
-      "75e7fed6ea5046158a1d27e5038d0581"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:40:29.479613Z"
+    }
   }
 }

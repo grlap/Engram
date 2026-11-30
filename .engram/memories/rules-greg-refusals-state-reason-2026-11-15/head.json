@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-refusals-state-reason-2026-11-15",
   "head": {
-    "state": "active",
-    "chain": [
-      "80d617e41aec44cf9c4b07beb04fd679",
-      "d5b15d5e3d3c47a9a4d762fd1be6a9ab",
-      "c51c869c11604bcea9e6a80a4dc047e4"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:19:37.048969500Z"
+    }
   }
 }

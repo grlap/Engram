@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-windows-b-off-2026-11-14",
   "head": {
-    "state": "active",
-    "chain": [
-      "79cfa57173844f77a824370857e34255",
-      "f2612181b5324aef8a5df7dfacd9589b"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:58.845069600Z"
+    }
   }
 }

@@ -1,0 +1,27 @@
+{
+  "id": "01a2263f-a206-7351-a6c1-e9477e0a1d25",
+  "external_ref": null,
+  "title": "Give a usable task-sync retry command after comparison files are written",
+  "outcome": "Give a usable task-sync retry command after comparison files are written",
+  "acceptance": [
+    "The retry guidance preserves the generated comparisons and omits the used output directory or names a fresh one."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

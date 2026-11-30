@@ -1,0 +1,36 @@
+{
+  "id": "01a2254e-854d-7d22-806b-4c4c76723cb6",
+  "external_ref": null,
+  "title": "Remove host-wide queueing for independent DL560 and Windows B tests",
+  "outcome": "Remove host-wide queueing for independent DL560 and Windows B tests",
+  "acceptance": [
+    "Engram and TermAl published instructions allow independent DL560 and Windows B tests to run without a host-wide launch grant or slot handoff, preserving exact-input evidence, current applicable resource limits, owner wakeups and reserved release authority.",
+    "Verify the scoped docs-only changes and actual upstream publication; preserve unrelated work and running tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "agent-instructions",
+    "docs",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Published the docs-only independent DL560 and Windows B test rule on both project master branches under Greg's scoped emergency authorization. Engram 6c3f805219c7d038b327a546eac4334e4fba456b and TermAl a1392bfd3236aa06b56b48006a611a2c7e512fa0 were confirmed on origin after ordinary fast-forward pushes. Both Markdown link checks passed, and independent acceptance 34e35a0624ca4027973adef1a1c065cf passed 2/2. Preserved pre-existing local edits and running tests.",
+    "completed_at": "2026-11-29T03:24:36.471639900Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

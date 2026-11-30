@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-autonomous-work-2026-11-02",
   "head": {
-    "state": "active",
-    "chain": [
-      "9db1c783716c4d7cbe4d3e11c9a5f7b9"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:29:40.585284700Z"
+    }
   }
 }

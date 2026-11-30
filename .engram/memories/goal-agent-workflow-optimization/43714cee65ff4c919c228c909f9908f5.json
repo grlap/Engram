@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "43714cee65ff4c919c228c909f9908f5",
+    "previous": "3ab87de6e15748939fb5700a28172b57",
+    "body_sha256": "fbe9fa417f0eab2e32ddc0509d6786dddd7fa12871f426733a60aad1b1c76c43",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:19:30.636874700Z"
+    }
+  },
+  "body": "Shared Engram–TermAl optimization goal. Source: Greg's direct conversation with Engram::Architect1/session-9550, 2026-10-06 (America/Los_Angeles), including his clarification that goal-agent-workflow-optimization also applies to TermAl.\n\nAgents should optimize their tools and flow while continuing real backlog work. Desired result: simple-to-use tools and working procedures. Deliver correct, accepted outcomes with less human intervention, fewer tokens and less elapsed time. Correctness and explicit authority remain constraints. Identify recurring costs during real work, improve the responsible tool or procedure, observe subsequent work, and keep, revise or remove the change. Judge completed outcomes and total cost, not activity, record volume or ticket counts. Avoid extra machinery without demonstrated value.\n\nEngram and TermAl are coupled in this development setup; assess coordination and overhead across the combined workflow. Both are complex projects, so coordination has a legitimate purpose. Its cost should be justified by the work it enables and reduced where redundant. Do not attribute all integration overhead to Engram or treat a coordinator as a requirement of standalone Engram. Phoenix used Engram as a single coding agent. TermAl adds cross-harness mailboxes, fresh sessions and multi-agent coordination.\n\nEarlier work emphasized fluency, recovery and removing interruptions; compact recovery was the first delivered token-efficiency step. This is a direction for both projects, not a claim of measured token savings, new authority, or permission to bypass applicable quality gates.\n\nGreg assigned Kimi a continuing Engram–TermAl procedure optimization role. Track each change and its owner on the optimization program, where the coordinators assign the work and Kimi follows outcome and deployment. This role grants no commit, push, or additional gate. Provenance: w-89709bab749b note 43e7f17bf62d4d768ff7eaf4d62af8dd.\n\nRoutine operations should scale with changed or pending work. If a full read is necessary, give its concrete reason and measurable bound. Apply this cost model in design and review, with focused measurement where it matters. Provenance: w-dd205a1454a3 note 0f0213736fd8458eada25d9bf67ae900.\n\nKeep feasible independent coding moving while integration capacity is serial. Use the current implementation-model and architect-scope rules. Keep native run logs at the host and retrieve terminal results or bounded diagnostics. Current review stand-in authority is checked-in. Provenance: w-89709bab749b note 245d231b50fc4ced8d5099ff10f6f1b9.\n\nBaseline measurable criteria early and name data-class exclusions that constrain delivery. Record owners and actual next outcomes on priority work. Repair coordination only when new evidence changes the decision. Provenance: w-dd205a1454a3 note 42f7ffbf14ca46969a1a66a380afd992.\n\nGreg: „każdy feature ma przypisanego owner’a”. A feature has one decision owner, including across repositories. The owner delegates work as needed and drives one shared result and its follow-up. Provenance: w-89709bab749b note c68a4fb12198453d9ccfcc0c82e0c620.\n\nOrdinary task-sync export and import must use a constant count of Git launches as total or changed task counts grow, while data work can grow with changes. The exact declared test and review requirements are on the owning sync items. Provenance: w-45fe538db32a note adfc10bd486340bf93160f129c5bde55."
+}

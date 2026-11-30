@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-authority-and-landing",
+    "revision_id": "ff169cc2e5bd4d6d991ac2ae8b788e10",
+    "previous": "70cbaa208c844901b44d43741a3ad5a9",
+    "body_sha256": "b93f9226cf035cd5e12d42792db22218327f1afcbbfc38536009eee0054c8771",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.461044800Z"
+    }
+  },
+  "body": "Follow “Authority and Git” in the current AGENTS.md and the /review-changes procedure. When Greg says “commit” for a presented change, that includes pushing and installing it within the stated scope. The Merger may combine independently reviewed changes when each can be carried and validated under those rules. Greg restarts TermAl himself. Name the intended main commit before restart and verify the running build afterward. Changes to durable data require migration approval. Follow the repository's approval conditions when changing agent authority.\n\nAcceptance and release decisions are on w-fda929a2565c / 7ad3f90cec0d4868b00c256a30815e9b. Greg's scoped permission to defer some task-sync fixes is on w-45fe538db32a / caab2fe2f1c041298d8371b4f5567448. For installation and restart, see w-d5c7acf76b9f / 0164964dde494079867a462b96834c64 and the later ruling on w-761908cf1e2a / 0f718d12eff2436fb737712f9e571061. The integration handoff is on w-89709bab749b / ac807f99db8845fba044cec59e99764b."
+}

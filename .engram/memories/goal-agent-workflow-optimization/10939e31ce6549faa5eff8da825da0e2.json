@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "10939e31ce6549faa5eff8da825da0e2",
+    "previous": "129383697f354262882d10dbbab86fa1",
+    "body_sha256": "79fcd39f3ef49c97208b7c24d86ac7bbd57525d29d626384eb1d6a650b28dcc4",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.436879300Z"
+    }
+  },
+  "body": "Deliver verified results with fewer interruptions, repeated runs and tokens spent on context. Each feature has one decision owner, including work that spans both projects. Keep questions to Greg short, send them in a regular message and continue independent work.\n\nKeep current priorities, staffing and queues on work items. For roles and decision routing, see w-89709bab749b / 6fc8a908673f4c4a8c1f4044053cdd23. Greg's original words, product decisions and memory recovery guidance are on w-89709bab749b / 8d21b1d739cc43df833f84b8ad90a4f7."
+}

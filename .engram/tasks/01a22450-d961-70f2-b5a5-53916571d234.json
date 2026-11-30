@@ -1,0 +1,32 @@
+{
+  "id": "01a22450-d961-70f2-b5a5-53916571d234",
+  "external_ref": null,
+  "title": "Unify portable delivery skills across active projects",
+  "outcome": "Every applicable active project uses the same portable Coder-to-Merger delivery, evidence, coordination and cleanup skills, with only documented repository-specific technical differences.",
+  "acceptance": [
+    "Inventory session-bound primary repositories, classify engineering versus non-engineering use, record current instruction/skill versions and each justified technical exception; do not treat worktrees as separate projects or assume Engram and TermAl exhaust the scope.",
+    "One portable core for coder-test-execution, evidence-based-delivery and team-coordination defines Coder-owned focused checks/review/complete READY, Merger-owned final validation/integration, return of gaps/conflicts to Coder, evidence reuse and post-task cleanup; repository-specific commands, tracker and authority remain in local instructions, and every applicable repository has a named implementation owner and existing or new local work item.",
+    "Verify landed skill/instruction evidence and subsequent real use across the applicable repositories, including Gemini's restored author-owned review and the Engram/TermAl Coder-to-Merger corrections; preserve existing authority and project-specific required checks without adding a gate, runtime mechanism or duplicate test run."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "skills"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

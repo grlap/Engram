@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-architect3-removed-2026-11-02",
   "head": {
-    "state": "active",
-    "chain": [
-      "aec0c9f3767e43299f4206931453e292"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/kimi",
+      "actor_kind": "agent",
+      "actor_context": "agent=kimi;model=kimi-code/k3.1-pro",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:11:31.838534300Z"
+    }
   }
 }

@@ -1,0 +1,41 @@
+{
+  "id": "01a22456-8e5f-74a3-80e8-44c8b58778bd",
+  "external_ref": null,
+  "title": "Extend coordination TLA+ to enforce Coder-owned review and Merger integration",
+  "outcome": "The existing bounded coordination model proves the Coder-to-Merger package flow and catches Merger takeover, incomplete READY and unreviewed carry.",
+  "acceptance": [
+    "Extend the existing Coord.tla and, only where needed, the CoordAcc seam with explicit Coder author-review, complete READY, Merger original-result verification/adoption, unchanged-contribution carry and final-gate states, preserving the existing named-wake, acceptance and slot models and frozen archives.",
+    "Safety invariants prevent Merger from owning/spawning the Coder's author pair, accepting incomplete READY, landing before the applicable final gate or carrying changed package content without a fresh Coder review; the normal path has focused Coder checks and one final integration gate rather than a default Coder FULL before READY.",
+    "The assigned available authorized model executor runs bounded TLC with one valid positive trace and negative controls for Merger pair takeover, incomplete-package acceptance and unreviewed changed carry; retain exact spec/config, state counts, results and minimized counterexamples without claiming unbounded correctness. Also retain one bounded two-round witness in which the Merger preserves the failed final-gate receipt for its exact input and sends a named defect handback. The Coder reads and acknowledges it before preparing a successor with focused checks, fresh author review and replacement READY. There is one final-gate execution per exact input, and the successor lands after its own passing final gate while the failed receipt remains present.",
+    "Kimi independently reviews the model against Greg's Coder-to-Merger direction and the portable skills; any actionable trace returns to the existing instruction owner without production/runtime changes, a new gate, watcher or duplicate test run."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "skills",
+    "tla"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Extended the bounded Coder-to-Merger TLA+ model with Coder-owned review and complete READY, Merger verification and carry, and named recovery after an exact final-gate failure. The corrected two-round TLC safety case explored 181961 generated and 36817 distinct states, with zero queued and depth 70. The three controls triggered their designated invariants. The 54-transition witness preserves the failed first receipt, requires the Coder to read and acknowledge the named return before successor work, and lands only after a separate successor PASS. Both gate receipts record one execution per exact input. The profile has zero loss and crash, CanMedium false and deadlock checking disabled. Exact model and configuration, original logs, raw graph and minimized traces are retained under target/tla-coord/coder-merger-fail-return-syntax-12325. The earlier inputs and results remain preserved. Joint Kimi/Inquisitor review and the fresh independent four-criterion evaluation passed. Model evidence only.",
+    "completed_at": "2026-11-29T00:26:03.510135200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

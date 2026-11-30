@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "task-sync-multihost-procedure",
+    "revision_id": "068b3811f10f4997b21eed17fab25d2c",
+    "previous": "5a4c528d4f644778beb5bf95e9dfada8",
+    "body_sha256": "70f475b8cb8a5ef33e3e8c0fb54d6a501ab422446df429f8f169c1d690f4cac3",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.623510700Z"
+    }
+  },
+  "body": "Team operating agreement. Exchange tasks and project memories through the dedicated engram-data branch using the engram-use procedure. Ordinary sync processes changes since the last local baseline. Each host keeps its own execution state. Check outgoing data for secrets and private personal information before publication. AGENTS.md defines the grant. Follow each code push with a separate data sync. The public Engram and TermAl profiles keep work-note export disabled.\n\nThe procedure, conflict handling and sources are on w-6ea6f92ccffc / 06ac22764a0643f7a83282cb89fe94b6."
+}

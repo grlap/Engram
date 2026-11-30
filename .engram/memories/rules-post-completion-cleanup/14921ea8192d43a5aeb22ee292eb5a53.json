@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-post-completion-cleanup",
+    "revision_id": "14921ea8192d43a5aeb22ee292eb5a53",
+    "previous": "eb67ceab3c6e4b2db5b3c4bf28cd3e6a",
+    "body_sha256": "b0937557390838350cc7c269937dcfd331004e42885c6439495b14331a7ebb7b",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.883195900Z"
+    }
+  },
+  "body": "Greg przez Asistant, 588693a8 #2781: „Jezeli zadanie jest zamkniete to trzeba posprzatac bez pytania sie mnie o zgode”. Właściciel odpowiada za sprzątanie po ostatnim zadaniu korzystającym z materiału. Codex usuwa katalogi i worktree po sprawdzeniu ścieżki, zakończenia pracy i zachowania potrzebnych wyników. Jeśli coś ma zostać, na otwartym zadaniu zapisz powód i moment usunięcia. Szczegóły i zakres uprawnień są w AGENTS.md, „Cleanup deletions”.\n\nŹródło i pozostałe słowa Grega: w-4797cc0ea45b / 7b0e19995b6449858b133b9ee1069e0b."
+}

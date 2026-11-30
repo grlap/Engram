@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-shared-boundary-contract",
+    "revision_id": "e6387f4c47264954978d8231c9084e70",
+    "previous": "a9135bde0b354b449685818749923c3d",
+    "body_sha256": "299c0e978c42d2bb0169295441b9727b1246539cb1de1905760b4938ec4d25c4",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.926514900Z"
+    }
+  },
+  "body": "Ustalenie techniczne Engram–TermAl. Producent odpowiada za znaczenie i format danych wspólnych dla obu projektów. TermAl obserwuje wykonanie, Engram zapisuje wynik. Zachowaj oryginalne identyfikatory, zakres i pochodzenie dowodów. Engram dostarcza wspólne source_id dla przeglądów i uruchomień. Szczegóły formatu są w docs/development.md. Uzgodniony zakres i wcześniejsze decyzje: w-ff34628d24a7 / c5c7fe63e0cf46d38ad9baad5ef140da.\n\nSynchronizacja zachowuje niewysłaną pracę obu stron i lokalne prawa wykonania. Zmiany aktywnego zadania poczekają do końca jego wykonania. Pełny kontrakt i odrębne decyzje projektowe: w-d7826c4f78ec / 8b12019f8d524a9fbe5371e6dcbb69c0."
+}

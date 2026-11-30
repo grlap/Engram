@@ -1,0 +1,25 @@
+{
+  "id": "01a22569-2dff-73d0-b72b-7124be4c9d5b",
+  "external_ref": null,
+  "title": "Bound successor activity corroboration to the relevant work, run and action in an admitted feed",
+  "outcome": "Keep shared-folder imports proportional to the foreign activity history needed for the requested corroboration, including project-only and root-only witnesses.",
+  "acceptance": [
+    "Stop witness reads at the establishing action and exclude unrelated tasks and runs without repeatedly decoding overlapping prefixes in a single import.",
+    "Preserve correct admission and conflict behavior for all three feed scopes, including late echoes. Demonstrate bounded work with unrelated and later project events."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

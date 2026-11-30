@@ -1,0 +1,36 @@
+{
+  "id": "01a222b2-50e9-7a80-82c8-cae03f0a4426",
+  "external_ref": null,
+  "title": "Recover task-relevant project memories without enumerating the full catalog",
+  "outcome": "Recover task-relevant project memories without enumerating the full catalog",
+  "acceptance": [
+    "A new host context and all shipped startup/recovery guidance direct the agent to query current project memories for its task and read relevant current entries in full without requiring traversal of the unfiltered catalog or its continuations. The explicit full catalog remains available. This child updates docs/skills/engram-use/SKILL.md, docs/host-checklist.md and the affected recovery command documentation, and hands the exact matching startup wording to the owner of w-c5a63fca1c93, who owns AGENTS.md and CLAUDE.md.",
+    "Behavioral checks cover recovery with hundreds of retained memories, targeted discovery and generation recording without catalog traversal, and preservation of the bounded changed-key signal and current-version-only reads.",
+    "The actual TermAl startup and compaction path is checked separately from agent-driven listings: automatic injection remains a bounded next peek and no project-memory body catalog is injected; any necessary TermAl correction is separately tracked and handed to its owner."
+  ],
+  "acceptance_bindings": [
+    {
+      "criterion": 2,
+      "requirement": {
+        "check_kind": "test"
+      }
+    }
+  ],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-memory",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": "01a222ad-4a43-7fe0-8ed1-fda929a2565c",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Greg #621 confirmed the full catalog remains required and targeted-only recovery stays on HOLD; the real problem is memory write hygiene. This required child is therefore obsolete. Existing owner11334 explicitly concurred in note bd8b134d3b71461b84ca50ddb89bd1aa/mailbox105. No native test, review, landing or evaluation passed; the typed test obligation remains unmet and is not waived as a PASS. Preserve candidate 90f4b0e4 and host-injection/source notes as analysis evidence only. Parent w-fda still requires independent acceptance evaluation.",
+  "completion": null
+}

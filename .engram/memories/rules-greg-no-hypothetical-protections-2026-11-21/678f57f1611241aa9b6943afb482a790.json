@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-hypothetical-protections-2026-11-21",
+    "revision_id": "678f57f1611241aa9b6943afb482a790",
+    "previous": "2ff36306f8164d26b08b0c4e131a4af9",
+    "body_sha256": "6bf9221a5a4f1f888b4ef863562578dbca456a850f7fef39117243f93de2f61f",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:59:33.480579900Z"
+    }
+  },
+  "body": "Solve a concrete problem with the simplest existing mechanism. Before adding a safeguard, identify the failure, its impact and the cost of the safeguard. A defect demonstrable in code counts. When refusing an operation, explain which check failed, what it observed and how to correct the problem if possible. Judge the result against the agreed criteria and actual defects within scope.\n\nGreg's original direction, relayed by Asistant, is on w-f3eefcfe6a2c / db30433c65ba49dc8bdaabffa3ea15ff."
+}

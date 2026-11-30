@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "termal-slot-standin-2026-10-28",
   "head": {
-    "state": "active",
-    "chain": [
-      "fc1c3543107e4fd7ae4eee9f60197767"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T17:02:41.098468600Z"
+    }
   }
 }

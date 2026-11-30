@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-no-new-conditions-eo-2026-11-07",
   "head": {
-    "state": "active",
-    "chain": [
-      "247676cb625041d4943059fa3b9a3685"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T16:21:29.720507300Z"
+    }
   }
 }

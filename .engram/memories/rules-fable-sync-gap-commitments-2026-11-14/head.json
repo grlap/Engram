@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-fable-sync-gap-commitments-2026-11-14",
   "head": {
-    "state": "active",
-    "chain": [
-      "16389658503d4c43838e3e8dfae87464",
-      "fdb9f899cd6341508079e5392a80ff04",
-      "35a20bd56926470499f5822118f6bd90"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:19:36.897428600Z"
+    }
   }
 }

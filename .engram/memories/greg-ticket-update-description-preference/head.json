@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "greg-ticket-update-description-preference",
   "head": {
-    "state": "active",
-    "chain": [
-      "6ff4fa93051c43b89436ee87a6921735"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:26:04.402265100Z"
+    }
   }
 }

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "3211524114a74550a722806dd343fb96",
+    "previous": "bd2ba0d9644648f0bef7b485c77542c6",
+    "body_sha256": "190f9b296799f79d18b6be97fb679b860baf847976abe0296b2e8d70f5bdd413",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T02:39:10.090724100Z"
+    }
+  },
+  "body": "Use the project's registered native session and the approved Git route for remote work. Greg prohibits side-channel SSH or SCP. Report a broken connection to its owner. After a restart or address change, compatible hosts should recover the authenticated link using a stable hostname without manual pairing. See w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nSend the exact input and command to the runner. The author starts the read-only review on the frozen input. Reuse the original result. Local and remote runs carry equal weight for the same input and purpose under the platform and full-validation requirements in AGENTS.md. The DL560 installation grant is on w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b."
+}

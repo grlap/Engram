@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "31d51f0ad0384dddb7e5a82cf2c48b3c",
+    "previous": "1b12187b83c74060aa368d426a50ec8f",
+    "body_sha256": "fba0865f5f26258a5de0564f9ef3ef8e089fb77a4f7c0b33f17a2af0e5a2e3a9",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.901028800Z"
+    }
+  },
+  "body": "Do pracy zdalnej używaj zarejestrowanej sesji właściwego projektu i uzgodnionej drogi przez Git. Greg zabronił agentom bocznego SSH/SCP. Awarię połączenia zgłoś właścicielowi. Po restarcie lub zmianie adresu zgodny host ma odzyskać uwierzytelnione połączenie pod stałą nazwą, bez ręcznego ponownego parowania. Źródła i zakres: w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nWynik zdalnego testu ma taką samą wartość jak lokalny dla tego samego wejścia i celu. Wymogi pełnej walidacji i platformy określa AGENTS.md. Korzystaj z oryginalnego wyniku. Bieżącą sesję i przydział zasobów podaje właściciel hosta. Ustalenia specyficzne dla Central: w-35449bdd4eff / 6ea8f9ac477a47cc841da8674ade0b75, WinB: w-b534c27ad852 / 1975f4c4d6ef4d3ab68126644cc03bda, DL560 i Mac: w-180d6f507470 / 560b2f5bef9e4b15b4d59440e738c045. Zakres zgody na instalacje DL560: w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b."
+}

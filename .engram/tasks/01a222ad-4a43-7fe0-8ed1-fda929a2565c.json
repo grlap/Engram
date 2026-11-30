@@ -1,0 +1,29 @@
+{
+  "id": "01a222ad-4a43-7fe0-8ed1-fda929a2565c",
+  "external_ref": null,
+  "title": "Reduce project memory clutter and recovery prompt overhead",
+  "outcome": "Agents recover relevant current context without operational history flooding prompts.",
+  "acceptance": [
+    "Reduce the active Engram project-memory catalog from the 150-entry baseline toward Greg's practical target of 10–20 useful durable context facts, without dropping live facts to meet a quota; preserve each still-active repeatable procedure in the appropriate skill and each current status or one-time operational event in the relevant work item before retiring its memory, and record destination and count evidence.",
+    "Reduce recovery prompt overhead through project-memory write hygiene and catalog cleanup while preserving full-list discovery for new and restored sessions; inspect actual host injection separately and do not change the recovery mechanism without Greg's explicit decision after the consequences are analyzed.",
+    "Standing instructions explicitly prevent operational procedures, coordination correspondence, archival pauses, live status and every passing statement from being reintroduced into project memories: procedures belong in skills, status and material history in work items, and only durable context-useful facts in memories."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-memory",
+    "greg-directed"
+  ],
+  "assigned_to": "Engram::Coder-MacosFixSol",
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Cancel the required targeted-only recovery child because its acceptance conflicts with Greg's current direction to retain full unfiltered catalog recovery; the direction is recorded through Asistant #621, and Kimi plus the prior implementation owner concur the candidate must remain analysis-only with no prototype or pass. Preserve clean candidate 90f4b0e4 and the existing analysis/host-injection provenance. This resolves only the obsolete child obligation; the parent still needs its own independent acceptance evaluation.",
+  "completion": null
+}

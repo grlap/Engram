@@ -1,0 +1,30 @@
+{
+  "id": "01a205db-3546-7be3-ace8-da1b2430f244",
+  "external_ref": null,
+  "title": "Read task-sync snapshot and delta documents through the batched cat-file reader, not one Git process per document",
+  "outcome": "Read task-sync snapshot and delta documents through the batched cat-file reader, not one Git process per document",
+  "acceptance": [
+    "task_sync::git::delta::tests::snapshot::complete_cold_snapshot_reads_two_thousand_documents_and_keeps_unverified_envelope passes in a focused `cargo test --lib` run on Central (Windows), under the same -j1 and 4-thread load in which it failed in test-0018b7a5",
+    "delta::read_documents reads task document blobs through the existing batched `cat-file --batch` reader (Reader::blobs), so a cold snapshot or delta of N documents starts a number of Git processes that does not grow with N, keeping each blob's per-file limit and the total byte bound and refusing missing or oversized blobs with the same typed reasons",
+    "The test is not loosened, skipped or given a longer deadline"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Cancelled on Greg's word (Fable #4544, option 1). Greg via Asistant #1883, verbatim: „zadnych batch, to nie jest rozwiazanie. PO CO CZYTACIE 2000, czyli KAZDY DOKUMENT, PO CO?”; earlier via #1881: „MAM PYTANIE, PO CO ? co do cholery znowu sprawdzacie”. The code fact (Engram::Opus, master 5bcd10b8): the whole-snapshot reads happen only in the explicit cold custody audit (Reader::cold via ledger/audit.rs:227 and audit/data.rs:42) and in the first exchange with no confirmed basis (exchange/bootstrap.rs:71 and exchange/delta.rs:104, through read_task_snapshot_bounded). Later exchanges read only the changed documents (exchange/delta.rs:314). Fable sends this fact to Greg, who decides whether anything in those first-exchange reads should change. No batching. The candidate a63efa68 is not landed and stays local until it is removed.",
+  "completion": null
+}

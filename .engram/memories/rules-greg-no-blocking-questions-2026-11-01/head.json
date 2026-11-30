@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-no-blocking-questions-2026-11-01",
   "head": {
-    "state": "active",
-    "chain": [
-      "cce7aec40f3a4fcca8b669f84728e4aa"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:16:24.685648500Z"
+    }
   }
 }

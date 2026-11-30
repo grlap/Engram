@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-leave-evaluations-2026-11-03",
   "head": {
-    "state": "active",
-    "chain": [
-      "5eb648c9b5cb428c875adaf00f48f40c"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:16:24.759742200Z"
+    }
   }
 }

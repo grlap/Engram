@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-channel-asistant-2026-11-12",
   "head": {
-    "state": "active",
-    "chain": [
-      "5883a3082b7f41f9abb3d4415a2eebec"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:59.141256500Z"
+    }
   }
 }

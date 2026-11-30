@@ -1,0 +1,27 @@
+{
+  "id": "01a2263f-a410-7032-93ad-480d1ec4c543",
+  "external_ref": null,
+  "title": "Cover resolution-manifest admission and output-directory refusals through the CLI",
+  "outcome": "Cover resolution-manifest admission and output-directory refusals through the CLI",
+  "acceptance": [
+    "Cover stale or empty selections, duplicate rows, wrong parent, changed incoming text, nonincremental import and an existing comparison directory. Assert the intended refusal, preserved state and valid retry where applicable."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

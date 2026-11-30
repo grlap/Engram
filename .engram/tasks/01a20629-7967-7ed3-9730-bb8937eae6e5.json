@@ -1,0 +1,38 @@
+{
+  "id": "01a20629-7967-7ed3-9730-bb8937eae6e5",
+  "external_ref": null,
+  "title": "Read needed task-sync documents with one Git process: the cold audit, the first exchange and changed-document deltas",
+  "outcome": "Every needed task-document read through the shared read_documents (the cold custody audit snapshot, the first exchange without a basis, and changed-document deltas) uses one Git process per batch instead of one per document. The custody audit stays manual-only, and unneeded full reads are removed, not batched (owned by w-938250adde25).",
+  "acceptance": [
+    "Every needed task-document read through the shared read_documents uses the existing batched reader, one `git cat-file --batch` process per batch, instead of one `git cat-file blob` process per document. This covers the cold custody audit snapshot (read_task_snapshot through Reader::cold), the first exchange without a basis (read_task_snapshot_bounded), the confirmed-publication fallback of export, which shares one snapshot per exchange capture across its members, and changed-document deltas (read_task_delta). Behaviour tests count Git launches and show they do not grow with the number of tasks. At 2 vs 200 tasks they check the cold snapshot, the bounded snapshot and a delta; the delta must start exactly one more process than a delta with no changed document. At 2 vs 200 members they check an export that falls back to one confirmed publication",
+    "The custody audit stays a manual command only (`engram task-sync custody-audit`); a behaviour test or code-path check shows that ordinary sync, export, import and the delta exchange never call it",
+    "`task_sync::git::delta::tests::snapshot::complete_cold_snapshot_reads_two_thousand_documents_and_keeps_unverified_envelope` passes on Central inside a complete `cargo test --lib` suite run; the test is not loosened"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "performance",
+    "ready-to-land",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Completed on landed commit b7b3ab8fa29c6b81b511abe5900f06b8bed30e0c. Fresh independent acceptance evaluation b6d93488410f4bdc8a4be5f040952050 passed all 3 criteria with no findings on the clean landed tree. Complete cargo test --lib verification passed on that exact commit/tree (verification 47a67ccc36ce42549180bca332b4c12a).",
+    "completed_at": "2026-11-24T11:54:57.953400200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

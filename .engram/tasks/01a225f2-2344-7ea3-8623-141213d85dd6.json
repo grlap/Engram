@@ -1,0 +1,27 @@
+{
+  "id": "01a225f2-2344-7ea3-8623-141213d85dd6",
+  "external_ref": null,
+  "title": "Bound inline Git conflict stage output while keeping exact stage contents accessible",
+  "outcome": "Bound inline Git conflict stage output while keeping exact stage contents accessible",
+  "acceptance": [
+    "Large unmerged task sets produce bounded terminal output and identify how to read every exact stage from the open Git merge."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

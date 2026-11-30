@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "bd2ba0d9644648f0bef7b485c77542c6",
+    "previous": "1a1ee791402e4c3a9518509df4cf684b",
+    "body_sha256": "cd31b89b37277c8b1e96bfed0d11134985c9e0a545df7e4f9ec716e1aafa141a",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T02:35:54.683566Z"
+    }
+  },
+  "body": "Use the project's registered native session and the approved Git route for remote work. Greg prohibits side-channel SSH or SCP. Report a broken connection to its owner. After a restart or address change, compatible hosts should recover the authenticated link using a stable hostname without manual pairing. See w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nReuse the original result. Local and remote runs carry equal weight for the same input and purpose under the platform and full-validation requirements in AGENTS.md. The host owner allocates shared build and test runners. The author starts the required read-only reviewers directly on the frozen input. Greg removed the reviewer-slot wait in the acting conversation recorded on w-794682a77013 / 65027af95e884d11b0f61521cee2401b. For host-specific agreements, see Central on w-35449bdd4eff / 6ea8f9ac477a47cc841da8674ade0b75, WinB on w-b534c27ad852 / 1975f4c4d6ef4d3ab68126644cc03bda, and DL560 and Mac on w-180d6f507470 / 560b2f5bef9e4b15b4d59440e738c045. The DL560 installation grant is on w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b."
+}

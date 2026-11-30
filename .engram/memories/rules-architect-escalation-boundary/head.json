@@ -3,10 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-architect-escalation-boundary",
   "head": {
-    "state": "active",
-    "chain": [
-      "5ea17b0a7f36440da8395f82fabd18ec",
-      "7f71c46d547a4e578e9cb81d601170d3"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:59.099768500Z"
+    }
   }
 }

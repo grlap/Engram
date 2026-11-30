@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-hypothetical-protections-2026-11-21",
+    "revision_id": "2ff36306f8164d26b08b0c4e131a4af9",
+    "previous": "8b953ee199634bcf9be5106157e0e0f8",
+    "body_sha256": "7dc582e564f07802215b4643ebb77dff29bfb2a95f50c79cba15ca64b284dfc4",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.815901200Z"
+    }
+  },
+  "body": "Rozwiązuj konkretny problem najprostszym istniejącym mechanizmem. Przed dodaniem zabezpieczenia wskaż rzeczywisty przypadek, skutek i koszt. Błąd dający się wykazać w kodzie też się liczy. Odmowa ma wskazywać sprawdzony warunek, przyczynę i możliwy sposób naprawy. O wyniku pracy decydują uzgodnione kryteria i rzeczywiste błędy w jej zakresie.\n\nSłowa Grega przekazane przez Asistant i kontekst: w-f3eefcfe6a2c / db30433c65ba49dc8bdaabffa3ea15ff."
+}

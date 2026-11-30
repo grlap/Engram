@@ -1,0 +1,32 @@
+{
+  "id": "01a22506-6efa-7af0-9f69-efa0884927e0",
+  "external_ref": null,
+  "title": "Translate the active project rules into English and move test selection into the coding skill",
+  "outcome": "Translate the active project rules into English and move test selection into the coding skill",
+  "acceptance": [
+    "Active project memories record the accepted rules in English and retain source references.",
+    "The coding skill contains the deterministic test selection guidance, its original attribution is preserved on the item, and the standalone testing memory is retired."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Saved and verified nine English project memories with their sources, moved deterministic test selection to coder-test-execution, and retired the standalone testing memory. Independent acceptance passed both criteria.",
+    "completed_at": "2026-11-29T02:04:11.447389700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

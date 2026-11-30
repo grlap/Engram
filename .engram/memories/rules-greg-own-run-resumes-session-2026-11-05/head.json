@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-own-run-resumes-session-2026-11-05",
   "head": {
-    "state": "active",
-    "chain": [
-      "857692d4212a45dcaac51b97e2393fb9"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/kimi",
+      "actor_kind": "agent",
+      "actor_context": "agent=kimi;model=kimi-code/k3.1-pro",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T15:28:07.998600900Z"
+    }
   }
 }

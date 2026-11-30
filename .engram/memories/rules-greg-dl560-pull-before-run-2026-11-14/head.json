@@ -3,9 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-dl560-pull-before-run-2026-11-14",
   "head": {
-    "state": "active",
-    "chain": [
-      "142ffdba49a94b1da93f08990fc50c87"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:17:59.181443600Z"
+    }
   }
 }

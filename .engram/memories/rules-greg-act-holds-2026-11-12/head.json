@@ -3,11 +3,13 @@
   "project_id": "github.com/grlap/Engram",
   "key": "rules-greg-act-holds-2026-11-12",
   "head": {
-    "state": "active",
-    "chain": [
-      "2f63604eefa34a05be9fa5608fd9ac69",
-      "fa33dbd1fab64a90bf9fb44506a42e78",
-      "82e49f9d806344e8a17f1b6baad5800e"
-    ]
+    "state": "tombstone",
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "retire attributed project memory",
+      "remembered_at": "2026-11-28T22:23:43.017546Z"
+    }
   }
 }

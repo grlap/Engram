@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "task-sync-multihost-procedure",
+    "revision_id": "5a4c528d4f644778beb5bf95e9dfada8",
+    "previous": "459125659f24487ca7e44fa1ea2344ee",
+    "body_sha256": "fbd7e4cb060f2a78b63a4e258df4b91d4f42dde8c7b422433a2f96c47eb26c7f",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-29T01:55:13.946490Z"
+    }
+  },
+  "body": "Ustalenie operacyjne. Wymiana zadań i pamięci między hostami używa dedykowanej gałęzi engram-data i procedury engram-use. Zwykła synchronizacja przetwarza zmiany od ostatniej lokalnej podstawy. Każdy host zachowuje własny stan wykonania. Przed publikacją sprawdź wychodzące dane pod kątem sekretów i prywatnych danych. Aktualne uprawnienia określa AGENTS.md. Po wypchnięciu kodu wykonaj odrębną synchronizację danych. W publicznym profilu Engram i TermAl eksport notatek jest wyłączony.\n\nDokładna procedura, obsługa konfliktów i źródła: w-6ea6f92ccffc / 06ac22764a0643f7a83282cb89fe94b6."
+}

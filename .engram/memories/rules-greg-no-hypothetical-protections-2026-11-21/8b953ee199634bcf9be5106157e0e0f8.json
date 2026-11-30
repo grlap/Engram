@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-hypothetical-protections-2026-11-21",
+    "revision_id": "8b953ee199634bcf9be5106157e0e0f8",
+    "previous": "cce48c74004f474b811d7746ee636436",
+    "body_sha256": "495fbf8ab6054ad0a039bf98981a633c4a74f6bdb8115e53d4e03bba394c08aa",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-28T22:44:06.916076300Z"
+    }
+  },
+  "body": "Greg's standing direction is to design for concrete behavior and real failures, with the simplest existing mechanism. Before new mechanisms or significant behavior changes, state the goal, actual problem, proposed behavior and cost. The existing design review checks necessity, simpler alternatives, host behavior and damage to functionality; small fixes use ordinary review. A severity label does not justify an added protection. A concrete wrong comparison, lost write or broken recovery path still counts as a defect even before an incident.\n\nA new protection or refusal needs a real trigger and concrete cost. Do not guard hypothetical external file swaps, symlink/config races or other unobserved outside interference by adding a new layer. Bound guarantees to the data the operation owns, reads or writes. Use the shared Git source identity and avoid whole-environment snapshots, scanning unchanged files or pretending unrelated mutable state is serializable. Only agreed criteria and actual in-scope defects can block a result; other observations go to diagnosis or follow-up.\n\nA refusal names the deciding check, observed reason and practical correction when one exists. Keep final refusal, pending retry and unknown outcome distinct; return remote reasons to the requester. Fix false refusals at the responsible product boundary, preserving real evidence and prior evaluations. A missing evaluation stays pending; evaluation code and docs remain. Read back an unknown write before retry, preserving its original intent and user content. Human prompts must not be stranded behind stale control settlement.\n\nComplete prior text, exact provenance and case records are on w-f3eefcfe6a2c note db30433c65ba49dc8bdaabffa3ea15ff."
+}
