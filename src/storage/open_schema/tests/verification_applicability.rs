@@ -88,6 +88,86 @@ fn git_tree_barrier_checks_definition_and_census_rolls_creation_back() {
             )
             .unwrap();
         assert_eq!(count, 0);
+        // Default projection repair (verify_all=false) must also run the
+        // verification-evidence census when first establishing the barrier and
+        // roll back barrier creation on incompatible records.
+        let repair_error =
+            SqliteStore::repair_rebuildable_projections_with_verify(&database, false)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            repair_error.contains("unsupported_member"),
+            "{repair_error}"
+        );
+        assert!(!repair_error.contains("private-value"), "{repair_error}");
+        let count_after_repair: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name=?1",
+                [VERIFICATION_APPLICABILITY_INDEX],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after_repair, 0);
+    }
+    // Multiple incompatible verification records report individual control-record
+    // counts and preserve restored-record findings in the same rollback refusal.
+    {
+        let directory = crate::test_support::temp_home().unwrap();
+        let database = directory.path().join("barrier-census-multi.db");
+        let store = SqliteStore::open(&database).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({"unsupported_member":"x"})).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO objects(object_id,object_kind,canonical_json) VALUES (?1,'verification_evidence',?2)",
+                params!["bad-verification-1", bytes],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO objects(object_id,object_kind,canonical_json) VALUES (?1,'verification_evidence',?2)",
+                params!["bad-verification-2", bytes],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO objects(object_id,object_kind,canonical_json) VALUES (?1,'work_restored_record',?2)",
+                params!["bad-restored-1", b"{}".as_slice()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute_batch(&format!("DROP INDEX {VERIFICATION_APPLICABILITY_INDEX}"))
+            .unwrap();
+        drop(store);
+        let error = SqliteStore::repair_rebuildable_projections_with_verify(&database, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("2 invalid control record(s)"), "{error}");
+        assert!(error.contains("1 invalid work record(s)"), "{error}");
+        assert!(
+            error.contains("verification_evidence:bad-verification-1:"),
+            "{error}"
+        );
+        assert!(
+            error.contains("verification_evidence:bad-verification-2:"),
+            "{error}"
+        );
+        assert!(
+            error.contains("work_restored_record:bad-restored-1"),
+            "{error}"
+        );
+        let connection = Connection::open(&database).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name=?1",
+                [VERIFICATION_APPLICABILITY_INDEX],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
     let store = SqliteStore::open_in_memory().unwrap();
     store.connection.execute_batch(&format!("DROP INDEX {VERIFICATION_APPLICABILITY_INDEX}; CREATE INDEX {VERIFICATION_APPLICABILITY_INDEX} ON objects(created_at)")).unwrap();

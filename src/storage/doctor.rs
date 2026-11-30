@@ -17,9 +17,9 @@ fn verification_evidence_shape_failure(bytes: &[u8]) -> Option<String> {
         .map(|error| super::undecodable_json_reason(&error))
 }
 
-pub(super) fn census_verification_evidence_on(
+pub(super) fn collect_verification_evidence_census_on(
     connection: &Connection,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, Vec<String>), StoreError> {
     let mut statement = connection.prepare(
         "SELECT object_id, canonical_json FROM objects WHERE object_kind = 'verification_evidence' ORDER BY object_id",
     )?;
@@ -35,6 +35,13 @@ pub(super) fn census_verification_evidence_on(
             invalid.push(format!("verification_evidence:{id}:{reason}"));
         }
     }
+    Ok((checked, invalid))
+}
+
+pub(super) fn census_verification_evidence_on(
+    connection: &Connection,
+) -> Result<usize, StoreError> {
+    let (checked, invalid) = collect_verification_evidence_census_on(connection)?;
     if !invalid.is_empty() {
         return Err(StoreError::InvalidControlProjection(invalid.join("; ")));
     }
@@ -93,15 +100,8 @@ impl SqliteStore {
             }
         }
         drop(statement);
-        report.snapshot.object_count = report.checked_objects;
-        report.snapshot.project_feed_heads = self.connection.prepare(
-            "SELECT feed_id, position FROM work_feed_heads WHERE feed_kind = 'project' ORDER BY feed_id",
-        )?.query_map([], |row| {
-            Ok(crate::domain::FeedPosition {
-                feed: crate::domain::FeedId::Project(crate::domain::ProjectId(row.get(0)?)),
-                position: row.get(1)?,
-            })
-        })?.collect::<Result<Vec<_>, _>>()?;
+        report.snapshot =
+            Self::read_integrity_snapshot_on(&self.connection, Some(report.checked_objects))?;
         Self::verify_memory_head_projections_on(
             &self.connection,
             &mut report.checked_objects,
@@ -182,6 +182,42 @@ impl SqliteStore {
         report.checked_graph_snapshot_audits = checked_graph_snapshot_audits;
         report.invalid_graph_snapshot_audits = invalid_graph_snapshot_audits;
         Ok(report)
+    }
+
+    /// Reads the store-wide immutable object count and project feed heads on
+    /// the active connection snapshot. When `object_count` is supplied (as in
+    /// `verify_all`), reuses that exact count instead of counting `objects`
+    /// again.
+    pub(super) fn read_integrity_snapshot_on(
+        connection: &Connection,
+        object_count: Option<usize>,
+    ) -> Result<super::IntegritySnapshot, StoreError> {
+        let object_count = if let Some(count) = object_count {
+            count
+        } else {
+            let raw: i64 =
+                connection.query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))?;
+            usize::try_from(raw).map_err(|error| {
+                StoreError::InvalidWorkProjection(format!(
+                    "immutable object count {raw} is out of range: {error}"
+                ))
+            })?
+        };
+        let project_feed_heads = connection
+            .prepare(
+                "SELECT feed_id, position FROM work_feed_heads WHERE feed_kind = 'project' ORDER BY feed_id",
+            )?
+            .query_map([], |row| {
+                Ok(crate::domain::FeedPosition {
+                    feed: crate::domain::FeedId::Project(crate::domain::ProjectId(row.get(0)?)),
+                    position: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(super::IntegritySnapshot {
+            object_count,
+            project_feed_heads,
+        })
     }
 
     fn verify_control_policy_records_on(

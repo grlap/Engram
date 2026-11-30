@@ -93,8 +93,13 @@ For a projection repair at the coordinated cutover:
    ```
 
    Substitute the executable and project paths for that store. Ordinary open
-   never repairs automatically; repair rebuilds only declared rebuildable
-   objects and verifies integrity before commit. A durable-schema refusal
+   never repairs automatically; `--repair-projections` rebuilds only declared
+   rebuildable objects (refusing unprojectable records and running the
+   verification-evidence census when first establishing the applicability
+   barrier) and skips the exhaustive `verify_all` audit by default
+   (`full_audit: "not_run"`). Pass `--verify-all` alongside
+   `--repair-projections` (or run plain `engram doctor` afterward) when an
+   exhaustive pre-resume integrity audit is required. A durable-schema refusal
    calls for migration, not initialization or a repair retry.
 3. Check the repair result and read back the retained pre-cutover baselines
    before resuming ordinary writes, accounting for the expected new build,

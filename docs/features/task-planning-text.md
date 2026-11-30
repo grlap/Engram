@@ -646,8 +646,8 @@ also cancels its aggregate after admission excludes live descendant authority;
 reporting a child leaves the open root's aggregate available. No acceptance pass, host
 verification credit, contribution or obligation satisfaction is fabricated.
 Local obligations and prior execution history remain recorded. Doctor and
-projection repair validate the exact event-to-record link; full-store
-migration preserves those immutable identities.
+projection repair with `--verify-all` validate the exact event-to-record link;
+full-store migration preserves those immutable identities.
 
 Import carries shared state rather than making the immediate sender its
 author. B's outcome relayed through C remains B's outcome, and C's independent

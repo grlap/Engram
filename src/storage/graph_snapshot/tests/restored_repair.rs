@@ -247,3 +247,110 @@ fn projection_repair_names_every_unprojectable_restored_record_and_rolls_back() 
         .unwrap();
     assert_eq!(observations, 1);
 }
+
+#[test]
+fn default_projection_repair_without_verify_all_refuses_unprojectable_records_and_skips_full_audit()
+{
+    let directory = crate::test_support::temp_home().expect("temp home");
+    let project = ProjectId("restored-optin-boundary".into());
+    let mut source = SqliteStore::open_in_memory().expect("source store");
+    let item = create_root(
+        &mut source,
+        &project,
+        "Opt-in verify_all boundary item",
+        "optin-boundary-root",
+    );
+    let document = source
+        .save_work_graph_snapshot(
+            &project,
+            &actor("save-session"),
+            None,
+            WorkGraphSnapshotDestinationKind::Stdout,
+            at(2),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("save snapshot")
+        .document;
+
+    let database = directory.path().join("optin-boundary.db");
+    let mut restored = SqliteStore::open(&database).expect("fresh store");
+    restored
+        .load_work_graph_snapshot(
+            &project,
+            &actor("load-session"),
+            &serde_json::to_vec_pretty(&document).unwrap(),
+            false,
+            at(3),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("load snapshot");
+    drop(restored);
+
+    let connection = rusqlite::Connection::open(&database).expect("raw sqlite");
+    let (record_id, record_bytes): (String, Vec<u8>) = connection
+        .query_row(
+            "SELECT record_id, object.canonical_json
+             FROM work_restored_records record
+             JOIN objects object ON object.object_id = record.record_id
+             WHERE record.work_id = ?1",
+            [item.work_id.0.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("restored record");
+
+    // 1. An unprojectable restored record is still refused and rolled back in
+    // default mode (verify_all=false) because rebuild itself enforces it.
+    connection
+        .execute(
+            "UPDATE objects SET canonical_json =
+                 CAST(json_set(canonical_json, '$.work_id', '00000000-0000-0000-0000-000000000099') AS BLOB)
+             WHERE object_id = ?1",
+            rusqlite::params![record_id],
+        )
+        .expect("corrupt restored record work_id");
+    connection
+        .execute("DELETE FROM work_catalog_fts", [])
+        .expect("clear fts");
+    let unprojectable_error =
+        SqliteStore::repair_rebuildable_projections_with_verify(&database, false)
+            .expect_err("default repair must refuse unprojectable restored record")
+            .to_string();
+    assert!(
+        unprojectable_error.contains(&format!("work_restored_record:{record_id}:missing_item")),
+        "expected missing_item label: {unprojectable_error}"
+    );
+    assert_eq!(catalog_rows(&connection), 0);
+
+    // 2. Restore the record, then introduce a defect detected only by full
+    // verify_all (an orphan non-restored object that fails canonical decode):
+    // verify_all=true refuses and rolls back, while default verify_all=false
+    // skips full verify_all and rebuilds the catalog cleanly.
+    connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![record_bytes, record_id],
+        )
+        .expect("restore record bytes");
+    connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES ('bad-orphan-object', 'work_checkpoint', CAST('{}' AS BLOB))",
+            [],
+        )
+        .expect("insert corrupt orphan object");
+    let full_error = SqliteStore::repair_rebuildable_projections_with_verify(&database, true)
+        .expect_err("verify_all=true must refuse corrupt orphan object")
+        .to_string();
+    assert!(
+        full_error.contains("bad-orphan-object"),
+        "expected bad-orphan-object finding: {full_error}"
+    );
+    assert_eq!(catalog_rows(&connection), 0);
+
+    let default_report = SqliteStore::repair_rebuildable_projections_with_verify(&database, false)
+        .expect("default verify_all=false skips exhaustive verify_all and rebuilds projections");
+    assert!(default_report.is_healthy(), "{default_report:?}");
+    assert_eq!(default_report.checked_objects, 0);
+    assert!(default_report.snapshot.object_count > 0);
+    assert_eq!(catalog_rows(&connection), 1);
+}

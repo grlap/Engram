@@ -15,17 +15,21 @@ use refusals::{Phase, report_error, with_build};
 
 pub(crate) enum ProjectionMaintenance {
     VerificationApplicabilityIndex,
-    FullRepair,
+    FullRepair { verify_all: bool },
     NoteSearchIndex,
 }
 
 impl ProjectionMaintenance {
     /// Clap has already made the two operator flags mutually exclusive.
-    pub(crate) fn selected(full_repair: bool, note_search_index: bool) -> Option<Self> {
+    pub(crate) fn selected(
+        full_repair: bool,
+        verify_all: bool,
+        note_search_index: bool,
+    ) -> Option<Self> {
         if note_search_index {
             Some(Self::NoteSearchIndex)
         } else {
-            full_repair.then_some(Self::FullRepair)
+            full_repair.then_some(Self::FullRepair { verify_all })
         }
     }
 }
@@ -86,8 +90,8 @@ pub(crate) fn doctor(
                     json,
                 )
             }
-            ProjectionMaintenance::FullRepair => {
-                repair_store_projections(database, project_id, json)
+            ProjectionMaintenance::FullRepair { verify_all } => {
+                repair_store_projections(database, project_id, json, verify_all)
             }
             ProjectionMaintenance::NoteSearchIndex => {
                 build_note_search_index(database, project_id, json)
@@ -392,22 +396,28 @@ fn build_note_search_index(database: &Path, project_id: &ProjectId, json: bool) 
     )
 }
 
-fn repair_store_projections(database: &Path, project_id: &ProjectId, json: bool) -> Result<()> {
-    let report = match SqliteStore::repair_rebuildable_projections(database) {
+fn repair_store_projections(
+    database: &Path,
+    project_id: &ProjectId,
+    json: bool,
+    verify_all: bool,
+) -> Result<()> {
+    let report = match SqliteStore::repair_rebuildable_projections_with_verify(database, verify_all)
+    {
         Ok(report) => report,
         Err(error) => {
             return report_error(database, project_id, &error, json, Phase::ProjectionRepair);
         }
     };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&with_build(serde_json::json!({
+        let payload = if verify_all {
+            serde_json::json!({
                 "mode": "projection_repair",
                 "mutation_enabled": true,
                 "project_id": project_id,
                 "database": canonical_database_path(database)?,
                 "healthy": report.is_healthy(),
+                "full_audit": "passed",
                 "verified_snapshot": verified_snapshot_json(&report, project_id),
                 "checked_objects": report.checked_objects,
                 "checked_graph_snapshot_audits": report.checked_graph_snapshot_audits,
@@ -417,16 +427,33 @@ fn repair_store_projections(database: &Path, project_id: &ProjectId, json: bool)
                 "invalid_graph_snapshot_audits": report.invalid_graph_snapshot_audits,
                 "invalid_control_records": report.invalid_control_records,
                 "invalid_work_records": report.invalid_work_records,
-            })))?
-        );
+            })
+        } else {
+            serde_json::json!({
+                "mode": "projection_repair",
+                "mutation_enabled": true,
+                "project_id": project_id,
+                "database": canonical_database_path(database)?,
+                "healthy": report.is_healthy(),
+                "full_audit": "not_run",
+                "verified_snapshot": verified_snapshot_json(&report, project_id),
+            })
+        };
+        println!("{}", serde_json::to_string_pretty(&with_build(payload))?);
     } else {
-        println!(
-            "Engram rebuildable projections repaired and verified ({} canonical object and projection check(s), {} graph snapshot audit(s), {} control record(s), {} work record(s) checked)",
-            report.checked_objects,
-            report.checked_graph_snapshot_audits,
-            report.checked_control_records,
-            report.checked_work_records
-        );
+        if verify_all {
+            println!(
+                "Engram rebuildable projections repaired and verified ({} canonical object and projection check(s), {} graph snapshot audit(s), {} control record(s), {} work record(s) checked)",
+                report.checked_objects,
+                report.checked_graph_snapshot_audits,
+                report.checked_control_records,
+                report.checked_work_records
+            );
+        } else {
+            println!(
+                "Engram rebuildable projections repaired (full audit not run; pass --verify-all or run `engram doctor` for exhaustive verification)"
+            );
+        }
         println!("{}", verified_snapshot_line(&report, project_id));
     }
     Ok(())

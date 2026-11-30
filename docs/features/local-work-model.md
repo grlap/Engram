@@ -247,8 +247,11 @@ never been rewritten. Acceptance and evidence relevance remain author
 assertions. A successful completion is not a full-store health report.
 
 The full audit is on demand, not periodic. An explicit `engram doctor` or
-`engram graph save` runs the replay described above. Projection repair also
-calls `verify_all` before commit, including that replay; backup and restore
+`engram graph save` runs the replay described above. Projection repair with
+`--verify-all` (and the library default `repair_rebuildable_projections`) also
+calls `verify_all` before commit, including that replay; default
+`engram doctor --repair-projections` rebuilds declared projections and skips
+`verify_all` (`full_audit: "not_run"`). Backup and restore
 verify their copies. An operator can include an audit in installation
 procedures, but installing a binary alone does not schedule one. Ordinary open
 and `done` do not schedule that audit, and fixture checks in CI do not audit

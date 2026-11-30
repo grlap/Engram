@@ -54,8 +54,11 @@ checksum on an earlier head passes while the last head agrees. They do not
 repair runtime rows. See the
 [root-state contract](local-work-system.md#root-execution-and-work-run).
 These full-history checks are requested explicitly, not scheduled by ordinary
-open or completion. Projection repair calls `verify_all`, including full root
-history replay, before commit; backup and restore check their copies. Installing
+open or completion. Projection repair with `--verify-all` (and the library
+default `repair_rebuildable_projections`) calls `verify_all`, including full
+root history replay, before commit; default `engram doctor --repair-projections`
+rebuilds declared projections and skips `verify_all` (`full_audit: "not_run"`).
+Backup and restore check their copies. Installing
 a binary alone does not schedule an audit.
 CI fixture audits do not check the
 active store.
@@ -300,20 +303,29 @@ explicit operator path: it compares the live schema with a fresh in-memory
 schema created by the same running code, verifies control-policy bindings,
 recreates every declared rebuildable object, reconstructs project-memory state
 and work projection tables, recreates disposable project-memory advertisements
-empty, repopulates FTS from verified durable rows in one transaction, and runs
-full integrity verification afterward. Missing or malformed durable tables are
+empty, repopulates FTS from verified durable rows in one transaction using a
+256 MiB SQLite maintenance page cache (`PRAGMA cache_size = -262144`, shared
+across the projection-maintenance openers: `--repair-projections`,
+`--build-note-search-index`, and verification-applicability index maintenance).
+By default it checks only what rebuild itself enforces (refusing unprojectable
+restored records, evidence or observations and running the verification-evidence
+compatibility census when first establishing the applicability barrier) and
+skips the exhaustive `verify_all` audit (`full_audit: "not_run"`).
+Pass `--verify-all` alongside `--repair-projections` to run full integrity
+verification inside the repair transaction (rolling back if it fails), or run
+plain `engram doctor` separately afterward for a post-repair audit on a later
+read snapshot. Missing or malformed durable tables are
 never recreated. Core schema preparation precedes work projection reconstruction,
 including the imported-evidence partition. Durable memory-head validation and
 memory FTS/state reconstruction then use that rebuilt partition; retained foreign
 originals remain excluded from native readers. Invalid durable heads still refuse
-the entire transaction without rewriting them. A
-restored record, restored evidence object or observation that cannot be
+the entire transaction without rewriting them. A restored record, restored evidence object or observation that cannot be
 projected (it does not decode, its generation is out of range, its work item
-is missing, its planning basis does not hold, or its row breaks a
-constraint) is named as a typed finding such as
-`work_restored_evidence:ID:missing_item`, once, while every other row is
-still checked; the repair then refuses and rolls back, committing nothing,
-reporting no healthy result and deleting no data. An integrity refusal
+is missing, or its row breaks a constraint), or a full-audit finding (such as
+a restored planning-basis mismatch) when `--verify-all` is passed, is named as
+a typed finding such as `work_restored_evidence:ID:missing_item`, once, while
+every other row is still checked; the repair then refuses and rolls back,
+committing nothing, reporting no healthy result and deleting no data. An integrity refusal
 includes the invalid-record labels as well as counts; the failed repair rolls
 back its rebuildable changes too.
 

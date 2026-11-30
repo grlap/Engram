@@ -262,19 +262,40 @@ impl SqliteStore {
     /// current and valid, repair cannot commit, or post-repair verification
     /// fails.
     pub fn repair_rebuildable_projections(path: &Path) -> Result<IntegrityReport, StoreError> {
+        Self::repair_rebuildable_projections_with_verify(path, true)
+    }
+
+    /// Rebuilds every declared rebuildable projection from durable rows in one
+    /// writer transaction. When `verify_all` is `true`, also runs exhaustive
+    /// full-store verification before committing; when `false`, skips the
+    /// full-store audit (still running the verification-evidence compatibility
+    /// census when first establishing the applicability barrier) and reports
+    /// the post-repair snapshot directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the target is absent, durable state is not
+    /// current and valid, restored records cannot be projected, repair cannot
+    /// commit, or post-repair verification (when requested) fails.
+    pub fn repair_rebuildable_projections_with_verify(
+        path: &Path,
+        verify_all: bool,
+    ) -> Result<IntegrityReport, StoreError> {
         // Covers the open, the writer wait, the rebuild and verification alike.
         let _warning = crate::operation_time::Warning::start("projection repair");
         let connection = Self::open_projection_maintenance(path, false)?;
 
         let work_schema_version = work::schema_version(&connection)?;
-        // Keep repair and exhaustive verification in one writer transaction.
-        // Owning the connection through `SqliteStore` lets `verify_all` reuse
-        // the active snapshot; any error drops the connection and rolls back.
+        // Keep repair and optional exhaustive verification in one writer
+        // transaction. Owning the connection through `SqliteStore` lets
+        // `verify_all` reuse the active snapshot; any error drops the
+        // connection and rolls back.
         connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let had_verification_barrier = Self::verification_applicability_available_on(&connection)?;
         Self::prepare_core_rebuildable_schema_on(&connection)?;
         // Restored records, restored evidence and observations that cannot be
-        // projected are left out and named; the repair still verifies
-        // everything else so the refusal is complete.
+        // projected are left out and named; the repair still checks everything
+        // else when `verify_all` is requested so the refusal is complete.
         let restored_findings = work::repair_rebuildable_schema_on(&connection)?;
         // Native-object reads validate the imported-evidence partition. Work
         // repair must rebuild that partition before durable memory-head reads.
@@ -285,7 +306,19 @@ impl SqliteStore {
             work_schema_version,
             host_path_policy: None,
         };
-        let after = store.verify_all()?;
+        let after = if verify_all {
+            store.verify_all()?
+        } else {
+            let mut report = IntegrityReport::default();
+            if !had_verification_barrier {
+                let (checked, census_invalid) =
+                    super::doctor::collect_verification_evidence_census_on(&store.connection)?;
+                report.checked_control_records += checked;
+                report.invalid_control_records.extend(census_invalid);
+            }
+            report.snapshot = Self::read_integrity_snapshot_on(&store.connection, None)?;
+            report
+        };
         if !restored_findings.is_empty() || !after.is_healthy() {
             // Verification may repeat a semantic failure or report a missing
             // projection for a record already named above. Drop either echo

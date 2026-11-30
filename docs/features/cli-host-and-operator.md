@@ -181,8 +181,9 @@ engram readiness --json
 engram doctor --recover-policy [--json]
 
 # Explicitly rebuild declared projections and reset memory advertisements.
-# Ordinary open never performs this repair implicitly.
-engram doctor --repair-projections [--json]
+# Ordinary open never performs this repair implicitly. By default skips the
+# exhaustive verify_all audit (full_audit: "not_run"); pass --verify-all to run it.
+engram doctor --repair-projections [--verify-all] [--json]
 
 # One-time note-search index cutover, with consumers stopped. Builds only the
 # absent work_note_fts; other projections must already have current shapes.
@@ -197,8 +198,9 @@ including memory advertisements. It does not run the full integrity audit:
 JSON reports `scope: "work_note_fts"` and `full_audit: "not_run"`. Ordinary open
 and readiness remain strict and never build the index implicitly. Stop store
 consumers for this one-time cutover and restart them after readiness succeeds.
-The existing full `--repair-projections` still rebuilds and verifies all declared
-projections when repair is needed.
+The existing full `--repair-projections` rebuilds all declared projections
+(skipping exhaustive `verify_all` unless `--verify-all` is passed) when repair
+is needed.
 
 ```bash
 
@@ -1108,8 +1110,16 @@ separate mutating operator path: it first fingerprints the complete exact-curren
 durable definitions and validates control-policy bindings, recreates every
 declared rebuildable object, reconstructs project-memory state and work projection
 tables, recreates disposable project-memory advertisements empty, repopulates FTS
-from verified durable rows in one transaction, and then runs full integrity
-verification. It never recreates
+from verified durable rows in one transaction using a 256 MiB SQLite
+maintenance page cache (`PRAGMA cache_size = -262144`). By default
+`--repair-projections` checks only what rebuild itself enforces (refusing
+unprojectable records and running the verification-evidence compatibility census
+when first establishing the applicability barrier) and skips the exhaustive
+`verify_all` audit (`full_audit: "not_run"`). Pass `--verify-all`
+alongside `--repair-projections` to run full integrity verification inside the
+repair transaction (rolling back if it fails), or run plain `engram doctor`
+separately afterward for a post-repair audit on a later read snapshot.
+It never recreates
 missing durable state or rewrites canonical objects.
 
 Stores whose retained evidence feed projection lacks the work/run position

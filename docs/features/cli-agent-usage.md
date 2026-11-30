@@ -1152,8 +1152,10 @@ Rules that matter:
   fields only.
   Search trusts this projection and does not validate canonical note records
   or their producers. Explicit show/detail reads and doctor retain canonical
-  validation. Projection repair rebuilds and verifies the index from canonical
-  records; ordinary writes never trigger a full rebuild.
+  validation. Projection repair rebuilds the index from canonical records (pass
+  `--verify-all` alongside `--repair-projections`, or run plain `engram doctor`
+  afterward, to run full post-rebuild verification); ordinary writes never
+  trigger a full rebuild.
   Every storage catalog search, including a stateful `next` with search,
   shares a finite allowance for that scan: 10 million SQL progress steps
   (one-step callbacks, with clock polling every 1,024 steps), 100,000 visited

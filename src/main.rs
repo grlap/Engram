@@ -194,6 +194,9 @@ enum Command {
         /// Explicitly rebuild declared projections and reset disposable memory advertisements.
         #[arg(long, conflicts_with = "recover_policy")]
         repair_projections: bool,
+        /// Run exhaustive full-store verification inside --repair-projections (default: off).
+        #[arg(long, requires = "repair_projections")]
+        verify_all: bool,
         /// Build only the missing note search index, with consumers stopped.
         #[arg(long, conflicts_with_all = ["recover_policy", "repair_projections", "check_landings"])]
         build_note_search_index: bool,
@@ -1253,6 +1256,7 @@ async fn run_cli() -> Result<ExitCode> {
             json,
             recover_policy,
             repair_projections,
+            verify_all,
             build_note_search_index,
             build_verification_applicability_index,
             check_landings,
@@ -1280,7 +1284,11 @@ async fn run_cli() -> Result<ExitCode> {
                 if build_verification_applicability_index {
                     Some(ProjectionMaintenance::VerificationApplicabilityIndex)
                 } else {
-                    ProjectionMaintenance::selected(repair_projections, build_note_search_index)
+                    ProjectionMaintenance::selected(
+                        repair_projections,
+                        verify_all,
+                        build_note_search_index,
+                    )
                 },
                 repository.as_deref(),
             )?;

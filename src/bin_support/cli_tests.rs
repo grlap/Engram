@@ -56,6 +56,34 @@ fn note_search_index_build_is_an_explicit_exclusive_doctor_mode() {
 }
 
 #[test]
+fn doctor_verify_all_requires_repair_projections() {
+    use clap::Parser;
+    let error = super::Cli::try_parse_from(["engram", "doctor", "--verify-all"]).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+
+    let parsed = super::Cli::try_parse_from([
+        "engram",
+        "doctor",
+        "--repair-projections",
+        "--verify-all",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        super::Command::Doctor {
+            repair_projections: true,
+            verify_all: true,
+            json: true,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn authority_waiver_accepts_record_ids_and_reports_invalid_definition_ids() {
     let directory = crate::test_support::temp_home().unwrap();
     let database = directory.path().join("waiver-record-ids.db");

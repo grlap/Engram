@@ -181,12 +181,48 @@ fn doctor_labels_its_checked_count_apart_from_the_verified_snapshot() {
         "the fixture must make the checks differ from the snapshot's objects"
     );
     let healthy = String::from_utf8(success(home, &["doctor"]).stdout).unwrap();
-    let repaired =
+    let repaired_default =
         String::from_utf8(success(home, &["doctor", "--repair-projections"]).stdout).unwrap();
-    let repaired_json: Value = serde_json::from_slice(
+    assert!(
+        repaired_default.contains("Engram rebuildable projections repaired (full audit not run;"),
+        "{repaired_default}"
+    );
+    let default_immutable: Vec<_> = repaired_default
+        .lines()
+        .filter(|line| line.contains("immutable object"))
+        .collect();
+    assert_eq!(
+        default_immutable,
+        [format!(
+            "Verified snapshot: {objects} immutable object(s); selected project feed head position {}",
+            report["verified_snapshot"]["project_feed_head"]["position"]
+        )],
+        "{repaired_default}"
+    );
+    let repaired_default_json: Value = serde_json::from_slice(
         &success(home, &["doctor", "--repair-projections", "--json"]).stdout,
     )
     .unwrap();
+    assert_eq!(repaired_default_json["healthy"], true);
+    assert_eq!(repaired_default_json["full_audit"], "not_run");
+    assert_eq!(
+        repaired_default_json["verified_snapshot"],
+        report["verified_snapshot"]
+    );
+    assert!(repaired_default_json.get("checked_objects").is_none());
+    let repaired = String::from_utf8(
+        success(home, &["doctor", "--repair-projections", "--verify-all"]).stdout,
+    )
+    .unwrap();
+    let repaired_json: Value = serde_json::from_slice(
+        &success(
+            home,
+            &["doctor", "--repair-projections", "--verify-all", "--json"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(repaired_json["full_audit"], "passed");
     assert_eq!(repaired_json["checked_objects"], checked);
     for (text, summary) in [
         (&healthy, "Engram store is healthy ("),
