@@ -32,5 +32,93 @@
       "actor_id": "greg/codex",
       "actor_kind": "agent"
     }
+  },
+  "activity": {
+    "central": {
+      "0030e3c2a2b941a38a6c498554dc2f14": {
+        "activity_id": "0030e3c2a2b941a38a6c498554dc2f14",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "0030e3c2a2b941a38a6c498554dc2f14"
+      },
+      "13cd13f62f354a07a8b1b31df9c8cd27": {
+        "activity_id": "13cd13f62f354a07a8b1b31df9c8cd27",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "13cd13f62f354a07a8b1b31df9c8cd27"
+      },
+      "335b6f116eca47cdb0570acd8a9e07e0": {
+        "activity_id": "335b6f116eca47cdb0570acd8a9e07e0",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "released",
+        "state_revision": 2,
+        "event_id": "13cd13f62f354a07a8b1b31df9c8cd27"
+      },
+      "4db36e2ce7ae4c2f8a45a0d8613db644": {
+        "activity_id": "4db36e2ce7ae4c2f8a45a0d8613db644",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "released",
+        "state_revision": 2,
+        "event_id": "79bb60998ffa4a8a9aa2f626511d2c04"
+      },
+      "c3bbf0c1ae2747b09078247e9064b799": {
+        "activity_id": "c3bbf0c1ae2747b09078247e9064b799",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "c3bbf0c1ae2747b09078247e9064b799"
+      },
+      "e2e8ca93a60843d8aba19601e9e9c0fc": {
+        "activity_id": "e2e8ca93a60843d8aba19601e9e9c0fc",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "released",
+        "state_revision": 2,
+        "event_id": "335b6f116eca47cdb0570acd8a9e07e0"
+      },
+      "f4fac6c1cde5471996812144de1c52ed": {
+        "activity_id": "f4fac6c1cde5471996812144de1c52ed",
+        "task_id": "01a13605-a966-7c50-b8e9-4111b50b57de",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "f4fac6c1cde5471996812144de1c52ed"
+      }
+    }
   }
 }

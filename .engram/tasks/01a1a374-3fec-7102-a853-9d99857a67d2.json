@@ -31,5 +31,33 @@
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": "Engram::Fable, cancelled on Greg's word via Asistant 43498a6e #1865 (07:22:46Z), verbatim: „Tak. Bo sync ogólnie działa jak należy.” Keyed graph and identity projections for touched-closure validation would need an all-store projection cutover. The parent's graph criterion 6 already passed at the component level on master eecabd6a (NODE_LOOKUPS=7 at 2,000 tasks), so this is redundant.",
-  "completion": null
+  "completion": null,
+  "activity": {
+    "central": {
+      "5ef5923a921b45f4851bbe22bc08e782": {
+        "activity_id": "5ef5923a921b45f4851bbe22bc08e782",
+        "task_id": "01a1a374-3fec-7102-a853-9d99857a67d2",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "5ef5923a921b45f4851bbe22bc08e782"
+      },
+      "7cd77499ad604b958f8dbdcbadeed9b0": {
+        "activity_id": "7cd77499ad604b958f8dbdcbadeed9b0",
+        "task_id": "01a1a374-3fec-7102-a853-9d99857a67d2",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "7cd77499ad604b958f8dbdcbadeed9b0"
+      }
+    }
+  }
 }

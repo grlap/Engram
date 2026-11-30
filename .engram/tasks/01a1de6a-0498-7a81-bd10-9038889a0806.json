@@ -33,5 +33,33 @@
       "actor_id": "greg/claude",
       "actor_kind": "agent"
     }
+  },
+  "activity": {
+    "central": {
+      "1e4ce4dffa664007941bde6e920d9d80": {
+        "activity_id": "1e4ce4dffa664007941bde6e920d9d80",
+        "task_id": "01a1de6a-0498-7a81-bd10-9038889a0806",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "1e4ce4dffa664007941bde6e920d9d80"
+      },
+      "2d013850776b4162a1a75f9fcabd439a": {
+        "activity_id": "2d013850776b4162a1a75f9fcabd439a",
+        "task_id": "01a1de6a-0498-7a81-bd10-9038889a0806",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "2d013850776b4162a1a75f9fcabd439a"
+      }
+    }
   }
 }

@@ -34,5 +34,21 @@
       "actor_id": "greg/codex",
       "actor_kind": "agent"
     }
+  },
+  "activity": {
+    "central": {
+      "44d542eb8ad74ad693d765a8781667d3": {
+        "activity_id": "44d542eb8ad74ad693d765a8781667d3",
+        "task_id": "01a1be51-83c4-7652-86e2-de7a7b6f7cac",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "44d542eb8ad74ad693d765a8781667d3"
+      }
+    }
   }
 }

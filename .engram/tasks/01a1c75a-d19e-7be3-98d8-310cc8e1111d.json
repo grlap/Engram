@@ -28,5 +28,21 @@
       "actor_id": "greg/claude",
       "actor_kind": "agent"
     }
+  },
+  "activity": {
+    "central": {
+      "96da6e54ec834f13816fac550d8ca22a": {
+        "activity_id": "96da6e54ec834f13816fac550d8ca22a",
+        "task_id": "01a1c75a-d19e-7be3-98d8-310cc8e1111d",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "96da6e54ec834f13816fac550d8ca22a"
+      }
+    }
   }
 }

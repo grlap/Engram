@@ -35,5 +35,33 @@
       "actor_id": "greg/codex",
       "actor_kind": "agent"
     }
+  },
+  "activity": {
+    "central": {
+      "5f5a55a7f9b944bda9a5e20d18bc2c92": {
+        "activity_id": "5f5a55a7f9b944bda9a5e20d18bc2c92",
+        "task_id": "01a1ba24-6adc-7893-85b8-2e98f151e7aa",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "5f5a55a7f9b944bda9a5e20d18bc2c92"
+      },
+      "5f97ed1a60f84e71bc750918b9d13c7a": {
+        "activity_id": "5f97ed1a60f84e71bc750918b9d13c7a",
+        "task_id": "01a1ba24-6adc-7893-85b8-2e98f151e7aa",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "5f97ed1a60f84e71bc750918b9d13c7a"
+      }
+    }
   }
 }

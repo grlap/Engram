@@ -25,5 +25,69 @@
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": null,
+  "activity": {
+    "central": {
+      "12ce028677344dd68bd230e155e8dcf3": {
+        "activity_id": "12ce028677344dd68bd230e155e8dcf3",
+        "task_id": "01a1c8ae-b4d7-7522-8a6c-6bbabe3a062b",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "12ce028677344dd68bd230e155e8dcf3"
+      },
+      "1e6f3f28645945609b09463bec2c4eab": {
+        "activity_id": "1e6f3f28645945609b09463bec2c4eab",
+        "task_id": "01a1c8ae-b4d7-7522-8a6c-6bbabe3a062b",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "1e6f3f28645945609b09463bec2c4eab"
+      },
+      "46fda9c4aa814a228abc2f38d0f28232": {
+        "activity_id": "46fda9c4aa814a228abc2f38d0f28232",
+        "task_id": "01a1c8ae-b4d7-7522-8a6c-6bbabe3a062b",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "46fda9c4aa814a228abc2f38d0f28232"
+      },
+      "5478b4533c41459ba5a160401dc64325": {
+        "activity_id": "5478b4533c41459ba5a160401dc64325",
+        "task_id": "01a1c8ae-b4d7-7522-8a6c-6bbabe3a062b",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/claude",
+          "actor_kind": "agent"
+        },
+        "state": "released",
+        "state_revision": 2,
+        "event_id": "72cd89067aef4260b7fe7cff5dfbb4ca"
+      },
+      "697c7b828dea4d73966d3664fc185fc5": {
+        "activity_id": "697c7b828dea4d73966d3664fc185fc5",
+        "task_id": "01a1c8ae-b4d7-7522-8a6c-6bbabe3a062b",
+        "origin_machine": "central",
+        "actor": {
+          "actor_id": "greg/codex",
+          "actor_kind": "agent"
+        },
+        "state": "started",
+        "state_revision": 1,
+        "event_id": "697c7b828dea4d73966d3664fc185fc5"
+      }
+    }
+  }
 }
