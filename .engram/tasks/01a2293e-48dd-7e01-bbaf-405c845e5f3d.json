@@ -1,0 +1,27 @@
+{
+  "id": "01a2293e-48dd-7e01-bbaf-405c845e5f3d",
+  "external_ref": null,
+  "title": "Document the held_tasks field on the public folder sync receipt",
+  "outcome": "Document the held_tasks field on the public folder sync receipt",
+  "acceptance": [
+    "Rustdoc for FolderSyncReceipt.held_tasks explains which held tasks an invocation can return, what stays pending for retry, and how a nonempty list relates to a prepared or successfully pushed subset and CLI exit 3."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

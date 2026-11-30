@@ -1,0 +1,25 @@
+{
+  "id": "01a2295f-35e6-7d60-94e1-19915d574a3b",
+  "external_ref": null,
+  "title": "Simplify history setup in task sync lookup, recovery and audit tests",
+  "outcome": "Simplify history setup in task sync lookup, recovery and audit tests",
+  "acceptance": [
+    "Use small real histories and representative unrelated rows or files while preserving checks of selected reads, repair, migration and audit behavior.",
+    "Run the changed tests on Windows."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

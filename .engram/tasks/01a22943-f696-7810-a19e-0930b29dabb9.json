@@ -1,0 +1,25 @@
+{
+  "id": "01a22943-f696-7810-a19e-0930b29dabb9",
+  "external_ref": null,
+  "title": "Reduce disk-backed fixtures in ordinary folder sync regression tests",
+  "outcome": "Exercise change-set, Git start and recovery invariants with small real Git and SQLite fixtures in ordinary runs.",
+  "acceptance": [
+    "Remove unnecessary bulk fixture setup while preserving real export, import, recovery and exact operation-count assertions.",
+    "Run the affected tests on Windows."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

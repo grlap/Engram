@@ -1,0 +1,28 @@
+{
+  "id": "01a229c1-646d-7153-81be-704e336951a3",
+  "external_ref": null,
+  "title": "Tighten TaskSync README description of GitFetch, ReadyToIntegrate, and OrderConfirmFirst",
+  "outcome": "specs/tla/task-sync/README.md accurately describes GitFetch, ReadyToIntegrate, and OrderConfirmFirst guards.",
+  "acceptance": [
+    "specs/tla/task-sync/README.md describes GitFetch separately from ReadyToIntegrate (GitMergeFF/GitMerge3) and qualifies OrderConfirmFirst as applying to the bootstrap publisher's unbound U basis rather than ordinary written W bases."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "formal-verification",
+    "review",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

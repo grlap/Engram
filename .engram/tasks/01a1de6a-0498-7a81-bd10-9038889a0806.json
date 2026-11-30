@@ -56,9 +56,9 @@
           "actor_id": "greg/claude",
           "actor_kind": "agent"
         },
-        "state": "started",
-        "state_revision": 1,
-        "event_id": "2d013850776b4162a1a75f9fcabd439a"
+        "state": "finished",
+        "state_revision": 2,
+        "event_id": "ae4e76ab8b274e95bb936ac87bb4c9d2"
       }
     }
   }

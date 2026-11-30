@@ -1,0 +1,25 @@
+{
+  "id": "01a22956-caec-7ad0-baf0-f7c208acd773",
+  "external_ref": null,
+  "title": "Trim oversized Git fixtures for delta and snapshot behavior tests",
+  "outcome": "Trim oversized Git fixtures for delta and snapshot behavior tests",
+  "acceptance": [
+    "Cover changed and unchanged paths, snapshot contents and batched Git starts using small real repositories.",
+    "Run the four affected Windows tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

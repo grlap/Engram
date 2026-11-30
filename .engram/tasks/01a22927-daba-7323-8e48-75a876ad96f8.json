@@ -1,0 +1,27 @@
+{
+  "id": "01a22927-daba-7323-8e48-75a876ad96f8",
+  "external_ref": null,
+  "title": "Describe what a successful task-sync push proves when the peer already has the commit",
+  "outcome": "Describe what a successful task-sync push proves when the peer already has the commit",
+  "acceptance": [
+    "The ordinary-sync guide explains that pushed:true means Git accepted the push, including an up-to-date success when a concurrent publisher installed the same tip. It does not attribute the remote ref update to this invocation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,29 @@
+{
+  "id": "01a229ee-4201-7053-a846-26926cf46372",
+  "external_ref": null,
+  "title": "Restore Engram sync on Central when its recorded data history diverges",
+  "outcome": "Diagnose and fix the Central task-sync failure and restore reliable synchronization without losing local or remote planning.",
+  "acceptance": [
+    "Identify why Central's recorded source commit is not an ancestor of the data branch and establish the appropriate local comparison basis.",
+    "Restore Central synchronization without losing local or remote data and verify the resulting task state.",
+    "Fix the underlying defect or document and implement an actionable recovery path, with a regression test for the diagnosed cause."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": "session-21306",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
