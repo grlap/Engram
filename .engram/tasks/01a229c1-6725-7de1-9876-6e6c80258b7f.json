@@ -1,0 +1,28 @@
+{
+  "id": "01a229c1-6725-7de1-9876-6e6c80258b7f",
+  "external_ref": null,
+  "title": "Align WitRuling.cfg and WitNudge.cfg comments with weak predicates and strict witnesses",
+  "outcome": "Weak Coord witness config headers match their actual predicates and point to the strict counterparts.",
+  "acceptance": [
+    "specs/tla/coord/cfg/WitRuling.cfg and specs/tla/coord/cfg/WitNudge.cfg comments describe the actual weak predicates (NoRulingResume and NoNudgedGrant) and point to WitRulingStrict.cfg and WitNudgeStrict.cfg for the full routes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "formal-verification",
+    "review",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

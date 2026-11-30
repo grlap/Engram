@@ -69,9 +69,9 @@
           "actor_id": "greg/codex",
           "actor_kind": "agent"
         },
-        "state": "started",
-        "state_revision": 1,
-        "event_id": "9531f80e3a95404ab8e778fe4e33b487"
+        "state": "finished",
+        "state_revision": 2,
+        "event_id": "598100ee20e145febd4b0305dd6bd524"
       }
     }
   }

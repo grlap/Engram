@@ -1,0 +1,25 @@
+{
+  "id": "01a2295a-aa37-74a1-9ac6-8362d0e99a85",
+  "external_ref": null,
+  "title": "Reduce SQLite setup and unrelated files in delta import and export tests",
+  "outcome": "Reduce SQLite setup and unrelated files in delta import and export tests",
+  "acceptance": [
+    "Exercise selected reads, per-task receipts, export inspection and managed replay with small SQLite fixtures; recovery still distinguishes unrelated malformed history from an audit.",
+    "Pass the four affected Windows tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

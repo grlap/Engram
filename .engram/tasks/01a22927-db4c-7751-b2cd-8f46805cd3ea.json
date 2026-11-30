@@ -1,0 +1,27 @@
+{
+  "id": "01a22927-db4c-7751-b2cd-8f46805cd3ea",
+  "external_ref": null,
+  "title": "Cover plain-text partial sync receipts in the two-store CLI fixture",
+  "outcome": "Cover plain-text partial sync receipts in the two-store CLI fixture",
+  "acceptance": [
+    "Plain-text CLI tests cover partial publication and --no-push preparation with exit 3, correct stdout publication status, and the retained task and reason on stderr."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

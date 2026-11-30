@@ -1,0 +1,32 @@
+{
+  "id": "01a22967-b814-7d53-a89b-f6b3363efc51",
+  "external_ref": null,
+  "title": "Finish the ordinary test I/O sweep and validate the library suite",
+  "outcome": "Finish the ordinary test I/O sweep and validate the library suite",
+  "acceptance": [
+    "Remove redundant ordinary test preparation, preserve meaningful boundary coverage, and exercise the changed behavior.",
+    "Run the ordinary library suite on Windows, classify failures and document remaining material limits."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Reduced redundant ordinary test I/O on the local feature branch. Windows ordinary library on 1c6f38ae passed 3908/0 failed; final affected suites on clean 820544ef passed 231/0 failed. Independent acceptance passed both criteria.",
+    "completed_at": "2026-11-29T23:39:18.679055100Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

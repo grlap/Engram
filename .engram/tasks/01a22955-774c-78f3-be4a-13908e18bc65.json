@@ -1,0 +1,24 @@
+{
+  "id": "01a22955-774c-78f3-be4a-13908e18bc65",
+  "external_ref": null,
+  "title": "Remove the 8500-task Git delta listing regression test",
+  "outcome": "Remove the 8500-task Git delta listing regression test",
+  "acceptance": [
+    "Remove the singled-out test on the existing test branch without adding a replacement or changing production behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

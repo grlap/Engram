@@ -1,0 +1,37 @@
+{
+  "id": "01a228e8-9f86-7833-bb63-747bc035f24b",
+  "external_ref": null,
+  "title": "Track all TLA+ formal models and configs under specs/tla/",
+  "outcome": "All TLA+ specs and TLC configs live under specs/tla/ in Engram as a single clean versioned source of truth without traces or runtime artifacts.",
+  "acceptance": [
+    "specs/tla/ tracks the clean .tla specs, .cfg configs, and concise READMEs for coord (Coord, CoordAcc, repaired CoordDelivery, and helper modules), task-sync (v11 and 25 configs), and record-binding (spec and 4 configs), with *.tla and *.cfg LF rules in .gitattributes and no traces, state directories, binaries, or work refs.",
+    "All 9 .tla modules parse and lint cleanly with SANY and bounded TLC smoke checks pass as expected.",
+    "The clean candidate commit passes the full Engram quality gate (including doc link check) and independent Codex + Claude read-only review with no outstanding in-scope Medium-or-higher findings."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "formal-verification",
+    "greg-directed",
+    "tla-plus"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed all 3 TLA+ suites (9 modules, 77 configs, 4 READMEs) under specs/tla/ plus *.tla/*.cfg LF rules in .gitattributes with zero traces/runtime artifacts. Passed SANY (9/9), bounded TLC smoke checks (3/3), full gate 12/12 (test-d08fc6cb on 910fcfa4), Round 3 Codex+Claude read-only reviews (0 Medium+; 3 Low filed as w-704e336951a3, w-6e6c80258b7f, w-061cf884272d), and independent acceptance evaluation 3/3 PASS (delegation-b9ec5646-c3c4-4887-a10b-c9c07f67ade0). Merged cleanly with origin/master 6b82a85a per Greg's direction (\"1. zrob merge i wychnij wszystko na master\"), verified with fmt/check/clippy/planning/witness_scope/check-doc-links, and pushed to origin/master as ce31df248f8a04091956855a987c1a008718b4ed at 2026-11-30T03:28:17Z. Installed engram.exe remains at 369fcc0f (c376bde5...) pending the pre-existing df99817d projection_repair_required cutover.",
+    "completed_at": "2026-11-30T03:29:16.529547400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

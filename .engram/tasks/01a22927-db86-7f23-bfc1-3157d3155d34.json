@@ -1,0 +1,27 @@
+{
+  "id": "01a22927-db86-7f23-bfc1-3157d3155d34",
+  "external_ref": null,
+  "title": "Clarify the same-sync active-run hold in the retained-planning contract",
+  "outcome": "Clarify the same-sync active-run hold in the retained-planning contract",
+  "acceptance": [
+    "Record the acceptance interpretation of a previously retained task changing hold reason within a single sync and specify how same-task confirmation differs from a fresh active-run refusal. Keep applicable bytes and retry guarantees explicit."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
