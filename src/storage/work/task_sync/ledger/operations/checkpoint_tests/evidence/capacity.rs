@@ -1,6 +1,8 @@
 //! Real canonical history at the aggregate discovery boundaries.
 
-use super::super::super::super::{MAX_BYTES, MAX_RECORD_BYTES, MAX_RECORDS, view};
+use super::super::super::super::{
+    CapacityLimits, MAX_RECORD_BYTES, capacity_limits, view, with_capacity_limits,
+};
 use super::*;
 use crate::task_sync::evidence::limits::{self, Dimension, LimitKind, Oversize};
 use crate::task_sync::ledger::{BINDING_KIND, EvidenceStop};
@@ -262,11 +264,20 @@ fn assert_result(
 
 #[test]
 fn evidence_import_capacity_counts_both_events_and_replays_at_the_record_limit() {
+    let limits = CapacityLimits {
+        records: 64,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, assert_record_capacity);
+}
+
+fn assert_record_capacity() {
+    let limits = capacity_limits();
     for over in [0, 1] {
         let (_home, mut store, binding, _) = initial_fixture();
         let id = store.activate_task_sync_binding(&binding).unwrap();
         let input = retained_input(&mut store, &binding, &id);
-        let limit = MAX_RECORDS;
+        let limit = limits.records;
         seed_count(&mut store, &input, limit - 2 + over);
         let bytes = totals(&store.connection).1;
         assert_result(&mut store, &input, Outcome::Applied, over);
@@ -274,12 +285,21 @@ fn evidence_import_capacity_counts_both_events_and_replays_at_the_record_limit()
             totals(&store.connection).0,
             if over == 0 { limit } else { limit - 1 }
         );
-        assert!(bytes < MAX_BYTES);
+        assert!(bytes < limits.bytes);
     }
 }
 
 #[test]
 fn evidence_import_capacity_uses_actual_success_and_stopped_bytes_atomically() {
+    let limits = CapacityLimits {
+        bytes: 128 * 1024,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, assert_byte_capacity);
+}
+
+fn assert_byte_capacity() {
+    let limit = capacity_limits().bytes;
     for outcome in [
         Outcome::Applied,
         Outcome::ExplicitStop,
@@ -300,7 +320,6 @@ fn evidence_import_capacity_uses_actual_success_and_stopped_bytes_atomically() {
                 .unwrap()
                 .bytes()
                 .len();
-            let limit = MAX_BYTES;
             let target = limit - prepared - terminal + over;
             seed_bytes(&mut store, &input, target);
             let count = totals(&store.connection).0;
@@ -315,4 +334,12 @@ fn evidence_import_capacity_uses_actual_success_and_stopped_bytes_atomically() {
             );
         }
     }
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/evidence_capacity.rs"
+    ));
 }

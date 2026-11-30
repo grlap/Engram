@@ -203,30 +203,63 @@ fn ring_repairs_only_a_bounded_torn_tail_and_refuses_bad_layouts() {
     );
 }
 
+fn fill_ring(home: &Path) {
+    let directory = home.join("diagnostics");
+    fs::create_dir(&directory).unwrap();
+    // Leave space for one writer record. The next record rotates it into
+    // segment 1 while the writers are still active.
+    let record = format!("{:width$}\n", "{}", width = MAX_RECORD_BYTES - 1);
+    let segment = record.repeat(usize::try_from(ring::FILE_BYTES).unwrap() / record.len());
+    assert_eq!(segment.len() as u64, ring::FILE_BYTES);
+    let active = &segment[..segment.len() - record.len()];
+    fs::write(directory.join("engram-0.jsonl"), active).unwrap();
+    for index in 1..4 {
+        fs::write(directory.join(format!("engram-{index}.jsonl")), &segment).unwrap();
+    }
+}
+
 #[test]
 fn concurrent_writers_rotate_without_interleaving_or_exceeding_bounds() {
     let home = crate::test_support::temp_home().unwrap();
-    let seed = format!("{{\"padding\":\"{}\"}}\n", "x".repeat(3900));
-    for _ in 0..1100 {
-        Ring::new(home.path()).append(seed.as_bytes()).unwrap();
-    }
+    fill_ring(home.path());
     let successes = std::thread::scope(|scope| {
-        let writers = (0..2).map(|producer| { let root = home.path(); scope.spawn(move || {
-            let ring = Ring::new(root); let mut successes = 0;
-            for sequence in 0..800 {
-                let line = format!("{{\"producer\":{producer},\"sequence\":{sequence},\"padding\":\"{}\"}}\n", "x".repeat(3900));
-                match ring.append(line.as_bytes()) { Ok(()) => successes += 1, Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock) }
-            }
-            successes
-        }) }).collect::<Vec<_>>();
+        let writers = (0..2)
+            .map(|producer| {
+                let root = home.path();
+                scope.spawn(move || {
+                    let ring = Ring::new(root);
+                    let padding = "x".repeat(3900);
+                    let mut successes = 0;
+                    for sequence in 0..64 {
+                        let line = format!(
+                            "{{\"producer\":{producer},\"sequence\":{sequence},\"padding\":\"{padding}\"}}\n"
+                        );
+                        match ring.append(line.as_bytes()) {
+                            Ok(()) => successes += 1,
+                            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                        }
+                    }
+                    successes
+                })
+            })
+            .collect::<Vec<_>>();
         writers
             .into_iter()
             .map(|writer| writer.join().unwrap())
             .sum::<usize>()
     });
-    assert!(successes > 0);
+    // A single lock holder can make its peer skip every attempt. Across
+    // both writers, the successful holder also has uncontended attempts.
+    assert!(successes >= 2);
     let rows = records(home.path());
-    assert_ne!(rows.len(), 0);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.get("producer").is_some())
+            .count(),
+        successes
+    );
+    let rotated = fs::read_to_string(home.path().join("diagnostics/engram-1.jsonl")).unwrap();
+    assert!(rotated.contains("\"producer\":"));
     let mut total = 0;
     for entry in fs::read_dir(home.path().join("diagnostics")).unwrap() {
         let entry = entry.unwrap();
@@ -375,28 +408,21 @@ fn diagnostic_ring_process_worker() {
         .unwrap();
     assert!(root.starts_with(anchor));
     let ring = Ring::new(&root);
-    let mut written = 0;
-    for sequence in 0..800 {
-        let line = format!(
-            "{{\"pid\":{},\"sequence\":{sequence},\"padding\":\"{}\"}}\n",
-            std::process::id(),
-            "x".repeat(3900)
-        );
+    let pid = std::process::id();
+    let padding = "x".repeat(3900);
+    for sequence in 0..64 {
+        let line = format!("{{\"pid\":{pid},\"sequence\":{sequence},\"padding\":\"{padding}\"}}\n");
         match ring.append(line.as_bytes()) {
-            Ok(()) => written += 1,
+            Ok(()) => {}
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
         }
     }
-    assert!(written > 0);
 }
 
 #[test]
 fn separate_processes_share_one_bounded_ring_and_never_interleave() {
     let home = crate::test_support::temp_home().unwrap();
-    let seed = format!("{{\"padding\":\"{}\"}}\n", "x".repeat(3900));
-    for _ in 0..1100 {
-        Ring::new(home.path()).append(seed.as_bytes()).unwrap();
-    }
+    fill_ring(home.path());
     let mut children = Vec::new();
     for _ in 0..2 {
         children.push(
@@ -421,9 +447,9 @@ fn separate_processes_share_one_bounded_ring_and_never_interleave() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let rows = records(home.path());
-    assert_ne!(rows.len(), 0);
     let mut total = 0;
+    let mut records_written = 0;
+    let mut rotated = false;
     for index in 0..4 {
         let path = home
             .path()
@@ -436,8 +462,14 @@ fn separate_processes_share_one_bounded_ring_and_never_interleave() {
             .split_inclusive(|byte| *byte == b'\n')
         {
             assert!(line.len() <= MAX_RECORD_BYTES);
-            let _: Value = serde_json::from_slice(line).unwrap();
+            let row: Value = serde_json::from_slice(line).unwrap();
+            if row.get("pid").is_some() {
+                records_written += 1;
+                rotated |= index == 1;
+            }
         }
     }
     assert!(total <= 4 * ring::FILE_BYTES);
+    assert!(records_written >= 2);
+    assert!(rotated);
 }

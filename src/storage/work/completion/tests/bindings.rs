@@ -187,8 +187,7 @@ fn revise_bound(
 #[test]
 fn a_bound_criterion_opens_an_obligation_and_completes_only_on_host_verification_of_its_kind() {
     for creation in [Creation::Add, Creation::Plan] {
-        let directory = crate::test_support::temp_home().expect("temporary directory");
-        let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+        let mut store = SqliteStore::open_in_memory().expect("store");
         let work = bound_root_via(&mut store, "project-bound-criterion", creation);
         let run_id = work.active_run_id.expect("active run");
         // Creation opened the obligation: the run owes a test verification for
@@ -312,8 +311,7 @@ fn a_bound_criterion_opens_an_obligation_and_completes_only_on_host_verification
 #[test]
 fn a_newer_failed_verification_contradicts_a_satisfied_bound_criterion() {
     for creation in [Creation::Add, Creation::Plan] {
-        let directory = crate::test_support::temp_home().expect("temporary directory");
-        let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+        let mut store = SqliteStore::open_in_memory().expect("store");
         let work = bound_root_via(&mut store, "project-bound-contradiction", creation);
         let run_id = work.active_run_id.expect("active run");
         let claim = claim(&mut store, &work, "runner", "claim-contradiction", 2, 300);
@@ -465,8 +463,7 @@ fn bound_check_refusals_roll_back_temporary_waivers_and_all_completion_effects()
 
 #[test]
 fn revising_the_acceptance_waives_the_bindings_it_drops_and_opens_the_ones_it_adds() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-bound-revision");
     let run_id = work.active_run_id.expect("active run");
     let claim = claim(&mut store, &work, "runner", "claim-revision", 2, 300);
@@ -665,8 +662,7 @@ fn a_bound_child_opens_its_obligations_when_the_parent_is_decomposed() {
 
 #[test]
 fn a_pinned_binding_is_satisfied_only_by_the_check_it_pins() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let mut request = root_request("project-pinned-criterion", "create-pinned-work", 1);
     request.acceptance = vec!["run tests".into()];
     let mut pinned = bound(1, VerificationKind::Test);
@@ -715,8 +711,7 @@ fn a_pinned_binding_is_satisfied_only_by_the_check_it_pins() {
 
 #[test]
 fn rewriting_a_bound_criterion_owes_its_verification_again() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-rewritten-criterion");
     let run_id = work.active_run_id.expect("active run");
     let claim = claim(&mut store, &work, "runner", "claim-rewritten", 2, 300);
@@ -791,8 +786,7 @@ fn rewriting_a_bound_criterion_owes_its_verification_again() {
 // recorded at the old position stays as history.
 #[test]
 fn reordering_a_bound_criterion_owes_its_verification_again() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-reordered-criterion");
     let run_id = work.active_run_id.expect("active run");
     let claim = claim(&mut store, &work, "runner", "claim-reordered", 2, 300);
@@ -877,8 +871,7 @@ fn reordering_a_bound_criterion_owes_its_verification_again() {
 #[test]
 fn a_verification_older_than_the_latest_source_change_no_longer_carries_its_criterion() {
     for creation in [Creation::Add, Creation::Plan] {
-        let directory = crate::test_support::temp_home().expect("temporary directory");
-        let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+        let mut store = SqliteStore::open_in_memory().expect("store");
         let work = create_bound(
             &mut store,
             "project-stale-verification",
@@ -1081,8 +1074,7 @@ fn a_verification_older_than_the_latest_source_change_no_longer_carries_its_crit
 
 #[test]
 fn a_binding_dropped_and_added_again_owes_its_verification_from_the_new_authoring() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-rebound-criterion");
     let run_id = work.active_run_id.expect("active run");
     let claim = claim(&mut store, &work, "runner", "claim-rebound", 2, 300);
@@ -1168,8 +1160,7 @@ fn a_binding_dropped_and_added_again_owes_its_verification_from_the_new_authorin
 
 #[test]
 fn rewriting_a_bound_criterion_whose_obligation_is_open_waives_it_by_name() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-open-rewrite");
     let run_id = work.active_run_id.expect("active run");
     let claim = claim(&mut store, &work, "runner", "claim-open-rewrite", 2, 300);
@@ -1306,8 +1297,7 @@ fn a_revision_cannot_pin_a_stored_record_with_or_without_a_new_list() {
 fn a_source_change_recorded_without_a_revision_is_judged_by_recording_order() {
     use crate::domain::{ExecutionObservation, VerificationEvidenceMismatch};
     use crate::storage::work::feeds::{load_typed_work_object, run_feed_position_for_object_on};
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let mut request = root_request("project-bare-change", "create-bare-change-work", 1);
     request.acceptance = vec!["build is clean".into()];
     request.acceptance_bindings = vec![bound(1, VerificationKind::Build)];
@@ -1381,8 +1371,7 @@ fn a_source_change_recorded_without_a_revision_is_judged_by_recording_order() {
 
 #[test]
 fn a_binding_names_its_criterion_in_the_order_typed() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     // The list is stored in the order typed, trimmed, without its blank and
     // without a repeat of an earlier criterion. Bindings count the list as
     // typed, its blank included: position 3 is "alpha", and position 4, a
@@ -1466,8 +1455,7 @@ fn a_binding_names_its_criterion_in_the_order_typed() {
 /// read as the same obligation without its pin.
 #[test]
 fn a_stored_obligation_that_names_an_environment_is_refused_by_name() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-stored-environment");
     let run_id = work.active_run_id.expect("active run");
     assert_eq!(
@@ -1515,8 +1503,7 @@ fn a_stored_obligation_that_names_an_environment_is_refused_by_name() {
 
 #[test]
 fn a_stored_obligation_with_an_unknown_top_level_member_is_refused_by_name() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-stored-unknown-member");
     let run_id = work.active_run_id.expect("active run");
     let supported = store
@@ -1592,8 +1579,7 @@ fn a_stored_obligation_with_an_unknown_top_level_member_is_refused_by_name() {
 
 #[test]
 fn doctor_names_unknown_members_on_orphan_obligation_definitions() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = bound_root(&mut store, "project-orphan-obligation-member");
     let run_id = work.active_run_id.expect("active run");
     let supported = store
@@ -1690,8 +1676,7 @@ fn doctor_names_unknown_members_on_orphan_obligation_definitions() {
 /// pin. The untouched receipt replays as the item it recorded.
 #[test]
 fn a_replayed_receipt_that_names_an_environment_is_refused_by_name() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let mut request = root_request("project-replayed-environment", "create-replayed-work", 1);
     request.acceptance = vec!["run tests".into(), "write docs".into()];
     request.acceptance_bindings = vec![bound(1, VerificationKind::Test)];
@@ -1746,8 +1731,7 @@ fn a_replayed_receipt_that_names_an_environment_is_refused_by_name() {
 /// it again and the pinned check, not another one, satisfies it there.
 #[test]
 fn a_reopened_item_owes_its_pinned_check_again_on_the_new_run() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let pin = check_fingerprint("pinned-check");
     let mut binding = bound(1, VerificationKind::Test);
     binding.requirement.check_fingerprint = Some(pin.clone());
@@ -1856,8 +1840,7 @@ fn a_reopened_item_owes_its_pinned_check_again_on_the_new_run() {
 // through the same predicate, so the two can never disagree.
 #[test]
 fn the_criteria_without_a_link_before_completion_are_the_ones_the_seal_leaves_unlinked() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = create_bound(
         &mut store,
         "project-unlinked-before-seal",
@@ -1971,8 +1954,7 @@ fn the_criteria_without_a_link_before_completion_are_the_ones_the_seal_leaves_un
 /// never owes one.
 #[test]
 fn a_binding_authored_again_after_its_check_passed_owes_its_check_again() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = create_bound(
         &mut store,
         "project-rebound-check",
@@ -2015,16 +1997,8 @@ fn a_binding_authored_again_after_its_check_passed_owes_its_check_again() {
 
 /// A run with one bound criterion whose test obligation a passing check
 /// satisfied, the evidence checkpointed for completion.
-fn satisfied_binding_run(
-    project: &str,
-) -> (
-    crate::test_support::TempHome,
-    SqliteStore,
-    WorkItem,
-    WorkClaim,
-) {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+fn satisfied_binding_run(project: &str) -> (SqliteStore, WorkItem, WorkClaim) {
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = create_bound(
         &mut store,
         project,
@@ -2043,7 +2017,7 @@ fn satisfied_binding_run(
         VerificationResult::Passed,
         3,
     );
-    (directory, store, work, claim)
+    (store, work, claim)
 }
 
 /// Completion of `work` citing every run evidence record, after a fresh
@@ -2121,7 +2095,7 @@ fn refused_as_damaged(
 // a passing check satisfied answer for the rewritten criterion.
 #[test]
 fn completion_refuses_when_a_bound_criterion_lost_its_newest_obligation_row() {
-    let (_home, mut store, work, claim) = satisfied_binding_run("project-lost-newest-row");
+    let (mut store, work, claim) = satisfied_binding_run("project-lost-newest-row");
     let older = store
         .work_run_obligations(claim.run_id)
         .expect("obligations")
@@ -2157,7 +2131,7 @@ fn completion_refuses_when_a_bound_criterion_lost_its_newest_obligation_row() {
 // criterion with no obligation.
 #[test]
 fn completion_refuses_when_a_bound_criterion_lost_its_only_obligation_row() {
-    let (_home, mut store, work, claim) = satisfied_binding_run("project-lost-only-row");
+    let (mut store, work, claim) = satisfied_binding_run("project-lost-only-row");
     let records = store
         .work_run_obligations(claim.run_id)
         .expect("obligations");
@@ -2174,7 +2148,7 @@ fn completion_refuses_when_a_bound_criterion_lost_its_only_obligation_row() {
 // a damaged store, not as an open obligation.
 #[test]
 fn completion_refuses_when_an_obligation_lost_its_resolution() {
-    let (_home, mut store, work, claim) = satisfied_binding_run("project-lost-resolution");
+    let (mut store, work, claim) = satisfied_binding_run("project-lost-resolution");
     let records = store
         .work_run_obligations(claim.run_id)
         .expect("obligations");
@@ -2199,7 +2173,7 @@ fn completion_refuses_when_an_obligation_lost_its_resolution() {
 // The intact run completes, citing the check that satisfied its binding.
 #[test]
 fn an_intact_bound_run_completes_with_the_check_that_satisfied_it() {
-    let (_home, mut store, work, claim) = satisfied_binding_run("project-intact-row");
+    let (mut store, work, claim) = satisfied_binding_run("project-intact-row");
     let (_, result) = complete_citing_all(&mut store, &work, &claim, 4);
     let seal = result.expect("the intact run completes");
     assert_ne!(seal.acceptance[0].evidence, Vec::<ObjectId>::new());
@@ -2209,8 +2183,7 @@ fn an_intact_bound_run_completes_with_the_check_that_satisfied_it() {
 // damaged store at completion, not as an open obligation to waive again.
 #[test]
 fn completion_refuses_when_a_source_change_obligation_lost_its_resolution() {
-    let directory = crate::test_support::temp_home().expect("temporary directory");
-    let mut store = SqliteStore::open(directory.path().join("engram.sqlite3")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let work = store
         .create_work(
             &root_request("project-lost-source-resolution", "create-source-change", 1),

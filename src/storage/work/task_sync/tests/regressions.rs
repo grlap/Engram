@@ -60,10 +60,8 @@ fn task_sync_origin_enumeration_is_only_for_audits_and_never_for_graph_loads() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     import(&mut store, &tree);
     // Unrelated canonical objects must not multiply enumeration per task.
-    for i in 0..100 {
-        let object = CanonicalObject::mint(&serde_json::json!({"value": i})).unwrap();
-        SqliteStore::insert_object(&store.connection, "test_unrelated", &object).unwrap();
-    }
+    let object = CanonicalObject::mint(&"unrelated").unwrap();
+    SqliteStore::insert_object(&store.connection, "test_unrelated", &object).unwrap();
     origin::ENUMERATIONS.with(|c| c.set(0));
     store
         .work_read_snapshot(|store| {
@@ -136,10 +134,8 @@ fn task_sync_read_words_use_primary_keys_and_decode_only_requested_origins() {
     }
     let mut store = SqliteStore::open(&database).unwrap();
     import(&mut store, &tree);
-    for i in 0..100 {
-        let object = CanonicalObject::mint(&serde_json::json!({"value": i})).unwrap();
-        SqliteStore::insert_object(&store.connection, "test_unrelated", &object).unwrap();
-    }
+    let object = CanonicalObject::mint(&"unrelated").unwrap();
+    SqliteStore::insert_object(&store.connection, "test_unrelated", &object).unwrap();
     let before = state(&store);
     origin::ENUMERATIONS.with(|c| c.set(0));
     origin::DECODES.with(|c| c.set(0));

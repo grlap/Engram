@@ -6,11 +6,11 @@ use crate::task_sync::{CapturedTask, progress::ExportProfile};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
-fn selected_documents_match_full_export_without_reading_the_other_two_thousand() {
+fn selected_documents_match_full_export_without_reading_unselected_tasks() {
     use super::feed_changes::{document, exchange, profile, project, tree};
 
     let mut store = SqliteStore::open_in_memory().unwrap();
-    let enrolled = tree((0..2000).map(document).collect());
+    let enrolled = tree((0..16).map(document).collect());
     exchange(&mut store, &enrolled, "enrol", 5);
     let mut next = enrolled.clone();
     let mut selected = BTreeSet::new();
@@ -20,7 +20,7 @@ fn selected_documents_match_full_export_without_reading_the_other_two_thousand()
     }
     let retired = next.tasks.pop().unwrap().id;
     selected.insert(retired);
-    let added = document(2000);
+    let added = document(enrolled.tasks.len());
     selected.insert(added.id);
     next.tasks.push(added);
     exchange(&mut store, &tree(next.tasks), "edit", 6);

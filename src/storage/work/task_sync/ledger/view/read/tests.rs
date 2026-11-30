@@ -1,5 +1,6 @@
 //! Distinct capacity accounting must not cache validation or relax either bound.
 
+use super::super::super::{CapacityLimits, with_capacity_limits};
 use super::*;
 
 fn database() -> Connection {
@@ -104,18 +105,29 @@ fn repeated_reads_still_query_and_decode_stored_objects() {
 
 #[test]
 fn distinct_byte_limit_allows_repeats_but_refuses_an_additional_object() {
+    let limits = CapacityLimits {
+        bytes: 64,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, || {
+        assert_distinct_byte_limit(8);
+    });
+}
+
+fn assert_distinct_byte_limit(record_bytes: usize) {
     let connection = database();
     let mut budget = ReadBudget::default();
-    let bytes = crate::canonical::canonical_bytes(&"x".repeat(MAX_RECORD_BYTES - 2)).unwrap();
-    assert_eq!(bytes.len(), MAX_RECORD_BYTES);
+    let limit = capacity_limits().bytes;
+    let bytes = crate::canonical::canonical_bytes(&"x".repeat(record_bytes - 2)).unwrap();
+    assert_eq!(bytes.len(), record_bytes);
     let mut last = None;
-    for _ in 0..MAX_BYTES / MAX_RECORD_BYTES {
+    for _ in 0..limit / record_bytes {
         let id = insert(&connection, &bytes);
         read(&connection, &id, &mut budget);
         read(&connection, &id, &mut budget);
         last = Some(id);
     }
-    assert_eq!(budget.bytes, MAX_BYTES);
+    assert_eq!(budget.bytes, limit);
     let extra = insert(&connection, b"0");
     refused(
         &connection,
@@ -124,16 +136,25 @@ fn distinct_byte_limit_allows_repeats_but_refuses_an_additional_object() {
         "exchange lookup exceeds byte bound",
     );
     read(&connection, &last.unwrap(), &mut budget);
-    assert_eq!(budget.bytes, MAX_BYTES);
+    assert_eq!(budget.bytes, limit);
 }
 
 #[test]
 fn distinct_record_limit_allows_repeats_but_refuses_an_additional_object() {
+    let limits = CapacityLimits {
+        records: 64,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, assert_distinct_record_limit);
+}
+
+fn assert_distinct_record_limit() {
+    let limit = capacity_limits().records;
     let connection = database();
     connection.execute_batch("BEGIN").unwrap();
     let mut budget = ReadBudget::default();
     let mut last = None;
-    for _ in 0..MAX_RECORDS {
+    for _ in 0..limit {
         let id = insert(&connection, b"0");
         read(&connection, &id, &mut budget);
         last = Some(id);
@@ -147,7 +168,15 @@ fn distinct_record_limit_allows_repeats_but_refuses_an_additional_object() {
         "exchange lookup exceeds record bound",
     );
     read(&connection, &last.unwrap(), &mut budget);
-    assert_eq!(budget.objects.len(), MAX_RECORDS);
-    assert_eq!(budget.bytes, MAX_RECORDS);
+    assert_eq!(budget.objects.len(), limit);
+    assert_eq!(budget.bytes, limit);
     connection.execute_batch("ROLLBACK").unwrap();
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/ledger_read_budget.rs"
+    ));
 }

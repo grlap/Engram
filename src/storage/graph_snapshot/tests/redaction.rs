@@ -143,8 +143,7 @@ fn restricted_memory_is_typed_redaction_while_secret_reference_is_retained() {
 
 #[test]
 fn saved_snapshot_redacts_restricted_memory_and_carries_secret_reference_verbatim() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-sensitive-memory-save".into());
     insert_classified_project_memory(
         &mut store,
@@ -338,9 +337,8 @@ fn secret_ref_count_includes_live_history_and_excludes_retired_bodies() {
 
 #[test]
 fn restored_redacted_memory_stays_typed_when_a_later_save_is_widened() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-restored-redaction".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     insert_classified_project_memory(
         &mut source,
         &project,
@@ -362,8 +360,7 @@ fn restored_redacted_memory_stays_typed_when_a_later_save_is_widened() {
     assert_eq!(saved.document.body.summary.redacted.memories, 1);
     let bytes = serde_json::to_vec_pretty(&saved.document).expect("serialize snapshot");
 
-    let mut restored =
-        SqliteStore::open(directory.path().join("restored.db")).expect("restored store");
+    let mut restored = SqliteStore::open_in_memory().expect("restored store");
     restored
         .load_work_graph_snapshot(
             &project,
@@ -597,8 +594,7 @@ fn load_redactor_refusal_leaves_every_destination_section_and_audit_absent() {
 
 #[test]
 fn widening_reason_is_required_to_be_meaningful_before_audit() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-widening-reason".into());
     create_root(&mut store, &project, "Snapshot root", "snapshot-root");
 
@@ -621,8 +617,7 @@ fn widening_reason_is_required_to_be_meaningful_before_audit() {
 
 #[test]
 fn snapshot_audit_attribution_is_bounded_and_safe_for_diagnostics() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut store = SqliteStore::open(directory.path().join("engram.db")).expect("store");
+    let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("snapshot-audit-attribution".into());
     create_root(&mut store, &project, "Snapshot root", "snapshot-root");
 

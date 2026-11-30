@@ -1254,7 +1254,7 @@ fn work_next_is_byte_bounded_dense_and_section_selective_at_project_scale() {
     );
 
     let mut work_ids = Vec::new();
-    for item_index in 0..500 {
+    for item_index in 0..128 {
         let work = match writer
             .work_propose(
                 root_input(
@@ -1296,7 +1296,7 @@ fn work_next_is_byte_bounded_dense_and_section_selective_at_project_scale() {
         .expect("store")
         .work_feed_head(&FeedId::Project(project.clone()))
         .expect("project feed head");
-    assert_eq!(initial_head, 509);
+    assert_eq!(initial_head, 137);
 
     crate::storage::reset_work_event_decode_count();
     crate::storage::reset_work_item_projection_decode_count();
@@ -1356,7 +1356,7 @@ fn work_next_is_byte_bounded_dense_and_section_selective_at_project_scale() {
             50,
             WorkNextQuery {
                 sections: vec![WorkNextSection::Catalog],
-                search: Some("Bounded item 499".into()),
+                search: Some("Bounded item 127".into()),
                 ..WorkNextQuery::default()
             },
             at(1_102),

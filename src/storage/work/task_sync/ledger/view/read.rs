@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use super::super::super::invalid;
 use super::super::reduce::{RequestProgress, Stage};
 use super::super::{
-    BINDING_KIND, Binding, CanonicalObject, EVENT_KIND, Event, MAX_BYTES, MAX_RECORD_BYTES,
-    MAX_RECORDS, ObjectId, StoreError, Transition, require,
+    BINDING_KIND, Binding, CanonicalObject, EVENT_KIND, Event, MAX_RECORD_BYTES, MAX_RECORDS,
+    ObjectId, StoreError, Transition, capacity_limits, require,
 };
 use super::{Cells, operation_cells};
 use crate::task_sync::delta::DeltaIntent;
@@ -33,9 +33,10 @@ impl ReadBudget {
             .bytes
             .checked_add(length)
             .ok_or_else(|| invalid("exchange lookup exceeds byte bound"))?;
-        require(bytes <= MAX_BYTES, "exchange lookup exceeds byte bound")?;
+        let limits = capacity_limits();
+        require(bytes <= limits.bytes, "exchange lookup exceeds byte bound")?;
         require(
-            self.objects.len() < MAX_RECORDS,
+            self.objects.len() < limits.records,
             "exchange lookup exceeds record bound",
         )?;
         self.objects.insert(id.clone(), (kind.to_owned(), length));

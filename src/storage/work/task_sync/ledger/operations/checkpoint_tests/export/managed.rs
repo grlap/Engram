@@ -27,19 +27,14 @@ fn managed_export_preparation_commit_and_publication_replay_without_disconnected
     let checkpoint = journal_of(&f).checkpoint;
     let (input, selection) = commit::selected(&mut f);
     assert_eq!(journal_of(&f).writes.len(), 1);
-    // These disconnected malformed files would fail exhaustive discovery. They
-    // are outside the selected operation after the complete cold checkpoint.
+    // An unrelated malformed file exposes an accidental exhaustive read.
     let root = f
         .binding
         .repository
         .git_directory
         .join("engram-task-sync-commits");
-    let mut old_files = Vec::new();
-    for _ in 0..100 {
-        let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"old partial selection").unwrap();
-        old_files.push(path);
-    }
+    let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, b"old partial selection").unwrap();
     let committed = f
         .store
         .record_task_sync_delta_export_commit(&input, &selection, at(41))
@@ -106,9 +101,7 @@ fn managed_export_preparation_commit_and_publication_replay_without_disconnected
         .unwrap();
     assert_eq!(current.checkpoint, checkpoint);
     assert!(current.writes.is_empty());
-    for path in old_files {
-        assert_eq!(std::fs::read(path).unwrap(), b"old partial selection");
-    }
+    assert_eq!(std::fs::read(path).unwrap(), b"old partial selection");
     assert!(retention::inventory(&f.binding.repository.git_directory).is_err());
 }
 

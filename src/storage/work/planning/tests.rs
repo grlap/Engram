@@ -1489,8 +1489,9 @@ fn plan_task(key: &str) -> crate::domain::WorkPlanTask {
 }
 
 fn in_degree_refusal() -> String {
+    let limit = prerequisite_limit();
     format!(
-        "prerequisite in-degree exceeds the per-item bound: at most {MAX_WORK_PREREQUISITES_PER_ITEM} prerequisites per item"
+        "prerequisite in-degree exceeds the per-item bound: at most {limit} prerequisites per item"
     )
 }
 
@@ -1911,16 +1912,20 @@ fn a_forest_plan_counts_each_new_root_through_its_own_subtree() {
     assert!(store.verify_all().expect("doctor").is_healthy());
 }
 
-// A plan may give one new task as many existing prerequisites as it may
-// declare edges, which is the bound, so every legal plan's fan-in is admitted
-// through the shared guard; the task is then full for an ordinary add.
 #[test]
 fn an_atomic_plan_fan_in_at_the_bound_is_admitted() {
+    crate::storage::work::with_prerequisite_limit(4, assert_plan_fan_in_at_limit);
+}
+
+fn assert_plan_fan_in_at_limit() {
     let project = "project-in-degree-plan";
     let mut store = SqliteStore::open_in_memory().expect("store");
     let mut seconds = 0;
-    let cap = MAX_WORK_PREREQUISITES_PER_ITEM;
-    assert_eq!(cap, crate::domain::MAX_WORK_PLAN_EDGES);
+    assert_eq!(
+        MAX_WORK_PREREQUISITES_PER_ITEM,
+        crate::domain::MAX_WORK_PLAN_EDGES
+    );
+    let cap = prerequisite_limit();
     let existing = existing_roots(&mut store, project, cap + 1, &mut seconds);
     seconds += 1;
     let receipt = store
@@ -1974,6 +1979,14 @@ fn an_atomic_plan_fan_in_at_the_bound_is_admitted() {
         matches!(refused, Err(StoreError::InvalidWork(reason)) if reason == in_degree_refusal())
     );
     assert!(store.verify_all().expect("doctor").is_healthy());
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/planning_fan_in.rs"
+    ));
 }
 
 #[test]

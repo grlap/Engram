@@ -320,27 +320,36 @@ fn restored_payloads(
 // basis work stays put while the newest visits grow with the records. A
 // second shape shows the blocker term.
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one scenario measures both counters across record counts and shapes"
-)]
 fn relation_bases_are_built_once_per_item_whatever_the_record_count() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
-    let mut source =
-        SqliteStore::open(directory.path().join("bases-source.db")).expect("source store");
-    let shapes = [
+    assert_relation_bases(&[
         Shape {
             name: "blocked",
-            items: 64,
+            items: 8,
             blockers_per_item: 2,
         },
         Shape {
             name: "plain",
-            items: 192,
+            items: 24,
             blockers_per_item: 0,
         },
-    ];
-    for shape in &shapes {
+    ]);
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/relation_bases_across_record_counts.rs"
+    ));
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario measures both counters across record counts and shapes"
+)]
+fn assert_relation_bases(shapes: &[Shape]) {
+    let mut source = SqliteStore::open_in_memory().expect("source store");
+    for shape in shapes {
         let project = ProjectId(format!("snapshot-bases-{}", shape.name));
         build(&mut source, &project, shape);
         let single = save(&mut source, &project, 10);
@@ -442,10 +451,8 @@ fn relation_bases_are_built_once_per_item_whatever_the_record_count() {
 // check (one build per item, not two).
 #[test]
 fn restored_bases_match_a_reference_and_carried_bytes_survive() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-bases-oracle".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("oracle-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let shape = Shape {
         name: "oracle",
         items: 8,
@@ -515,10 +522,8 @@ fn restored_bases_match_a_reference_and_carried_bytes_survive() {
 // refused by the record phase, before the lifecycle check.
 #[test]
 fn basis_refusals_keep_their_place_and_leave_no_partial_state() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-bases-refusals".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("refusals-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let shape = Shape {
         name: "refusals",
         items: 4,

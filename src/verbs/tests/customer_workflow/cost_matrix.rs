@@ -445,27 +445,12 @@ fn measure(case: Case, operation: &str, boundary: &str) -> serde_json::Value {
     result
 }
 
-fn matrix(sizes: &[usize]) {
-    for &size in sizes {
-        for shape in ["contributors", "runs", "mixed"] {
-            for operation in ["note", "gate", "decompose", "waive"] {
-                for boundary in ["core", "word"] {
-                    measure(
-                        Case {
-                            shape,
-                            size,
-                            history: 0,
-                            prior_waivers: 0,
-                            evidence_bytes: 32,
-                            unresolved: false,
-                        },
-                        operation,
-                        boundary,
-                    );
-                }
-            }
-        }
-    }
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/work_cost.rs"
+    ));
 }
 
 #[test]
@@ -593,35 +578,6 @@ fn write_waive_benchmark_seed() {
 }
 
 #[test]
-fn work_operation_count_matrix() {
-    matrix(&[10, 100]);
-    for (history, prior_waivers, evidence_bytes, unresolved) in [
-        (10, 0, 32, false),
-        (100, 0, 32, false),
-        (0, 19, 32, false),
-        (0, 19, 32, true),
-        (0, 0, 1024, false),
-    ] {
-        for operation in ["note", "gate", "decompose", "waive"] {
-            for boundary in ["core", "word"] {
-                measure(
-                    Case {
-                        shape: "mixed",
-                        size: 10,
-                        history,
-                        prior_waivers,
-                        evidence_bytes,
-                        unresolved,
-                    },
-                    operation,
-                    boundary,
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn work_operation_count_history_fixture() {
     let _prepared = prepare(Case {
         shape: "mixed",
@@ -631,12 +587,6 @@ fn work_operation_count_history_fixture() {
         evidence_bytes: 32,
         unresolved: false,
     });
-}
-
-#[test]
-#[ignore = "count matrix at 1000 members, run explicitly during attribution"]
-fn work_operation_count_matrix_scale() {
-    matrix(&[1000]);
 }
 
 #[test]

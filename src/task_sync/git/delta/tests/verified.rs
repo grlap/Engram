@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::task_sync::inventory::InventoryRoot;
+use std::{io::Write, process::Stdio};
 
 fn root(tasks: &[TaskDocument]) -> InventoryRoot {
     tasks
@@ -29,7 +30,7 @@ fn verified(
 
 #[test]
 fn a_verified_delta_reads_old_and_new_changed_blobs_only_and_derives_the_incoming_root() {
-    let fixture = Fixture::new(2000);
+    let fixture = Fixture::new(7);
     let base_root = root(&fixture.tree.tasks);
     let base = fixture.commit();
     let mut tasks = fixture.tree.tasks.clone();
@@ -48,6 +49,7 @@ fn a_verified_delta_reads_old_and_new_changed_blobs_only_and_derives_the_incomin
     let opened = task_reads();
     // Five edits read old and new, the removal its old blob, the addition its new one.
     assert_eq!(opened.len(), 12, "{opened:?}");
+    assert!(!opened.contains(&Fixture::relative(fixture.tree.tasks[6].id)));
     assert_eq!(delta.changed.len(), 7);
     assert_eq!(delta.root, root(&tasks));
     delta.require_root(root(&tasks)).unwrap();
@@ -77,49 +79,80 @@ fn a_verified_delta_reads_old_and_new_changed_blobs_only_and_derives_the_incomin
 
 #[test]
 fn a_delta_whose_path_listing_outgrows_a_general_query_is_read_whole() {
-    let fixture = Fixture::new(10);
-    let base_root = root(&fixture.tree.tasks);
+    let fixture = Fixture::new(0);
     let base = fixture.commit();
-    let mut tasks = fixture.tree.tasks.clone();
-    // Each raw diff record is well over 128 bytes, so this many additions
-    // list more than the 1 MiB a general Git query may return.
-    for _ in 0..8_500 {
-        let added = task();
-        fixture.write(&added);
-        tasks.push(added);
+    // Store the documents in one Git pack without checking out thousands of files.
+    let tasks: Vec<_> = (0..8_500).map(|_| task()).collect();
+    let mut input = Vec::new();
+    writeln!(
+        input,
+        "commit refs/heads/large-delta\ncommitter Fixture <fixture@example.invalid> 0 +0000\ndata 5\ntasks\nfrom {base}"
+    )
+    .unwrap();
+    for task in &tasks {
+        let bytes = task_sync::pretty(task).unwrap();
+        writeln!(input, "M 100644 inline {}", Fixture::relative(task.id)).unwrap();
+        writeln!(input, "data {}", bytes.len()).unwrap();
+        input.extend_from_slice(&bytes);
+        input.push(b'\n');
     }
-    let incoming = fixture.commit();
-    let delta = verified(&fixture, &base, base_root, &incoming).unwrap();
-    assert_eq!(delta.changed.len(), 8_500);
+    input.extend_from_slice(b"\ndone\n");
+    let mut child = fixture
+        .git_command(&["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = child.stdin.take().unwrap().write_all(&input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    written.unwrap();
+    let incoming = fixture.text(&["rev-parse", "refs/heads/large-delta"]);
+    let listing = fixture.git(&[
+        "diff-tree",
+        "-r",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        &base,
+        &incoming,
+        "--",
+        ".engram",
+    ]);
+    assert!(listing.len() > 1024 * 1024);
+    let delta = verified(&fixture, &base, InventoryRoot::ZERO, &incoming).unwrap();
+    assert_eq!(delta.changed.len(), tasks.len());
     assert_eq!(delta.root, root(&tasks));
 }
 
 #[test]
 fn selected_reads_of_more_tasks_than_one_command_line_holds_return_every_document() {
-    let fixture = Fixture::new(1_200);
+    let fixture = Fixture::new(0);
+    // Keep real documents throughout the batched path list, including its final entry.
+    let mut expected: BTreeMap<_, _> = (0..1_200).map(|_| (WorkId::new(), None)).collect();
+    let last = expected.len() - 1;
+    for (index, (id, slot)) in expected.iter_mut().enumerate() {
+        if index % 100 == 0 || index == last {
+            let mut document = task();
+            document.id = *id;
+            fixture.write(&document);
+            *slot = Some(document);
+        }
+    }
     let commit = fixture.commit();
-    let absent = WorkId::new();
-    let selected = fixture
-        .tree
-        .tasks
-        .iter()
-        .map(|task| task.id)
-        .chain([absent])
-        .collect::<Vec<_>>();
     let read = read_tasks_at(
         &fixture.root,
         &fixture.tree.project.project_id,
         &commit,
-        selected,
+        expected.keys().copied(),
         // The production deadline: one batched blob read, not one per task.
         std::time::Duration::from_secs(60),
     )
     .unwrap();
-    assert_eq!(read.len(), 1_201);
-    assert_eq!(read[&absent], None);
-    for task in &fixture.tree.tasks {
-        assert_eq!(read[&task.id].as_ref(), Some(task));
-    }
+    assert_eq!(read, expected);
 }
 
 #[test]

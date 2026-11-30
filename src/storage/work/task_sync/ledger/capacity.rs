@@ -2,19 +2,18 @@
 
 use rusqlite::{Connection, params};
 
-use super::{
-    BINDING_KIND, CanonicalObject, EVENT_KIND, MAX_BYTES, MAX_RECORD_BYTES, MAX_RECORDS, StoreError,
-};
+use super::{BINDING_KIND, CanonicalObject, EVENT_KIND, MAX_RECORD_BYTES, StoreError};
 
 pub(super) fn require(
     records: usize,
     bytes: usize,
     objects: &[&CanonicalObject],
 ) -> Result<(), StoreError> {
+    let limits = super::capacity_limits();
     super::require(
         records
             .checked_add(objects.len())
-            .is_some_and(|total| total <= MAX_RECORDS)
+            .is_some_and(|total| total <= limits.records)
             && objects
                 .iter()
                 .all(|object| object.bytes().len() <= MAX_RECORD_BYTES)
@@ -23,7 +22,7 @@ pub(super) fn require(
                 .try_fold(bytes, |total, object| {
                     total.checked_add(object.bytes().len())
                 })
-                .is_some_and(|total| total <= MAX_BYTES),
+                .is_some_and(|total| total <= limits.bytes),
         "exchange discovery capacity exceeded; preserve retained input",
     )
 }

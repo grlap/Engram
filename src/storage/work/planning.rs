@@ -20,7 +20,7 @@ use super::query::{
 };
 use super::{
     MAX_CHILDREN_PER_DECOMPOSITION, MAX_OPEN_WORK_DESCENDANTS, MAX_WORK_DEPTH,
-    MAX_WORK_PREREQUISITES_PER_ITEM, MAX_WORK_TTL_SECONDS, WorkEventDraft, WorkRelationBasis,
+    MAX_WORK_TTL_SECONDS, WorkEventDraft, WorkRelationBasis,
 };
 use crate::{
     CanonicalObject, ObjectId,

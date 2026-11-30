@@ -513,8 +513,7 @@ fn invalid_memory_revision_parent_refuses_reads_and_doctor_does_not_accept_the_h
 
 #[test]
 fn memory_revisions_retain_attribution_replay_basis_and_rebuild_the_current_head() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("memory.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let first = project_memory_request(
         "revision-project",
         "first-author",

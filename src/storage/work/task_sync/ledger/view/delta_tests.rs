@@ -237,7 +237,8 @@ impl Fixture {
 
 #[test]
 fn delta_receipt_lookup_reads_no_prepared_task_documents_after_later_movement() {
-    let mut f = Fixture::new(2_000);
+    // The UUIDs alone exceed the 8 KiB header bound asserted below.
+    let mut f = Fixture::new(256);
     f.moved();
     let before = state(&f.store);
     READS.with(|count| count.set(0));

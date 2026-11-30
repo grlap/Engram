@@ -154,8 +154,7 @@ fn writer_admission_preserves_custom_timeout_and_reports_ordinary_allowance() {
 // the warning neither ends the wait nor changes its outcome.
 #[test]
 fn a_write_admission_still_waiting_after_ten_seconds_warns_once_and_still_commits() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("admission.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let clock = std::rc::Rc::new(crate::operation_time::test_clock::Probe::install());
     let waiting = std::rc::Rc::clone(&clock);
     test_policy::with_writer_admission_test_policy(
@@ -180,8 +179,7 @@ fn a_write_admission_still_waiting_after_ten_seconds_warns_once_and_still_commit
 #[test]
 fn a_note_window_warns_once_across_its_admissions() {
     for wait in [Duration::from_secs(6), Duration::from_secs(11)] {
-        let directory = crate::test_support::temp_home().unwrap();
-        let mut store = SqliteStore::open(directory.path().join("admission.db")).unwrap();
+        let mut store = SqliteStore::open_in_memory().unwrap();
         let clock = std::rc::Rc::new(crate::operation_time::test_clock::Probe::install());
         let waiting = std::rc::Rc::clone(&clock);
         test_policy::with_writer_admission_test_policy(
@@ -213,8 +211,7 @@ fn a_note_window_warns_once_across_its_admissions() {
 // the one window sqlite-store.md promises. Slowness only widens the gap.
 #[test]
 fn writer_admission_window_shrinks_on_the_real_clock_across_acquisitions() {
-    let directory = crate::test_support::temp_home().unwrap();
-    let mut store = SqliteStore::open(directory.path().join("admission.db")).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let budget = Duration::from_hours(1);
     test_policy::with_writer_admission_test_policy(
         None,

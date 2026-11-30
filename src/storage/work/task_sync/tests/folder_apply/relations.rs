@@ -451,7 +451,11 @@ fn folder_relations_retained_completed_edge_is_not_readded_and_can_be_removed() 
 
 #[test]
 fn folder_relations_bound_replacement_removes_before_adding_and_overflow_is_atomic() {
-    let limit = crate::storage::work::MAX_WORK_PREREQUISITES_PER_ITEM;
+    crate::storage::work::with_prerequisite_limit(4, assert_folder_relation_at_limit);
+}
+
+fn assert_folder_relation_at_limit() {
+    let limit = crate::storage::work::prerequisite_limit();
     let endpoints = (0..=limit)
         .map(|index| document(&format!("endpoint {index}"), None))
         .collect::<Vec<_>>();
@@ -482,6 +486,14 @@ fn folder_relations_bound_replacement_removes_before_adding_and_overflow_is_atom
     exchange(&mut store, &replacement, "replace-at-bound", 7).unwrap();
     assert_eq!(exported(&store), replacement);
     assert!(store.verify_all().unwrap().is_healthy());
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/folder_relation_limits.rs"
+    ));
 }
 
 #[test]

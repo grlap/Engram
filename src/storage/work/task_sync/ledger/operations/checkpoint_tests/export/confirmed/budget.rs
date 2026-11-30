@@ -1,7 +1,7 @@
 //! Custody accepts historical metadata within the canonical discovery capacity.
 
 use super::*;
-use crate::storage::work::task_sync::ledger;
+use crate::storage::work::task_sync::ledger::{self, CapacityLimits, with_capacity_limits};
 use crate::task_sync::origin::private;
 
 fn select_large(
@@ -86,11 +86,11 @@ fn retain_commit(f: &ExportFixture, selected: &RetainedCommit) {
     .unwrap();
 }
 
-fn history() -> ExportFixture {
+fn history(event_bytes: usize, near_capacity: usize, headroom: usize) -> ExportFixture {
     let mut f = ExportFixture::new(1);
     let mut previous: Option<ConfirmedExportBasis> = None;
     for index in 0..9 {
-        let (intent, payload) = select_large(&f, previous.as_ref(), 14 * 1024 * 1024);
+        let (intent, payload) = select_large(&f, previous.as_ref(), event_bytes);
         f.intent = intent;
         f.payload = payload;
         retention::delta::retain_candidate(&f.id, &f.binding, &f.intent, &f.payload).unwrap();
@@ -150,8 +150,9 @@ fn history() -> ExportFixture {
         )
         .unwrap();
     assert_eq!(usize::try_from(actual.1).unwrap(), canonical.bytes);
-    assert!(canonical.bytes > ledger::MAX_BYTES - 2 * 1024 * 1024);
-    assert!(canonical.bytes < ledger::MAX_BYTES - 64 * 1024);
+    let byte_limit = ledger::capacity_limits().bytes;
+    assert!(canonical.bytes > byte_limit - near_capacity);
+    assert!(canonical.bytes < byte_limit - headroom);
     assert!(usize::try_from(actual.0).unwrap() < ledger::MAX_RECORDS);
     // Do not leave an unrelated stale private witness as the reason the real
     // custody admission rejects this canonical historical fixture.
@@ -173,7 +174,26 @@ fn history() -> ExportFixture {
 
 #[test]
 fn custody_budget_accepts_valid_near_capacity_history_and_exact_audit_replay() {
-    let mut f = history();
+    const EVENT_BYTES: usize = 64 * 1024;
+    let limits = CapacityLimits {
+        bytes: 10 * EVENT_BYTES,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, || {
+        assert_audit_replay(EVENT_BYTES, EVENT_BYTES, 4 * 1024);
+    });
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/custody_history.rs"
+    ));
+}
+
+fn assert_audit_replay(event_bytes: usize, near_capacity: usize, headroom: usize) {
+    let mut f = history(event_bytes, near_capacity, headroom);
     let request = audit_request(
         &f.store,
         &f.binding,

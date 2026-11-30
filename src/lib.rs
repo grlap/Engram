@@ -28,6 +28,9 @@ pub mod verbs;
 pub mod work_service;
 
 #[cfg(test)]
+#[path = "../benches/scenarios/support.rs"]
+mod benchmark_support;
+#[cfg(test)]
 mod test_support;
 
 pub use canonical::{CanonicalObject, ObjectId};

@@ -1,7 +1,7 @@
 //! The ordinary folder route touches only the change set: an export after
 //! five edits and one addition, an import of those changes and one removal,
-//! an unchanged repeat, and the reverse direction read, decode and write the
-//! same documents and do the same store work at 2,000 tasks as at 200.
+//! an unchanged repeat, and the reverse direction. Unrelated tasks must not
+//! increase the work performed by those operations.
 
 use std::{
     cell::RefCell,
@@ -326,16 +326,14 @@ fn observed(route: &str, written: usize, removed: usize) -> Phase {
     }
 }
 
-/// One data worktree shared by two hosts, both enrolled from the same
-/// complete folder of generated tasks.
+/// One data worktree and its local host. Cross-host cases also create a peer.
 pub(super) struct Exchange {
     code: PathBuf,
     pub(super) checkout: PathBuf,
     pub(super) tree: TaskTree,
     pub(super) a: Host,
-    pub(super) b: Host,
-    /// Last, because fields drop in declaration order: both hosts close their
-    /// stores before the home is removed, and Windows cannot remove a file
+    /// Last, because fields drop in declaration order: the local host closes its
+    /// store before the home is removed, and Windows cannot remove a file
     /// that is still open.
     home: crate::test_support::TempHome,
 }
@@ -345,21 +343,34 @@ impl Exchange {
         let exchange = Self::unborn(size);
         directory::write_data_folder(&exchange.data(), &exchange.tree, &profile()).unwrap();
         exchange.commit("Publish the shared planning");
-        for host in [&exchange.a, &exchange.b] {
-            let enrolled = host
-                .service
-                .import_task_sync_data_folder(
-                    &exchange.data(),
-                    Some(&DestinationBasis::Empty),
-                    false,
-                    false,
-                    None,
-                    chrono::Utc::now(),
-                )
-                .unwrap();
-            assert_eq!(enrolled.route, "enrol");
-        }
+        exchange.enrol(&exchange.a);
         exchange
+    }
+
+    pub(super) fn with_peer(size: usize) -> (Self, Host) {
+        let exchange = Self::new(size);
+        let peer = exchange.new_peer();
+        exchange.enrol(&peer);
+        (exchange, peer)
+    }
+
+    pub(super) fn new_peer(&self) -> Host {
+        Host::new(self.home.path(), "home-b")
+    }
+
+    fn enrol(&self, host: &Host) {
+        let receipt = host
+            .service
+            .import_task_sync_data_folder(
+                &self.data(),
+                Some(&DestinationBasis::Empty),
+                false,
+                false,
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(receipt.route, "enrol");
     }
 
     pub(super) fn unborn(size: usize) -> Self {
@@ -400,13 +411,11 @@ impl Exchange {
             tasks,
         };
         let a = Host::new(root, "home-a");
-        let b = Host::new(root, "home-b");
         Self {
             code,
             checkout,
             tree,
             a,
-            b,
             home,
         }
     }
@@ -609,10 +618,18 @@ fn count_inexact_rebuild_import(size: usize) -> BTreeMap<String, usize> {
 
 #[test]
 fn ordinary_export_git_starts_are_constant_across_folder_and_change_counts() {
+    assert_export_git_counts([(2, &[1]), (12, &[1, 3, 12])]);
+    assert_eq!(
+        count_inexact_rebuild_import(2),
+        count_inexact_rebuild_import(11)
+    );
+}
+
+fn assert_export_git_counts(cases: [(usize, &[usize]); 2]) {
     let mut first_after_rebuild = Vec::new();
     let mut write_queries = Vec::new();
     let mut confirm_queries = Vec::new();
-    for size in [200, 2_000] {
+    for (size, change_counts) in cases {
         let exchange = Exchange::new(size);
         let ids = exchange.ids();
         let host = &exchange.a;
@@ -632,7 +649,6 @@ fn ordinary_export_git_starts_are_constant_across_folder_and_change_counts() {
         assert_eq!(queries.get("status"), Some(&2));
         first_after_rebuild.push(queries);
 
-        let change_counts: &[usize] = if size == 200 { &[1] } else { &[1, 100, 2_000] };
         for &changed in change_counts {
             host.rename(&ids[..changed], &format!("local edit of {changed}"));
             let (phase, queries) = counted_export(&exchange);
@@ -661,19 +677,15 @@ fn ordinary_export_git_starts_are_constant_across_folder_and_change_counts() {
     assert!(write_queries.windows(2).all(|pair| pair[0] == pair[1]));
     assert!(confirm_queries.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(
-        count_bootstrap_confirmation(200),
-        count_bootstrap_confirmation(2_000)
-    );
-    assert_eq!(
-        count_inexact_rebuild_import(2),
-        count_inexact_rebuild_import(11)
+        count_bootstrap_confirmation(cases[0].0),
+        count_bootstrap_confirmation(cases[1].0)
     );
 }
 
 /// The phases of one exchange cycle over a shared folder of `size` tasks.
 fn measure(size: usize) -> [Phase; 5] {
-    let exchange = Exchange::new(size);
-    let (a, b, tree, checkout) = (&exchange.a, &exchange.b, &exchange.tree, &exchange.checkout);
+    let (exchange, peer) = Exchange::with_peer(size);
+    let (a, b, tree, checkout) = (&exchange.a, &peer, &exchange.tree, &exchange.checkout);
     let data = || exchange.data();
     let commit = |subject: &str| exchange.commit(subject);
     let now = chrono::Utc::now;
@@ -759,10 +771,16 @@ fn measure(size: usize) -> [Phase; 5] {
 
 #[test]
 fn the_ordinary_folder_route_reads_decodes_and_writes_only_the_change_set() {
-    let small = measure(200);
-    let large = measure(2_000);
-    eprintln!("folder route counts at 200 tasks: {small:#?}");
-    eprintln!("folder route counts at 2000 tasks: {large:#?}");
+    // The cycle uses 15 task slots. Add 32 unrelated tasks so even one
+    // extra decode per unrelated task exceeds the allowance below.
+    assert_folder_route_counts(16, 48);
+}
+
+fn assert_folder_route_counts(small_size: usize, large_size: usize) {
+    let small = measure(small_size);
+    let large = measure(large_size);
+    eprintln!("folder route counts at {small_size} tasks: {small:#?}");
+    eprintln!("folder route counts at {large_size} tasks: {large:#?}");
     for phases in [&small, &large] {
         let [export, import, repeat, reverse_export, reverse_import] = phases;
         // Five edits and one addition: six files written, the five edited
@@ -792,12 +810,10 @@ fn the_ordinary_folder_route_reads_decodes_and_writes_only_the_change_set() {
             ("incremental", 10)
         );
     }
-    // Store work does not grow with the folder: ten times the tasks, the
-    // same decodes within a small constant.
     for (small, large) in small.iter().zip(&large) {
         assert!(
             large.decodes <= small.decodes + 16,
-            "{} decodes grew from {} at 200 tasks to {} at 2000",
+            "{} decodes grew from {} at {small_size} tasks to {} at {large_size}",
             large.route,
             small.decodes,
             large.decodes
@@ -805,10 +821,18 @@ fn the_ordinary_folder_route_reads_decodes_and_writes_only_the_change_set() {
     }
 }
 
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/task_sync_folder.rs"
+    ));
+}
+
 #[test]
 fn a_dropped_exchange_removes_its_home_after_both_hosts_have_used_their_stores() {
-    let exchange = Exchange::new(2);
-    for host in [&exchange.a, &exchange.b] {
+    let (exchange, peer) = Exchange::with_peer(2);
+    for host in [&exchange.a, &peer] {
         let receipt = host
             .service
             .export_task_sync_data_folder(
@@ -823,6 +847,7 @@ fn a_dropped_exchange_removes_its_home_after_both_hosts_have_used_their_stores()
     }
     let home = exchange.home.path().to_path_buf();
     assert!(home.exists());
+    drop(peer);
     drop(exchange);
     assert!(!home.exists(), "{} was left behind", home.display());
 }

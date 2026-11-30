@@ -1,9 +1,7 @@
 use super::*;
 
 fn assert_corrupt_without_writes(project: &ProjectId, bytes: &[u8], message: &str) {
-    let directory = crate::test_support::temp_home().expect("refusal directory");
-    let mut destination =
-        SqliteStore::open(directory.path().join("destination.db")).expect("destination");
+    let mut destination = SqliteStore::open_in_memory().expect("destination");
     let before = [
         "objects",
         "work_items",
@@ -48,9 +46,8 @@ fn assert_corrupt_without_writes(project: &ProjectId, bytes: &[u8], message: &st
 
 #[test]
 fn duplicate_json_members_refuse_before_canonical_hashing() {
-    let directory = crate::test_support::temp_home().expect("source directory");
     let project = ProjectId("snapshot-duplicate-members".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source");
+    let mut source = SqliteStore::open_in_memory().expect("source");
     create_imported_root(&mut source, &project);
     let saved = source
         .save_work_graph_snapshot(
@@ -93,9 +90,8 @@ fn duplicate_json_members_refuse_before_canonical_hashing() {
     reason = "both terminal states and native/inherited layers share the same proof and round-trip contract"
 )]
 fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
-    let directory = crate::test_support::temp_home().expect("source directory");
     let project = ProjectId("snapshot-terminal-proof".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source");
+    let mut source = SqliteStore::open_in_memory().expect("source");
     let cancelled = create_root(&mut source, &project, "Cancelled", "cancelled");
     let superseded = create_root(&mut source, &project, "Superseded", "superseded");
     let replacement = create_root(&mut source, &project, "Replacement", "replacement");
@@ -223,9 +219,7 @@ fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
                 assert_corrupt_without_writes(&project, &snapshot_bytes(&corrupt), "disposal");
             }
         }
-        let mut destination =
-            SqliteStore::open(directory.path().join(format!("roundtrip-{generation}.db")))
-                .expect("round-trip store");
+        let mut destination = SqliteStore::open_in_memory().expect("round-trip store");
         destination
             .load_work_graph_snapshot(
                 &project,
@@ -285,9 +279,8 @@ fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
 
 #[test]
 fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
-    let directory = crate::test_support::temp_home().expect("source directory");
     let project = ProjectId("snapshot-nonterminal-proof".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source");
+    let mut source = SqliteStore::open_in_memory().expect("source");
     create_root(&mut source, &project, "Open work", "open");
     let document = source
         .save_work_graph_snapshot(
@@ -300,8 +293,7 @@ fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
         )
         .expect("save open item")
         .document;
-    let mut destination =
-        SqliteStore::open(directory.path().join("restored.db")).expect("restored destination");
+    let mut destination = SqliteStore::open_in_memory().expect("restored destination");
     destination
         .load_work_graph_snapshot(
             &project,
@@ -378,10 +370,8 @@ fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
     reason = "two save/load generations establish independent scalar and historical-proof regressions"
 )]
 fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-restored-generation-validation".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("generation-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(&mut source, &project, "Generation root", "generation-root");
     let first = source
         .save_work_graph_snapshot(
@@ -393,8 +383,7 @@ fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
             &DevelopmentNoopRedactor,
         )
         .expect("save first generation");
-    let mut middle =
-        SqliteStore::open(directory.path().join("generation-middle.db")).expect("middle store");
+    let mut middle = SqliteStore::open_in_memory().expect("middle store");
     middle
         .load_work_graph_snapshot(
             &project,
@@ -431,8 +420,7 @@ fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
             &DevelopmentNoopRedactor,
         )
         .expect("save second generation");
-    let mut terminal =
-        SqliteStore::open(directory.path().join("generation-terminal.db")).expect("terminal store");
+    let mut terminal = SqliteStore::open_in_memory().expect("terminal store");
     terminal
         .load_work_graph_snapshot(
             &project,
@@ -478,8 +466,7 @@ fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
     // Content changes under the inherited record's own stored id.
     assert_eq!(*object_id, carried_id(&carried.document, 0));
     rebind_snapshot_body(&mut nonpreserved_scalar);
-    let mut destination =
-        SqliteStore::open(directory.path().join("generation-unknown.db")).expect("destination");
+    let mut destination = SqliteStore::open_in_memory().expect("destination");
     assert!(matches!(
         destination.load_work_graph_snapshot(
             &project,
@@ -501,8 +488,7 @@ fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
     canonical_json["item"]["lifecycle"] = serde_json::json!("completed");
     assert_eq!(*object_id, carried_id(&carried.document, 0));
     rebind_snapshot_body(&mut invalid_old_lifecycle);
-    let mut destination =
-        SqliteStore::open(directory.path().join("generation-lifecycle.db")).expect("destination");
+    let mut destination = SqliteStore::open_in_memory().expect("destination");
     assert!(matches!(
         destination.load_work_graph_snapshot(
             &project,
@@ -521,10 +507,8 @@ fn load_validates_exact_and_internal_shape_of_every_restored_generation() {
     reason = "one refusal matrix proves corrupt inputs never leave partial destination state"
 )]
 fn load_refuses_incompatible_and_corrupt_documents_without_partial_state() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-load-refusals".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("source-refusals.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(&mut source, &project, "Snapshot root", "snapshot-root");
     insert_classified_project_memory(
         &mut source,
@@ -546,8 +530,7 @@ fn load_refuses_incompatible_and_corrupt_documents_without_partial_state() {
         .expect("save source graph");
 
     let refuse = |name: &str, bytes: &[u8], destination: &ProjectId| {
-        let mut store = SqliteStore::open(directory.path().join(format!("{name}.db")))
-            .expect("open refusal destination");
+        let mut store = SqliteStore::open_in_memory().expect("open refusal destination");
         let error = store
             .load_work_graph_snapshot(
                 destination,
@@ -737,8 +720,7 @@ fn load_refuses_incompatible_and_corrupt_documents_without_partial_state() {
         StoreError::GraphProjectMismatch { .. }
     ));
 
-    let mut nonempty =
-        SqliteStore::open(directory.path().join("nonempty.db")).expect("nonempty store");
+    let mut nonempty = SqliteStore::open_in_memory().expect("nonempty store");
     create_root(&mut nonempty, &project, "Existing root", "existing-root");
     assert!(matches!(
         nonempty.load_work_graph_snapshot(
@@ -764,8 +746,7 @@ fn load_refuses_incompatible_and_corrupt_documents_without_partial_state() {
         Err(StoreError::WorkNotFound(_))
     ));
 
-    let mut memory_nonempty =
-        SqliteStore::open(directory.path().join("memory-nonempty.db")).expect("memory store");
+    let mut memory_nonempty = SqliteStore::open_in_memory().expect("memory store");
     memory_nonempty
         .insert_historical_memory_fixture(
             &NoteRequest {
@@ -803,8 +784,7 @@ fn load_refuses_incompatible_and_corrupt_documents_without_partial_state() {
     // A project enrolled in task-sync exchange is not empty even with no
     // task: a load writes no project-feed entry, so incremental exchange
     // could never name the tasks it adds.
-    let mut enrolled =
-        SqliteStore::open(directory.path().join("enrolled.db")).expect("enrolled store");
+    let mut enrolled = SqliteStore::open_in_memory().expect("enrolled store");
     let profile = crate::task_sync::progress::ExportProfile {
         include_notes: false,
         origin_machine: None,

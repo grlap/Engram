@@ -185,6 +185,37 @@ pub(in crate::storage) const MAX_CHILDREN_PER_DECOMPOSITION: usize = 16;
 /// stored and only stop growing.
 pub(in crate::storage) const MAX_WORK_PREREQUISITES_PER_ITEM: usize =
     crate::domain::MAX_WORK_PLAN_EDGES;
+
+fn prerequisite_limit() -> usize {
+    #[cfg(test)]
+    {
+        TEST_PREREQUISITE_LIMIT.get()
+    }
+    #[cfg(not(test))]
+    {
+        MAX_WORK_PREREQUISITES_PER_ITEM
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PREREQUISITE_LIMIT: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(MAX_WORK_PREREQUISITES_PER_ITEM)
+    };
+}
+
+#[cfg(test)]
+fn with_prerequisite_limit<T>(limit: usize, test: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PREREQUISITE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PREREQUISITE_LIMIT.replace(limit));
+    test()
+}
+
 /// Provenance source a detach puts on the successor it creates.
 pub(in crate::storage) const DETACH_PROVENANCE_SOURCE: &str = "work_detach";
 

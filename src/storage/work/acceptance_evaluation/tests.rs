@@ -481,11 +481,10 @@ impl HostSession {
 }
 
 // Field order matters: the store closes before its temporary home is removed.
-struct Fixture {
+struct Fixture<D = crate::test_support::TempHome> {
     store: SqliteStore,
-    /// Keeps the database alive for the fixture's lifetime; tests that drive
-    /// a second connection (the word, a reopen) take its path.
-    directory: crate::test_support::TempHome,
+    /// File-backed fixtures keep their home here so another connection can reopen the store.
+    directory: D,
     work: WorkItem,
     claim: WorkClaim,
     evidence: ObjectId,
@@ -496,7 +495,15 @@ struct Fixture {
 fn fixture(project: &str) -> Fixture {
     let directory = crate::test_support::temp_home().expect("temporary directory");
     let database = directory.path().join("engram.sqlite3");
-    let mut store = SqliteStore::open(&database).expect("store");
+    let store = SqliteStore::open(&database).expect("store");
+    fixture_in(project, store, directory)
+}
+
+fn in_memory_fixture(project: &str) -> Fixture<()> {
+    fixture_in(project, SqliteStore::open_in_memory().expect("store"), ())
+}
+
+fn fixture_in<D>(project: &str, mut store: SqliteStore, directory: D) -> Fixture<D> {
     let work = store
         .create_work(
             &root_request(project, "create-evaluated-work", 1),

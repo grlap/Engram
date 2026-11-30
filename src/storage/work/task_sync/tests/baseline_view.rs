@@ -175,7 +175,7 @@ fn written_rows(store: &SqliteStore) -> i64 {
 
 #[test]
 fn only_the_bootstrap_writes_every_member_and_a_change_of_k_touches_k_rows() {
-    const MEMBERS: usize = 2000;
+    const MEMBERS: usize = 8;
     let mut store = SqliteStore::open_in_memory().unwrap();
     store
         .connection

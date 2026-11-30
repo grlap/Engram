@@ -2,10 +2,8 @@ use super::*;
 
 #[test]
 fn restore_initializes_catalog_once_after_relations_without_fts_deletes() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-catalog-insert-only".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("catalog-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let item = create_root(
         &mut source,
         &project,
@@ -156,10 +154,8 @@ fn restore_initializes_catalog_once_after_relations_without_fts_deletes() {
 
 #[test]
 fn restore_refuses_an_existing_fts_row_for_an_incoming_work_id() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-catalog-collision".into());
-    let mut source =
-        SqliteStore::open(directory.path().join("collision-source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let item = create_root(
         &mut source,
         &project,

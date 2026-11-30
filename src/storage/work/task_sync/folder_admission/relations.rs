@@ -80,7 +80,7 @@ pub(super) fn admit_owner(
     }
     let task = prospective.resolved_task(id)?;
     if !change.prerequisite_additions.is_empty()
-        && task.prerequisites.len() > super::super::super::MAX_WORK_PREREQUISITES_PER_ITEM
+        && task.prerequisites.len() > super::super::super::prerequisite_limit()
     {
         return Ok(Some(refusal(
             id,

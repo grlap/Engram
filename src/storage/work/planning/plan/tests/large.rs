@@ -168,18 +168,22 @@ fn maximum_forest() -> ProposeWorkPlanRequest {
 }
 
 pub(super) fn forest_with_edges(edges: usize) -> ProposeWorkPlanRequest {
-    let mut input = large_request(MAX_WORK_PLAN_TASKS);
     // Preserve the former 128-descendant boundary as an interior two-tree
     // fixture. It now covers root-count/background scans, not the current cap.
-    for task in &mut input.plan.tasks[1..=128] {
+    forest_with_shape(MAX_WORK_PLAN_TASKS, 129, edges)
+}
+
+fn forest_with_shape(tasks: usize, first_tree: usize, edges: usize) -> ProposeWorkPlanRequest {
+    let mut input = large_request(tasks);
+    for task in &mut input.plan.tasks[1..first_tree] {
         task.parent_key = Some("task0".into());
     }
-    for task in &mut input.plan.tasks[130..MAX_WORK_PLAN_TASKS] {
-        task.parent_key = Some("task129".into());
+    for task in &mut input.plan.tasks[first_tree + 1..] {
+        task.parent_key = Some(format!("task{first_tree}"));
     }
-    input.plan.prerequisites = (1..=128)
+    input.plan.prerequisites = (1..first_tree)
         .flat_map(|from| {
-            (from + 1..=128).map(move |to| WorkPlanPrerequisite {
+            (from + 1..first_tree).map(move |to| WorkPlanPrerequisite {
                 work_key: format!("task{from}"),
                 prerequisite: WorkPlanDependency::Local(format!("task{to}")),
             })
@@ -192,30 +196,40 @@ pub(super) fn forest_with_edges(edges: usize) -> ProposeWorkPlanRequest {
 
 #[test]
 fn atomic_plan_large_forest_scans_the_project_once_and_preserves_all_edges() {
-    for background in [256, 768] {
+    assert_forest_scan(&[8, 24], &forest_with_shape(12, 7, 12));
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/planning_forest.rs"
+    ));
+}
+
+fn assert_forest_scan(background_sizes: &[usize], request: &ProposeWorkPlanRequest) {
+    let tasks = request.plan.tasks.len();
+    let edges = request.plan.prerequisites.len();
+    for &background in background_sizes {
         let mut store = SqliteStore::open_in_memory().expect("store");
-        for batch in 0..background / MAX_WORK_PLAN_TASKS {
-            let mut seed = large_request(MAX_WORK_PLAN_TASKS);
+        for (batch, start) in (0..background).step_by(MAX_WORK_PLAN_TASKS).enumerate() {
+            let mut seed = large_request((background - start).min(MAX_WORK_PLAN_TASKS));
             seed.plan.idempotency_key = format!("background-{batch}");
             store
                 .propose_work_plan(&seed, &DevelopmentNoopRedactor)
                 .expect("seed");
         }
-        let request = maximum_forest();
         take_graph_scan_metrics();
         take_descendant_scan_count();
         let started = std::time::Instant::now();
         let receipt = store
-            .propose_work_plan(&request, &DevelopmentNoopRedactor)
+            .propose_work_plan(request, &DevelopmentNoopRedactor)
             .expect("large forest");
         let elapsed = started.elapsed();
         let measured = take_graph_scan_metrics();
         assert_eq!(take_descendant_scan_count(), 2);
-        assert_eq!(
-            measured,
-            (1, background + MAX_WORK_PLAN_TASKS + MAX_WORK_PLAN_EDGES)
-        );
-        assert_eq!(receipt.tasks.len(), MAX_WORK_PLAN_TASKS);
+        assert_eq!(measured, (1, background + tasks + edges));
+        assert_eq!(receipt.tasks.len(), tasks);
         for (input, mapping) in request.plan.tasks.iter().zip(&receipt.tasks) {
             assert_eq!(input.key, mapping.key);
             let item = load_work_item(&store.connection, mapping.work_id).expect("item");
@@ -253,9 +267,7 @@ fn atomic_plan_large_forest_scans_the_project_once_and_preserves_all_edges() {
             );
         }
         eprintln!(
-            "atomic plan: background={background}, tasks={}, edges={}, scans={}, rows={}, admission_ms={:.1}",
-            MAX_WORK_PLAN_TASKS,
-            MAX_WORK_PLAN_EDGES,
+            "atomic plan: background={background}, tasks={tasks}, edges={edges}, scans={}, rows={}, admission_ms={:.1}",
             measured.0,
             measured.1,
             elapsed.as_secs_f64() * 1000.0

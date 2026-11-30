@@ -227,7 +227,7 @@ fn commit(operation: uuid::Uuid) -> RetainedCommit {
 
 #[test]
 fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_projections() {
-    let mut f = Fixture::new(2000);
+    let mut f = Fixture::new(4);
     let original = f
         .original
         .values()
@@ -393,7 +393,7 @@ fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_p
     let heads = source::expected(&f.store.connection).unwrap();
     let (head, source) = &heads[&(f.id.to_string(), "source".into())];
     assert_eq!(head, applied.key());
-    assert_eq!(source.members.len(), 2000);
+    assert_eq!(source.members.len(), expected.len());
     assert_eq!(source.output, output);
     assert_eq!(
         source.members[&edited.id],
@@ -536,11 +536,31 @@ fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_p
 
 #[test]
 fn source_heads_derive_a_history_of_more_than_half_the_admitted_records() {
+    use crate::storage::work::task_sync::ledger::{CapacityLimits, with_capacity_limits};
+
+    let limits = CapacityLimits {
+        records: 64,
+        ..CapacityLimits::PRODUCTION
+    };
+    with_capacity_limits(limits, || {
+        assert_source_heads_over_half_capacity(limits.records);
+    });
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/source_history.rs"
+    ));
+}
+
+fn assert_source_heads_over_half_capacity(record_limit: usize) {
     // Every selected event names the same binding. Charging that binding once
     // per event used to exhaust the shared read budget at just over half of the
     // ledger's admitted record bound, although the unique history fits it.
     let mut f = Fixture::new(1);
-    let count = crate::storage::work::task_sync::ledger::MAX_RECORDS / 2 + 1;
+    let count = record_limit / 2 + 1;
     let events: Vec<_> = (0..count)
         .map(|_| {
             let operation = uuid::Uuid::new_v4();

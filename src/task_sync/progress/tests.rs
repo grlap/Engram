@@ -96,21 +96,20 @@ fn producer() -> ObjectId {
 
 #[test]
 fn task_prepare_differential_mutation_table_serializes_only_final_changed_tasks() {
-    let original = tree(1000);
+    let original = tree(4);
     let bytes = original.documents().unwrap();
     let mut cases = Vec::new();
     cases.push(("unchanged and runtime-only inventory", original.clone(), 0));
     let mut revised = original.clone();
-    for _ in 0..20 {
-        revised.tasks[500].title.push('!');
-    }
+    revised.tasks[1].title.push('!');
+    revised.tasks[1].title.push('?');
     cases.push(("repeated update", revised, 1));
     let mut created = original.clone();
     created.tasks.extend(tree(1).tasks);
     created.tasks.sort_by_key(|task| task.id.0);
     cases.push(("create", created, 1));
     let mut removed = original.clone();
-    removed.tasks.remove(500);
+    removed.tasks.remove(1);
     cases.push(("remove", removed, 0));
     let mut fields = original.clone();
     fields.tasks[0].title.push_str(" revised");

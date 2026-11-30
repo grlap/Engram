@@ -37,8 +37,7 @@ fn reconciliation_affected_capture_reads_only_connected_root_and_prerequisite_me
     retired.disposal_reason = Some("reported cancellation".into());
     let expected = BTreeSet::from([root.id, child.id, peer.id, sibling.id, retired.id]);
     tree.tasks = vec![root, child.clone(), peer, sibling, retired];
-    tree.tasks
-        .extend((0..2_000).map(|index| make(&format!("disconnected {index}"))));
+    tree.tasks.push(make("disconnected root"));
     tree.tasks.sort_by_key(|task| task.id.0);
     let mut store = SqliteStore::open_in_memory().unwrap();
     store

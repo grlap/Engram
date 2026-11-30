@@ -1,14 +1,14 @@
 //! Prerequisite-edge transitions and the work-relation basis/fingerprint
 //! integrity checks that admit and replay them.
 
-use super::super::WorkRelationBlockerBasis;
 use super::super::query::{load_active_blocker_projections, load_prerequisite_projection_ids};
+use super::super::{WorkRelationBlockerBasis, prerequisite_limit};
 use super::{
-    CanonicalObject, ChangeWorkPrerequisiteRequest, Connection, MAX_WORK_PREREQUISITES_PER_ITEM,
-    ObjectId, OptionalExtension, PlanRelationBasis, PlanningValidation, SCHEMA_VERSION, StoreError,
-    Transaction, WorkBlocker, WorkEventDraft, WorkId, WorkItem, WorkLifecycle, WorkRelationBasis,
-    WorkTransition, active_run_snapshot, assert_revision, load_work_item, params,
-    persist_work_item, rebase_planning_claim, work_is_ancestor_of,
+    CanonicalObject, ChangeWorkPrerequisiteRequest, Connection, ObjectId, OptionalExtension,
+    PlanRelationBasis, PlanningValidation, SCHEMA_VERSION, StoreError, Transaction, WorkBlocker,
+    WorkEventDraft, WorkId, WorkItem, WorkLifecycle, WorkRelationBasis, WorkTransition,
+    active_run_snapshot, assert_revision, load_work_item, params, persist_work_item,
+    rebase_planning_claim, work_is_ancestor_of,
 };
 
 /// Refuses a prerequisite set larger than one item may hold. The count is
@@ -18,9 +18,10 @@ use super::{
 /// duplicate add is a no-op before this check runs, and rows an older build
 /// admitted above the bound are read as stored.
 pub(super) fn validate_prerequisite_in_degree(resulting: usize) -> Result<(), StoreError> {
-    if resulting > MAX_WORK_PREREQUISITES_PER_ITEM {
+    let limit = prerequisite_limit();
+    if resulting > limit {
         return Err(StoreError::InvalidWork(format!(
-            "prerequisite in-degree exceeds the per-item bound: at most {MAX_WORK_PREREQUISITES_PER_ITEM} prerequisites per item"
+            "prerequisite in-degree exceeds the per-item bound: at most {limit} prerequisites per item"
         )));
     }
     Ok(())

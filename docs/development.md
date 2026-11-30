@@ -302,6 +302,22 @@ measures the real doctor path on realistic stores.
 Another regression changes FTS content without rebuilding its intact index
 and confirms that the read-only check detects the posting mismatch.
 
+### Rust benchmarks
+
+Run the opt-in Rust benchmarks on one worker with the normal test build.
+The runner reports each scenario's elapsed time and keeps its assertions
+active. The cases live under `benches/scenarios/` and share fixture helpers
+with the ordinary Rust tests.
+
+```bash
+node scripts/test-temp.mjs -- cargo bench --locked --profile test --lib -- benchmarks:: --test --ignored --nocapture --test-threads=1
+```
+
+Replace the `benchmarks::` filter with a scenario name to time just that
+case. Add `--list` to inspect the selected cases without executing them.
+The full collection exercises production-size limits and can take a long
+time. The ordinary gate runs the smaller regressions on its normal schedule.
+
 ### Test launcher
 
 One entrypoint handles full validation and focused checks:

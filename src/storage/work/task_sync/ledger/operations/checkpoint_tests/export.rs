@@ -371,8 +371,8 @@ fn outgoing_delta_preparation_keeps_exact_retention_after_sql_failure_for_same_i
 }
 
 #[test]
-fn outgoing_delta_inspection_two_thousand_native_members_is_read_only_and_creates_no_artifacts() {
-    let f = ExportFixture::new(2_000);
+fn outgoing_delta_inspection_is_read_only_and_creates_no_artifacts() {
+    let f = ExportFixture::new(2);
     let before = state(&f.store);
     let private_before =
         crate::task_sync::origin::private::read(&f.binding.store.database, &f.binding.project)

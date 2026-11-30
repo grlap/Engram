@@ -1,6 +1,4 @@
-//! The acceptance fixture measures the actual SQL writer on 2,000 tasks with
-//! five edits, an addition and a removal. Git observations remain substituted
-//! exactly as in the surrounding incoming writer fixtures.
+//! Managed delta import, replay and recovery with unrelated history.
 
 use super::*;
 use crate::task_sync::{retention::audit::journal, setup::DIRECTORY_LISTINGS};
@@ -23,24 +21,34 @@ fn changes(
 }
 
 fn reset() {
-    crate::canonical::reset_canonical_decode_count();
     MEMBER_DECODES.with(|count| count.set(0));
     DIRECTORY_LISTINGS.with(|count| count.set((0, 0)));
 }
 
-fn report(phase: &str, elapsed: std::time::Duration) {
+fn measure<T>(phase: &str, report: bool, run: impl FnOnce() -> T) -> T {
+    if !report {
+        return run();
+    }
+    crate::canonical::reset_canonical_decode_count();
+    let started = std::time::Instant::now();
+    let result = run();
     let (calls, entries) = DIRECTORY_LISTINGS.with(std::cell::Cell::get);
     eprintln!(
         "MEASURE {phase}: canonical_decodes={} member_decodes={} directory_listings={calls} directory_entries={entries} elapsed_ms={}",
         crate::canonical::canonical_decode_count(),
         MEMBER_DECODES.with(std::cell::Cell::get),
-        elapsed.as_millis()
+        started.elapsed().as_millis()
     );
+    result
 }
 
 #[test]
-fn managed_two_thousand_task_delta_and_replay_preserve_selected_costs() {
-    let tree = independent_tree(2_000);
+fn managed_delta_replay_and_recovery_skip_unrelated_history() {
+    assert_managed_delta_costs(7, 1, false);
+}
+
+fn assert_managed_delta_costs(tasks: usize, unrelated_selections: usize, report: bool) {
+    let tree = independent_tree(tasks);
     let mut f = Fixture::with_store_changes_mode(
         &tree,
         |_, tree| changes(tree),
@@ -49,9 +57,7 @@ fn managed_two_thousand_task_delta_and_replay_preserve_selected_costs() {
         true,
     );
     reset();
-    let start = std::time::Instant::now();
-    let first = f.apply().unwrap();
-    report("managed_delta_apply", start.elapsed());
+    let first = measure("managed_delta_apply", report, || f.apply()).unwrap();
     assert!(
         journal::observe(&f.input.binding.repository.git_directory)
             .unwrap()
@@ -60,9 +66,7 @@ fn managed_two_thousand_task_delta_and_replay_preserve_selected_costs() {
             .is_empty()
     );
     reset();
-    let start = std::time::Instant::now();
-    let repeated = f.apply().unwrap();
-    report("managed_delta_repeat", start.elapsed());
+    let repeated = measure("managed_delta_repeat", report, || f.apply()).unwrap();
     assert_eq!(repeated, first);
     assert_eq!(MEMBER_DECODES.with(std::cell::Cell::get), 0);
     assert_eq!(DIRECTORY_LISTINGS.with(std::cell::Cell::get), (0, 0));
@@ -71,15 +75,14 @@ fn managed_two_thousand_task_delta_and_replay_preserve_selected_costs() {
         .recover_task_sync_delta_import(&f.input.binding_id, &f.input.intent)
         .unwrap();
     let recovery_cost = DIRECTORY_LISTINGS.with(std::cell::Cell::get);
-    // A further thousand disconnected malformed historical selections do not
-    // enter ordinary managed custody observation or selected validation.
+    // Recovery skips unrelated selections and a full audit detects them.
     let commits = f
         .input
         .binding
         .repository
         .git_directory
         .join("engram-task-sync-commits");
-    for _ in 0..1_000 {
+    for _ in 0..unrelated_selections {
         std::fs::write(
             commits.join(format!("{}.json", uuid::Uuid::new_v4())),
             b"unrelated partial selection",
@@ -87,14 +90,23 @@ fn managed_two_thousand_task_delta_and_replay_preserve_selected_costs() {
         .unwrap();
     }
     reset();
-    let start = std::time::Instant::now();
-    f.store
-        .recover_task_sync_delta_import(&f.input.binding_id, &f.input.intent)
-        .unwrap();
-    report(
+    measure(
         "managed_delta_recovery_with_unrelated_history",
-        start.elapsed(),
-    );
+        report,
+        || {
+            f.store
+                .recover_task_sync_delta_import(&f.input.binding_id, &f.input.intent)
+        },
+    )
+    .unwrap();
     assert_eq!(DIRECTORY_LISTINGS.with(std::cell::Cell::get), recovery_cost);
     assert!(retention::inventory(&f.input.binding.repository.git_directory).is_err());
+}
+
+mod benchmarks {
+    use super::*;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/scenarios/managed_delta.rs"
+    ));
 }

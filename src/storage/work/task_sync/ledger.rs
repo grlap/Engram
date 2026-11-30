@@ -15,6 +15,46 @@ pub(super) const MAX_RECORDS: usize = 100_000;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(super) struct CapacityLimits {
+    pub records: usize,
+    pub bytes: usize,
+}
+
+impl CapacityLimits {
+    pub(super) const PRODUCTION: Self = Self {
+        records: MAX_RECORDS,
+        bytes: MAX_BYTES,
+    };
+}
+
+fn capacity_limits() -> CapacityLimits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_CAPACITY_LIMITS.get() {
+        return limits;
+    }
+    CapacityLimits::PRODUCTION
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CAPACITY_LIMITS: std::cell::Cell<Option<CapacityLimits>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn with_capacity_limits<T>(limits: CapacityLimits, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CapacityLimits>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_CAPACITY_LIMITS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_CAPACITY_LIMITS.replace(Some(limits)));
+    test()
+}
+
 #[cfg(test)]
 pub(super) fn validate_exchange_on(connection: &Connection) -> Result<(), StoreError> {
     Ledger::load(connection).map(|_| ())
@@ -306,6 +346,7 @@ impl Ledger {
     }
 
     fn load_canonical(connection: &Connection) -> Result<Self, StoreError> {
+        let limits = capacity_limits();
         let mut ledger = Self::default();
         let mut count = 0_usize;
         let mut total = 0_usize;
@@ -327,7 +368,7 @@ impl Ledger {
                 .checked_add(bytes.len())
                 .ok_or_else(|| super::invalid("exchange discovery exceeds byte bound"))?;
             require(
-                count <= MAX_RECORDS && total <= MAX_BYTES && bytes.len() <= MAX_RECORD_BYTES,
+                count <= limits.records && total <= limits.bytes && bytes.len() <= MAX_RECORD_BYTES,
                 "exchange discovery exceeds supported bound; preserve all records",
             )?;
             let object = CanonicalObject::stored(&id, bytes.to_vec())?;
