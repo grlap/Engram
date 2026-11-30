@@ -1,0 +1,34 @@
+{
+  "id": "01a22a46-e799-7aa3-ba17-657247ba6217",
+  "external_ref": null,
+  "title": "Land faster ordinary Rust tests and opt-in scale benchmarks",
+  "outcome": "Land faster ordinary Rust tests and opt-in scale benchmarks",
+  "acceptance": [
+    "Ordinary Rust tests keep cheap boundary checks and heavyweight scenarios are selectable through the documented benchmark command.",
+    "The exact candidate passes the standard full gate and both independent reviews, then is pushed to origin/master."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed the faster ordinary Rust suite with fifteen opt-in benchmarks after all exact-input validation passed.",
+    "completed_at": "2026-11-30T03:11:59.832420417Z",
+    "actor": {
+      "actor_id": "greg",
+      "actor_kind": "agent"
+    }
+  }
+}

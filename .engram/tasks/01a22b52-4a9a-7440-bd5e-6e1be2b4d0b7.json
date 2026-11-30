@@ -1,0 +1,24 @@
+{
+  "id": "01a22b52-4a9a-7440-bd5e-6e1be2b4d0b7",
+  "external_ref": null,
+  "title": "Assert planning revision advancement in the public label-edit acceptance test",
+  "outcome": "Assert planning revision advancement in the public label-edit acceptance test",
+  "acceptance": [
+    "The public behavior test verifies both label addition and removal advance the general revision while preserving the acceptance basis and original evaluation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

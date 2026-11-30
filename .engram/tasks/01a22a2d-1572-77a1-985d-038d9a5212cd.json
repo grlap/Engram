@@ -1,0 +1,24 @@
+{
+  "id": "01a22a2d-1572-77a1-985d-038d9a5212cd",
+  "external_ref": null,
+  "title": "Keep imported verification usable for self-asserted completion after a label edit",
+  "outcome": "Keep imported verification usable for self-asserted completion after a label edit",
+  "acceptance": [
+    "A public self-asserted done can use imported verification across metadata edits while enforcing current claim, source and contract. A regression test covers the existing refusal and the corrected result."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

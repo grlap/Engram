@@ -1,0 +1,24 @@
+{
+  "id": "01a22b52-49cb-7cf1-867b-12ee355a1d7b",
+  "external_ref": null,
+  "title": "Count nested seal validations independently of SQL formatting",
+  "outcome": "Count nested seal validations independently of SQL formatting",
+  "acceptance": [
+    "The nested seal performance regression detects duplicate validation while harmless SQL reformatting leaves its count unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

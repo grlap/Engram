@@ -1,0 +1,26 @@
+{
+  "id": "01a22b2e-f6cc-7283-abd1-eb48121dfb6f",
+  "external_ref": null,
+  "title": "Refuse conflicted native remote credit in asserted completion",
+  "outcome": "Refuse conflicted native remote credit in asserted completion",
+  "acceptance": [
+    "An asserted or linked completion checks the remote execution used by its citations and active binding even when no acceptance evaluation is required. A clean independent execution still works."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "remote-verification"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

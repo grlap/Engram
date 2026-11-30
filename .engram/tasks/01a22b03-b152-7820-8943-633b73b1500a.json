@@ -1,0 +1,28 @@
+{
+  "id": "01a22b03-b152-7820-8943-633b73b1500a",
+  "external_ref": null,
+  "title": "Build Engram once per MCP dogfood run and attribute its runtime",
+  "outcome": "Build Engram once per MCP dogfood run and attribute its runtime",
+  "acceptance": [
+    "The MCP dogfood suite builds its Engram binary once per invocation, and real scenarios still initialize separate SQLite homes.",
+    "The existing MCP dogfood tests pass and the run reports aggregate elapsed time for build, fixture initialization, CLI work and MCP protocol work."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-performance",
+    "dogfood"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

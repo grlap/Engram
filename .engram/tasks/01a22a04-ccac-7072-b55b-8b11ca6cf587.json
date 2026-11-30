@@ -1,0 +1,26 @@
+{
+  "id": "01a22a04-ccac-7072-b55b-8b11ca6cf587",
+  "external_ref": null,
+  "title": "Decide how standalone imported evaluations qualify after metadata edits",
+  "outcome": "Decide how standalone imported evaluations qualify after metadata edits",
+  "acceptance": [
+    "Document and test the cross-host qualification decision, including a metadata-only edit and an intervening contract change that was reverted."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "acceptance-evaluation"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

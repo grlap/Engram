@@ -1,0 +1,27 @@
+{
+  "id": "01a22a6e-2f5a-7b11-8db2-a8a5f0d694e3",
+  "external_ref": null,
+  "title": "Assert selected Git task reads batch blob subprocesses",
+  "outcome": "Assert selected Git task reads batch blob subprocesses",
+  "acceptance": [
+    "On the sparse selected-read fixture, assert the bounded number of cat-file processes used to return all present documents."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "follow-up",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,24 @@
+{
+  "id": "01a22b3e-a12f-7802-8944-6a993c7a207b",
+  "external_ref": null,
+  "title": "Explain how to re-deliver a retained remote result after the acceptance contract changes",
+  "outcome": "Explain how to re-deliver a retained remote result after the acceptance contract changes",
+  "acceptance": [
+    "When the retained terminal still qualifies, the stale-contract receipt directs the caller to read the current binding and use a fresh delivery key for that result."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
