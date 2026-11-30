@@ -1,0 +1,27 @@
+{
+  "id": "01a22a6e-30f0-7210-97b7-c1fe4092711d",
+  "external_ref": null,
+  "title": "Check materialize clean-repeat whole-fixture stability",
+  "outcome": "Check materialize clean-repeat whole-fixture stability",
+  "acceptance": [
+    "Compare the owned fixture before and after the successful exact repeat to detect writes outside the currently checked paths."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "follow-up",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

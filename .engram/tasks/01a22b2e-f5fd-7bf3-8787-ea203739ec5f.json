@@ -1,0 +1,26 @@
+{
+  "id": "01a22b2e-f5fd-7bf3-8787-ea203739ec5f",
+  "external_ref": null,
+  "title": "Recheck native stock obligation verification when its remote execution conflicts before done",
+  "outcome": "Recheck native stock obligation verification when its remote execution conflicts before done",
+  "acceptance": [
+    "An evaluated run whose native stock source-change resolution supplies conflicted remote credit cannot seal with that credit, even when the verdict and source witness use independent evidence. Preserve the original resolution and applicable waiver or replacement rules."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "remote-verification"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

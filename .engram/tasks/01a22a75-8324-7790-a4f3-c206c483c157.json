@@ -1,0 +1,24 @@
+{
+  "id": "01a22a75-8324-7790-a4f3-c206c483c157",
+  "external_ref": null,
+  "title": "Report a stale criterion link basis before validating other completion inputs",
+  "outcome": "Report a stale criterion link basis before validating other completion inputs",
+  "acceptance": [
+    "A stale linked intent reports the typed link-basis refusal before other acceptance validation; an invalid history on a pending linked retry refuses refresh."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,27 @@
+{
+  "id": "01a22a6e-2dc5-7e60-8d92-49cf2bc45557",
+  "external_ref": null,
+  "title": "Prove both diagnostic ring subprocesses can append",
+  "outcome": "Prove both diagnostic ring subprocesses can append",
+  "acceptance": [
+    "Deterministically verify an append from each worker PID and retain concurrent rotation and integrity assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "follow-up",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

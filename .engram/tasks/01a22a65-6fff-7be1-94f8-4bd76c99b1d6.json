@@ -1,0 +1,24 @@
+{
+  "id": "01a22a65-6fff-7be1-94f8-4bd76c99b1d6",
+  "external_ref": null,
+  "title": "Keep show and focus readable when acceptance history validation fails",
+  "outcome": "Keep show and focus readable when acceptance history validation fails",
+  "acceptance": [
+    "Show and focus expose the failure reason and retain read access to notes and gates while evaluate, linked completion and verification keep their strict refusal."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

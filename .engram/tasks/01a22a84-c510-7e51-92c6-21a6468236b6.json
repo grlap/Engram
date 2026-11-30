@@ -1,0 +1,24 @@
+{
+  "id": "01a22a84-c510-7e51-92c6-21a6468236b6",
+  "external_ref": null,
+  "title": "Let protocol completion assess explicitly selected imported acceptance without a native evaluation",
+  "outcome": "Let protocol completion assess explicitly selected imported acceptance without a native evaluation",
+  "acceptance": [
+    "With an evaluated policy and only explicitly selected qualifying imported acceptance, the protocol reaches the storage qualifier and returns its typed result. Missing or ineligible proof receives accurate recovery guidance."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
