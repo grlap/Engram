@@ -197,16 +197,8 @@ impl LocalWorkService {
                 ),
             )
         } else {
-            let claim = basis
-                .claim
-                .clone()
-                .ok_or(StoreError::WorkClaimMismatch { work: work.work_id })?;
-            if claim.work_id != work.work_id
-                || claim.state != WorkClaimState::Active
-                || claim.holder != self.session_id
-            {
-                return Err(StoreError::WorkClaimMismatch { work: work.work_id });
-            }
+            // Storage resolves exact replay before enforcing expiry on a new gate.
+            let claim = self.protocol_holder_claim(&store, &basis, &work)?;
             if work.lifecycle != WorkLifecycle::Open {
                 return Err(StoreError::WorkNotOpen(work.work_id));
             }
@@ -456,6 +448,9 @@ impl LocalWorkService {
             CommittedMutation::phase(committed, "focus_selection");
             return self.focus_held_result(store, target, basis.claim.as_ref(), Ok(result), now);
         }
+        if !basis_matches {
+            self.refuse_pending_holder_transfer(store, attempt.basis.as_ref())?;
+        }
         ensure_protocol_basis(basis_matches, protocol_operation, &raw_key, false)?;
         let work = basis.focused_work.clone().ok_or_else(|| {
             StoreError::InvalidWorkProjection("note attempt has no bound focused work".into())
@@ -606,7 +601,7 @@ impl LocalWorkService {
     ) -> Result<(WorkRunId, WorkClaimId, i64, ActorContext), StoreError> {
         match work.lifecycle {
             WorkLifecycle::Open => {
-                let claim = self.live_protocol_claim(basis, work, now)?;
+                let claim = self.require_protocol_claim(store, basis, work, now)?;
                 Ok((
                     claim.run_id,
                     claim.claim_id,
@@ -626,16 +621,16 @@ impl LocalWorkService {
                     ),
                 ))
             }
-            WorkLifecycle::Proposed | WorkLifecycle::Cancelled | WorkLifecycle::Superseded => {
-                self.live_protocol_claim(basis, work, now).map(|claim| {
+            WorkLifecycle::Proposed | WorkLifecycle::Cancelled | WorkLifecycle::Superseded => self
+                .require_protocol_claim(store, basis, work, now)
+                .map(|claim| {
                     (
                         claim.run_id,
                         claim.claim_id,
                         claim.fence,
                         self.actor("work_update", super::change_context::NOTE_CHECKPOINT_REASON),
                     )
-                })
-            }
+                }),
         }
     }
 
@@ -841,7 +836,7 @@ impl LocalWorkService {
                 )?;
                 return self.focus_result(&mut store, target, Ok(result), now);
             }
-            let claim = store.claim_work(
+            let claim = store.claim_work_with_basis(
                 &ClaimWorkRequest {
                     work_id: work.work_id,
                     expected_work_revision: work.revision,
@@ -853,6 +848,7 @@ impl LocalWorkService {
                     idempotency_key: String::new(),
                     claimed_at: now,
                 },
+                basis.claim.as_ref(),
                 &DevelopmentNoopRedactor,
             )?;
             let result = self.work_update_result(
@@ -974,6 +970,22 @@ impl LocalWorkService {
             )?;
             return self.focus_result(&mut store, target, Ok(result), now);
         }
+        if !basis_matches
+            && matches!(
+                input,
+                WorkUpdateInput::Claim { .. }
+                    | WorkUpdateInput::Checkpoint { .. }
+                    | WorkUpdateInput::Evidence { .. }
+                    | WorkUpdateInput::Release { .. }
+                    | WorkUpdateInput::Revise { .. }
+                    | WorkUpdateInput::Block { .. }
+                    | WorkUpdateInput::Unblock { .. }
+                    | WorkUpdateInput::AddPrerequisite { .. }
+                    | WorkUpdateInput::RemovePrerequisite { .. }
+            )
+        {
+            self.refuse_pending_holder_transfer(&store, attempt.basis.as_ref())?;
+        }
         if let Err(error) =
             ensure_protocol_basis(basis_matches, &protocol_operation, &raw_key, false)
         {
@@ -1039,7 +1051,7 @@ impl LocalWorkService {
                 recovery_reason,
                 idempotency_key: _,
             } => {
-                let claim = store.claim_work(
+                let claim = store.claim_work_with_basis(
                     &ClaimWorkRequest {
                         work_id: work.work_id,
                         expected_work_revision: work.revision,
@@ -1051,6 +1063,7 @@ impl LocalWorkService {
                         idempotency_key: scoped_key,
                         claimed_at: now,
                     },
+                    basis.claim.as_ref(),
                     &DevelopmentNoopRedactor,
                 )?;
                 ("claim", serde_json::to_value(claim)?)
@@ -1082,7 +1095,7 @@ impl LocalWorkService {
                 waiver_reason,
                 idempotency_key: _,
             } => {
-                let claim = self.live_protocol_claim(&basis, &work, now)?;
+                let claim = self.require_protocol_claim(&store, &basis, &work, now)?;
                 // The release decides and stores `waiver_recorded` in its own
                 // transaction, so a recovered receipt reports the same flag.
                 let released = store.release_work(
@@ -1108,7 +1121,7 @@ impl LocalWorkService {
                 evidence,
                 idempotency_key: _,
             } => {
-                let claim = self.live_protocol_claim(&basis, &work, now)?;
+                let claim = self.require_protocol_claim(&store, &basis, &work, now)?;
                 let checkpoint = store.checkpoint_work(
                     &CheckpointWorkRequest {
                         work_id: work.work_id,
@@ -1133,7 +1146,7 @@ impl LocalWorkService {
                 attach,
                 idempotency_key: _,
             } => {
-                let claim = self.live_protocol_claim(&basis, &work, now)?;
+                let claim = self.require_protocol_claim(&store, &basis, &work, now)?;
                 if let Some(attach) = attach {
                     let evidence = parse_record_id(&attach.evidence)?;
                     let evidence_kind = store.work_evidence_kind(claim.run_id, &evidence)?;

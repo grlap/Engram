@@ -152,7 +152,29 @@ fn shared_updates_native_note_with_references_cannot_be_admitted_and_reexported(
 
 #[test]
 fn shared_updates_earlier_native_echo_preserves_unexported_release_with_remote_planning() {
-    let mut source = SqliteStore::open_in_memory().unwrap();
+    check_started_echo(&EchoSource::Local);
+}
+
+#[test]
+fn operator_claim_transfer_earlier_successor_echo_preserves_remote_planning() {
+    for source in [EchoSource::Run, EchoSource::Root, EchoSource::Project] {
+        check_started_echo(&source);
+    }
+}
+
+enum EchoSource {
+    Local,
+    Run,
+    Root,
+    Project,
+}
+
+fn check_started_echo(scope: &EchoSource) {
+    use crate::storage::work::task_sync::evidence::test_support::{
+        capture_feeds_roundtrip, project_store,
+    };
+    let home = crate::test_support::temp_home().unwrap();
+    let mut source = project_store(home.path(), &project());
     let work = source
         .create_work(
             &root_request(PROJECT, "native", 0),
@@ -160,9 +182,46 @@ fn shared_updates_earlier_native_echo_preserves_unexported_release_with_remote_p
         )
         .unwrap();
     let live = claim(&mut source, &work, "executor", "claim", 1, 100);
+    let live = if matches!(scope, EchoSource::Local) {
+        live
+    } else {
+        let request = crate::domain::TransferWorkClaimRequest {
+            project_id: work.project_id.clone(),
+            work_id: work.work_id,
+            claim_id: live.claim_id,
+            claim_fence: live.fence,
+            claim_revision: live.revision,
+            successor: Some(crate::SessionId("successor".into())),
+            by: "dispatcher".into(),
+            reason: "executor paused".into(),
+            idempotency_key: "transfer".into(),
+        };
+        let successor = source
+            .transfer_work_claim(&request, || at(2), &crate::DevelopmentNoopRedactor)
+            .unwrap()
+            .successor
+            .unwrap();
+        let current = source.get_work_item(work.work_id).unwrap();
+        crate::storage::work::test_support::checkpoint(
+            &mut source,
+            &current,
+            &successor,
+            "successor",
+            "first-checkpoint",
+            3,
+            &[],
+        );
+        successor
+    };
     let published = capture(&source, Some("host-A"), false);
+    let active = published.tasks[0].activity["host-A"]
+        .values()
+        .filter(|notice| notice.state == ActivityState::Started)
+        .collect::<Vec<_>>();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].actor.actor_id, live.holder.0);
     let mut receiver = SqliteStore::open_in_memory().unwrap();
-    apply(&mut receiver, &published, None, "receive", 2);
+    apply(&mut receiver, &published, None, "receive", 4);
     let item = source.get_work_item(work.work_id).unwrap();
     source
         .release_work(
@@ -170,14 +229,14 @@ fn shared_updates_earlier_native_echo_preserves_unexported_release_with_remote_p
                 work_id: work.work_id,
                 run_id: live.run_id,
                 expected_work_revision: item.revision,
+                actor: actor(&live.holder.0),
                 holder: live.holder,
                 claim_id: live.claim_id,
                 claim_fence: live.fence,
                 reason: "Local episode ended".into(),
                 waiver_reason: Some("No contribution".into()),
-                actor: actor("executor"),
                 idempotency_key: "release".into(),
-                released_at: at(3),
+                released_at: at(5),
             },
             &crate::DevelopmentNoopRedactor,
         )
@@ -185,12 +244,51 @@ fn shared_updates_earlier_native_echo_preserves_unexported_release_with_remote_p
     let local = capture(&source, Some("host-A"), false);
     let mut incoming = capture(&receiver, None, false);
     incoming.tasks[0].title = "Remote planning edit".into();
+    let feed = match scope {
+        EchoSource::Local => None,
+        EchoSource::Run => Some(crate::FeedId::RunExecution(live.run_id)),
+        EchoSource::Root => Some(crate::FeedId::RootWork(work.root_id)),
+        EchoSource::Project => Some(crate::FeedId::Project(project())),
+    };
+    if let Some(feed) = feed {
+        let packs = capture_feeds_roundtrip(
+            &mut source,
+            &project(),
+            vec![feed],
+            vec![active[0].event_id.clone()],
+        );
+        let admissions = packs.iter().map(|_| ObjectId::mint()).collect::<Vec<_>>();
+        receiver
+            .retain_evidence_batch(
+                &project(),
+                &packs.iter().zip(&admissions).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        // Advance the successor's shared episode on the receiving host. A
+        // title-only edit keeps the shared component out of admission entirely.
+        let mut released = incoming.clone();
+        released.tasks[0]
+            .activity
+            .clone_from(&local.tasks[0].activity);
+        assert_ne!(released.tasks[0].activity, incoming.tasks[0].activity);
+        assert_applied(&apply(
+            &mut receiver,
+            &released,
+            None,
+            "edit-with-originals",
+            6,
+        ));
+        assert_eq!(
+            capture(&receiver, None, false).tasks[0].activity,
+            released.tasks[0].activity
+        );
+    }
     assert_applied(&apply(
         &mut source,
         &incoming,
         Some("host-A"),
         "return-stale-native",
-        4,
+        6,
     ));
     let after = capture(&source, Some("host-A"), false);
     assert_eq!(after.tasks[0].title, "Remote planning edit");

@@ -125,3 +125,82 @@ fn doctor_rejects_wrong_scope_duplicates_and_repair_preserves_original_members()
         healthy(&store);
     }
 }
+
+#[test]
+fn doctor_checks_event_stream_keys_and_explicitly_repairs_the_old_feed_schema() {
+    use super::super::test_support::{capture_feeds_roundtrip, project_store};
+    use crate::storage::work::test_support::{claim, root_request};
+    use crate::storage::{StoreOpenRefusalKind, store_open_refusal_kind};
+
+    let directory = crate::test_support::temp_home().unwrap();
+    let project = project();
+    let mut producer = project_store(directory.path(), &project);
+    let work = producer
+        .create_work(
+            &root_request(&project.0, "stream-key", 0),
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let claim = claim(&mut producer, &work, "holder", "claim", 1, 100);
+    let root_event: String = producer
+        .connection
+        .query_row(
+            "SELECT object_id FROM work_feed_entries
+             WHERE feed_kind='project' AND feed_id=?1 ORDER BY position DESC LIMIT 1",
+            [&project.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let packs = capture_feeds_roundtrip(
+        &mut producer,
+        &project,
+        vec![crate::FeedId::Project(project.clone())],
+        vec![ObjectId::from_stored(root_event).unwrap()],
+    );
+    let admissions = packs.iter().map(|_| ObjectId::mint()).collect::<Vec<_>>();
+    let database = directory.path().join("stream-keys.db");
+    let mut receiver = SqliteStore::open(&database).unwrap();
+    receiver
+        .retain_evidence_batch(&project, &packs.iter().zip(&admissions).collect::<Vec<_>>())
+        .unwrap();
+    healthy(&receiver);
+    let canonical = originals(&receiver);
+    assert!(
+        receiver
+            .connection
+            .execute(
+                "UPDATE work_task_sync_evidence_feed_members SET run_id=NULL
+                 WHERE work_id=?1 AND run_id=?2",
+                params![work.work_id.0.to_string(), claim.run_id.0.to_string()],
+            )
+            .unwrap()
+            > 0
+    );
+    assert!(!receiver.verify_all().unwrap().is_healthy());
+    assert!(super::super::witnesses::verify_counts(&receiver.connection).is_err());
+
+    // Reproduce the former projection shape while retaining the admitted rows.
+    receiver
+        .connection
+        .execute_batch(
+            "DROP INDEX work_task_sync_feed_run_position;
+             ALTER TABLE work_task_sync_evidence_feed_members DROP COLUMN work_id;
+             ALTER TABLE work_task_sync_evidence_feed_members DROP COLUMN run_id;",
+        )
+        .unwrap();
+    drop(receiver);
+    let error = SqliteStore::readiness(&database, None).unwrap_err();
+    assert_eq!(
+        store_open_refusal_kind(&error),
+        StoreOpenRefusalKind::ProjectionRepairRequired
+    );
+    assert!(
+        SqliteStore::repair_rebuildable_projections(&database)
+            .unwrap()
+            .is_healthy()
+    );
+    SqliteStore::readiness(&database, None).unwrap();
+    let repaired = SqliteStore::open(&database).unwrap();
+    assert_eq!(originals(&repaired), canonical);
+    healthy(&repaired);
+}

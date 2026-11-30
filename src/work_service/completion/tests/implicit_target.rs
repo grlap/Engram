@@ -323,7 +323,7 @@ fn stage_unsealed_attempt(
     if capture {
         let work = basis.focused_work.clone().expect("focused work");
         let claim = service
-            .live_protocol_claim(&basis, &work, now)
+            .require_protocol_claim(&store, &basis, &work, now)
             .expect("completion claim");
         let evidence = LocalWorkService::completion_evidence_basis(&store, &claim, &input.evidence)
             .expect("completion evidence basis");

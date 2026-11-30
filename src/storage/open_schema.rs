@@ -140,6 +140,19 @@ impl SqliteStore {
         Self::traced_open(started, opened)
     }
 
+    /// Opens an existing store for inspection against the caller's host path policy.
+    ///
+    /// # Errors
+    /// Returns the read-only open error or a host path policy mismatch.
+    pub fn open_read_only_with_host_path_identity(
+        path: &Path,
+        identity: Option<HostPathPolicy>,
+    ) -> Result<Self, StoreError> {
+        let store = Self::open_existing_read_only(path)?;
+        Self::preflight_host_path_policy(&store.connection, identity)?;
+        Ok(store)
+    }
+
     fn open_existing_read_only_untraced(path: &Path) -> Result<Self, StoreError> {
         Self::open_existing_read_only_with(path, ProtocolRetry::UntilWaitEnds)
     }

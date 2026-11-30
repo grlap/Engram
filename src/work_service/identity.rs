@@ -61,7 +61,7 @@ impl DisplayIdentity<'_> {
     }
 }
 
-fn pseudonym(project: &ProjectId, kind: &str, value: &str) -> String {
+pub(super) fn pseudonym(project: &ProjectId, kind: &str, value: &str) -> String {
     let mut hash = Sha256::new();
     // Length-framed components keep project, identity kind and value distinct.
     for part in ["engram-display-peer-v1", project.0.as_str(), kind, value] {
@@ -80,17 +80,6 @@ fn pseudonym(project: &ProjectId, kind: &str, value: &str) -> String {
         "peer"
     };
     format!("{prefix}-{suffix}")
-}
-
-/// Recognize generated display labels to prevent accidental handoff targeting.
-/// This usability guard neither resolves identities nor authenticates callers.
-pub(crate) fn is_display_label(value: &str) -> bool {
-    value
-        .strip_prefix("peer-actor-")
-        .or_else(|| value.strip_prefix("peer-"))
-        .is_some_and(|suffix| {
-            suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
 }
 
 impl LocalWorkService {

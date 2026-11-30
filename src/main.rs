@@ -1013,6 +1013,31 @@ enum CoreWorkCommand {
 
 #[derive(Debug, Subcommand)]
 enum AuthorityCommand {
+    /// Inspect or transfer an exact live claim whose holder is stopped.
+    TransferClaim {
+        /// Work reference in the selected project.
+        work: String,
+        /// Print the live claim basis without changing it.
+        #[arg(long, conflicts_with_all = ["claim_id", "fence", "claim_revision", "by", "reason", "to", "idempotency_key"])]
+        inspect: bool,
+        #[arg(long, required_unless_present = "inspect")]
+        claim_id: Option<uuid::Uuid>,
+        #[arg(long, required_unless_present = "inspect")]
+        fence: Option<i64>,
+        #[arg(long, required_unless_present = "inspect")]
+        claim_revision: Option<i64>,
+        /// Successor's real session id. Omit to release the claim.
+        #[arg(long)]
+        to: Option<String>,
+        /// Asserted operator attribution.
+        #[arg(long, required_unless_present = "inspect")]
+        by: Option<String>,
+        /// Observed evidence that the holder is stopped or paused.
+        #[arg(long, required_unless_present = "inspect")]
+        reason: Option<String>,
+        #[arg(long, required_unless_present = "inspect")]
+        idempotency_key: Option<String>,
+    },
     /// Waive one exact open execution obligation with attributed reason.
     WaiveObligation {
         #[arg(long)]
@@ -1391,7 +1416,7 @@ async fn run_cli() -> Result<ExitCode> {
         }
         Command::Authority { operation } => {
             let _warning = engram::operation_time::Warning::start("authority command");
-            run_authority(&database, identity, operation)?;
+            run_authority(&database, identity, &project_id, operation)?;
         }
         Command::ControlPolicy { operation } => {
             // Its input file read and receipt, around the guarded policy write.
@@ -1603,12 +1628,61 @@ fn parse_expected_policy_id(value: Option<String>) -> Result<Option<ObjectId>> {
 fn run_authority(
     database: &Path,
     identity: Option<HostPathPolicy>,
+    project_id: &ProjectId,
     operation: AuthorityCommand,
 ) -> Result<()> {
-    let mut store = SqliteStore::open_with_host_path_identity(database, identity)
-        .with_context(|| format!("failed to open {}", database.display()))?;
-    let now = chrono::Utc::now();
+    let mut store = if matches!(
+        &operation,
+        AuthorityCommand::TransferClaim { inspect: true, .. }
+    ) {
+        SqliteStore::open_read_only_with_host_path_identity(database, identity)
+    } else {
+        SqliteStore::open_with_host_path_identity(database, identity)
+    }
+    .with_context(|| format!("failed to open {}", database.display()))?;
     let value = match operation {
+        AuthorityCommand::TransferClaim {
+            work,
+            inspect,
+            claim_id,
+            fence,
+            claim_revision,
+            to,
+            by,
+            reason,
+            idempotency_key,
+        } => {
+            let work_id = store.resolve_work_ref(project_id, &work)?.work_id;
+            if inspect {
+                let claim = store
+                    .current_work_claim(work_id)?
+                    .filter(|claim| {
+                        claim.state == engram::WorkClaimState::Active
+                            && claim.expires_at > chrono::Utc::now()
+                    })
+                    .context("the work has no live claim to transfer")?;
+                serde_json::to_value(claim)?
+            } else {
+                eprintln!(
+                    "WARNING: claim transfer records asserted operator attribution; confirm the holder is stopped or paused before acting"
+                );
+                serde_json::to_value(store.transfer_work_claim(
+                    &engram::domain::TransferWorkClaimRequest {
+                        project_id: project_id.clone(),
+                        work_id,
+                        claim_id: engram::WorkClaimId(claim_id.context("expected --claim-id")?),
+                        claim_fence: fence.context("expected --fence")?,
+                        claim_revision: claim_revision.context("expected --claim-revision")?,
+                        successor: to.map(SessionId),
+                        by: by.context("expected --by")?,
+                        reason: reason.context("expected --reason")?,
+                        idempotency_key: idempotency_key.context("expected --idempotency-key")?,
+                    },
+                    chrono::Utc::now,
+                    &DevelopmentNoopRedactor,
+                )?)?
+            }
+        }
         AuthorityCommand::WaiveObligation {
             obligation_id,
             expected_definition,
@@ -1642,7 +1716,7 @@ fn run_authority(
                         reason: "waive an exact host-observed work obligation".into(),
                     },
                     idempotency_key,
-                    waived_at: now,
+                    waived_at: chrono::Utc::now(),
                 },
                 &DevelopmentNoopRedactor,
             )?)?

@@ -4,3 +4,5 @@
 *.md text eol=lf
 *.mjs text eol=lf
 *.jsonl text eol=lf
+*.tla text eol=lf
+*.cfg text eol=lf

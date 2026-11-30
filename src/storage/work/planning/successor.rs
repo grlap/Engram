@@ -86,10 +86,31 @@ impl NativePlanningEvent<'_, '_, '_, '_> {
         &self,
         transaction: &Transaction<'_>,
         item: &WorkItem,
+        expected_revision: i64,
         authority: &WorkPlanningAuthority,
         actor: &crate::ActorContext,
         at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        if let Err(error) = super::assert_revision(item, expected_revision) {
+            if let WorkPlanningAuthority::Claim {
+                run_id,
+                holder,
+                claim_fence,
+                ..
+            } = authority
+                && actor.session_id.as_ref() == Some(holder)
+                && let Some(transfer) = super::claim_transfer_refusal_on(
+                    transaction,
+                    item.work_id,
+                    *run_id,
+                    holder,
+                    Some(*claim_fence),
+                )?
+            {
+                return Err(transfer);
+            }
+            return Err(error);
+        }
         self.check(transaction, item.work_id)?;
         match self {
             Self::Ordinary => validate_planning_authority(transaction, item, authority, actor, at),

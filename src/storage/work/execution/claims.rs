@@ -14,6 +14,18 @@ use super::{
     validate_live_claim_on, waive_root_contributor,
 };
 
+use super::super::receipts::TRANSFER_WORK_CLAIM_OPERATION;
+use crate::domain::{
+    ActorContext, AssuranceLevel, CLAIM_TRANSFER_SOURCE_TOOL, DEFAULT_WORK_CLAIM_TTL_SECONDS,
+    TransferWorkClaimRequest, WorkClaimTransfer, WorkRun,
+};
+
+#[derive(Clone, Copy)]
+enum ClaimBasis<'a> {
+    Ordinary(Option<&'a WorkClaim>),
+    ReleasedForTransfer(&'a WorkClaim),
+}
+
 impl SqliteStore {
     /// Atomically claims ready work, renews a live claim held by the caller,
     /// or recovers an expired/released claim. Only a nonempty explicit key
@@ -26,6 +38,15 @@ impl SqliteStore {
     pub fn claim_work<R: Redactor>(
         &mut self,
         request: &ClaimWorkRequest,
+        redactor: &R,
+    ) -> Result<WorkClaim, StoreError> {
+        self.claim_work_with_basis(request, None, redactor)
+    }
+
+    pub(crate) fn claim_work_with_basis<R: Redactor>(
+        &mut self,
+        request: &ClaimWorkRequest,
+        observed: Option<&WorkClaim>,
         redactor: &R,
     ) -> Result<WorkClaim, StoreError> {
         inspect_work_request(redactor, request, &request.actor)?;
@@ -44,7 +65,7 @@ impl SqliteStore {
             transaction.commit()?;
             return Ok(claim);
         }
-        let claim = Self::claim_work_on(&transaction, request)?;
+        let claim = Self::claim_work_on(&transaction, request, ClaimBasis::Ordinary(observed))?;
         if keyed {
             persist_operation_result(
                 &transaction,
@@ -169,7 +190,11 @@ impl SqliteStore {
             // The claim body revalidates the child's canonical authority. No
             // sibling is inspected, so the count is the projection's.
             let item = load_work_item(&transaction, child_id)?;
-            let claim = Self::claim_work_on(&transaction, &claim_request(&item, None))?;
+            let claim = Self::claim_work_on(
+                &transaction,
+                &claim_request(&item, None),
+                ClaimBasis::Ordinary(None),
+            )?;
             NextReadyChildClaim {
                 parent_id: parent.work_id,
                 work_id: item.work_id,
@@ -190,6 +215,7 @@ impl SqliteStore {
             let claim = Self::claim_work_on(
                 &transaction,
                 &claim_request(&item, request.recovery_reason.clone()),
+                ClaimBasis::Ordinary(None),
             )?;
             NextReadyChildClaim {
                 parent_id: parent.work_id,
@@ -316,10 +342,30 @@ impl SqliteStore {
     fn claim_work_on(
         transaction: &Transaction<'_>,
         request: &ClaimWorkRequest,
+        basis: ClaimBasis<'_>,
     ) -> Result<WorkClaim, StoreError> {
         let expires_at = claim_expiry(request.claimed_at, request.ttl_seconds)?;
         let mut item = load_work_item(transaction, request.work_id)?;
-        assert_revision(&item, request.expected_work_revision)?;
+        let retained = match basis {
+            ClaimBasis::Ordinary(observed) => observed.filter(|claim| {
+                claim.holder == request.holder && claim.state == WorkClaimState::Active
+            }),
+            ClaimBasis::ReleasedForTransfer(_) => None,
+        };
+        if let Err(error) = assert_revision(&item, request.expected_work_revision) {
+            if let Some(previous) = retained
+                && let Some(reason) = super::super::planning::claim_transfer_refusal_on(
+                    transaction,
+                    item.work_id,
+                    previous.run_id,
+                    &request.holder,
+                    Some(previous.fence),
+                )?
+            {
+                return Err(reason);
+            }
+            return Err(error);
+        }
         if item.active_run_id != request.expected_run_id {
             return Err(StoreError::InvalidWorkProjection(
                 "claim request does not match the current active run".into(),
@@ -331,8 +377,26 @@ impl SqliteStore {
         if item.lifecycle != WorkLifecycle::Open {
             return Err(StoreError::WorkNotOpen(item.work_id));
         }
-        if let Some(run_id) = item.active_run_id
-            && let Some(claim) = load_work_claim_optional(transaction, run_id)?
+        let current = item
+            .active_run_id
+            .map(|run| load_work_claim_optional(transaction, run))
+            .transpose()?
+            .flatten();
+        if let Some(previous) = retained
+            && !current.as_ref().is_some_and(|claim| {
+                claim.claim_id == previous.claim_id && claim.fence == previous.fence
+            })
+        {
+            return Err(super::super::planning::claim_transfer_refusal_on(
+                transaction,
+                item.work_id,
+                previous.run_id,
+                &request.holder,
+                Some(previous.fence),
+            )?
+            .unwrap_or(StoreError::WorkClaimMismatch { work: item.work_id }));
+        }
+        if let Some(claim) = current.as_ref()
             && claim.holder == request.holder
             && claim.state == WorkClaimState::Active
             && claim.expires_at > request.claimed_at
@@ -340,7 +404,7 @@ impl SqliteStore {
             let (item, run, mut claim) = validate_live_claim_for_item_on(
                 transaction,
                 item,
-                run_id,
+                claim.run_id,
                 request.expected_work_revision,
                 &request.holder,
                 claim.claim_id,
@@ -359,7 +423,7 @@ impl SqliteStore {
                     project_id: item.project_id.clone(),
                     root_id: item.root_id,
                     work_id: item.work_id,
-                    run_id: Some(run_id),
+                    run_id: Some(run.run_id),
                     revision: item.revision,
                     work: item,
                     run: Some(run),
@@ -378,13 +442,34 @@ impl SqliteStore {
         }
         super::super::task_sync::reconciliation::refuse_held_on(transaction, item.work_id)?;
         let view = inspect_work_canonical_on(transaction, item.work_id, request.claimed_at)?;
-        if !matches!(view.availability, WorkAvailability::Ready) {
+        // The recipient inherits a live run whose operator release is part of
+        // this transaction. Its scheduling restrictions survive the transfer.
+        let transfer_while_restricted = matches!(basis, ClaimBasis::ReleasedForTransfer(released)
+            if current.as_ref() == Some(released))
+            && view.reason_codes.iter().any(|reason| {
+                matches!(
+                    reason,
+                    crate::domain::WorkReadinessReason::DeferredUntil
+                        | crate::domain::WorkReadinessReason::TypedBlockerActive
+                        | crate::domain::WorkReadinessReason::PrerequisiteIncomplete
+                )
+            });
+        if view.availability != WorkAvailability::Ready && !transfer_while_restricted {
             if matches!(
                 view.availability,
                 WorkAvailability::Claimed | WorkAvailability::Active
             ) && let Some(run_id) = item.active_run_id
                 && let Some(claim) = load_work_claim_optional(transaction, run_id)?
             {
+                if let Some(error) = super::super::planning::claim_transfer_refusal_on(
+                    transaction,
+                    item.work_id,
+                    run_id,
+                    &request.holder,
+                    None,
+                )? {
+                    return Err(error);
+                }
                 return Err(StoreError::WorkClaimHeld {
                     work: item.work_id,
                     holder: claim.holder.0,
@@ -551,7 +636,7 @@ impl SqliteStore {
             request.released_at,
             &request.actor,
         )?;
-        let (item, mut run, mut claim) = validate_live_claim_on(
+        let (item, run, claim) = validate_live_claim_on(
             &transaction,
             request.work_id,
             request.run_id,
@@ -562,7 +647,193 @@ impl SqliteStore {
             request.released_at,
             false,
         )?;
-        let mut root_execution = load_root_execution(&transaction, run.root_execution_id)?;
+        let (release, _) = Self::release_work_on(&transaction, request, reason, &item, run, claim)?;
+        persist_operation_result(
+            &transaction,
+            "release_work",
+            &request.idempotency_key,
+            request_object.key(),
+            &release,
+        )?;
+        transaction.commit()?;
+        // The released claim no longer binds; a replay above ended nothing.
+        super::super::focus_journal::record_ended(&release.claim.holder, release.claim.work_id);
+        Ok(release)
+    }
+
+    /// Releases one exact live claim under asserted operator attribution. When a
+    /// successor is supplied, the recovery claim commits with the release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the request or exact claim basis is invalid,
+    /// the item cannot be recovered, or persistence fails.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "operator admission, replay and both claim transitions share one transaction"
+    )]
+    pub fn transfer_work_claim<R: Redactor>(
+        &mut self,
+        request: &TransferWorkClaimRequest,
+        clock: impl FnOnce() -> DateTime<Utc>,
+        redactor: &R,
+    ) -> Result<WorkClaimTransfer, StoreError> {
+        let reason = crate::storage::work::planning::normalize_note_text(
+            &request.reason,
+            "claim transfer reason",
+        )?;
+        let actor = ActorContext {
+            actor_id: normalize_text(&request.by, "operator actor")?,
+            actor_kind: "host_operator".into(),
+            assurance: AssuranceLevel::Asserted,
+            run_id: None,
+            // Work events need a session for attribution. This synthetic
+            // session belongs to the operator action, never to either holder.
+            session_id: Some(crate::SessionId(uuid::Uuid::now_v7().to_string())),
+            source_tool: Some(CLAIM_TRANSFER_SOURCE_TOOL.into()),
+            source_skill: None,
+            provenance_chain: Vec::new(),
+            reason: "recover a live claim from a stopped holder".into(),
+        };
+        inspect_work_request(redactor, request, &actor)?;
+        let key = normalize_text(&request.idempotency_key, "claim transfer idempotency key")?;
+        let request_object = request_object(request)?;
+        if let Some(successor) = &request.successor {
+            crate::storage::admit_session_id(successor)?;
+            if crate::domain::is_peer_display_label(&successor.0) {
+                return Err(StoreError::InvalidWork(
+                    "the successor is a peer display label; supply the recipient's real session id"
+                        .into(),
+                ));
+            }
+            if successor.0.trim().is_empty() || successor.0.trim() != successor.0 {
+                return Err(StoreError::InvalidWork(
+                    "supply the successor's real session id".into(),
+                ));
+            }
+        }
+        let tx = self.begin_work_mutation()?;
+        if let Some(transfer) = replay_operation(
+            &tx,
+            TRANSFER_WORK_CLAIM_OPERATION,
+            &key,
+            request_object.key(),
+        )? {
+            tx.commit()?;
+            return Ok(transfer);
+        }
+        // Lock contention can outlast the lease. Date both transitions only
+        // after acquiring the writer and resolving any committed retry.
+        let now = clock();
+        let item = load_work_item(&tx, request.work_id)?;
+        if item.project_id != request.project_id {
+            return Err(StoreError::WorkNotFound(request.work_id));
+        }
+        let mismatch = || {
+            StoreError::InvalidWork(
+                "claim transfer basis changed; inspect the current live claim before retrying"
+                    .into(),
+            )
+        };
+        let run_id = item.active_run_id.ok_or_else(mismatch)?;
+        let claim = load_work_claim_optional(&tx, run_id)?.ok_or_else(mismatch)?;
+        if claim.claim_id != request.claim_id
+            || claim.fence != request.claim_fence
+            || claim.revision != request.claim_revision
+            || claim.state != WorkClaimState::Active
+            || claim.expires_at <= now
+        {
+            return Err(mismatch());
+        }
+        if request.successor.as_ref() == Some(&claim.holder) {
+            return Err(StoreError::InvalidWork(
+                "the successor must differ from the stopped claim holder".into(),
+            ));
+        }
+        let release_request = ReleaseWorkRequest {
+            work_id: item.work_id,
+            run_id,
+            expected_work_revision: item.revision,
+            holder: claim.holder,
+            claim_id: request.claim_id,
+            claim_fence: request.claim_fence,
+            reason: reason.clone(),
+            waiver_reason: Some(reason.clone()),
+            actor,
+            idempotency_key: key.clone(),
+            released_at: now,
+        };
+        expire_handoff_offers(&tx, run_id, now, &release_request.actor)?;
+        let (item, run, claim) = validate_live_claim_on(
+            &tx,
+            release_request.work_id,
+            run_id,
+            release_request.expected_work_revision,
+            &release_request.holder,
+            release_request.claim_id,
+            release_request.claim_fence,
+            now,
+            true,
+        )?;
+        if let Some(offer) = super::live_handoff_on(&tx, run_id, now)? {
+            Self::record_handoff_cancellation(
+                &tx,
+                offer,
+                (&item, &run, &claim),
+                &release_request.actor,
+                reason.clone(),
+                now,
+            )?;
+        }
+        let (release, release_event) =
+            Self::release_work_on(&tx, &release_request, reason, &item, run, claim)?;
+        let successor = request
+            .successor
+            .as_ref()
+            .map(|holder| {
+                Self::claim_work_on(
+                    &tx,
+                    &ClaimWorkRequest {
+                        work_id: release_request.work_id,
+                        expected_work_revision: release_request.expected_work_revision,
+                        expected_run_id: Some(run_id),
+                        holder: holder.clone(),
+                        ttl_seconds: DEFAULT_WORK_CLAIM_TTL_SECONDS,
+                        recovery_reason: release_request.waiver_reason,
+                        actor: release_request.actor,
+                        idempotency_key: key.clone(),
+                        claimed_at: now,
+                    },
+                    ClaimBasis::ReleasedForTransfer(&release.claim),
+                )
+            })
+            .transpose()?;
+        let transfer = WorkClaimTransfer {
+            release,
+            release_event,
+            successor,
+        };
+        persist_operation_result(
+            &tx,
+            TRANSFER_WORK_CLAIM_OPERATION,
+            &key,
+            request_object.key(),
+            &transfer,
+        )?;
+        tx.commit()?;
+        super::super::focus_journal::record_ended(&transfer.release.claim.holder, request.work_id);
+        Ok(transfer)
+    }
+
+    fn release_work_on(
+        transaction: &Transaction<'_>,
+        request: &ReleaseWorkRequest,
+        reason: String,
+        item: &WorkItem,
+        mut run: WorkRun,
+        mut claim: WorkClaim,
+    ) -> Result<(WorkRelease, crate::ObjectId), StoreError> {
+        let mut root_execution = load_root_execution(transaction, run.root_execution_id)?;
         let mut waiver_recorded = false;
         if !root_participant_is_accounted(&root_execution, &claim.holder) {
             let reason =
@@ -582,7 +853,7 @@ impl SqliteStore {
                 waiver_recorded = true;
                 root_execution.revision += 1;
                 root_execution.updated_at = request.released_at;
-                persist_root_execution(&transaction, &root_execution)?;
+                persist_root_execution(transaction, &root_execution)?;
             }
         }
         claim.state = WorkClaimState::Released;
@@ -593,8 +864,8 @@ impl SqliteStore {
         run.state = WorkRunState::Open;
         run.revision += 1;
         run.updated_at = request.released_at;
-        persist_claim(&transaction, &claim)?;
-        persist_work_run(&transaction, &run, claim.fence)?;
+        persist_claim(transaction, &claim)?;
+        persist_work_run(transaction, &run, claim.fence)?;
         let event = WorkEventDraft {
             schema_version: SCHEMA_VERSION,
             project_id: item.project_id.clone(),
@@ -602,7 +873,7 @@ impl SqliteStore {
             work_id: item.work_id,
             run_id: Some(run.run_id),
             revision: item.revision,
-            work: item.clone(),
+            work: item.to_owned(),
             run: Some(run.clone()),
             root_execution: Some(root_execution),
             claim: Some(claim.clone()),
@@ -616,21 +887,13 @@ impl SqliteStore {
             actor: request.actor.clone(),
             created_at: request.released_at,
         };
-        append_work_event(&transaction, &event)?;
-        let release = WorkRelease {
-            claim,
-            waiver_recorded: Some(waiver_recorded),
-        };
-        persist_operation_result(
-            &transaction,
-            "release_work",
-            &request.idempotency_key,
-            request_object.key(),
-            &release,
-        )?;
-        transaction.commit()?;
-        // The released claim no longer binds; a replay above ended nothing.
-        super::super::focus_journal::record_ended(&release.claim.holder, release.claim.work_id);
-        Ok(release)
+        let (event_id, _) = append_work_event(transaction, &event)?;
+        Ok((
+            WorkRelease {
+                claim,
+                waiver_recorded: Some(waiver_recorded),
+            },
+            event_id,
+        ))
     }
 }

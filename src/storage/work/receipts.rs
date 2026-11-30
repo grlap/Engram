@@ -21,8 +21,8 @@ use super::{
 use crate::storage::TaskSyncImportResult;
 use crate::{
     domain::{
-        NextReadyChildClaim, RejectRequiredChildReceipt, RequiredChildWaiver, WorkDecomposition,
-        WorkImportReceipt, WorkPlanReceipt, WorkRelease,
+        NextReadyChildClaim, RejectRequiredChildReceipt, RequiredChildWaiver, WorkClaimTransfer,
+        WorkDecomposition, WorkImportReceipt, WorkPlanReceipt, WorkRelease,
     },
     storage::{StoreError, undecodable_json_reason},
     work_service::{WorkHandoffResult, WorkNoteResult, WorkProposeResult, WorkUpdateResult},
@@ -51,6 +51,8 @@ pub(super) enum Receipt {
     /// its name.
     Retired,
 }
+
+pub(super) const TRANSFER_WORK_CLAIM_OPERATION: &str = "transfer_work_claim";
 
 /// Core operations and the receipt each stores in `work_operation_results`.
 const CORE_RECEIPTS: &[(&str, Receipt)] = &[
@@ -128,6 +130,10 @@ const CORE_RECEIPTS: &[(&str, Receipt)] = &[
     ),
     ("reopen_work", Receipt::Decoded(decode::<WorkRun>)),
     ("revise_work", Receipt::Decoded(decode::<WorkItem>)),
+    (
+        TRANSFER_WORK_CLAIM_OPERATION,
+        Receipt::Decoded(decode::<WorkClaimTransfer>),
+    ),
     (
         "waive_required_child",
         Receipt::Decoded(decode::<RequiredChildWaiver>),

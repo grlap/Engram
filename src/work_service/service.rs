@@ -1040,33 +1040,65 @@ impl LocalWorkService {
             })
     }
 
-    pub(super) fn live_protocol_claim(
+    pub(super) fn require_protocol_claim(
         &self,
+        store: &SqliteStore,
         basis: &WorkProtocolBasis,
         work: &WorkItem,
         now: DateTime<Utc>,
     ) -> Result<WorkClaim, StoreError> {
-        let claim = basis
-            .claim
-            .clone()
-            .ok_or(StoreError::WorkClaimMismatch { work: work.work_id })?;
-        if claim.work_id == work.work_id
-            && claim.state == WorkClaimState::Active
-            && claim.holder == self.session_id
-            && claim.expires_at <= now
-        {
+        let claim = self.protocol_holder_claim(store, basis, work)?;
+        if claim.expires_at <= now {
             return Err(StoreError::WorkClaimLapsed {
                 work: work.work_id,
                 expired_at: claim.expires_at,
             });
         }
-        if claim.work_id != work.work_id
-            || claim.state != WorkClaimState::Active
-            || claim.holder != self.session_id
+        Ok(claim.clone())
+    }
+
+    pub(super) fn refuse_pending_holder_transfer(
+        &self,
+        store: &SqliteStore,
+        retained_basis: Option<&serde_json::Value>,
+    ) -> Result<(), StoreError> {
+        let Some(basis) = retained_basis else {
+            return Ok(());
+        };
+        let basis: WorkProtocolBasis = serde_json::from_value(basis.clone())?;
+        if let Some(claim) = basis.claim.filter(|claim| claim.holder == self.session_id)
+            && let Some(error) = store.claim_transfer_refusal(
+                claim.work_id,
+                claim.run_id,
+                &claim.holder,
+                Some(claim.fence),
+            )?
         {
-            return Err(StoreError::WorkClaimMismatch { work: work.work_id });
+            return Err(error);
         }
-        Ok(claim)
+        Ok(())
+    }
+
+    pub(super) fn protocol_holder_claim<'a>(
+        &self,
+        store: &SqliteStore,
+        basis: &'a WorkProtocolBasis,
+        work: &WorkItem,
+    ) -> Result<&'a WorkClaim, StoreError> {
+        if let Some(claim) = &basis.claim
+            && claim.work_id == work.work_id
+            && claim.state == WorkClaimState::Active
+            && claim.holder == self.session_id
+        {
+            return Ok(claim);
+        }
+        if let Some(run) = work.active_run_id
+            && let Some(error) =
+                store.claim_transfer_refusal(work.work_id, run, &self.session_id, None)?
+        {
+            return Err(error);
+        }
+        Err(StoreError::WorkClaimMismatch { work: work.work_id })
     }
 
     pub(super) fn planning_authority(

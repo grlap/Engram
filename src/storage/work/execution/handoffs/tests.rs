@@ -50,6 +50,159 @@ fn expiry_events(store: &SqliteStore, work: &WorkItem) -> usize {
 }
 
 #[test]
+fn operator_claim_transfer_cancels_a_pending_handoff_atomically() {
+    for successor in [None, Some(SessionId("replacement".into()))] {
+        let (mut store, root, held, offer) = fractional_handoff();
+        let request = crate::domain::TransferWorkClaimRequest {
+            project_id: root.project_id.clone(),
+            work_id: root.work_id,
+            claim_id: held.claim_id,
+            claim_fence: held.fence,
+            claim_revision: held.revision,
+            successor,
+            by: "coordinator".into(),
+            reason: "holder stopped before the recipient could accept".into(),
+            idempotency_key: "recover-offer".into(),
+        };
+        let stale = crate::domain::TransferWorkClaimRequest {
+            claim_revision: held.revision - 1,
+            ..request.clone()
+        };
+        let before = test_database_shape_snapshot(&store.connection).unwrap();
+        assert!(
+            store
+                .transfer_work_claim(&stale, || at(4), &DevelopmentNoopRedactor)
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            test_database_shape_snapshot(&store.connection).unwrap()
+        );
+        assert_eq!(
+            store.work_handoff_offers(root.work_id).unwrap(),
+            vec![offer.clone()]
+        );
+
+        let transfer = store
+            .transfer_work_claim(&request, || at(4), &DevelopmentNoopRedactor)
+            .unwrap();
+        assert_eq!(
+            transfer.successor.as_ref().map(|claim| &claim.holder),
+            request.successor.as_ref()
+        );
+        assert_eq!(
+            store
+                .transfer_work_claim(
+                    &request,
+                    || panic!("committed replay read the clock"),
+                    &DevelopmentNoopRedactor
+                )
+                .unwrap(),
+            transfer
+        );
+        let mut cancelled = offer.clone();
+        cancelled.state = WorkHandoffState::Cancelled;
+        assert_eq!(
+            store.work_handoff_offers(root.work_id).unwrap(),
+            vec![cancelled.clone()]
+        );
+        let events: Vec<_> = store
+            .work_feed_after(&FeedId::RunExecution(held.run_id), 0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.object_kind == "work_event")
+            .map(|entry| {
+                let event: WorkEvent =
+                    load_typed_work_object(&store.connection, &entry.object_id, "work_event")
+                        .unwrap();
+                (entry.object_id, event)
+            })
+            .collect();
+        let released = events
+            .iter()
+            .position(|(id, _)| id == &transfer.release_event)
+            .unwrap();
+        let cancellation = &events[released - 1].1;
+        assert_eq!(cancellation.handoff_offer.as_ref(), Some(&cancelled));
+        assert!(
+            matches!(&cancellation.transition, WorkTransition::HandoffCancelled { offer_id, reason, .. } if *offer_id == offer.offer_id && reason == &request.reason)
+        );
+        assert_eq!(cancellation.actor.actor_id, request.by);
+        assert_eq!(cancellation.actor, events[released].1.actor);
+        assert_eq!(cancellation.created_at, at(4));
+        let error = store
+            .accept_work_handoff(
+                &AcceptWorkHandoffRequest {
+                    work_id: root.work_id,
+                    offer_id: offer.offer_id,
+                    to: offer.to,
+                    actor: actor("recipient"),
+                    idempotency_key: "late-accept".into(),
+                    accepted_at: at(5),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidWork(reason) if reason == "handoff offer is not active")
+        );
+        assert!(store.verify_all().unwrap().is_healthy());
+    }
+}
+
+#[test]
+fn operator_claim_transfer_rolls_back_offer_and_release_if_recovery_fails() {
+    let (mut store, root, held, offer) = fractional_handoff();
+    let request = crate::domain::TransferWorkClaimRequest {
+        project_id: root.project_id.clone(),
+        work_id: root.work_id,
+        claim_id: held.claim_id,
+        claim_fence: held.fence,
+        claim_revision: held.revision,
+        successor: Some(SessionId("replacement".into())),
+        by: "coordinator".into(),
+        reason: "holder stopped".into(),
+        idempotency_key: "recover-after-failure".into(),
+    };
+    // Fail only after both earlier transitions are visible inside the writer.
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_successor BEFORE UPDATE ON work_claims
+         WHEN OLD.state = 'released' AND NEW.holder_session_id = 'replacement'
+          AND EXISTS (SELECT 1 FROM work_handoff_offers
+                      WHERE run_id = NEW.run_id AND state = 'cancelled')
+         BEGIN SELECT RAISE(ABORT, 'failed to persist successor'); END;",
+        )
+        .unwrap();
+    let before = test_database_shape_snapshot(&store.connection).unwrap();
+    let error = store
+        .transfer_work_claim(&request, || at(4), &DevelopmentNoopRedactor)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("failed to persist successor"),
+        "{error}"
+    );
+    assert_eq!(store.current_work_claim(root.work_id).unwrap(), Some(held));
+    assert_eq!(
+        store.work_handoff_offers(root.work_id).unwrap(),
+        vec![offer]
+    );
+    assert_eq!(
+        test_database_shape_snapshot(&store.connection).unwrap(),
+        before
+    );
+    store
+        .connection
+        .execute_batch("DROP TRIGGER refuse_successor")
+        .unwrap();
+    let result = store
+        .transfer_work_claim(&request, || at(5), &DevelopmentNoopRedactor)
+        .unwrap();
+    assert_eq!(result.successor.unwrap().holder, request.successor.unwrap());
+}
+
+#[test]
 fn damaged_handoff_index_refuses_a_cancelled_offer_expiry_sweep() {
     for damaged_index in [false, true] {
         let (mut store, root, held, offer) = fractional_handoff();

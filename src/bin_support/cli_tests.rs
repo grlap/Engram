@@ -64,6 +64,7 @@ fn authority_waiver_accepts_record_ids_and_reports_invalid_definition_ids() {
         super::run_authority(
             &database,
             None,
+            &engram::ProjectId("waiver-record-ids".into()),
             super::AuthorityCommand::WaiveObligation {
                 obligation_id: obligation_id.to_string(),
                 expected_definition,

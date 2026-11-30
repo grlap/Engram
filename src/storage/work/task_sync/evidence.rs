@@ -1,11 +1,13 @@
 //! Immutable foreign facts. Native execution and exchange dispatch stay with their owners.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{SqliteStore, StoreError};
 use crate::task_sync::evidence::{EvidenceError, EvidencePack, RecordEnvelope, RecordKind};
-use crate::{CanonicalObject, ObjectId, ProjectId};
+use crate::{CanonicalObject, FeedId, ObjectId, ProjectId, WorkEvent, WorkId, WorkRunId};
 
 pub(crate) mod acceptance;
 pub(crate) mod consumption;
@@ -198,6 +200,152 @@ pub(in crate::storage) fn require_native(
         ));
     }
     Ok(())
+}
+
+/// Advance each work/run independently in each producing feed for this import.
+#[derive(Default)]
+pub(in crate::storage::work) struct WitnessedStarts {
+    streams: HashMap<(String, FeedId, WorkId, WorkRunId), WitnessProgress>,
+    budget: crate::task_sync::evidence::limits::StagingBudget,
+}
+
+#[derive(Default)]
+struct WitnessProgress {
+    through: i64,
+    pending: super::activity::PendingSuccessor,
+    actions: HashMap<ObjectId, bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WITNESS_EVENT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl WitnessedStarts {
+    pub(super) fn contains(
+        &mut self,
+        connection: &Connection,
+        id: &ObjectId,
+        event: &WorkEvent,
+    ) -> Result<bool> {
+        let Some(run) = event.run_id else {
+            return Ok(false);
+        };
+        let origin: String = connection.query_row(
+            "SELECT member.origin_id FROM work_task_sync_evidence_imported original
+             JOIN work_task_sync_evidence_packs pack ON pack.admission_id=original.admission_id
+             JOIN work_task_sync_evidence_members member
+               ON member.pack_id=pack.pack_id AND member.object_id=original.object_id
+             WHERE original.object_id=?1 AND pack.project_id=?2",
+            params![id.as_str(), event.project_id.0],
+            |row| row.get(0),
+        )?;
+        for feed in [
+            FeedId::RunExecution(run),
+            FeedId::RootWork(event.root_id),
+            FeedId::Project(event.project_id.clone()),
+        ] {
+            let progress = self
+                .streams
+                .entry((origin.clone(), feed.clone(), event.work_id, run))
+                .or_default();
+            if progress.contains(connection, &origin, &feed, id, event, &mut self.budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl WitnessProgress {
+    fn contains(
+        &mut self,
+        connection: &Connection,
+        origin: &str,
+        feed: &FeedId,
+        id: &ObjectId,
+        action: &WorkEvent,
+        budget: &mut crate::task_sync::evidence::limits::StagingBudget,
+    ) -> Result<bool> {
+        // Remember non-starting actions too, so an older echo can be answered
+        // after advancing the stream past it.
+        if let Some(started) = self.actions.get(id) {
+            return Ok(*started);
+        }
+        let project = &action.project_id.0;
+        let feed_key = serde_json::to_string(feed)?;
+        let endpoint: Option<i64> = connection
+            .prepare_cached(
+                "SELECT position FROM work_task_sync_evidence_feed_members
+             INDEXED BY work_task_sync_feed_event_position
+             WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND position>?4
+               AND object_kind='work_event' AND object_id=?5 ORDER BY position LIMIT 1",
+            )?
+            .query_row(
+                params![project, origin, feed_key, self.through, id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(endpoint) = endpoint else {
+            return Ok(false);
+        };
+        // Seek just the next interval of this work/run in the producing feed.
+        let mut statement = connection.prepare_cached(
+            "SELECT member.object_id, object.canonical_json
+             FROM work_task_sync_evidence_feed_members member INDEXED BY work_task_sync_feed_run_position
+             CROSS JOIN objects object ON object.object_id=member.object_id
+             WHERE member.project_id=?1 AND member.origin_id=?2 AND member.feed=?3
+               AND member.position>?4 AND member.position<=?5 AND member.object_kind='work_event'
+               AND member.work_id=?6 AND member.run_id=?7 AND object.object_kind='work_event'
+             ORDER BY member.position",
+        )?;
+        let mut rows = statement.query(params![
+            project,
+            origin,
+            feed_key,
+            self.through,
+            endpoint,
+            action.work_id.0.to_string(),
+            action.run_id.map(|run| run.0.to_string()),
+        ])?;
+        while let Some(row) = rows.next()? {
+            let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(1)? else {
+                return Err(invalid("activity witness event is not canonical bytes"));
+            };
+            #[cfg(test)]
+            WITNESS_EVENT_DECODES.with(|count| count.set(count.get() + 1));
+            let event: WorkEvent = serde_json::from_slice(bytes)?;
+            if event.project_id != action.project_id
+                || event.work_id != action.work_id
+                || event.run_id != action.run_id
+                || matches!(feed, FeedId::RootWork(root) if event.root_id != *root)
+            {
+                return Err(invalid(
+                    "activity witness contains an event outside its feed",
+                ));
+            }
+            let was_waiting = self.pending.waiting_claim().is_some();
+            let started = self.pending.observe(&event).is_some();
+            if super::activity::successor_action(&event.transition) {
+                let id = stored_id(row.get(0)?)?;
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.actions.entry(id) {
+                    budget
+                        .reserve(
+                            entry.key().as_str().len() + std::mem::size_of::<(ObjectId, bool)>(),
+                        )
+                        .map_err(EvidenceError::from)?;
+                    entry.insert(started);
+                }
+            }
+            if !was_waiting && let Some(claim) = self.pending.waiting_claim() {
+                budget
+                    .reserve(std::mem::size_of_val(claim) + claim.holder.0.len())
+                    .map_err(EvidenceError::from)?;
+            }
+        }
+        self.through = endpoint;
+        Ok(self.actions.get(id).copied().unwrap_or(false))
+    }
 }
 
 /// Read an admitted foreign original for inert shared-member comparison only.
