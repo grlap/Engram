@@ -5,12 +5,21 @@
   },
   "profile": {
     "include_notes": false,
-    "origin_machine": "central"
+    "origin_machine": null
   },
   "folder_exchange": {
     "complete": true,
-    "export_basis": {
-      "inventory_fingerprint": "23f7afdfe7b745fd16212829d6d8dc0a3f06ac9c53b9ab803e180d8acd96deb0"
+    "incremental": {
+      "format": "engram-task-sync-folder-incremental-v1",
+      "inventory_root": "9ea12cb1781ae30fc8b3e9e640a88a84759b849250f6e22d1edb62001dd6a288",
+      "task_count": 2078,
+      "cut": {
+        "position": 55,
+        "anchor": {
+          "object_kind": "work_event",
+          "object_id": "723344553a8e42f7b880106808052c6d"
+        }
+      }
     }
   },
   "memory_profile": "engram-project-memories-v1"
