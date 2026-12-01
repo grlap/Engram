@@ -257,11 +257,11 @@ installed with Git or, without one, one on `PATH`.
 
 The dev profile builds two dependencies optimized, `sha2` and
 `libsqlite3-sys`; Engram's own code stays unoptimized, with full debug
-information. Every process that reports a build hash digests its own
-executable: with `sha2` optimized that took 0.05 s in place of 0.5 s for each
-process, and the `diagnostics_cli` test binary 14 s in place of 101 s. With
-SQLite optimized the unit tests, run on one thread with `sha2` optimized in
-both builds, used about 15% less processor time: 231 s in place of 273 s.
+information. `sha2` stays optimized for canonical object and source-delta
+hashing (executables are never read or hashed on disk; build diagnostics use
+only the executable's `mtime`). With SQLite optimized the unit tests, run on
+one thread with `sha2` optimized in both builds, used about 15% less processor
+time: 231 s in place of 273 s.
 
 The root-delta phase builds long-history fixtures, 500 steps by default. Each
 scale test prints the size it builds and where the size came from. Set

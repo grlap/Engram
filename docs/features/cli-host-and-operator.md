@@ -64,8 +64,11 @@ fetches CLI `next --context-generation termal-N` text at dispatch and tolerates
 these additive diagnostic fields; its generation is asserted host context, a
 plain token as the [peek contract](cli-agent-usage.md#using-engram-as-an-agent) defines it.
 Compare the build token with a fresh CLI process after an install to detect a
-stale, long-lived MCP child (each newly built/installed binary has a distinct
-`executable_modified` timestamp captured once at process startup); restart the
+stale, long-lived MCP child (best-effort via `executable_modified`, captured
+once at process startup; installs that preserve or normalize timestamps — such
+as archive extraction preserving mtimes, `cp -p`/robocopy copies, or
+normalized-mtime stores — can share the same token when package version and
+schema are unchanged); restart the
 child to run the new executable. The token is diagnostic, not an execution hash
 to copy into commands, authenticated identity, or store-admission authority.
 

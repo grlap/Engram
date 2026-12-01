@@ -49,6 +49,14 @@ pub fn with_real_durability<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+#[cfg(test)]
+fn ephemeral_test_io_with_env(
+    force_real: bool,
+    env_real_durability: Option<&std::ffi::OsStr>,
+) -> bool {
+    !force_real && env_real_durability != Some(std::ffi::OsStr::new("1"))
+}
+
 /// Returns `true` when ephemeral test I/O is active. Always `false` in release builds.
 #[must_use]
 pub fn ephemeral_test_io() -> bool {
@@ -58,11 +66,10 @@ pub fn ephemeral_test_io() -> bool {
     }
     #[cfg(test)]
     {
-        if FORCE_REAL_DURABILITY.with(std::cell::Cell::get) {
-            return false;
-        }
-        std::env::var_os("ENGRAM_TEST_REAL_DURABILITY").as_deref()
-            != Some(std::ffi::OsStr::new("1"))
+        ephemeral_test_io_with_env(
+            FORCE_REAL_DURABILITY.with(std::cell::Cell::get),
+            std::env::var_os("ENGRAM_TEST_REAL_DURABILITY").as_deref(),
+        )
     }
     #[cfg(all(not(test), debug_assertions))]
     {
@@ -107,9 +114,20 @@ mod tests {
 
     #[test]
     fn unit_tests_default_to_ephemeral_io_and_allow_real_durability_opt_in() {
-        assert!(ephemeral_test_io());
-        assert_eq!(sqlite_synchronous_normal(), "PRAGMA synchronous = OFF;");
-        assert_eq!(sqlite_synchronous_full(), "PRAGMA synchronous = OFF;");
+        assert!(ephemeral_test_io_with_env(false, None));
+        assert!(ephemeral_test_io_with_env(
+            false,
+            Some(std::ffi::OsStr::new("0"))
+        ));
+        assert!(!ephemeral_test_io_with_env(
+            false,
+            Some(std::ffi::OsStr::new("1"))
+        ));
+        assert!(!ephemeral_test_io_with_env(true, None));
+
+        let initial_ephemeral = ephemeral_test_io();
+        let initial_normal = sqlite_synchronous_normal();
+        let initial_full = sqlite_synchronous_full();
 
         with_real_durability(|| {
             assert!(!ephemeral_test_io());
@@ -117,6 +135,8 @@ mod tests {
             assert_eq!(sqlite_synchronous_full(), "PRAGMA synchronous = FULL;");
         });
 
-        assert!(ephemeral_test_io());
+        assert_eq!(ephemeral_test_io(), initial_ephemeral);
+        assert_eq!(sqlite_synchronous_normal(), initial_normal);
+        assert_eq!(sqlite_synchronous_full(), initial_full);
     }
 }

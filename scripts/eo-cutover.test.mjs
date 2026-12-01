@@ -51,7 +51,7 @@ async function fixture(t, count = 2) {
     return { binary, profile: "release", source_revision: "unavailable", build_fingerprint: digest(`build-${role}`), schema_reference: digest(`schema-${role}`) };
   }
   const old = await artifact("old"); const final = await artifact("final");
-  const plan = { format: "engram-cutover-plan-2", home, install_path: old.binary, old, final, projects };
+  const plan = { format: "engram-cutover-plan-2", home, install_path: old.binary, installed_build_fingerprint: old.build_fingerprint, old, final, projects };
   const events = []; const calls = [];
   const options = {
     workDirectory: path.join(root, "work"), emit: event => events.push(event), guard: async () => {},
@@ -152,7 +152,7 @@ test("final readiness failure rolls back; changed prepared bytes cannot be bless
     const invoke = f.options.invoke;
     f.options.invoke = async (binary, args) => {
       const result = await invoke(binary, args);
-      if (fault === "ready" && binary.includes(`${path.sep}rehearsal${path.sep}`)) return { code: 9, stdout: "private failure" };
+      if (fault === "ready" && binary.includes(`${path.sep}rehearsal${path.sep}`) && args.includes(f.managedHome)) return { code: 9, stdout: "private failure" };
       if (fault === "changed" && args[1] === "export" && binary.includes(`${path.sep}final${path.sep}`)) await fs.appendFile(args[args.indexOf("--database") + 1], "changed");
       return result;
     };
@@ -216,7 +216,7 @@ test("wrong selected project and source census refuse preparation", async t => {
       const invoke = f.options.invoke;
       f.options.invoke = async (binary, args) => {
         const result = await invoke(binary, args);
-        if (args.includes("readiness")) { const body = JSON.parse(result.stdout); body.project_id = "another"; result.stdout = JSON.stringify(body); }
+        if (args.includes("readiness") && binary.includes(`${path.sep}old${path.sep}`)) { const body = JSON.parse(result.stdout); body.project_id = "another"; result.stdout = JSON.stringify(body); }
         return result;
       };
     }
@@ -409,4 +409,47 @@ test("public PowerShell rollback restores complete packets while a sibling rehea
   assert.equal(rollback.code, 0, diagnostics.join(", ") || "rollback emitted no structured failure code and stage");
   assert.deepEqual(JSON.parse(rollback.text.trim()), { stage: "rollback", state: "rolled_back" });
   await f.unchanged();
+});
+
+test("preflight refuses unexpected installed binary identity before any export or import", async t => {
+  const f = await fixture(t);
+  const invoke = f.options.invoke;
+  f.options.invoke = async (binary, args) => {
+    const result = await invoke(binary, args);
+    if (args.includes("readiness") && binary.includes(`${path.sep}rehearsal${path.sep}`)) {
+      const body = JSON.parse(result.stdout);
+      body.build_fingerprint = digest("unexpected-installed-build");
+      result.stdout = JSON.stringify(body);
+    }
+    return result;
+  };
+  await assert.rejects(executePlan(f.plan, f.options), { code: "installed_identity_differs", stage: "preflight" });
+  assert.equal(f.calls.filter(args => args[1] === "export" || args[1] === "import").length, 0);
+  await f.unchanged();
+});
+
+test("v2 cutover refuses legacy v1 plans, legacy hash fields, missing installed identity, and v1 journals before side effects", async t => {
+  const f = await fixture(t);
+
+  const v1Plan = { ...structuredClone(f.plan), format: "engram-cutover-plan-1" };
+  await assert.rejects(executePlan(v1Plan, f.options), { code: "plan_version_unsupported", stage: "preflight" });
+  await assert.rejects(fs.stat(f.options.workDirectory), { code: "ENOENT" });
+
+  const legacyInstalledPlan = { ...structuredClone(f.plan), installed_sha256: digest("legacy") };
+  await assert.rejects(executePlan(legacyInstalledPlan, f.options), { code: "legacy_hash_field_refused", stage: "preflight" });
+  await assert.rejects(fs.stat(f.options.workDirectory), { code: "ENOENT" });
+
+  const legacyArtifactPlan = structuredClone(f.plan);
+  legacyArtifactPlan.old.sha256 = digest("legacy-old");
+  await assert.rejects(executePlan(legacyArtifactPlan, f.options), { code: "legacy_hash_field_refused", stage: "preflight" });
+  await assert.rejects(fs.stat(f.options.workDirectory), { code: "ENOENT" });
+
+  const missingInstalledPlan = structuredClone(f.plan);
+  delete missingInstalledPlan.installed_build_fingerprint;
+  await assert.rejects(executePlan(missingInstalledPlan, f.options), { code: "installed_identity_required", stage: "preflight" });
+  await assert.rejects(fs.stat(f.options.workDirectory), { code: "ENOENT" });
+
+  const v1JournalFile = path.join(f.root, "legacy-journal.json");
+  await fs.writeFile(v1JournalFile, JSON.stringify({ format: "engram-cutover-journal-1", file: v1JournalFile }));
+  await assert.rejects(recover(v1JournalFile, { guard: f.options.guard, rollback: true }), { code: "journal_version_unsupported", stage: "recovery" });
 });

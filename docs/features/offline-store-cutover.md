@@ -58,11 +58,12 @@ The plan has this shape; bracketed values are placeholders:
   "format": "engram-cutover-plan-2",
   "home": "C:/github/Personal/Engram/target/cutover/copied-home",
   "install_path": "C:/Users/grzeg/.cargo/bin/engram.exe",
+  "installed_build_fingerprint": "<installed build fingerprint>",
   "old": {
     "binary": "C:/github/Personal/Engram/target/cutover/old/engram.exe",
     "profile": "release",
     "build_fingerprint": "<build fingerprint>",
-    "source_revision": "unavailable",
+    "source_revision": "<source revision or unavailable>",
     "schema_reference": "<schema reference>"
   },
   "final": {
@@ -82,6 +83,15 @@ Include every store in the selected home, with a distinct public alias. The
 example's single project is illustrative; the actual manifest must pass an
 exact store census. `host_path_policy` must match each store. Project ids select
 the normal home-relative store directory; they never identify records.
+For `old.source_revision`, copy the exact value reported by the old artifact's
+`readiness --json` (older stamped builds report a 40-character commit; current
+un-stamped builds report `"unavailable"`). In live mode, preflight runs
+`readiness --json` with the currently installed binary against the first
+private captured copy and refuses if its `build_fingerprint` differs from
+`installed_build_fingerprint` (in rehearsal, it checks against
+`old.build_fingerprint`). Staged artifact copies preserve modification
+timestamps (`mtime`) so `executable_modified` and `build_fingerprint` stay
+consistent without hashing any binary on disk.
 
 The default short working directory is `target/e-<random>`. An explicit
 `-WorkDirectory` must be fresh and beneath this repository's `target/`. Long

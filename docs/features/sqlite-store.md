@@ -157,7 +157,8 @@ and writes retain normal locking and WAL behavior.
 
 The runtime [build diagnostics](cli-and-mcp.md#build-identity-and-doctor-refusals)
 hash the same normalized definitions as the admission reference and combine
-that digest with the package version and executable digest. They add no stored
+that digest with the package version and stat-only executable modification
+timestamp (`executable_modified`). They add no stored
 identity or second admission rule. Doctor refusals have machine-readable codes,
 including `projection_repair_required`, `different_build_schema`, and
 `corrupt_store`; see the [full code list](cli-and-mcp.md#build-identity-and-doctor-refusals).

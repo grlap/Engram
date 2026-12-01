@@ -71,6 +71,16 @@ async function fileStamp(file) {
   if (!stat.isFile()) fail("store_packet_not_file", "preflight");
   return `${stat.size}:${stat.mtimeNs}`;
 }
+async function copyBinaryPreservingMtime(from, to) {
+  const source = await fs.stat(from, { bigint: true });
+  if (!source.isFile()) fail("store_packet_not_file", "preflight");
+  await fs.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+  const copied = await fs.stat(to, { bigint: true });
+  if (copied.mtimeNs !== source.mtimeNs) {
+    const full = await fs.stat(from);
+    await fs.utimes(to, full.atime, full.mtime);
+  }
+}
 const validStamp = value => typeof value === "string" && /^[0-9]+:-?[0-9]+$/u.test(value);
 async function host(action, target) {
   if (process.platform !== "win32") fail("windows_required", "preflight");
@@ -117,6 +127,7 @@ function validatePlan(input) {
   validateArtifact(plan.final);
   plan.home = safePath(plan.home);
   plan.install_path = safePath(plan.install_path);
+  if (!/^[a-f0-9]{64}$/u.test(plan.installed_build_fingerprint)) fail("installed_identity_required", "preflight");
   const names = new Set();
   const ids = new Set();
   for (const project of plan.projects) {
@@ -262,6 +273,7 @@ async function recoverSteps(journalFile, options) {
   const emit = options.emit ?? (value => console.log(JSON.stringify(value)));
   let journal;
   try { journal = JSON.parse(await fs.readFile(safePath(journalFile), "utf8")); } catch { fail("journal_unreadable", "recovery"); }
+  if (journal?.format === "engram-cutover-journal-1") fail("journal_version_unsupported", "recovery");
   if (journal?.file !== path.resolve(journalFile)) fail("journal_path_invalid", "recovery");
   await validateRecovery(journal);
   await (options.guard ?? guard)(journal.scope, journal.scope === "rehearsal" ? journal.work : journal.home);
@@ -398,7 +410,7 @@ async function executePlanSteps(input, options) {
       await copyPacket(from, storePath(home, project), await snapshot(from));
     }
     await fs.mkdir(path.dirname(install), { recursive: true, mode: 0o700 });
-    await fs.copyFile(plan.old.binary, install, fs.constants.COPYFILE_EXCL);
+    await copyBinaryPreservingMtime(plan.old.binary, install);
   }
   await census(home, plan.projects);
   if (await exists(path.join(home, ".eo-cutover.lock"))) fail("maintenance_already_pending", "preflight");
@@ -408,7 +420,7 @@ async function executePlanSteps(input, options) {
     await fileStamp(artifact.binary);
     const binary = path.join(work, role, "engram.exe");
     await fs.mkdir(path.dirname(binary), { recursive: true, mode: 0o700 });
-    await fs.copyFile(artifact.binary, binary, fs.constants.COPYFILE_EXCL);
+    await copyBinaryPreservingMtime(artifact.binary, binary);
     binaries[role] = binary;
   }
   const finalStamp = await fileStamp(binaries.final);
@@ -430,6 +442,11 @@ async function executePlanSteps(input, options) {
     projects.push({ ...project, database, captured, prepared, marker, old });
   }
   const context = (project, selectedHome) => ["--home", selectedHome, "--project-file", project.marker, "--host-path-policy", project.host_path_policy];
+  const expectedInstalled = scope === "live" ? plan.installed_build_fingerprint : plan.old.build_fingerprint;
+  const installedReady = await cli(install, [...context(projects[0], capturedHome), "readiness", "--json"], "installed_preflight_readiness", projects[0].name, invoke);
+  if (!installedReady.ready || installedReady.build_fingerprint !== expectedInstalled || !selectedStore(installedReady, projects[0], projects[0].captured)) {
+    fail("installed_identity_differs", "preflight", projects[0].name);
+  }
   const exported = await Promise.allSettled(projects.map(async project => {
     const tick = performance.now();
     const ready = await cli(binaries.old, [...context(project, capturedHome), "readiness", "--json"], "old_readiness", project.name, invoke);
