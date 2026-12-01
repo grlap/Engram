@@ -59,6 +59,20 @@ A [read-only child](../../features/cli-and-mcp.md#read-only-mode) lists memories
 without a context generation when its route cannot record that generation;
 that read does not settle the standing recovery direction.
 
+### Keeping project memories tidy
+
+Memories hold lasting facts and notes that later sessions need, including notes
+that point to a rule's source. Queues, plans, status and other current state go
+on work items. Revise an existing entry instead of adding a dated copy.
+`forget` permanently retires the key: no read returns any of its revisions and
+the key cannot be reused, though the rows remain in the store. Before
+forgetting an entry, read its current text and move anything still in force —
+above all recorded user/developer words and their sources — to a live entry or
+a work item. Tidying does not walk old revisions or recover forgotten entries.
+A writable session fixes a stale entry it notices, a read-only session reports
+it to its parent, and a coordinator reviews the catalog periodically. This adds
+no gate and no size limit.
+
 ## Inspect and claim work
 
 Use [the agent words](../../features/cli-and-mcp.md#using-engram-as-an-agent)
@@ -77,9 +91,20 @@ is the form of CLI `ls --search --all`.
 `ls --blocked` excludes completed, cancelled and superseded work even with
 `--all`. Historical blockers remain visible in `show` and unfiltered
 `ls --all`; proposed work keeps its existing treatment.
-`next` with `peek: true` (`engram work next --peek`) reads orientation;
-ordinary `next` advances delivery and is a separate action.
-Inspect held and assigned work, then ready candidates with `show REF`.
+`next` with `peek: true` (`engram work next --peek`) reads orientation without changing focus or delivery state; ordinary `next` advances delivery and must not be used in a recovery hook. Inspect held and assigned work, then ready candidates with `show REF` and `show REF --notes --gates` (reading does not select focus for later writes; compact responses and note/history windows have a 12 KiB limit and provide continuation/detail commands for full text).
+
+Common CLI cycle (with confirmed home configured):
+
+```sh
+engram work next --peek
+engram work show REF --notes --gates
+engram work add "Title" --accept "Observable criterion"
+engram work claim REF
+engram work note REF "Finding or decision"
+engram work gate check-name --work-ref REF   # pass; add --failed "label" on failure
+engram work done REF "What was delivered"
+```
+
 `next` may also name stranded children beneath completed work this session
 participated in. Read each blocked reason and its remedy; detach is suggested
 only when admitted at that read. This advice changes neither focus nor claims.

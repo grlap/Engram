@@ -24,7 +24,7 @@ Repository validation accepts full gates from a second trusted Windows host
 or the Mac on an exact test ref under the same-tree and recorded-evidence
 requirements. Windows-only changes still require Windows coverage. Remote
 test execution does not transfer the canonical store or live execution
-authority. See the existing [landing rules](../AGENTS.md#authority-and-git).
+authority. See the existing [landing rules](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git).
 
 ## Source-tree capabilities
 

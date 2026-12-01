@@ -32,9 +32,10 @@ Fix the Engram work item whose ref is supplied in `$ARGUMENTS`.
 9. `engram work note` the validation evidence, then `engram work done` with
    what was delivered; it tells you if anything is still owed. Never commit,
    push, or sync without explicit authority: Greg's word or, for commit,
-   push and install only, the standing approval in AGENTS.md "Authority and
-   Git", or, for a candidate commit only, its candidate-commits bullet, or,
-   for a test ref only, its test-ref bullets, or, for the data branch only,
-   its task-sync data-branch bullet.
+   push and install only, the standing approval in
+   [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git),
+   or, for a candidate commit only, its candidate-commits bullet, or, for a
+   test ref or the data branch only,
+   [remote test refs and data sync](../../.agents/skills/engram-integration/references/test-refs.md).
 
 If `$ARGUMENTS` is omitted, run `engram work next` and ask which bug to take.

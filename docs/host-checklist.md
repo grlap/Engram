@@ -47,11 +47,11 @@ selected store, including long-lived MCP children, host control processes,
 agents and CLI activity; then restart every consumer against the selected
 store with the new executable after verification. Installation does not
 restart those processes. For this repository, consult
-[Authority and Git](../AGENTS.md#authority-and-git) for installation and
+[Authority and Git](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) for installation and
 restart authority. When a TermAl restart is needed for running sessions to use
 a landed fix, the Engram and TermAl coordinators agree on a moment when running
 work can resume. The TermAl coordinator sends Greg 'restart now' through
-Engram::Advisor, with the build hash and reason. Agents keep working while that
+the designated Assistant (human relay), with the build hash and reason. Agents keep working while that
 restart is pending: do not hold a landing window, stop consumers or pause
 proactively. The interruption happens when Greg performs the restart; recover
 mailboxes, gates and reviews afterward, and recover or rerun work the restart
@@ -367,7 +367,7 @@ revision and worktree, unresolved dependencies, next action and exact evidence
 locators in its durable work notes. Distinguish planned future work from
 results and notifications still owed. Completion does not cancel a delivery
 duty. Follow the existing [claim and handoff rules](features/local-work-system.md#work-claims)
-and the project's [review boundaries](../AGENTS.md#review-cadence).
+and the project's [review boundaries](../.agents/skills/engram-integration/references/gates-and-review.md#review-cadence).
 
 Resolve active claims, gates, reviews, evaluation attempts and notifications,
 or explicitly hand them off through a supported route. For each outstanding

@@ -874,7 +874,7 @@ no extra completion barrier, no children, no obligation, no waiver. Before
 completion the entry rides the ordinary evidence, contribution, and seal
 binding; afterward it rides the evidence feeds after the frozen seal cut and
 does not modify contributions or completion semantics. The workflow rule
-stays in [Required Quality Gates](../../AGENTS.md#required-quality-gates):
+stays in [Required Quality Gates](../../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates):
 classify every failure and record a small in-scope correction's diagnosis,
 fix and verification on the held item. A required child is for separate
 ownership, independently scoped work or a real dependency; pre-existing

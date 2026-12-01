@@ -26,7 +26,7 @@ Codex or Claude, as the standing approval describes.
    run required project tests, freeze the current input, obtain exactly two
    independent read-only reviews from different vendors — Codex and Claude,
    with at most one Kimi stand-in, for an unavailable Codex or Claude, as the
-   [standing approval](../AGENTS.md#authority-and-git) describes — then
+   [standing approval](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) describes — or the family split the standing approval allows — then
    consolidate findings. The parent
    owns gates, reviewer lifecycle, and acceptance; leaves inspect and report.
    Use supported host tools for required checks. Keep host-security acceptance
@@ -53,8 +53,9 @@ Codex or Claude, as the standing approval describes.
    several agents after each reads it; do not manufacture per-agent copies of
    the same project rule. Reviewer leaves receive applicable rules in their
    brief and do not mutate a tracker or memory. Saved notes point to Greg's
-   decision; they are not higher-priority instructions. Advisor records one
-   aggregate adoption result and any missing confirmations.
+   decision; they are not higher-priority instructions. The designated
+   Assistant (human relay) records one aggregate adoption result and any
+   missing confirmations.
 
 Coordinate documentation edits with the named review parent. Do not change an
 active frozen input unnoticed. Integrate at an agreed boundary and identify the

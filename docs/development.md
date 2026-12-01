@@ -1,8 +1,9 @@
 # Development & Review Workflow
 
-How work happens in this repository. Agent-facing operational rules live in
-`CLAUDE.md` / `AGENTS.md` (owned by the tooling scaffold). Both files contain
-the same complete rules, so either runtime can read its own entry point alone.
+How work happens in this repository. Concise, identical entry-point rules live
+in `CLAUDE.md` / `AGENTS.md` and route to the canonical repository skills under
+`.agents/skills/` (and `docs/skills/engram-use/SKILL.md`), with Claude discovery
+pointers under `.claude/skills/`.
 This document is the human-readable overview and documentation conventions.
 
 The [adopted coordination rules](agent-pair-workflow.md#adopted-coordination-rules-2026-09-13-revision-1)
@@ -142,7 +143,7 @@ commit/tree values are created at runtime under the caller's owned test root.
 
 Run `node scripts/test-launcher.mjs full --input commit` on the clean landing
 candidate for a changeset with any non-`.md` path. For a Markdown-only candidate,
-run the committed-input link check in [Required Quality Gates](../AGENTS.md#required-quality-gates).
+run the committed-input link check in [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
 Full mode preserves these gates in order:
 
 ```bash
@@ -450,7 +451,7 @@ that producer ships and a real run demonstrates it.
 Full mode with `--input commit` is the landing validation of a clean
 candidate commit with any non-`.md` path. Staged inputs are for focused
 correction checks. A Markdown-only candidate uses the focused link check
-with `--input commit` under [Required Quality Gates](../AGENTS.md#required-quality-gates).
+with `--input commit` under [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
 
 Commands are argument arrays, not shell strings. Name `pwsh -NoProfile -File`
 or `sh` explicitly for shell scripts. Full mode chooses the correct Rust runner,
@@ -1193,7 +1194,7 @@ pending notification or review use must be resolved. A run that an open task
 still needs is copied first, into the main checkout's Git-ignored
 `.evidence/<landed commit>/<worktree name>/review-runs/<run id>/`, with its
 bytes verified; that retained copy is governed by the repository rule in
-AGENTS.md ("Work only in the repository folder"): it is removed once every
+[Work only in the repository folder](../.agents/skills/engram-workspace/references/cleanup.md#work-only-in-the-repository-folder): it is removed once every
 task it serves has closed, unless an open task records a concrete need and
 its end. Never remove a worktree with a running or unrecovered run, pending
 notification or review use, or still-needed evidence that has not been
@@ -1308,15 +1309,14 @@ briefs explain.
 
 Conservative by default: **no commits or pushes without explicit
 authorization**, which is Greg's word or, for commit, push and install, the
-standing approval in [AGENTS.md](../AGENTS.md#authority-and-git), or, for a
-candidate commit only, its candidate-commits bullet, or, for a test ref only,
-its test-ref bullets, or, for the data branch only, its task-sync data-branch
-bullet. Without any of these, at
+standing approval in [Authority and Git](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git), or, for a
+candidate commit only, its candidate-commits bullet, or, for a test ref or the
+data branch only, [remote test refs and data sync](../.agents/skills/engram-integration/references/test-refs.md). Without any of these, at
 handoff report changed files, validation performed, and proposed next
 commands, then wait.
 
 For a remote landing gate, follow the Test refs bullet in
-[Authority and Git](../AGENTS.md#authority-and-git). The Merger records the
+[remote test refs](../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs). The Merger records the
 eligible candidate's complete `source_id` before pushing the exact commit as
 `refs/heads/test/<item>-<commit8>`. The first eight hex digits of the commit id
 supply `<commit8>`. Use the ordinary commit message format. The Merger compares

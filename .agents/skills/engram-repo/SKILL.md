@@ -26,8 +26,8 @@ docs, and commands.
 - Read `docs/features/security-and-trust.md` for identity assurance, redaction, secrets, and
   irreversible publication constraints.
 
-If a referenced document does not exist yet, use `AGENTS.md` as the active
-contract and keep the change narrow.
+If a referenced document does not exist yet, use `AGENTS.md` and the repository
+skills as the active contract and keep the change narrow.
 
 ## Hard Invariants
 
@@ -84,7 +84,8 @@ contract and keep the change narrow.
   to the same frozen report; revision creates a superseding report and intent.
 - No adapter receipt means the task is not published.
 - Host-provided actor/authority text is asserted context unless a stronger
-  assurance mechanism actually verified it.
+  assurance mechanism actually verified it. Never claim stronger assurance than
+  recorded.
 - Do not persist secrets. The V1 redactor may be a visibly labeled no-op, but
   no code or documentation may imply that provides compliance assurance.
 
@@ -116,16 +117,24 @@ contract and keep the change narrow.
   `evaluate`, the service's separate evaluation entry; public re-exports
   preserve `crate::verbs` paths, and every receipt gains `reminders` and
   `next` from fixed tables.
+- `task_sync_settings` is a separate MCP configuration tool outside the
+  fourteen work words and `search`; it shares its host-local opt-in operation
+  with `engram task-sync status|enable|disable`.
 - CLI/MCP front doors translate requests; they do not redefine domain rules.
 
 Keep proprietary tracker types, authentication schemes, and organization
 policy outside the core. Extend ports using neutral request/response records.
 
+## Pre-Release Discipline and Documentation
+
+- The source-tree capability inventory is [docs/shipped.md](../../../docs/shipped.md); keep shipped facts separate from roadmap and target prose. Architecture and behavior live under `docs/`; feature briefs live under `docs/features/` and should be cross-linked when they overlap.
+- Completion under an evaluated acceptance policy follows [acceptance evaluation](../../../docs/features/acceptance-evaluation.md): the host evaluates, the core enforces, and Engram never calls a model.
+- Before release, do not add compatibility shims, indefinite support for arbitrary old versions, or guessed/unsupported migration chains. A store moves to a new format one way: `migration export` writes every row as plain JSON, and `migration import` creates a new store in the current format from that file. Ids travel unchanged, unknown tables/columns are refused by name, and format-conversion code is removed once every live store has been converted; see [full store migration](../../../docs/features/full-store-migration.md). Ordinary store opening remains strict and never migrates implicitly. Every schema marker stays 1 until release; change schemas in place, guarded by the generic different-build refusal. The only stability contracts are live external consumers (today: TermAl's host protocol). Ceremony is the enemy; speed of change is the point.
+
 ## Using Engram as an agent
 
 [Engram usage skill](../../../docs/skills/engram-use/SKILL.md) covers using
-Engram in a project. The repository's startup recovery instructions remain
-in [AGENTS.md](../../../AGENTS.md#start-and-resume) and the identical CLAUDE.md.
+Engram in a project, startup recovery, memories, and task sync.
 For the words' arguments and receipts, use the
 [CLI/MCP contract](../../../docs/features/cli-and-mcp.md#using-engram-as-an-agent).
 
@@ -134,7 +143,7 @@ For the words' arguments and receipts, use the
 Record changed duties, waits, decisions, and the next permitted action with
 `engram work note REF --status TEXT` (MCP `status: true`), not only in a
 conversation summary; checkpoint each real duty/wait/next-step change before
-going quiet. Confirm the access route in [AGENTS.md](../../../AGENTS.md#work-tracking) before recovery. After
+going quiet. Confirm the access route in [engram-use](../../../docs/skills/engram-use/SKILL.md#operator-onboarding) before recovery. After
 compaction or session replacement, explicitly read `next --peek`
 before acting and follow any clipped status's full-note locator.
 A coordinator without code work keeps one assigned or held coordination
@@ -174,7 +183,7 @@ its Git admin directory, and its own `target/tmp` scratch is Git-ignored; `git w
 remove` deletes all of them, ignored files included, even without `--force`.
 Evidence that must outlive the worktree is retained in the main checkout's
 Git-ignored `.evidence/<full landed commit>/<worktree name>/`, the directory
-the repository rule in "Work only in the repository folder" names: launcher
+named in [Work only in the repository folder](../engram-workspace/references/cleanup.md#work-only-in-the-repository-folder): launcher
 runs under `review-runs/<run id>/`, scratch under `target-tmp/`, and any other
 cited path under its worktree-relative path, each copied with its relative
 structure and the protocol, harness, seed and configuration files it needs,
@@ -230,7 +239,7 @@ three preconditions. Later, as the repository rule says, the closer of the
 last task an archived file serves or the coordinator's regular sweep is
 accountable for its removal after the path check and for recording what was
 removed; Codex executes any directory or worktree removal under
-[Cleanup deletions](../../../AGENTS.md#cleanup-deletions). An owner who can
+[Cleanup deletions](../engram-workspace/references/cleanup.md#cleanup-deletions). An owner who can
 safely arrange its own cleanup does not wait for the sweep. A worktree that
 predates this rule is removed
 only after a full sweep of open items' notes and gate references (`ls` over
@@ -241,7 +250,7 @@ removes the worktree nor tries to unlink the link, because a recursive
 removal can follow the link into its target; the lander reports it to the
 coordinator, who decides with the owner. After these checks, Codex removes the
 clean worktree using `git worktree remove` without `--force`; the lander records
-the result. Follow [Cleanup deletions](../../../AGENTS.md#cleanup-deletions)
+the result. Follow [Cleanup deletions](../engram-workspace/references/cleanup.md#cleanup-deletions)
 for executor, non-forced forms and stop conditions.
 
 Before repeating an uncertain mutation, follow the
@@ -279,7 +288,7 @@ Delegation children run checks in the foreground, since the host refuses their
 run waits. Standalone foreground execution remains available.
 
 Reviews cite the parent's complete `source_id` for their diff scope. For a
-remote landing gate, follow the Test refs bullet in AGENTS.md. The Merger
+remote landing gate, follow [remote test refs](../engram-integration/references/test-refs.md#test-refs-for-remote-runs). The Merger
 records the candidate's complete `source_id` before pushing
 `refs/heads/test/<item>-<commit8>`. The first eight hex digits of the commit
 id supply `<commit8>`. The Merger compares the runner's admitted, before and
@@ -344,10 +353,11 @@ delivered outcome and complete owned implementation items when their obligations
 are satisfied. Pause only for a real blocker, disputed acceptance, or a decision
 outside the agreed scope or authority; reviewer leaves remain read-only.
 Do not commit, push, or sync remotes without explicit authority: Greg's word
-or, for commit, push and install only, the standing approval in AGENTS.md
-"Authority and Git", or, for a candidate commit only, its candidate-commits
-bullet, or, for a test ref only, its test-ref bullets, or, for the data branch
-only, its task-sync data-branch bullet.
+or, for commit, push and install only, the standing approval in
+[landing authority](../engram-integration/references/landing-authority.md#authority-and-git),
+or, for a candidate commit only, its candidate-commits bullet, or, for a test
+ref or the `engram-data` branch only,
+[remote test refs and data sync](../engram-integration/references/test-refs.md).
 
 When `done` records a landing, copy each value from a command's output; never
 type it: the landed commit from `git rev-parse HEAD` run after the push, never

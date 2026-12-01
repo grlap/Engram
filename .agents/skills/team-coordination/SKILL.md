@@ -12,8 +12,9 @@ communication, and task-state routes those instructions identify.
 Acts reserved to the user wait for the user's word; explicit user pauses, build and capacity limits, install and restart rules, and landing gates stay in force.
 
 Treat a coordinator as a scheduler and recovery owner. It must not become a
-serial approval point. Coordinate landing windows with the integration owner.
-Approval stays with the role named by the repository.
+serial approval point. The integration owner coordinates landing; approval
+stays with the role named by the repository. Run independent tests and
+reviews concurrently on DL560 and Windows B without a host-wide slot or GO.
 
 ## Keep work moving
 
@@ -34,11 +35,10 @@ focused on work that changed or is pending.
 ## Schedule shared capacity
 
 Dispatch independent work in separate workspaces when the project permits it.
-Coordinate overlapping paths with the owners. Run independent tests on DL560
-and Windows B concurrently without a host-wide queue, launch grant, or slot
-handoff. Apply the project's resource limits and respond to actual contention.
-Keep preparation separate from the input undergoing validation. Reviewers
-inspect the frozen input in read-only mode.
+Coordinate overlapping paths with their owners. On DL560 and Windows B, run
+independent jobs without a shared runner queue; account for actual contention.
+Once the review input is frozen, the author starts the required read-only
+reviewers directly.
 
 Use the project's supported runner and handoff channel for cross-host work.
 Give the runner the exact input and check scope. Follow each repository's

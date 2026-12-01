@@ -119,59 +119,9 @@ The multi-line command examples use POSIX shell syntax. In PowerShell, put
 each command on one line without the trailing backslash. See the
 [CLI and MCP guide](docs/features/cli-and-mcp.md) for more configuration options.
 
-## Basic workflow
+## Agent workflow
 
-Create a task:
-
-```sh
-engram work add "Fix configuration loading" \
-  --accept "Invalid configuration returns a clear error"
-```
-
-Use the task reference returned by `add` in place of `REF` below:
-
-```sh
-engram work claim REF
-engram work note REF "The parser accepts an empty configuration."
-```
-
-Do the work and run your checks. Then record their result and complete
-the task:
-
-```sh
-engram work gate parser-tests --work-ref REF
-engram work done REF "Added validation and regression tests."
-```
-
-`gate` records a result; it does not run the test. Use `--failed "failure"`
-to record a failed check. Do not record a pass before running it.
-
-If work is still required, `done` refuses completion and explains what is
-missing. Responses include reminders and suggested next commands.
-
-### Resume and inspect
-
-```sh
-engram work next --peek
-engram work show REF
-engram work show REF --notes --gates
-```
-
-`next --peek` reads the current work summary without changing focus or
-delivery state. Use it after context compaction or when you only want to
-look. It requires an initialized store. Repeated calls show a bounded preview;
-they do not move through older pages.
-
-Ordinary `next` advances delivery. Do not use it in a recovery hook: it can
-stage a page that a later call acknowledges even if the agent never saw it.
-
-`show REF` does not select a target for later writes. Use explicit task
-references when recording or changing work.
-
-Compact responses and note/history windows have a 12 KiB limit. They report
-omitted content. Note/history pages provide commands to read more. Follow
-a note's detail command when its full text is needed, especially for approval
-or stop instructions.
+For day-to-day agent usage — creating, claiming, noting, gating, and completing tasks, plus startup/compaction recovery (`next --peek`) and inspecting bounded note/history windows — use the [engram-use skill](docs/skills/engram-use/SKILL.md).
 
 ### Hand work to another session
 
@@ -361,7 +311,7 @@ What is delivered:
   credit gets a named reason. A focused
   or full run can verify a criterion; only a full run counts as a landing
   gate. Whether a change may land is the repository's own rule, such as this
-  one's [Authority and Git](AGENTS.md#authority-and-git).
+  one's [Authority and Git](.agents/skills/engram-integration/references/landing-authority.md#authority-and-git).
 - **Source identity.** Evidence is tied to a complete `source_id`: the root
   commit and tree, one digest of the staged, unstaged and untracked Git
   changes, and the pins and checkout commits of dirty or off-pin submodules.

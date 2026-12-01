@@ -335,7 +335,7 @@ different state is also fresh — nothing else. The gate payload is a structural
 field on `WorkEvidence`, not a
 classification inferred from generic evidence prose. It adds no canonical kind,
 no obligation, no completion barrier, and no waiver. Before completion,
-[Required Quality Gates](../AGENTS.md#required-quality-gates) governs failure
+[Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates) governs failure
 classification: small in-scope corrections stay on the held item with diagnosis,
 fix and verification; required children are for separate ownership,
 independently scoped work or real dependencies. Pre-existing defects outside

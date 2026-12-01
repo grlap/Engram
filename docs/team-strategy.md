@@ -10,7 +10,7 @@ restates this strategy, the wording here governs Engram roots.
 
 1. **Roots:** one independent ready package per coding root, with its own claim,
    worktree, evidence and landing under its project's rule. Engram implementers
-   land under the [Authority and Git](../AGENTS.md#authority-and-git) rules;
+   land under the [Authority and Git](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) rules;
    TermAl producers hand off to the integration owner. The latest Codex Sol
    model advertised by the target host's actual catalog is the coordinators'
    default for new coding roots, with exceptions recorded. Do not pin a retired

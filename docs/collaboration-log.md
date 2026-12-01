@@ -80,8 +80,8 @@ avoidable coordination and pressure to ask Greg again. The source of the
 decision and its scope needed
 to travel together; preserving a rule-shaped summary was not enough.
 Sources: Greg's confirmation is recorded in
-[Authority and Git](../AGENTS.md#authority-and-git) and its identical
-[CLAUDE.md section](../CLAUDE.md#authority-and-git); the practical friction was
+[Authority and Git](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) (referenced by
+[AGENTS.md](../AGENTS.md) and [CLAUDE.md](../CLAUDE.md)); the practical friction was
 reported in Termal::Opus2 and Termal::Fable2's handover exchanges on 2026-09-27.
 
 **Successful parts did not yet make a successful whole.** Rehearsals, installed

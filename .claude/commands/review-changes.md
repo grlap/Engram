@@ -18,10 +18,10 @@ runner as described below; it does not become a reviewer or validation owner.
 
 **Never commit, push, rebase, or sync remotes without explicit user
 authority.** That is Greg's word or, for commit, push and install only, the
-standing approval in AGENTS.md "Authority and Git", or, for a candidate
-commit only, its candidate-commits bullet, or, for a test ref only, its
-test-ref bullets, or, for the data branch only, its task-sync data-branch
-bullet.
+standing approval in [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git),
+or, for a candidate commit only, its candidate-commits bullet, or, for a test
+ref or the data branch only,
+[remote test refs and data sync](../../.agents/skills/engram-integration/references/test-refs.md).
 
 This workflow requires TermAl MCP delegation tools. Obtain the review pair —
 at most two reviews that count, from different vendors: spawn one Codex and
@@ -283,8 +283,8 @@ At the start and end, use read-only Git checks that HEAD equals that commit
 and the checkout is clean. The parent checks the round against the
 launcher's admitted, before and after values for the same input.
 
-A candidate commit follows the Candidate commits bullet in AGENTS.md, a
-remote final gate follows its Test refs bullet, and review reuse after a
+A candidate commit follows the Candidate commits bullet in [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git), a
+remote final gate follows [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review reuse after a
 carry follows section 6a. A known intervening edit invalidates the affected
 result. Where correctness depends on a property Git normalizes, check that
 property directly and record what the check covers.
@@ -345,7 +345,7 @@ until TermAl resumes the parent with the pair's fan-in prompt.
 
 When the pair returns, verify both reviews. Resolve findings under
 section 7. A clean, verified review round satisfies the review
-condition for a remote test-ref push under the Test refs bullet in AGENTS.md.
+condition for a remote test-ref push under [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs).
 For that path the full gate runs after the push. Landing still requires the
 applicable gate to pass on the same candidate commit with matching complete
 admitted, before and after `source_id` values. For a Markdown-only candidate
@@ -400,8 +400,8 @@ the pair, and consolidate its findings with the pair's.
 Deduplicate overlapping findings and tracker suggestions.
 
 When the reviewed change touches authority text — the text whose change
-conditions (a), (b) and (c) of the Authority and Git section of AGENTS.md and
-CLAUDE.md cover — the parent sends the final frozen change against its recorded
+conditions (a), (b) and (c) of [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) (referenced by AGENTS.md and
+CLAUDE.md) cover — the parent sends the final frozen change against its recorded
 base, the recorded complete `source_id` and the review and launcher results,
 and the list of recorded messages that word each changed
 passage of authority text to the auditing coordinator by TermAl mailbox. The
@@ -429,7 +429,7 @@ commit's authority diff against that same base with the retained input,
 including placement and surrounding context, using only the audit's
 documented whitespace normalization. Passage lists alone do not establish
 identity. Record the landed commit and comparison result on the item; report
-a mismatch through the Advisor to Greg and track its correction, without
+a mismatch through the designated Assistant (human relay) to Greg and track its correction, without
 recording a successful identity check.
 
 The fallback establishes identity only after landing. The wording audit and
