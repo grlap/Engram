@@ -290,6 +290,7 @@ pub(super) fn validate_version(
 
 pub(super) fn verify_heads(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     records: &Records,
     checked: &mut usize,
     failures: &mut Vec<String>,
@@ -368,9 +369,16 @@ pub(super) fn verify_heads(
             failures.push(format!("imported head {work}: {error}"));
         }
     }
-    let mut origins = connection.prepare("SELECT object_id FROM objects WHERE object_kind=?1")?;
-    for row in origins.query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))? {
-        let raw = row?;
+    let origin_ids: Vec<String> = if let Some(inventory) = inventory {
+        inventory.ids_by_kind(ORIGIN_KIND).to_vec()
+    } else {
+        let mut origins =
+            connection.prepare("SELECT object_id FROM objects WHERE object_kind=?1")?;
+        origins
+            .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for raw in origin_ids {
         *checked += 1;
         let check = || {
             let id = ObjectId::from_stored(raw.clone())

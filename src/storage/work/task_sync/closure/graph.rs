@@ -386,15 +386,14 @@ fn record_delta_on(
     )
 }
 
-fn expected(connection: &Connection) -> Result<View, StoreError> {
+fn expected(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<View, StoreError> {
     let mut view = View::default();
-    let mut statement = connection.prepare(
-        "SELECT object_id,canonical_json FROM objects WHERE object_kind=?1 ORDER BY object_id",
-    )?;
-    let mut rows = statement.query([ORIGIN_KIND])?;
-    while let Some(row) = rows.next()? {
-        let id = parse_id(row.get(0)?)?;
-        let original: ImportOrigin = CanonicalObject::stored(&id, row.get(1)?)?.decode()?;
+    let mut process_origin = |raw_id: String, bytes: Vec<u8>| -> Result<(), StoreError> {
+        let id = parse_id(raw_id)?;
+        let original: ImportOrigin = CanonicalObject::stored(&id, bytes)?.decode()?;
         let root = origin::validate_record(connection, &original)?;
         let node = node(
             "origin",
@@ -412,6 +411,26 @@ fn expected(connection: &Connection) -> Result<View, StoreError> {
         }
         view.edges
             .insert(key, edges("origin", &original.project_id.0, &original.task));
+        Ok(())
+    };
+    if let Some(inventory) = inventory {
+        let ids = inventory.ids_by_kind(ORIGIN_KIND);
+        if !ids.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+            for raw_id in ids {
+                let bytes: Vec<u8> = lookup.query_row([raw_id.as_str()], |row| row.get(0))?;
+                process_origin(raw_id.clone(), bytes)?;
+            }
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT object_id,canonical_json FROM objects WHERE object_kind=?1 ORDER BY object_id",
+        )?;
+        let mut rows = statement.query([ORIGIN_KIND])?;
+        while let Some(row) = rows.next()? {
+            process_origin(row.get(0)?, row.get(1)?)?;
+        }
     }
     let mut statement = connection.prepare(
         "SELECT object.object_id,object.canonical_json
@@ -490,7 +509,7 @@ fn invalid(message: &str) -> StoreError {
 pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
-    let view = match expected(connection) {
+    let view = match expected(connection, None) {
         Ok(view) => view,
         Err(StoreError::Sqlite(error)) => return Err(error.into()),
         Err(error) => {
@@ -520,10 +539,11 @@ pub(in crate::storage::work) fn rebuild(
 
 pub(in crate::storage::work) fn verify(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid_rows: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let view = match expected(connection) {
+    let view = match expected(connection, inventory) {
         Ok(view) => view,
         Err(StoreError::Sqlite(error)) => return Err(error.into()),
         Err(error) => {

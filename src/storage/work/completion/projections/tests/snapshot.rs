@@ -184,3 +184,93 @@ fn integrity_entry_points_begin_before_the_first_read_and_reuse_savepoints() {
         }
     }
 }
+
+#[test]
+fn verify_all_inventory_matches_unindexed_work_projection_checks_on_tampered_records() {
+    let mut store = SqliteStore::open_in_memory().expect("open in-memory store");
+    let work = store
+        .create_work(
+            &root_request("doctor-parity", "root", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("create root work");
+    let held = claim(&mut store, &work, "holder", "claim", 1, 3600);
+    let proof = evidence(&mut store, &work, &held, "holder", "evidence", 2);
+    checkpoint(
+        &mut store,
+        &work,
+        &held,
+        "holder",
+        "checkpoint",
+        3,
+        std::slice::from_ref(&proof),
+    );
+    let request = completion_request(&work, &held, "holder", &proof, "complete", 4);
+    store
+        .complete_work(&request, &DevelopmentNoopRedactor)
+        .expect("complete root work");
+
+    let healthy_all = store.verify_all().expect("healthy verify_all");
+    let healthy_work = store
+        .verify_work_projections()
+        .expect("healthy verify_work_projections");
+    assert!(healthy_all.is_healthy());
+    assert_eq!(healthy_work.1, Vec::<String>::new());
+    assert_eq!(healthy_all.checked_work_records, healthy_work.0);
+
+    // Tamper cross-feed order by swapping positions on root_work feed vs project feed.
+    let feed_rows: Vec<(i64, String)> = store
+        .connection
+        .prepare(
+            "SELECT position, object_id FROM work_feed_entries
+             WHERE feed_kind = 'root_work' AND feed_id = ?1
+             ORDER BY position",
+        )
+        .expect("prepare root_work entries")
+        .query_map([work.work_id.0.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("query root_work entries")
+        .collect::<rusqlite::Result<_>>()
+        .expect("collect root_work entries");
+    assert!(feed_rows.len() >= 2);
+    let (pos0, pos1) = (feed_rows[0].0, feed_rows[1].0);
+    let temp_pos = feed_rows.iter().map(|(p, _)| *p).max().unwrap_or(0) + 100;
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_entries SET position = ?1 WHERE feed_kind = 'root_work' AND feed_id = ?2 AND position = ?3",
+            params![temp_pos, work.work_id.0.to_string(), pos0],
+        )
+        .expect("park position 0");
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_entries SET position = ?1 WHERE feed_kind = 'root_work' AND feed_id = ?2 AND position = ?3",
+            params![pos0, work.work_id.0.to_string(), pos1],
+        )
+        .expect("move position 1 to 0");
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_entries SET position = ?1 WHERE feed_kind = 'root_work' AND feed_id = ?2 AND position = ?3",
+            params![pos1, work.work_id.0.to_string(), temp_pos],
+        )
+        .expect("move parked position 0 to 1");
+
+    let mut tampered_all = store
+        .verify_all()
+        .expect("tampered verify_all")
+        .invalid_work_records;
+    let mut tampered_work = store
+        .verify_work_projections()
+        .expect("tampered verify_work_projections")
+        .1;
+    tampered_all.sort();
+    tampered_work.sort();
+    assert!(
+        !tampered_all.is_empty(),
+        "verify_all must report swapped cross-feed order"
+    );
+    assert_eq!(tampered_all, tampered_work);
+}

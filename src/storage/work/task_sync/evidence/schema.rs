@@ -85,7 +85,62 @@ pub(super) fn append_on(
     Ok(())
 }
 
-fn admissions(connection: &Connection) -> Result<Vec<(ObjectId, Admission)>> {
+fn admissions(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<Vec<(ObjectId, Admission)>> {
+    if let Some(inventory) = inventory {
+        use crate::storage::doctor::json_wire;
+
+        let ids = inventory.ids_by_kind(ADMISSION_KIND);
+        let mut result: Vec<(ObjectId, Admission)> = Vec::with_capacity(ids.len());
+        let mut faithful = true;
+        if !ids.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+            for id in ids {
+                let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+                if !json_wire::depth_within_sqlite_limit(&bytes)
+                    || json_wire::has_ambiguous_json_escape_or_nul(&bytes)
+                {
+                    faithful = false;
+                    break;
+                }
+                let (Ok(obj_id), Ok(admission)) = (
+                    stored_id(id.clone()),
+                    serde_json::from_slice::<Admission>(&bytes),
+                ) else {
+                    faithful = false;
+                    break;
+                };
+                if !json_wire::raw_decoded_string_equals(
+                    &bytes,
+                    &["project_id"],
+                    &admission.project_id.0,
+                ) || !json_wire::raw_i64_equals(&bytes, &["position"], admission.position)
+                {
+                    faithful = false;
+                    break;
+                }
+                result.push((obj_id, admission));
+            }
+        }
+        if faithful {
+            result.sort_by(|(_, a), (_, b)| {
+                a.project_id
+                    .0
+                    .cmp(&b.project_id.0)
+                    .then_with(|| a.position.cmp(&b.position))
+            });
+            let has_tied_keys = result.windows(2).any(|pair| {
+                pair[0].1.project_id.0 == pair[1].1.project_id.0
+                    && pair[0].1.position == pair[1].1.position
+            });
+            if !has_tied_keys {
+                return Ok(result);
+            }
+        }
+    }
     let mut statement = connection.prepare("SELECT object_id,canonical_json FROM objects WHERE object_kind=?1 ORDER BY json_extract(canonical_json,'$.project_id'),json_extract(canonical_json,'$.position')")?;
     let mut result = Vec::new();
     for row in statement.query_map([ADMISSION_KIND], |row| {
@@ -112,7 +167,7 @@ fn rebuild_on(connection: &Connection) -> Result<()> {
         DELETE FROM work_task_sync_evidence_packs;",
     )?;
     let mut positions = std::collections::BTreeMap::new();
-    let admissions = admissions(connection)?;
+    let admissions = admissions(connection, None)?;
     for (id, admission) in &admissions {
         let next = positions
             .entry(admission.project_id.0.clone())
@@ -146,10 +201,11 @@ fn rebuild_on(connection: &Connection) -> Result<()> {
 /// Exhaustive verification belongs to doctor, never a hot delta or replay.
 pub(in crate::storage) fn verify(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     findings: &mut Vec<String>,
 ) -> std::result::Result<(), StoreError> {
-    if let Err(error) = verify_on(connection, checked) {
+    if let Err(error) = verify_on(connection, inventory, checked) {
         match error {
             PersistenceError::Storage(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
                 findings.push("task_sync_evidence:required projection row is missing".into());
@@ -161,10 +217,54 @@ pub(in crate::storage) fn verify(
     Ok(())
 }
 
-fn verify_on(connection: &Connection, checked: &mut usize) -> Result<()> {
+fn native_imported_ids_on(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<std::collections::HashSet<String>> {
+    let fallback_imported;
+    let imported = if let Some(inventory) = inventory {
+        &inventory.imported_evidence_ids
+    } else {
+        let mut stmt =
+            connection.prepare("SELECT object_id FROM work_task_sync_evidence_imported")?;
+        let mut rows = stmt.query([])?;
+        let mut set = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)?
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                set.insert(text.to_owned());
+            }
+        }
+        fallback_imported = set;
+        &fallback_imported
+    };
+    let mut native_imported = std::collections::HashSet::new();
+    if imported.is_empty() {
+        return Ok(native_imported);
+    }
+    let mut statement = connection.prepare("SELECT object_id FROM work_feed_entries")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)?
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && imported.contains(text)
+        {
+            native_imported.insert(text.to_owned());
+        }
+    }
+    Ok(native_imported)
+}
+
+fn verify_on(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    checked: &mut usize,
+) -> Result<()> {
     let (mut packs, mut members, mut imported) = (0_i64, 0_i64, 0_i64);
     let mut positions = std::collections::BTreeMap::new();
-    for (id, admission) in admissions(connection)? {
+    let mut native_imported: Option<std::collections::HashSet<String>> = None;
+    for (id, admission) in admissions(connection, inventory)? {
         *checked += 1;
         let next = positions
             .entry(admission.project_id.0.clone())
@@ -205,14 +305,14 @@ fn verify_on(connection: &Connection, checked: &mut usize) -> Result<()> {
             }
             members += 1;
         }
+        let pack_member_ids: std::collections::HashSet<&ObjectId> = pack
+            .records()
+            .iter()
+            .map(crate::task_sync::evidence::RecordEnvelope::object_id)
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         for original in &admission.imported_objects {
-            if !seen.insert(original)
-                || !pack
-                    .records()
-                    .iter()
-                    .any(|record| record.object_id() == original)
-            {
+            if !seen.insert(original) || !pack_member_ids.contains(original) {
                 return Err(invalid("invalid imported original partition"));
             }
             let owner: String = connection.query_row(
@@ -223,12 +323,11 @@ fn verify_on(connection: &Connection, checked: &mut usize) -> Result<()> {
             if owner != id.as_str() {
                 return Err(invalid("imported original partition differs"));
             }
-            let native: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM work_feed_entries WHERE object_id=?1)",
-                [original.as_str()],
-                |row| row.get(0),
-            )?;
-            if native {
+            let native_set = match &native_imported {
+                Some(set) => set,
+                None => native_imported.insert(native_imported_ids_on(connection, inventory)?),
+            };
+            if native_set.contains(original.as_str()) {
                 return Err(invalid("foreign original appears in a native feed"));
             }
             imported += 1;
@@ -253,11 +352,16 @@ fn verify_on(connection: &Connection, checked: &mut usize) -> Result<()> {
             ));
         }
     }
-    let manifests: i64 = connection.query_row(
-        "SELECT count(*) FROM objects WHERE object_kind=?1",
-        [MANIFEST_KIND],
-        |row| row.get(0),
-    )?;
+    let manifests: i64 = if let Some(inventory) = inventory {
+        i64::try_from(inventory.evidence_manifest_count)
+            .map_err(|_| invalid("evidence manifest count exceeds SQLite range"))?
+    } else {
+        connection.query_row(
+            "SELECT count(*) FROM objects WHERE object_kind=?1",
+            [MANIFEST_KIND],
+            |row| row.get(0),
+        )?
+    };
     if manifests != packs {
         return Err(invalid("evidence manifest lacks a local admission"));
     }
@@ -266,8 +370,8 @@ fn verify_on(connection: &Connection, checked: &mut usize) -> Result<()> {
         return Err(invalid("foreign origin projection differs"));
     }
     witnesses::verify_counts(connection)?;
-    super::verification::verify_on(connection)?;
-    super::acceptance::verify(connection)?;
-    super::consumption::verify(connection)?;
+    super::verification::verify_on(connection, inventory)?;
+    super::acceptance::verify(connection, inventory)?;
+    super::consumption::verify(connection, inventory)?;
     Ok(())
 }

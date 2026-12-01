@@ -2,7 +2,7 @@
 
 use super::{
     Connection, HashMap, ObjectId, StoreError, WorkId, WorkObligationId, WorkObligationRecord,
-    WorkRunId, load_work_obligation_records_on, work_obligation_run_id_on,
+    WorkRunId, load_work_obligation_records_with_filter_on, work_obligation_run_id_on,
 };
 
 #[derive(Clone)]
@@ -31,16 +31,26 @@ impl From<WorkObligationRecord> for VerifiedObligationBinding {
 /// across the two audit traversals. Failed loads publish no facts.
 pub(in crate::storage::work) struct ObligationAudit<'a> {
     connection: &'a Connection,
+    source_changed: Option<&'a crate::storage::doctor::SourceChangedIndex>,
     runs: HashMap<WorkRunId, HashMap<WorkObligationId, VerifiedObligationBinding>>,
     #[cfg(test)]
     reuse: bool,
 }
 
 impl<'a> ObligationAudit<'a> {
+    #[cfg(test)]
     pub fn new(connection: &'a Connection) -> Self {
+        Self::with_source_changed(connection, None)
+    }
+
+    pub fn with_source_changed(
+        connection: &'a Connection,
+        source_changed: Option<&'a crate::storage::doctor::SourceChangedIndex>,
+    ) -> Self {
         debug_assert!(!connection.is_autocommit());
         Self {
             connection,
+            source_changed,
             runs: HashMap::new(),
             #[cfg(test)]
             reuse: true,
@@ -71,7 +81,12 @@ impl<'a> ObligationAudit<'a> {
         let bindings = match self.runs.entry(run_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let records = load_work_obligation_records_on(self.connection, run_id, None);
+                let records = load_work_obligation_records_with_filter_on(
+                    self.connection,
+                    run_id,
+                    None,
+                    self.source_changed,
+                );
                 #[cfg(test)]
                 super::super::cost::obligation_audit_run_loaded(run_id, records.is_ok());
                 let bindings = records?

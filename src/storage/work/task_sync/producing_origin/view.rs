@@ -258,24 +258,21 @@ struct Rows {
     heads: BTreeMap<String, ObjectId>,
 }
 
-fn derive(connection: &Connection, checked: &mut usize) -> Result<Rows, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT object_id, CASE WHEN length(canonical_json)<=?1 THEN canonical_json END
-         FROM objects WHERE object_kind='task_sync_producing_origin'
-         AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id) ORDER BY object_id",
-    )?;
-    let mut rows = statement.query([byte_limit()?])?;
+fn derive(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    checked: &mut usize,
+) -> Result<Rows, StoreError> {
     let mut records = BTreeMap::new();
     let mut operations = BTreeSet::new();
-    while let Some(row) = rows.next()? {
+    let mut process_row = |raw_id: String, bytes: Option<Vec<u8>>| -> Result<(), StoreError> {
         *checked += 1;
         if records.len() >= MAX_LINEAGE_RECORDS {
             return Err(invalid(
                 "origin enrollment lineage exceeds its record bound",
             ));
         }
-        let origin = id(row.get(0)?)?;
-        let bytes: Option<Vec<u8>> = row.get(1)?;
+        let origin = id(raw_id)?;
         let record = decode(&CanonicalObject::stored(
             &origin,
             bytes.ok_or_else(|| invalid("origin enrollment record exceeds its byte bound"))?,
@@ -284,6 +281,35 @@ fn derive(connection: &Connection, checked: &mut usize) -> Result<Rows, StoreErr
             return Err(invalid("invalid or duplicate origin enrollment operation"));
         }
         records.insert(origin, record);
+        Ok(())
+    };
+    if let Some(inventory) = inventory {
+        let ids = inventory.ids_by_kind("task_sync_producing_origin");
+        if !ids.is_empty() {
+            let limit = byte_limit()?;
+            let mut lookup = connection.prepare(
+                "SELECT CASE WHEN length(canonical_json)<=?2 THEN canonical_json END
+                 FROM objects WHERE object_id=?1",
+            )?;
+            for object_id in ids {
+                if inventory.imported_evidence_ids.contains(object_id) {
+                    continue;
+                }
+                let bytes: Option<Vec<u8>> =
+                    lookup.query_row(params![object_id.as_str(), limit], |row| row.get(0))?;
+                process_row(object_id.clone(), bytes)?;
+            }
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT object_id, CASE WHEN length(canonical_json)<=?1 THEN canonical_json END
+             FROM objects WHERE object_kind='task_sync_producing_origin'
+             AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id) ORDER BY object_id",
+        )?;
+        let mut rows = statement.query([byte_limit()?])?;
+        while let Some(row) = rows.next()? {
+            process_row(row.get(0)?, row.get(1)?)?;
+        }
     }
     let mut superseded = BTreeSet::new();
     for record in records.values() {
@@ -344,7 +370,7 @@ fn failure(error: &StoreError) -> String {
 pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
-    let expected = match derive(connection, &mut 0) {
+    let expected = match derive(connection, None, &mut 0) {
         Ok(rows) => rows,
         Err(
             error @ (StoreError::InvalidWork(_)
@@ -366,10 +392,11 @@ pub(in crate::storage::work) fn rebuild(
 
 pub(super) fn verify(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid_records: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let expected = match derive(connection, checked) {
+    let expected = match derive(connection, inventory, checked) {
         Ok(rows) => rows,
         Err(
             error @ (StoreError::InvalidWork(_)

@@ -254,25 +254,49 @@ pub(super) fn rebuild_on(connection: &Connection) -> Result<()> {
     applicability::rebuild(connection)
 }
 
-pub(super) fn verify_on(connection: &Connection) -> Result<()> {
+pub(super) fn verify_on(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<()> {
     let mut count = 0_i64;
-    let mut statement = connection.prepare("SELECT object_id,object_kind,canonical_json FROM objects WHERE object_kind IN ('remote_terminal_origin','remote_verification_association')")?;
-    for row in statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })? {
-        let (id, kind, bytes) = row?;
+    let mut check_row = |id: String, kind: &str, bytes: &[u8]| -> Result<()> {
         if let Some(fact) =
-            TerminalFact::from_bytes(stored_id(id)?, RecordKind::parse(&kind)?, &bytes)?
+            TerminalFact::from_bytes(stored_id(id)?, RecordKind::parse(kind)?, bytes)?
         {
-            let actual: (String,String,String) = connection.query_row("SELECT project_id,host_id,run_id FROM work_task_sync_evidence_terminals WHERE object_id=?1",[fact.record.as_str()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            let actual: (String, String, String) = connection.query_row(
+                "SELECT project_id,host_id,run_id FROM work_task_sync_evidence_terminals WHERE object_id=?1",
+                [fact.record.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
             if actual != (fact.key.project.0, fact.key.host, fact.key.run) {
                 return Err(invalid("terminal contributor projection differs"));
             }
             count += 1;
+        }
+        Ok(())
+    };
+    if let Some(inventory) = inventory {
+        let mut lookup =
+            connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+        for kind in ["remote_terminal_origin", "remote_verification_association"] {
+            for id in inventory.ids_by_kind(kind) {
+                let Ok(bytes) = lookup.query_row([id.as_str()], |row| row.get::<_, Vec<u8>>(0))
+                else {
+                    return verify_on(connection, None);
+                };
+                if check_row(id.clone(), kind, &bytes).is_err() {
+                    return verify_on(connection, None);
+                }
+            }
+        }
+    } else {
+        let mut statement = connection.prepare("SELECT object_id,object_kind,canonical_json FROM objects WHERE object_kind IN ('remote_terminal_origin','remote_verification_association')")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            check_row(id, &kind, &bytes)?;
         }
     }
     let actual: i64 = connection.query_row(
@@ -316,5 +340,5 @@ pub(super) fn verify_on(connection: &Connection) -> Result<()> {
             return Err(invalid("terminal union projection differs"));
         }
     }
-    applicability::verify(connection)
+    applicability::verify(connection, inventory)
 }

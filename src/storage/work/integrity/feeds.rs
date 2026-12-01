@@ -9,22 +9,126 @@ use super::{
     expected_verification_projection, load_typed_work_object, params,
 };
 
+enum CachedFeedObject {
+    InvalidBase,
+    WorkEventDecodeFailed,
+    RemoteProblem(String),
+    UnsupportedOrUnbound {
+        work_event_work_id: Option<String>,
+    },
+    Valid {
+        work_event_work_id: Option<String>,
+        expected: HashSet<String>,
+    },
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "feed verification validates every work feed object kind against cached per-object results"
+)]
 pub(in crate::storage::work) fn verify_work_feed_integrity(
     connection: &Connection,
     work_items: &HashMap<String, serde_json::Value>,
     obligations: &mut ObligationAudit<'_>,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
     let mut actual_occurrences: HashMap<String, HashSet<String>> = HashMap::new();
+    // Raw (feed_kind, feed_id) pairs with multiplicity for every object whose
+    // canonical kind is memory_version, memory_assertion_event, or
+    // remote_verification_association (regardless of corrupted entry_kind).
+    let mut raw_occurrences: Option<HashMap<String, Vec<(String, String)>>> =
+        inventory.map(|_| HashMap::new());
     let mut expected_occurrences: HashMap<String, HashSet<String>> = HashMap::new();
     let mut feed_sequences: HashMap<String, Vec<String>> = HashMap::new();
+    let mut duplicate_positions: HashSet<(String, i64)> = HashSet::new();
+    let mut unadmitted_run_set: HashSet<String> = HashSet::new();
+
+    // Pass 1: covering-index scan of work_feed_entries (no join to objects) to
+    // populate actual feed membership, sequences, duplicates, and the set of
+    // runs containing unadmitted execution observations.
+    {
+        let mut scan_statement = connection.prepare(
+            "SELECT feed_kind, feed_id, position, object_kind, object_id
+             FROM work_feed_entries
+             ORDER BY feed_kind, feed_id, position",
+        )?;
+        let scan_rows = scan_statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in scan_rows {
+            let (feed_kind, feed_id, position, entry_kind, stored_hash) = row?;
+            let feed_key = format!("{feed_kind}:{feed_id}");
+            feed_sequences
+                .entry(feed_key.clone())
+                .or_default()
+                .push(stored_hash.clone());
+            if let (Some(inv), Some(raw_map)) = (inventory, raw_occurrences.as_mut())
+                && inv.raw_occurrence_watch_ids.contains(&stored_hash)
+            {
+                raw_map
+                    .entry(stored_hash.clone())
+                    .or_default()
+                    .push((feed_kind.clone(), feed_id.clone()));
+            }
+            if !actual_occurrences
+                .entry(stored_hash)
+                .or_default()
+                .insert(feed_key.clone())
+            {
+                duplicate_positions.insert((feed_key, position));
+            }
+            if feed_kind == "run_execution"
+                && entry_kind == crate::storage::work::UNADMITTED_OBSERVATION_KIND
+            {
+                unadmitted_run_set.insert(feed_id);
+            }
+        }
+    }
+
+    let mut unadmitted_runs: Vec<String> = unadmitted_run_set.into_iter().collect();
+    unadmitted_runs.sort();
+    let fallback_imported_ids;
+    let imported_ids = if let Some(inventory) = inventory {
+        &inventory.imported_evidence_ids
+    } else {
+        let mut stmt =
+            connection.prepare("SELECT object_id FROM work_task_sync_evidence_imported")?;
+        let mut rows = stmt.query([])?;
+        let mut set = HashSet::new();
+        while let Some(row) = rows.next()? {
+            if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)?
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                set.insert(text.to_owned());
+            }
+        }
+        fallback_imported_ids = set;
+        &fallback_imported_ids
+    };
+    let precomputed_unadmitted = crate::storage::work::verify_unadmitted_observations_for_runs(
+        connection,
+        &unadmitted_runs,
+        imported_ids,
+    )?;
+
+    let mut object_lookup = connection
+        .prepare("SELECT object_kind, canonical_json FROM objects WHERE object_id = ?1")?;
+    let mut object_cache: HashMap<(String, String), CachedFeedObject> = HashMap::new();
+
+    // Pass 2: validate each distinct (object_id, entry_kind) once and apply
+    // the cached verdict to every feed occurrence.
     let mut statement = connection.prepare(
-        "SELECT entry.feed_kind, entry.feed_id, entry.position, entry.object_kind,
-                entry.object_id, entry.work_id, object.object_kind, object.canonical_json
-         FROM work_feed_entries entry
-         LEFT JOIN objects object ON object.object_id = entry.object_id
-         ORDER BY entry.feed_kind, entry.feed_id, entry.position",
+        "SELECT feed_kind, feed_id, position, object_kind, object_id, work_id
+         FROM work_feed_entries
+         ORDER BY feed_kind, feed_id, position",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -34,361 +138,104 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<Vec<u8>>>(7)?,
         ))
     })?;
     for row in rows {
-        let (
-            feed_kind,
-            feed_id,
-            position,
-            entry_kind,
-            stored_hash,
-            projected_work_id,
-            object_kind,
-            bytes,
-        ) = row?;
+        let (feed_kind, feed_id, position, entry_kind, stored_hash, projected_work_id) = row?;
         *checked += 1;
         let label = format!("work_feed:{feed_kind}:{feed_id}:{position}");
         let feed_key = format!("{feed_kind}:{feed_id}");
-        feed_sequences
-            .entry(feed_key.clone())
-            .or_default()
-            .push(stored_hash.clone());
-        if !actual_occurrences
-            .entry(stored_hash.clone())
-            .or_default()
-            .insert(feed_key.clone())
-        {
+        if duplicate_positions.contains(&(feed_key.clone(), position)) {
             invalid.push(label);
             continue;
         }
-        let Some(hash) = ObjectId::from_stored(stored_hash.clone()) else {
-            invalid.push(label);
-            continue;
-        };
-        let Some(bytes) = bytes else {
-            invalid.push(label);
-            continue;
-        };
-        let Ok(object) = CanonicalObject::stored(&hash, bytes) else {
-            invalid.push(label);
-            continue;
-        };
-        if object_kind.as_deref() != Some(entry_kind.as_str()) {
-            invalid.push(label);
-            continue;
-        }
-        if entry_kind == "work_event" {
-            if object
-                .decode::<WorkEvent>()
-                .ok()
-                .map(|event| event.work_id.0.to_string())
-                != projected_work_id
-            {
-                invalid.push(format!("{label}:work_id_binding"));
-                continue;
+        // Preserve pre-optimization error order: a non-work_event row carrying a
+        // projected work_id fails with `unexpected_work_id_binding` (or invalid
+        // base) before any fallible typed validation runs.
+        if entry_kind != "work_event" && projected_work_id.is_some() {
+            if validate_feed_object_base(&mut object_lookup, &stored_hash, &entry_kind)?.is_none() {
+                invalid.push(label);
+            } else {
+                invalid.push(format!("{label}:unexpected_work_id_binding"));
             }
-        } else if projected_work_id.is_some() {
-            invalid.push(format!("{label}:unexpected_work_id_binding"));
             continue;
         }
-        let expected = match entry_kind.as_str() {
-            crate::task_sync::origin::recovery::RECOVERY_KIND => object
-                .decode::<crate::task_sync::origin::recovery::RecoveryRecord>()
-                .ok()
-                .filter(|record| record.validate().is_ok())
-                .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
-            crate::task_sync::origin::PRODUCING_ORIGIN_KIND => object
-                .decode::<crate::task_sync::origin::Enrollment>()
-                .ok()
-                .map(|record| {
-                    std::collections::HashSet::from([format!("project:{}", record.project_id.0)])
-                }),
-            "task_sync_reconciliation_hold" => object
-                .decode::<crate::task_sync::reconciliation::ReconciliationHold>()
-                .ok()
-                .map(|hold| HashSet::from([format!("project:{}", hold.project_id.0)])),
-            "task_sync_shared_import_version" => object
-                .decode::<crate::task_sync::reconciliation::SharedImportVersion>()
-                .ok()
-                .map(|version| HashSet::from([format!("project:{}", version.project_id.0)])),
-            "registered_host_run" => object
-                .decode::<crate::domain::RegisteredHostRun>()
-                .ok()
-                .filter(|producer| {
-                    producer.schema_version == SCHEMA_VERSION
-                        && producer.session_id
-                            == producer.request.registration.initiating_session_id
-                        && producer.actor.session_id.as_ref() == Some(&producer.session_id)
-                        && producer.actor.run_id.as_deref()
-                            == Some(
-                                producer
-                                    .request
-                                    .registration
-                                    .binding
-                                    .run_id
-                                    .0
-                                    .to_string()
-                                    .as_str(),
-                            )
-                        && crate::storage::work::registered_verification::validate_stored_request(
-                            &producer.request,
-                            producer.recorded_at,
-                        )
-                        .is_ok()
-                })
-                .and_then(|producer| {
-                    expected_feeds_for_work(
-                        work_items,
-                        producer.request.registration.binding.work_id,
-                        Some(producer.request.registration.binding.run_id),
-                    )
-                }),
-            crate::domain::REMOTE_TERMINAL_ORIGIN_KIND => {
-                match object.decode::<crate::domain::RemoteTerminalOrigin>() {
-                    Ok(origin)
-                        if crate::storage::work::remote_verification::origin_is_consistent_on(
-                            connection, &hash, &origin,
-                        )? =>
+        let cache_key = (stored_hash.clone(), entry_kind.clone());
+        if !object_cache.contains_key(&cache_key) {
+            let computed = validate_feed_object_once(
+                connection,
+                &mut object_lookup,
+                work_items,
+                obligations,
+                raw_occurrences.as_ref(),
+                &precomputed_unadmitted,
+                &stored_hash,
+                &entry_kind,
+            )?;
+            object_cache.insert(cache_key.clone(), computed);
+        }
+        match &object_cache[&cache_key] {
+            CachedFeedObject::InvalidBase => {
+                invalid.push(label);
+            }
+            CachedFeedObject::WorkEventDecodeFailed => {
+                if projected_work_id.is_some() {
+                    invalid.push(format!("{label}:work_id_binding"));
+                } else {
+                    invalid.push(format!("{label}:unsupported_or_unbound_object"));
+                }
+            }
+            CachedFeedObject::RemoteProblem(problem) => {
+                if projected_work_id.is_some() {
+                    invalid.push(format!("{label}:unexpected_work_id_binding"));
+                } else {
+                    invalid.push(format!("{label}:remote_verification:{problem}"));
+                }
+            }
+            CachedFeedObject::UnsupportedOrUnbound { work_event_work_id } => {
+                if entry_kind == "work_event" {
+                    if *work_event_work_id != projected_work_id {
+                        invalid.push(format!("{label}:work_id_binding"));
+                        continue;
+                    }
+                } else if projected_work_id.is_some() {
+                    invalid.push(format!("{label}:unexpected_work_id_binding"));
+                    continue;
+                }
+                invalid.push(format!("{label}:unsupported_or_unbound_object"));
+            }
+            CachedFeedObject::Valid {
+                work_event_work_id,
+                expected,
+            } => {
+                if entry_kind == "work_event" {
+                    if *work_event_work_id != projected_work_id {
+                        invalid.push(format!("{label}:work_id_binding"));
+                        continue;
+                    }
+                } else if projected_work_id.is_some() {
+                    invalid.push(format!("{label}:unexpected_work_id_binding"));
+                    continue;
+                }
+                if !expected.contains(&feed_key) {
+                    invalid.push(format!("{label}:wrong_membership"));
+                }
+                match expected_occurrences.entry(stored_hash) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(expected.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if entry.get() != expected =>
                     {
-                        Some(HashSet::from([format!("project:{}", origin.project_id.0)]))
+                        invalid.push(format!("{label}:inconsistent_typed_membership"));
                     }
-                    _ => None,
+                    std::collections::hash_map::Entry::Occupied(_) => {}
                 }
             }
-            crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND => {
-                match object.decode::<crate::domain::RemoteVerificationAssociationRecord>() {
-                    Ok(record) => {
-                        if let Some(problem) =
-                            crate::storage::work::remote_verification::association_problem_on(
-                                connection, &hash, &record,
-                            )?
-                        {
-                            invalid.push(format!("{label}:remote_verification:{problem}"));
-                            continue;
-                        }
-                        if record.is_in_item_scope() {
-                            let binding = &record.request.association.binding;
-                            expected_feeds_for_work(
-                                work_items,
-                                binding.work_id,
-                                Some(binding.run_id),
-                            )
-                        } else {
-                            expected_refused_remote_feeds(connection, work_items, &hash, &record)?
-                        }
-                    }
-                    Err(_) => None,
-                }
-            }
-            "work_event" => object
-                .decode::<WorkEvent>()
-                .ok()
-                .map(|event| expected_work_feeds(&event.project_id.0, event.root_id, event.run_id)),
-            "work_checkpoint" => object
-                .decode::<WorkCheckpoint>()
-                .ok()
-                .and_then(|checkpoint| {
-                    expected_feeds_for_work(work_items, checkpoint.work_id, Some(checkpoint.run_id))
-                }),
-            "work_evidence" => object.decode::<WorkEvidence>().ok().and_then(|evidence| {
-                expected_feeds_for_work(work_items, evidence.work_id, Some(evidence.run_id))
-            }),
-            "work_restored_evidence" => object
-                .decode::<RestoredWorkEvidence>()
-                .ok()
-                .and_then(|evidence| expected_feeds_for_work(work_items, evidence.work_id, None)),
-            "work_observation" => object
-                .decode::<crate::domain::WorkObservation>()
-                .ok()
-                .and_then(|observation| {
-                    expected_feeds_for_work(work_items, observation.work_id, None)
-                }),
-            "acceptance_evaluation" => object
-                .decode::<crate::domain::AcceptanceEvaluation>()
-                .ok()
-                .filter(|evaluation| {
-                    super::super::acceptance_evaluation::validate_evaluation_input_witness_on(
-                        connection, evaluation,
-                    )
-                    .is_ok()
-                })
-                .and_then(|evaluation| {
-                    expected_feeds_for_work(work_items, evaluation.work_id, Some(evaluation.run_id))
-                }),
-            "work_source_proposal" => object
-                .decode::<crate::domain::WorkSourceProposal>()
-                .ok()
-                .and_then(|proposal| {
-                    crate::storage::work::query::load_work_item(connection, proposal.work_id)
-                        .ok()
-                        .filter(|item| {
-                            crate::storage::work::import::validate_proposal_on(
-                                connection, item, &proposal,
-                            )
-                            .is_ok()
-                        })
-                        .and_then(|_| expected_feeds_for_work(work_items, proposal.work_id, None))
-                }),
-            "execution_observation" => object
-                .decode::<ExecutionObservation>()
-                .ok()
-                .map(|observation| {
-                    expected_execution_observation_feeds(connection, work_items, &observation)
-                })
-                .transpose()?
-                .flatten(),
-            "named_root_binding" => object
-                .decode::<NamedRootBindingEvent>()
-                .ok()
-                .map(|event| expected_named_root_binding_feeds(connection, work_items, &event))
-                .transpose()?
-                .flatten(),
-            crate::storage::work::UNADMITTED_OBSERVATION_KIND => {
-                match object.decode::<crate::domain::UnadmittedExecutionObservation>() {
-                    Ok(observation)
-                        if crate::storage::work::unadmitted_observation_is_consistent_on(
-                            connection,
-                            &observation,
-                            &hash,
-                        )? =>
-                    {
-                        expected_feeds_for_work(
-                            work_items,
-                            observation.binding.work_id,
-                            Some(observation.binding.run_id),
-                        )
-                    }
-                    _ => None,
-                }
-            }
-            "imported_evidence_consumption" => {
-                let evidence =
-                    super::super::task_sync::evidence::consumption::load_on(connection, &hash)?;
-                super::super::task_sync::evidence::consumption::expected_projection_on(
-                    connection, &hash,
-                )?;
-                expected_feeds_for_work(
-                    work_items,
-                    evidence.request.binding.work_id,
-                    Some(evidence.request.binding.run_id),
-                )
-            }
-            "verification_evidence" => object
-                .decode::<VerificationEvidence>()
-                .ok()
-                .and_then(|evidence| {
-                    expected_verification_projection(connection, &hash)
-                        .ok()
-                        .map(|_| evidence)
-                })
-                .and_then(|evidence| {
-                    expected_feeds_for_work(
-                        work_items,
-                        evidence.binding.work_id,
-                        Some(evidence.binding.run_id),
-                    )
-                }),
-            "environment_evidence" => object
-                .decode::<EnvironmentEvidence>()
-                .ok()
-                .and_then(|evidence| {
-                    expected_environment_projection(connection, &hash)
-                        .ok()
-                        .map(|_| evidence)
-                })
-                .and_then(|evidence| {
-                    expected_feeds_for_work(
-                        work_items,
-                        evidence.binding.work_id,
-                        Some(evidence.binding.run_id),
-                    )
-                }),
-            "work_obligation" => object
-                .decode::<WorkObligation>()
-                .ok()
-                .and_then(|obligation| {
-                    obligations
-                        .binding(obligation.obligation_id)
-                        .ok()
-                        .filter(|record| record.definition == hash)
-                        .map(|_| obligation)
-                })
-                .map(|obligation| {
-                    expected_work_feeds(
-                        &obligation.project_id.0,
-                        obligation.root_id,
-                        Some(obligation.run_id),
-                    )
-                }),
-            "work_obligation_resolution" => object
-                .decode::<WorkObligationResolutionEvent>()
-                .ok()
-                .and_then(|event| {
-                    obligations
-                        .binding(event.obligation_id)
-                        .ok()
-                        .filter(|record| record.resolution.as_ref() == Some(&hash))
-                })
-                .map(|obligation| {
-                    expected_work_feeds(
-                        &obligation.project.0,
-                        obligation.root,
-                        Some(obligation.run),
-                    )
-                }),
-            "memory_version" => object
-                .decode::<MemoryVersion>()
-                .ok()
-                .map(|version| {
-                    expected_work_memory_feeds(connection, work_items, &stored_hash, &version)
-                })
-                .transpose()?
-                .flatten(),
-            "memory_assertion_event" => object
-                .decode::<MemoryAssertionEvent>()
-                .ok()
-                .and_then(|assertion| {
-                    load_typed_work_object::<MemoryVersion>(
-                        connection,
-                        &assertion.version,
-                        "memory_version",
-                    )
-                    .ok()
-                    .filter(|version| version.memory_id == assertion.memory_id)
-                })
-                .map(|version| {
-                    expected_work_memory_feeds(connection, work_items, &stored_hash, &version)
-                })
-                .transpose()?
-                .flatten(),
-            crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND => {
-                crate::storage::work::task_sync::folder::planning_project(&object).map(|project| {
-                    std::collections::HashSet::from([format!("project:{}", project.0)])
-                })
-            }
-            _ => None,
-        };
-        let Some(expected) = expected else {
-            invalid.push(format!("{label}:unsupported_or_unbound_object"));
-            continue;
-        };
-        if !expected.contains(&feed_key) {
-            invalid.push(format!("{label}:wrong_membership"));
-        }
-        match expected_occurrences.entry(stored_hash) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(expected);
-            }
-            std::collections::hash_map::Entry::Occupied(entry) if entry.get() != &expected => {
-                invalid.push(format!("{label}:inconsistent_typed_membership"));
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {}
         }
     }
     drop(statement);
+    drop(object_lookup);
 
     for (hash, expected) in &expected_occurrences {
         *checked += 1;
@@ -446,31 +293,387 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
         invalid.push("work_feed_entries:missing_heads".into());
     }
 
-    let mut statement = connection.prepare(
-        "SELECT object.object_kind, object.object_id FROM objects object
-         LEFT JOIN work_feed_entries entry
-           ON entry.object_id = object.object_id
-         WHERE object.object_kind IN (
-             'work_event', 'work_checkpoint', 'work_evidence', 'work_restored_evidence', 'work_observation', 'work_source_proposal',
-              'verification_evidence', 'environment_evidence', 'imported_evidence_consumption', 'named_root_binding', 'registered_host_run',
-             'remote_terminal_origin', 'remote_verification_association',
-             'work_obligation', 'work_obligation_resolution', 'unadmitted_execution_observation',
-             'task_sync_import_planning', 'task_sync_producing_origin', 'task_sync_origin_recovery', 'task_sync_reconciliation_hold',
-             'task_sync_shared_import_version'
-         )
-           AND entry.object_id IS NULL
-           AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=object.object_id)
-         ORDER BY object.object_id",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        *checked += 1;
-        let (kind, hash) = row?;
-        invalid.push(format!("{kind}:{hash}:missing_work_feeds"));
+    if let Some(inventory) = inventory {
+        for (kind, hash) in &inventory.feed_required_objects {
+            if !actual_occurrences.contains_key(hash)
+                && !inventory.imported_evidence_ids.contains(hash)
+            {
+                *checked += 1;
+                invalid.push(format!("{kind}:{hash}:missing_work_feeds"));
+            }
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT object.object_kind, object.object_id FROM objects object
+             LEFT JOIN work_feed_entries entry
+               ON entry.object_id = object.object_id
+             WHERE object.object_kind IN (
+                 'work_event', 'work_checkpoint', 'work_evidence', 'work_restored_evidence', 'work_observation', 'work_source_proposal',
+                  'verification_evidence', 'environment_evidence', 'imported_evidence_consumption', 'named_root_binding', 'registered_host_run',
+                 'remote_terminal_origin', 'remote_verification_association',
+                 'work_obligation', 'work_obligation_resolution', 'unadmitted_execution_observation',
+                 'task_sync_import_planning', 'task_sync_producing_origin', 'task_sync_origin_recovery', 'task_sync_reconciliation_hold',
+                 'task_sync_shared_import_version'
+             )
+               AND entry.object_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=object.object_id)
+             ORDER BY object.object_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            *checked += 1;
+            let (kind, hash) = row?;
+            invalid.push(format!("{kind}:{hash}:missing_work_feeds"));
+        }
     }
     Ok(())
+}
+
+fn validate_feed_object_base(
+    object_lookup: &mut rusqlite::Statement<'_>,
+    stored_hash: &str,
+    entry_kind: &str,
+) -> Result<Option<(ObjectId, CanonicalObject)>, StoreError> {
+    let Some(hash) = ObjectId::from_stored(stored_hash.to_owned()) else {
+        return Ok(None);
+    };
+    let stored: Option<(String, Vec<u8>)> = object_lookup
+        .query_row([stored_hash], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((object_kind, bytes)) = stored else {
+        return Ok(None);
+    };
+    let Ok(object) = CanonicalObject::stored(&hash, bytes) else {
+        return Ok(None);
+    };
+    if object_kind != entry_kind {
+        return Ok(None);
+    }
+    Ok(Some((hash, object)))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "per-object feed dispatch covers every feedable canonical object kind in one place"
+)]
+fn validate_feed_object_once(
+    connection: &Connection,
+    object_lookup: &mut rusqlite::Statement<'_>,
+    work_items: &HashMap<String, serde_json::Value>,
+    obligations: &mut ObligationAudit<'_>,
+    raw_occurrences: Option<&HashMap<String, Vec<(String, String)>>>,
+    precomputed_unadmitted: &HashMap<ObjectId, bool>,
+    stored_hash: &str,
+    entry_kind: &str,
+) -> Result<CachedFeedObject, StoreError> {
+    let Some((hash, object)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
+    else {
+        return Ok(CachedFeedObject::InvalidBase);
+    };
+    if entry_kind == "work_event" {
+        return Ok(match object.decode::<WorkEvent>() {
+            Ok(event) => CachedFeedObject::Valid {
+                work_event_work_id: Some(event.work_id.0.to_string()),
+                expected: expected_work_feeds(&event.project_id.0, event.root_id, event.run_id),
+            },
+            Err(_) => CachedFeedObject::WorkEventDecodeFailed,
+        });
+    }
+    let expected = match entry_kind {
+        crate::task_sync::origin::recovery::RECOVERY_KIND => object
+            .decode::<crate::task_sync::origin::recovery::RecoveryRecord>()
+            .ok()
+            .filter(|record| record.validate().is_ok())
+            .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
+        crate::task_sync::origin::PRODUCING_ORIGIN_KIND => object
+            .decode::<crate::task_sync::origin::Enrollment>()
+            .ok()
+            .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
+        "task_sync_reconciliation_hold" => object
+            .decode::<crate::task_sync::reconciliation::ReconciliationHold>()
+            .ok()
+            .map(|hold| HashSet::from([format!("project:{}", hold.project_id.0)])),
+        "task_sync_shared_import_version" => object
+            .decode::<crate::task_sync::reconciliation::SharedImportVersion>()
+            .ok()
+            .map(|version| HashSet::from([format!("project:{}", version.project_id.0)])),
+        "registered_host_run" => object
+            .decode::<crate::domain::RegisteredHostRun>()
+            .ok()
+            .filter(|producer| {
+                producer.schema_version == SCHEMA_VERSION
+                    && producer.session_id == producer.request.registration.initiating_session_id
+                    && producer.actor.session_id.as_ref() == Some(&producer.session_id)
+                    && producer.actor.run_id.as_deref()
+                        == Some(
+                            producer
+                                .request
+                                .registration
+                                .binding
+                                .run_id
+                                .0
+                                .to_string()
+                                .as_str(),
+                        )
+                    && crate::storage::work::registered_verification::validate_stored_request(
+                        &producer.request,
+                        producer.recorded_at,
+                    )
+                    .is_ok()
+            })
+            .and_then(|producer| {
+                expected_feeds_for_work(
+                    work_items,
+                    producer.request.registration.binding.work_id,
+                    Some(producer.request.registration.binding.run_id),
+                )
+            }),
+        crate::domain::REMOTE_TERMINAL_ORIGIN_KIND => {
+            match object.decode::<crate::domain::RemoteTerminalOrigin>() {
+                Ok(origin)
+                    if crate::storage::work::remote_verification::origin_is_consistent_on(
+                        connection, &hash, &origin,
+                    )? =>
+                {
+                    Some(HashSet::from([format!("project:{}", origin.project_id.0)]))
+                }
+                _ => None,
+            }
+        }
+        crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND => {
+            match object.decode::<crate::domain::RemoteVerificationAssociationRecord>() {
+                Ok(record) => {
+                    if let Some(problem) =
+                        crate::storage::work::remote_verification::association_problem_on(
+                            connection, &hash, &record,
+                        )?
+                    {
+                        return Ok(CachedFeedObject::RemoteProblem(problem.to_string()));
+                    }
+                    if record.is_in_item_scope() {
+                        let binding = &record.request.association.binding;
+                        expected_feeds_for_work(work_items, binding.work_id, Some(binding.run_id))
+                    } else {
+                        expected_refused_remote_feeds(
+                            connection,
+                            work_items,
+                            raw_occurrences,
+                            &hash,
+                            &record,
+                        )?
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+        "work_checkpoint" => object
+            .decode::<WorkCheckpoint>()
+            .ok()
+            .and_then(|checkpoint| {
+                expected_feeds_for_work(work_items, checkpoint.work_id, Some(checkpoint.run_id))
+            }),
+        "work_evidence" => object.decode::<WorkEvidence>().ok().and_then(|evidence| {
+            expected_feeds_for_work(work_items, evidence.work_id, Some(evidence.run_id))
+        }),
+        "work_restored_evidence" => object
+            .decode::<RestoredWorkEvidence>()
+            .ok()
+            .and_then(|evidence| expected_feeds_for_work(work_items, evidence.work_id, None)),
+        "work_observation" => object
+            .decode::<crate::domain::WorkObservation>()
+            .ok()
+            .and_then(|observation| expected_feeds_for_work(work_items, observation.work_id, None)),
+        "acceptance_evaluation" => object
+            .decode::<crate::domain::AcceptanceEvaluation>()
+            .ok()
+            .filter(|evaluation| {
+                super::super::acceptance_evaluation::validate_evaluation_input_witness_on(
+                    connection, evaluation,
+                )
+                .is_ok()
+            })
+            .and_then(|evaluation| {
+                expected_feeds_for_work(work_items, evaluation.work_id, Some(evaluation.run_id))
+            }),
+        "work_source_proposal" => object
+            .decode::<crate::domain::WorkSourceProposal>()
+            .ok()
+            .and_then(|proposal| {
+                crate::storage::work::query::load_work_item(connection, proposal.work_id)
+                    .ok()
+                    .filter(|item| {
+                        crate::storage::work::import::validate_proposal_on(
+                            connection, item, &proposal,
+                        )
+                        .is_ok()
+                    })
+                    .and_then(|_| expected_feeds_for_work(work_items, proposal.work_id, None))
+            }),
+        "execution_observation" => object
+            .decode::<ExecutionObservation>()
+            .ok()
+            .map(|observation| {
+                expected_execution_observation_feeds(connection, work_items, &observation)
+            })
+            .transpose()?
+            .flatten(),
+        "named_root_binding" => object
+            .decode::<NamedRootBindingEvent>()
+            .ok()
+            .map(|event| expected_named_root_binding_feeds(connection, work_items, &event))
+            .transpose()?
+            .flatten(),
+        crate::storage::work::UNADMITTED_OBSERVATION_KIND => {
+            match object.decode::<crate::domain::UnadmittedExecutionObservation>() {
+                Ok(observation) => {
+                    let consistent = if let Some(&cached) = precomputed_unadmitted.get(&hash) {
+                        cached
+                    } else {
+                        crate::storage::work::unadmitted_observation_is_consistent_on(
+                            connection,
+                            &observation,
+                            &hash,
+                        )?
+                    };
+                    if consistent {
+                        expected_feeds_for_work(
+                            work_items,
+                            observation.binding.work_id,
+                            Some(observation.binding.run_id),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+        "imported_evidence_consumption" => {
+            let evidence =
+                super::super::task_sync::evidence::consumption::load_on(connection, &hash)?;
+            super::super::task_sync::evidence::consumption::expected_projection_on(
+                connection, &hash,
+            )?;
+            expected_feeds_for_work(
+                work_items,
+                evidence.request.binding.work_id,
+                Some(evidence.request.binding.run_id),
+            )
+        }
+        "verification_evidence" => object
+            .decode::<VerificationEvidence>()
+            .ok()
+            .and_then(|evidence| {
+                expected_verification_projection(connection, &hash)
+                    .ok()
+                    .map(|_| evidence)
+            })
+            .and_then(|evidence| {
+                expected_feeds_for_work(
+                    work_items,
+                    evidence.binding.work_id,
+                    Some(evidence.binding.run_id),
+                )
+            }),
+        "environment_evidence" => object
+            .decode::<EnvironmentEvidence>()
+            .ok()
+            .and_then(|evidence| {
+                expected_environment_projection(connection, &hash)
+                    .ok()
+                    .map(|_| evidence)
+            })
+            .and_then(|evidence| {
+                expected_feeds_for_work(
+                    work_items,
+                    evidence.binding.work_id,
+                    Some(evidence.binding.run_id),
+                )
+            }),
+        "work_obligation" => object
+            .decode::<WorkObligation>()
+            .ok()
+            .and_then(|obligation| {
+                obligations
+                    .binding(obligation.obligation_id)
+                    .ok()
+                    .filter(|record| record.definition == hash)
+                    .map(|_| obligation)
+            })
+            .map(|obligation| {
+                expected_work_feeds(
+                    &obligation.project_id.0,
+                    obligation.root_id,
+                    Some(obligation.run_id),
+                )
+            }),
+        "work_obligation_resolution" => object
+            .decode::<WorkObligationResolutionEvent>()
+            .ok()
+            .and_then(|event| {
+                obligations
+                    .binding(event.obligation_id)
+                    .ok()
+                    .filter(|record| record.resolution.as_ref() == Some(&hash))
+            })
+            .map(|obligation| {
+                expected_work_feeds(&obligation.project.0, obligation.root, Some(obligation.run))
+            }),
+        "memory_version" => object
+            .decode::<MemoryVersion>()
+            .ok()
+            .map(|version| {
+                expected_work_memory_feeds(
+                    connection,
+                    work_items,
+                    raw_occurrences,
+                    stored_hash,
+                    &version,
+                )
+            })
+            .transpose()?
+            .flatten(),
+        "memory_assertion_event" => object
+            .decode::<MemoryAssertionEvent>()
+            .ok()
+            .and_then(|assertion| {
+                load_typed_work_object::<MemoryVersion>(
+                    connection,
+                    &assertion.version,
+                    "memory_version",
+                )
+                .ok()
+                .filter(|version| version.memory_id == assertion.memory_id)
+            })
+            .map(|version| {
+                expected_work_memory_feeds(
+                    connection,
+                    work_items,
+                    raw_occurrences,
+                    stored_hash,
+                    &version,
+                )
+            })
+            .transpose()?
+            .flatten(),
+        crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND => {
+            crate::storage::work::task_sync::folder::planning_project(&object)
+                .map(|project| HashSet::from([format!("project:{}", project.0)]))
+        }
+        _ => None,
+    };
+    Ok(match expected {
+        Some(expected) => CachedFeedObject::Valid {
+            work_event_work_id: None,
+            expected,
+        },
+        None => CachedFeedObject::UnsupportedOrUnbound {
+            work_event_work_id: None,
+        },
+    })
 }
 
 /// Historical refusals have only a project entry. New deliveries may also
@@ -478,15 +681,21 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
 fn expected_refused_remote_feeds(
     connection: &Connection,
     work_items: &HashMap<String, serde_json::Value>,
+    raw_occurrences: Option<&HashMap<String, Vec<(String, String)>>>,
     id: &ObjectId,
     record: &crate::domain::RemoteVerificationAssociationRecord,
 ) -> Result<Option<HashSet<String>>, StoreError> {
-    let has_root: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_feed_entries
-         WHERE object_id = ?1 AND feed_kind = 'root_work')",
-        [id.as_str()],
-        |row| row.get(0),
-    )?;
+    let has_root = if let Some(raw_map) = raw_occurrences {
+        raw_map
+            .get(id.as_str())
+            .is_some_and(|feeds| feeds.iter().any(|(kind, _)| kind == "root_work"))
+    } else {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_feed_entries WHERE object_id = ?1 AND feed_kind = 'root_work')",
+            [id.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?
+    };
     let project_feed = format!("project:{}", record.project_id.0);
     if !has_root {
         return Ok(Some(HashSet::from([project_feed])));
@@ -500,6 +709,7 @@ fn expected_refused_remote_feeds(
 fn expected_work_memory_feeds(
     connection: &Connection,
     work_items: &HashMap<String, serde_json::Value>,
+    raw_occurrences: Option<&HashMap<String, Vec<(String, String)>>>,
     object_id: &str,
     version: &MemoryVersion,
 ) -> Result<Option<HashSet<String>>, StoreError> {
@@ -523,24 +733,33 @@ fn expected_work_memory_feeds(
     if item_project != project.0 {
         return Ok(None);
     }
-    let mut statement = connection.prepare(
-        "SELECT feed_kind, feed_id FROM work_feed_entries
-         WHERE object_id = ?1 ORDER BY feed_kind, feed_id",
-    )?;
-    let feeds = statement
-        .query_map([object_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut expected = HashSet::new();
+    let fallback_feeds;
+    let feeds: &[(String, String)] = if let Some(raw_map) = raw_occurrences {
+        let Some(entries) = raw_map.get(object_id) else {
+            return Ok(None);
+        };
+        entries.as_slice()
+    } else {
+        fallback_feeds = connection
+            .prepare("SELECT feed_kind, feed_id FROM work_feed_entries WHERE object_id = ?1")?
+            .query_map([object_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if fallback_feeds.is_empty() {
+            return Ok(None);
+        }
+        fallback_feeds.as_slice()
+    };
+    let mut expected = HashSet::with_capacity(feeds.len());
     for (kind, id) in feeds {
         let valid = match kind.as_str() {
-            "project" => id == project.0,
-            "root_work" => id == root_id.0.to_string(),
+            "project" => id == &project.0,
+            "root_work" => id == &root_id.0.to_string(),
             "run_execution" => connection
                 .query_row(
                     "SELECT work_id FROM work_runs WHERE run_id = ?1",
-                    [&id],
+                    [id.as_str()],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?
@@ -695,6 +914,8 @@ fn verify_cross_feed_order(
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) {
+    let mut parent_by_child: HashMap<&str, String> = HashMap::new();
+    let mut children_by_parent: HashMap<String, HashSet<&str>> = HashMap::new();
     for (feed, sequence) in feed_sequences {
         let parent_feed = if let Some(root_id) = feed.strip_prefix("root_work:") {
             work_items.get(root_id).and_then(|item| {
@@ -714,21 +935,51 @@ fn verify_cross_feed_order(
         } else {
             None
         };
-        let Some(parent_feed) = parent_feed else {
+        if let Some(parent_feed) = parent_feed {
+            parent_by_child.insert(feed.as_str(), parent_feed.clone());
+            children_by_parent
+                .entry(parent_feed)
+                .or_default()
+                .insert(feed.as_str());
+        }
+    }
+
+    // Group each parent feed's entries once in O(N) instead of scanning the
+    // full parent feed for every child feed in O(children * N).
+    let mut projected_by_child: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (parent_feed, children) in &children_by_parent {
+        let Some(parent_sequence) = feed_sequences.get(parent_feed) else {
             continue;
         };
+        for hash in parent_sequence {
+            let Some(feeds) = expected_occurrences.get(hash) else {
+                continue;
+            };
+            for candidate in feeds {
+                if let Some(&child) = children.get(candidate.as_str()) {
+                    projected_by_child
+                        .entry(child)
+                        .or_default()
+                        .push(hash.as_str());
+                }
+            }
+        }
+    }
+
+    for (feed, sequence) in feed_sequences {
+        if !parent_by_child.contains_key(feed.as_str()) {
+            continue;
+        }
         *checked += 1;
-        let parent_projection = feed_sequences
-            .get(&parent_feed)
-            .into_iter()
-            .flatten()
-            .filter(|hash| {
-                expected_occurrences
-                    .get(*hash)
-                    .is_some_and(|feeds| feeds.contains(feed))
-            })
-            .collect::<Vec<_>>();
-        if parent_projection != sequence.iter().collect::<Vec<_>>() {
+        let projected = projected_by_child
+            .get(feed.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        let actual_matches = projected.len() == sequence.len()
+            && projected
+                .iter()
+                .zip(sequence.iter())
+                .all(|(left, right)| *left == right.as_str());
+        if !actual_matches {
             invalid.push(format!("work_feed_order:{feed}"));
         }
     }

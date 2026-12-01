@@ -267,31 +267,32 @@ impl SqliteStore {
     }
 }
 
+#[cfg(test)]
 pub(super) fn verify_work_graph_snapshot_saved_events_on(
     connection: &Connection,
 ) -> Result<(usize, Vec<String>), StoreError> {
+    verify_work_graph_snapshot_saved_events_with_inventory_on(connection, None)
+}
+
+pub(super) fn verify_work_graph_snapshot_saved_events_with_inventory_on(
+    connection: &Connection,
+    inventory: Option<&super::doctor::DoctorObjectInventory>,
+) -> Result<(usize, Vec<String>), StoreError> {
     if connection.is_autocommit() {
         let snapshot = connection.unchecked_transaction()?;
-        let report = verify_work_graph_snapshot_saved_events_on(&snapshot)?;
+        let report =
+            verify_work_graph_snapshot_saved_events_with_inventory_on(&snapshot, inventory)?;
         snapshot.commit()?;
         return Ok(report);
     }
-    let rows = connection
-        .prepare(
-            "SELECT object_id, canonical_json
-             FROM objects WHERE object_kind = 'work_graph_snapshot_saved'
-             ORDER BY object_id",
-        )?
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
     let mut invalid = Vec::new();
     let mut attempt_ids = HashSet::new();
-    for (stored_hash, bytes) in &rows {
+    let mut checked = 0_usize;
+    let mut check_saved = |stored_hash: String, bytes: Vec<u8>| {
+        checked += 1;
         let valid = ObjectId::from_stored(stored_hash.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_hash.clone()))
-            .and_then(|hash| CanonicalObject::stored(&hash, bytes.clone()))
+            .and_then(|hash| CanonicalObject::stored(&hash, bytes))
             .and_then(|object| object.decode::<WorkGraphSnapshotSavedEvent>())
             .and_then(|event| {
                 validate_saved_event(&event, None)?;
@@ -306,21 +307,31 @@ pub(super) fn verify_work_graph_snapshot_saved_events_on(
         if !valid {
             invalid.push(format!("work_graph_snapshot_saved:{stored_hash}"));
         }
-    }
-    let mut checked = rows.len();
-    let loaded_rows = connection
-        .prepare(
+    };
+    if let Some(inventory) = inventory {
+        let mut lookup =
+            connection.prepare("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
+        for stored_hash in &inventory.graph_snapshot_saved_ids {
+            let bytes: Vec<u8> = lookup.query_row([stored_hash.as_str()], |row| row.get(0))?;
+            check_saved(stored_hash.clone(), bytes);
+        }
+    } else {
+        let mut statement = connection.prepare(
             "SELECT object_id, canonical_json
-             FROM objects WHERE object_kind = 'work_graph_snapshot_loaded'
+             FROM objects WHERE object_kind = 'work_graph_snapshot_saved'
              ORDER BY object_id",
-        )?
-        .query_map([], |row| {
+        )?;
+        let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    checked += loaded_rows.len();
+        })?;
+        for row in rows {
+            let (stored_hash, bytes) = row?;
+            check_saved(stored_hash, bytes);
+        }
+    }
     let mut load_attempt_ids = HashSet::new();
-    for (stored_hash, bytes) in loaded_rows {
+    let mut check_loaded = |stored_hash: String, bytes: Vec<u8>| {
+        checked += 1;
         let valid = ObjectId::from_stored(stored_hash.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_hash.clone()))
             .and_then(|hash| CanonicalObject::stored(&hash, bytes))
@@ -337,6 +348,27 @@ pub(super) fn verify_work_graph_snapshot_saved_events_on(
             .is_ok();
         if !valid {
             invalid.push(format!("work_graph_snapshot_loaded:{stored_hash}"));
+        }
+    };
+    if let Some(inventory) = inventory {
+        let mut lookup =
+            connection.prepare("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
+        for stored_hash in &inventory.graph_snapshot_loaded_ids {
+            let bytes: Vec<u8> = lookup.query_row([stored_hash.as_str()], |row| row.get(0))?;
+            check_loaded(stored_hash.clone(), bytes);
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT object_id, canonical_json
+             FROM objects WHERE object_kind = 'work_graph_snapshot_loaded'
+             ORDER BY object_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (stored_hash, bytes) = row?;
+            check_loaded(stored_hash, bytes);
         }
     }
     Ok((checked, invalid))

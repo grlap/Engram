@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use super::{
     CONTROL_POLICY_OPERATION_FINGERPRINT_SCHEMA_VERSION, CONTROL_POLICY_STATE_SCHEMA_VERSION,
     CanonicalObject, Connection, ControlPolicyRecoveryFinding, ControlPolicyRecoveryReport,
@@ -10,6 +12,1039 @@ use super::{
 
 #[cfg(test)]
 mod tests;
+
+/// Maintenance SQLite page cache (256 MiB) applied for the duration of
+/// `SqliteStore::verify_all()` so multi-gigabyte stores do not thrash SQLite's
+/// 2 MiB default cache. `mmap_size` is intentionally left untouched so I/O
+/// errors on damaged files or failing storage remain catchable SQLite errors
+/// rather than uncatchable SIGBUS / `EXCEPTION_IN_PAGE_ERROR` crashes.
+const DOCTOR_VERIFY_CACHE_SIZE_KIB: i64 = -262_144;
+
+/// Shared zero-allocation JSON wire helpers matching SQLite JSON1's
+/// first-key-wins selector and 1,000-level nesting depth limit (`JSON_MAX_DEPTH`).
+pub(in crate::storage) mod json_wire {
+    /// Bundled SQLite JSON1 maximum nesting depth (`JSON_MAX_DEPTH = 1000`).
+    pub(crate) const SQLITE_JSON_MAX_DEPTH: usize = 1_000;
+
+    /// Returns `true` if `bytes` contains a raw NUL byte, `\u0000`, a malformed
+    /// `\u` escape, or any non-RFC-8259 backslash escape (such as JSON5 `\xHH`
+    /// or `\'`). Valid non-NUL RFC 8259 `\uXXXX` escapes (for example `\u001b`
+    /// in work titles) return `false` so unrelated string values stay on the
+    /// fast path while object keys and SQL-read fields are still guarded by
+    /// `first_path_raw_slice` and `has_ambiguous_json_escape_or_nul`.
+    pub(crate) fn has_non_rfc_or_nul_escape(bytes: &[u8]) -> bool {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == 0 {
+                return true;
+            }
+            if b == b'\\' {
+                let Some(&next) = bytes.get(i + 1) else {
+                    return true;
+                };
+                match next {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        i += 2;
+                    }
+                    b'u' => {
+                        let Some(hex) = bytes.get(i + 2..i + 6) else {
+                            return true;
+                        };
+                        if !hex.iter().all(u8::is_ascii_hexdigit) || hex == b"0000" {
+                            return true;
+                        }
+                        i += 6;
+                    }
+                    _ => return true,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `bytes` contains a raw NUL byte or any backslash escape
+    /// other than the basic JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`,
+    /// `\r`, `\t`). This flags `\uXXXX` (including `\u0000` NUL-truncation
+    /// keys), JSON5 `\xHH` / line-continuation escapes, and raw NUL-terminated
+    /// BLOBs while keeping ordinary Windows paths (`\\u...`) on the fast path.
+    pub(crate) fn has_ambiguous_json_escape_or_nul(bytes: &[u8]) -> bool {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == 0 {
+                return true;
+            }
+            if b == b'\\' {
+                let Some(&next) = bytes.get(i + 1) else {
+                    return true;
+                };
+                if !matches!(next, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    return true;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `bytes` has balanced JSON container delimiters whose
+    /// nesting depth never exceeds SQLite JSON1's `JSON_MAX_DEPTH` (1,000).
+    pub(crate) fn depth_within_sqlite_limit(bytes: &[u8]) -> bool {
+        let mut depth = 0_usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &b in bytes {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        if depth > SQLITE_JSON_MAX_DEPTH {
+                            return false;
+                        }
+                    }
+                    b'}' | b']' => {
+                        if depth == 0 {
+                            return false;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        !in_string && depth == 0
+    }
+
+    fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    }
+
+    fn scan_string_end(bytes: &[u8], start_quote: usize) -> Option<(usize, bool)> {
+        if bytes.get(start_quote) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start_quote + 1;
+        let mut has_escape = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    has_escape = true;
+                    i += 2;
+                }
+                b'"' => return Some((i + 1, has_escape)),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn scan_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let first = *bytes.get(start)?;
+        match first {
+            b'"' => scan_string_end(bytes, start).map(|(end, _)| end),
+            b'{' | b'[' => {
+                let mut i = start;
+                let mut depth = 0_usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_string = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_string = true,
+                            b'{' | b'[' => {
+                                depth += 1;
+                                if depth > SQLITE_JSON_MAX_DEPTH {
+                                    return None;
+                                }
+                            }
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(i + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => {
+                let mut i = start;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                (i > start).then_some(i)
+            }
+        }
+    }
+
+    /// Navigates `bytes` along `path` using first-key-wins semantics matching
+    /// SQLite `json_extract`. Returns:
+    /// - `Ok(Some(raw))`: exact raw JSON slice of the first matching value
+    /// - `Ok(None)`: path cleanly absent or parent is not an object
+    /// - `Err(())`: depth exceeds SQLite's limit, an inspected object key
+    ///   contains a backslash escape, or syntax is malformed (caller should
+    ///   fall back to SQLite).
+    pub(crate) fn first_path_raw_slice<'a>(
+        bytes: &'a [u8],
+        path: &[&str],
+    ) -> Result<Option<&'a [u8]>, ()> {
+        if !depth_within_sqlite_limit(bytes) {
+            return Err(());
+        }
+        let start = skip_ws(bytes, 0);
+        let end = scan_value_end(bytes, start).ok_or(())?;
+        if skip_ws(bytes, end) != bytes.len() {
+            return Err(());
+        }
+        let mut cur = &bytes[start..end];
+        for &segment in path {
+            if cur.first() != Some(&b'{') {
+                return Ok(None);
+            }
+            let mut i = skip_ws(cur, 1);
+            if cur.get(i) == Some(&b'}') {
+                return Ok(None);
+            }
+            let mut found = None;
+            loop {
+                let (key_end, has_escape) = scan_string_end(cur, i).ok_or(())?;
+                if has_escape {
+                    return Err(());
+                }
+                let key_bytes = &cur[i + 1..key_end - 1];
+                i = skip_ws(cur, key_end);
+                if cur.get(i) != Some(&b':') {
+                    return Err(());
+                }
+                i = skip_ws(cur, i + 1);
+                let val_end = scan_value_end(cur, i).ok_or(())?;
+                if key_bytes == segment.as_bytes() {
+                    found = Some(&cur[i..val_end]);
+                    break;
+                }
+                i = skip_ws(cur, val_end);
+                match cur.get(i) {
+                    Some(&b',') => {
+                        i = skip_ws(cur, i + 1);
+                    }
+                    Some(&b'}') => break,
+                    _ => return Err(()),
+                }
+            }
+            match found {
+                Some(next) => cur = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    /// Returns `true` iff `bytes` is within SQLite JSON1's depth limit and the
+    /// first-key-wins raw JSON value at `path` is an unescaped JSON string
+    /// matching `expected` byte-for-byte.
+    pub(crate) fn raw_string_equals(bytes: &[u8], path: &[&str], expected: &str) -> bool {
+        let Ok(Some(raw)) = first_path_raw_slice(bytes, path) else {
+            return false;
+        };
+        raw.len() == expected.len() + 2
+            && raw.first() == Some(&b'"')
+            && raw.last() == Some(&b'"')
+            && &raw[1..raw.len() - 1] == expected.as_bytes()
+    }
+
+    /// Returns `true` iff `bytes` is within SQLite JSON1's depth limit and the
+    /// first-key-wins raw JSON value at `path` equals `expected` byte-for-byte.
+    pub(crate) fn raw_slice_equals(bytes: &[u8], path: &[&str], expected: &[u8]) -> bool {
+        matches!(first_path_raw_slice(bytes, path), Ok(Some(raw)) if raw == expected)
+    }
+
+    /// Returns `true` iff `bytes` is within SQLite JSON1's depth limit and the
+    /// first-key-wins raw JSON value at `path` is a canonical base-10 integer
+    /// matching `expected`.
+    pub(crate) fn raw_i64_equals(bytes: &[u8], path: &[&str], expected: i64) -> bool {
+        let mut buf = [0_u8; 24];
+        let text = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut buf[..]);
+            if write!(cursor, "{expected}").is_err() {
+                return false;
+            }
+            let len = usize::try_from(cursor.position()).unwrap_or(0);
+            &buf[..len]
+        };
+        raw_slice_equals(bytes, path, text)
+    }
+
+    /// Returns `true` iff `bytes` is within SQLite JSON1's depth limit and the
+    /// first-key-wins raw JSON value at `path` is the exact JSON boolean literal
+    /// (`true` or `false`) matching `expected`.
+    pub(crate) fn raw_bool_equals(bytes: &[u8], path: &[&str], expected: bool) -> bool {
+        raw_slice_equals(bytes, path, if expected { b"true" } else { b"false" })
+    }
+
+    /// Returns `true` iff `bytes` is within SQLite JSON1's depth limit, the
+    /// first-key-wins raw JSON string at `path` contains no ambiguous escapes
+    /// or NUL bytes, and it decodes to `expected`. Unlike `raw_string_equals`,
+    /// this handles ordinary JSON escapes such as `\\` in Windows paths, and
+    /// unrelated `\uXXXX` escapes elsewhere in `bytes` do not force fallback.
+    pub(crate) fn raw_decoded_string_equals(bytes: &[u8], path: &[&str], expected: &str) -> bool {
+        let Ok(Some(raw)) = first_path_raw_slice(bytes, path) else {
+            return false;
+        };
+        raw.first() == Some(&b'"')
+            && !has_ambiguous_json_escape_or_nul(raw)
+            && serde_json::from_slice::<String>(raw).ok().as_deref() == Some(expected)
+    }
+}
+
+/// Type alias for pre-indexed `(run_id, triggering_observation_id) -> obligation ids`.
+pub(super) type OpenedObligationsIndex =
+    HashMap<(crate::domain::WorkRunId, ObjectId), Vec<ObjectId>>;
+
+/// Compact work-scoped memory-version anchor extracted during the single-pass
+/// `objects` scan so `verify_anchored_memory_feeds` never retains full memory
+/// bodies in heap memory.
+pub(super) enum AnchoredMemoryRecord {
+    Invalid(String),
+    Work {
+        id: ObjectId,
+        project: crate::domain::ProjectId,
+        work: crate::domain::WorkId,
+    },
+}
+
+impl AnchoredMemoryRecord {
+    fn id_str(&self) -> &str {
+        match self {
+            Self::Invalid(id) => id.as_str(),
+            Self::Work { id, .. } => id.as_str(),
+        }
+    }
+}
+
+/// Exact classification of `SOURCE_RECORD_SQL AND SOURCE_CHANGED_SQL` captured
+/// during the single-pass `objects` scan. Any row that was not unambiguously
+/// classified (e.g. invalid JSON or `work_feed_entries.object_kind` mismatching
+/// `objects.object_kind`) falls back to SQL evaluation for that single row.
+#[derive(Default)]
+pub(super) struct SourceChangedIndex {
+    execution_obs_seen: HashSet<String>,
+    execution_obs_changed: HashSet<String>,
+    unadmitted_obs_seen: HashSet<String>,
+    unadmitted_obs_changed: HashSet<String>,
+}
+
+impl SourceChangedIndex {
+    fn record_execution_observation(&mut self, id: &str, bytes: &[u8]) {
+        if let Some(changed) = first_top_level_source_changed(bytes) {
+            self.execution_obs_seen.insert(id.to_owned());
+            if changed {
+                self.execution_obs_changed.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn record_unadmitted_observation(&mut self, id: &str, bytes: &[u8]) {
+        if let Some(changed) = first_top_level_unadmitted_source_change(bytes) {
+            self.unadmitted_obs_seen.insert(id.to_owned());
+            if changed {
+                self.unadmitted_obs_changed.insert(id.to_owned());
+            }
+        }
+    }
+
+    /// Evaluates `SOURCE_RECORD_SQL AND SOURCE_CHANGED_SQL` for one
+    /// `run_execution` feed entry, using the precomputed index when the row's
+    /// `objects.object_kind` matched `entry_kind` and was unambiguously parsed,
+    /// or falling back to SQL for that single row otherwise.
+    pub(super) fn matches_feed_entry(
+        &self,
+        connection: &Connection,
+        entry_kind: &str,
+        object_id: &str,
+    ) -> Result<bool, StoreError> {
+        match entry_kind {
+            "execution_observation" if self.execution_obs_seen.contains(object_id) => {
+                Ok(self.execution_obs_changed.contains(object_id))
+            }
+            "unadmitted_execution_observation" if self.unadmitted_obs_seen.contains(object_id) => {
+                Ok(self.unadmitted_obs_changed.contains(object_id))
+            }
+            _ => {
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM (SELECT ?1 AS object_kind) entry
+                         JOIN objects object ON object.object_id = ?2
+                         WHERE {} AND {}
+                     )",
+                    super::work::SOURCE_RECORD_SQL,
+                    super::work::SOURCE_CHANGED_SQL
+                ))?;
+                let matched: bool =
+                    statement.query_row(params![entry_kind, object_id], |row| row.get(0))?;
+                Ok(matched)
+            }
+        }
+    }
+}
+
+/// Parses the first top-level `"source_changed"` field from JSON bytes without
+/// allocating a DOM tree, matching SQLite's `json_extract(doc, '$.source_changed') = 1`
+/// (first key wins on duplicates, boolean `true`, integer `1`, or real `1.0`,
+/// and SQLite JSON1's 1,000-level nesting limit).
+/// Returns `None` if the bytes are outside SQLite's parser limits or not a valid JSON object.
+fn first_top_level_source_changed(bytes: &[u8]) -> Option<bool> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct FlagValue(bool);
+    impl<'de> serde::Deserialize<'de> for FlagValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct FlagVisitor;
+            impl<'de> Visitor<'de> for FlagVisitor {
+                type Value = FlagValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(FlagValue(v))
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(FlagValue(v == 1))
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(FlagValue(v == 1))
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                    Ok(FlagValue(v.to_bits() == 1.0_f64.to_bits()))
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(FlagValue(false))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(FlagValue(false))
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(FlagValue(false))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(FlagValue(false))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(FlagValue(false))
+                }
+            }
+            deserializer.deserialize_any(FlagVisitor)
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut first: Option<bool> = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if first.is_none() && key == "source_changed" {
+                    first = Some(map.next_value::<FlagValue>()?.0);
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(Some(first.unwrap_or(false)))
+        }
+    }
+
+    if !json_wire::depth_within_sqlite_limit(bytes)
+        || json_wire::has_ambiguous_json_escape_or_nul(bytes)
+    {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let result = de.deserialize_map(RootVisitor).ok().flatten()?;
+    de.end().ok()?;
+    Some(result)
+}
+
+/// Parses the first top-level `"accounting"` object's first `"kind"` field
+/// without allocating a DOM tree, matching SQLite's
+/// `json_extract(doc, '$.accounting.kind') = 'source_change'`.
+fn first_top_level_unadmitted_source_change(bytes: &[u8]) -> Option<bool> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct AccountingValue(bool);
+    impl<'de> serde::Deserialize<'de> for AccountingValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct AccountingVisitor;
+            impl<'de> Visitor<'de> for AccountingVisitor {
+                type Value = AccountingValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(AccountingValue(false))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(AccountingValue(false))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut first: Option<bool> = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if first.is_none() && key == "kind" {
+                            let val: Option<std::borrow::Cow<'de, str>> =
+                                map.next_value::<KindStr>()?.0;
+                            first = Some(val.as_deref() == Some("source_change"));
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(AccountingValue(first.unwrap_or(false)))
+                }
+            }
+            deserializer.deserialize_any(AccountingVisitor)
+        }
+    }
+
+    struct KindStr<'de>(Option<std::borrow::Cow<'de, str>>);
+    impl<'de> serde::Deserialize<'de> for KindStr<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StrVisitor;
+            impl<'de> Visitor<'de> for StrVisitor {
+                type Value = KindStr<'de>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                    Ok(KindStr(Some(std::borrow::Cow::Borrowed(v))))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(KindStr(Some(std::borrow::Cow::Owned(v.to_owned()))))
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(KindStr(None))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(KindStr(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(KindStr(None))
+                }
+            }
+            deserializer.deserialize_any(StrVisitor)
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut first: Option<bool> = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if first.is_none() && key == "accounting" {
+                    first = Some(map.next_value::<AccountingValue>()?.0);
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(Some(first.unwrap_or(false)))
+        }
+    }
+
+    if !json_wire::depth_within_sqlite_limit(bytes)
+        || json_wire::has_ambiguous_json_escape_or_nul(bytes)
+    {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let result = de.deserialize_map(RootVisitor).ok().flatten()?;
+    de.end().ok()?;
+    Some(result)
+}
+
+/// Single-pass `objects` inventory collected during `SqliteStore::verify_all()`
+/// so downstream integrity checks reuse the initial sequential scan rather than
+/// rescanning `objects` repeatedly without an `object_kind` index. Retains only
+/// object IDs and compact extracted facts — never full object bodies.
+pub(super) struct DoctorObjectInventory {
+    pub(super) work_restored_records: Vec<String>,
+    pub(super) work_obligations: Vec<String>,
+    pub(super) work_obligation_resolutions: Vec<String>,
+    pub(super) work_restored_evidence: Vec<String>,
+    pub(super) anchored_memory_versions: Vec<AnchoredMemoryRecord>,
+    pub(super) graph_snapshot_saved_ids: Vec<String>,
+    pub(super) graph_snapshot_loaded_ids: Vec<String>,
+    pub(super) evidence_manifest_count: usize,
+    pub(super) feed_required_objects: Vec<(&'static str, String)>,
+    pub(super) raw_occurrence_watch_ids: HashSet<String>,
+    pub(super) completion_reported_events: Option<Vec<(String, String)>>,
+    pub(super) imported_evidence_ids: HashSet<String>,
+    pub(super) opened_obligations: Option<OpenedObligationsIndex>,
+    pub(super) source_changed: SourceChangedIndex,
+    ids_by_kind: HashMap<String, Vec<String>>,
+    work_obligation_triggers: HashMap<String, ObjectId>,
+    canonical_imported_originals: Option<HashSet<String>>,
+}
+
+impl DoctorObjectInventory {
+    pub(super) fn new(imported_evidence_ids: HashSet<String>) -> Self {
+        Self {
+            work_restored_records: Vec::new(),
+            work_obligations: Vec::new(),
+            work_obligation_resolutions: Vec::new(),
+            work_restored_evidence: Vec::new(),
+            anchored_memory_versions: Vec::new(),
+            graph_snapshot_saved_ids: Vec::new(),
+            graph_snapshot_loaded_ids: Vec::new(),
+            evidence_manifest_count: 0,
+            feed_required_objects: Vec::new(),
+            raw_occurrence_watch_ids: HashSet::new(),
+            completion_reported_events: Some(Vec::new()),
+            imported_evidence_ids,
+            opened_obligations: None,
+            source_changed: SourceChangedIndex::default(),
+            ids_by_kind: HashMap::new(),
+            work_obligation_triggers: HashMap::new(),
+            canonical_imported_originals: Some(HashSet::new()),
+        }
+    }
+
+    pub(super) fn ids_by_kind(&self, kind: &str) -> &[String] {
+        self.ids_by_kind.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn canonical_imported_originals(&self) -> Option<&HashSet<String>> {
+        self.canonical_imported_originals.as_ref()
+    }
+
+    fn note_invalid_object(&mut self, kind: &str) {
+        match kind {
+            "work_event" => self.completion_reported_events = None,
+            "task_sync_evidence_admission" => self.canonical_imported_originals = None,
+            _ => {}
+        }
+    }
+
+    pub(super) fn record(&mut self, id: &str, kind: &str, bytes: &[u8]) {
+        if let Some(static_kind) = work_feed_required_object_kind(kind) {
+            self.feed_required_objects
+                .push((static_kind, id.to_owned()));
+        }
+        if matches!(
+            kind,
+            "memory_version"
+                | "memory_assertion_event"
+                | crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND
+        ) {
+            self.raw_occurrence_watch_ids.insert(id.to_owned());
+        }
+        if kind == "task_sync_evidence_pack_manifest" {
+            self.evidence_manifest_count += 1;
+        } else if kind.starts_with("task_sync_")
+            || matches!(
+                kind,
+                "remote_terminal_origin"
+                    | "remote_verification_association"
+                    | "imported_evidence_consumption"
+            )
+        {
+            self.ids_by_kind
+                .entry(kind.to_owned())
+                .or_default()
+                .push(id.to_owned());
+        }
+        match kind {
+            "work_restored_record" => self.work_restored_records.push(id.to_owned()),
+            "work_obligation" => {
+                self.work_obligations.push(id.to_owned());
+                if !json_wire::has_ambiguous_json_escape_or_nul(bytes)
+                    && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
+                    && let Ok(Some(raw_trigger)) =
+                        json_wire::first_path_raw_slice(bytes, &["triggering_observation"])
+                    && let Ok(trigger_str) = serde_json::from_slice::<String>(raw_trigger)
+                    && let Some(trigger) = ObjectId::from_stored(trigger_str)
+                {
+                    self.work_obligation_triggers.insert(id.to_owned(), trigger);
+                }
+            }
+            "work_obligation_resolution" => self.work_obligation_resolutions.push(id.to_owned()),
+            "work_restored_evidence" => self.work_restored_evidence.push(id.to_owned()),
+            "memory_version" => {
+                if !self.imported_evidence_ids.contains(id) {
+                    let Some(hash) = ObjectId::from_stored(id.to_owned()) else {
+                        self.anchored_memory_versions
+                            .push(AnchoredMemoryRecord::Invalid(id.to_owned()));
+                        return;
+                    };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                        self.anchored_memory_versions
+                            .push(AnchoredMemoryRecord::Invalid(id.to_owned()));
+                        return;
+                    };
+                    if value
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(u64::from(SCHEMA_VERSION))
+                    {
+                        return;
+                    }
+                    if let Ok(MemoryVersion {
+                        scope: Scope::Work { project, work },
+                        ..
+                    }) = serde_json::from_slice::<MemoryVersion>(bytes)
+                    {
+                        self.anchored_memory_versions
+                            .push(AnchoredMemoryRecord::Work {
+                                id: hash,
+                                project,
+                                work,
+                            });
+                    }
+                }
+            }
+            "work_graph_snapshot_saved" => self.graph_snapshot_saved_ids.push(id.to_owned()),
+            "work_graph_snapshot_loaded" => self.graph_snapshot_loaded_ids.push(id.to_owned()),
+            "execution_observation" => {
+                self.source_changed.record_execution_observation(id, bytes);
+            }
+            "unadmitted_execution_observation" => {
+                self.source_changed.record_unadmitted_observation(id, bytes);
+            }
+            "work_event" => {
+                if self.completion_reported_events.is_none() {
+                    return;
+                }
+                if !json_wire::depth_within_sqlite_limit(bytes)
+                    || json_wire::has_ambiguous_json_escape_or_nul(bytes)
+                {
+                    self.completion_reported_events = None;
+                    return;
+                }
+                if bytes
+                    .windows(b"completion_reported".len())
+                    .any(|window| window == b"completion_reported")
+                {
+                    if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
+                        self.completion_reported_events = None;
+                        return;
+                    }
+                    match json_wire::first_path_raw_slice(bytes, &["transition", "kind"]) {
+                        Ok(Some(kind_raw)) => {
+                            if serde_json::from_slice::<String>(kind_raw).ok().as_deref()
+                                == Some("completion_reported")
+                            {
+                                match json_wire::first_path_raw_slice(
+                                    bytes,
+                                    &["transition", "record"],
+                                ) {
+                                    Ok(Some(rec_raw)) => {
+                                        if let Ok(record) =
+                                            serde_json::from_slice::<String>(rec_raw)
+                                        {
+                                            if let Some(events) =
+                                                &mut self.completion_reported_events
+                                            {
+                                                events.push((id.to_owned(), record));
+                                            }
+                                        } else {
+                                            // Non-string record value diverges from SQL row.get::<String>;
+                                            // fall back to SQL for seed_restored_projection_expectations.
+                                            self.completion_reported_events = None;
+                                        }
+                                    }
+                                    _ => {
+                                        self.completion_reported_events = None;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            self.completion_reported_events = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, connection: &Connection) -> Result<(), StoreError> {
+        self.work_restored_records.sort();
+        self.work_obligations.sort();
+        self.work_obligation_resolutions.sort();
+        self.work_restored_evidence.sort();
+        self.anchored_memory_versions
+            .sort_by(|a, b| a.id_str().cmp(b.id_str()));
+        self.graph_snapshot_saved_ids.sort();
+        self.graph_snapshot_loaded_ids.sort();
+        self.feed_required_objects
+            .sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        for ids in self.ids_by_kind.values_mut() {
+            ids.sort();
+        }
+        let admission_ids = self
+            .ids_by_kind
+            .get("task_sync_evidence_admission")
+            .map_or(&[][..], Vec::as_slice);
+        if !admission_ids.is_empty()
+            && let Some(imported_set) = &mut self.canonical_imported_originals
+        {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
+            let mut faithful = true;
+            for id in admission_ids {
+                let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+                if json_wire::has_ambiguous_json_escape_or_nul(&bytes)
+                    || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+                {
+                    faithful = false;
+                    break;
+                }
+                match json_wire::first_path_raw_slice(&bytes, &["imported_objects"]) {
+                    Ok(Some(raw_array)) => {
+                        if let Ok(items) =
+                            serde_json::from_slice::<Vec<serde_json::Value>>(raw_array)
+                        {
+                            for item in items {
+                                if let Some(imported_id) = item.as_str() {
+                                    imported_set.insert(imported_id.to_owned());
+                                }
+                            }
+                        } else {
+                            faithful = false;
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        faithful = false;
+                        break;
+                    }
+                }
+            }
+            if !faithful {
+                self.canonical_imported_originals = None;
+            }
+        }
+        let mut statement = connection.prepare(
+            "SELECT feed_id, object_id
+             FROM work_feed_entries
+             WHERE feed_kind = 'run_execution'
+               AND object_kind = 'work_obligation'
+             ORDER BY feed_id, position",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut index: OpenedObligationsIndex = HashMap::new();
+        let mut faithful = true;
+        while let Some(row) = rows.next()? {
+            let (
+                rusqlite::types::ValueRef::Text(run_bytes),
+                rusqlite::types::ValueRef::Text(ob_bytes),
+            ) = (row.get_ref(0)?, row.get_ref(1)?)
+            else {
+                faithful = false;
+                break;
+            };
+            let (Ok(stored_run_id), Ok(stored_obligation_id)) = (
+                std::str::from_utf8(run_bytes),
+                std::str::from_utf8(ob_bytes),
+            ) else {
+                faithful = false;
+                break;
+            };
+            let Some(trigger) = self.work_obligation_triggers.get(stored_obligation_id) else {
+                faithful = false;
+                break;
+            };
+            let Ok(parsed_uuid) = uuid::Uuid::parse_str(stored_run_id) else {
+                faithful = false;
+                break;
+            };
+            if parsed_uuid.to_string() != stored_run_id {
+                faithful = false;
+                break;
+            }
+            let Some(obligation_id) = ObjectId::from_stored(stored_obligation_id.to_owned()) else {
+                faithful = false;
+                break;
+            };
+            index
+                .entry((crate::domain::WorkRunId(parsed_uuid), trigger.clone()))
+                .or_default()
+                .push(obligation_id);
+        }
+        self.opened_obligations = faithful.then_some(index);
+        self.work_obligation_triggers.clear();
+        self.work_obligation_triggers.shrink_to_fit();
+        Ok(())
+    }
+}
+
+pub(super) fn work_feed_required_object_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "work_event" => Some("work_event"),
+        "work_checkpoint" => Some("work_checkpoint"),
+        "work_evidence" => Some("work_evidence"),
+        "work_restored_evidence" => Some("work_restored_evidence"),
+        "work_observation" => Some("work_observation"),
+        "work_source_proposal" => Some("work_source_proposal"),
+        "verification_evidence" => Some("verification_evidence"),
+        "environment_evidence" => Some("environment_evidence"),
+        "imported_evidence_consumption" => Some("imported_evidence_consumption"),
+        "named_root_binding" => Some("named_root_binding"),
+        "registered_host_run" => Some("registered_host_run"),
+        "remote_terminal_origin" => Some("remote_terminal_origin"),
+        "remote_verification_association" => Some("remote_verification_association"),
+        "work_obligation" => Some("work_obligation"),
+        "work_obligation_resolution" => Some("work_obligation_resolution"),
+        "unadmitted_execution_observation" => Some("unadmitted_execution_observation"),
+        "task_sync_import_planning" => Some("task_sync_import_planning"),
+        "task_sync_producing_origin" => Some("task_sync_producing_origin"),
+        "task_sync_origin_recovery" => Some("task_sync_origin_recovery"),
+        "task_sync_reconciliation_hold" => Some("task_sync_reconciliation_hold"),
+        "task_sync_shared_import_version" => Some("task_sync_shared_import_version"),
+        _ => None,
+    }
+}
+
+struct MaintenanceCacheGuard<'a> {
+    connection: &'a Connection,
+    previous_cache_size: Option<i64>,
+}
+
+impl<'a> MaintenanceCacheGuard<'a> {
+    fn enter(connection: &'a Connection) -> Result<Self, StoreError> {
+        let main = Some("main");
+        let current: i64 = connection.pragma_query_value(main, "cache_size", |row| row.get(0))?;
+        let page_size: i64 = connection.pragma_query_value(main, "page_size", |row| row.get(0))?;
+        let current_bytes = if current < 0 {
+            current.saturating_neg().saturating_mul(1024)
+        } else {
+            current.saturating_mul(page_size)
+        };
+        let target_bytes = DOCTOR_VERIFY_CACHE_SIZE_KIB
+            .saturating_neg()
+            .saturating_mul(1024);
+        let previous_cache_size = if current_bytes < target_bytes {
+            connection.pragma_update(main, "cache_size", DOCTOR_VERIFY_CACHE_SIZE_KIB)?;
+            Some(current)
+        } else {
+            None
+        };
+        Ok(Self {
+            connection,
+            previous_cache_size,
+        })
+    }
+}
+
+impl Drop for MaintenanceCacheGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous_cache_size {
+            let _ = self
+                .connection
+                .pragma_update(Some("main"), "cache_size", previous);
+        }
+    }
+}
+
+fn load_imported_evidence_ids_on(connection: &Connection) -> Result<HashSet<String>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT object_id FROM work_task_sync_evidence_imported")?;
+    let mut rows = statement.query([])?;
+    let mut ids = HashSet::new();
+    while let Some(row) = rows.next()? {
+        if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)?
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            ids.insert(text.to_owned());
+        }
+    }
+    Ok(ids)
+}
 
 fn verification_evidence_shape_failure(bytes: &[u8]) -> Option<String> {
     serde_json::from_slice::<crate::domain::VerificationEvidence>(bytes)
@@ -70,10 +1105,18 @@ impl SqliteStore {
             snapshot.commit()?;
             return Ok(report);
         }
+        let _cache_guard = MaintenanceCacheGuard::enter(&self.connection)?;
         let _origin_scope = super::work::task_sync::enter_origin_scope(&self.connection)?;
-        let mut statement = self.connection.prepare(
-            "SELECT object_id, canonical_json, object_kind FROM objects ORDER BY object_id",
-        )?;
+        let imported_evidence_ids = load_imported_evidence_ids_on(&self.connection)?;
+        let mut inventory = DoctorObjectInventory::new(imported_evidence_ids);
+        // Scan `objects` in physical rowid order (sequential B-tree scan)
+        // instead of `ORDER BY object_id`, which walks `sqlite_autoindex_objects_1`
+        // in random SHA-256 order and performs O(N) random rowid lookups across
+        // multi-GB stores. Collected findings and inventory lists are sorted
+        // afterward so report order remains deterministic.
+        let mut statement = self
+            .connection
+            .prepare("SELECT object_id, canonical_json, object_kind FROM objects")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -85,6 +1128,7 @@ impl SqliteStore {
         let mut report = IntegrityReport::default();
         for row in rows {
             let (stored_hash, bytes, kind) = row?;
+            inventory.record(&stored_hash, &kind, &bytes);
             if kind == "verification_evidence"
                 && let Some(reason) = verification_evidence_shape_failure(&bytes)
             {
@@ -96,10 +1140,14 @@ impl SqliteStore {
             let valid = ObjectId::from_stored(stored_hash.clone())
                 .is_some_and(|expected| CanonicalObject::stored(&expected, bytes).is_ok());
             if !valid {
+                inventory.note_invalid_object(&kind);
                 report.invalid_objects.push(stored_hash);
             }
         }
         drop(statement);
+        report.invalid_objects.sort();
+        report.invalid_control_records.sort();
+        inventory.finish(&self.connection)?;
         report.snapshot =
             Self::read_integrity_snapshot_on(&self.connection, Some(report.checked_objects))?;
         Self::verify_memory_head_projections_on(
@@ -144,7 +1192,13 @@ impl SqliteStore {
         for row in operation_rows {
             let stored = row?;
             report.checked_control_records += 1;
-            if Self::verify_control_operation(&self.connection, &stored).is_err() {
+            if Self::verify_control_operation_with_obligations(
+                &self.connection,
+                &stored,
+                inventory.opened_obligations.as_ref(),
+            )
+            .is_err()
+            {
                 report
                     .invalid_control_records
                     .push(format!("control_operation:{}", stored.sequence));
@@ -174,11 +1228,15 @@ impl SqliteStore {
                     .push(format!("control_policy_operation:{}", stored.sequence));
             }
         }
-        let (checked_work_records, invalid_work_records) = self.verify_work_projections()?;
+        let (checked_work_records, invalid_work_records) =
+            self.verify_work_projections_with_inventory(&inventory)?;
         report.checked_work_records = checked_work_records;
         report.invalid_work_records = invalid_work_records;
         let (checked_graph_snapshot_audits, invalid_graph_snapshot_audits) =
-            super::graph_snapshot::verify_work_graph_snapshot_saved_events_on(&self.connection)?;
+            super::graph_snapshot::verify_work_graph_snapshot_saved_events_with_inventory_on(
+                &self.connection,
+                Some(&inventory),
+            )?;
         report.checked_graph_snapshot_audits = checked_graph_snapshot_audits;
         report.invalid_graph_snapshot_audits = invalid_graph_snapshot_audits;
         Ok(report)
@@ -600,9 +1658,10 @@ impl SqliteStore {
         )
     }
 
-    pub(super) fn verify_control_operation(
+    pub(super) fn verify_control_operation_with_obligations(
         connection: &Connection,
         stored: &StoredControlOperation,
+        opened_obligations: Option<&OpenedObligationsIndex>,
     ) -> Result<(), StoreError> {
         let intent = Self::decode_canonical_value(&stored.intent_hash, stored.intent_json.clone())?;
         let result: serde_json::Value = Self::decode_json_projection(&stored.result_json)?;
@@ -641,13 +1700,14 @@ impl SqliteStore {
                     )?
                 }
                 super::unadmitted_observation::EXECUTION_OBSERVE_OPERATION => {
-                    super::unadmitted_observation::execution_observe_row_matches(
+                    super::unadmitted_observation::execution_observe_row_matches_with_obligations(
                         connection,
                         &stored.session_id,
                         &stored.idempotency_key,
                         &stored.intent_hash,
                         &stored.intent_json,
                         result,
+                        opened_obligations,
                     )?
                 }
                 _ => false,

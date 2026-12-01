@@ -691,3 +691,65 @@ fn a_new_local_governing_revision_does_not_reuse_the_original_verdict() {
     );
     healthy(&fixture.store);
 }
+
+#[test]
+fn verify_all_inventory_matches_unindexed_task_sync_evidence_checks_on_tampered_rows() {
+    let root = repository();
+    let mut fixture = Fixture::new(root.path());
+    let request = prepare(&mut fixture, root.path(), false);
+    let actor = fixture.local_actor();
+    let decision_id = fixture
+        .store
+        .associate_imported_acceptance(&project(), &session(), &actor, &request, at(30))
+        .expect("record imported acceptance use");
+
+    let healthy_all = fixture.store.verify_all().expect("healthy verify_all");
+    let healthy_work = fixture
+        .store
+        .verify_work_projections()
+        .expect("healthy verify_work_projections");
+    assert!(healthy_all.is_healthy(), "{healthy_all:?}");
+    assert!(healthy_work.1.is_empty(), "{healthy_work:?}");
+
+    // Tamper work_task_sync_acceptance_uses.eligible to non-boolean integer 2 under
+    // ignore_check_constraints so both the inventory path and SQL path must reject it identically.
+    fixture
+        .store
+        .connection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .expect("allow tampered eligible integer");
+    fixture
+        .store
+        .connection
+        .execute(
+            "UPDATE work_task_sync_acceptance_uses SET eligible = 2 WHERE decision_id = ?1",
+            [decision_id.as_str()],
+        )
+        .expect("tamper eligible column");
+    fixture
+        .store
+        .connection
+        .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+        .expect("restore check constraints");
+
+    let mut all_findings = fixture
+        .store
+        .verify_all()
+        .expect("tampered verify_all")
+        .invalid_work_records;
+    let mut sql_findings = fixture
+        .store
+        .verify_work_projections()
+        .expect("tampered verify_work_projections")
+        .1;
+    all_findings.sort();
+    sql_findings.sort();
+    assert!(
+        !all_findings.is_empty(),
+        "verify_all must reject non-boolean eligible=2"
+    );
+    assert_eq!(
+        all_findings, sql_findings,
+        "inventory path must match SQL path on tampered eligible integer"
+    );
+}

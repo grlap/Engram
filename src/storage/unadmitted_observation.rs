@@ -101,13 +101,14 @@ fn receipt_of(
 /// # Errors
 ///
 /// Returns [`StoreError`] only when a row cannot be read.
-pub(super) fn execution_observe_row_matches(
+pub(super) fn execution_observe_row_matches_with_obligations(
     connection: &rusqlite::Connection,
     session_id: &str,
     idempotency_key: &str,
     intent_hash: &str,
     intent_json: &[u8],
     result: serde_json::Value,
+    opened_obligations: Option<&super::doctor::OpenedObligationsIndex>,
 ) -> Result<bool, StoreError> {
     use rusqlite::OptionalExtension;
     let Ok(receipt) = serde_json::from_value::<ExecutionObservationReceipt>(result) else {
@@ -149,11 +150,18 @@ pub(super) fn execution_observe_row_matches(
         &observation.observing_session,
         &input,
     ))?;
-    let opened = work::opened_obligations_of_on(
-        connection,
-        observation.binding.run_id,
-        &receipt.observation,
-    )?;
+    let opened = if let Some(index) = opened_obligations {
+        index
+            .get(&(observation.binding.run_id, receipt.observation.clone()))
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        work::opened_obligations_of_on(
+            connection,
+            observation.binding.run_id,
+            &receipt.observation,
+        )?
+    };
     let expected = receipt_of(
         &observation,
         receipt.observation.clone(),

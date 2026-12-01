@@ -741,7 +741,7 @@ fn apply_planned_changes(
 fn audit_origins(connection: &rusqlite::Connection) -> Result<(), StoreError> {
     let mut checked = 0;
     let mut failures = Vec::new();
-    super::origin::verify_origins(connection, &mut checked, &mut failures)?;
+    super::origin::verify_origins(connection, None, &mut checked, &mut failures)?;
     if failures.is_empty() {
         Ok(())
     } else {

@@ -302,7 +302,116 @@ pub(crate) fn rebuild(connection: &Connection) -> Result<()> {
 
 /// Parity in both directions over local uses; a row for a retained foreign
 /// use is extra.
-pub(crate) fn verify(connection: &Connection) -> Result<()> {
+fn verify_with_inventory(
+    connection: &Connection,
+    inventory: &crate::storage::doctor::DoctorObjectInventory,
+) -> Result<()> {
+    use crate::storage::doctor::json_wire;
+
+    let Some(imported_originals) = inventory.canonical_imported_originals() else {
+        return Err(invalid("inventory imported originals unavailable"));
+    };
+
+    let mut projections: std::collections::HashMap<String, (String, i64)> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = connection.prepare(
+            "SELECT decision_id, project_id, eligible FROM work_task_sync_acceptance_uses",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (
+                rusqlite::types::ValueRef::Text(decision_bytes),
+                rusqlite::types::ValueRef::Text(project_bytes),
+            ) = (row.get_ref(0)?, row.get_ref(1)?)
+            else {
+                return Err(invalid("non-text acceptance use projection"));
+            };
+            let (Ok(decision_id), Ok(project_id)) = (
+                std::str::from_utf8(decision_bytes),
+                std::str::from_utf8(project_bytes),
+            ) else {
+                return Err(invalid("non-utf8 acceptance use projection"));
+            };
+            projections.insert(
+                decision_id.to_owned(),
+                (project_id.to_owned(), row.get::<_, i64>(2)?),
+            );
+        }
+    }
+    let mut local_count = 0_usize;
+    let ids = inventory.ids_by_kind(KIND);
+    if !ids.is_empty() {
+        let mut lookup =
+            connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+        let mut sql_row_check = connection.prepare(
+            "SELECT EXISTS(SELECT 1 FROM objects object
+             LEFT JOIN work_task_sync_acceptance_uses projection ON projection.decision_id=object.object_id
+             WHERE object.object_id=?1 AND (
+                 projection.decision_id IS NULL
+                 OR projection.project_id IS NOT json_extract(object.canonical_json,'$.project')
+                 OR projection.eligible IS NOT (json_extract(object.canonical_json,'$.refusal') IS NULL)
+             ))",
+        )?;
+        for id in ids {
+            if imported_originals.contains(id.as_str()) {
+                continue;
+            }
+            local_count += 1;
+            let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+                || json_wire::has_ambiguous_json_escape_or_nul(&bytes)
+                || !json_wire::depth_within_sqlite_limit(&bytes)
+            {
+                let row_differs: bool = sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                if row_differs {
+                    return Err(invalid("acceptance use projection differs"));
+                }
+                continue;
+            }
+            let (Ok(project_raw), Ok(refusal_raw)) = (
+                json_wire::first_path_raw_slice(&bytes, &["project"]),
+                json_wire::first_path_raw_slice(&bytes, &["refusal"]),
+            ) else {
+                let row_differs: bool = sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                if row_differs {
+                    return Err(invalid("acceptance use projection differs"));
+                }
+                continue;
+            };
+            let Some(expected_project) =
+                project_raw.and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+            else {
+                let row_differs: bool = sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                if row_differs {
+                    return Err(invalid("acceptance use projection differs"));
+                }
+                continue;
+            };
+            let expected_eligible = i64::from(refusal_raw.is_none_or(|raw| raw == b"null"));
+            let Some((actual_project, actual_eligible)) = projections.get(id.as_str()) else {
+                return Err(invalid("acceptance use projection differs"));
+            };
+            if expected_project != *actual_project || *actual_eligible != expected_eligible {
+                return Err(invalid("acceptance use projection differs"));
+            }
+        }
+    }
+    if projections.len() != local_count {
+        return Err(invalid("acceptance use projection differs"));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<()> {
+    if let Some(inventory) = inventory
+        && verify_with_inventory(connection, inventory).is_ok()
+    {
+        return Ok(());
+    }
     let differs:bool=connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM objects object LEFT JOIN work_task_sync_acceptance_uses projection ON projection.decision_id=object.object_id WHERE object.object_kind=?1 AND object.object_id NOT IN ({IMPORTED_ORIGINALS}) AND (projection.decision_id IS NULL OR projection.project_id IS NOT json_extract(object.canonical_json,'$.project') OR projection.eligible IS NOT (json_extract(object.canonical_json,'$.refusal') IS NULL))) OR EXISTS(SELECT 1 FROM work_task_sync_acceptance_uses projection LEFT JOIN objects object ON object.object_id=projection.decision_id WHERE object.object_kind IS NOT ?1 OR projection.decision_id IN ({IMPORTED_ORIGINALS}))"),params![KIND, ADMISSION_KIND],|row|row.get(0))?;
     if differs {
         return Err(invalid("acceptance use projection differs"));

@@ -627,7 +627,241 @@ pub(super) fn rebuild(connection: &Connection) -> Result<()> {
 
 /// Parity in both directions over local decisions; a row for a retained
 /// foreign decision is extra.
-pub(super) fn verify(connection: &Connection) -> Result<()> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "inventory fast path validates local applicability projections before falling back to base SQL on any discrepancy"
+)]
+fn verify_with_inventory(
+    connection: &Connection,
+    inventory: &crate::storage::doctor::DoctorObjectInventory,
+) -> Result<()> {
+    let Some(imported_originals) = inventory.canonical_imported_originals() else {
+        return Err(invalid("inventory imported originals unavailable"));
+    };
+    {
+        use crate::storage::doctor::json_wire;
+
+        let read_utf8_text =
+            |row: &rusqlite::Row<'_>, idx: usize| -> rusqlite::Result<Option<String>> {
+                match row.get_ref(idx)? {
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        Ok(std::str::from_utf8(bytes).ok().map(str::to_owned))
+                    }
+                    _ => Ok(None),
+                }
+            };
+        let mut projections: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = connection.prepare(
+                "SELECT decision_id, eligible, invalidated FROM work_task_sync_evidence_applicability",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let Some(decision_id) = read_utf8_text(row, 0)? else {
+                    return Err(invalid("non-utf8 applicability projection"));
+                };
+                projections.insert(decision_id, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?));
+            }
+        }
+        let mut dependencies: std::collections::HashMap<String, (String, String, String)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = connection.prepare(
+                "SELECT decision_id, project_id, host_id, run_id FROM work_task_sync_evidence_applicability_keys",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let (Some(decision_id), Some(project_id), Some(host_id), Some(run_id)) = (
+                    read_utf8_text(row, 0)?,
+                    read_utf8_text(row, 1)?,
+                    read_utf8_text(row, 2)?,
+                    read_utf8_text(row, 3)?,
+                ) else {
+                    return Err(invalid("non-utf8 applicability dependency key"));
+                };
+                dependencies.insert(decision_id, (project_id, host_id, run_id));
+            }
+        }
+        let mut executions: std::collections::HashMap<(String, String, String), i64> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = connection.prepare(
+                "SELECT project_id, host_id, run_id, conflicted FROM work_task_sync_evidence_execution_keys",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let (Some(project_id), Some(host_id), Some(run_id)) = (
+                    read_utf8_text(row, 0)?,
+                    read_utf8_text(row, 1)?,
+                    read_utf8_text(row, 2)?,
+                ) else {
+                    return Err(invalid("non-utf8 execution key"));
+                };
+                executions.insert((project_id, host_id, run_id), row.get::<_, i64>(3)?);
+            }
+        }
+        let mut local_ids = std::collections::HashSet::new();
+        let ids = inventory.ids_by_kind(APPLICABILITY_KIND);
+        if !ids.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+            let mut sql_row_check = connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM objects object
+                 LEFT JOIN work_task_sync_evidence_applicability projection ON projection.decision_id=object.object_id
+                 LEFT JOIN work_task_sync_evidence_applicability_keys dependency ON dependency.decision_id=object.object_id
+                 LEFT JOIN work_task_sync_evidence_execution_keys execution
+                   ON execution.project_id=dependency.project_id AND execution.host_id=dependency.host_id AND execution.run_id=dependency.run_id
+                 WHERE object.object_id=?1 AND (
+                   projection.decision_id IS NULL
+                   OR projection.eligible IS NOT (json_extract(object.canonical_json,'$.refusal') IS NULL)
+                   OR (json_extract(object.canonical_json,'$.execution') IS NULL AND (dependency.decision_id IS NOT NULL OR projection.invalidated IS NOT 0))
+                   OR (json_extract(object.canonical_json,'$.execution') IS NOT NULL AND (
+                       dependency.decision_id IS NULL
+                       OR dependency.project_id IS NOT json_extract(object.canonical_json,'$.execution.project')
+                       OR dependency.host_id IS NOT json_extract(object.canonical_json,'$.execution.host')
+                       OR dependency.run_id IS NOT json_extract(object.canonical_json,'$.execution.run')
+                       OR execution.project_id IS NULL
+                       OR projection.invalidated IS NOT execution.conflicted
+                   ))
+                 ))",
+            )?;
+            for id in ids {
+                if imported_originals.contains(id.as_str()) {
+                    continue;
+                }
+                local_ids.insert(id.as_str());
+                let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+                if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+                    || json_wire::has_ambiguous_json_escape_or_nul(&bytes)
+                    || !json_wire::depth_within_sqlite_limit(&bytes)
+                {
+                    let row_differs: bool =
+                        sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                    if row_differs {
+                        return Err(invalid("local applicability projection differs"));
+                    }
+                    continue;
+                }
+                let Ok(refusal_raw) = json_wire::first_path_raw_slice(&bytes, &["refusal"]) else {
+                    let row_differs: bool =
+                        sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                    if row_differs {
+                        return Err(invalid("local applicability projection differs"));
+                    }
+                    continue;
+                };
+                let Ok(exec_raw) = json_wire::first_path_raw_slice(&bytes, &["execution"]) else {
+                    let row_differs: bool =
+                        sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                    if row_differs {
+                        return Err(invalid("local applicability projection differs"));
+                    }
+                    continue;
+                };
+                let expected_eligible = i64::from(refusal_raw.is_none_or(|raw| raw == b"null"));
+                let Some(&(actual_eligible, actual_invalidated)) = projections.get(id.as_str())
+                else {
+                    return Err(invalid("local applicability projection differs"));
+                };
+                if actual_eligible != expected_eligible {
+                    return Err(invalid("local applicability projection differs"));
+                }
+                let exec_present = exec_raw.filter(|raw| *raw != b"null");
+                let dep = dependencies.get(id.as_str());
+                match (exec_present, dep) {
+                    (None, None) => {
+                        if actual_invalidated != 0 {
+                            return Err(invalid("local applicability projection differs"));
+                        }
+                    }
+                    (Some(exec_bytes), Some((dep_project, dep_host, dep_run))) => {
+                        let (Ok(p_raw), Ok(h_raw), Ok(r_raw)) = (
+                            json_wire::first_path_raw_slice(exec_bytes, &["project"]),
+                            json_wire::first_path_raw_slice(exec_bytes, &["host"]),
+                            json_wire::first_path_raw_slice(exec_bytes, &["run"]),
+                        ) else {
+                            let row_differs: bool =
+                                sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                            if row_differs {
+                                return Err(invalid("local applicability projection differs"));
+                            }
+                            continue;
+                        };
+                        let (Some(expected_project), Some(expected_host), Some(expected_run)) = (
+                            p_raw.and_then(|raw| serde_json::from_slice::<String>(raw).ok()),
+                            h_raw.and_then(|raw| serde_json::from_slice::<String>(raw).ok()),
+                            r_raw.and_then(|raw| serde_json::from_slice::<String>(raw).ok()),
+                        ) else {
+                            let row_differs: bool =
+                                sql_row_check.query_row([id.as_str()], |row| row.get(0))?;
+                            if row_differs {
+                                return Err(invalid("local applicability projection differs"));
+                            }
+                            continue;
+                        };
+                        if expected_project != *dep_project
+                            || expected_host != *dep_host
+                            || expected_run != *dep_run
+                        {
+                            return Err(invalid("local applicability projection differs"));
+                        }
+                        let Some(&conflicted) = executions.get(&(
+                            dep_project.clone(),
+                            dep_host.clone(),
+                            dep_run.clone(),
+                        )) else {
+                            return Err(invalid("local applicability projection differs"));
+                        };
+                        if actual_invalidated != conflicted {
+                            return Err(invalid("local applicability projection differs"));
+                        }
+                    }
+                    _ => return Err(invalid("local applicability projection differs")),
+                }
+            }
+        }
+        if projections.len() != local_ids.len()
+            || dependencies
+                .keys()
+                .any(|id| !local_ids.contains(id.as_str()))
+        {
+            return Err(invalid("local applicability projection differs"));
+        }
+        if !ids.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+            for id in ids {
+                if imported_originals.contains(id.as_str()) {
+                    continue;
+                }
+                let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+                let decision: Decision = serde_json::from_slice(&bytes)?;
+                if decision.source.validate().is_err()
+                    || decision
+                        .contributors
+                        .windows(2)
+                        .any(|pair| pair[0] >= pair[1])
+                    || decision.local_actor.run_id.as_deref()
+                        != Some(decision.binding.run_id.0.to_string().as_str())
+                {
+                    return Err(invalid("local applicability record is malformed"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn verify(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<()> {
+    if let Some(inventory) = inventory
+        && verify_with_inventory(connection, inventory).is_ok()
+    {
+        return Ok(());
+    }
     let difference: bool = connection.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM objects original LEFT JOIN work_task_sync_evidence_applicability projection ON projection.decision_id=original.object_id
          WHERE original.object_kind=?1 AND original.object_id NOT IN ({IMPORTED_ORIGINALS})

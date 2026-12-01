@@ -5,13 +5,14 @@ use super::{
     StoreError, WorkObligation, WorkObligationId, canonical_without_its_representation,
     decode_failure_label, decode_preserved_projection, decode_projection_bytes,
     load_typed_work_object, obligation_rule_set_for_observation_on, params,
-    validate_completion_seal_children_on, validate_completion_seal_environment_basis_on,
-    validate_completion_seal_obligation_basis_on,
+    validate_completion_seal_children_with_cache_on, validate_completion_seal_environment_basis_on,
+    validate_completion_seal_obligation_basis_with_filter_on,
 };
 
 pub(in crate::storage::work) fn verify_obligation_rows(
     connection: &Connection,
     obligations: &mut ObligationAudit<'_>,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
@@ -70,10 +71,23 @@ pub(in crate::storage::work) fn verify_obligation_rows(
         ("work_obligation", &projected_definitions),
         ("work_obligation_resolution", &projected_resolutions),
     ] {
-        let hashes = connection
-            .prepare("SELECT object_id FROM objects WHERE object_kind = ?1 AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id) ORDER BY object_id")?
-            .query_map([kind], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let hashes = if let Some(inventory) = inventory {
+            let source = if kind == "work_obligation" {
+                &inventory.work_obligations
+            } else {
+                &inventory.work_obligation_resolutions
+            };
+            source
+                .iter()
+                .filter(|id| !inventory.imported_evidence_ids.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            connection
+                .prepare("SELECT object_id FROM objects WHERE object_kind = ?1 AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id) ORDER BY object_id")?
+                .query_map([kind], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         for stored_hash in hashes {
             *checked += 1;
             let hash = ObjectId::from_stored(stored_hash.clone());
@@ -98,25 +112,55 @@ pub(in crate::storage::work) fn verify_obligation_rows(
             }
         }
     }
-    let expected = connection
-        .prepare(&format!(
-            "SELECT entry.feed_id, entry.position, entry.object_id
-             FROM work_feed_entries entry
-             JOIN objects object ON object.object_id = entry.object_id
-             WHERE entry.feed_kind = 'run_execution'
-               AND {} AND {}
-             ORDER BY entry.feed_id, entry.position",
-            crate::storage::work::feeds::SOURCE_RECORD_SQL,
-            crate::storage::work::feeds::SOURCE_CHANGED_SQL
-        ))?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let expected = if let Some(inventory) = inventory {
+        let rows = connection
+            .prepare(
+                "SELECT feed_id, position, object_kind, object_id
+                 FROM work_feed_entries
+                 WHERE feed_kind = 'run_execution'
+                   AND object_kind IN ('execution_observation', 'unadmitted_execution_observation')
+                 ORDER BY feed_id, position",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut matched = Vec::new();
+        for (feed_id, position, entry_kind, object_id) in rows {
+            if inventory
+                .source_changed
+                .matches_feed_entry(connection, &entry_kind, &object_id)?
+            {
+                matched.push((feed_id, position, object_id));
+            }
+        }
+        matched
+    } else {
+        connection
+            .prepare(&format!(
+                "SELECT entry.feed_id, entry.position, entry.object_id
+                 FROM work_feed_entries entry
+                 JOIN objects object ON object.object_id = entry.object_id
+                 WHERE entry.feed_kind = 'run_execution'
+                   AND {} AND {}
+                 ORDER BY entry.feed_id, entry.position",
+                crate::storage::work::feeds::SOURCE_RECORD_SQL,
+                crate::storage::work::feeds::SOURCE_CHANGED_SQL
+            ))?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     // Each finished run's cut is read once, however many source changes it
     // holds; the rows arrive grouped by run.
     let mut cuts: HashMap<String, Option<i64>> = HashMap::new();
@@ -221,10 +265,13 @@ fn recorded_after_finish_without_obligations(
 pub(in crate::storage::work) fn verify_completion_rows(
     connection: &Connection,
     expected: &HashMap<String, (String, String, String, serde_json::Value)>,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
+    let source_changed = inventory.map(|inv| &inv.source_changed);
     let mut seen = HashSet::new();
+    let mut verified_children: HashMap<ObjectId, usize> = HashMap::new();
     let mut statement = connection.prepare(
         "SELECT seal_id, work_id, run_id, root_execution_id, seal_json
          FROM work_completion_seals ORDER BY seal_id",
@@ -270,16 +317,42 @@ pub(in crate::storage::work) fn verify_completion_rows(
             invalid.push(format!("completion_seal:{seal_id}:projection_binding"));
             continue;
         }
-        if validate_completion_seal_obligation_basis_on(connection, &seal).is_err() {
-            invalid.push(format!("completion_seal:{seal_id}:obligation_basis"));
-            continue;
-        }
-        if validate_completion_seal_environment_basis_on(connection, &seal).is_err() {
-            invalid.push(format!("completion_seal:{seal_id}:environment_basis"));
-            continue;
-        }
-        if validate_completion_seal_children_on(connection, &seal, 0).is_err() {
-            invalid.push(format!("completion_seal:{seal_id}:child_obligation_basis"));
+        let parsed_seal_id = ObjectId::from_stored(seal_id.clone());
+        let already_verified = parsed_seal_id
+            .as_ref()
+            .and_then(|id| verified_children.get(id).copied())
+            .is_some_and(|height| height <= 1_024);
+        if !already_verified {
+            if validate_completion_seal_obligation_basis_with_filter_on(
+                connection,
+                &seal,
+                source_changed,
+            )
+            .is_err()
+            {
+                invalid.push(format!("completion_seal:{seal_id}:obligation_basis"));
+                continue;
+            }
+            if validate_completion_seal_environment_basis_on(connection, &seal).is_err() {
+                invalid.push(format!("completion_seal:{seal_id}:environment_basis"));
+                continue;
+            }
+            match validate_completion_seal_children_with_cache_on(
+                connection,
+                &seal,
+                0,
+                &mut verified_children,
+                source_changed,
+            ) {
+                Ok(height) => {
+                    if let Some(id) = parsed_seal_id {
+                        verified_children.insert(id, height);
+                    }
+                }
+                Err(_) => {
+                    invalid.push(format!("completion_seal:{seal_id}:child_obligation_basis"));
+                }
+            }
         }
         if crate::storage::work::acceptance_evaluation::validate_completion_seal_acceptance_evaluation_on(
             connection, &seal,

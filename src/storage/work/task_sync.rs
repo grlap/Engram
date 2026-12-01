@@ -461,7 +461,7 @@ pub(super) fn validate_task_sync_actor(actor: &ActorContext) -> Result<(), Store
 fn admit_origins(connection: &Connection) -> Result<(), StoreError> {
     let mut checked = 0;
     let mut failures = Vec::new();
-    verify_origins(connection, &mut checked, &mut failures)?;
+    verify_origins(connection, None, &mut checked, &mut failures)?;
     if failures.is_empty() {
         Ok(())
     } else {

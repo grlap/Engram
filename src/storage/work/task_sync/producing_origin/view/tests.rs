@@ -71,7 +71,7 @@ fn origin_head_reads_one_record_and_audit_visits_each_enrollment_once() {
     DECODES.with(|count| count.set(0));
     ANCESTRY_VISITS.with(|count| count.set(0));
     let mut checked = 0;
-    let rows = derive(&store.connection, &mut checked).unwrap();
+    let rows = derive(&store.connection, None, &mut checked).unwrap();
     assert_eq!(rows.members.len(), 4);
     assert_eq!(checked, 4);
     assert_eq!(DECODES.with(std::cell::Cell::get), 4);
@@ -239,7 +239,7 @@ fn origin_cold_validation_rejects_foreign_predecessors_cycles_and_competing_head
         assert_eq!(findings.len(), 1, "{defect}: {findings:?}");
         assert!(findings[0].starts_with("task_sync_producing_origin:"));
         let mut invalid = Vec::new();
-        verify(&tx, &mut 0, &mut invalid).unwrap();
+        verify(&tx, None, &mut 0, &mut invalid).unwrap();
         assert_eq!(invalid, findings);
         drop(tx);
         assert_eq!(state(&store), before);

@@ -31,39 +31,64 @@ thread_local! {
 }
 
 impl SqliteStore {
+    #[cfg(test)]
     pub(in crate::storage) fn verify_work_projections(
         &self,
     ) -> Result<(usize, Vec<String>), StoreError> {
         Self::verify_work_projections_on(&self.connection)
     }
 
+    pub(in crate::storage) fn verify_work_projections_with_inventory(
+        &self,
+        inventory: &crate::storage::doctor::DoctorObjectInventory,
+    ) -> Result<(usize, Vec<String>), StoreError> {
+        Self::verify_work_projections_on_with_inventory(&self.connection, Some(inventory))
+    }
+
     pub(in crate::storage) fn verify_work_projections_on(
         connection: &Connection,
+    ) -> Result<(usize, Vec<String>), StoreError> {
+        Self::verify_work_projections_on_with_inventory(connection, None)
+    }
+
+    fn verify_work_projections_on_with_inventory(
+        connection: &Connection,
+        inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     ) -> Result<(usize, Vec<String>), StoreError> {
         // Graph snapshots and doctor already own a transaction; standalone
         // integrity callers need the same event/projection read consistency.
         if connection.is_autocommit() {
             let snapshot = connection.unchecked_transaction()?;
-            let report = Self::verify_work_projections_on(&snapshot)?;
+            let report = Self::verify_work_projections_on_with_inventory(&snapshot, inventory)?;
             snapshot.commit()?;
             return Ok(report);
         }
-        let mut obligations = ObligationAudit::new(connection);
-        Self::verify_work_projections_with_obligations_on(connection, &mut obligations)
+        let mut obligations = ObligationAudit::with_source_changed(
+            connection,
+            inventory.map(|inv| &inv.source_changed),
+        );
+        Self::verify_work_projections_with_obligations_on(connection, &mut obligations, inventory)
     }
 
     fn verify_work_projections_with_obligations_on(
         connection: &Connection,
         obligations: &mut ObligationAudit<'_>,
+        inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     ) -> Result<(usize, Vec<String>), StoreError> {
         let _origin_scope = super::super::task_sync::enter_origin_scope(connection)?;
         let mut checked = 0_usize;
         let mut invalid = Vec::new();
-        super::super::task_sync::evidence::verify(connection, &mut checked, &mut invalid)?;
-        super::super::task_sync::verify_origins(connection, &mut checked, &mut invalid)?;
-        super::super::task_sync::verify_exchange(connection, &mut checked, &mut invalid);
+        super::super::task_sync::evidence::verify(
+            connection,
+            inventory,
+            &mut checked,
+            &mut invalid,
+        )?;
+        super::super::task_sync::verify_origins(connection, inventory, &mut checked, &mut invalid)?;
+        super::super::task_sync::verify_exchange(connection, inventory, &mut checked, &mut invalid);
         super::super::task_sync::reconciliation::verify_reconciliation(
             connection,
+            inventory,
             &mut checked,
             &mut invalid,
         )?;
@@ -86,6 +111,7 @@ impl SqliteStore {
 
         seed_restored_projection_expectations(
             connection,
+            inventory,
             &mut work_items,
             &mut blockers,
             &mut prerequisite_rows,
@@ -530,14 +556,27 @@ impl SqliteStore {
         verify_prerequisite_rows(connection, &prerequisite_rows, &mut checked, &mut invalid)?;
         verify_blocker_rows(connection, &blocker_rows, &mut checked, &mut invalid)?;
         verify_evidence_rows(connection, &evidence_rows, &mut checked, &mut invalid)?;
-        verify_restored_evidence_rows(connection, &mut checked, &mut invalid)?;
+        verify_restored_evidence_rows(connection, inventory, &mut checked, &mut invalid)?;
         observation::verify_rows(connection, &mut checked, &mut invalid)?;
-        verify_obligation_rows(connection, obligations, &mut checked, &mut invalid)?;
-        verify_completion_rows(connection, &completion_rows, &mut checked, &mut invalid)?;
+        verify_obligation_rows(
+            connection,
+            obligations,
+            inventory,
+            &mut checked,
+            &mut invalid,
+        )?;
+        verify_completion_rows(
+            connection,
+            &completion_rows,
+            inventory,
+            &mut checked,
+            &mut invalid,
+        )?;
         verify_work_feed_integrity(
             connection,
             &work_items,
             obligations,
+            inventory,
             &mut checked,
             &mut invalid,
         )?;
@@ -545,14 +584,25 @@ impl SqliteStore {
         super::super::note_index::verify(connection, &mut checked, &mut invalid)?;
         super::super::feed_tasks::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::baseline::verify(connection, &mut checked, &mut invalid)?;
-        super::super::task_sync::folder_head::verify(connection, &mut checked, &mut invalid)?;
+        super::super::task_sync::folder_head::verify(
+            connection,
+            inventory,
+            &mut checked,
+            &mut invalid,
+        )?;
         super::super::task_sync::closure::documents::verify(
             connection,
+            inventory,
             &mut checked,
             &mut invalid,
         )?;
         super::super::task_sync::closure::source::verify(connection, &mut checked, &mut invalid)?;
-        super::super::task_sync::closure::graph::verify(connection, &mut checked, &mut invalid)?;
+        super::super::task_sync::closure::graph::verify(
+            connection,
+            inventory,
+            &mut checked,
+            &mut invalid,
+        )?;
         verify_work_scalar_bindings(connection, &mut checked, &mut invalid)?;
         verify_canonical_work_rows(connection, &mut checked, &mut invalid)?;
         verify_required_child_waiver_bindings(connection, &mut audit, &mut checked, &mut invalid)?;
@@ -564,10 +614,11 @@ impl SqliteStore {
         )?;
         crate::storage::work::receipts::verify_work_operation_results(
             connection,
+            inventory.and_then(|inv| inv.opened_obligations.as_ref()),
             &mut checked,
             &mut invalid,
         )?;
-        verify_anchored_memory_feeds(connection, &mut checked, &mut invalid)?;
+        verify_anchored_memory_feeds(connection, inventory, &mut checked, &mut invalid)?;
         report_each_seal_representation_loss_once(&mut invalid);
         Ok((checked, invalid))
     }
@@ -592,6 +643,7 @@ fn report_each_seal_representation_loss_once(invalid: &mut Vec<String>) {
 )]
 fn seed_restored_projection_expectations(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     work_items: &mut HashMap<String, serde_json::Value>,
     blockers: &mut HashMap<String, serde_json::Value>,
     prerequisite_rows: &mut HashMap<(String, String), String>,
@@ -618,19 +670,30 @@ fn seed_restored_projection_expectations(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let projected_record_ids: HashSet<String> = rows.iter().map(|row| row.2.clone()).collect();
     let mut latest = HashMap::<WorkId, (i64, ObjectId, RestoredRecord)>::new();
     // Reports made after native execution are history layers, not the
     // initial relation cut from which that execution's events replay.
-    let reported = connection
-        .prepare(
-            "SELECT json_extract(canonical_json, '$.transition.record') FROM objects
-         WHERE object_kind='work_event'
-         AND json_extract(canonical_json, '$.transition.kind')='completion_reported'
-         AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record
-                        WHERE foreign_record.object_id=objects.object_id)",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<HashSet<_>, _>>()?;
+    let reported =
+        if let Some(events) = inventory.and_then(|inv| inv.completion_reported_events.as_ref()) {
+            let imported = &inventory.expect("inventory present").imported_evidence_ids;
+            events
+                .iter()
+                .filter(|(event_id, _)| !imported.contains(event_id))
+                .map(|(_, record_id)| record_id.clone())
+                .collect::<HashSet<_>>()
+        } else {
+            connection
+                .prepare(
+                    "SELECT json_extract(canonical_json, '$.transition.record') FROM objects
+             WHERE object_kind='work_event'
+             AND json_extract(canonical_json, '$.transition.kind')='completion_reported'
+             AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record
+                            WHERE foreign_record.object_id=objects.object_id)",
+                )?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?
+        };
     let mut next_generation = HashMap::<WorkId, i64>::new();
     for (stored_work_id, generation, stored_hash, object_kind, bytes) in rows {
         *checked += 1;
@@ -676,18 +739,30 @@ fn seed_restored_projection_expectations(
         }
     }
 
-    let orphaned = connection
-        .prepare(
-            "SELECT object.object_id FROM objects object
-             LEFT JOIN work_restored_records record
-               ON record.record_id = object.object_id
-             WHERE object.object_kind = 'work_restored_record'
-               AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=object.object_id)
-               AND record.record_id IS NULL
-             ORDER BY object.object_id",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let orphaned = if let Some(inventory) = inventory {
+        inventory
+            .work_restored_records
+            .iter()
+            .filter(|id| {
+                !inventory.imported_evidence_ids.contains(*id)
+                    && !projected_record_ids.contains(*id)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        connection
+            .prepare(
+                "SELECT object.object_id FROM objects object
+                 LEFT JOIN work_restored_records record
+                   ON record.record_id = object.object_id
+                 WHERE object.object_kind = 'work_restored_record'
+                   AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=object.object_id)
+                   AND record.record_id IS NULL
+                 ORDER BY object.object_id",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     for hash in orphaned {
         *checked += 1;
         invalid.push(format!("work_restored_record:{hash}:missing_projection"));

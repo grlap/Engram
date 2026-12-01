@@ -45,6 +45,17 @@ pub(super) fn verify_work_receipt_on(
     request_hash: &str,
     bytes: &[u8],
 ) -> Result<(), StoreError> {
+    verify_work_receipt_with_obligations_on(connection, operation, key, request_hash, bytes, None)
+}
+
+pub(super) fn verify_work_receipt_with_obligations_on(
+    connection: &Connection,
+    operation: &str,
+    key: &str,
+    request_hash: &str,
+    bytes: &[u8],
+    opened_obligations: Option<&super::doctor::OpenedObligationsIndex>,
+) -> Result<(), StoreError> {
     let receipt: WorkHostReceipt = serde_json::from_slice(bytes)?;
     let intent = CanonicalObject::freeze(&receipt.intent)?;
     if work_operation(&receipt.operation)? != operation
@@ -89,7 +100,7 @@ pub(super) fn verify_work_receipt_on(
             "ordinary host receipt crosses its project".into(),
         ));
     }
-    SqliteStore::verify_control_operation(
+    SqliteStore::verify_control_operation_with_obligations(
         connection,
         &StoredControlOperation {
             sequence: 0,
@@ -100,6 +111,7 @@ pub(super) fn verify_work_receipt_on(
             intent_json: intent.bytes().to_vec(),
             result_json: crate::canonical::canonical_bytes(&receipt.result)?,
         },
+        opened_obligations,
     )
 }
 

@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Monotonic invalidation epoch for the active project control policy.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ProjectPolicyEpoch(pub i64);
 
@@ -109,7 +109,7 @@ pub enum EffectClass {
 
 /// Exact work, run and claim association captured by the embedding host.
 /// Storage validates its holder, fence and source context for ordinary operations.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlWorkBinding {
     pub root_execution_id: RootExecutionId,
@@ -121,7 +121,7 @@ pub struct ControlWorkBinding {
 }
 
 /// A host-reported transition in one claim's named source-root lifecycle.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NamedRootBindingKind {
     Bound,

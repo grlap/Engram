@@ -277,6 +277,7 @@ pub(super) fn protocol_result_problem(operation: &str, result: Option<&[u8]>) ->
 /// registered, as `work_operation_result:<operation>:<key>:<reason>`.
 pub(super) fn verify_work_operation_results(
     connection: &Connection,
+    opened_obligations: Option<&crate::storage::doctor::OpenedObligationsIndex>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
@@ -298,12 +299,13 @@ pub(super) fn verify_work_operation_results(
         if reason.is_none() && operation.starts_with("host_") {
             let receipt: Vec<u8> = row.get(2)?;
             let request_hash: String = row.get(3)?;
-            if let Err(error) = super::super::host_session::verify_work_receipt_on(
+            if let Err(error) = super::super::host_session::verify_work_receipt_with_obligations_on(
                 connection,
                 &operation,
                 &key,
                 &request_hash,
                 &receipt,
+                opened_obligations,
             ) {
                 reason = Some(error.to_string());
             }

@@ -94,7 +94,9 @@ pub(super) use obligation_guidance::finished_run_cut_on;
 pub(crate) use obligation_guidance::{
     criteria_without_evidence_link, unlinked_criteria_owe_bound_check,
 };
-use obligation_guidance::{require_expected_obligations_on, require_projected_obligations_on};
+use obligation_guidance::{
+    require_expected_obligations_with_filter_on, require_projected_obligations_on,
+};
 mod imported;
 mod projections;
 pub(in crate::storage::work) use imported::append_on as append_imported_evidence_on;
@@ -122,7 +124,8 @@ pub(super) use child_barriers::{
     AncestorExecutionState, ancestors_admit_execution, blocking_ancestor_on, feed_head,
     first_blocking_ancestor, live_descendant_execution_authority,
     run_uses_active_root_execution_in_scope, validate_completion_seal_children_on,
-    validated_required_child_waivers, work_is_ancestor_of, work_run_uses_active_root_execution,
+    validate_completion_seal_children_with_cache_on, validated_required_child_waivers,
+    work_is_ancestor_of, work_run_uses_active_root_execution,
 };
 use child_barriers::{
     refuse_completed_ancestor, required_child_seals, required_restored_child_completions,
@@ -1033,6 +1036,7 @@ pub(super) fn applicable_work_obligations_at_cut_on(
     connection: &Connection,
     run_id: WorkRunId,
     cut: &FeedPosition,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
 ) -> Result<Vec<WorkObligationRecord>, StoreError> {
     if cut.feed != FeedId::RunExecution(run_id) {
         return Err(StoreError::InvalidWorkProjection(
@@ -1044,7 +1048,8 @@ pub(super) fn applicable_work_obligations_at_cut_on(
             "obligation cut exceeds the current run-feed head".into(),
         ));
     }
-    let records = load_complete_work_obligation_records_on(connection, run_id)?;
+    let records =
+        load_complete_work_obligation_records_with_filter_on(connection, run_id, source_changed)?;
     let mut applicable = Vec::new();
     for record in records {
         if record.obligation.trigger_position.position > cut.position {
@@ -1069,7 +1074,17 @@ fn completion_obligation_basis_on(
     run_id: WorkRunId,
     cut: &FeedPosition,
 ) -> Result<Vec<CompletionObligationBinding>, StoreError> {
-    let records = applicable_work_obligations_at_cut_on(connection, run_id, cut)?;
+    completion_obligation_basis_with_filter_on(connection, work_id, run_id, cut, None)
+}
+
+fn completion_obligation_basis_with_filter_on(
+    connection: &Connection,
+    work_id: WorkId,
+    run_id: WorkRunId,
+    cut: &FeedPosition,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<Vec<CompletionObligationBinding>, StoreError> {
+    let records = applicable_work_obligations_at_cut_on(connection, run_id, cut, source_changed)?;
     let mut open = Vec::new();
     let mut bindings = Vec::new();
     for record in records {
@@ -1190,23 +1205,34 @@ pub(super) fn validate_completion_seal_obligation_basis_on(
     connection: &Connection,
     seal: &CompletionSeal,
 ) -> Result<(), StoreError> {
+    validate_completion_seal_obligation_basis_with_filter_on(connection, seal, None)
+}
+
+pub(super) fn validate_completion_seal_obligation_basis_with_filter_on(
+    connection: &Connection,
+    seal: &CompletionSeal,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<(), StoreError> {
     if seal.obligation_schema_version != COMPLETION_OBLIGATION_SCHEMA_VERSION {
         return Err(StoreError::InvalidWorkProjection(format!(
             "completion seal for run {} has unsupported obligation schema {}",
             seal.run_id.0, seal.obligation_schema_version
         )));
     }
-    let expected =
-        completion_obligation_basis_on(connection, seal.work_id, seal.run_id, &seal.completion_cut)
-            .map_err(|error| match error {
-                StoreError::OpenWorkObligations { .. } => {
-                    StoreError::InvalidWorkProjection(format!(
-                        "completion seal for run {} was frozen with open obligations",
-                        seal.run_id.0
-                    ))
-                }
-                other => other,
-            })?;
+    let expected = completion_obligation_basis_with_filter_on(
+        connection,
+        seal.work_id,
+        seal.run_id,
+        &seal.completion_cut,
+        source_changed,
+    )
+    .map_err(|error| match error {
+        StoreError::OpenWorkObligations { .. } => StoreError::InvalidWorkProjection(format!(
+            "completion seal for run {} was frozen with open obligations",
+            seal.run_id.0
+        )),
+        other => other,
+    })?;
     if seal.obligations != expected {
         return Err(StoreError::InvalidWorkProjection(format!(
             "completion seal for run {} does not bind the exact obligation cut",
@@ -1262,6 +1288,15 @@ pub(super) fn load_work_obligation_records_on(
     run_id: WorkRunId,
     state: Option<WorkObligationState>,
 ) -> Result<Vec<WorkObligationRecord>, StoreError> {
+    load_work_obligation_records_with_filter_on(connection, run_id, state, None)
+}
+
+pub(super) fn load_work_obligation_records_with_filter_on(
+    connection: &Connection,
+    run_id: WorkRunId,
+    state: Option<WorkObligationState>,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<Vec<WorkObligationRecord>, StoreError> {
     let state = state.map(encode_state).transpose()?;
     let mut statement = connection.prepare(&format!(
         "SELECT {OBLIGATION_COLUMNS}
@@ -1280,7 +1315,7 @@ pub(super) fn load_work_obligation_records_on(
         .map(|row| load_work_obligation_record_on(connection, &row))
         .collect::<Result<Vec<_>, _>>()?;
     if state.is_none() {
-        require_expected_obligations_on(connection, run_id, &records)?;
+        require_expected_obligations_with_filter_on(connection, run_id, &records, source_changed)?;
     }
     Ok(records)
 }
@@ -1295,7 +1330,16 @@ pub(super) fn load_complete_work_obligation_records_on(
     connection: &Connection,
     run_id: WorkRunId,
 ) -> Result<Vec<WorkObligationRecord>, StoreError> {
-    let records = load_work_obligation_records_on(connection, run_id, None)?;
+    load_complete_work_obligation_records_with_filter_on(connection, run_id, None)
+}
+
+pub(super) fn load_complete_work_obligation_records_with_filter_on(
+    connection: &Connection,
+    run_id: WorkRunId,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<Vec<WorkObligationRecord>, StoreError> {
+    let records =
+        load_work_obligation_records_with_filter_on(connection, run_id, None, source_changed)?;
     require_projected_obligations_on(connection, run_id, &records)?;
     Ok(records)
 }

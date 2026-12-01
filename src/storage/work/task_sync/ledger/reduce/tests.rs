@@ -584,7 +584,7 @@ fn delta_preparation_owns_selected_documents_and_rebuilds_without_admitting_memb
     }
     let mut checked = 0;
     let mut findings = Vec::new();
-    documents::verify(&transaction, &mut checked, &mut findings).unwrap();
+    documents::verify(&transaction, None, &mut checked, &mut findings).unwrap();
     assert!(findings.is_empty(), "{findings:?}");
     transaction
         .execute(
@@ -592,7 +592,7 @@ fn delta_preparation_owns_selected_documents_and_rebuilds_without_admitting_memb
             [],
         )
         .unwrap();
-    documents::verify(&transaction, &mut checked, &mut findings).unwrap();
+    documents::verify(&transaction, None, &mut checked, &mut findings).unwrap();
     assert!(
         findings
             .iter()
@@ -603,7 +603,7 @@ fn delta_preparation_owns_selected_documents_and_rebuilds_without_admitting_memb
         Vec::<String>::new()
     );
     findings.clear();
-    documents::verify(&transaction, &mut checked, &mut findings).unwrap();
+    documents::verify(&transaction, None, &mut checked, &mut findings).unwrap();
     assert!(findings.is_empty(), "{findings:?}");
     let bytes: Vec<u8> = transaction
         .query_row(

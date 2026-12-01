@@ -33,14 +33,26 @@ pub(in crate::storage::work) fn record(
     Ok(())
 }
 
-fn canonical(connection: &Connection) -> Result<Vec<(ObjectId, RecoveryRecord)>, StoreError> {
-    let mut query = connection.prepare(
-        "SELECT object_id FROM objects WHERE object_kind='task_sync_origin_recovery'
-         ORDER BY object_id LIMIT 4097",
-    )?;
-    let ids = query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+fn canonical(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<Vec<(ObjectId, RecoveryRecord)>, StoreError> {
+    let ids = if let Some(inventory) = inventory {
+        inventory
+            .ids_by_kind("task_sync_origin_recovery")
+            .iter()
+            .take(4097)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        let mut query = connection.prepare(
+            "SELECT object_id FROM objects WHERE object_kind='task_sync_origin_recovery'
+             ORDER BY object_id LIMIT 4097",
+        )?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     require(
         ids.len() <= 4096,
         "origin recovery history exceeds supported repair bound",
@@ -80,7 +92,7 @@ fn derived(records: &[(ObjectId, RecoveryRecord)]) -> Result<BTreeMap<String, St
 pub(in crate::storage::work) fn rebuild(connection: &Connection) -> Result<(), StoreError> {
     // Validate every canonical fact before replacing any derived row. The repair
     // owner supplies the outer transaction and rolls back all owners on failure.
-    let expected = derived(&canonical(connection)?)?;
+    let expected = derived(&canonical(connection, None)?)?;
     connection.execute("DELETE FROM work_task_sync_origin_recovery_bindings", [])?;
     for (binding, recovery) in expected {
         connection.execute(
@@ -91,8 +103,11 @@ pub(in crate::storage::work) fn rebuild(connection: &Connection) -> Result<(), S
     Ok(())
 }
 
-pub(in crate::storage::work) fn verify(connection: &Connection) -> Result<usize, StoreError> {
-    let records = canonical(connection)?;
+pub(in crate::storage::work) fn verify(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<usize, StoreError> {
+    let records = canonical(connection, inventory)?;
     let expected = derived(&records)?;
     let mut query = connection.prepare(
         "SELECT binding_id,recovery_id FROM work_task_sync_origin_recovery_bindings ORDER BY binding_id")?;

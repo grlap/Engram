@@ -995,3 +995,369 @@ fn imported_registered_check_uses_common_aggregate_and_bound_requirement_rules()
         healthy(&target.store);
     }
 }
+
+#[test]
+fn verify_all_matches_sql_on_non_boolean_conflicted_and_invalidated_values() {
+    let root = repository();
+    let mut a = Fixture::new(root.path());
+    let pass = a.record(10);
+    let (origin_a, enrollment_a) = enrollment();
+    let pack_a = with_witnesses(
+        &a,
+        &origin_a,
+        vec![
+            enrollment_a,
+            envelope(&a.store, &origin_a, pass.origin.as_ref().unwrap()),
+            envelope(&a.store, &origin_a, &pass.operation),
+            envelope(&a.store, &origin_a, &pass.verifications[0].record_id),
+        ],
+    );
+    let mut target = Fixture::new(root.path());
+    target.observe(root.path(), 5);
+    retain(&mut target.store, &pack_a);
+    let request = intent(
+        &target,
+        pass.verifications[0].record_id.clone(),
+        origin_a.clone(),
+    );
+    let local_actor = target.local_actor();
+    let decision = target
+        .store
+        .associate_imported_verification(&project(), &session(), &local_actor, &request, at(30))
+        .expect("record dependent applicability decision");
+
+    // Record a genuinely conflicting terminal result so conflicted=1 and invalidated=1 is healthy.
+    a.request.operation_key = "conflict-paired-2".into();
+    a.request.completion.result.verdict = RemoteRunVerdict::Fail;
+    let conflict = a.record(12);
+    let pack_conflict = pack(
+        &origin_a,
+        vec![envelope(&a.store, &origin_a, &conflict.operation)],
+    );
+    retain(&mut target.store, &pack_conflict);
+
+    let baseline_conflicted: i64 = target
+        .store
+        .connection
+        .query_row(
+            "SELECT conflicted FROM work_task_sync_evidence_execution_keys LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read baseline conflicted");
+    let baseline_invalidated: i64 = target
+        .store
+        .connection
+        .query_row(
+            "SELECT invalidated FROM work_task_sync_evidence_applicability WHERE decision_id=?1",
+            [decision.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read baseline invalidated");
+    assert_eq!((baseline_conflicted, baseline_invalidated), (1, 1));
+    healthy(&target.store);
+
+    // 1. Mismatched non-boolean values (conflicted=1, invalidated=2) and (conflicted=2, invalidated=1)
+    //    must both be refused by verify_all and verify_work_projections identically (no bool coercion).
+    for (conflicted_val, invalidated_val) in [(1_i64, 2_i64), (2_i64, 1_i64)] {
+        target
+            .store
+            .connection
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE work_task_sync_evidence_execution_keys SET conflicted = {conflicted_val};
+                 UPDATE work_task_sync_evidence_applicability SET invalidated = {invalidated_val};
+                 PRAGMA ignore_check_constraints = OFF;"
+            ))
+            .expect("set non-boolean conflicted/invalidated pair");
+        let mut all_findings = target
+            .store
+            .verify_all()
+            .expect("verify_all on mismatched non-boolean pair")
+            .invalid_work_records;
+        let mut sql_findings = target
+            .store
+            .verify_work_projections()
+            .expect("verify_work_projections on mismatched non-boolean pair")
+            .1;
+        all_findings.sort();
+        sql_findings.sort();
+        assert!(
+            all_findings
+                .iter()
+                .any(|f| f.contains("local applicability projection differs")),
+            "expected applicability finding for ({conflicted_val}, {invalidated_val}), got {all_findings:?}"
+        );
+        assert_eq!(all_findings, sql_findings);
+    }
+
+    // 2. Paired (conflicted=2, invalidated=2) matches frozen-base SQLite `IS NOT` parity
+    //    between verify_all (inventory fast path) and verify_work_projections (base SQL).
+    target
+        .store
+        .connection
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE work_task_sync_evidence_execution_keys SET conflicted = 2;
+             UPDATE work_task_sync_evidence_applicability SET invalidated = 2;
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .expect("set paired conflicted=2/invalidated=2");
+    let mut paired_all = target
+        .store
+        .verify_all()
+        .expect("verify_all on paired 2/2")
+        .invalid_work_records;
+    let mut paired_sql = target
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections on paired 2/2")
+        .1;
+    paired_all.sort();
+    paired_sql.sort();
+    assert_eq!(paired_all, paired_sql);
+}
+
+#[test]
+fn verify_all_rejects_imported_foreign_original_in_native_feed() {
+    let root = repository();
+    let mut source = Fixture::new(root.path());
+    let pass = source.record(10);
+    let (origin, origin_record) = enrollment();
+    let evidence_pack = with_witnesses(
+        &source,
+        &origin,
+        vec![
+            origin_record,
+            envelope(&source.store, &origin, pass.origin.as_ref().unwrap()),
+            envelope(&source.store, &origin, &pass.operation),
+            envelope(&source.store, &origin, &pass.verifications[0].record_id),
+        ],
+    );
+
+    let mut target = Fixture::new(root.path());
+    target.observe(root.path(), 5);
+    retain(&mut target.store, &evidence_pack);
+    healthy(&target.store);
+
+    // Tamper work_feed_entries by inserting an imported foreign original into an existing native feed.
+    let imported_id: String = target
+        .store
+        .connection
+        .query_row(
+            "SELECT object_id FROM work_task_sync_evidence_imported LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("select imported foreign original id");
+    let (feed_kind, feed_id, next_pos): (String, String, i64) = target
+        .store
+        .connection
+        .query_row(
+            "SELECT feed_kind, feed_id, MAX(position) + 1 FROM work_feed_entries GROUP BY feed_kind, feed_id LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("select existing native feed");
+    target
+        .store
+        .connection
+        .execute(
+            "INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id, work_id)
+             VALUES (?1, ?2, ?3, 'execution_observation', ?4, NULL)",
+            rusqlite::params![feed_kind, feed_id, next_pos, imported_id],
+        )
+        .expect("insert imported original into native work_feed_entries");
+
+    let mut all_findings = target
+        .store
+        .verify_all()
+        .expect("verify_all with foreign original in native feed")
+        .invalid_work_records;
+    let mut no_inv_findings = target
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections with foreign original in native feed")
+        .1;
+    all_findings.sort();
+    no_inv_findings.sort();
+    assert!(
+        all_findings
+            .iter()
+            .any(|f| f.contains("foreign original appears in a native feed")),
+        "expected foreign-original-in-native-feed finding, got {all_findings:?}"
+    );
+    assert_eq!(all_findings, no_inv_findings);
+
+    // An unrelated non-UTF-8 feed row must not trigger a SQLite conversion error inside
+    // schema::verify before reporting the valid foreign original's native-feed refusal.
+    target
+        .store
+        .connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id, work_id)
+             VALUES ('{feed_kind}', '{feed_id}', {}, 'execution_observation', CAST(x'ff' AS TEXT), NULL);
+             PRAGMA foreign_keys = ON;",
+            next_pos + 1
+        ))
+        .expect("insert unrelated non-UTF-8 feed row");
+    let mut checked = 0_usize;
+    let mut schema_findings = Vec::new();
+    super::super::verify(
+        &target.store.connection,
+        None,
+        &mut checked,
+        &mut schema_findings,
+    )
+    .expect("evidence::verify must not abort on unrelated non-UTF-8 work_feed_entries row");
+    assert!(
+        schema_findings
+            .iter()
+            .any(|f| f.contains("foreign original appears in a native feed")),
+        "expected foreign-original-in-native-feed finding despite non-UTF-8 feed row, got {schema_findings:?}"
+    );
+}
+
+#[test]
+fn verify_all_matches_sql_on_non_utf8_applicability_keys_and_non_string_execution_member() {
+    let root = repository();
+    let mut source = Fixture::new(root.path());
+    let pass = source.record(10);
+    let (origin, origin_record) = enrollment();
+    let evidence_pack = with_witnesses(
+        &source,
+        &origin,
+        vec![
+            origin_record,
+            envelope(&source.store, &origin, pass.origin.as_ref().unwrap()),
+            envelope(&source.store, &origin, &pass.operation),
+            envelope(&source.store, &origin, &pass.verifications[0].record_id),
+        ],
+    );
+    let mut target = Fixture::new(root.path());
+    target.observe(root.path(), 5);
+    retain(&mut target.store, &evidence_pack);
+    let request = intent(
+        &target,
+        pass.verifications[0].record_id.clone(),
+        origin.clone(),
+    );
+    let local_actor = target.local_actor();
+    let decision = target
+        .store
+        .associate_imported_verification(&project(), &session(), &local_actor, &request, at(30))
+        .expect("record applicability decision");
+    healthy(&target.store);
+
+    // 1. Corrupt work_task_sync_evidence_applicability_keys.project_id to non-UTF-8 TEXT:
+    //    verify_all must fall back to base SQL and report 'local applicability projection differs'
+    //    instead of aborting with FromSqlConversionFailure.
+    target
+        .store
+        .connection
+        .execute(
+            "UPDATE work_task_sync_evidence_applicability_keys
+             SET project_id = CAST(x'ff' AS TEXT)
+             WHERE decision_id = ?1",
+            [decision.as_str()],
+        )
+        .expect("corrupt applicability_keys.project_id to non-UTF-8");
+    let mut non_utf8_all = target
+        .store
+        .verify_all()
+        .expect("verify_all must not abort on non-UTF-8 applicability_keys.project_id")
+        .invalid_work_records;
+    let mut non_utf8_sql = target
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections on non-UTF-8 applicability_keys.project_id")
+        .1;
+    non_utf8_all.sort();
+    non_utf8_sql.sort();
+    assert!(
+        non_utf8_all
+            .iter()
+            .any(|f| f.contains("local applicability projection differs")),
+        "expected local applicability projection differs finding, got {non_utf8_all:?}"
+    );
+    assert_eq!(non_utf8_all, non_utf8_sql);
+
+    // 2. Non-string JSON value in `$.execution.project` (`{}`) with matching projected TEXT `'{}'`:
+    //    Both inventory and SQL paths must pass the projection check and reach typed Decision decode
+    //    (reporting the exact same decode finding rather than a false projection-differs finding).
+    let (host_id, run_id): (String, String) = target
+        .store
+        .connection
+        .query_row(
+            "SELECT host_id, run_id FROM work_task_sync_evidence_applicability_keys WHERE decision_id = ?1",
+            [decision.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read host_id and run_id");
+    let non_string_store = SqliteStore::open_in_memory().expect("open standalone store");
+    let dec_id = ObjectId::mint().to_string();
+    let rep_id = ObjectId::mint().to_string();
+    let payload =
+        format!(r#"{{"execution":{{"project":{{}},"host":"{host_id}","run":"{run_id}"}}}}"#);
+    non_string_store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES (?1, 'task_sync_verification_applicability', ?2, '2026-11-30T00:00:00Z')",
+            rusqlite::params![dec_id, payload.as_bytes()],
+        )
+        .expect("insert non-string execution.project decision");
+    non_string_store
+        .connection
+        .execute(
+            "INSERT INTO work_task_sync_evidence_applicability (decision_id, eligible, invalidated, consumed_by)
+             VALUES (?1, 1, 0, NULL)",
+            [dec_id.as_str()],
+        )
+        .expect("insert applicability row");
+    non_string_store
+        .connection
+        .execute(
+            "INSERT INTO work_task_sync_evidence_applicability_keys (decision_id, project_id, host_id, run_id)
+             VALUES (?1, '{}', ?2, ?3)",
+            rusqlite::params![dec_id, host_id, run_id],
+        )
+        .expect("insert applicability_keys row matching '{}'");
+    non_string_store
+        .connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO work_task_sync_evidence_execution_keys (project_id, host_id, run_id, representative_id, conflicted)
+             VALUES ('{{}}', '{host_id}', '{run_id}', '{rep_id}', 0);
+             PRAGMA foreign_keys = ON;"
+        ))
+        .expect("insert matching execution_keys row");
+    // Exercise applicability::verify directly with both SQL and inventory:
+    // projection check passes on both paths and both reach serde Decision decode error.
+    let sql_err = super::applicability::verify(&non_string_store.connection, None).expect_err(
+        "non-string execution.project must reach typed Decision decode error on SQL path",
+    );
+    assert!(
+        !sql_err
+            .to_string()
+            .contains("local applicability projection differs"),
+        "SQL path should pass projection check before typed decode, got {sql_err}"
+    );
+    let mut inv =
+        crate::storage::doctor::DoctorObjectInventory::new(std::collections::HashSet::new());
+    inv.record(
+        &dec_id,
+        super::applicability::APPLICABILITY_KIND,
+        payload.as_bytes(),
+    );
+    let inv_err = super::applicability::verify(&non_string_store.connection, Some(&inv))
+        .expect_err(
+            "non-string execution.project must reach typed Decision decode error on inventory path",
+        );
+    assert_eq!(
+        inv_err.to_string(),
+        sql_err.to_string(),
+        "inventory and SQL paths must agree on non-string applicability execution.project"
+    );
+}

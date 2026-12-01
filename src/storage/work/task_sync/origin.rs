@@ -380,16 +380,21 @@ pub(in crate::storage::work) fn validate_item_origin(
 
 pub(in crate::storage) fn verify_origins(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid_records: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    super::producing_origin::verify_on(connection, checked, invalid_records)?;
+    super::producing_origin::verify_on(connection, inventory, checked, invalid_records)?;
     #[cfg(test)]
     ENUMERATIONS.with(|count| count.set(count.get() + 1));
-    let ids = connection
-        .prepare("SELECT object_id FROM objects WHERE object_kind = ?1 ORDER BY object_id")?
-        .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let ids = if let Some(inventory) = inventory {
+        inventory.ids_by_kind(ORIGIN_KIND).to_vec()
+    } else {
+        connection
+            .prepare("SELECT object_id FROM objects WHERE object_kind = ?1 ORDER BY object_id")?
+            .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut projects = BTreeMap::<String, (bool, Vec<crate::task_sync::TaskDocument>)>::new();
     let mut records = HashSet::new();
     let mut note_ids = HashSet::new();

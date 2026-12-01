@@ -328,7 +328,7 @@ pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
     connection.execute("DELETE FROM work_task_sync_folder_heads", [])?;
-    let (heads, findings) = derive(connection)?;
+    let (heads, findings) = derive(connection, None)?;
     for ((project, profile), record) in heads {
         connection.execute(
             "INSERT INTO work_task_sync_folder_heads (project_id, profile_key, record_id)
@@ -342,10 +342,11 @@ pub(in crate::storage::work) fn rebuild(
 /// Compare the projected heads with the chains.
 pub(in crate::storage::work) fn verify(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let (expected, findings) = derive(connection)?;
+    let (expected, findings) = derive(connection, inventory)?;
     invalid.extend(findings);
     let actual = connection
         .prepare("SELECT project_id, profile_key, record_id FROM work_task_sync_folder_heads")?
@@ -369,16 +370,14 @@ type Heads = BTreeMap<(String, String), String>;
 /// Each chain's tip: the one record no other record of its project and
 /// profile names as its predecessor. A chain starts at a bootstrap export or
 /// at a complete import, either with no predecessor.
-fn derive(connection: &Connection) -> Result<(Heads, Vec<String>), StoreError> {
-    let mut statement = connection
-        .prepare("SELECT object_id, canonical_json FROM objects WHERE object_kind = ?1")?;
-    let mut rows = statement.query([FOLDER_HEAD_KIND])?;
+fn derive(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<(Heads, Vec<String>), StoreError> {
     let mut chains: BTreeMap<(String, String), BTreeMap<String, Option<String>>> = BTreeMap::new();
     let mut findings = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id = row.get::<_, String>(0)?;
-        let bytes = row.get::<_, Vec<u8>>(1)?;
-        match CanonicalObject::decode_bytes::<FolderHead>(&bytes)
+    let mut process = |id: String, bytes: &[u8]| -> Result<(), StoreError> {
+        match CanonicalObject::decode_bytes::<FolderHead>(bytes)
             .map(|head| (profile_key(&head.profile).to_owned(), head))
         {
             Ok((profile, head)) => {
@@ -395,6 +394,27 @@ fn derive(connection: &Connection) -> Result<(Heads, Vec<String>), StoreError> {
                 format!("work_task_sync_folder_heads:{id}"),
                 &error,
             )),
+        }
+        Ok(())
+    };
+    if let Some(inventory) = inventory {
+        let ids = inventory.ids_by_kind(FOLDER_HEAD_KIND);
+        if !ids.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
+            for id in ids {
+                let bytes: Vec<u8> = lookup.query_row([id.as_str()], |row| row.get(0))?;
+                process(id.clone(), &bytes)?;
+            }
+        }
+    } else {
+        let mut statement = connection
+            .prepare("SELECT object_id, canonical_json FROM objects WHERE object_kind = ?1")?;
+        let mut rows = statement.query([FOLDER_HEAD_KIND])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            process(id, &bytes)?;
         }
     }
     let mut heads = BTreeMap::new();

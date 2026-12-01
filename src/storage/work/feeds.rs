@@ -343,6 +343,7 @@ pub(in crate::storage) fn load_control_execution_observation_on(
 
 pub(super) fn verify_anchored_memory_feeds(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
@@ -358,6 +359,29 @@ pub(super) fn verify_anchored_memory_feeds(
             )
             .map_err(StoreError::from)
     };
+    if let Some(inventory) = inventory {
+        for record in &inventory.anchored_memory_versions {
+            match record {
+                crate::storage::doctor::AnchoredMemoryRecord::Invalid(stored_hash) => {
+                    invalid.push(format!("memory_version:{stored_hash}:work-feed"));
+                }
+                crate::storage::doctor::AnchoredMemoryRecord::Work { id, project, work } => {
+                    let label = format!("memory_version:{id}:work-feed");
+                    let Ok((_, root_id)) = verified_work_identity(connection, *work) else {
+                        invalid.push(label);
+                        continue;
+                    };
+                    *checked += 1;
+                    if !feed_has(id, "project", &project.0)?
+                        || !feed_has(id, "root_work", &root_id.0.to_string())?
+                    {
+                        invalid.push(label);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut statement = connection.prepare(
         "SELECT object_id, object_kind, canonical_json FROM objects
          WHERE object_kind = 'memory_version'

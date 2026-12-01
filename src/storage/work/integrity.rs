@@ -7,8 +7,9 @@ use serde::de::DeserializeOwned;
 use super::super::{StoreError, decode_failure_label};
 use super::EvidenceProjectionRow;
 use super::completion::{
-    ObligationAudit, obligation_rule_set_for_observation_on, validate_completion_seal_children_on,
-    validate_completion_seal_environment_basis_on, validate_completion_seal_obligation_basis_on,
+    ObligationAudit, obligation_rule_set_for_observation_on,
+    validate_completion_seal_children_with_cache_on, validate_completion_seal_environment_basis_on,
+    validate_completion_seal_obligation_basis_with_filter_on,
 };
 use super::feeds::{
     load_typed_work_object, run_feed_position_for_object_on, validate_work_protocol_result_binding,

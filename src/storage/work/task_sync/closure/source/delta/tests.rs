@@ -463,7 +463,7 @@ fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_p
     let mut invalid = Vec::new();
     let mut checked = 0;
     source::verify(&f.store.connection, &mut checked, &mut invalid).unwrap();
-    graph::verify(&f.store.connection, &mut checked, &mut invalid).unwrap();
+    graph::verify(&f.store.connection, None, &mut checked, &mut invalid).unwrap();
     assert_eq!(invalid, Vec::<String>::new());
     let before = state(&f.store);
     assert!(f.append(&exported).is_err());
@@ -530,7 +530,7 @@ fn delta_membership_advances_source_against_its_own_basis_and_rebuilds_without_p
         *exported.key()
     );
     invalid.clear();
-    graph::verify(&f.store.connection, &mut checked, &mut invalid).unwrap();
+    graph::verify(&f.store.connection, None, &mut checked, &mut invalid).unwrap();
     assert_eq!(invalid, Vec::<String>::new());
 }
 

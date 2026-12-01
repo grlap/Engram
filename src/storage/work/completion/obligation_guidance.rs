@@ -183,26 +183,53 @@ pub(super) fn require_projected_obligations_on(
     Ok(())
 }
 
-pub(super) fn require_expected_obligations_on(
+pub(super) fn require_expected_obligations_with_filter_on(
     connection: &Connection,
     run_id: WorkRunId,
     records: &[WorkObligationRecord],
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
 ) -> Result<(), StoreError> {
-    let expected = connection
-        .prepare(&format!(
-            "SELECT entry.position, entry.object_id
-             FROM work_feed_entries entry
-             JOIN objects object ON object.object_id = entry.object_id
-             WHERE entry.feed_kind = 'run_execution' AND entry.feed_id = ?1
-               AND {} AND {}
-             ORDER BY entry.position",
-            super::super::feeds::SOURCE_RECORD_SQL,
-            super::super::feeds::SOURCE_CHANGED_SQL
-        ))?
-        .query_map([run_id.0.to_string()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let expected = if let Some(source_changed) = source_changed {
+        let mut statement = connection.prepare(
+            "SELECT position, object_kind, object_id
+             FROM work_feed_entries
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1
+               AND object_kind IN ('execution_observation', 'unadmitted_execution_observation')
+             ORDER BY position",
+        )?;
+        let rows = statement
+            .query_map([run_id.0.to_string()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut matched = Vec::new();
+        for (position, entry_kind, object_id) in rows {
+            if source_changed.matches_feed_entry(connection, &entry_kind, &object_id)? {
+                matched.push((position, object_id));
+            }
+        }
+        matched
+    } else {
+        connection
+            .prepare(&format!(
+                "SELECT entry.position, entry.object_id
+                 FROM work_feed_entries entry
+                 JOIN objects object ON object.object_id = entry.object_id
+                 WHERE entry.feed_kind = 'run_execution' AND entry.feed_id = ?1
+                   AND {} AND {}
+                 ORDER BY entry.position",
+                super::super::feeds::SOURCE_RECORD_SQL,
+                super::super::feeds::SOURCE_CHANGED_SQL
+            ))?
+            .query_map([run_id.0.to_string()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let finished_at = finished_run_cut_on(connection, run_id)?;
     for (position, stored_hash) in expected {
         let hash = ObjectId::from_stored(stored_hash.clone())

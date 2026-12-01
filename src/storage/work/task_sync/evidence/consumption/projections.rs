@@ -64,9 +64,43 @@ pub(super) fn record_consumed_on(
     Ok(())
 }
 
-fn native_uses(connection: &Connection) -> Result<Vec<(ObjectId, ImportedEvidenceConsumption)>> {
+fn native_uses(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<Vec<(ObjectId, ImportedEvidenceConsumption)>> {
     // The local run feed is essential: the same kind imported as inert history
     // must not activate a consumption or acquire local work membership.
+    if let Some(inventory) = inventory {
+        let candidates = inventory.ids_by_kind(CONSUMPTION_KIND);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidate_set: std::collections::HashSet<&str> =
+            candidates.iter().map(String::as_str).collect();
+        let mut statement = connection.prepare(
+            "SELECT object_id FROM work_feed_entries
+             WHERE feed_kind='run_execution'
+             ORDER BY feed_id,position",
+        )?;
+        let mut records = Vec::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)? else {
+                continue;
+            };
+            let Ok(raw_id) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            if !candidate_set.contains(raw_id) {
+                continue;
+            }
+            let id =
+                super::super::stored_id(raw_id.to_owned()).map_err(super::super::store_error)?;
+            let record = load_on(connection, &id)?;
+            records.push((id, record));
+        }
+        return Ok(records);
+    }
     let mut statement = connection.prepare(
         "SELECT original.object_id FROM objects original
          JOIN work_feed_entries entry ON entry.object_id=original.object_id
@@ -87,18 +121,24 @@ pub(crate) fn rebuild(connection: &Connection) -> Result<()> {
         "UPDATE work_task_sync_evidence_applicability SET consumed_by=NULL",
         [],
     )?;
-    for (_, record) in native_uses(connection)? {
+    for (_, record) in native_uses(connection, None)? {
         record_consumed_on(connection, &record)?;
     }
     Ok(())
 }
 
-pub(crate) fn verify(connection: &Connection) -> Result<()> {
+pub(crate) fn verify(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<()> {
+    let uses = native_uses(connection, inventory)?;
     let mut expected = std::collections::BTreeMap::new();
-    for (id, record) in native_uses(connection)? {
-        expected_projection_on(connection, &id)?;
+    for (id, record) in &uses {
+        expected_projection_on(connection, id)?;
         if matches!(record.proof, ConsumedProof::Verification { .. }) {
-            expected.entry(record.request.decision).or_insert(id);
+            expected
+                .entry(record.request.decision.clone())
+                .or_insert_with(|| id.clone());
         }
     }
     let mut statement = connection
@@ -115,7 +155,7 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         }
     }
     // A known canonical local use also needs its actual native evidence row.
-    for (id, _) in native_uses(connection)? {
+    for (id, _) in &uses {
         let projected: Option<String> = connection
             .query_row(
                 "SELECT evidence_kind FROM work_run_evidence WHERE evidence_id=?1",

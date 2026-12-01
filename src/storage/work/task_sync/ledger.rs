@@ -340,29 +340,33 @@ struct Ledger {
 
 impl Ledger {
     fn load(connection: &Connection) -> Result<Self, StoreError> {
-        let ledger = Self::load_canonical(connection)?;
+        Self::load_with_inventory(connection, None)
+    }
+
+    fn load_with_inventory(
+        connection: &Connection,
+        inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    ) -> Result<Self, StoreError> {
+        let ledger = Self::load_canonical_with_inventory(connection, inventory)?;
         view::verify(connection, &ledger)?;
         Ok(ledger)
     }
 
     fn load_canonical(connection: &Connection) -> Result<Self, StoreError> {
+        Self::load_canonical_with_inventory(connection, None)
+    }
+
+    fn load_canonical_with_inventory(
+        connection: &Connection,
+        inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    ) -> Result<Self, StoreError> {
         let limits = capacity_limits();
         let mut ledger = Self::default();
         let mut count = 0_usize;
         let mut total = 0_usize;
-        let mut statement = connection.prepare(
-            "SELECT object_id, object_kind, canonical_json, created_at FROM objects
-             WHERE object_kind IN (?1, ?2)",
-        )?;
-        let mut rows = statement.query(params![BINDING_KIND, EVENT_KIND])?;
-        while let Some(row) = rows.next()? {
-            let id = ObjectId::from_stored(row.get::<_, String>(0)?)
+        let mut accept_row = |raw_id: String, kind: &str, bytes: &[u8]| -> Result<(), StoreError> {
+            let id = ObjectId::from_stored(raw_id)
                 .ok_or_else(|| super::invalid("invalid exchange object id"))?;
-            let kind: String = row.get(1)?;
-            let bytes = row
-                .get_ref(2)?
-                .as_blob()
-                .map_err(|_| super::invalid("exchange body is not a blob"))?;
             count += 1;
             total = total
                 .checked_add(bytes.len())
@@ -385,6 +389,44 @@ impl Ledger {
                 attribution(&event.actor)?;
                 require(event.sequence > 0, "invalid exchange sequence")?;
                 ledger.events.insert(id, event);
+            }
+            Ok(())
+        };
+        if let Some(inventory) = inventory {
+            let binding_ids = inventory.ids_by_kind(BINDING_KIND);
+            let event_ids = inventory.ids_by_kind(EVENT_KIND);
+            if !binding_ids.is_empty() || !event_ids.is_empty() {
+                let mut lookup =
+                    connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+                for (kind, ids) in [(BINDING_KIND, binding_ids), (EVENT_KIND, event_ids)] {
+                    for raw_id in ids {
+                        let mut rows = lookup.query([raw_id.as_str()])?;
+                        let Some(row) = rows.next()? else {
+                            return Self::load_canonical_with_inventory(connection, None);
+                        };
+                        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+                            return Self::load_canonical_with_inventory(connection, None);
+                        };
+                        if accept_row(raw_id.clone(), kind, bytes).is_err() {
+                            return Self::load_canonical_with_inventory(connection, None);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT object_id, object_kind, canonical_json, created_at FROM objects
+                 WHERE object_kind IN (?1, ?2)",
+            )?;
+            let mut rows = statement.query(params![BINDING_KIND, EVENT_KIND])?;
+            while let Some(row) = rows.next()? {
+                let raw_id: String = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let bytes = row
+                    .get_ref(2)?
+                    .as_blob()
+                    .map_err(|_| super::invalid("exchange body is not a blob"))?;
+                accept_row(raw_id, &kind, bytes)?;
             }
         }
         ledger.bytes = total;
@@ -1114,14 +1156,15 @@ fn failure_label(error: &StoreError) -> String {
 
 pub(in crate::storage) fn verify_exchange(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) {
-    match recovery::projection::verify(connection) {
+    match recovery::projection::verify(connection, inventory) {
         Ok(count) => *checked += count,
         Err(error) => invalid.push(failure_label(&error)),
     }
-    match Ledger::load(connection) {
+    match Ledger::load_with_inventory(connection, inventory) {
         Ok(ledger) => *checked += ledger.bindings.len() + ledger.events.len(),
         Err(error) => invalid.push(failure_label(&error)),
     }

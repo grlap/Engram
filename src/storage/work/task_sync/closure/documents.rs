@@ -323,33 +323,19 @@ pub(in crate::storage::work) fn record_on(
     super::graph::record_on(connection, kind, object)
 }
 
-fn expected(connection: &Connection) -> Result<(Rows, Vec<String>), StoreError> {
+fn expected(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<(Rows, Vec<String>), StoreError> {
     let mut rows = Rows::default();
     let mut findings = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT object_id,object_kind,canonical_json FROM objects
-        WHERE object_kind IN (?1,?2,?3)
-           OR (object_kind=?4 AND json_valid(canonical_json)
-               AND (json_type(canonical_json,'$.transition.checkpoint')='object'
-                    OR json_extract(canonical_json,'$.transition.transition') IN ('delta_prepared','planning_successor_prepared')))
-        ORDER BY object_id",
-    )?;
-    let mut records = statement.query(params![
-        ORIGIN_KIND,
-        SHARED_VERSION_KIND,
-        IMPORT_PLANNING_KIND,
-        EVENT_KIND
-    ])?;
-    while let Some(record) = records.next()? {
-        let id: String = record.get(0)?;
-        let kind: String = record.get(1)?;
-        let bytes: Vec<u8> = record.get(2)?;
+    let mut process = |id: String, kind: &str, bytes: Vec<u8>| -> Result<(), StoreError> {
         let derived = ObjectId::from_stored(id.clone())
             .ok_or_else(|| {
                 StoreError::InvalidWorkProjection("invalid embedded document record id".into())
             })
             .and_then(|id| CanonicalObject::stored(&id, bytes))
-            .and_then(|object| derive(&kind, &object));
+            .and_then(|object| derive(kind, &object));
         match derived {
             Ok(derived) => {
                 rows.members.extend(derived.members);
@@ -361,6 +347,88 @@ fn expected(connection: &Connection) -> Result<(Rows, Vec<String>), StoreError> 
                 &error,
             )),
         }
+        Ok(())
+    };
+    if let Some(inventory) = inventory {
+        use crate::storage::doctor::json_wire;
+
+        let mut candidates: Vec<(&str, &str)> = Vec::new();
+        for kind in [
+            ORIGIN_KIND,
+            SHARED_VERSION_KIND,
+            IMPORT_PLANNING_KIND,
+            EVENT_KIND,
+        ] {
+            for id in inventory.ids_by_kind(kind) {
+                candidates.push((id.as_str(), kind));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.cmp(b.0));
+        if !candidates.is_empty() {
+            let mut lookup =
+                connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+            let mut sql_event_match = connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM objects
+                 WHERE object_id=?1 AND json_valid(canonical_json)
+                   AND (json_type(canonical_json,'$.transition.checkpoint')='object'
+                        OR json_extract(canonical_json,'$.transition.transition') IN ('delta_prepared','planning_successor_prepared')))",
+            )?;
+            for (id, kind) in candidates {
+                let bytes: Vec<u8> = lookup.query_row([id], |row| row.get(0))?;
+                if kind == EVENT_KIND {
+                    let matched = if !json_wire::depth_within_sqlite_limit(&bytes)
+                        || json_wire::has_ambiguous_json_escape_or_nul(&bytes)
+                        || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+                    {
+                        sql_event_match.query_row([id], |row| row.get::<_, bool>(0))?
+                    } else {
+                        match (
+                            json_wire::first_path_raw_slice(&bytes, &["transition", "checkpoint"]),
+                            json_wire::first_path_raw_slice(&bytes, &["transition", "transition"]),
+                        ) {
+                            (Ok(cp_raw), Ok(tr_raw)) => {
+                                let is_checkpoint = cp_raw.is_some_and(|raw| raw.starts_with(b"{"));
+                                let is_prepared = tr_raw
+                                    .and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+                                    .is_some_and(|val| {
+                                        matches!(
+                                            val.as_str(),
+                                            "delta_prepared" | "planning_successor_prepared"
+                                        )
+                                    });
+                                is_checkpoint || is_prepared
+                            }
+                            _ => sql_event_match.query_row([id], |row| row.get::<_, bool>(0))?,
+                        }
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                process(id.to_owned(), kind, bytes)?;
+            }
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT object_id,object_kind,canonical_json FROM objects
+            WHERE object_kind IN (?1,?2,?3)
+               OR (object_kind=?4 AND json_valid(canonical_json)
+                   AND (json_type(canonical_json,'$.transition.checkpoint')='object'
+                        OR json_extract(canonical_json,'$.transition.transition') IN ('delta_prepared','planning_successor_prepared')))
+            ORDER BY object_id",
+        )?;
+        let mut records = statement.query(params![
+            ORIGIN_KIND,
+            SHARED_VERSION_KIND,
+            IMPORT_PLANNING_KIND,
+            EVENT_KIND
+        ])?;
+        while let Some(record) = records.next()? {
+            let id: String = record.get(0)?;
+            let kind: String = record.get(1)?;
+            let bytes: Vec<u8> = record.get(2)?;
+            process(id, &kind, bytes)?;
+        }
     }
     Ok((rows, findings))
 }
@@ -368,7 +436,7 @@ fn expected(connection: &Connection) -> Result<(Rows, Vec<String>), StoreError> 
 pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
-    let (rows, findings) = expected(connection)?;
+    let (rows, findings) = expected(connection, None)?;
     connection.execute("DELETE FROM work_task_sync_shared_identity_members", [])?;
     connection.execute("DELETE FROM work_task_sync_document_members", [])?;
     rows.write(connection)?;
@@ -377,10 +445,11 @@ pub(in crate::storage::work) fn rebuild(
 
 pub(in crate::storage::work) fn verify(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let (expected, findings) = expected(connection)?;
+    let (expected, findings) = expected(connection, inventory)?;
     invalid.extend(findings);
     let members = connection
         .prepare(

@@ -32,7 +32,9 @@ mod execution;
 mod feed_tasks;
 mod feeds;
 mod focus_journal;
-pub(in crate::storage) use feeds::append_named_root_binding_on;
+pub(in crate::storage) use feeds::{
+    SOURCE_CHANGED_SQL, SOURCE_RECORD_SQL, append_named_root_binding_on,
+};
 pub(crate) use focus_journal::{
     FOCUS_CHANGE_RESERVE, FocusBinding, FocusChange, FocusJournal,
     MAX_DISCLOSED_WORKSPACE_JSON_BYTES, owned_control_work_binding,
@@ -98,6 +100,7 @@ mod status;
 pub(in crate::storage) mod task_sync;
 pub(crate) use status::SelectedStatusNote;
 mod unadmitted;
+pub(in crate::storage::work) use unadmitted::verify_unadmitted_observations_for_runs;
 pub(in crate::storage) use unadmitted::{
     UNADMITTED_OBSERVATION_KIND, append_unadmitted_observation_on, check_root_basis_on,
     check_sighting_matches_root_basis_on, check_source_root_at_cut_on, historical_claim_epoch_on,

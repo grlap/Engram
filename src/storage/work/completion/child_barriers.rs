@@ -15,7 +15,8 @@ use super::{
     active_root_execution_optional, feed_parts, load_handoff_offer_projection,
     load_typed_work_object, load_work_claim_optional, load_work_item, load_work_run, parse_work_id,
     validate_completion_seal_environment_basis_on, validate_completion_seal_obligation_basis_on,
-    validate_stored_seal_root, work_completed_by_restored_record_on,
+    validate_completion_seal_obligation_basis_with_filter_on, validate_stored_seal_root,
+    work_completed_by_restored_record_on,
 };
 
 pub(in crate::storage::work) fn validate_completion_seal_children_on(
@@ -23,6 +24,29 @@ pub(in crate::storage::work) fn validate_completion_seal_children_on(
     seal: &CompletionSeal,
     depth: usize,
 ) -> Result<(), StoreError> {
+    let mut verified_children = HashMap::new();
+    validate_completion_seal_children_with_cache_on(
+        connection,
+        seal,
+        depth,
+        &mut verified_children,
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Validates required-child barriers and returns the subtree height (in child
+/// edges below `seal`), memoizing validated child seals by `(seal_id ->
+/// subtree_height)` so reusing a previously validated seal still enforces the
+/// exact `depth + 1 + child_height <= 1_024` corruption guard regardless of
+/// iteration order.
+pub(in crate::storage::work) fn validate_completion_seal_children_with_cache_on(
+    connection: &Connection,
+    seal: &CompletionSeal,
+    depth: usize,
+    verified_children: &mut HashMap<ObjectId, usize>,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<usize, StoreError> {
     if depth > 1_024 {
         return Err(StoreError::InvalidWorkProjection(
             "completion-seal child graph exceeds the corruption guard".into(),
@@ -31,6 +55,7 @@ pub(in crate::storage::work) fn validate_completion_seal_children_on(
     let mut seen = HashSet::new();
     let mut seen_children = HashSet::new();
     let mut transitively_restored = false;
+    let mut max_subtree_height = 0_usize;
     for child_hash in &seal.required_child_seals {
         if !seen.insert(child_hash.clone()) {
             return Err(StoreError::InvalidWorkProjection(format!(
@@ -58,9 +83,31 @@ pub(in crate::storage::work) fn validate_completion_seal_children_on(
                 seal.run_id.0
             )));
         }
-        validate_completion_seal_obligation_basis_on(connection, &child_seal)?;
-        validate_completion_seal_environment_basis_on(connection, &child_seal)?;
-        validate_completion_seal_children_on(connection, &child_seal, depth + 1)?;
+        let child_height = if let Some(&cached_height) = verified_children.get(child_hash) {
+            if depth.saturating_add(1).saturating_add(cached_height) > 1_024 {
+                return Err(StoreError::InvalidWorkProjection(
+                    "completion-seal child graph exceeds the corruption guard".into(),
+                ));
+            }
+            cached_height
+        } else {
+            validate_completion_seal_obligation_basis_with_filter_on(
+                connection,
+                &child_seal,
+                source_changed,
+            )?;
+            validate_completion_seal_environment_basis_on(connection, &child_seal)?;
+            let height = validate_completion_seal_children_with_cache_on(
+                connection,
+                &child_seal,
+                depth + 1,
+                verified_children,
+                source_changed,
+            )?;
+            verified_children.insert(child_hash.clone(), height);
+            height
+        };
+        max_subtree_height = max_subtree_height.max(child_height.saturating_add(1));
         transitively_restored |= child_seal.restored;
     }
     for record_id in &seal.restored_child_completions {
@@ -86,7 +133,7 @@ pub(in crate::storage::work) fn validate_completion_seal_children_on(
             seal.run_id.0
         )));
     }
-    Ok(())
+    Ok(max_subtree_height)
 }
 
 /// A sealed citation names a historical record, even after the child reopens
@@ -665,4 +712,123 @@ pub(in crate::storage::work) fn work_is_ancestor_of(
         parent_id = ancestor.parent_id;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DevelopmentNoopRedactor;
+    use crate::domain::{DecomposeWorkRequest, WorkPlanningAuthority};
+    use crate::storage::SqliteStore;
+    use crate::storage::work::test_support::{
+        actor, at, checkpoint, child as child_draft, claim, completion_request, evidence,
+        root_request,
+    };
+
+    #[test]
+    fn memoized_child_height_enforces_depth_limit_regardless_of_visit_order() {
+        let mut store = SqliteStore::open_in_memory().expect("open in-memory store");
+        let parent = store
+            .create_work(
+                &root_request("child-barrier-height", "parent", 0),
+                &DevelopmentNoopRedactor,
+            )
+            .expect("create parent");
+        let parent_claim = claim(&mut store, &parent, "holder", "claim-parent", 1, 3600);
+        let decomposition = store
+            .decompose_work(
+                &DecomposeWorkRequest {
+                    parent_id: parent.work_id,
+                    expected_parent_revision: parent.revision,
+                    children: vec![child_draft("child", ChildRequirement::Required, "child")],
+                    prerequisites: Vec::new(),
+                    authority: WorkPlanningAuthority::Claim {
+                        run_id: parent_claim.run_id,
+                        holder: parent_claim.holder.clone(),
+                        claim_id: parent_claim.claim_id,
+                        claim_fence: parent_claim.fence,
+                    },
+                    actor: actor("holder"),
+                    idempotency_key: "decompose-child".into(),
+                    created_at: at(2),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("decompose child");
+        let parent = decomposition.parent;
+        let child = decomposition.children[0].clone();
+        let child_claim = claim(&mut store, &child, "holder", "claim-child", 3, 3600);
+        let child_proof = evidence(&mut store, &child, &child_claim, "holder", "child-ev", 4);
+        checkpoint(
+            &mut store,
+            &child,
+            &child_claim,
+            "holder",
+            "child-cp",
+            5,
+            std::slice::from_ref(&child_proof),
+        );
+        store
+            .complete_work(
+                &completion_request(
+                    &child,
+                    &child_claim,
+                    "holder",
+                    &child_proof,
+                    "child-done",
+                    6,
+                ),
+                &DevelopmentNoopRedactor,
+            )
+            .expect("complete child");
+        let parent_proof = evidence(&mut store, &parent, &parent_claim, "holder", "parent-ev", 7);
+        checkpoint(
+            &mut store,
+            &parent,
+            &parent_claim,
+            "holder",
+            "parent-cp",
+            8,
+            std::slice::from_ref(&parent_proof),
+        );
+        let parent_seal = store
+            .complete_work(
+                &completion_request(
+                    &parent,
+                    &parent_claim,
+                    "holder",
+                    &parent_proof,
+                    "parent-done",
+                    9,
+                ),
+                &DevelopmentNoopRedactor,
+            )
+            .expect("complete parent");
+        let child_seal_id = parent_seal.required_child_seals[0].clone();
+
+        let mut cached = HashMap::from([(child_seal_id, 1_020_usize)]);
+        let ok_height = validate_completion_seal_children_with_cache_on(
+            &store.connection,
+            &parent_seal,
+            3,
+            &mut cached,
+            None,
+        )
+        .expect("depth 3 + 1 + cached_height 1020 == 1024 must succeed");
+        assert_eq!(ok_height, 1_021);
+
+        let err = validate_completion_seal_children_with_cache_on(
+            &store.connection,
+            &parent_seal,
+            4,
+            &mut cached,
+            None,
+        )
+        .expect_err("depth 4 + 1 + cached_height 1020 == 1025 must trip guard");
+        assert!(
+            err.to_string()
+                .contains("completion-seal child graph exceeds the corruption guard"),
+            "unexpected error: {err}"
+        );
+    }
 }

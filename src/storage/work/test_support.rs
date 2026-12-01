@@ -40,7 +40,7 @@ impl SqliteStore {
         // The records are checked against the run's current observations, so
         // they come from one commit.
         on_one_snapshot(&self.connection, |connection| {
-            let records = applicable_work_obligations_at_cut_on(connection, run_id, cut)?;
+            let records = applicable_work_obligations_at_cut_on(connection, run_id, cut, None)?;
             let mut open = Vec::new();
             for record in records {
                 let terminal_at_cut = record

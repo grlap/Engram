@@ -165,16 +165,19 @@ struct Records {
 
 impl Records {
     fn load(connection: &Connection) -> Result<Self, StoreError> {
+        Self::load_with_inventory(connection, None)
+    }
+
+    fn load_with_inventory(
+        connection: &Connection,
+        inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    ) -> Result<Self, StoreError> {
         let mut records = Self::default();
-        let mut statement = connection.prepare("SELECT object_id, object_kind, canonical_json FROM objects WHERE object_kind IN (?1, ?2)")?;
-        let mut rows = statement.query(params![HOLD_KIND, SHARED_VERSION_KIND])?;
         let mut count = 0;
         let mut total = 0usize;
-        while let Some(row) = rows.next()? {
-            let id = ObjectId::from_stored(row.get(0)?)
+        let mut accept_row = |raw_id: String, kind: &str, bytes: &[u8]| -> Result<(), StoreError> {
+            let id = ObjectId::from_stored(raw_id)
                 .ok_or_else(|| invalid("invalid reconciliation record id"))?;
-            let kind: String = row.get(1)?;
-            let bytes: Vec<u8> = row.get(2)?;
             count += 1;
             total = total
                 .checked_add(bytes.len())
@@ -183,11 +186,46 @@ impl Records {
                 count <= MAX_RECORDS && total <= MAX_BYTES && bytes.len() <= MAX_RECORD_BYTES,
                 "reconciliation records exceed supported bounds; preserve them",
             )?;
-            let object = CanonicalObject::stored(&id, bytes)?;
+            let object = CanonicalObject::stored(&id, bytes.to_vec())?;
             if kind == HOLD_KIND {
                 records.holds.insert(id, object.decode()?);
             } else {
                 records.versions.insert(id, object.decode()?);
+            }
+            Ok(())
+        };
+        if let Some(inventory) = inventory {
+            let hold_ids = inventory.ids_by_kind(HOLD_KIND);
+            let version_ids = inventory.ids_by_kind(SHARED_VERSION_KIND);
+            if !hold_ids.is_empty() || !version_ids.is_empty() {
+                let mut lookup =
+                    connection.prepare("SELECT canonical_json FROM objects WHERE object_id=?1")?;
+                for (kind, ids) in [(HOLD_KIND, hold_ids), (SHARED_VERSION_KIND, version_ids)] {
+                    for raw_id in ids {
+                        let mut rows = lookup.query([raw_id.as_str()])?;
+                        let Some(row) = rows.next()? else {
+                            return Self::load_with_inventory(connection, None);
+                        };
+                        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+                            return Self::load_with_inventory(connection, None);
+                        };
+                        if accept_row(raw_id.clone(), kind, bytes).is_err() {
+                            return Self::load_with_inventory(connection, None);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut statement = connection.prepare("SELECT object_id, object_kind, canonical_json FROM objects WHERE object_kind IN (?1, ?2)")?;
+            let mut rows = statement.query(params![HOLD_KIND, SHARED_VERSION_KIND])?;
+            while let Some(row) = rows.next()? {
+                let raw_id: String = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let bytes = row
+                    .get_ref(2)?
+                    .as_blob()
+                    .map_err(|_| invalid("reconciliation body is not a blob"))?;
+                accept_row(raw_id, &kind, bytes)?;
             }
         }
         Ok(records)
@@ -330,10 +368,11 @@ pub(in crate::storage) fn capture_affected_on(
 
 pub(in crate::storage) fn verify_reconciliation(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     failures: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let records = Records::load(connection)?;
+    let records = Records::load_with_inventory(connection, inventory)?;
     for (id, hold) in &records.holds {
         *checked += 1;
         if let Err(error) = holds::validate_hold(connection, id, hold)
@@ -348,7 +387,7 @@ pub(in crate::storage) fn verify_reconciliation(
             failures.push(format!("shared import version {}: {error}", id.as_str()));
         }
     }
-    versions::verify_heads(connection, &records, checked, failures)?;
+    versions::verify_heads(connection, inventory, &records, checked, failures)?;
     *checked += 1;
     if let Err(error) = active::verify(connection, &records) {
         failures.push(error.to_string());

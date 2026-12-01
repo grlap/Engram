@@ -628,3 +628,822 @@ fn a_report_after_the_claim_expired_is_history_and_renews_nothing() {
     assert_eq!(claim_after.expires_at, fixture.claim.expires_at);
     assert_eq!(claim_after.fence, fixture.claim.fence);
 }
+
+#[test]
+fn linear_unadmitted_audit_matches_per_record_checker_on_valid_and_tampered_runs() {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+
+    // Record a source change, a repeat of the same state, a second change, and an audit-only record.
+    let first_input = shared_source::change(
+        &f,
+        "obs-1",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let first = observe(&mut f, first_input, 10).expect("first source change");
+    let repeat_input = shared_source::change(
+        &f,
+        "obs-2",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let repeat = observe(&mut f, repeat_input, 20).expect("repeat observation");
+    let second_input = shared_source::change(
+        &f,
+        "obs-3",
+        shared_source::source('b'),
+        shared_source::source('c'),
+    );
+    let second = observe(&mut f, second_input, 30).expect("second source change");
+    let audit_input = inter_turn_change(&f, "obs-4");
+    let audit_only = observe(&mut f, audit_input, 40).expect("audit only");
+
+    let ids = [
+        first.observation.clone(),
+        repeat.observation.clone(),
+        second.observation.clone(),
+        audit_only.observation.clone(),
+    ];
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear batch audit");
+    for id in &ids {
+        let record = stored(&f.store, id);
+        let single =
+            super::unadmitted_observation_is_consistent_on(&f.store.connection, &record, id)
+                .expect("single-record audit");
+        assert!(single, "expected valid observation {id}");
+        assert_eq!(
+            batch.get(id),
+            Some(&single),
+            "batch/single mismatch for {id}"
+        );
+    }
+
+    // Tamper the repeat observation's accounting so it falsely claims to be an audit-only record.
+    let mut tampered = stored(&f.store, &repeat.observation);
+    tampered.accounting = ObservationAccounting::AuditOnly {
+        reason: ObservationAuditReason::ExplicitAudit,
+    };
+    let tampered_bytes = serde_json::to_vec(&tampered).expect("encode tampered observation");
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![tampered_bytes, repeat.observation.as_str()],
+        )
+        .expect("overwrite observation bytes");
+
+    let batch_after = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear batch audit after tamper");
+    for id in &ids {
+        let record = stored(&f.store, id);
+        let single =
+            super::unadmitted_observation_is_consistent_on(&f.store.connection, &record, id)
+                .expect("single-record audit after tamper");
+        assert_eq!(
+            batch_after.get(id),
+            Some(&single),
+            "tampered batch/single mismatch for {id}"
+        );
+    }
+    assert_eq!(
+        batch_after.get(&repeat.observation),
+        Some(&false),
+        "tampered repeat observation must be rejected by linear audit"
+    );
+    assert!(
+        !f.store
+            .verify_all()
+            .expect("verify_all on tampered store")
+            .is_healthy(),
+        "doctor verify_all must report tampered unadmitted observation"
+    );
+}
+
+#[test]
+fn linear_unadmitted_audit_matches_per_record_checker_on_workspace_movement_and_non_canonical_wire()
+{
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+
+    // Exercise WorkspaceTopTwo A -> B -> A -> C transitions plus mixed Legacy/SourceId.
+    let in1 = shared_source::change(
+        &f,
+        "move-1",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let obs1 = observe(&mut f, in1, 10).expect("A -> B");
+    let in2 = shared_source::change(
+        &f,
+        "move-2",
+        shared_source::source('b'),
+        shared_source::source('a'),
+    );
+    let obs2 = observe(&mut f, in2, 20).expect("B -> A");
+    let in3 = shared_source::change(
+        &f,
+        "move-3",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let obs3 = observe(&mut f, in3, 30).expect("A -> B again after moving away");
+    let in4 = shared_source::change(
+        &f,
+        "move-4",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let obs4 = observe(&mut f, in4, 40).expect("repeat of B");
+    let in5 = inter_turn_change(&f, "move-5-legacy");
+    let obs5 = observe(&mut f, in5, 50).expect("legacy");
+
+    let ids = [
+        obs1.observation.clone(),
+        obs2.observation.clone(),
+        obs3.observation.clone(),
+        obs4.observation.clone(),
+        obs5.observation.clone(),
+    ];
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit on movement sequence");
+    for id in &ids {
+        let record = stored(&f.store, id);
+        let single =
+            super::unadmitted_observation_is_consistent_on(&f.store.connection, &record, id)
+                .expect("single audit");
+        assert!(single, "expected consistent {id}");
+        assert_eq!(batch.get(id), Some(&single), "parity mismatch on {id}");
+    }
+
+    // Rewrite obs2's claim_id in canonical_json to uppercase (non-canonical wire UUID).
+    // The linear pass must detect the non-canonical wire format and stop caching from obs2 onward
+    // so doctor falls back to exact SQL without disagreement.
+    let claim_lower = f.claim.claim_id.0.to_string();
+    let claim_upper = claim_lower.to_ascii_uppercase();
+    let raw_obs2: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [obs2.observation.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read obs2 bytes");
+    let rewritten = String::from_utf8(raw_obs2)
+        .expect("utf8 obs2")
+        .replace(&claim_lower, &claim_upper);
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![rewritten.as_bytes(), obs2.observation.as_str()],
+        )
+        .expect("rewrite obs2 claim_id uppercase");
+
+    let batch_non_canon = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with non-canonical wire");
+    assert_eq!(
+        batch_non_canon.get(&obs1.observation),
+        Some(&true),
+        "observations prior to non-canonical wire remain cached"
+    );
+    assert!(
+        !batch_non_canon.contains_key(&obs2.observation),
+        "non-canonical wire observation must fall back to SQL checker"
+    );
+    assert!(
+        !batch_non_canon.contains_key(&obs3.observation),
+        "later observations must also fall back after non-canonical wire"
+    );
+}
+
+#[test]
+fn linear_unadmitted_audit_keeps_windows_paths_with_escaped_backslash_u_on_fast_path() {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+    let mut input = shared_source::change(
+        &f,
+        "win-path-backslash-u",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    input.occurrence = ObservedOccurrence::SourceSighting {
+        source_basis: crate::domain::VerificationSourceBasis {
+            workspace_id: r"\\?\C:\Users\dev\.worktrees\unlinked-criteria".into(),
+            identity: crate::domain::VerificationSourceIdentity::SourceId {
+                source_id: shared_source::source('b'),
+            },
+            source_root_generation: None,
+            source_root_state: None,
+        },
+        observed_at: at(5),
+    };
+    let receipt = observe(&mut f, input, 10).expect("record Windows path observation");
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit on Windows path");
+    assert_eq!(
+        batch.get(&receipt.observation),
+        Some(&true),
+        "Windows paths with \\\\u must not trigger the \\u unicode-escape fallback"
+    );
+}
+
+#[test]
+fn linear_unadmitted_audit_falls_back_when_only_one_claim_id_copy_is_non_canonical() {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+    let in1 = shared_source::change(
+        &f,
+        "partial-rewrite-obs",
+        shared_source::source('a'),
+        shared_source::source('b'),
+    );
+    let obs = observe(&mut f, in1, 10).expect("record observation");
+
+    // Rewrite ONLY $.claim.claim_id on the Claimed work_event to uppercase,
+    // leaving $.transition.claim.claim_id (or other copies) lowercase.
+    let claim_lower = f.claim.claim_id.0.to_string();
+    let claim_upper = claim_lower.to_ascii_uppercase();
+    let claim_event_id: String = f
+        .store
+        .connection
+        .query_row(
+            "SELECT entry.object_id
+             FROM work_feed_entries entry
+             JOIN objects obj ON obj.object_id = entry.object_id
+             WHERE entry.feed_kind = 'run_execution'
+               AND entry.feed_id = ?1
+               AND entry.object_kind = 'work_event'
+               AND json_extract(obj.canonical_json, '$.claim.claim_id') = ?2
+             ORDER BY entry.position
+             LIMIT 1",
+            rusqlite::params![run_id_str, claim_lower],
+            |row| row.get(0),
+        )
+        .expect("find claim work_event");
+    let raw_event: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [claim_event_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read claim work_event");
+    let text = String::from_utf8(raw_event).expect("utf8 event");
+    // Replace only the first occurrence ($.claim.claim_id precedes $.transition.claim.claim_id in RFC 8785 key order).
+    let rewritten = text.replacen(&claim_lower, &claim_upper, 1);
+    assert!(
+        rewritten.contains(&claim_lower) && rewritten.contains(&claim_upper),
+        "test fixture must keep one lowercase and one uppercase copy of claim_id"
+    );
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![rewritten.as_bytes(), claim_event_id.as_str()],
+        )
+        .expect("rewrite only $.claim.claim_id");
+
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with partial claim_id rewrite");
+    assert!(
+        !batch.contains_key(&obs.observation),
+        "partial non-canonical $.claim.claim_id must trigger SQL fallback even when another copy stays lowercase"
+    );
+    let record = stored(&f.store, &obs.observation);
+    assert!(
+        !super::unadmitted_observation_is_consistent_on(
+            &f.store.connection,
+            &record,
+            &obs.observation,
+        )
+        .expect("single SQL check"),
+        "SQL checker must reject capture citing non-canonical $.claim.claim_id"
+    );
+    assert!(
+        !f.store
+            .verify_all()
+            .expect("verify_all after partial claim_id rewrite")
+            .is_healthy(),
+        "doctor verify_all must reject partial non-canonical $.claim.claim_id"
+    );
+}
+
+#[test]
+fn linear_unadmitted_audit_falls_back_on_escaped_transition_kind_truncation() {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+    // Bind a named root so a SQLite-visible "disposed" transition flips root_basis from Bound to NoRoot.
+    let bound = refusals::name_root(&mut f, 1, crate::domain::NamedRootBindingKind::Bound, 4, 4);
+    let holder = f.claim.holder.0.clone();
+    let cp_evidence = evidence(&mut f.store, &f.work, &f.claim, &holder, "cp-ev", 5);
+    checkpoint(
+        &mut f.store,
+        &f.work,
+        &f.claim,
+        &holder,
+        "cp-1",
+        6,
+        std::slice::from_ref(&cp_evidence),
+    );
+    let mut input = refusals::sighting_under(
+        &f,
+        "post-cp-obs",
+        NamedRootState::Bound {
+            workspace_id: "workspace-A".into(),
+            generation: 1,
+            named_at: at(4),
+        },
+        bound.event,
+        (1, crate::domain::SourceRootState::Named),
+    );
+    input.policy_basis = accounting::account(&f);
+    let obs = observe(&mut f, input, 10).expect("record accounted observation after checkpoint");
+
+    // Inject `"kind\u0000suffix":"disposed"` before `"kind":"checkpointed"` in the checkpoint work_event.
+    // SQLite's $.transition.kind truncates at \u0000 and sees "disposed" while serde sees "checkpointed".
+    let cp_event_id: String = f
+        .store
+        .connection
+        .query_row(
+            "SELECT entry.object_id
+             FROM work_feed_entries entry
+             JOIN objects obj ON obj.object_id = entry.object_id
+             WHERE entry.feed_kind = 'run_execution'
+               AND entry.feed_id = ?1
+               AND entry.object_kind = 'work_event'
+               AND json_extract(obj.canonical_json, '$.transition.kind') = 'checkpointed'
+             ORDER BY entry.position
+             LIMIT 1",
+            [run_id_str.as_str()],
+            |row| row.get(0),
+        )
+        .expect("find checkpoint work_event");
+    let raw_event: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [cp_event_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read checkpoint work_event");
+    let text = String::from_utf8(raw_event).expect("utf8 event");
+    let rewritten = text.replacen(
+        r#""kind":"checkpointed""#,
+        r#""kind\u0000suffix":"disposed","kind":"checkpointed""#,
+        1,
+    );
+    assert!(rewritten.contains(r#""kind\u0000suffix":"disposed""#));
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![rewritten.as_bytes(), cp_event_id.as_str()],
+        )
+        .expect("inject NUL-truncated transition kind");
+
+    let sql_kind: String = f
+        .store
+        .connection
+        .query_row(
+            "SELECT json_extract(canonical_json, '$.transition.kind') FROM objects WHERE object_id = ?1",
+            [cp_event_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read SQLite transition.kind");
+    assert_eq!(sql_kind, "disposed");
+
+    let record = stored(&f.store, &obs.observation);
+    assert!(
+        !super::unadmitted_observation_is_consistent_on(
+            &f.store.connection,
+            &record,
+            &obs.observation,
+        )
+        .expect("per-record SQL check"),
+        "per-record SQL checker must reject observation whose Bound root basis was ended by disposed transition"
+    );
+
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with NUL-truncated transition kind");
+    assert!(
+        !batch.contains_key(&obs.observation),
+        "NUL-truncated transition.kind must trigger SQL fallback before indexing run_end_positions"
+    );
+    let obs_pos: i64 = f
+        .store
+        .connection
+        .query_row(
+            "SELECT position FROM work_feed_entries
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
+            rusqlite::params![run_id_str, obs.observation.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read tampered observation run-feed position");
+    let expected_finding =
+        format!("work_feed:run_execution:{run_id_str}:{obs_pos}:unsupported_or_unbound_object");
+    let mut all_findings = f
+        .store
+        .verify_all()
+        .expect("verify_all after transition.kind tamper")
+        .invalid_work_records;
+    // Standalone verifier shares the linear pass; per-record SQL parity is pinned above.
+    let mut no_inventory_findings = f
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections after transition.kind tamper")
+        .1;
+    all_findings.sort();
+    no_inventory_findings.sort();
+    assert!(
+        all_findings.contains(&expected_finding),
+        "verify_all must report the tampered observation at {expected_finding}, got {all_findings:?}"
+    );
+    assert_eq!(all_findings, no_inventory_findings);
+}
+
+#[test]
+fn linear_unadmitted_audit_falls_back_on_quiet_admitted_observation_with_nul_truncated_source_basis()
+ {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+    let holder = f.claim.holder.0.clone();
+
+    // 1. Accounted anchor source change rev-a -> rev-b in workspace-A.
+    let anchor = accounting::observe_accounted(&mut f, "anchor-change", "rev-a", "rev-b", 10)
+        .expect("record anchor change");
+    assert!(accounting::self_anchored(&anchor));
+
+    // 2. Quiet admitted execution_observation with NO typed source_basis.
+    let mut quiet_admitted = source_mutation_observation(
+        &f.store.connection,
+        &f.work,
+        &f.claim,
+        &holder,
+        "quiet",
+        12,
+        None,
+        None,
+    );
+    quiet_admitted.source_changed = false;
+    let tx = f
+        .store
+        .connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .expect("begin quiet admitted tx");
+    let quiet_id = append_source_mutation_on(&tx, &quiet_admitted);
+    tx.commit().expect("commit quiet admitted");
+
+    // 3. Accounted Repeat of rev-b in workspace-A (healthy while quiet_admitted has no source_basis).
+    let repeat = accounting::observe_accounted(&mut f, "repeat-change", "rev-a", "rev-b", 14)
+        .expect("record repeat");
+    assert!(matches!(
+        repeat.accounting,
+        ObservationAccounting::Repeat { .. }
+    ));
+
+    // 4. Tamper quiet_admitted to inject `"source_basis\u0000suffix"` with a different revision
+    //    in workspace-A; serde ignores the unknown key while SQLite sees workspace movement.
+    let raw_quiet: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [quiet_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read quiet admitted bytes");
+    let text = String::from_utf8(raw_quiet).expect("utf8 quiet");
+    let injected = text.replacen(
+        '{',
+        r#"{"source_basis\u0000suffix":{"source_revision":"rev-moved","workspace_id":"workspace-A"},"#,
+        1,
+    );
+    assert!(injected.contains(r#""source_basis\u0000suffix""#));
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![injected.as_bytes(), quiet_id.as_str()],
+        )
+        .expect("inject NUL-truncated source_basis on quiet admitted observation");
+
+    let repeat_record = stored(&f.store, &repeat.observation);
+    assert!(
+        !super::unadmitted_observation_is_consistent_on(
+            &f.store.connection,
+            &repeat_record,
+            &repeat.observation,
+        )
+        .expect("per-record SQL check on repeat"),
+        "SQL checker must detect workspace movement via NUL-truncated source_basis and reject Repeat"
+    );
+
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with NUL-truncated quiet source_basis");
+    assert!(
+        !batch.contains_key(&repeat.observation),
+        "quiet admitted observation with ambiguous escape must trigger SQL fallback"
+    );
+    let repeat_pos: i64 = f
+        .store
+        .connection
+        .query_row(
+            "SELECT position FROM work_feed_entries
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
+            rusqlite::params![run_id_str, repeat.observation.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read tampered repeat run-feed position");
+    let expected_finding =
+        format!("work_feed:run_execution:{run_id_str}:{repeat_pos}:unsupported_or_unbound_object");
+    let mut all_findings = f
+        .store
+        .verify_all()
+        .expect("verify_all after quiet source_basis tamper")
+        .invalid_work_records;
+    // Standalone verifier shares the linear pass; per-record SQL parity is pinned above.
+    let mut no_inventory_findings = f
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections after quiet source_basis tamper")
+        .1;
+    all_findings.sort();
+    no_inventory_findings.sort();
+    assert!(
+        all_findings.contains(&expected_finding),
+        "doctor verify_all must report the tampered repeat at {expected_finding}, got {all_findings:?}"
+    );
+    assert_eq!(all_findings, no_inventory_findings);
+}
+
+#[test]
+fn linear_unadmitted_audit_falls_back_on_positional_work_array_in_claim_epoch_event() {
+    let mut f = fixture();
+    let run_id_str = f.claim.run_id.0.to_string();
+
+    // 1. Record a valid unadmitted observation citing the run's claim-epoch work_event.
+    let obs = accounting::observe_accounted(&mut f, "positional-work-obs", "rev-a", "rev-b", 10)
+        .expect("record unadmitted observation");
+    let obs_record = stored(&f.store, &obs.observation);
+    assert!(
+        super::unadmitted_observation_is_consistent_on(
+            &f.store.connection,
+            &obs_record,
+            &obs.observation,
+        )
+        .expect("per-record check before tamper")
+    );
+
+    // 2. Re-encode ONLY the nested `work` field of the claim-epoch work_event as a
+    //    positional JSON array in WorkItem field declaration order, keeping `claim`
+    //    and `transition` objects intact. Serde still decodes WorkEvent, while SQLite's
+    //    `$.work.revision` extracts NULL and excludes the event from historical_claim_epoch_on.
+    let epoch_id = obs_record.claim_epoch_event.clone();
+    let raw_event: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [epoch_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read claim-epoch work_event bytes");
+    let mut value: serde_json::Value = serde_json::from_slice(&raw_event).expect("parse event");
+    let work_obj = value
+        .get("work")
+        .and_then(serde_json::Value::as_object)
+        .expect("work_event.work object");
+    let work_array = serde_json::Value::Array(
+        [
+            "external_ref",
+            "schema_version",
+            "project_id",
+            "work_id",
+            "short_ref",
+            "root_id",
+            "parent_id",
+            "child_requirement",
+            "title",
+            "outcome",
+            "acceptance",
+            "kind",
+            "priority",
+            "labels",
+            "assigned_to",
+            "deferred_until",
+            "origin",
+            "source_snapshot_id",
+            "lifecycle",
+            "revision",
+            "active_run_id",
+            "restored",
+            "superseded_by",
+            "evaluation_mode",
+            "acceptance_bindings",
+            "created_by",
+            "created_at",
+            "updated_at",
+        ]
+        .into_iter()
+        .map(|field| {
+            work_obj.get(field).cloned().unwrap_or_else(|| {
+                if field == "acceptance_bindings" {
+                    serde_json::Value::Array(Vec::new())
+                } else {
+                    serde_json::Value::Null
+                }
+            })
+        })
+        .collect(),
+    );
+    value
+        .as_object_mut()
+        .expect("event root object")
+        .insert("work".into(), work_array);
+    let tampered_bytes = serde_json::to_vec(&value).expect("serialize tampered work_event");
+    // Confirm serde still decodes the tampered bytes as a valid WorkEvent.
+    let decoded: crate::domain::WorkEvent =
+        serde_json::from_slice(&tampered_bytes).expect("serde accepts positional WorkItem array");
+    assert_eq!(decoded.work.revision, obs_record.binding.work_revision);
+
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            rusqlite::params![tampered_bytes, epoch_id.as_str()],
+        )
+        .expect("tamper claim-epoch work_event with positional work array");
+
+    let sql_rev: Option<i64> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT json_extract(canonical_json, '$.work.revision') FROM objects WHERE object_id = ?1",
+            [epoch_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("query SQLite $.work.revision");
+    assert_eq!(sql_rev, None);
+
+    assert!(
+        !super::unadmitted_observation_is_consistent_on(
+            &f.store.connection,
+            &obs_record,
+            &obs.observation,
+        )
+        .expect("per-record SQL check after positional work array tamper"),
+        "historical_claim_epoch_on must reject claim-epoch event whose $.work.revision is NULL"
+    );
+
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with positional work array");
+    assert!(
+        !batch.contains_key(&obs.observation),
+        "positional work array must trigger SQL fallback instead of caching true"
+    );
+
+    let obs_pos: i64 = f
+        .store
+        .connection
+        .query_row(
+            "SELECT position FROM work_feed_entries
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
+            rusqlite::params![run_id_str, obs.observation.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read tampered observation run-feed position");
+    let expected_finding =
+        format!("work_feed:run_execution:{run_id_str}:{obs_pos}:unsupported_or_unbound_object");
+    let mut all_findings = f
+        .store
+        .verify_all()
+        .expect("verify_all after positional work array tamper")
+        .invalid_work_records;
+    // Standalone verifier shares the linear pass; per-record SQL parity is pinned above.
+    let mut no_inventory_findings = f
+        .store
+        .verify_work_projections()
+        .expect("verify_work_projections after positional work array tamper")
+        .1;
+    all_findings.sort();
+    no_inventory_findings.sort();
+    assert!(
+        all_findings.contains(&expected_finding),
+        "verify_all must report the observation citing positional-work claim epoch at {expected_finding}, got {all_findings:?}"
+    );
+    assert_eq!(all_findings, no_inventory_findings);
+}
+
+#[test]
+fn linear_unadmitted_audit_stays_linear_on_valid_escaped_work_title() {
+    // Normal work creation accepts embedded U+001B, which canonical JSON escapes as `\u001b`.
+    // That valid escape in `work.title` must NOT abort the forward audit for subsequent
+    // unadmitted observations on the run.
+    let mut request = root_request("project-a", "escaped-title", 1);
+    request.title = "Observed\u{1b}work".into();
+    let mut f = fixture_of(SqliteStore::open_in_memory().expect("store"), &request);
+    let run_id_str = f.claim.run_id.0.to_string();
+
+    // Confirm the stored claim-epoch work_event actually contains the `\u001b` wire escape.
+    let claim_event_bytes: Vec<u8> = f
+        .store
+        .connection
+        .query_row(
+            "SELECT obj.canonical_json
+             FROM work_feed_entries entry
+             JOIN objects obj ON obj.object_id = entry.object_id
+             WHERE entry.feed_kind = 'run_execution'
+               AND entry.feed_id = ?1
+               AND entry.object_kind = 'work_event'
+             ORDER BY entry.position DESC LIMIT 1",
+            [run_id_str.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read claim-epoch work_event");
+    assert!(
+        String::from_utf8_lossy(&claim_event_bytes).contains(r"\u001b"),
+        "expected canonical JSON work_event to contain \\u001b escape"
+    );
+
+    let mut obs_ids = Vec::new();
+    for step in 0..5_i64 {
+        let obs = accounting::observe_accounted(
+            &mut f,
+            &format!("escaped-title-obs-{step}"),
+            &format!("rev-{step}"),
+            &format!("rev-{}", step + 1),
+            10 + step * 2,
+        )
+        .expect("record unadmitted observation");
+        obs_ids.push(obs.observation);
+    }
+
+    let imported = std::collections::HashSet::new();
+    let batch = super::verify_unadmitted_observations_for_runs(
+        &f.store.connection,
+        std::slice::from_ref(&run_id_str),
+        &imported,
+    )
+    .expect("linear audit with escaped work title");
+    for obs_id in &obs_ids {
+        assert_eq!(
+            batch.get(obs_id),
+            Some(&true),
+            "linear audit must cache consistent observation {obs_id} despite \\u001b in work.title"
+        );
+    }
+    let report = f.store.verify_all().expect("verify_all healthy");
+    assert!(
+        report.is_healthy(),
+        "expected healthy store, got {:?}",
+        report.invalid_work_records
+    );
+}

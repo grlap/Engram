@@ -22,9 +22,11 @@ use crate::domain::{
 use crate::storage::{SqliteStore, StoreError};
 
 mod accounting;
+mod audit;
 pub(in crate::storage) use accounting::{
     decide_accounting_on, open_unadmitted_obligations_on, opened_obligations_of_on,
 };
+pub(in crate::storage::work) use audit::verify_unadmitted_observations_for_runs;
 
 #[cfg(test)]
 mod tests;
@@ -120,7 +122,7 @@ pub(in crate::storage) fn historical_claim_epoch_on(
 /// Whether `event` records `binding`'s claim epoch as an open item's active
 /// claim on its live run. The holder is whoever held it; expiry after the
 /// event does not matter to history.
-fn records_claim_epoch(
+pub(super) fn records_claim_epoch(
     event: &WorkEvent,
     project_id: &ProjectId,
     binding: &ControlWorkBinding,
@@ -418,7 +420,7 @@ pub(in crate::storage) fn unadmitted_observation_is_consistent_on(
 /// version was current is the write path's check, against the policy it
 /// reads in the recording transaction; policy activation is not ordered on
 /// the run feed, so doctor holds the record to a coherent basis.
-fn policy_basis_is_coherent_on(
+pub(super) fn policy_basis_is_coherent_on(
     connection: &Connection,
     epoch: crate::domain::ProjectPolicyEpoch,
     policy: &ObjectId,

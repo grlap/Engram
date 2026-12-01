@@ -48,9 +48,12 @@ fn report(store: &SqliteStore, reuse: bool) -> (usize, Vec<String>) {
     } else {
         ObligationAudit::without_reuse(connection)
     };
-    let mut report =
-        SqliteStore::verify_work_projections_with_obligations_on(connection, &mut obligations)
-            .unwrap();
+    let mut report = SqliteStore::verify_work_projections_with_obligations_on(
+        connection,
+        &mut obligations,
+        None,
+    )
+    .unwrap();
     // Existing unrelated report sections use HashMaps. Compare every finding,
     // including duplicates, without imposing an order on those sections.
     report.1.sort();
@@ -220,6 +223,7 @@ fn obligation_audit_reports_each_undecodable_definition_once() {
         crate::storage::work::integrity::verify_obligation_rows(
             &store.connection,
             &mut obligations,
+            None,
             &mut checked,
             &mut invalid,
         )

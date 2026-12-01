@@ -1496,10 +1496,11 @@ const MAX_RECORD_BYTES: usize = 16 * 1024;
 
 pub(super) fn verify_on(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    view::verify(connection, checked, invalid)
+    view::verify(connection, inventory, checked, invalid)
 }
 
 /// Read one project's projected head and its canonical record/feed proof.

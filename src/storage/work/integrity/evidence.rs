@@ -325,6 +325,7 @@ pub(in crate::storage::work) fn verify_evidence_rows(
 
 pub(in crate::storage::work) fn verify_restored_evidence_rows(
     connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
@@ -445,15 +446,24 @@ pub(in crate::storage::work) fn verify_restored_evidence_rows(
             ));
         }
     }
-    let orphaned = connection
-        .prepare(
-            "SELECT object_id FROM objects
-             WHERE object_kind = 'work_restored_evidence'
-               AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
-             ORDER BY object_id",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let orphaned = if let Some(inventory) = inventory {
+        inventory
+            .work_restored_evidence
+            .iter()
+            .filter(|id| !inventory.imported_evidence_ids.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        connection
+            .prepare(
+                "SELECT object_id FROM objects
+                 WHERE object_kind = 'work_restored_evidence'
+                   AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
+                 ORDER BY object_id",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
     for hash in orphaned {
         if !projected.contains(&hash) {
             *checked += 1;
