@@ -71,10 +71,23 @@ The integration owner checks for conflicts, records the exact input
 being validated, and follows local rules for reusing reviews and checks.
 Group independent changes when the project's validation can account for each.
 
-The integration owner never edits product code, tests, fixtures, documentation
-or configuration as a fix, even for a one-line correction. It returns merge
-conflicts and defects to the implementation owner with the exact input,
-affected paths and relevant diagnostic, and resumes only from the
+The integration owner is a purely mechanical role (typically a cheaper/weaker
+model). It **never semantically reads product code or diff prose** (using only
+command/scripted byte comparisons for carry proof without loading diff content
+into context), **never opens delegation review results
+(`termal_get_session_result`) to re-audit reviewers**, and **never edits
+product code, tests, fixtures, documentation, or configuration** as a fix, even
+for a one-line correction. It mechanically checks the recorded `READY` manifest
+(non-zero criteria, clean review pointers + `0` open in-scope Medium+,
+`cutover_class`, attested path list), applies clean commits onto current
+`master`, runs the required landing gate, lands under landing authority, and
+records verbatim landing metadata (`commit`, `remote`, `branch`, `pushed_at`,
+`installed_build`, `landed_source_id`, required-gate locator) on the item for
+the Coder's post-merge acceptance evaluation and closure. Any Git conflict or
+single-package gate failure returns straight to the implementation owner with
+the exact input, affected paths, and failing command/diagnostic locator (a
+multi-package combined-tree failure routes to every package owner in the
+failing tree or the Coordinator with application order), resuming only from the
 worker-delivered result.
 
 Assign implementation, including tests, documentation, and configuration, to

@@ -14,16 +14,18 @@ Maintain one manifest in the existing work record or handoff package. Use it
 through integration and closure. Include:
 
 - Work item and acceptance revision.
-- Exact input identity as defined by the project.
+- Exact input identity as defined by the project, attested in-scope path list, and `cutover_class` (`none`, `projection_repair`, or `migration_required`).
 - Each criterion, its status, and links to the original evidence.
 - Each check's host, command or mode, scope, result, and eligibility for credit.
-- Required review results and finding dispositions.
+- Compact review pointers (`delegationId`, `resultId`, `submissionAttempt`, clean status) and finding dispositions (do not paste full review transcripts).
 - Outstanding actions, their owners, and any evidence gaps.
 
 Send READY through the project's handoff route with a pointer to the manifest.
-The integration owner reads the original evidence and records the package's
-disposition in the manifest. Recover the existing package from the work
-record or queue when a handoff is interrupted.
+The integration owner acts mechanically from the recorded manifest and tracker
+state (never semantically inspecting product code or diff prose, and never
+opening delegation review transcripts to re-audit reviewers) and records the
+package's disposition in the manifest. Recover the existing package from the
+work record or queue when a handoff is interrupted.
 
 ## Reuse evidence after workspace recovery
 
@@ -52,9 +54,20 @@ event to verify and the artifact installed.
 
 ## Close against the evidence
 
-Give the evaluator or closer the manifest and its original evidence. Use the
-project's evaluation route when the required evidence is available. On a
-refusal, identify the unmet criterion and what would satisfy it. If work is
-pending, record its owner and release condition. After landing or deployment,
-supply evidence for the criteria whose state changed and follow the project's
-completion procedure. Keep any artifacts still needed for that decision.
+For items that land a change, run acceptance evaluation **once after landing**
+(not before merge): after the integration owner lands the change and records
+verbatim landing metadata (`commit`, `remote`, `branch`, `pushed_at`,
+`installed_build`, `landed_source_id`, and required-gate locator) on the item,
+the implementation owner copies those landing values from that note, aligns its
+evaluation root and checks for eligible registered evidence at
+`landed_source_id` (obtaining the narrowest qualifying check where required
+regardless of carry status), runs the project's independent evaluation route,
+and closes the item with `done`. For no-code items with no merge or landing,
+run acceptance evaluation directly once the required host-credited checks
+settle in the item's named root. On a refusal or unmet criterion: escalate
+`needs_human`, disputed, or impossible (`cannot be met`) verdicts to the
+operator while the item stays open; supply missing non-code evidence (such as a
+receipt or live observation) and re-evaluate when no source change is needed;
+and ship a follow-up commit only for a source defect (recording owner and
+release condition if pending). Keep any artifacts still needed until closure
+completes.

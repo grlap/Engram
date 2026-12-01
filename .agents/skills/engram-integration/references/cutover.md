@@ -4,13 +4,14 @@ Every landing runs section 1 below (`readiness` with the new build on every live
 
 ## 1. Judge the changeset before running `readiness`
 
-`readiness` checks only schema and policy admission — first classify the code change itself:
+`readiness` checks only schema and policy admission — first the **Coder** classifies the frozen candidate's `cutover_class` (`none`, `projection_repair`, or `migration_required`), verified by the independent review pair and recorded in the `READY` manifest. The Merger never inspects product code; it mechanically checks that recorded `cutover_class` alongside live `engram readiness` results:
 
 | Change class | Required action |
 | --- | --- |
-| Changes what existing durable rows must hold (mapped column, reshaped record, retired data, or durable derived row computed differently), or `readiness` reports `different_build_schema` | Must teach `migration import` that conversion; every live store requires [full store migration](../../../../docs/features/full-store-migration.md) (stop and ask Greg before landing). |
-| Changes only how a rebuildable table or search index is derived | Treat **every** live store as reporting `projection_repair_required`; follow the cutover sequence below across all live stores. |
-| Otherwise, run `readiness` with the new build on every live store | If **every** live store reports `ready`, no stop is needed (replace `C:\Users\grzeg\.cargo\bin\engram.exe`, renaming the running Windows binary aside into `C:\Users\grzeg\.engram\backups\`; running processes keep the old build until they restart). If any store reports `projection_repair_required` (including a mixed result where other stores report `ready`), binary installation follows section 2 step 1 and the cutover sequence below runs for **only** the stores reporting `projection_repair_required` without forcing unnecessary repair on stores reporting `ready`. |
+| Changes what existing durable rows must hold (`cutover_class: migration_required`), or `readiness` reports `different_build_schema` | Must teach `migration import` that conversion; every live store requires [full store migration](../../../../docs/features/full-store-migration.md) (stop and ask Greg before landing). |
+| Any live store returns another readiness refusal (such as `corrupt_store`, `store_open_refused`, or `project_resolution_failed`) | Stop landing immediately and route to its documented remedy / Greg — never proceed into install or projection repair past an unrecognized or non-repairable refusal. |
+| Changes only how a rebuildable table or search index is derived (`cutover_class: projection_repair`), and **every** live store returns `ready` or `projection_repair_required` | Treat **every** live store as requiring projection repair; follow the cutover sequence below across all live stores. |
+| Otherwise (`cutover_class: none`), with **every** live store returning `ready` or `projection_repair_required` | If **every** live store reports `ready`, no stop is needed (replace `C:\Users\grzeg\.cargo\bin\engram.exe`, renaming the running Windows binary aside into `C:\Users\grzeg\.engram\backups\`; running processes keep the old build until they restart). If any store reports `projection_repair_required` (including a mixed result where other stores report `ready`), binary installation follows section 2 step 1 and the cutover sequence below runs for **only** the stores reporting `projection_repair_required` without forcing unnecessary repair on stores reporting `ready`. |
 
 ## 2. Projection-repair cutover sequence
 

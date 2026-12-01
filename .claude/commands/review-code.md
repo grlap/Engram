@@ -112,6 +112,10 @@ Return one consolidated review:
   not be seen and how they were reviewed instead.
 - The parent's `source_id` record locator, root, diff scope and read-only Git
   checks at both boundaries.
+- When the parent brief supplies a proposed `cutover_class` and declared
+  in-scope path list, state explicit agreement with both in TermAl's structured
+  result `notes` array as well as in Coverage (or file a finding if either is
+  wrong).
 
 ## Actionable
 ### Critical / High

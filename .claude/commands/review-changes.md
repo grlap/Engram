@@ -13,7 +13,7 @@ Run from the writable parent session on a clean candidate commit. **Never delega
 
 ```bash
 git status --porcelain --untracked-files=all   # must be empty for a clean candidate
-git diff --name-only BASE COMMIT
+git diff --no-renames --name-only BASE COMMIT
 ```
 
 Stop if empty.
@@ -37,7 +37,7 @@ node scripts/test-launcher.mjs focused --input commit -- node scripts/check-doc-
 
 ## 3. Freeze the review input
 
-Independent reviews and landing gates run on clean candidate commits (staged inputs are for focused/pre-commit checks only). Reuse the launcher's complete admitted `source_id`, or capture it with `engram source --root ABSOLUTE_WORKTREE --json`. Record the locator, root, base commit, and changed paths on the Engram item and keep source/index unchanged through validation and review.
+Independent reviews and landing gates run on clean candidate commits (staged inputs are for focused/pre-commit checks only). Reuse the launcher's complete admitted `source_id`, or capture it with `engram source --root ABSOLUTE_WORKTREE --json`. Record the locator, root, base commit, and changed paths (`git diff --no-renames --name-only`) on the Engram item and keep source/index unchanged through validation and review.
 
 Reviewers cite that record locator at start and end, read the whole diff from base to commit (including added files), and verify via read-only Git checks that `HEAD` equals the commit and the checkout is clean. The parent compares those boundary checks against the launcher's admitted, before, and after `source_id` values on the same unchanged input. A known intervening edit invalidates the result; where correctness depends on a property Git normalizes (such as line endings), check that property directly. Candidate commits follow [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#candidate-commits), remote landing gates follow [test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review carry follows [section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry).
 
@@ -47,7 +47,7 @@ Use `termal_spawn_session` once per reviewer (`mode: "reviewer"`, `writePolicy: 
 1. **Codex**, title `Codex /review-code`
 2. **Claude**, title `Claude /review-code`
 
-- **Multi-line prompt:** Put **only** the instruction to read `.claude/commands/review-code.md` in the worktree and follow it on line 1; put the review context on lines 2+ (item ref, root, base commit, candidate commit/scope, changed paths, parent `source_id` record locator, and what changed since any prior round). Never put context on a single slash-command line — TermAl expands one-line slash commands with no arguments slot and drops trailing text.
+- **Multi-line prompt:** Put **only** the instruction to read `.claude/commands/review-code.md` in the worktree and follow it on line 1; put the review context on lines 2+ (item ref, root, base commit, candidate commit/scope, changed paths via `git diff --no-renames --name-only`, proposed `cutover_class` and declared scope, parent `source_id` record locator, and what changed since any prior round). Never put context on a single slash-command line — TermAl expands one-line slash commands with no arguments slot and drops trailing text.
 - **Unavailability stand-in:** Only if Codex or Claude fails due to a usage limit or outage (refusal text recorded on the item), spawn **Kimi** (`Kimi /review-code`) on the same freeze — max 1 stand-in per pair, never both. Never substitute platform subagents, shell commands, raw HTTP, or nested TermAl review sessions. A round that ends with fewer than two reviews that count (outside a valid stand-in) spawns no further reviewer.
 - **Special cases:** For module family splits, optional third Kimi reviews (commissioned only while the round is still open; never on an input whose round has finished), Coder-review carry (`section 6a`), or authority-text final-diff audits, read [review special cases](../../.agents/skills/engram-integration/references/review-special-cases.md).
 - **Fix rounds:** Keep both reviewers on the whole new freeze.
@@ -64,7 +64,8 @@ Call `termal_resume_after_delegations` on the pair's delegation IDs (`mode: "all
    - `## Codex /review-code` (Status, Findings, Changed files, Commands run)
    - `## Claude /review-code` (same; plus `## Kimi /review-code (optional third review)` if commissioned)
    - `## Consolidated Action` (Critical/High/Medium in-scope; Low; Pre-existing out-of-scope; Notes)
-4. If the change touches authority text, the change is **neither landed nor pushed** until the final-diff audit in [review special cases](../../.agents/skills/engram-integration/references/review-special-cases.md#authority-text-final-diff-audit) passes on the item.
+4. When the round is clean (`0` open in-scope Medium+), verify that every counting reviewer's structured result (`notes` array) explicitly attests agreement with the proposed `cutover_class` and declared in-scope path list (`git diff --no-renames --name-only`) — under a family split, each family pair attests its own family's paths and `cutover_class`, and the parent verifies the pairs cover the whole changed-path list and derives the candidate-wide `cutover_class` as the strongest disposition (`migration_required` > `projection_repair` > `none`). A missing or disagreeing attestation leaves the round not clean for `READY` (resolve via a new structured result submission from that reviewer or a fresh review round after correcting `cutover_class`/path list — a prose follow-up alone does not amend an already submitted structured result). Once verified, record the compact `READY` fields on the item for the Merger (`delegationId`, `resultId`, `submissionAttempt`, verified freeze `source_id`, status, finding dispositions, attested `cutover_class`, and attested in-scope path list — never paste full review prose).
+5. If the change touches authority text, the change is **neither landed nor pushed** until the final-diff audit in [review special cases](../../.agents/skills/engram-integration/references/review-special-cases.md#authority-text-final-diff-audit) passes on the item.
 
 ## 7. Record findings and continue
 
@@ -76,4 +77,4 @@ Follow the standing findings rule in [gates and review](../../.agents/skills/eng
 
 ## 8. Record landing metadata
 
-When `done` records landing metadata, copy every value directly from command output (never type or expand from a short hash): `commit` (`git rev-parse HEAD` run **after** the push), `pushed_at` (UTC clock read in the push command), `remote`/`branch` (confirmed by running `git rev-parse REMOTE/BRANCH` after the push and verifying it equals `commit`), and `installed_build` (`build_fingerprint` reported by `engram readiness --json` on the installed binary).
+Whoever executes the push and any install (such as the Merger) copies every landing value directly from command output and records them verbatim in a note on the item (never type or expand from a short hash): `commit` (`git rev-parse HEAD` run **after** the push), `remote`/`branch` (confirmed by running `git rev-parse REMOTE/BRANCH` after the push and verifying it equals `commit`), `pushed_at` (UTC clock read in the push command), `installed_build` (`build_fingerprint` reported by `engram readiness --json` on the installed binary), `landed_source_id` (`source_id` from `engram source --root <clean landed checkout> --json` run after the push, matching the required landing gate's after-execution/completion `source_id`), and the gate run's recorded locator. When the Coder later runs `done`, it copies `commit`, `remote`, `branch`, `pushed_at`, and `installed_build` verbatim from that recorded landing note (or directly from its own command output when landing directly).
