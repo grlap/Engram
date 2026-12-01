@@ -1485,7 +1485,7 @@ test("next discovers never-read stranded children with bounded CLI and MCP remed
       const readiness = spawnSync(binary, ["--home", engramHome, "readiness", "--json"], {cwd: root, encoding: "utf8"});
       assert.equal(readiness.status, 0, readiness.stderr);
       const path = join(directory, "payload.json");
-      writeFileSync(path, JSON.stringify({executable, executable_sha256: createHash("sha256").update(readFileSync(executable)).digest("hex"), readiness: JSON.parse(readiness.stdout), parent, children, captures, detached, after}, null, 2));
+      writeFileSync(path, JSON.stringify({executable, readiness: JSON.parse(readiness.stdout), parent, children, captures, detached, after}, null, 2));
       console.error(`Stranded reader capture: ${path}`);
     }
   } finally {
@@ -1589,7 +1589,7 @@ test("stranded descendant remedies and unavailable diagnostics agree on CLI and 
       const readiness = spawnSync(binary, ["--home", engramHome, "readiness", "--json"], {cwd: root, encoding: "utf8"});
       assert.equal(readiness.status, 0, readiness.stderr);
       const path = join(directory, "payload.json");
-      writeFileSync(path, JSON.stringify({executable, executable_sha256: createHash("sha256").update(readFileSync(executable)).digest("hex"), readiness: JSON.parse(readiness.stdout), parent, child, descendant, focus, ready, captures, context_nudge: {arguments: ["work", "next", ...contextArguments], status: contextNudge.status, signal: contextNudge.signal, stdout: contextNudge.stdout, stderr: contextNudge.stderr}, refused}, null, 2));
+      writeFileSync(path, JSON.stringify({executable, readiness: JSON.parse(readiness.stdout), parent, child, descendant, focus, ready, captures, context_nudge: {arguments: ["work", "next", ...contextArguments], status: contextNudge.status, signal: contextNudge.signal, stdout: contextNudge.stdout, stderr: contextNudge.stderr}, refused}, null, 2));
       console.error(`Stranded unavailable reader capture: ${path}`);
     }
   } finally {
@@ -1769,7 +1769,7 @@ test("blocked listing excludes ended history from exact CLI and MCP pages", asyn
       const readiness = spawnSync(binary, ["--home", engramHome, "readiness", "--json"], {cwd: root, encoding: "utf8"});
       assert.equal(readiness.status, 0, readiness.stderr);
       const path = join(directory, "payload.json");
-      writeFileSync(path, JSON.stringify({executable, executable_sha256: createHash("sha256").update(readFileSync(executable)).digest("hex"), readiness: JSON.parse(readiness.stdout), fixtures: {open, dependent, cancelled, superseded, completed, prerequisite, satisfied}, rich, captures, history, everything}, null, 2));
+      writeFileSync(path, JSON.stringify({executable, readiness: JSON.parse(readiness.stdout), fixtures: {open, dependent, cancelled, superseded, completed, prerequisite, satisfied}, rich, captures, history, everything}, null, 2));
       console.error(`Blocked history reader capture: ${path}`);
     }
   } finally {

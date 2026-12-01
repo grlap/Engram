@@ -516,6 +516,13 @@ fn memory_sync_empty_head_basis_does_not_block_fresh_task_only_export() {
 
 #[test]
 fn memory_sync_committed_memories_refuse_invalid_envelopes_without_losing_peer_keys() {
+    let (fixture, data) = fixture();
+    let original = task_sync::directory::read_resolved_data_folder_with_memories(&data).unwrap();
+    let selected = BTreeMap::from([("rule".into(), history("peer history", None))]);
+    memories::directory::write(&data, &BTreeMap::new(), &selected).unwrap();
+    let project_path = data.checkout.join(".engram/project.json");
+    let valid = fs::read(&project_path).unwrap();
+    let saved = fixture.home.path().join("saved-component");
     for problem in [
         "absent",
         "malformed",
@@ -526,13 +533,6 @@ fn memory_sync_committed_memories_refuse_invalid_envelopes_without_losing_peer_k
         "unsupported capability",
         "foreign",
     ] {
-        let (fixture, data) = fixture();
-        let original =
-            task_sync::directory::read_resolved_data_folder_with_memories(&data).unwrap();
-        let selected = BTreeMap::from([("rule".into(), history("peer history", None))]);
-        memories::directory::write(&data, &BTreeMap::new(), &selected).unwrap();
-        let project_path = data.checkout.join(".engram/project.json");
-        let valid = fs::read(&project_path).unwrap();
         match problem {
             "absent" => fs::remove_file(&project_path).unwrap(),
             "malformed" => fs::write(&project_path, "invalid envelope").unwrap(),
@@ -564,7 +564,6 @@ fn memory_sync_committed_memories_refuse_invalid_envelopes_without_losing_peer_k
             &["commit", "-m", "Record invalid committed envelope"],
         );
         let data = DataWorktree::observe(&fixture.code, &fixture.data, "engram-data").unwrap();
-        let saved = fixture.home.path().join("saved-component");
         fs::rename(data.checkout.join(".engram"), &saved).unwrap();
         let error =
             memories::directory::committed(&data, &original.tree.project.project_id).unwrap_err();
@@ -596,10 +595,12 @@ fn memory_sync_committed_memories_refuse_invalid_envelopes_without_losing_peer_k
         fs::rename(&saved, data.checkout.join(".engram")).unwrap();
         fs::write(&project_path, &valid).unwrap();
         run(&fixture.data, &["add", ".engram"]);
-        run(
-            &fixture.data,
-            &["update-index", "--chmod=-x", ".engram/project.json"],
-        );
+        if problem == "mode" {
+            run(
+                &fixture.data,
+                &["update-index", "--chmod=-x", ".engram/project.json"],
+            );
+        }
         run(
             &fixture.data,
             &["commit", "-m", "Repair committed envelope"],

@@ -390,6 +390,66 @@ pub(crate) fn temp_home() -> io::Result<TempHome> {
     temp_home_in(&product_root(), &fixture_root()?, owns_run)
 }
 
+/// In-memory snapshot of a template fixture directory (such as a freshly
+/// initialized Git repository). Built once via `OnceLock` from a short-lived
+/// `TempHome` that drops immediately, then materialized into each test's own
+/// `TempHome` in microseconds without spawning `git.exe` repeatedly or leaving
+/// static temp directories behind.
+#[allow(dead_code)]
+pub(crate) struct DirSnapshot {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+#[allow(dead_code)]
+impl DirSnapshot {
+    pub(crate) fn capture(root: &Path) -> Self {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        capture_dir_recursive(root, Path::new(""), &mut dirs, &mut files);
+        Self { dirs, files }
+    }
+
+    pub(crate) fn materialize(&self, dest: &Path) {
+        fs::create_dir_all(dest).unwrap();
+        for dir in &self.dirs {
+            fs::create_dir_all(dest.join(dir)).unwrap();
+        }
+        for (rel, bytes) in &self.files {
+            fs::write(dest.join(rel), bytes).unwrap();
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn capture_dir_recursive(
+    base: &Path,
+    rel: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, Vec<u8>)>,
+) {
+    let current = if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    };
+    let mut entries: Vec<_> = fs::read_dir(&current)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let child_rel = rel.join(entry.file_name());
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_dir() {
+            dirs.push(child_rel.clone());
+            capture_dir_recursive(base, &child_rel, dirs, files);
+        } else if file_type.is_file() {
+            files.push((child_rel, fs::read(entry.path()).unwrap()));
+        }
+    }
+}
+
 /// Creates a unique fixture in the run directory `root`, which must lie
 /// directly in `product_root` (a `target/tmp/engram`). Nothing is created
 /// until `target/`, `target/tmp` and `product_root` are known not to be links.

@@ -292,13 +292,23 @@ export function requiredStages(platform = process.platform) {
   const rustArgs = platform === "win32" ? ["-NoProfile", "-File", "scripts/test-rust.ps1"] : ["scripts/test-rust.sh"];
   return [
     ["fmt", "lint", "cargo", ["fmt", "--check"]],
-    ["check", "build", "cargo", ["check"]],
+    ["check", "build", "cargo", ["build", "--bin", "engram"]],
     ["clippy", "lint", "cargo", ["clippy", "--all-targets", "--all-features", "--", "-D", "warnings"]],
     ["rust", "test", rustCommand, [...rustArgs, "--phase", "ordinary"]],
     ["rust-scale-claims", "test", rustCommand, [...rustArgs, "--phase", "scale-claims"]],
     ["rust-scale-roots", "test", rustCommand, [...rustArgs, "--phase", "scale-roots"]],
     ["rust-scale-planning", "test", rustCommand, [...rustArgs, "--phase", "scale-planning"]],
-    ["freeze", "test", process.execPath, ["--test", "scripts/test-launcher.test.mjs", "scripts/eo-cutover-values.test.mjs", "scripts/eo-cutover.test.mjs", "scripts/source-input.test.mjs"]],
+    ["freeze", "test", process.execPath, [
+      "--test",
+      "scripts/test-launcher-tests/launcher-registration.test.mjs",
+      "scripts/test-launcher-tests/launcher-execution.test.mjs",
+      "scripts/test-launcher-tests/launcher-completion.test.mjs",
+      "scripts/test-launcher-tests/launcher-recovery.test.mjs",
+      "scripts/test-launcher-tests/launcher-stop-commit.test.mjs",
+      "scripts/eo-cutover-values.test.mjs",
+      "scripts/eo-cutover.test.mjs",
+      "scripts/source-input.test.mjs",
+    ]],
     ["mcp", "test", process.execPath, ["--test", "scripts/mcp-dogfood.test.mjs"]],
     ["control", "test", process.execPath, ["--test", "scripts/control-dogfood.test.mjs"]],
     ["parity", "test", process.execPath, ["--test", "scripts/parity.test.mjs"]],
@@ -576,6 +586,98 @@ export async function countTests(log, { cargoFrames = false } = {}) {
   return why
     ? { executed: "unknown", why, runners: summaries, filteredOut, failures }
     : { executed: passed + failed, passed, failed, ignored, runners: summaries, filteredOut, failures };
+}
+
+// Extracts per-test and per-binary timings from a completed stage log so every
+// run records its slowest tests in timings.json without inflating results.json.
+const SLOW_TEST_THRESHOLD_MS = 10_000;
+export async function extractStageTimings(log, stageName) {
+  const binaries = [];
+  const tests = [];
+  let current = stageName;
+  const read = (raw, tooLong) => {
+    if (tooLong) return;
+    const line = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/gu, "");
+    if (/^\s*(?:Running|Doc-tests)\s/u.test(line)) { current = line.trim(); return; }
+    const rustBin = /^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out; finished in (\d+(?:\.\d+)?)s$/u.exec(line);
+    if (rustBin) {
+      binaries.push({ stage: stageName, target: current, ms: Math.round(Number(rustBin[1]) * 1000) });
+      return;
+    }
+    const slowRust = /^test (\S+) has been running for over (\d+) seconds$/u.exec(line);
+    if (slowRust) {
+      tests.push({ kind: "rust-slow-warning", stage: stageName, name: slowRust[1], ms: Number(slowRust[2]) * 1000, atLeast: true });
+      return;
+    }
+    const https = /^isolated HTTPS data workflow (\S+) elapsed_ms=(\d+)/u.exec(line);
+    if (https) {
+      tests.push({ kind: "rust-https", stage: stageName, name: https[1], ms: Number(https[2]) });
+      return;
+    }
+    const nextest = /^\s*(?:PASS|FAIL|SLOW)\s+\[\s*(\d+(?:\.\d+)?)s\]\s+(\S+\s+\S+)/u.exec(line);
+    if (nextest) {
+      tests.push({ kind: "rust-test", stage: stageName, name: nextest[2], ms: Math.round(Number(nextest[1]) * 1000) });
+      return;
+    }
+    const nodeTestLine = /^\s*[✔✖]\s+(.+?)\s+\((\d+(?:\.\d+)?)ms\)$/u.exec(line);
+    if (nodeTestLine) {
+      tests.push({ kind: "node-test", stage: stageName, name: nodeTestLine[1], ms: Math.round(Number(nodeTestLine[2])) });
+    }
+  };
+  try { await eachLine(log, read); } catch { /* best-effort timing extraction */ }
+  return { binaries, tests };
+}
+
+export async function writeRunTimings(runDir, result) {
+  const stageSummaries = [];
+  const allBinaries = [];
+  const allTests = [];
+  for (const entry of result.stages ?? []) {
+    const ms = entry.started && entry.ended ? Math.max(0, Date.parse(entry.ended) - Date.parse(entry.started)) : null;
+    stageSummaries.push({ name: entry.name, state: entry.state, ms, executed: entry.tests?.executed ?? null });
+    if (typeof entry.log === "string" && exists(entry.log)) {
+      const extracted = await extractStageTimings(entry.log, entry.name);
+      allBinaries.push(...extracted.binaries);
+      allTests.push(...extracted.tests);
+    }
+  }
+  allBinaries.sort((a, b) => b.ms - a.ms);
+  allTests.sort((a, b) => b.ms - a.ms);
+  const totalMs = result.started && result.ended ? Math.max(0, Date.parse(result.ended) - Date.parse(result.started)) : null;
+  const payload = {
+    runId: result.runId,
+    state: result.state,
+    totalMs,
+    slowThresholdMs: SLOW_TEST_THRESHOLD_MS,
+    stages: stageSummaries,
+    slowestBinaries: allBinaries.slice(0, 20),
+    slowestTests: allTests.slice(0, 30),
+    overThresholdCount: allTests.filter((item) => item.ms >= SLOW_TEST_THRESHOLD_MS).length,
+  };
+  try { save(join(runDir, "timings.json"), payload); } catch { /* timing report never blocks terminal save */ }
+  return payload;
+}
+
+export async function formatRunTimings(runDir) {
+  const timingsPath = join(runDir, "timings.json");
+  const data = exists(timingsPath) ? readJson(timingsPath) : await writeRunTimings(runDir, readResults(runDir));
+  const lines = [`TIMINGS ${data.runId ?? basename(runDir)} state=${data.state} total_ms=${data.totalMs ?? "unknown"} over_threshold=${data.overThresholdCount}`];
+  for (const stage of data.stages ?? []) {
+    lines.push(`  stage ${stage.name}: ${stage.state} ${stage.ms === null ? "unrun" : `${(stage.ms / 1000).toFixed(2)}s`}${stage.executed !== null ? ` executed=${stage.executed}` : ""}`);
+  }
+  if (data.slowestBinaries?.length) {
+    lines.push("Slowest Rust binaries:");
+    for (const bin of data.slowestBinaries.slice(0, 10)) {
+      lines.push(`  ${(bin.ms / 1000).toFixed(2).padStart(7)}s | ${bin.stage} | ${bin.target}`);
+    }
+  }
+  if (data.slowestTests?.length) {
+    lines.push(`Slowest individual tests (threshold ${(data.slowThresholdMs / 1000).toFixed(0)}s):`);
+    for (const item of data.slowestTests.slice(0, 20)) {
+      lines.push(`  ${item.atLeast ? ">=" : "  "}${(item.ms / 1000).toFixed(2).padStart(6)}s | ${item.stage} | ${item.name}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 // One line per stage in stage order, then the overall line. Printed once, by
@@ -1067,7 +1169,7 @@ export async function runStage(run, options) {
   finally { settled(); }
 }
 
-export async function executeRun(runDir, env = process.env, ready = () => {}) {
+export async function executeRun(runDir, env = process.env, ready = () => {}, { stopLockAcquireMs } = {}) {
   // Exclusive admission: an interrupted run is not a retryable test command.
   // A losing invocation must not overwrite the admitted owner's results.
   try { namedIfSlow("execution lock", () => closeSync(openSync(join(runDir, "execution.lock"), "wx", 0o600))); }
@@ -1265,6 +1367,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}) {
     for (let index = 0; index < request.stages.length; index += 1) {
       const stage = request.stages[index];
       const entry = result.stages[index];
+      if (stage.kind === "test") childEnv.ENGRAM_TEST_EPHEMERAL_IO ??= "1";
       const running = { ...entry, state: "running", cwd: request.root, started: new Date().toISOString(),
         command: [stage.command, ...stage.args], log: join(runDir, `${stage.name}.log`) };
       reserveCommandResult(result, running, "stages", index, runDir);
@@ -1276,6 +1379,9 @@ export async function executeRun(runDir, env = process.env, ready = () => {}) {
       Object.assign(entry, running);
       const outcome = await runStage(() => commandRun(stage.command, stage.args, entry.log));
       Object.assign(entry, outcome, { ended: new Date().toISOString(), state: outcome.code === 0 && !outcome.error ? "passed" : "failed" });
+      if (request.full && entry.state === "passed" && (stage.name === "check" || stage.name === "rust")) {
+        childEnv.ENGRAM_TEST_BINARY_READY = "1";
+      }
       // Counting and excerpting read the whole log, which a verbose stage
       // can make long; that processing is named once after ten seconds.
       const processing = warnWhileRunning("stage log processing");
@@ -1370,11 +1476,15 @@ export async function executeRun(runDir, env = process.env, ready = () => {}) {
       unavailableResultInput(result, error);
     }
     save(resultPath, result);
+    await writeRunTimings(runDir, result);
+    rmSync(join(runDir, ".exe-digest-cache.tsv"), { force: true });
   };
   try {
     if (control) {
       try {
-        await withStopLock(runDir, commit, { onReleaseError: (error) => {
+        await withStopLock(runDir, commit, {
+          ...(stopLockAcquireMs !== undefined ? { acquireWindowMs: stopLockAcquireMs } : {}),
+          onReleaseError: (error) => {
           result.stopLockWarning = `stop lock removal failed: ${error.code ?? "unknown"}`;
           try { save(resultPath, result); } catch { /* terminal result was already saved */ }
         } });
@@ -1845,7 +1955,7 @@ async function main(args) {
       : `Stop requested; cleanup and terminal notification are pending. ${runId}\nrequest: ${join(stopped.runDir, "stop.request.json")}\n${stopped.warning ? `warning: ${stopped.warning}\n` : ""}`);
     return;
   }
-  if (["summary", "notify", "recover", "_run"].includes(mode)) {
+  if (["summary", "timings", "notify", "recover", "_run"].includes(mode)) {
     if (mode === "summary" && args.length > 1) {
       const runDir = resolve(args.shift());
       let selector, maxChars = diagnosticLimit;
@@ -1864,6 +1974,7 @@ async function main(args) {
     if (args.length !== 1) throw usageFailure(`${mode} requires one run directory`);
     const runDir = resolve(args[0]);
     if (mode === "summary") { process.stdout.write(await summarize(runDir)); return; }
+    if (mode === "timings") { process.stdout.write(await formatRunTimings(runDir)); return; }
     if (mode === "recover") {
       // Only the summary follows: a recovered run is not a run to record again.
       let settled;

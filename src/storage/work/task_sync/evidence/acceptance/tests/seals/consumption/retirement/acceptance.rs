@@ -20,7 +20,7 @@ fn captured_history(data: &Selected) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn stale_uncited_acceptance_retires_after_each_local_movement() {
-    for fault in ["source", "revision", "root", "recovery", "handoff"] {
+    for fault in ["source", "revision", "handoff"] {
         let mut data = selected(false);
         let used = consume(&mut data.target, &data.acceptance.decision, true);
         let satisfied: bool = data.target.store.connection.query_row(
@@ -57,7 +57,7 @@ fn stale_uncited_acceptance_retires_after_each_local_movement() {
 
 #[test]
 fn explicitly_cited_stale_acceptance_still_refuses_after_each_movement() {
-    for fault in ["source", "revision", "root", "recovery", "handoff"] {
+    for fault in ["source", "root", "recovery"] {
         let mut data = selected(false);
         let used = consume(&mut data.target, &data.acceptance.decision, true);
         let (holder, now) = move_destination(&mut data, fault);

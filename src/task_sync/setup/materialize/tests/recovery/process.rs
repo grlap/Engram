@@ -76,6 +76,21 @@ fn task_materialize_process_entrypoint() {
     fs::write(request.response, serde_json::to_vec(&body).unwrap()).unwrap();
 }
 
+fn run_finish(fixture: &Fixture, enabled: bool) -> serde_json::Value {
+    let result = super::super::super::run(
+        &fixture.marker,
+        &ProjectId("materialize/fixture".into()),
+        &fixture.selection,
+        enabled,
+        attribution(),
+        &mut |_| Ok(()),
+    );
+    match result {
+        Ok(receipt) => serde_json::json!({"receipt": receipt}),
+        Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+    }
+}
+
 fn child(fixture: &Fixture, boundary: Option<&str>, enabled: bool) -> std::process::Output {
     let suffix = boundary.unwrap_or("finish");
     let request_path = fixture.owned.path().join(format!("process-{suffix}.json"));
@@ -160,36 +175,10 @@ fn task_materialize_ignore_query_treats_glob_characters_as_literal_pathnames() {
     assert_eq!(bytes, b".engram/tasks/a.json\0");
 }
 
-#[test]
-fn task_materialize_process_exit_recovers_every_publication_phase_from_retained_bytes() {
-    for existing in [false, true] {
-        let mut boundaries = vec![
-            "journal-published",
-            "setup-checked",
-            "public-checked",
-            "complete-pending-created",
-            "complete-pending-prefix",
-            "complete-pending-synced",
-            "complete-published",
-        ];
-        if existing {
-            boundaries.extend([
-                "replacement-ready-0",
-                "before-setup-link-0",
-                "setup-linked-0",
-                "replacement-ready-1",
-                "before-setup-link-1",
-                "setup-linked-1",
-                "before-tasks-rename",
-                "tasks-renamed",
-                "before-project-link",
-                "project-linked",
-            ]);
-        } else {
-            boundaries.extend(["before-engram-rename", "engram-renamed"]);
-        }
-        for boundary in boundaries {
-            let fixture = Fixture::new(existing, 1);
+fn assert_recovery_boundaries(existing: bool, boundaries: &[&str], real_process_exit: &[&str]) {
+    for &boundary in boundaries {
+        let fixture = Fixture::new(existing, 1);
+        if real_process_exit.contains(&boundary) {
             let first = child(&fixture, Some(boundary), true);
             assert_eq!(
                 first.status.code(),
@@ -198,122 +187,195 @@ fn task_materialize_process_exit_recovers_every_publication_phase_from_retained_
                 String::from_utf8_lossy(&first.stdout),
                 String::from_utf8_lossy(&first.stderr)
             );
-            fixture.disable();
-            let second = child(&fixture, None, false);
-            assert!(
-                second.status.success(),
-                "{}",
-                String::from_utf8_lossy(&second.stderr)
-            );
-            let response: serde_json::Value = serde_json::from_slice(
-                &fs::read(fixture.owned.path().join("process-finish-response.json")).unwrap(),
-            )
-            .unwrap();
-            assert!(
-                response.get("error").is_none(),
-                "{existing}/{boundary}: {response}"
-            );
-            let completion: serde_json::Value =
-                serde_json::from_slice(&fs::read(fixture.private().join("complete")).unwrap())
-                    .unwrap();
-            assert_eq!(completion["operation"], response["receipt"]["operation"]);
-            assert_eq!(
-                response["receipt"]["recovered"], true,
-                "{existing}/{boundary}"
-            );
-            fixture.assert_output();
+        } else {
+            fixture.interrupt(boundary);
         }
+        fixture.disable();
+        let response = run_finish(&fixture, false);
+        assert!(
+            response.get("error").is_none(),
+            "{existing}/{boundary}: {response}"
+        );
+        let completion: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.private().join("complete")).unwrap()).unwrap();
+        assert_eq!(completion["operation"], response["receipt"]["operation"]);
+        assert_eq!(
+            response["receipt"]["recovered"], true,
+            "{existing}/{boundary}"
+        );
+        fixture.assert_output();
     }
 }
 
 #[test]
-fn task_materialize_process_recovers_partial_completion_and_interrupted_repair_after_opt_out() {
-    // 0: an empty record; 1: half of the record; 2: half of the longer
-    // record an older build wrote, with its repair copy begun as well.
-    for partial_length in [0, 1, 2] {
-        for repair_boundary in [
-            "complete-repair-started",
-            "complete-repair-prefix",
-            "complete-repair-synced",
-        ] {
-            let fixture = Fixture::new(true, 1);
-            assert_eq!(
-                child(&fixture, Some("public-checked"), true).status.code(),
-                Some(77)
+fn task_materialize_process_exit_recovers_fresh_publication_phases() {
+    // Exercise real OS process exit on representative lock/rename points and
+    // verify the remaining phase boundaries in-process without repeatedly
+    // spawning the unit-test executable.
+    assert_recovery_boundaries(
+        false,
+        &[
+            "journal-published",
+            "public-checked",
+            "complete-pending-synced",
+            "complete-published",
+            "before-engram-rename",
+            "engram-renamed",
+        ],
+        &["journal-published", "engram-renamed"],
+    );
+}
+
+#[test]
+fn task_materialize_process_exit_recovers_existing_admission_and_completion_phases() {
+    assert_recovery_boundaries(
+        true,
+        &[
+            "journal-published",
+            "setup-checked",
+            "public-checked",
+            "complete-pending-created",
+            "complete-pending-synced",
+            "complete-published",
+        ],
+        &["complete-pending-synced"],
+    );
+}
+
+#[test]
+fn task_materialize_process_exit_recovers_existing_setup_link_phases() {
+    assert_recovery_boundaries(
+        true,
+        &[
+            "replacement-ready-0",
+            "before-setup-link-0",
+            "setup-linked-0",
+            "setup-linked-1",
+        ],
+        &["setup-linked-0"],
+    );
+}
+
+#[test]
+fn task_materialize_process_exit_recovers_existing_rename_and_project_link_phases() {
+    assert_recovery_boundaries(
+        true,
+        &[
+            "before-tasks-rename",
+            "tasks-renamed",
+            "before-project-link",
+            "project-linked",
+        ],
+        &["tasks-renamed"],
+    );
+}
+
+fn assert_partial_completion_and_interrupted_repair(
+    partial_length: usize,
+    repair_boundary: &str,
+    real_process_exit: bool,
+) {
+    let fixture = Fixture::new(true, 1);
+    fixture.interrupt("public-checked");
+    let private = fixture.private();
+    let admitted: serde_json::Value =
+        serde_json::from_slice(&fs::read(private.join("journal.json")).unwrap()).unwrap();
+    let operation = serde_json::from_value(admitted["operation"].clone()).unwrap();
+    let completion = super::super::super::journal::Completion {
+        operation,
+        equal_unowned_empty_tasks: false,
+    };
+    let mut expected = serde_json::to_vec(&completion).unwrap();
+    expected.push(b'\n');
+    match partial_length {
+        0 => fs::write(private.join(".complete.pending"), b"").unwrap(),
+        1 => fs::write(
+            private.join(".complete.pending"),
+            &expected[..expected.len() / 2],
+        )
+        .unwrap(),
+        _ => {
+            let older = format!(
+                "{{\"operation\":{},\"public\":{{\"device\":1,\"inode\":2}},\"tasks\":{{\"device\":1,\"inode\":3}},\"project\":{{\"device\":1,\"inode\":4}},\"equal_unowned_empty_tasks\":false}}\n",
+                admitted["operation"]
             );
-            let private = fixture.private();
-            let admitted: serde_json::Value =
-                serde_json::from_slice(&fs::read(private.join("journal.json")).unwrap()).unwrap();
-            let operation = serde_json::from_value(admitted["operation"].clone()).unwrap();
-            let completion = super::super::super::journal::Completion {
-                operation,
-                equal_unowned_empty_tasks: false,
-            };
-            let mut expected = serde_json::to_vec(&completion).unwrap();
-            expected.push(b'\n');
-            match partial_length {
-                0 => fs::write(private.join(".complete.pending"), b"").unwrap(),
-                1 => fs::write(
-                    private.join(".complete.pending"),
-                    &expected[..expected.len() / 2],
-                )
-                .unwrap(),
-                _ => {
-                    let older = format!(
-                        "{{\"operation\":{},\"public\":{{\"device\":1,\"inode\":2}},\"tasks\":{{\"device\":1,\"inode\":3}},\"project\":{{\"device\":1,\"inode\":4}},\"equal_unowned_empty_tasks\":false}}\n",
-                        admitted["operation"]
-                    );
-                    let half = &older.as_bytes()[..older.len() / 2];
-                    assert!(!expected.starts_with(half));
-                    fs::write(private.join(".complete.pending"), half).unwrap();
-                    fs::write(private.join("completion-recovery/source"), half).unwrap();
-                }
-            }
-            let original = snapshot(&private.join(".complete.pending"));
-            let partial = fs::read(private.join(".complete.pending")).unwrap();
-            let public = snapshot(&fixture.root.join(".engram"));
-            let setup = [".gitignore", ".gitattributes"]
-                .map(|name| fs::read(fixture.root.join(".engram").join(name)).unwrap());
-            fixture.disable();
-            assert_eq!(
-                child(&fixture, Some(repair_boundary), false).status.code(),
-                Some(77)
-            );
-            assert_eq!(
-                fs::read(private.join(".complete.pending")).unwrap(),
-                partial
-            );
-            assert_eq!(snapshot(&private.join(".complete.pending")), original);
-            assert!(child(&fixture, None, false).status.success());
-            let response: serde_json::Value = serde_json::from_slice(
-                &fs::read(fixture.owned.path().join("process-finish-response.json")).unwrap(),
-            )
-            .unwrap();
-            assert!(
-                response.get("error").is_none(),
-                "{partial_length}/{repair_boundary}: {response}"
-            );
-            assert_eq!(response["receipt"]["operation"], admitted["operation"]);
-            assert_eq!(snapshot(&fixture.root.join(".engram")), public);
-            for (index, name) in [".gitignore", ".gitattributes"].iter().enumerate() {
-                assert_eq!(
-                    fs::read(fixture.root.join(".engram").join(name)).unwrap(),
-                    setup[index]
-                );
-            }
-            assert_eq!(
-                fs::read(private.join(".complete.pending")).unwrap(),
-                partial
-            );
-            assert_eq!(fs::read(private.join("complete")).unwrap(), expected);
-            assert_eq!(
-                fs::read(private.join("completion-recovery/source")).unwrap(),
-                expected
-            );
-            fixture.assert_output();
-            let before = snapshot(&private);
-            assert!(fixture.run().repeated);
-            assert_eq!(snapshot(&private), before);
+            let half = &older.as_bytes()[..older.len() / 2];
+            assert!(!expected.starts_with(half));
+            fs::write(private.join(".complete.pending"), half).unwrap();
+            fs::write(private.join("completion-recovery/source"), half).unwrap();
         }
     }
+    let original = snapshot(&private.join(".complete.pending"));
+    let partial = fs::read(private.join(".complete.pending")).unwrap();
+    let public = snapshot(&fixture.root.join(".engram"));
+    let setup = [".gitignore", ".gitattributes"]
+        .map(|name| fs::read(fixture.root.join(".engram").join(name)).unwrap());
+    fixture.disable();
+    if real_process_exit {
+        assert_eq!(
+            child(&fixture, Some(repair_boundary), false).status.code(),
+            Some(77)
+        );
+    } else {
+        let _ = super::super::super::run(
+            &fixture.marker,
+            &ProjectId("materialize/fixture".into()),
+            &fixture.selection,
+            false,
+            attribution(),
+            &mut |point| {
+                if point == repair_boundary {
+                    anyhow::bail!("owned test interruption at {point}");
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    }
+    assert_eq!(
+        fs::read(private.join(".complete.pending")).unwrap(),
+        partial
+    );
+    assert_eq!(snapshot(&private.join(".complete.pending")), original);
+    let response = run_finish(&fixture, false);
+    assert!(
+        response.get("error").is_none(),
+        "{partial_length}/{repair_boundary}: {response}"
+    );
+    assert_eq!(response["receipt"]["operation"], admitted["operation"]);
+    assert_eq!(snapshot(&fixture.root.join(".engram")), public);
+    for (index, name) in [".gitignore", ".gitattributes"].iter().enumerate() {
+        assert_eq!(
+            fs::read(fixture.root.join(".engram").join(name)).unwrap(),
+            setup[index]
+        );
+    }
+    assert_eq!(
+        fs::read(private.join(".complete.pending")).unwrap(),
+        partial
+    );
+    assert_eq!(fs::read(private.join("complete")).unwrap(), expected);
+    assert_eq!(
+        fs::read(private.join("completion-recovery/source")).unwrap(),
+        expected
+    );
+    fixture.assert_output();
+    let before = snapshot(&private);
+    assert!(fixture.run().repeated);
+    assert_eq!(snapshot(&private), before);
+}
+
+#[test]
+fn task_materialize_process_recovers_empty_partial_completion_after_opt_out() {
+    assert_partial_completion_and_interrupted_repair(0, "complete-repair-started", true);
+}
+
+#[test]
+fn task_materialize_process_recovers_half_partial_completion_after_opt_out() {
+    assert_partial_completion_and_interrupted_repair(1, "complete-repair-prefix", false);
+}
+
+#[test]
+fn task_materialize_process_recovers_older_partial_completion_after_opt_out() {
+    assert_partial_completion_and_interrupted_repair(2, "complete-repair-synced", false);
 }

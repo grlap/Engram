@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHomes } from "../test-temp.mjs";
+import { ensureEngramBuilt, fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHomes } from "../test-temp.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -203,13 +203,7 @@ async function wait(milliseconds) {
 }
 
 function buildAndInit(engramHome) {
-  const started = performance.now();
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  assert.equal(built.status, 0, built.stderr);
-  const buildMs = performance.now() - started;
+  const buildMs = ensureEngramBuilt(root, binary);
   const initStarted = performance.now();
   const initialized = spawnSync(binary, ["--home", engramHome, "init"], {
     cwd: root,

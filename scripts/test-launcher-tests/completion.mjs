@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { basename, join } from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
-import { completionMetadata, createRun, diagnostics, executeRun, heartbeatStaleAfterMs, inspectFailure, notifyRun, requiredStages, summarize } from "../test-launcher.mjs";
+import { completionMetadata, createRun, diagnostics, executeRun, extractStageTimings, formatRunTimings, heartbeatStaleAfterMs, inspectFailure, notifyRun, requiredStages, summarize, writeRunTimings } from "../test-launcher.mjs";
 
 export function registerCompletionDiagnostics(support) {
   const { env, stage, git, repository } = support;
@@ -756,6 +756,40 @@ test("self-send and changed notification sender are rejected before invoking tra
     await assert.rejects(notifyRun(selfRun, env, send), /self|same|sender/iu);
     await assert.rejects(notifyRun(runDir, { ...env, TERMAL_SESSION_ID: "different-owner" }, send), /session|sender|owner/iu);
     assert.equal(sent, false);
+  });
+});
+
+test("run timings extract Rust binary, HTTPS, slow-warning and Node per-test durations into timings.json", async () => {
+  await repository(async (root) => {
+    const runDir = await createRun({ root, stages: [stage("rust"), stage("mcp")] }, env);
+    const rustLog = join(runDir, "rust.log");
+    const mcpLog = join(runDir, "mcp.log");
+    writeFileSync(rustLog, [
+      "     Running unittests src\\lib.rs (target\\debug\\deps\\engram.exe)",
+      "test slow::case has been running for over 60 seconds",
+      "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.50s",
+      "isolated HTTPS data workflow incoming elapsed_ms=14321 deadline_ms=120000",
+    ].join("\n"));
+    writeFileSync(mcpLog, [
+      "  ✔ fast mcp test (145.2ms)",
+      "  ✔ slow mcp test (15234.8ms)",
+    ].join("\n"));
+    const result = json(join(runDir, "results.json"));
+    Object.assign(result, { state: "passed", ended: new Date().toISOString(), exitCode: 0 });
+    Object.assign(result.stages[0], { state: "passed", started: "2026-12-01T00:00:00.000Z", ended: "2026-12-01T00:00:15.000Z", log: rustLog });
+    Object.assign(result.stages[1], { state: "passed", started: "2026-12-01T00:00:15.000Z", ended: "2026-12-01T00:00:31.000Z", log: mcpLog });
+    writeFileSync(join(runDir, "results.json"), JSON.stringify(result));
+    const extracted = await extractStageTimings(rustLog, "rust");
+    assert.equal(extracted.binaries[0].ms, 12500);
+    const written = await writeRunTimings(runDir, result);
+    assert.equal(written.overThresholdCount, 3);
+    assert.equal(written.slowestTests[0].name, "slow::case");
+    assert.equal(written.slowestTests[1].name, "slow mcp test");
+    assert.equal(written.slowestTests[2].name, "incoming");
+    const report = await formatRunTimings(runDir);
+    assert.match(report, /TIMINGS .* over_threshold=3/u);
+    assert.match(report, /slow::case/u);
+    assert.match(report, /slow mcp test/u);
   });
 });
 

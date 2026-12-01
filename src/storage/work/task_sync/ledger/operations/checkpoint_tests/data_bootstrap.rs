@@ -69,29 +69,58 @@ pub(super) fn real_repository_in(
     binding: &mut Binding,
     object_format: &str,
 ) -> DataWorktree {
+    static SHA1_CODE_TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
+        std::sync::OnceLock::new();
     let code = home.join("code");
-    fs::create_dir(&code).unwrap();
-    git(
-        &code,
-        &[
-            "init",
-            "--initial-branch=code",
-            &format!("--object-format={object_format}"),
-        ],
-    );
-    fs::write(code.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
-    fs::write(code.join("source.rs"), "fn main() {}\n").unwrap();
-    git(&code, &["add", ".gitignore", "source.rs"]);
-    git(
-        &code,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "Seed code fixture",
-        ],
-    );
+    if object_format == "sha1" {
+        let template = SHA1_CODE_TEMPLATE.get_or_init(|| {
+            let temp = crate::test_support::temp_home().unwrap();
+            let seed = temp.path().join("code");
+            fs::create_dir(&seed).unwrap();
+            git(
+                &seed,
+                &["init", "--initial-branch=code", "--object-format=sha1"],
+            );
+            fs::write(seed.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
+            fs::write(seed.join("source.rs"), "fn main() {}\n").unwrap();
+            git(&seed, &["add", ".gitignore", "source.rs"]);
+            git(
+                &seed,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "Seed code fixture",
+                ],
+            );
+            crate::test_support::DirSnapshot::capture(&seed)
+        });
+        template.materialize(&code);
+    } else {
+        fs::create_dir(&code).unwrap();
+        git(
+            &code,
+            &[
+                "init",
+                "--initial-branch=code",
+                &format!("--object-format={object_format}"),
+            ],
+        );
+        fs::write(code.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
+        fs::write(code.join("source.rs"), "fn main() {}\n").unwrap();
+        git(&code, &["add", ".gitignore", "source.rs"]);
+        git(
+            &code,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Seed code fixture",
+            ],
+        );
+    }
     let checkout = code.join(".engram-data");
     git(
         &code,

@@ -289,73 +289,75 @@ fn note_writer_admission_failure_after_capture_returns_the_committed_note() {
 
 #[test]
 fn gate_writer_admission_failure_after_capture_returns_the_committed_gate() {
-    let (_directory, verbs, path, _) = fixture();
-    let target = add(&verbs, "Post-gate contention", None, false, 0);
-    claim(&verbs, &target, 1);
-    let blocker = rusqlite::Connection::open(&path).unwrap();
-    let mut acquisition = 0;
-    let gate = || GateInput {
-        work_ref: Some(target.clone()),
-        name: "Committed gate".into(),
-        failed: vec![],
-        evidence_ref: None,
-    };
-    let receipt = with_writer_admission_test_policy(
-        None,
-        move || {
-            acquisition += 1;
-            // Gate capture and its attempt commit together; result recording is second.
-            if acquisition == 2 {
-                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-            }
-        },
-        || verbs.gate(gate(), at(2)),
-    )
-    .unwrap();
-    assert_eq!(receipt.value["outcome"], "committed");
-    assert_eq!(
-        receipt.value["response_unavailable"]["phase"],
-        "protocol_result_recording"
-    );
-    assert_eq!(
-        receipt.value["response_unavailable"]["error_class"],
-        "busy_budget_exhausted"
-    );
-    assert!(receipt.value.get("obligations").is_none());
-    assert!(receipt.value.get("claim").is_none());
-    let evidence = receipt.value["evidence"].as_str().unwrap().to_owned();
-    let detail = verbs
-        .show_records(
-            &target,
-            &ShowInput {
-                note: Some(evidence.clone()),
-                ..ShowInput::default()
+    crate::operation_time::with_test_lock_wait(WallDuration::from_millis(30), || {
+        let (_directory, verbs, path, _) = fixture();
+        let target = add(&verbs, "Post-gate contention", None, false, 0);
+        claim(&verbs, &target, 1);
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        let mut acquisition = 0;
+        let gate = || GateInput {
+            work_ref: Some(target.clone()),
+            name: "Committed gate".into(),
+            failed: vec![],
+            evidence_ref: None,
+        };
+        let receipt = with_writer_admission_test_policy(
+            Some(WallDuration::from_millis(30)),
+            move || {
+                acquisition += 1;
+                // Gate capture and its attempt commit together; result recording is second.
+                if acquisition == 2 {
+                    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                }
             },
-            at(3),
+            || verbs.gate(gate(), at(2)),
         )
         .unwrap();
-    assert_eq!(detail.value["note"]["locator"], evidence);
-    let repeated = verbs.gate(gate(), at(2)).unwrap();
-    assert_eq!(repeated.value["evidence"], evidence);
-    let notes = verbs
-        .show_records(
-            &target,
-            &ShowInput {
-                notes: true,
-                gates: true,
-                ..ShowInput::default()
-            },
-            at(3),
-        )
-        .unwrap();
-    assert_eq!(notes.value["notes"].as_array().unwrap().len(), 1);
-    assert!(
-        SqliteStore::open(&path)
-            .unwrap()
-            .verify_all()
-            .unwrap()
-            .is_healthy()
-    );
+        assert_eq!(receipt.value["outcome"], "committed");
+        assert_eq!(
+            receipt.value["response_unavailable"]["phase"],
+            "protocol_result_recording"
+        );
+        assert_eq!(
+            receipt.value["response_unavailable"]["error_class"],
+            "busy_budget_exhausted"
+        );
+        assert!(receipt.value.get("obligations").is_none());
+        assert!(receipt.value.get("claim").is_none());
+        let evidence = receipt.value["evidence"].as_str().unwrap().to_owned();
+        let detail = verbs
+            .show_records(
+                &target,
+                &ShowInput {
+                    note: Some(evidence.clone()),
+                    ..ShowInput::default()
+                },
+                at(3),
+            )
+            .unwrap();
+        assert_eq!(detail.value["note"]["locator"], evidence);
+        let repeated = verbs.gate(gate(), at(2)).unwrap();
+        assert_eq!(repeated.value["evidence"], evidence);
+        let notes = verbs
+            .show_records(
+                &target,
+                &ShowInput {
+                    notes: true,
+                    gates: true,
+                    ..ShowInput::default()
+                },
+                at(3),
+            )
+            .unwrap();
+        assert_eq!(notes.value["notes"].as_array().unwrap().len(), 1);
+        assert!(
+            SqliteStore::open(&path)
+                .unwrap()
+                .verify_all()
+                .unwrap()
+                .is_healthy()
+        );
+    });
 }
 
 #[test]

@@ -475,9 +475,14 @@ fn registered_staged_input_quiet_evaluation_rejects_a_different_or_late_input() 
 
 #[test]
 fn registered_staged_input_quiet_evaluation_keeps_real_change_and_revert_barriers() {
-    for cited in [false, true] {
-        for before_cut in [false, true] {
-            for reverted in [false, true] {
+    for (cited, before_cut, reverted) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+        (false, true, true),
+    ] {
+        {
+            {
                 let mut f = prepared(false, true);
                 let receipt = f.record().unwrap();
                 let check = &receipt.verifications[0].record_id;

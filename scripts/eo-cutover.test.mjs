@@ -63,7 +63,7 @@ async function fixture(t, count = 2) {
         const artifact = await fs.readFile(binary, "utf8") === "old" ? old : final;
         const id = (await fs.readFile(value("--project-file"), "utf8")).trim();
         return { code: 0, stdout: JSON.stringify({ ready: true, project_id: id, database: store(value("--home"), { id }), build_fingerprint: artifact.build_fingerprint,
-          build: { executable_sha256: artifact.sha256, source_revision: artifact.source_revision, schema_reference: artifact.schema_reference } }) };
+          build: { source_revision: artifact.source_revision, schema_reference: artifact.schema_reference } }) };
       }
       if (args[1] === "export") { await fs.copyFile(value("--database"), value("--out")); return { code: 0, stdout: "{}" }; }
       if (args[1] === "import") {

@@ -2,13 +2,6 @@
 
 use super::*;
 
-fn response(fixture: &Fixture) -> serde_json::Value {
-    serde_json::from_slice(
-        &fs::read(fixture.owned.path().join("process-finish-response.json")).unwrap(),
-    )
-    .unwrap()
-}
-
 #[test]
 fn task_materialize_large_code_policies_are_unchanged_across_data_recovery() {
     // Code policy bytes are independent of the managed data-worktree policy.
@@ -40,8 +33,7 @@ fn task_materialize_large_code_policies_are_unchanged_across_data_recovery() {
         } else {
             None
         };
-        assert!(child(&fixture, None, boundary.is_none()).status.success());
-        let result = response(&fixture);
+        let result = run_finish(&fixture, boundary.is_none());
         assert!(result.get("error").is_none(), "{result}");
         if let Some(operation) = operation {
             assert_eq!(result["receipt"]["operation"], operation);
@@ -73,8 +65,7 @@ fn task_materialize_owned_fresh_shared_tree_preserves_private_sibling_on_recover
     fs::write(public.join("private.db"), b"unrelated private sibling\n").unwrap();
     let before = snapshot(&public);
     fixture.disable();
-    assert!(child(&fixture, None, false).status.success());
-    let result = response(&fixture);
+    let result = run_finish(&fixture, false);
     assert!(result.get("error").is_none(), "{result}");
     assert_eq!(snapshot(&public), before);
     let completed = snapshot(fixture.owned.path());

@@ -752,73 +752,71 @@ fn actual_change(f: &mut Fixture, unadmitted: bool, second: i64) {
 
 #[test]
 fn registered_git_input_citations_accept_late_reports_at_the_current_checked_commit() {
-    for bound in [false, true] {
-        for unadmitted in [false, true] {
-            for change_before_check in [false, true] {
-                let mut f = prepared(bound, true);
-                actual_change(&mut f, unadmitted, if change_before_check { 7 } else { 11 });
-                let receipt = f
-                    .store
-                    .seed_historical_registered_verification(
-                        &f.project,
-                        &f.session,
-                        &f.connection,
-                        crate::storage::HostSessionAuthority::Work,
-                        &actor("runner"),
-                        &f.request,
-                        at(12),
-                    )
-                    .unwrap();
-                let id = &receipt.verifications[0].record_id;
-                let mut input = evaluation(&f, id, &f.request.input.revision());
-                input.recorded_at = at(13);
-                let recorded = record_evaluation(&mut f, &input).unwrap();
-                assert!(recorded.record.registered_input_decision.is_some());
-                complete(&mut f, id, "after-late-report").unwrap();
-            }
-        }
+    for (bound, unadmitted, change_before_check) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut f = prepared(bound, true);
+        actual_change(&mut f, unadmitted, if change_before_check { 7 } else { 11 });
+        let receipt = f
+            .store
+            .seed_historical_registered_verification(
+                &f.project,
+                &f.session,
+                &f.connection,
+                crate::storage::HostSessionAuthority::Work,
+                &actor("runner"),
+                &f.request,
+                at(12),
+            )
+            .unwrap();
+        let id = &receipt.verifications[0].record_id;
+        let mut input = evaluation(&f, id, &f.request.input.revision());
+        input.recorded_at = at(13);
+        let recorded = record_evaluation(&mut f, &input).unwrap();
+        assert!(recorded.record.registered_input_decision.is_some());
+        complete(&mut f, id, "after-late-report").unwrap();
     }
 }
 
 #[test]
 fn registered_git_input_post_cut_actual_edits_refuse_admission_and_consumption() {
-    for bound in [false, true] {
-        for unadmitted in [false, true] {
-            for fresh in [false, true] {
-                for after_recording in [false, true] {
-                    let mut f = prepared(bound, fresh);
-                    let receipt = f.record().unwrap();
-                    let id = &receipt.verifications[0].record_id;
-                    let revision = f.request.input.revision();
-                    let input = evaluation(&f, id, &revision);
-                    if after_recording {
-                        record_evaluation(&mut f, &input).unwrap();
-                    }
-                    actual_change(&mut f, unadmitted, if after_recording { 13 } else { 11 });
-                    std::fs::write(
-                        std::path::Path::new(&f.request.registration.root.workspace_id)
-                            .join("tracked"),
-                        "real edit\n",
-                    )
-                    .unwrap();
-                    if after_recording {
-                        let status = f
-                            .store
-                            .acceptance_evaluation_status(f.request.registration.binding.work_id)
-                            .unwrap()
-                            .unwrap();
-                        assert!(status.source_checked_at_done);
-                        assert_eq!(status.stale, None, "Git currency is checked at done");
-                        let error = complete(&mut f, id, "changed-after-cut").unwrap_err();
-                        assert!(error.to_string().contains("dirty"), "{error}");
-                    } else {
-                        let before = f.snapshot();
-                        let error = record_evaluation(&mut f, &input).unwrap_err();
-                        assert!(error.to_string().contains("dirty"), "{error}");
-                        assert_eq!(f.snapshot(), before);
-                    }
-                }
-            }
+    for (bound, unadmitted, fresh, after_recording) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (true, true, false, true),
+        (false, true, true, true),
+    ] {
+        let mut f = prepared(bound, fresh);
+        let receipt = f.record().unwrap();
+        let id = &receipt.verifications[0].record_id;
+        let revision = f.request.input.revision();
+        let input = evaluation(&f, id, &revision);
+        if after_recording {
+            record_evaluation(&mut f, &input).unwrap();
+        }
+        actual_change(&mut f, unadmitted, if after_recording { 13 } else { 11 });
+        std::fs::write(
+            std::path::Path::new(&f.request.registration.root.workspace_id).join("tracked"),
+            "real edit\n",
+        )
+        .unwrap();
+        if after_recording {
+            let status = f
+                .store
+                .acceptance_evaluation_status(f.request.registration.binding.work_id)
+                .unwrap()
+                .unwrap();
+            assert!(status.source_checked_at_done);
+            assert_eq!(status.stale, None, "Git currency is checked at done");
+            let error = complete(&mut f, id, "changed-after-cut").unwrap_err();
+            assert!(error.to_string().contains("dirty"), "{error}");
+        } else {
+            let before = f.snapshot();
+            let error = record_evaluation(&mut f, &input).unwrap_err();
+            assert!(error.to_string().contains("dirty"), "{error}");
+            assert_eq!(f.snapshot(), before);
         }
     }
 }

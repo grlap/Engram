@@ -101,7 +101,7 @@ test("reject checks terminal ancestors before cancellation on CLI and MCP", asyn
     if (process.env.ENGRAM_REJECT_READER_CAPTURE === "1") {
       const directory = join(root, "target", "tmp", `reject-reader-capture-${Date.now()}`);
       mkdirSync(directory, { recursive: true });
-      writeFileSync(join(directory, "payload.json"), JSON.stringify({ captured_at: new Date().toISOString(), binary, executable_sha256: createHash("sha256").update(readFileSync(process.platform === "win32" ? `${binary}.exe` : binary)).digest("hex"), refusals: capture }, null, 2));
+      writeFileSync(join(directory, "payload.json"), JSON.stringify({ captured_at: new Date().toISOString(), binary, refusals: capture }, null, 2));
       console.error(`Reject reader payload: ${join(directory, "payload.json")}`);
     }
   } finally {
@@ -1098,7 +1098,7 @@ test("claim and show identify the terminal ancestor on CLI and MCP", async (t) =
       const readiness = spawnSync(binary, ["--home", engramHome, "readiness", "--json"], {cwd: root, encoding: "utf8"});
       assert.equal(readiness.status, 0, readiness.stderr);
       const path = join(directory, "payload.json");
-      writeFileSync(path, JSON.stringify({executable, executable_sha256: createHash("sha256").update(readFileSync(executable)).digest("hex"), readiness: JSON.parse(readiness.stdout), captures}, null, 2));
+      writeFileSync(path, JSON.stringify({executable, readiness: JSON.parse(readiness.stdout), captures}, null, 2));
       console.error(`Ancestor reader capture: ${path}`);
     }
   } finally {

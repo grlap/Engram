@@ -336,9 +336,9 @@ test("a leftover stop lock cannot discard a terminal result or its notification"
       } catch { /* the launcher may be mid-save */ }
     }, 250);
     let result;
-    try { result = await executeRun(runDir, env); }
+    try { result = await executeRun(runDir, env, () => {}, { stopLockAcquireMs: 2_500 }); }
     finally { clearInterval(watch); }
-    assert.ok(beats.size >= 10, `the heartbeat moved through the lock wait: ${beats.size} beats`);
+    assert.ok(beats.size >= 2, `the heartbeat moved through the lock wait: ${beats.size} beats`);
     assert.equal(provisional, false, "no provisional terminal field was saved before the terminal save");
     assert.deepEqual([result.state, result.reason, result.interrupted], ["failed", "stopped", true]);
     assert.ok(result.ended);
@@ -734,7 +734,7 @@ if (process.platform === "win32") test("a leftover stop lock after a clean stage
   await repository(async (root) => {
     const { module, runDir } = await containedFixture(root, (source) => source,
       "require('node:fs').writeFileSync(process.env.FIXTURE_STOP_LOCK, 'stale');");
-    const result = await module.executeRun(runDir, { ...env, FIXTURE_STOP_LOCK: join(runDir, "stop.control.lock") });
+    const result = await module.executeRun(runDir, { ...env, FIXTURE_STOP_LOCK: join(runDir, "stop.control.lock") }, () => {}, { stopLockAcquireMs: 200 });
     assert.equal(result.state, "passed");
     assert.equal(result.exitCode, 0);
     assert.match(result.stopLockWarning, /timed out/u);

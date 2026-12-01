@@ -63,12 +63,12 @@ export async function removeWithRetry(path, { remove = rmSync, windowMs = operat
     }
   } finally { settled(); }
 }
-export async function withStopLock(runDir, action, { remove = rmSync, open = openSync, releaseWindowMs = operationMinimumMs,
+export async function withStopLock(runDir, action, { remove = rmSync, open = openSync, acquireWindowMs = operationMinimumMs, releaseWindowMs = operationMinimumMs,
   onReleaseError = (error) => process.stderr.write(`stop lock removal failed: ${error.code ?? "unknown"}\n`) } = {}) {
   const path = join(runDir, "stop.control.lock");
   // Product behaviour: how long a stop or a terminal save waits on this lock.
   // The monotonic clock, so a wall-clock step cannot end the wait early.
-  const deadline = performance.now() + operationMinimumMs;
+  const deadline = performance.now() + acquireWindowMs;
   const settled = warnWhileRunning("stop control lock wait");
   try {
     while (true) {

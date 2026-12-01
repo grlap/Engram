@@ -133,7 +133,7 @@ test("required stages preserve all gates with four independent Rust phases", () 
     assert.equal(new Set(stages.map(({ name }) => name)).size, 12);
     assert.deepEqual(stages.slice(0, 3).map(({ command, args }) => [command, ...args]), [
       ["cargo", "fmt", "--check"],
-      ["cargo", "check"],
+      ["cargo", "build", "--bin", "engram"],
       ["cargo", "clippy", "--all-targets", "--all-features", "--", "-D", "warnings"],
     ]);
     assert.match([stages[3].command, ...stages[3].args].join(" "), platform === "win32"
@@ -145,7 +145,17 @@ test("required stages preserve all gates with four independent Rust phases", () 
       ["rust-scale-roots", ["--phase", "scale-roots"], true],
       ["rust-scale-planning", ["--phase", "scale-planning"], true],
     ]);
-    assert.deepEqual(stages[7].args, ["--test", "scripts/test-launcher.test.mjs", "scripts/eo-cutover-values.test.mjs", "scripts/eo-cutover.test.mjs", "scripts/source-input.test.mjs"]);
+    assert.deepEqual(stages[7].args, [
+      "--test",
+      "scripts/test-launcher-tests/launcher-registration.test.mjs",
+      "scripts/test-launcher-tests/launcher-execution.test.mjs",
+      "scripts/test-launcher-tests/launcher-completion.test.mjs",
+      "scripts/test-launcher-tests/launcher-recovery.test.mjs",
+      "scripts/test-launcher-tests/launcher-stop-commit.test.mjs",
+      "scripts/eo-cutover-values.test.mjs",
+      "scripts/eo-cutover.test.mjs",
+      "scripts/source-input.test.mjs",
+    ]);
     assert.deepEqual(stages.slice(8).map(({ args }) => args), [
       ["--test", "scripts/mcp-dogfood.test.mjs"],
       ["--test", "scripts/control-dogfood.test.mjs"],

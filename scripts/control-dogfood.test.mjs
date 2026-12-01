@@ -11,11 +11,11 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { fixtureHome, removeFixtureHomes, registerFixtureChild, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, registerFixtureChild, tempSnapshot, assertTempClean } from "./test-temp.mjs";
 import { FixtureChild, finishFixture } from "./fixture-child.mjs";
 import { labelledSourceId, observeSource, recordCheck, ensureRoot, prepareRegisteredCheck } from "./work-session-fixture.mjs";
 import { join, resolve } from "node:path";
-import test, { after } from "node:test";
+import test, { after, describe } from "node:test";
 
 const tempBefore = tempSnapshot();
 const machineHome = fixtureHome("control-machine-");
@@ -472,6 +472,9 @@ test("fixture cleanup guards explicit and automatic home removal until stdio clo
   assert.equal(existsSync(home), false);
 });
 
+const controlConcurrency = Math.max(1, Number(process.env.ENGRAM_NODE_TEST_CONCURRENCY || 6));
+describe("control-dogfood", { concurrency: controlConcurrency }, () => {
+
 test("fixture SQLite writer rolls back and cleans up setup failure", async (t) => {
   const home = fixtureHome("engram-writer-lifecycle-", t);
   const database = join(home, "writer.db");
@@ -493,8 +496,7 @@ function readPolicy(home) {
 
 test("obligation rule policy CLI rejects malformed input and preserves pinned replay", (t) => {
   const home = fixtureHome("engram-rule-policy-input-", t);
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   const initialized = spawnNative(["--home", home, "init"], { cwd: root, encoding: "utf8" });
   assert.equal(initialized.status, 0, initialized.stderr);
   const initial = readPolicy(home);
@@ -598,11 +600,7 @@ function cliWorkFocus(engramHome, actorId, workRef) {
 test("doctor recovery reports a corrupt policy through a read-only surface", (t) => {
   const engramHome = fixtureHome("engram-control-policy-recovery-", t);
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative(["--home", engramHome, "init"], {
       cwd: root,
       encoding: "utf8",
@@ -661,11 +659,7 @@ test("doctor recovery reports a corrupt policy through a read-only surface", (t)
 test("projection repair is explicit and ordinary doctor never mutates", (t) => {
   const engramHome = fixtureHome("engram-projection-repair-", t);
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative(["--home", engramHome, "init"], {
       cwd: root,
       encoding: "utf8",
@@ -741,8 +735,7 @@ test("a deferred registered check satisfies an ordinary observation after a labe
   let client;
   let failure;
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative(["--home", home, "init"], { cwd: root, encoding: "utf8" });
     assert.equal(initialized.status, 0, initialized.stderr);
     const item = cliWork(home, actor, "propose", { kind: "root", title: "Observe ordinary work",
@@ -791,8 +784,7 @@ test("a deferred registered check satisfies an ordinary observation after a labe
 });
 
 test("deferred registered delivery distinguishes planning edits from contract and authority changes", async (t) => {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   for (const [scenario, expectedField] of [
     ["title-and-priority", null],
     ["acceptance", "work_revision"],
@@ -865,8 +857,7 @@ test("deferred registered delivery distinguishes planning edits from contract an
 });
 
 test("evaluation admission causes survive the native CLI and host-recorded evidence", async (t) => {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   // Bound cases cite registered checks of a real repository, since a live input
   // is measured at evaluation. Its currency rules are exercised separately below.
   for (const caseName of ["eligibility", "source_root", "wrong_run", "beyond_cut", "wrong_source"]) {
@@ -1007,8 +998,7 @@ test("evaluation admission causes survive the native CLI and host-recorded evide
 });
 
 test("committed input admission reads real Git through the native CLI", async (t) => {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   for (const state of ["clean", "dirty", "new-commit", "missing"]) {
     const home = fixtureHome("engram-live-admission-", t);
     const sourceRoot = fixtureHome("engram-live-source-", t);
@@ -1092,8 +1082,7 @@ test("committed input admission reads real Git through the native CLI", async (t
 });
 
 test("a host reads what satisfied each bound criterion and lists its candidates in closed page shapes", async (t) => {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   const engramHome = fixtureHome("engram-binding-read-", t);
   const actor = "binding-read-runner";
   const jsonWord = (...args) => {
@@ -1192,8 +1181,7 @@ test("a host reads what satisfied each bound criterion and lists its candidates 
 
 // B77/B78 and B21/B22: native completion consumes host reports, not promises.
 test("source recovery keeps a judgment through host confirmation and separates fingerprint remedies", async (t) => {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   const engramHome = fixtureHome("engram-source-recovery-", t);
   const actor = "source-recovery-runner";
   let failure;
@@ -1371,11 +1359,7 @@ test("the opt-in control phase trace numbers every frame and an unset process wr
   const clients = [];
   let failure;
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative([
         "--home",
         engramHome,
@@ -1487,8 +1471,7 @@ test("failed control startup answers one frame, exits, and never dispatches muta
   let lifecycle;
   let failure;
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], { cwd: root, encoding: "utf8" });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative(["--home", home, "init"], { cwd: root, encoding: "utf8" });
     assert.equal(initialized.status, 0, initialized.stderr);
     const database = join(home, "projects", fingerprint(projectId), "engram.db");
@@ -1514,7 +1497,7 @@ test("failed control startup answers one frame, exits, and never dispatches muta
     writer = await holdSqliteWriter(database, home);
     // Retained limit: startup really waits out its one-minute allowance on the
     // held store before it answers busy, so this hang guard sits well above it.
-    const busy = spawnNative(args, { cwd: root, encoding: "utf8", input: frame + frame, timeout: STARTUP_BUSY_GUARD_MS });
+    const busy = spawnNative(args, { cwd: root, encoding: "utf8", input: frame + frame, timeout: STARTUP_BUSY_GUARD_MS, env: { ENGRAM_TEST_LOCK_WAIT_MS: "100" } });
     assert.equal(busy.error, undefined);
     assertRefusal(busy, "control_startup_busy", "Engram control startup could not acquire the store.");
     await writer.close();
@@ -1563,11 +1546,7 @@ test("an opted-in control process whose stderr nobody drains answers every frame
   let lifecycle;
   let failure;
   try {
-    const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    assert.equal(built.status, 0, built.stderr);
+    ensureEngramBuilt(root, binary);
     const initialized = spawnNative([
         "--home",
         engramHome,
@@ -1624,4 +1603,6 @@ test("an opted-in control process whose stderr nobody drains answers every frame
     await finishFixture(failure, [lifecycle], () => removeFixtureHomes(engramHome));
   }
   if (failure) throw failure;
+});
+
 });

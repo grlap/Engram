@@ -57,45 +57,90 @@ fn run(root: &Path, args: &[&str]) -> Vec<u8> {
 
 impl Fixture {
     fn new() -> Self {
-        let fixture = Self::code_only(true);
-        run(
-            &fixture.code,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                fixture.data.to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-        run(
-            &fixture.data,
-            &["symbolic-ref", "HEAD", "refs/heads/engram-data"],
-        );
-        run(&fixture.data, &["read-tree", "--empty"]);
-        fixture
+        static TEMPLATE: std::sync::OnceLock<(crate::test_support::DirSnapshot, String)> =
+            std::sync::OnceLock::new();
+        let (template, admin_name) = TEMPLATE.get_or_init(|| {
+            let fixture = Self::code_only(true);
+            run(
+                &fixture.code,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    fixture.data.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            run(
+                &fixture.data,
+                &["symbolic-ref", "HEAD", "refs/heads/engram-data"],
+            );
+            run(&fixture.data, &["read-tree", "--empty"]);
+            let gitfile = fs::read_to_string(fixture.data.join(".git")).unwrap();
+            let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (
+                crate::test_support::DirSnapshot::capture(&fixture.code),
+                admin_name,
+            )
+        });
+        let home = crate::test_support::temp_home().unwrap();
+        let code = home.path().join("code");
+        template.materialize(&code);
+        let data = code.join(DIRECTORY_NAME);
+        let code_fwd = code.to_str().unwrap().replace('\\', "/");
+        let data_fwd = data.to_str().unwrap().replace('\\', "/");
+        fs::write(
+            data.join(".git"),
+            format!("gitdir: {code_fwd}/.git/worktrees/{admin_name}\n"),
+        )
+        .unwrap();
+        fs::write(
+            code.join(format!(".git/worktrees/{admin_name}/gitdir")),
+            format!("{data_fwd}/.git\n"),
+        )
+        .unwrap();
+        Self { home, code, data }
     }
 
     fn code_only(ignored: bool) -> Self {
+        static IGNORED_TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
+            std::sync::OnceLock::new();
+        static UNIGNORED_TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
+            std::sync::OnceLock::new();
+        let slot = if ignored {
+            &IGNORED_TEMPLATE
+        } else {
+            &UNIGNORED_TEMPLATE
+        };
+        let template = slot.get_or_init(|| {
+            let home = crate::test_support::temp_home().unwrap();
+            let code = home.path().join("code");
+            fs::create_dir(&code).unwrap();
+            run(&code, &["init", "--initial-branch=code"]);
+            fs::write(
+                code.join(".gitignore"),
+                if ignored {
+                    "/target/\n/.engram-data/\n"
+                } else {
+                    "/target/\n"
+                },
+            )
+            .unwrap();
+            fs::write(code.join(".engram-project"), "data/fixture\n").unwrap();
+            fs::write(code.join("code.rs"), "fn main() {}\n").unwrap();
+            run(&code, &["add", ".gitignore", "code.rs", ".engram-project"]);
+            run(&code, &["commit", "-m", "Seed code"]);
+            fs::create_dir(code.join("target")).unwrap();
+            crate::test_support::DirSnapshot::capture(&code)
+        });
         let home = crate::test_support::temp_home().unwrap();
         let code = home.path().join("code");
-        fs::create_dir(&code).unwrap();
-        run(&code, &["init", "--initial-branch=code"]);
-        fs::write(
-            code.join(".gitignore"),
-            if ignored {
-                "/target/\n/.engram-data/\n"
-            } else {
-                "/target/\n"
-            },
-        )
-        .unwrap();
-        fs::write(code.join(".engram-project"), "data/fixture\n").unwrap();
-        fs::write(code.join("code.rs"), "fn main() {}\n").unwrap();
-        run(&code, &["add", ".gitignore", "code.rs", ".engram-project"]);
-        run(&code, &["commit", "-m", "Seed code"]);
-        fs::create_dir(code.join("target")).unwrap();
+        template.materialize(&code);
         let data = code.join(DIRECTORY_NAME);
         Self { home, code, data }
     }

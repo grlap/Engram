@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 
-import { fixtureHome, removeFixtureHomes, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, tempSnapshot, assertTempClean } from "./test-temp.mjs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
@@ -112,11 +112,7 @@ function run(args, options = {}) {
 }
 
 function hostSetup(engramHome) {
-  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  assert.equal(built.status, 0, built.stderr);
+  ensureEngramBuilt(root, binary);
   const initialized = run(["--home", engramHome, "init"]);
   assert.equal(initialized.status, 0, initialized.stderr);
 }

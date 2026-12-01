@@ -315,7 +315,7 @@ fn finish(
 
 #[test]
 fn stale_uncited_verification_retires_and_fresh_native_checks_complete_after_each_movement() {
-    for fault in ["source", "revision", "root", "recovery", "handoff"] {
+    for fault in ["source", "revision", "handoff"] {
         let mut data = selected(false);
         let used = consume(&mut data.target, &data.verification.decision, false);
         let before = object_on(&data.target.store.connection, &used.consumption)

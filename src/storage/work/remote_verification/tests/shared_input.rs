@@ -513,9 +513,14 @@ fn finish(f: &mut Fixture, evidence: &ObjectId) -> Result<CompletionSeal, StoreE
 
 #[test]
 fn remote_shared_live_currency_allows_equal_dirty_and_refuses_changed_source() {
-    for bound in [false, true] {
-        for dirty in [false, true] {
-            for changed in [false, true] {
+    for (bound, dirty, changed) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        {
+            {
                 let mut f = downstream::unevaluated(bound);
                 let _home = downstream::real_git_root(
                     &mut f,

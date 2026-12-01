@@ -56,23 +56,30 @@ fn git(root: &std::path::Path, args: &[&str]) {
     );
 }
 fn repository() -> crate::test_support::TempHome {
+    static TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
+        std::sync::OnceLock::new();
+    let template = TEMPLATE.get_or_init(|| {
+        let directory = crate::test_support::temp_home().unwrap();
+        git(directory.path(), &["init", "--quiet"]);
+        std::fs::write(directory.path().join("file"), "initial\n").unwrap();
+        git(directory.path(), &["add", "file"]);
+        git(
+            directory.path(),
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "Create fixture",
+            ],
+        );
+        crate::test_support::DirSnapshot::capture(directory.path())
+    });
     let directory = crate::test_support::temp_home().unwrap();
-    git(directory.path(), &["init", "--quiet"]);
-    std::fs::write(directory.path().join("file"), "initial\n").unwrap();
-    git(directory.path(), &["add", "file"]);
-    git(
-        directory.path(),
-        &[
-            "-c",
-            "user.name=fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "Create fixture",
-        ],
-    );
+    template.materialize(directory.path());
     directory
 }
 fn source(root: &std::path::Path) -> crate::source::SourceId {

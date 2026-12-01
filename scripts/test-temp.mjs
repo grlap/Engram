@@ -1,6 +1,6 @@
 // Test-only fixture ownership under this repository's target/ directory, with
 // guarded recursive deletion and a read-only leak audit of each run root.
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, rmdirSync, lstatSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, rmdirSync, lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -24,6 +24,28 @@ if (dirname(fixtureRoot) !== productRoot || !basename(fixtureRoot).startsWith("r
 // repository" instead of climbing out into this checkout. This covers Node
 // tests and the child processes of runs launched through this module.
 process.env.GIT_CEILING_DIRECTORIES = fixtureRoot;
+process.env.ENGRAM_TEST_EPHEMERAL_IO ??= "1";
+
+let binaryBuilt = false;
+export function ensureEngramBuilt(cwd = repository, binaryPath) {
+  const exe = binaryPath
+    ? (process.platform === "win32" && !binaryPath.endsWith(".exe") ? `${binaryPath}.exe` : binaryPath)
+    : join(resolve(cwd, process.env.CARGO_TARGET_DIR || "target"), "debug", process.platform === "win32" ? "engram.exe" : "engram");
+  if (binaryBuilt || (process.env.ENGRAM_TEST_BINARY_READY === "1" && existsSync(exe))) {
+    return 0;
+  }
+  const started = performance.now();
+  const built = spawnSync("cargo", ["build", "--quiet", "--bin", "engram"], {
+    cwd,
+    encoding: "utf8",
+  });
+  if (built.error) throw built.error;
+  if (built.status !== 0) {
+    throw new Error(`cargo build --bin engram failed (${built.status}): ${built.stderr}`);
+  }
+  binaryBuilt = true;
+  return performance.now() - started;
+}
 const owned = new Set();
 const children = new Map();
 
@@ -191,7 +213,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const before = tempSnapshot();
   try {
     if (separator !== "--" || !program) throw new Error("Usage: node scripts/test-temp.mjs -- PROGRAM [ARG ...]");
-    const result = spawnSync(program, args, { stdio: "inherit", env: { ...process.env, ENGRAM_TEST_RUN_ROOT: fixtureRoot } });
+    const result = spawnSync(program, args, {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        ENGRAM_TEST_RUN_ROOT: fixtureRoot,
+        ENGRAM_TEST_EPHEMERAL_IO: process.env.ENGRAM_TEST_EPHEMERAL_IO ?? "1",
+      },
+    });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
   } finally {

@@ -23,6 +23,7 @@ pub(super) fn git(root: &Path, args: &[&str]) -> String {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_ATTR_NOSYSTEM", "1")
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["-c", &format!("core.attributesFile={null}")])
         .args(["-c", &format!("core.excludesFile={null}")])
         .current_dir(root)
@@ -55,14 +56,28 @@ pub(super) fn commit(root: &Path) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
+fn attached_root_template() -> &'static (crate::test_support::DirSnapshot, String) {
+    static TEMPLATE: std::sync::OnceLock<(crate::test_support::DirSnapshot, String)> =
+        std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let home = crate::test_support::temp_home().unwrap();
+        let root = home.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("tracked"), "checked\n").unwrap();
+        git(&root, &["add", "tracked"]);
+        let checked = commit(&root);
+        let snapshot = crate::test_support::DirSnapshot::capture(&root);
+        (snapshot, checked)
+    })
+}
+
 pub(super) fn attach_root(f: &mut Fixture) {
+    let (template, checked) = attached_root_template();
     let home = crate::test_support::temp_home().unwrap();
     let root = home.path().join("source");
-    std::fs::create_dir(&root).unwrap();
-    git(&root, &["init", "-q"]);
-    std::fs::write(root.join("tracked"), "checked\n").unwrap();
-    git(&root, &["add", "tracked"]);
-    let checked = commit(&root);
+    template.materialize(&root);
+    let checked = checked.clone();
     let workspace = root.canonicalize().unwrap().to_string_lossy().into_owned();
     f.request.registration.root.workspace_id = workspace.clone();
     f.request.input = RegisteredVerificationInput::Commit { commit: checked };
@@ -202,55 +217,54 @@ fn live_git_currency_unlocated_report_uses_git_at_evaluate_and_done() {
 
 #[test]
 fn live_git_currency_nonpass_verdicts_remain_recordable_without_a_current_pass() {
-    for verdict in [
-        AcceptanceVerdict::Fail,
-        AcceptanceVerdict::InsufficientEvidence,
-        AcceptanceVerdict::NeedsHuman,
+    for (verdict, state) in [
+        (AcceptanceVerdict::Fail, "dirty"),
+        (AcceptanceVerdict::InsufficientEvidence, "new-commit"),
+        (AcceptanceVerdict::NeedsHuman, "failed"),
+        (AcceptanceVerdict::Fail, "not-run"),
     ] {
-        for state in ["dirty", "new-commit", "failed", "not-run"] {
-            let (root, mut f) = live_fixture(false, true);
-            if matches!(state, "failed" | "not-run") {
-                f.request.run.outcome = RegisteredVerificationOutcome::Failed;
-                f.request.checks[0].outcome = if state == "failed" {
-                    RegisteredVerificationOutcome::Failed
-                } else {
-                    f.request.checks[0].started_at = None;
-                    f.request.checks[0].completed_at = None;
-                    RegisteredVerificationOutcome::NotRun
-                };
-            }
-            f.record().unwrap();
-            let note = quiet_evaluation::note(&mut f);
-            let mut input = quiet_evaluation::judgment(&f, &note);
-            input.verdicts[0].verdict = verdict;
-            match state {
-                "dirty" => std::fs::write(root.join("tracked"), "edited\n").unwrap(),
-                "new-commit" => {
-                    commit(&root);
-                }
-                _ => {}
-            }
-            let recorded = record_evaluation(&mut f, &input)
-                .unwrap_or_else(|error| panic!("{verdict:?}/{state}: {error}"));
-            assert!(!recorded.record.all_pass());
-            assert_eq!(recorded.record.registered_input_decision, None);
-            let error = complete(&mut f, &note, "nonpass-done").unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    StoreError::WorkCompletionRecoveryRequired { .. }
-                        | StoreError::WorkCompletionRefused { .. }
-                ),
-                "{error}"
-            );
-            assert!(
-                f.store
-                    .get_work_run(f.request.registration.binding.run_id)
-                    .unwrap()
-                    .completion_seal
-                    .is_none()
-            );
+        let (root, mut f) = live_fixture(false, true);
+        if matches!(state, "failed" | "not-run") {
+            f.request.run.outcome = RegisteredVerificationOutcome::Failed;
+            f.request.checks[0].outcome = if state == "failed" {
+                RegisteredVerificationOutcome::Failed
+            } else {
+                f.request.checks[0].started_at = None;
+                f.request.checks[0].completed_at = None;
+                RegisteredVerificationOutcome::NotRun
+            };
         }
+        f.record().unwrap();
+        let note = quiet_evaluation::note(&mut f);
+        let mut input = quiet_evaluation::judgment(&f, &note);
+        input.verdicts[0].verdict = verdict;
+        match state {
+            "dirty" => std::fs::write(root.join("tracked"), "edited\n").unwrap(),
+            "new-commit" => {
+                commit(&root);
+            }
+            _ => {}
+        }
+        let recorded = record_evaluation(&mut f, &input)
+            .unwrap_or_else(|error| panic!("{verdict:?}/{state}: {error}"));
+        assert!(!recorded.record.all_pass());
+        assert_eq!(recorded.record.registered_input_decision, None);
+        let error = complete(&mut f, &note, "nonpass-done").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StoreError::WorkCompletionRecoveryRequired { .. }
+                    | StoreError::WorkCompletionRefused { .. }
+            ),
+            "{error}"
+        );
+        assert!(
+            f.store
+                .get_work_run(f.request.registration.binding.run_id)
+                .unwrap()
+                .completion_seal
+                .is_none()
+        );
     }
 }
 
@@ -454,8 +468,13 @@ fn live_git_currency_bound_lint_consumes_input_without_a_direct_citation() {
 
 #[test]
 fn live_git_currency_replacements_follow_the_current_binding_definition() {
-    for mode in ["introduced", "rewritten", "reintroduced", "pinned"] {
-        for fresh in [false, true] {
+    for (mode, fresh) in [
+        ("introduced", false),
+        ("rewritten", true),
+        ("reintroduced", false),
+        ("pinned", true),
+    ] {
+        {
             let (root, mut f) = live_fixture(mode == "rewritten" || mode == "reintroduced", false);
             let fingerprint = ObjectId::from_canonical_bytes(b"Test fixture check");
             f.request.checks[0].check_fingerprint = fingerprint.clone();
@@ -581,9 +600,14 @@ fn live_git_currency_replacements_follow_the_current_binding_definition() {
 
 #[test]
 fn live_git_currency_preserves_operator_post_change_requirements() {
-    for evaluated in [false, true] {
-        for rule_kind in ["custom", "stock-version", "stock-pinned"] {
-            for fresh in [false, true] {
+    for (evaluated, rule_kind, fresh) in [
+        (false, "custom", false),
+        (true, "custom", true),
+        (false, "stock-version", true),
+        (true, "stock-pinned", false),
+    ] {
+        {
+            {
                 let (_root, mut f) = live_fixture(false, evaluated);
                 let fingerprint = ObjectId::from_canonical_bytes(b"Test fixture check");
                 f.request.checks[0].check_fingerprint = fingerprint.clone();

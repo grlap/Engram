@@ -8,7 +8,7 @@ import { fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHo
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import nodeTest, { after } from "node:test";
+import nodeTest, { after, describe } from "node:test";
 import { CLOSE_BUDGET_MS, HostLoadSamples, McpCloseObservation } from "./mcp-close.mjs";
 
 const tempBefore = tempSnapshot();
@@ -29,10 +29,14 @@ import { registerTaskSyncSettings, registerFileIntakeAndReplay } from "./mcp-dog
 import { registerCriterionLinks, registerAcceptanceEvaluation, registerEvaluationHistory } from "./mcp-dogfood/evaluation.mjs";
 
 const support = createSupport({ root, target, binary });
+const concurrency = Math.max(1, Number(process.env.ENGRAM_NODE_TEST_CONCURRENCY || 8));
 
-// Keep the original scenario registration order across responsibility modules.
+// Timing and close diagnostics use global mock timers, so run those first serially.
 registerTimingDiagnostics(support);
 registerCloseDiagnostics(support);
+
+// Keep the original scenario registration order across responsibility modules.
+describe("mcp-dogfood", { concurrency }, () => {
 registerPhaseDiagnostics(support);
 registerTextRendering(support);
 registerWaiverAndSuccessorTests(support);
@@ -62,3 +66,4 @@ registerNestedStartup(support);
 registerAcceptanceEvaluation(support);
 registerAmbientLifecycle(support);
 registerEvaluationHistory(support);
+});

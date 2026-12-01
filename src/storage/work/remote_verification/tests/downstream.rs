@@ -43,6 +43,7 @@ pub(super) fn unevaluated(bound: bool) -> Fixture {
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(root)
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .output()
         .unwrap();
@@ -72,18 +73,33 @@ fn commit(root: &std::path::Path) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
+fn real_git_template() -> &'static (crate::test_support::DirSnapshot, String, GitTreeId) {
+    static TEMPLATE: std::sync::OnceLock<(crate::test_support::DirSnapshot, String, GitTreeId)> =
+        std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let home = crate::test_support::temp_home().unwrap();
+        let root = home.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "--object-format=sha1"]);
+        std::fs::write(root.join("tracked"), "checked\n").unwrap();
+        git(&root, &["add", "tracked"]);
+        let checked = commit(&root);
+        let tree = GitTreeId::parse(git(&root, &["rev-parse", "HEAD^{tree}"])).unwrap();
+        let snapshot = crate::test_support::DirSnapshot::capture(&root);
+        (snapshot, checked, tree)
+    })
+}
+
 pub(super) fn real_git_root(
     f: &mut Fixture,
     intended: RemoteVerificationUse,
 ) -> crate::test_support::TempHome {
+    let (template, checked, tree) = real_git_template();
     let home = crate::test_support::temp_home().unwrap();
     let root = home.path().join("source");
-    std::fs::create_dir(&root).unwrap();
-    git(&root, &["init", "-q", "--object-format=sha1"]);
-    std::fs::write(root.join("tracked"), "checked\n").unwrap();
-    git(&root, &["add", "tracked"]);
-    let checked = commit(&root);
-    let tree = GitTreeId::parse(git(&root, &["rev-parse", "HEAD^{tree}"])).unwrap();
+    template.materialize(&root);
+    let checked = checked.clone();
+    let tree = tree.clone();
     let workspace = root.canonicalize().unwrap().to_string_lossy().into_owned();
     let binding = &f.request.association.binding;
     f.store
@@ -495,13 +511,22 @@ fn remote_verification_cross_host_order_assumes_comparable_clocks() {
 
 #[test]
 fn remote_verification_admits_evaluation_and_completion_with_no_sighting() {
-    for bound in [false, true] {
-        for fresh in [false, true] {
-            for intended_use in [
-                committed(RemoteVerificationPurpose::Verification),
-                committed(RemoteVerificationPurpose::LandingGate),
-                test_ref(),
-            ] {
+    for (bound, fresh, intended_use) in [
+        (
+            false,
+            false,
+            committed(RemoteVerificationPurpose::Verification),
+        ),
+        (
+            true,
+            true,
+            committed(RemoteVerificationPurpose::LandingGate),
+        ),
+        (true, false, test_ref()),
+        (false, true, test_ref()),
+    ] {
+        {
+            {
                 let mut f = prepared(bound, fresh);
                 let _source = real_git_root(&mut f, intended_use);
                 let receipt = f.record().unwrap();

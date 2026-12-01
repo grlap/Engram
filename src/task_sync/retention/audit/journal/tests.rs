@@ -187,7 +187,7 @@ fn read_during_publication(complete: bool) -> (Result<Option<Journal>>, Journal,
             published.send(()).unwrap();
             if proceed.recv().unwrap() {
                 file.write_all(&pending.bytes().unwrap()[1..]).unwrap();
-                file.sync_all().unwrap();
+                crate::durability::sync_file(&file).unwrap();
                 // A finished writer closes the file before it publishes, as
                 // the real one does; an open write handle keeps a Windows
                 // reader out of it until then.

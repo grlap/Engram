@@ -21,8 +21,8 @@ if ($cargoArgs.Count -gt 0) {
 }
 $previousTestThreads = $env:RUST_TEST_THREADS
 
-# Eight threads measured fastest of 4, 8, 12 and 24 on a 24-core host; see
-# docs/development.md. Use fewer where fewer processors are available.
+# Eight threads measured fastest of 4, 8, 12 and 24 on a 24-core Windows host
+# (16+ concurrent git.exe/engram.exe spawns regress under Windows CreateProcess/Defender).
 $testThreads = if ($env:ENGRAM_TEST_THREADS) {
     $env:ENGRAM_TEST_THREADS
 } elseif ($env:RUST_TEST_THREADS) {

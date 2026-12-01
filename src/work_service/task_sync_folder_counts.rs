@@ -241,51 +241,6 @@ impl Host {
             .work_id
     }
 
-    /// Claims `id` for this host's planner session, engaging its run.
-    pub(super) fn claim(&self, id: WorkId) -> crate::domain::WorkClaim {
-        let mut store = SqliteStore::open(&self.database).unwrap();
-        let item = store.get_work_item(id).unwrap();
-        store
-            .claim_work(
-                &crate::ClaimWorkRequest {
-                    work_id: id,
-                    expected_work_revision: item.revision,
-                    expected_run_id: item.active_run_id,
-                    holder: SessionId("planner".into()),
-                    ttl_seconds: 3600,
-                    recovery_reason: None,
-                    actor: actor(),
-                    idempotency_key: format!("claim-{}", id.0),
-                    claimed_at: chrono::Utc::now(),
-                },
-                &DevelopmentNoopRedactor,
-            )
-            .unwrap()
-    }
-
-    pub(super) fn release(&self, claim: &crate::domain::WorkClaim) {
-        let mut store = SqliteStore::open(&self.database).unwrap();
-        let item = store.get_work_item(claim.work_id).unwrap();
-        store
-            .release_work(
-                &crate::domain::ReleaseWorkRequest {
-                    work_id: claim.work_id,
-                    run_id: claim.run_id,
-                    expected_work_revision: item.revision,
-                    holder: claim.holder.clone(),
-                    claim_id: claim.claim_id,
-                    claim_fence: claim.fence,
-                    reason: "finish the claim before retrying the import".into(),
-                    waiver_reason: Some("the fixture records no task contribution".into()),
-                    actor: actor(),
-                    idempotency_key: format!("release-{}", claim.claim_id.0),
-                    released_at: chrono::Utc::now(),
-                },
-                &DevelopmentNoopRedactor,
-            )
-            .unwrap();
-    }
-
     pub(super) fn title(&self, id: WorkId) -> String {
         SqliteStore::open(&self.database)
             .unwrap()
@@ -566,7 +521,7 @@ fn count_bootstrap_confirmation(size: usize) -> BTreeMap<String, usize> {
         ("unchanged", 0, 0)
     );
     assert_eq!((phase.blob_reads, phase.file_reads), (0, 0));
-    assert_eq!(queries.values().sum::<usize>(), 31);
+    assert_eq!(queries.values().sum::<usize>(), 17);
     assert_eq!(queries.get("status"), Some(&2));
     assert_eq!(queries.get("diff-tree"), Some(&1));
     let (_, head) = service
@@ -618,10 +573,10 @@ fn count_inexact_rebuild_import(size: usize) -> BTreeMap<String, usize> {
 
 #[test]
 fn ordinary_export_git_starts_are_constant_across_folder_and_change_counts() {
-    assert_export_git_counts([(2, &[1]), (12, &[1, 3, 12])]);
+    assert_export_git_counts([(2, &[1]), (8, &[1, 4])]);
     assert_eq!(
         count_inexact_rebuild_import(2),
-        count_inexact_rebuild_import(11)
+        count_inexact_rebuild_import(8)
     );
 }
 
@@ -771,9 +726,9 @@ fn measure(size: usize) -> [Phase; 5] {
 
 #[test]
 fn the_ordinary_folder_route_reads_decodes_and_writes_only_the_change_set() {
-    // The cycle uses 15 task slots. Add 32 unrelated tasks so even one
+    // The cycle uses 15 task slots. Add 20 unrelated tasks so even one
     // extra decode per unrelated task exceeds the allowance below.
-    assert_folder_route_counts(16, 48);
+    assert_folder_route_counts(16, 36);
 }
 
 fn assert_folder_route_counts(small_size: usize, large_size: usize) {

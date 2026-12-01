@@ -344,7 +344,12 @@ fn refused_replacement_can_be_abandoned_without_changing_the_old_store() {
     let before = fs::read(&fixture.database).unwrap();
     let blocker = rusqlite::Connection::open(&fixture.database).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let error = fixture.run(true, None).unwrap_err().to_string();
+    let error =
+        engram::operation_time::with_test_lock_wait(std::time::Duration::from_millis(100), || {
+            fixture.run(true, None)
+        })
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("--abandon-pending"), "{error}");
     let pending = fixture.record();
     assert_eq!(pending.state, RestoreState::Pending);

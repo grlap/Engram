@@ -53,6 +53,10 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
             "core.hooksPath=",
             "-c",
             "core.fsmonitor=",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .args(args)
         .output()
@@ -154,92 +158,212 @@ impl Fixture {
             "[core]\n autocrlf = true\n eol = crlf\n",
         )
         .unwrap();
+        let attributes_path = owned.path().join("attributes");
+        let excludes_path = owned.path().join("excludes");
+        fs::write(&attributes_path, b"").unwrap();
+        fs::write(&excludes_path, b"").unwrap();
         let root = owned.path().join("repository");
-        fs::create_dir(&root).unwrap();
-        git(&root, &["init", "--template=", "--initial-branch=code"]);
-        fs::create_dir_all(root.join(".git/info")).unwrap();
-        git(&root, &["config", "core.autocrlf", "false"]);
-        git(
-            &root,
-            &[
-                "config",
-                "core.attributesFile",
-                owned.path().join("attributes").to_str().unwrap(),
-            ],
-        );
-        fs::write(owned.path().join("attributes"), b"").unwrap();
-        fs::write(owned.path().join("excludes"), b"").unwrap();
-        git(
-            &root,
-            &[
-                "config",
-                "core.excludesFile",
-                owned.path().join("excludes").to_str().unwrap(),
-            ],
-        );
-        // Product queries run in this process: repository-local rules override
-        // ambient global/system attributes without changing process environment.
-        fs::write(
-            root.join(".git/info/attributes"),
-            b"* -filter -diff -merge -working-tree-encoding -eol -ident\n.engram/project.json text eol=lf diff merge -filter -working-tree-encoding -ident\n.engram/tasks/*.json text eol=lf diff merge -filter -working-tree-encoding -ident\n",
-        )
-        .unwrap();
-        let marker = root.join(".engram-project");
-        fs::write(&marker, "materialize/fixture\n").unwrap();
-        for (name, bytes) in [".gitignore", ".gitattributes"].into_iter().zip(setup) {
-            if let Some(bytes) = bytes {
-                fs::write(root.join(name), bytes).unwrap();
+        let default_setup = [
+            Some(&b"/.engram/\n/target/\n"[..]),
+            Some(&b"*.md text eol=lf\n"[..]),
+        ];
+        if setup == default_setup {
+            static DEFAULT_REPO_TEMPLATE: std::sync::OnceLock<(
+                crate::test_support::DirSnapshot,
+                String,
+                String,
+            )> = std::sync::OnceLock::new();
+            let (template, base_config, admin_name) = DEFAULT_REPO_TEMPLATE.get_or_init(|| {
+                let seed_home = crate::test_support::temp_home().unwrap();
+                fs::write(
+                    seed_home.path().join("global.config"),
+                    "[core]\n autocrlf = true\n eol = crlf\n",
+                )
+                .unwrap();
+                let seed_code = seed_home.path().join("repository");
+                fs::create_dir(&seed_code).unwrap();
+                git(
+                    &seed_code,
+                    &["init", "--template=", "--initial-branch=code"],
+                );
+                fs::create_dir_all(seed_code.join(".git/info")).unwrap();
+                let base_config = fs::read_to_string(seed_code.join(".git/config")).unwrap();
+                let seed_attr = seed_home.path().join("attributes");
+                let seed_excl = seed_home.path().join("excludes");
+                fs::write(&seed_attr, b"").unwrap();
+                fs::write(&seed_excl, b"").unwrap();
+                let mut config = base_config.clone();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut config,
+                    format_args!(
+                        "\n[core]\n\tautocrlf = false\n\tattributesFile = {}\n\texcludesFile = {}\n",
+                        seed_attr.to_str().unwrap().replace('\\', "/"),
+                        seed_excl.to_str().unwrap().replace('\\', "/"),
+                    ),
+                );
+                fs::write(seed_code.join(".git/config"), config).unwrap();
+                fs::write(
+                    seed_code.join(".git/info/attributes"),
+                    b"* -filter -diff -merge -working-tree-encoding -eol -ident\n.engram/project.json text eol=lf diff merge -filter -working-tree-encoding -ident\n.engram/tasks/*.json text eol=lf diff merge -filter -working-tree-encoding -ident\n",
+                )
+                .unwrap();
+                fs::write(seed_code.join(".engram-project"), "materialize/fixture\n").unwrap();
+                fs::write(seed_code.join(".gitignore"), b"/.engram/\n/target/\n").unwrap();
+                fs::write(seed_code.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
+                fs::write(seed_code.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
+                fs::write(seed_code.join("code.txt"), b"ordinary code\n").unwrap();
+                git(&seed_code, &["add", "."]);
+                git(
+                    &seed_code,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "-m",
+                        "fixture",
+                    ],
+                );
+                let seed_data = seed_code.join(crate::task_sync::data_worktree::DIRECTORY_NAME);
+                git(
+                    &seed_code,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "--no-checkout",
+                        seed_data.to_str().unwrap(),
+                        "HEAD",
+                    ],
+                );
+                git(&seed_data, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
+                git(&seed_data, &["read-tree", "--empty"]);
+                git(
+                    &seed_data,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "Start metadata history",
+                    ],
+                );
+                let gitfile = fs::read_to_string(seed_data.join(".git")).unwrap();
+                let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                (
+                    crate::test_support::DirSnapshot::capture(&seed_code),
+                    base_config,
+                    admin_name,
+                )
+            });
+            template.materialize(&root);
+            let mut config = base_config.clone();
+            let _ = std::fmt::Write::write_fmt(
+                &mut config,
+                format_args!(
+                    "\n[core]\n\tautocrlf = false\n\tattributesFile = {}\n\texcludesFile = {}\n",
+                    attributes_path.to_str().unwrap().replace('\\', "/"),
+                    excludes_path.to_str().unwrap().replace('\\', "/"),
+                ),
+            );
+            fs::write(root.join(".git/config"), config).unwrap();
+            let data = root.join(crate::task_sync::data_worktree::DIRECTORY_NAME);
+            let code_fwd = root.to_str().unwrap().replace('\\', "/");
+            let data_fwd = data.to_str().unwrap().replace('\\', "/");
+            fs::write(
+                data.join(".git"),
+                format!("gitdir: {code_fwd}/.git/worktrees/{admin_name}\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!(".git/worktrees/{admin_name}/gitdir")),
+                format!("{data_fwd}/.git\n"),
+            )
+            .unwrap();
+        } else {
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "--template=", "--initial-branch=code"]);
+            fs::create_dir_all(root.join(".git/info")).unwrap();
+            let mut config = fs::read_to_string(root.join(".git/config")).unwrap();
+            let _ = std::fmt::Write::write_fmt(
+                &mut config,
+                format_args!(
+                    "\n[core]\n\tautocrlf = false\n\tattributesFile = {}\n\texcludesFile = {}\n",
+                    attributes_path.to_str().unwrap().replace('\\', "/"),
+                    excludes_path.to_str().unwrap().replace('\\', "/"),
+                ),
+            );
+            fs::write(root.join(".git/config"), config).unwrap();
+            // Product queries run in this process: repository-local rules override
+            // ambient global/system attributes without changing process environment.
+            fs::write(
+                root.join(".git/info/attributes"),
+                b"* -filter -diff -merge -working-tree-encoding -eol -ident\n.engram/project.json text eol=lf diff merge -filter -working-tree-encoding -ident\n.engram/tasks/*.json text eol=lf diff merge -filter -working-tree-encoding -ident\n",
+            )
+            .unwrap();
+            fs::write(root.join(".engram-project"), "materialize/fixture\n").unwrap();
+            for (name, bytes) in [".gitignore", ".gitattributes"].into_iter().zip(setup) {
+                if let Some(bytes) = bytes {
+                    fs::write(root.join(name), bytes).unwrap();
+                }
             }
+            fs::write(root.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
+            fs::write(root.join("code.txt"), b"ordinary code\n").unwrap();
+            git(&root, &["add", "."]);
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-m",
+                    "fixture",
+                ],
+            );
+            let data = root.join(crate::task_sync::data_worktree::DIRECTORY_NAME);
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    data.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            git(&data, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
+            git(&data, &["read-tree", "--empty"]);
+            git(
+                &data,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "Start metadata history",
+                ],
+            );
         }
-        fs::write(root.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
-        fs::write(root.join("code.txt"), b"ordinary code\n").unwrap();
-        git(&root, &["add", "."]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-m",
-                "fixture",
-            ],
-        );
+        let marker = root.join(".engram-project");
         let code = root;
         let common = code.join(".git");
         let root = code.join(crate::task_sync::data_worktree::DIRECTORY_NAME);
-        git(
-            &code,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                root.to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-        git(&root, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
-        git(&root, &["read-tree", "--empty"]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "Start metadata history",
-            ],
-        );
-        let admin = PathBuf::from(
-            String::from_utf8(git(&root, &["rev-parse", "--absolute-git-dir"]))
-                .unwrap()
-                .trim(),
-        );
+        let gitfile = fs::read_to_string(root.join(".git")).unwrap();
+        let admin = PathBuf::from(gitfile.trim().strip_prefix("gitdir:").unwrap().trim());
         if existing_private {
             fs::create_dir(root.join(".engram")).unwrap();
             fs::write(root.join(".engram/private.db"), b"private preserved bytes").unwrap();
