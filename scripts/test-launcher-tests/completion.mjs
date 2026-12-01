@@ -438,15 +438,16 @@ test("all default summaries are metadata-only and preserve boundary evidence", a
     assert.equal(compact, detailed);
     assert.match(compact, /^PASS .* exit=0/mu);
     assert.match(compact, /input: matched.*boundary comparison only, not host check credit/u);
-    assert.match(compact, /stages: total=12 passed=12 failed=0/u);
+    assert.match(compact, /stages: total=10 passed=10 failed=0/u);
     assert.match(compact, /preflight: total=3 passed=3 failed=0/u);
     for (const limitation of result.limitations) assert.ok(compact.includes(limitation));
     assert.ok(compact.includes(join(runDir, "results.json")));
     assert.doesNotMatch(compact, /preflight-cargo-version\.log/u);
     const lines = detailed.trimEnd().split("\n");
     assert.deepEqual(lines.slice(0, 2), [`PASS ${basename(runDir)} exit=0`, `results: ${join(runDir, "results.json")}`]);
-    assert.deepEqual(lines.slice(2, 14), requiredStages().map(({ name }) => `${name}: passed exit=0 log=${join(runDir, `${name}.log`)}`));
-    assert.equal(lines.slice(0, 32).filter((line) => /: passed exit=0 log=/u.test(line)).length, 12);
+    const expectedStages = requiredStages();
+    assert.deepEqual(lines.slice(2, 2 + expectedStages.length), expectedStages.map(({ name }) => `${name}: passed exit=0 log=${join(runDir, `${name}.log`)}`));
+    assert.equal(lines.slice(0, 32).filter((line) => /: passed exit=0 log=/u.test(line)).length, expectedStages.length);
     assert.doesNotMatch(detailed, /preflight cargo-version:|NEXT OWNER|NEXT ACTION/u);
   });
 });
@@ -701,7 +702,7 @@ test("retained failure stays in the artifact and requires explicit inspection", 
     assert.equal(compact, detailed);
     assert.doesNotMatch(compact, /doctor_cli_refusals|panicked|Temp audit/u);
     assert.match(compact, /^FAIL .* exit=101/mu);
-    assert.match(compact, /stages: total=12 passed=3 failed=1 interrupted=0 running=0 unrun=8 unknown=0/u);
+    assert.match(compact, /stages: total=10 passed=3 failed=1 interrupted=0 running=0 unrun=6 unknown=0/u);
     assert.ok((await inspectFailure(runDir, "rust", 6000)).includes(diagnostic));
     assert.equal(json(join(runDir, "results.json")).stages[3].diagnostics.text, diagnostic);
     for (const limitation of result.limitations) assert.ok(compact.includes(limitation));

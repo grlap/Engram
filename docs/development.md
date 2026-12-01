@@ -255,13 +255,13 @@ The gate's Node tests run the thread default and this step-down against
 stubbed hosts, so they need a POSIX `sh` on every host: on Windows the one
 installed with Git or, without one, one on `PATH`.
 
-The dev profile builds two dependencies optimized, `sha2` and
-`libsqlite3-sys`; Engram's own code stays unoptimized, with full debug
-information. `sha2` stays optimized for canonical object and source-delta
-hashing (executables are never read or hashed on disk; build diagnostics use
-only the executable's `mtime`). With SQLite optimized the unit tests, run on
-one thread with `sha2` optimized in both builds, used about 15% less processor
-time: 231 s in place of 273 s.
+The dev profile builds all third-party dependencies optimized
+(`[profile.dev.package."*"] opt-level = 3`); Engram's own code stays
+unoptimized (`opt-level = 0`), with full debug information and fast
+incremental rebuilds. Optimizing dependencies speeds up SQLite, canonical
+JSON/serde, `sha2` (canonical object and source-delta hashing; executables are
+never read or hashed on disk), and async runtime work across every test suite
+while caching dependency artifacts between runs.
 
 The root-delta phase builds long-history fixtures, 500 steps by default. Each
 scale test prints the size it builds and where the size came from. Set
@@ -455,15 +455,16 @@ with `--input commit` under [Required Quality Gates](../.agents/skills/engram-in
 
 Commands are argument arrays, not shell strings. Name `pwsh -NoProfile -File`
 or `sh` explicitly for shell scripts. Full mode chooses the correct Rust runner,
-as four test stages: `rust`, `rust-scale-claims`, `rust-scale-roots` and
-`rust-scale-planning`, then the Node integration gates. Each Rust phase saves
+as two test stages: `rust` and `rust-scale` (which runs the claim, root-delta
+and planning scale families in parallel in one `--lib` pass), then the Node
+integration gates. Each Rust phase saves
 its own terminal exit, timestamps, counts and log before the next phase starts.
 A later failure or interruption preserves earlier results and leaves later
 phases unrun; recovery settles the existing run without executing phases again.
-The Rust wrappers accept a leading `--phase NAME` selector (`ordinary`,
+The Rust wrappers accept a leading `--phase NAME` selector (`ordinary`, `scale`,
 `scale-claims`, `scale-roots` or `scale-planning`). Missing, unknown or extra
 selector arguments exit 2 before the harness runs. With no arguments they
-still run all four phases in order; other Cargo arguments still run once.
+run `ordinary` and `scale`; other Cargo arguments still run once.
 Both full and focused modes clear inherited `RUSTUP_TOOLCHAIN` overrides,
 leaving selection to Rustup. A directory override at the repository root still
 takes precedence over `rust-toolchain.toml`; `rustup show active-toolchain`
@@ -1067,7 +1068,7 @@ tests.
 
 - `kind` is `test`, `build`, `lint`, `typecheck` or `other`. Full mode assigns
   it per stage: `fmt` and `clippy` are `lint`, `check` is `build`, `rust`,
-  `rust-scale-claims`, `rust-scale-roots`, `rust-scale-planning`, `freeze`,
+  `rust-scale`, `freeze`,
   `mcp`, `control` and `parity` are `test`, `docs` is `other`.
   Focused mode takes it from the command: `cargo test` and `node --test` are
   `test`; `cargo clippy` and `cargo fmt` are `lint`; `cargo check` and
@@ -1143,8 +1144,8 @@ tests.
   `NODE_OPTIONS`, is not visible. The ordinary `rust` stage of a full run
   selects no tests by name or target, though on Windows its isolated
   data-branch pass reports filtered-out tests and so makes it
-  `filtered=yes`; each of the three `rust-scale-*` stages
-  selects by name, and the four Node stages each name their test files. The
+  `filtered=yes`; the `rust-scale` stage
+  selects by target and name, and the four Node stages each name their test files. The
   stage list records those selections whether or not the stages ran; a
   runner's reported filtered-out count also makes `filtered=yes`. `scope=full` says the
   prescribed stage list ran, not that no runner filtered.

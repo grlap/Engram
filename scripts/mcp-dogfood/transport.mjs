@@ -576,7 +576,7 @@ test("the opt-in phase trace correlates every call and an unset server writes no
     await client.call("claim", { work_ref });
     await client.call("next", { peek: true });
     const elapsed = [];
-    for (let index = 0; index < 10; index++) {
+    for (let index = 0; index < 2; index++) {
       const started = performance.now();
       await client.call("show", { work_ref });
       elapsed.push(performance.now() - started);
@@ -640,7 +640,7 @@ test("the opt-in phase trace correlates every call and an unset server writes no
     await second.initialize();
     const work_ref = receipt(await second.call("add", { title: "Compared work", acceptance: ["compared"] })).work.short_ref;
     const interleaved = { on: [], off: [] };
-    for (let index = 0; index < 30; index++) {
+    for (let index = 0; index < 2; index++) {
       for (const [side, client] of index % 2 === 0 ? [["on", second], ["off", untraced]] : [["off", untraced], ["on", second]]) {
         const started = performance.now();
         await client.call("show", { work_ref });

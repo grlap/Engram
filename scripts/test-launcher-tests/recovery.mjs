@@ -805,7 +805,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
     let child, completion;
     try {
       assert.equal((await broker.next())[0], "listening");
-      const stages = requiredStages().slice(3, 7).map((entry, index) => ({ ...entry, command: process.execPath,
+      const stages = requiredStages().slice(3, 6).map((entry, index) => ({ ...entry, command: process.execPath,
         args: ["-e", index === 1 ? broker.parked : "console.log('running 1 test'); console.log('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')"] }));
       const runDir = await createRun({ root, full: true, stages }, env);
       child = spawn(process.execPath, [launcher, "_run", runDir], { cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
@@ -813,7 +813,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
       const parked = await Promise.race([broker.next(), completion.then(([code]) => [`launcher ended (${code})`])]);
       assert.equal(parked[0], "connected");
       const before = json(join(runDir, "results.json"));
-      assert.deepEqual(before.stages.map(({ state }) => state), ["passed", "running", "unrun", "unrun"]);
+      assert.deepEqual(before.stages.map(({ state }) => state), ["passed", "running", "unrun"]);
       assert.equal(before.stages[0].tests.passed, 1);
       const firstLog = readFileSync(logPath(runDir, before.stages[0]));
       child.kill("SIGKILL");
@@ -822,7 +822,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
       const recovered = spawnSync(process.execPath, [launcher, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
       assert.equal(recovered.status, 0, recovered.stderr);
       assert.match(recovered.stdout, /^INTERRUPTED test-\S+ exit=1$/mu);
-      assert.match(recovered.stdout, /^recovery: phase=stage stage="rust-scale-claims"$/mu);
+      assert.match(recovered.stdout, /^recovery: phase=stage stage="rust-scale"$/mu);
       assert.match(recovered.stdout, /^Settled as interrupted; tests not rerun\.$/mu);
       assert.doesNotMatch(recovered.stdout, /^(?:PASS|FAIL)\b|test-launcher\/v1/mu);
       const after = json(join(runDir, "results.json"));

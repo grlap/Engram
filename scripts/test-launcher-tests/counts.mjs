@@ -325,7 +325,7 @@ test("every required stage has a kind, and only runner stages are tests", () => 
   for (const platform of ["win32", "linux"]) {
     assert.deepEqual(requiredStages(platform).map(({ name, kind }) => [name, kind]), [
       ["fmt", "lint"], ["check", "build"], ["clippy", "lint"], ["rust", "test"],
-      ["rust-scale-claims", "test"], ["rust-scale-roots", "test"], ["rust-scale-planning", "test"], ["freeze", "test"],
+      ["rust-scale", "test"], ["freeze", "test"],
       ["mcp", "test"], ["control", "test"], ["parity", "test"], ["docs", "other"],
     ]);
   }
@@ -694,8 +694,7 @@ test("filtered says whether the command line or a runner selected a part of the 
     const record = parseRecord(machineRecord({ full: true, stages },
       { runId: "test-0a1b", state: "failed", reason: "preflight-failed", stages: stages.map(({ name }) => ({ name, state: "unrun" })) }));
     assert.deepEqual(record.stages.filter(({ kind }) => kind === "test").map(({ name, why, filtered }) => [name, why, filtered]),
-      [["rust", "not-run", "no"], ["rust-scale-claims", "not-run", "yes"], ["rust-scale-roots", "not-run", "yes"],
-        ["rust-scale-planning", "not-run", "yes"], ["freeze", "not-run", "yes"], ["mcp", "not-run", "yes"],
+      [["rust", "not-run", "no"], ["rust-scale", "not-run", "yes"], ["freeze", "not-run", "yes"], ["mcp", "not-run", "yes"],
         ["control", "not-run", "yes"], ["parity", "not-run", "yes"]]);
   }
 });

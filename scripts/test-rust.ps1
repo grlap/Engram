@@ -6,11 +6,12 @@ Set-StrictMode -Version Latest
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoArgs = @($args)
-$phases = @("ordinary", "scale-claims", "scale-roots", "scale-planning")
+$phases = @("ordinary", "scale")
+$validPhases = @("ordinary", "scale", "scale-claims", "scale-roots", "scale-planning")
 if ($cargoArgs.Count -gt 0) {
     if ($cargoArgs[0] -ceq "--phase") {
-        if ($cargoArgs.Count -ne 2 -or $cargoArgs[1] -cnotin $phases) {
-            [Console]::Error.WriteLine("Usage: test-rust.ps1 --phase ordinary|scale-claims|scale-roots|scale-planning")
+        if ($cargoArgs.Count -ne 2 -or $cargoArgs[1] -cnotin $validPhases) {
+            [Console]::Error.WriteLine("Usage: test-rust.ps1 --phase ordinary|scale|scale-claims|scale-roots|scale-planning")
             exit 2
         }
         $phases = @($cargoArgs[1])
@@ -65,19 +66,24 @@ try {
                     Write-Output "Rust isolated gate skipped: Cargo arguments select the tests; the Windows HTTPS data-branch workflows are ignored unless selected with --ignored"
                 }
             }
+            "scale" {
+                Write-Output "Rust scale gate: claim, root-delta and planning scale budgets (parallel)"
+                # Run all three isolated scale families together in one libtest pass so they execute in parallel.
+                & node scripts/test-temp.mjs -- cargo test --lib -- --ignored --nocapture claim_validated_mutations_are_bounded_at_project_scale root_delta_scale_ planning_scale_
+            }
             "scale-claims" {
                 Write-Output "Rust scale gate: claim-validated mutation decode budgets"
-                & node scripts/test-temp.mjs -- cargo test claim_validated_mutations_are_bounded_at_project_scale -- --ignored --nocapture
+                & node scripts/test-temp.mjs -- cargo test --lib claim_validated_mutations_are_bounded_at_project_scale -- --ignored --nocapture
             }
             "scale-roots" {
                 Write-Output "Rust scale gate: root delta write bounds and historical cost measurements"
                 # Intentionally include future ignored tests in the root_delta_scale_ family (substring filter).
-                & node scripts/test-temp.mjs -- cargo test root_delta_scale_ -- --ignored --nocapture
+                & node scripts/test-temp.mjs -- cargo test --lib root_delta_scale_ -- --ignored --nocapture
             }
             "scale-planning" {
                 Write-Output "Rust scale gate: planning bounds reached one mutation at a time"
                 # Intentionally include future ignored tests in the planning_scale_ family (substring filter).
-                & node scripts/test-temp.mjs -- cargo test planning_scale_ -- --ignored --nocapture
+                & node scripts/test-temp.mjs -- cargo test --lib planning_scale_ -- --ignored --nocapture
             }
         }
         if ($LASTEXITCODE -ne 0) {

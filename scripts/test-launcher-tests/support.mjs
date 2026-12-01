@@ -101,15 +101,16 @@ async function repository(callback, prefix = "engram-launcher-") {
 
 const rustPhaseArgs = [
   ["--", "cargo", "test"],
-  ["--", "cargo", "test", "claim_validated_mutations_are_bounded_at_project_scale", "--", "--ignored", "--nocapture"],
-  ["--", "cargo", "test", "root_delta_scale_", "--", "--ignored", "--nocapture"],
-  ["--", "cargo", "test", "planning_scale_", "--", "--ignored", "--nocapture"],
+  ["--", "cargo", "test", "--lib", "--", "--ignored", "--nocapture", "claim_validated_mutations_are_bounded_at_project_scale", "root_delta_scale_", "planning_scale_"],
+  ["--", "cargo", "test", "--lib", "claim_validated_mutations_are_bounded_at_project_scale", "--", "--ignored", "--nocapture"],
+  ["--", "cargo", "test", "--lib", "root_delta_scale_", "--", "--ignored", "--nocapture"],
+  ["--", "cargo", "test", "--lib", "planning_scale_", "--", "--ignored", "--nocapture"],
 ];
 // On Windows a successful ordinary run without Cargo arguments is followed by
 // the isolated pass of the real-HTTPS data-branch workflows.
 const rustIsolatedArgs = ["--", "cargo", "test", "--lib", "data_branch::task_exchange_windows_", "--", "--ignored", "--nocapture"];
-function rustPhaseCalls(platform, phases = ["ordinary", "scale-claims", "scale-roots", "scale-planning"]) {
-  const names = ["ordinary", "scale-claims", "scale-roots", "scale-planning"];
+function rustPhaseCalls(platform, phases = ["ordinary", "scale"]) {
+  const names = ["ordinary", "scale", "scale-claims", "scale-roots", "scale-planning"];
   return phases.flatMap((phase) => {
     const call = rustPhaseArgs[names.indexOf(phase)];
     return platform === "win32" && phase === "ordinary" ? [call, rustIsolatedArgs] : [call];
@@ -146,7 +147,7 @@ function rustWrapperFixture(root, platform) {
     }
     if (process.env.PHASE_RESULTS && args.includes('claim_validated_mutations_are_bounded_at_project_scale')) {
       const saved = JSON.parse(readFileSync(process.env.PHASE_RESULTS, 'utf8'));
-      assert.deepEqual(saved.stages.map(({ state }) => state), ['passed', 'running', 'unrun', 'unrun']);
+      assert.deepEqual(saved.stages.map(({ state }) => state), ['passed', 'running', 'unrun']);
       const prior = saved.stages[0];
       assert.equal(prior.code, 0);
       assert.ok(prior.started && prior.ended);

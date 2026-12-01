@@ -295,9 +295,7 @@ export function requiredStages(platform = process.platform) {
     ["check", "build", "cargo", ["build", "--bin", "engram"]],
     ["clippy", "lint", "cargo", ["clippy", "--all-targets", "--all-features", "--", "-D", "warnings"]],
     ["rust", "test", rustCommand, [...rustArgs, "--phase", "ordinary"]],
-    ["rust-scale-claims", "test", rustCommand, [...rustArgs, "--phase", "scale-claims"]],
-    ["rust-scale-roots", "test", rustCommand, [...rustArgs, "--phase", "scale-roots"]],
-    ["rust-scale-planning", "test", rustCommand, [...rustArgs, "--phase", "scale-planning"]],
+    ["rust-scale", "test", rustCommand, [...rustArgs, "--phase", "scale"]],
     ["freeze", "test", process.execPath, [
       "--test",
       "scripts/test-launcher-tests/launcher-registration.test.mjs",
@@ -331,7 +329,7 @@ const runnerName = (command) => command.split(/[\\/]/u).at(-1).toLowerCase().rep
 // These repository wrappers run Cargo's test binaries serially. Direct Cargo
 // tests have the same framing contract; other wrappers' logs do not establish it.
 const cargoPhase = ({ command, args }) => ["win32", "linux"].some((platform) =>
-  requiredStages(platform).slice(3, 7).some((stage) => runnerName(command) === runnerName(stage.command)
+  requiredStages(platform).slice(3, 5).some((stage) => runnerName(command) === runnerName(stage.command)
     && args.length === stage.args.length && args.every((arg, index) => arg === stage.args[index])));
 // Options whose value is the next argument, and the arguments that select a
 // part of the tests. Any other option changes how tests run, not which.

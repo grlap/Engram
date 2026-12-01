@@ -389,7 +389,7 @@ test("stopped completion keeps the interrupted wire vocabulary and notification 
 
 // The supported capability is Windows job containment. Other platforms still
 // exercise all intent/terminal/notification rules above; their stop is refused.
-if (process.platform === "win32") for (const active of ["cargo-check", "rust", "rust-scale-claims"]) {
+if (process.platform === "win32") for (const active of ["cargo-check", "rust", "rust-scale"]) {
   test(`stop during ${active} reaps a detached grandchild before completion and notification`, { timeout: 180_000 }, async (t) => {
     await repository(async (root) => {
       // Hermetic stages, not real compilation. Only cargo-version preflights

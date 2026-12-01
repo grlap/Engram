@@ -126,11 +126,11 @@ describe("documentation link checker", () => {
   }
 });
 
-test("required stages preserve all gates with four independent Rust phases", () => {
+test("required stages preserve all gates with two independent Rust phases", () => {
   for (const platform of ["win32", "linux"]) {
     const stages = requiredStages(platform);
-    assert.equal(stages.length, 12);
-    assert.equal(new Set(stages.map(({ name }) => name)).size, 12);
+    assert.equal(stages.length, 10);
+    assert.equal(new Set(stages.map(({ name }) => name)).size, 10);
     assert.deepEqual(stages.slice(0, 3).map(({ command, args }) => [command, ...args]), [
       ["cargo", "fmt", "--check"],
       ["cargo", "build", "--bin", "engram"],
@@ -139,13 +139,11 @@ test("required stages preserve all gates with four independent Rust phases", () 
     assert.match([stages[3].command, ...stages[3].args].join(" "), platform === "win32"
       ? /pwsh.*-NoProfile.*-File scripts\/test-rust\.ps1/u
       : /scripts\/test-rust\.sh/u);
-    assert.deepEqual(stages.slice(3, 7).map(({ name, args, selects }) => [name, args.slice(-2), selects]), [
+    assert.deepEqual(stages.slice(3, 5).map(({ name, args, selects }) => [name, args.slice(-2), selects]), [
       ["rust", ["--phase", "ordinary"], false],
-      ["rust-scale-claims", ["--phase", "scale-claims"], true],
-      ["rust-scale-roots", ["--phase", "scale-roots"], true],
-      ["rust-scale-planning", ["--phase", "scale-planning"], true],
+      ["rust-scale", ["--phase", "scale"], true],
     ]);
-    assert.deepEqual(stages[7].args, [
+    assert.deepEqual(stages[5].args, [
       "--test",
       "scripts/test-launcher-tests/launcher-registration.test.mjs",
       "scripts/test-launcher-tests/launcher-execution.test.mjs",
@@ -156,7 +154,7 @@ test("required stages preserve all gates with four independent Rust phases", () 
       "scripts/eo-cutover.test.mjs",
       "scripts/source-input.test.mjs",
     ]);
-    assert.deepEqual(stages.slice(8).map(({ args }) => args), [
+    assert.deepEqual(stages.slice(6).map(({ args }) => args), [
       ["--test", "scripts/mcp-dogfood.test.mjs"],
       ["--test", "scripts/control-dogfood.test.mjs"],
       ["--test", "scripts/parity.test.mjs"],
@@ -184,7 +182,7 @@ for (const platform of ["win32", "linux"]) {
           assert.deepEqual(calls, expected.map((args) => ({ args, cwd: root, threads: "2" })));
         };
         assertCalls([], rustPhaseCalls(platform));
-        for (const phase of ["ordinary", "scale-claims", "scale-roots", "scale-planning"]) {
+        for (const phase of ["ordinary", "scale", "scale-claims", "scale-roots", "scale-planning"]) {
           assertCalls(["--phase", phase], rustPhaseCalls(platform, [phase]));
         }
         // Cargo arguments select their own tests, so no isolated pass follows.
@@ -229,7 +227,7 @@ for (const platform of ["win32", "linux"]) {
     { skip: !supported, timeout: 120_000 }, async () => {
       await repository(async (root) => {
         const fixture = rustWrapperFixture(root, platform);
-        const stages = requiredStages(platform).slice(3, 7);
+        const stages = requiredStages(platform).slice(3, 6);
         const runDir = await createRun({ root, full: true, stages }, fixture.env);
         const snapshot = join(root, ".git", "phase-snapshot.json");
         const result = await executeRun(runDir, { ...fixture.env,
@@ -238,18 +236,18 @@ for (const platform of ["win32", "linux"]) {
         assert.equal(result.exitCode, 101, JSON.stringify({ error: result.error,
           stages: result.stages.map(({ name, state, code, diagnostics }) => ({ name, state, code, diagnostics })) }));
         const saved = json(join(runDir, "results.json"));
-        assert.deepEqual(saved.stages.map(({ state }) => state), ["passed", "failed", "unrun", "unrun"]);
+        assert.deepEqual(saved.stages.map(({ state }) => state), ["passed", "failed", "unrun"]);
         assert.deepEqual(saved.stages[0], json(snapshot), "the already durable ordinary result remains unchanged");
         assert.equal(saved.stages[1].code, 101);
         assert.equal(saved.stages[1].tests.failed, 1);
         assert.deepEqual(json(fixture.callsPath).map(({ args }) => args),
-          rustPhaseCalls(platform, ["ordinary", "scale-claims"]));
+          rustPhaseCalls(platform, ["ordinary", "scale"]));
         // Both invocations of the ordinary stage are counted in its one record.
         assert.equal(saved.stages[0].tests.passed, platform === "win32" ? 2 : 1);
         const record = parseRecord(machineRecord(result.plan, result));
         assert.deepEqual(record.stages.map(({ name, state, exit, why }) => [name, state, exit, why]), [
-          ["rust", "passed", "0", undefined], ["rust-scale-claims", "failed", "101", undefined],
-          ["rust-scale-roots", "skipped", "none", "not-run"], ["rust-scale-planning", "skipped", "none", "not-run"],
+          ["rust", "passed", "0", undefined], ["rust-scale", "failed", "101", undefined],
+          ["freeze", "skipped", "none", "not-run"],
         ]);
       });
     });

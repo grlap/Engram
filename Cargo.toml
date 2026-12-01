@@ -63,14 +63,11 @@ rustix = { version = "1.1", features = ["fs"] }
 lto = "thin"
 strip = "symbols"
 
-# Debug test time depends on two hot dependencies: sha2 (canonical object and
-# source-delta hashing) and the bundled SQLite C library. Build both optimized
-# in the dev/test profile; Engram's own code keeps full debug info.
-# docs/development.md gives the measurements.
-[profile.dev.package.libsqlite3-sys]
-opt-level = 3
-
-[profile.dev.package.sha2]
+# Build all third-party dependencies optimized in the dev/test profile so
+# SQLite, canonical JSON/serde, sha2, and async runtime overhead stay fast
+# during tests; Engram's own code keeps opt-level = 0 and full debug info for
+# fast incremental rebuilds. docs/development.md gives the context.
+[profile.dev.package."*"]
 opt-level = 3
 
 [lints.rust]
