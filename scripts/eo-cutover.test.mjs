@@ -51,7 +51,7 @@ async function fixture(t, count = 2) {
     return { binary, profile: "release", source_revision: "unavailable", build_fingerprint: digest(`build-${role}`), schema_reference: digest(`schema-${role}`) };
   }
   const old = await artifact("old"); const final = await artifact("final");
-  const plan = { format: "engram-cutover-plan-1", home, install_path: old.binary, old, final, projects };
+  const plan = { format: "engram-cutover-plan-2", home, install_path: old.binary, old, final, projects };
   const events = []; const calls = [];
   const options = {
     workDirectory: path.join(root, "work"), emit: event => events.push(event), guard: async () => {},

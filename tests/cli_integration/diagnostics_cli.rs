@@ -254,8 +254,16 @@ fn version_next_and_doctor_share_runtime_identity_across_processes() {
     let home = directory.path();
     success(home, &["init"]);
     let doctor = diagnosis(home);
+    let executable_modified = chrono::DateTime::<chrono::Utc>::from(
+        std::fs::metadata(env!("CARGO_BIN_EXE_engram"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    )
+    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let build = json!({
         "package_version": env!("CARGO_PKG_VERSION"),
+        "executable_modified": executable_modified,
         "schema_reference": running_schema_reference().unwrap(),
         "source_revision": engram::build_identity::source_revision(),
     });

@@ -28,12 +28,16 @@ An older TermAl build fails against this build. This page does not record
 whether such a TermAl build exists or is installed: the coordinators confirm
 that from TermAl's own evidence before landing.
 
-The integration owner supplies a private JSON plan and two immutable release
-artifacts: the existing build for export and the final gated build for import.
-The plan records the executable SHA-256, build fingerprint, source revision and
-schema reference of each artifact. Those values must come from the actual
-artifacts and readiness output. The release profile must be supported by the
-build evidence; a plan field alone does not prove it.
+The integration owner supplies a private JSON plan (`engram-cutover-plan-2`)
+and two immutable release artifacts: the existing build for export and the
+final gated build for import. The plan records the build fingerprint, source
+revision (`"unavailable"` on unstamped builds) and schema reference of each
+artifact from readiness output — never on-disk file or executable SHA-256
+hashes. The release profile and commit provenance must be supported by the
+host build evidence (`source_id`); a plan field alone does not prove them.
+Legacy `engram-cutover-plan-1` plans and `engram-cutover-journal-1` journals
+are refused explicitly; recover any interrupted v1 journal with the v1 script
+before upgrading.
 
 ## Rehearse on copies
 
@@ -51,7 +55,7 @@ The plan has this shape; bracketed values are placeholders:
 
 ```json
 {
-  "format": "engram-cutover-plan-1",
+  "format": "engram-cutover-plan-2",
   "home": "C:/github/Personal/Engram/target/cutover/copied-home",
   "install_path": "C:/Users/grzeg/.cargo/bin/engram.exe",
   "old": {
@@ -114,7 +118,9 @@ surviving column, row, value, storage class, blob representation, row order and
 sequence high-water mark. It checks named retirement counts and reasons, the
 new format marker, and readiness with the exact final artifact. Allowed new
 task-sync tables must be empty when absent from the old export. The source
-packets and installed binary must still match their captured fingerprints.
+packets and installed binary must still match their captured `size:mtimeNs`
+metadata stamps (no on-disk file hashing is used; same-size timestamp-preserving
+rewrites are outside this check, so consumers must remain stopped throughout).
 
 Console output contains fixed stages, public aliases, counts, artifact
 identities and timings. Child stdout/stderr, SQL, row bodies and arbitrary

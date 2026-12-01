@@ -45,9 +45,9 @@ Like readiness, `doctor` examines an existing store and never creates one:
 without an `engram.db` it refuses with `store_not_initialized`, whatever
 else stands in the project directory, such as a restore's staging file.
 
-`engram --version` prints `engram VERSION build FP12 (exe EXE12, schema
-SCHEMA12, rev REV)`, where `REV` is the source revision's first twelve hex
-digits, keeping a `+dirty` marker, or `unavailable`. Agent `next` ends its terminal text with one diagnostic line:
+`engram --version` prints `engram VERSION build FP12 (schema SCHEMA12, rev
+unavailable)`, because executables are never stamped at build time and never
+hashed on disk. Agent `next` ends its terminal text with one diagnostic line:
 `build: FP12; read cut: project POSITION observed_at INSTANT`, followed by
 `context_generation GENERATION` when supplied. Its structured CLI/MCP receipt
 and core `work_next` carry one `build_fingerprint`, `read_cut` containing
@@ -63,35 +63,39 @@ This does not promise automatic mid-turn refresh. TermAl, the live consumer,
 fetches CLI `next --context-generation termal-N` text at dispatch and tolerates
 these additive diagnostic fields; its generation is asserted host context, a
 plain token as the [peek contract](cli-agent-usage.md#using-engram-as-an-agent) defines it.
-Compare the build token with a fresh CLI process after an
-install to detect a stale, long-lived MCP child; restart the child to run the
-new executable. The token is diagnostic, not an execution hash to copy into
-commands, authenticated identity, or store-admission authority.
+Compare the build token with a fresh CLI process after an install to detect a
+stale, long-lived MCP child (each newly built/installed binary has a distinct
+`executable_modified` timestamp captured once at process startup); restart the
+child to run the new executable. The token is diagnostic, not an execution hash
+to copy into commands, authenticated identity, or store-admission authority.
 
 Every `doctor --json` mode and `readiness --json` includes `build` and
 `build_fingerprint`. The build
-object contains `package_version`, `schema_reference` (SHA-256 of the RFC 8785
-canonical ordered, whitespace-normalized SQLite definitions used by ordinary
-schema admission), and `source_revision` (always `"unavailable"`; executables
-are never stamped at build time and never read or hashed on disk, so Cargo
-build caching is preserved across documentation edits, staging, and commits;
-source identity is carried externally via `source_id`). The fingerprint hashes
-the RFC 8785 canonical build object. These values
+object contains `package_version`, `executable_modified` (UTC `mtime` of the
+running executable read via a single `stat()` call at process startup — never
+reads or hashes executable bytes on disk), `schema_reference` (SHA-256 of the
+RFC 8785 canonical ordered, whitespace-normalized SQLite definitions used by
+ordinary schema admission), and `source_revision` (always `"unavailable"`;
+executables are never stamped at build time and never read or hashed on disk,
+so Cargo build caching is preserved across documentation edits, staging, and
+commits; source identity is carried externally via `source_id`). The fingerprint
+hashes the RFC 8785 canonical build object. These values
 are captured once per process: at MCP startup, or when a short-lived CLI
 process emits diagnostics. Agent words other than `next` do not compute
 identity. There is no capability catalog or persisted last-writer row.
-Equal inputs produce equal fingerprints; different package versions or schema
-definitions distinguish builds.
+Equal inputs produce equal fingerprints; different executable modification
+timestamps, package versions, or schema definitions distinguish builds.
 
 The fingerprint identifies the reported build components (`package_version`,
-`schema_reference`, and `source_revision`). A landing record's installed build
-uses the fingerprint reported by the installed executable. A restart signal
-names that executable's build, the commit and the reason separately: a
-different fingerprint alone does not establish that restarting gains a behavior
-change or fix.
+`executable_modified`, `schema_reference`, and `source_revision`). A landing
+record's installed build uses the fingerprint reported by the installed
+executable. A restart signal names that executable's build, the commit and the
+reason separately: a different fingerprint alone does not establish that
+restarting gains a behavior change or fix.
 
-An unavailable in-memory schema reference uses `schema_reference: null` and
-`schema: "unavailable"`. A canonicalization
+An unavailable executable timestamp uses `executable_modified: null` and
+`executable: "unavailable"`; an unavailable in-memory schema reference uses
+`schema_reference: null` and `schema: "unavailable"`. A canonicalization
 failure leaves `build_fingerprint: null`, rendered as `unavailable`. Diagnostic
 unavailability never refuses an agent word and must not be mistaken for proof
 that two executables match.
@@ -456,10 +460,11 @@ This is the contract a host builds its push trigger on.
   the store, the copy, which is the only time the push holds a read
   transaction on the store, the copy's full check and hash, and the
   compressed file prepared from it. On a process's first capture, reading
-  the build's identity hashes the running executable on a thread of its
-  own; the capture waits for it only until the deadline, and a deadline
-  passed first fails the capture in its `space` step before any stage
-  exists, while the reading goes on for a later capture. The rest is
+  the build's identity computes the in-memory schema reference on a thread of
+  its own (executables are never read or hashed on disk); the capture waits for
+  it only until the deadline, and a deadline passed first fails the capture in
+  its `space` step before any stage exists, while the reading goes on for a
+  later capture. The rest is
   checked cooperatively: after the space check, by SQLite's progress
   handler during the copy and its check, between chunks of the copy's hash
   and of the reads that build the compressed file, and once that file is

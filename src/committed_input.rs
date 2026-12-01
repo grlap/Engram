@@ -109,17 +109,14 @@ fn capture(root: &Path, deadline: Instant, known_root: &mut Option<String>) -> R
         deadline,
     };
     let repository = query.for_repository(&root);
-    let head_tree = check_toplevel_and_head_tree(&repository, &root)?;
+    check_toplevel(&repository, &root)?;
     let filters = repository.filter_overrides()?;
     let repository = Repository {
         filter_overrides: &filters,
         ..repository
     };
     let (commit, delta, entries) = delta::capture(&query, &repository)?;
-    let tree = match head_tree {
-        Some((head_commit, tree)) if head_commit == commit => tree,
-        _ => commit_id(&repository, &format!("{commit}^{{tree}}"))?,
-    };
+    let tree = commit_id(&repository, &format!("{commit}^{{tree}}"))?;
     before_deadline(
         deadline,
         Ok(Capture {
@@ -133,49 +130,6 @@ fn capture(root: &Path, deadline: Instant, known_root: &mut Option<String>) -> R
             },
         }),
     )
-}
-
-fn check_toplevel_and_head_tree(
-    repository: &Repository<'_, '_>,
-    expected: &Path,
-) -> Result<Option<(String, String)>> {
-    match repository.run(&[
-        "rev-parse",
-        "--show-toplevel",
-        "HEAD^{commit}",
-        "HEAD^{tree}",
-    ]) {
-        Ok(bytes) => {
-            if let Ok(text) = std::str::from_utf8(&bytes)
-                && let Some(text) = text.strip_suffix('\n')
-                && !text.contains(['\r', '\0'])
-            {
-                let mut lines = text.split('\n');
-                if let (Some(top), Some(commit), Some(tree), None) =
-                    (lines.next(), lines.next(), lines.next(), lines.next())
-                    && !top.is_empty()
-                    && valid_oid(commit)
-                    && valid_oid(tree)
-                {
-                    ensure!(
-                        PathBuf::from(top).canonicalize()? == expected.canonicalize()?,
-                        "unavailable Git worktree association"
-                    );
-                    return Ok(Some((commit.to_owned(), tree.to_owned())));
-                }
-            }
-        }
-        Err(error)
-            if error.chain().any(|cause| {
-                matches!(
-                    cause.downcast_ref::<crate::task_sync::git::QueryFailure>(),
-                    Some(crate::task_sync::git::QueryFailure::Nonzero { .. })
-                )
-            }) => {}
-        Err(error) => return Err(error),
-    }
-    check_toplevel(repository, expected)?;
-    Ok(None)
 }
 
 fn check_toplevel(repository: &Repository<'_, '_>, expected: &Path) -> Result<()> {

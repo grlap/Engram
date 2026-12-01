@@ -3,6 +3,7 @@
 //! the storage schema reference and must never re-enter its own once-only latch.
 
 use std::{
+    io,
     sync::{Condvar, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
@@ -15,6 +16,12 @@ use crate::{CanonicalObject, ObjectId, StoreError};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BuildComponents {
     pub package_version: String,
+    /// UTC modification timestamp (`mtime`) of the running executable from a
+    /// single `stat()` call at process startup — never reads or hashes file
+    /// bytes on disk, and distinguishes each newly built/installed executable.
+    pub executable_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<&'static str>,
     pub schema_reference: Option<ObjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<&'static str>,
@@ -67,9 +74,12 @@ pub fn current_by(deadline: Option<Instant>) -> Option<&'static BuildIdentity> {
 }
 
 fn identify() -> BuildIdentity {
+    let executable_modified = executable_modified_at().ok();
     let schema_reference = crate::storage::running_schema_reference().ok();
     let build = BuildComponents {
         package_version: env!("CARGO_PKG_VERSION").into(),
+        executable: executable_modified.is_none().then_some("unavailable"),
+        executable_modified,
         schema: schema_reference.is_none().then_some("unavailable"),
         schema_reference,
         source_revision: source_revision().into(),
@@ -78,6 +88,12 @@ fn identify() -> BuildIdentity {
         build_fingerprint: fingerprint(&build).ok(),
         build,
     }
+}
+
+fn executable_modified_at() -> io::Result<String> {
+    let modified = std::fs::metadata(std::env::current_exe()?)?.modified()?;
+    Ok(chrono::DateTime::<chrono::Utc>::from(modified)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
 #[cfg(test)]
@@ -278,6 +294,10 @@ mod tests {
         let identity = current();
         let build = &identity.build;
         assert_eq!(
+            build.executable_modified,
+            Some(executable_modified_at().unwrap())
+        );
+        assert_eq!(
             build.schema_reference,
             Some(crate::storage::running_schema_reference().unwrap())
         );
@@ -287,11 +307,14 @@ mod tests {
             fingerprint(build).unwrap(),
             fingerprint(&build.clone()).unwrap()
         );
-        for component in 0..3 {
+        for component in 0..4 {
             let mut changed = build.clone();
             match component {
                 0 => changed.package_version.push_str("-different"),
-                1 => changed.source_revision.push_str("+different"),
+                1 => {
+                    changed.executable_modified = Some("2026-01-01T00:00:00.000000001Z".into());
+                }
+                2 => changed.source_revision.push_str("+different"),
                 _ => {
                     changed.schema_reference = Some(
                         CanonicalObject::freeze(&"different schema")
@@ -441,11 +464,15 @@ mod tests {
     fn unavailable_components_are_explicit_and_still_comparable() {
         let build = BuildComponents {
             package_version: env!("CARGO_PKG_VERSION").into(),
+            executable_modified: None,
+            executable: Some("unavailable"),
             schema_reference: None,
             schema: Some("unavailable"),
             source_revision: "unavailable".into(),
         };
         let value = serde_json::to_value(&build).unwrap();
+        assert!(value["executable_modified"].is_null());
+        assert_eq!(value["executable"], "unavailable");
         assert!(value["schema_reference"].is_null());
         assert_eq!(value["schema"], "unavailable");
         assert_eq!(

@@ -102,6 +102,7 @@ function selectedStore(actual, project, database) {
   return actual?.project_id === project.id && typeof actual.database === "string" && samePath(path.resolve(actual.database), database);
 }
 function validateArtifact(artifact) {
+  if (artifact && Object.hasOwn(artifact, "sha256")) fail("legacy_hash_field_refused", "preflight");
   if (!artifact || artifact.profile !== "release"
       || !(artifact.source_revision === "unavailable" || /^[a-f0-9]{40}$/u.test(artifact.source_revision))
       || ![artifact.build_fingerprint, artifact.schema_reference].every(value => /^[a-f0-9]{64}$/u.test(value))) fail("artifact_identity_required", "preflight");
@@ -109,7 +110,9 @@ function validateArtifact(artifact) {
 }
 function validatePlan(input) {
   const plan = structuredClone(input);
-  if (!plan || plan.format !== "engram-cutover-plan-1" || !Array.isArray(plan.projects) || plan.projects.length === 0) fail("plan_invalid", "preflight");
+  if (plan?.format === "engram-cutover-plan-1") fail("plan_version_unsupported", "preflight");
+  if (plan && Object.hasOwn(plan, "installed_sha256")) fail("legacy_hash_field_refused", "preflight");
+  if (!plan || plan.format !== "engram-cutover-plan-2" || !Array.isArray(plan.projects) || plan.projects.length === 0) fail("plan_invalid", "preflight");
   validateArtifact(plan.old);
   validateArtifact(plan.final);
   plan.home = safePath(plan.home);
@@ -200,7 +203,8 @@ async function releaseLock(journal) {
   await fs.unlink(lock);
 }
 async function validateRecovery(journal) {
-  if (journal.format !== "engram-cutover-journal-1" || !["live", "rehearsal"].includes(journal.scope)) fail("journal_invalid", "recovery");
+  if (journal.format === "engram-cutover-journal-1") fail("journal_version_unsupported", "recovery");
+  if (journal.format !== "engram-cutover-journal-2" || !["live", "rehearsal"].includes(journal.scope)) fail("journal_invalid", "recovery");
   for (const root of [journal.home, journal.install, journal.backup, journal.work, journal.file]) await noLinks(root);
   if (!within(path.join(repository, "target"), journal.work) || samePath(path.join(repository, "target"), journal.work)
       || path.dirname(journal.backup) !== path.join(journal.home, "backups") || !/^eo-[a-f0-9-]+$/u.test(path.basename(journal.backup))
@@ -477,7 +481,7 @@ async function executePlanSteps(input, options) {
   const device = (await fs.stat(home)).dev;
   for (const directory of [work, path.dirname(install), backup]) if ((await fs.stat(directory)).dev !== device) fail("volume_differs", "preflight");
   const journalFile = path.join(backup, "journal.json");
-  const journal = { format: "engram-cutover-journal-1", id: randomUUID(), state: "activating", scope, file: journalFile,
+  const journal = { format: "engram-cutover-journal-2", id: randomUUID(), state: "activating", scope, file: journalFile,
     work, home, install, backup, installedStamp, finalStamp,
     projects: projects.map(({ name, database, old, preparedStamp }) => ({ name, database, old, preparedStamp })), actions: [] };
   for (const project of projects) {

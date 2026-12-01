@@ -1024,10 +1024,9 @@ a second writer, and the only one this mode gives.
   Incremental copies arrive with the portable object tree.
 - A `directory` target's place off the machine is asserted, not verified.
 - Copies are not encrypted by Engram.
-- A manifest's source revision is recovery information, not proof that the
-  build can be reproduced. A `+dirty` revision names its base commit plus
-  changes no commit records, and an `unavailable` one leaves finding the
-  source manual. When the code remote is also the backup target, losing that
+- A manifest's `source_revision` is always `unavailable` on unstamped builds;
+  source identity is carried externally via `source_id`, not compiled into the
+  executable. When the code remote is also the backup target, losing that
   remote loses both.
 - Neither kind backs up the host's own state, such as its sessions and
   mailboxes.

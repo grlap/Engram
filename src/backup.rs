@@ -56,8 +56,8 @@ pub struct CaptureManifest {
     /// optional field must be present, as null when empty.
     #[serde(deserialize_with = "Option::deserialize")]
     pub build_fingerprint: Option<ObjectId>,
-    /// The source revision of that build: a commit id, that id followed by
-    /// `+dirty`, or `unavailable` when the build could not determine it.
+    /// The build's reported source revision (`"unavailable"` on unstamped
+    /// builds; older manifests may retain historical revision strings).
     #[serde(deserialize_with = "Option::deserialize")]
     pub source_revision: Option<String>,
     /// The capturing host's name, as asserted context.

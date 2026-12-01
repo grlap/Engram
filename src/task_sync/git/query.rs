@@ -461,6 +461,9 @@ fn run_command_read_stdout<T: Send + 'static>(
     {
         return Err(stderr_failure(command_name, &stderr).into());
     }
+    if start.elapsed() >= bound {
+        return Err(Failure::Deadline.into());
+    }
     Ok(output)
 }
 
