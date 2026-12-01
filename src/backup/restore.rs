@@ -451,8 +451,8 @@ pub fn archive_abandoned_pending(
             .file_name()
             .unwrap_or_else(|| temporary.path().as_os_str()),
     );
-    if let Err(source) =
-        io::Write::write_all(&mut temporary, &body).and_then(|()| temporary.as_file().sync_all())
+    if let Err(source) = io::Write::write_all(&mut temporary, &body)
+        .and_then(|()| crate::durability::sync_file(temporary.as_file()))
     {
         let path = logical_temporary.clone();
         let left = temporary.close().err().map(|error| (path.clone(), error));

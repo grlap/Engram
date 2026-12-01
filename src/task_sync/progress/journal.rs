@@ -53,7 +53,7 @@ impl Generation {
             .prefix(".complete-")
             .tempfile_in(&self.directory)?;
         temporary.write_all(self.meta.operation.to_string().as_bytes())?;
-        temporary.as_file().sync_all()?;
+        crate::durability::sync_file(temporary.as_file())?;
         temporary
             .persist_noclobber(path)
             .map_err(|error| error.error)?;
@@ -260,7 +260,7 @@ pub(super) fn publish(
         directory::write_documents(&staging.join("candidate"), &documents)?;
         let mut state = fs::File::create(staging.join("state.json"))?;
         state.write_all(&state_bytes)?;
-        state.sync_all()?;
+        crate::durability::sync_file(&state)?;
         drop(state);
         crate::task_sync::publication::publish(&staging, &path)
     })();

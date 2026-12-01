@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fixtureHome } from "./test-temp.mjs";
 import { executePlan, recover } from "./eo-cutover.mjs";
-import { CutoverError, fingerprint, retiredTables, retiredColumns } from "./eo-cutover-values.mjs";
+import { CutoverError, retiredTables, retiredColumns } from "./eo-cutover-values.mjs";
 
 const digest = text => createHash("sha256").update(text).digest("hex");
 const store = (home, project) => path.join(home, "projects", digest(project.id), "engram.db");
@@ -48,10 +48,10 @@ async function fixture(t, count = 2) {
   async function artifact(role) {
     const binary = path.join(root, `${role}.exe`);
     await fs.writeFile(binary, role);
-    return { binary, profile: "release", sha256: await fingerprint(binary), source_revision: digest(role).slice(0, 40), build_fingerprint: digest(`build-${role}`), schema_reference: digest(`schema-${role}`) };
+    return { binary, profile: "release", source_revision: "unavailable", build_fingerprint: digest(`build-${role}`), schema_reference: digest(`schema-${role}`) };
   }
   const old = await artifact("old"); const final = await artifact("final");
-  const plan = { format: "engram-cutover-plan-1", home, install_path: old.binary, installed_sha256: old.sha256, old, final, projects };
+  const plan = { format: "engram-cutover-plan-1", home, install_path: old.binary, old, final, projects };
   const events = []; const calls = [];
   const options = {
     workDirectory: path.join(root, "work"), emit: event => events.push(event), guard: async () => {},
@@ -170,10 +170,10 @@ test("rollback refuses consumer, changed managed content, changed backup and non
     if (fault === "main") await fs.appendFile(database, "new work");
     if (fault === "backup") await fs.appendFile(journal.actions[0].to, "changed backup");
     if (fault === "wal") await fs.writeFile(database + "-wal", "new work");
-    const current = await fingerprint(database);
+    const current = await fs.readFile(database);
     await assert.rejects(recover(result.journal, { rollback: true, emit: f.options.emit,
       guard: async () => { if (fault === "consumer") throw new CutoverError("engram_consumer_running", "quiescence"); } }));
-    assert.equal(await fingerprint(database), current);
+    assert.deepEqual(await fs.readFile(database), current);
     assert.equal(await fs.readFile(result.install, "utf8"), "final");
   }
 });

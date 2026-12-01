@@ -56,7 +56,7 @@ pub(super) fn write(directory: &Directory, documents: &Documents) -> Result<()> 
         };
         let mut file = parent.open_file(Path::new(name), true, true)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        crate::durability::sync_file(&file)?;
     }
     Ok(())
 }

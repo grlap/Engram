@@ -54,21 +54,18 @@ The plan has this shape; bracketed values are placeholders:
   "format": "engram-cutover-plan-1",
   "home": "C:/github/Personal/Engram/target/cutover/copied-home",
   "install_path": "C:/Users/grzeg/.cargo/bin/engram.exe",
-  "installed_sha256": "<installed executable SHA-256>",
   "old": {
     "binary": "C:/github/Personal/Engram/target/cutover/old/engram.exe",
     "profile": "release",
-    "sha256": "<executable SHA-256>",
     "build_fingerprint": "<build fingerprint>",
-    "source_revision": "<full clean commit>",
+    "source_revision": "unavailable",
     "schema_reference": "<schema reference>"
   },
   "final": {
     "binary": "C:/github/Personal/Engram/target/cutover/final/engram.exe",
     "profile": "release",
-    "sha256": "<executable SHA-256>",
     "build_fingerprint": "<build fingerprint>",
-    "source_revision": "<full clean commit>",
+    "source_revision": "unavailable",
     "schema_reference": "<schema reference>"
   },
   "projects": [

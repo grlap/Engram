@@ -221,7 +221,7 @@ impl Directory {
         let mut file = self.dir().open_with(&name, &options)?.into_std();
         let result = (|| {
             file.write_all(bytes)?;
-            file.sync_all()?;
+            crate::durability::sync_file(&file)?;
             drop(file);
             self.dir().rename(&name, self.dir(), slot.name())?;
             // Windows content is flushed above, but directory-entry
@@ -258,7 +258,7 @@ impl Directory {
             // does not make it suitable for fsync.
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
-            self.dir().open_with(".", &options)?.into_std().sync_all()?;
+            crate::durability::sync_file(&self.dir().open_with(".", &options)?.into_std())?;
         }
         Ok(())
     }

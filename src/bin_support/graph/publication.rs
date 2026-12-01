@@ -236,7 +236,8 @@ fn destination_components(path: &Path) -> Result<(PathBuf, Vec<OsString>)> {
 
 trait Publication {
     fn write_stage(&self, file: &mut cap_std::fs::File, bytes: &[u8]) -> io::Result<()> {
-        file.write_all(bytes).and_then(|()| file.sync_all())
+        file.write_all(bytes)
+            .and_then(|()| engram::durability::sync_file(file))
     }
     fn bound(&self) -> Result<()> {
         Ok(())
@@ -254,7 +255,7 @@ trait Publication {
         #[cfg(unix)]
         // open_dir may return O_PATH on Linux, which cannot be fsynced.
         // A normal read descriptor for the retained directory supports fsync.
-        parent.open(".")?.sync_all()?;
+        engram::durability::sync_file(&parent.open(".")?)?;
         #[cfg(not(unix))]
         let _ = parent;
         Ok(())

@@ -1,1 +1,7 @@
 too-many-lines-threshold = 300
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "use crate::durability::sync_file (or engram::durability::sync_file) so ephemeral tests never flush disk caches" },
+    { path = "std::fs::File::sync_data", reason = "use crate::durability::sync_file (or engram::durability::sync_file) so ephemeral tests never flush disk caches" },
+    { path = "cap_std::fs::File::sync_all", reason = "use crate::durability::sync_file (or engram::durability::sync_file) so ephemeral tests never flush disk caches" },
+    { path = "cap_std::fs::File::sync_data", reason = "use crate::durability::sync_file (or engram::durability::sync_file) so ephemeral tests never flush disk caches" },
+]

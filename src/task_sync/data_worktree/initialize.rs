@@ -195,7 +195,7 @@ fn ensure_ignored(code: &Path, admin: &PrivateDirectory) -> Result<()> {
         exclude.write_all(b"\n")?;
     }
     exclude.write_all(b"/.engram-data/\n")?;
-    exclude.sync_all()?;
+    crate::durability::sync_file(&exclude)?;
     ensure!(
         !ignored()?.is_empty(),
         "local data-worktree exclusion did not take effect"

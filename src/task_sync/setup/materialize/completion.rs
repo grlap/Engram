@@ -40,7 +40,7 @@ pub(super) fn publish(
         source.write_all(&remaining[..split])?;
         checkpoint("complete-repair-prefix")?;
         source.write_all(&remaining[split..])?;
-        source.sync_all()?;
+        crate::durability::sync_file(&source)?;
         drop(source);
         ensure!(
             recovery.read(Path::new("source"))?.as_deref() == Some(bytes),
@@ -61,7 +61,7 @@ pub(super) fn publish(
         pending.write_all(&bytes[..split])?;
         checkpoint("complete-pending-prefix")?;
         pending.write_all(&bytes[split..])?;
-        pending.sync_all()?;
+        crate::durability::sync_file(&pending)?;
         drop(pending);
         checkpoint("complete-pending-synced")?;
         private

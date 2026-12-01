@@ -733,10 +733,10 @@ pub fn export_json(database: &Path, out: &Path) -> Result<ExportReport, Migratio
     }
     serde_json::to_writer(&mut writer, &Line::End { rows: total })?;
     writer.write_all(b"\n")?;
-    writer
+    let file = writer
         .into_inner()
-        .map_err(|error| MigrationError::Io(error.into_error()))?
-        .sync_all()?;
+        .map_err(|error| MigrationError::Io(error.into_error()))?;
+    crate::durability::sync_file(&file)?;
     connection.execute_batch("COMMIT;")?;
     let file_bytes = fs::metadata(&staged.path)?.len();
     staged.publish(out)?;
@@ -808,7 +808,8 @@ pub fn import_json(file: &Path, out: &Path) -> Result<ImportReport, MigrationErr
     let mut connection = super::open_sqlite_file(&staged.path, rusqlite::OpenFlags::default())?;
     // Its write and checkpoint wait a minute for a lock, as every store wait does.
     connection.busy_timeout(crate::operation_time::MINIMUM)?;
-    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    connection.execute_batch(crate::durability::sqlite_synchronous_full())?;
     let transaction = connection.transaction()?;
     // Rows arrive table by table; references are checked once, at commit.
     transaction.execute_batch("PRAGMA defer_foreign_keys = ON;")?;

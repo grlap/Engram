@@ -335,24 +335,9 @@ impl DataWorktree {
             true,
             budget,
         )?;
-        let drivers = String::from_utf8(configured)?
-            .lines()
-            .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
-            .map(|(driver, _)| driver.to_owned())
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut overrides = Vec::new();
-        for driver in &drivers {
-            for (key, value) in [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ] {
-                overrides.push("-c".to_owned());
-                overrides.push(format!("filter.{driver}.{key}={value}"));
-            }
-        }
-        Ok(overrides)
+        Ok(filter_overrides_from_names(
+            String::from_utf8(configured)?.lines(),
+        ))
     }
 
     /// Recheck the bound branch and commit immediately before an effect.
@@ -362,6 +347,35 @@ impl DataWorktree {
 
     fn check_head_within(&self, budget: Budget) -> Result<()> {
         PrivateDirectory::open(&self.checkout)?;
+        if self.head.is_some() {
+            match query_within(
+                &self.checkout,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-dir",
+                    "HEAD^{commit}",
+                    "--symbolic-full-name",
+                    "HEAD",
+                ],
+                false,
+                budget,
+            ) {
+                Ok(bytes) => {
+                    if let Some((git_dir_raw, commit, branch)) = parse_head_check_lines(&bytes) {
+                        let path = self.checkout.join(git_dir_raw);
+                        PrivateDirectory::open(&path)?;
+                        ensure!(
+                            std::fs::canonicalize(path)? == self.git_directory,
+                            "data worktree administration changed since observation"
+                        );
+                        return self.require_expected_tip(branch, Some(commit));
+                    }
+                }
+                Err(error) if is_nonzero_git_query(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
         ensure!(
             git_path_within(&self.checkout, "--git-dir", budget)? == self.git_directory,
             "data worktree administration changed since observation"
@@ -476,7 +490,6 @@ impl DataWorktree {
         // Every query below spends the same operation budget.
         let query =
             |root: &Path, args: &[&str], missing: bool| query_within(root, args, missing, budget);
-        let git_path = |root: &Path, flag: &str| git_path_within(root, flag, budget);
         PrivateDirectory::open(code_checkout)?;
         PrivateDirectory::open(checkout)?;
         let code_checkout = std::fs::canonicalize(code_checkout)?;
@@ -489,29 +502,63 @@ impl DataWorktree {
             checkout == code_checkout.join(DIRECTORY_NAME),
             "data worktree must use the fixed .engram-data directory in the main checkout"
         );
+        let ([code_top, common_directory, code_git_dir], preobserved_code_head) =
+            git_code_paths_and_head_within(&code_checkout, budget)?;
+        let ([data_top, git_directory, data_common_dir], preobserved_data_tip) =
+            git_data_paths_and_tip_within(&checkout, budget)?;
         ensure!(
-            git_path(&code_checkout, "--show-toplevel")? == code_checkout
-                && git_path(&checkout, "--show-toplevel")? == checkout,
+            code_top == code_checkout && data_top == checkout,
             "select exact code and data worktree roots"
         );
-        let common_directory = git_path(&code_checkout, "--git-common-dir")?;
         ensure!(
-            git_path(&code_checkout, "--git-dir")? == common_directory,
+            code_git_dir == common_directory,
             "select the main code checkout, not a linked code worktree"
         );
-        check_code_path_untracked_within(&code_checkout, budget)?;
-        let git_directory = git_path(&checkout, "--git-dir")?;
+        let code_head = check_code_path_untracked_with_head_within(
+            &code_checkout,
+            preobserved_code_head,
+            budget,
+        )?;
+        // Read sparseCheckout and filter.* in a single git config query.
+        let config_bytes = query(
+            &checkout,
+            &[
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^(core\.sparsecheckout|filter\.)",
+            ],
+            true,
+        )?;
+        let mut has_sparse_config = false;
+        let mut filter_names = Vec::new();
+        for entry in config_bytes
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let key = match entry.iter().position(|byte| *byte == b'\n') {
+                Some(position) => std::str::from_utf8(&entry[..position])?,
+                None => std::str::from_utf8(entry)?,
+            };
+            if key.eq_ignore_ascii_case("core.sparsecheckout") {
+                has_sparse_config = true;
+            } else if key.starts_with("filter.") {
+                filter_names.push(key);
+            }
+        }
+        if has_sparse_config {
+            ensure!(
+                query(
+                    &checkout,
+                    &["config", "--bool", "--get", "core.sparseCheckout"],
+                    true
+                )? != b"true\n",
+                "data worktree must be complete; sparse checkout is not supported"
+            );
+        }
+        let filter_overrides = filter_overrides_from_names(filter_names.into_iter());
         ensure!(
-            query(
-                &checkout,
-                &["config", "--bool", "--get", "core.sparseCheckout"],
-                true
-            )? != b"true\n",
-            "data worktree must be complete; sparse checkout is not supported"
-        );
-        ensure!(
-            git_path(&checkout, "--git-common-dir")? == common_directory
-                && git_directory != common_directory,
+            data_common_dir == common_directory && git_directory != common_directory,
             "data worktree must have its own administration in the code repository"
         );
         ensure!(
@@ -519,7 +566,39 @@ impl DataWorktree {
             "select an ordinary data branch name"
         );
         let reference = format!("refs/heads/{branch}");
-        query(&checkout, &["check-ref-format", &reference], false)?;
+        if !is_simple_valid_branch(branch) {
+            query(&checkout, &["check-ref-format", &reference], false)?;
+        }
+        if let Some((ref observed_head, ref observed_branch)) = preobserved_data_tip {
+            ensure!(
+                observed_branch == &reference,
+                "selected branch changed; data worktree is not attached to the selected data branch"
+            );
+            ensure!(
+                !query(
+                    &code_checkout,
+                    &["check-ignore", "--no-index", "--", DIRECTORY_NAME],
+                    true
+                )?
+                .is_empty(),
+                "data worktree must be ignored by the code checkout"
+            );
+            let observed = Self {
+                code_checkout,
+                checkout,
+                git_directory,
+                common_directory,
+                reference,
+                head: Some(observed_head.clone()),
+            };
+            observed.check_orphan_with_code_head_within(
+                observed_head,
+                code_head.as_deref(),
+                budget,
+            )?;
+            observed.check_data_paths_with_overrides_within(&filter_overrides, budget)?;
+            return Ok(observed);
+        }
         ensure!(
             query(&checkout, &["symbolic-ref", "--quiet", "HEAD"], false)?
                 == format!("{reference}\n").as_bytes(),
@@ -556,9 +635,9 @@ impl DataWorktree {
         // HEAD's tree is not listed here: every commit this host makes or
         // takes in has its root tree checked when it is admitted.
         if let Some(head) = &observed.head {
-            observed.check_orphan_within(head, budget)?;
+            observed.check_orphan_with_code_head_within(head, code_head.as_deref(), budget)?;
         }
-        observed.check_data_paths_within(budget)?;
+        observed.check_data_paths_with_overrides_within(&filter_overrides, budget)?;
         Ok(observed)
     }
 
@@ -581,17 +660,32 @@ impl DataWorktree {
     }
 
     fn check_orphan_within(&self, commit: &str, budget: Budget) -> Result<()> {
+        self.check_orphan_with_code_head_within(commit, None, budget)
+    }
+
+    fn check_orphan_with_code_head_within(
+        &self,
+        commit: &str,
+        observed_code_head: Option<&str>,
+        budget: Budget,
+    ) -> Result<()> {
         super::ledger::oid(commit)?;
-        let code_head = oid_line(&query_within(
-            &self.code_checkout,
-            &["rev-parse", "--verify", "HEAD"],
-            false,
-            budget,
-        )?)?;
+        let owned_code_head;
+        let code_head = if let Some(head) = observed_code_head {
+            head
+        } else {
+            owned_code_head = oid_line(&query_within(
+                &self.code_checkout,
+                &["rev-parse", "--verify", "HEAD"],
+                false,
+                budget,
+            )?)?;
+            &owned_code_head
+        };
         ensure!(
             query_within(
                 &self.checkout,
-                &["merge-base", commit, &code_head],
+                &["merge-base", commit, code_head],
                 true,
                 budget
             )?
@@ -657,6 +751,14 @@ impl DataWorktree {
     fn check_data_paths_within(&self, budget: Budget) -> Result<()> {
         // Comparing worktree bytes must not run a configured clean filter.
         let overrides = self.filter_overrides_within(budget)?;
+        self.check_data_paths_with_overrides_within(&overrides, budget)
+    }
+
+    fn check_data_paths_with_overrides_within(
+        &self,
+        overrides: &[String],
+        budget: Budget,
+    ) -> Result<()> {
         let mut args = overrides.iter().map(String::as_str).collect::<Vec<_>>();
         args.extend([
             "status",
@@ -692,10 +794,19 @@ impl DataWorktree {
 }
 
 pub(super) fn check_code_path_untracked(code: &Path) -> Result<()> {
-    check_code_path_untracked_within(code, Budget::PerQuery)
+    let _ = check_code_path_untracked_within(code, Budget::PerQuery)?;
+    Ok(())
 }
 
-fn check_code_path_untracked_within(code: &Path, budget: Budget) -> Result<()> {
+fn check_code_path_untracked_within(code: &Path, budget: Budget) -> Result<Option<String>> {
+    check_code_path_untracked_with_head_within(code, None, budget)
+}
+
+fn check_code_path_untracked_with_head_within(
+    code: &Path,
+    preobserved_head: Option<String>,
+    budget: Budget,
+) -> Result<Option<String>> {
     ensure!(
         query_within(
             code,
@@ -706,14 +817,22 @@ fn check_code_path_untracked_within(code: &Path, budget: Budget) -> Result<()> {
         .is_empty(),
         "code index tracks the reserved .engram-data path; preserve it and resolve before exchange"
     );
-    let head = query_within(
-        code,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        true,
-        budget,
-    )?;
-    if !head.is_empty() {
-        let head = oid_line(&head)?;
+    let head = if let Some(head) = preobserved_head {
+        Some(head)
+    } else {
+        let raw = query_within(
+            code,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            true,
+            budget,
+        )?;
+        if raw.is_empty() {
+            None
+        } else {
+            Some(oid_line(&raw)?)
+        }
+    };
+    if let Some(head) = head {
         ensure!(
             query_within(
                 code,
@@ -724,8 +843,9 @@ fn check_code_path_untracked_within(code: &Path, budget: Budget) -> Result<()> {
             .is_empty(),
             "code HEAD tracks the reserved .engram-data path; preserve it and resolve before exchange"
         );
+        return Ok(Some(head));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn check_paths(bytes: &[u8]) -> Result<()> {
@@ -761,27 +881,216 @@ fn query_within(root: &Path, args: &[&str], missing: bool, budget: Budget) -> Re
     }
 }
 
+fn filter_overrides_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let drivers = names
+        .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+        .map(|(driver, _)| driver.to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut overrides = Vec::new();
+    for driver in &drivers {
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            overrides.push("-c".to_owned());
+            overrides.push(format!("filter.{driver}.{key}={value}"));
+        }
+    }
+    overrides
+}
+
+/// Fast path for strictly ordinary ASCII Git branch names guaranteed valid by
+/// `git-check-ref-format(1)`. Any unusual spelling falls back to Git itself.
+fn is_simple_valid_branch(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("//")
+    {
+        return false;
+    }
+    branch.split('/').all(|component| {
+        !component.is_empty()
+            && !component.starts_with('.')
+            && !std::path::Path::new(component)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    })
+}
+
 fn git_path(root: &Path, flag: &str) -> Result<PathBuf> {
     git_path_within(root, flag, Budget::PerQuery)
 }
 
 fn git_path_within(root: &Path, flag: &str, budget: Budget) -> Result<PathBuf> {
-    let bytes = query_within(
+    let [path] = git_paths_within(root, [flag], budget)?;
+    Ok(path)
+}
+
+fn parse_head_check_lines(bytes: &[u8]) -> Option<(&str, &str, &str)> {
+    let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    if text.contains(['\r', '\0']) {
+        return None;
+    }
+    let mut lines = text.split('\n');
+    let git_dir = lines.next()?;
+    let commit = lines.next()?;
+    let branch = lines.next()?;
+    if lines.next().is_some()
+        || git_dir.is_empty()
+        || super::ledger::oid(commit).is_err()
+        || !branch.starts_with("refs/heads/")
+    {
+        return None;
+    }
+    Some((git_dir, commit, branch))
+}
+
+fn resolve_private_paths<const N: usize>(root: &Path, lines: [&str; N]) -> Result<[PathBuf; N]> {
+    let mut resolved = Vec::with_capacity(N);
+    for line in lines {
+        let path = root.join(line);
+        PrivateDirectory::open(&path)?;
+        resolved.push(std::fs::canonicalize(path)?);
+    }
+    resolved
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("ambiguous Git administration path"))
+}
+
+fn is_nonzero_git_query(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<git::QueryFailure>(),
+            Some(git::QueryFailure::Nonzero { .. })
+        )
+    })
+}
+
+fn git_code_paths_and_head_within(
+    root: &Path,
+    budget: Budget,
+) -> Result<([PathBuf; 3], Option<String>)> {
+    match query_within(
         root,
-        &["rev-parse", "--path-format=absolute", flag],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--git-dir",
+            "HEAD^{commit}",
+        ],
         false,
         budget,
+    ) {
+        Ok(bytes) => {
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(text) = text.strip_suffix('\n')
+                && !text.contains(['\r', '\0'])
+            {
+                let lines: Vec<&str> = text.split('\n').collect();
+                if let [top, common, git_dir, head] = lines.as_slice()
+                    && super::ledger::oid(head).is_ok()
+                {
+                    return Ok((
+                        resolve_private_paths(root, [*top, *common, *git_dir])?,
+                        Some((*head).to_owned()),
+                    ));
+                }
+            }
+        }
+        Err(error) if is_nonzero_git_query(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let paths = git_paths_within(
+        root,
+        ["--show-toplevel", "--git-common-dir", "--git-dir"],
+        budget,
     )?;
-    let path = std::str::from_utf8(&bytes)?
+    Ok((paths, None))
+}
+
+type DataPathsAndTip = ([PathBuf; 3], Option<(String, String)>);
+
+fn git_data_paths_and_tip_within(root: &Path, budget: Budget) -> Result<DataPathsAndTip> {
+    match query_within(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "HEAD^{commit}",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+        false,
+        budget,
+    ) {
+        Ok(bytes) => {
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(text) = text.strip_suffix('\n')
+                && !text.contains(['\r', '\0'])
+            {
+                let lines: Vec<&str> = text.split('\n').collect();
+                if let [top, git_dir, common, head, branch] = lines.as_slice()
+                    && super::ledger::oid(head).is_ok()
+                    && branch.starts_with("refs/heads/")
+                {
+                    return Ok((
+                        resolve_private_paths(root, [*top, *git_dir, *common])?,
+                        Some(((*head).to_owned(), (*branch).to_owned())),
+                    ));
+                }
+            }
+        }
+        Err(error) if is_nonzero_git_query(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let paths = git_paths_within(
+        root,
+        ["--show-toplevel", "--git-dir", "--git-common-dir"],
+        budget,
+    )?;
+    Ok((paths, None))
+}
+
+fn git_paths_within<const N: usize>(
+    root: &Path,
+    flags: [&str; N],
+    budget: Budget,
+) -> Result<[PathBuf; N]> {
+    let mut args = Vec::with_capacity(2 + N);
+    args.extend(["rev-parse", "--path-format=absolute"]);
+    args.extend(flags);
+    let bytes = query_within(root, &args, false, budget)?;
+    let text = std::str::from_utf8(&bytes)?
         .strip_suffix('\n')
         .context("unterminated Git administration path")?;
     ensure!(
-        !path.contains(['\r', '\n', '\0']),
+        !text.contains(['\r', '\0']),
         "ambiguous Git administration path"
     );
-    let path = root.join(path);
-    PrivateDirectory::open(&path)?;
-    Ok(std::fs::canonicalize(path)?)
+    let lines: Vec<&str> = text.split('\n').collect();
+    ensure!(lines.len() == N, "ambiguous Git administration path");
+    let mut resolved = Vec::with_capacity(N);
+    for line in lines {
+        let path = root.join(line);
+        PrivateDirectory::open(&path)?;
+        resolved.push(std::fs::canonicalize(path)?);
+    }
+    resolved
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("ambiguous Git administration path"))
 }
 
 fn oid_line(bytes: &[u8]) -> Result<String> {

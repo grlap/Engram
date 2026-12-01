@@ -83,5 +83,9 @@ pub(crate) fn with_writer_admission_test_policy<T>(
             window_now: budget.map(|_| Instant::now()),
         })
     }));
-    act()
+    if let Some(budget) = budget {
+        crate::operation_time::with_test_lock_wait(budget, act)
+    } else {
+        act()
+    }
 }

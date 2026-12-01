@@ -513,7 +513,7 @@ fn replace(administration: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let result = (|| {
         let mut file = fs::File::create_new(&temporary)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        crate::durability::sync_file(&file)?;
         drop(file);
         fs::rename(&temporary, target).context("publish one task folder file")
     })();
@@ -542,7 +542,7 @@ fn sync_parent(target: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> Result<()> {
-    fs::File::open(directory)?.sync_all()?;
+    crate::durability::sync_file(&fs::File::open(directory)?)?;
     Ok(())
 }
 

@@ -12,6 +12,7 @@ mod committed_input;
 pub mod control;
 pub mod diagnostics;
 pub mod domain;
+pub mod durability;
 pub mod graph_snapshot;
 pub mod host;
 pub mod mcp;

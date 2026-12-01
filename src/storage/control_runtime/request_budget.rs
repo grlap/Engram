@@ -52,7 +52,10 @@ impl ControlRequestBudget {
             budget.allowance.now
         });
         Self {
-            allowance: Allowance::with_clock(CONTROL_REQUEST_ALLOWANCE, now),
+            allowance: Allowance::with_clock(
+                crate::operation_time::test_aware_lock_wait().min(CONTROL_REQUEST_ALLOWANCE),
+                now,
+            ),
         }
     }
 

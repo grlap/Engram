@@ -19,7 +19,7 @@ pub(super) fn prepare(
     pending.write_all(&bytes[..split])?;
     checkpoint(&format!("replace-plan-prefix-{index}"))?;
     pending.write_all(&bytes[split..])?;
-    pending.sync_all()?;
+    crate::durability::sync_file(&pending)?;
     drop(pending);
     checkpoint(&format!("replace-plan-synced-{index}"))?;
     attempt

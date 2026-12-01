@@ -146,7 +146,7 @@ impl Ring {
             return Err(error);
         }
         if durable {
-            file.sync_all()?;
+            crate::durability::sync_file(&file)?;
         }
         drop(file);
         lock.release()

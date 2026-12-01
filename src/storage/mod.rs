@@ -2093,7 +2093,7 @@ fn publish_without_replacing(staged: &Path, target: &Path) -> Result<(), StoreEr
     let written = (|| -> std::io::Result<()> {
         let mut input = std::fs::File::open(staged)?;
         std::io::copy(&mut input, &mut out)?;
-        out.sync_all()
+        crate::durability::sync_file(&out)
     })();
     drop(out);
     if let Err(error) = written {

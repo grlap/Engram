@@ -62,12 +62,6 @@ function blob(value) {
   return parse(text);
 }
 
-export async function fingerprint(file) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
-}
-
 export async function inventory(file) {
   const rows = new Map();
   const formerPlanning = new Map();

@@ -71,7 +71,7 @@ pub(super) fn initialize(
     let before = private.create_child(Path::new("before"))?;
     let completion_recovery = private.create_child(Path::new("completion-recovery"))?;
     let completion_source = completion_recovery.open_file(Path::new("source"), true, true)?;
-    completion_source.sync_all()?;
+    crate::durability::sync_file(&completion_source)?;
     drop(completion_source);
     let shared = existing_engram
         .then(|| root.child(Path::new(".engram")))
@@ -88,7 +88,7 @@ pub(super) fn initialize(
         );
         let mut file = after.open_file(Path::new(&edit.path), true, true)?;
         file.write_all(&edit.after)?;
-        file.sync_all()?;
+        crate::durability::sync_file(&file)?;
         after.dir().hard_link(&edit.path, stage.dir(), &edit.path)?;
         if edit.before.is_some() {
             shared
@@ -290,7 +290,7 @@ fn publish_bytes(
             pending.write_all(&bytes[..split])?;
             checkpoint("journal-pending-prefix")?;
             pending.write_all(&bytes[split..])?;
-            pending.sync_all()?;
+            crate::durability::sync_file(&pending)?;
             checkpoint("journal-pending-synced")?;
         }
         Ok(_) => ensure!(

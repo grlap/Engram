@@ -3,14 +3,11 @@
 //! the storage schema reference and must never re-enter its own once-only latch.
 
 use std::{
-    fs::File,
-    io,
     sync::{Condvar, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::{CanonicalObject, ObjectId, StoreError};
 
@@ -18,15 +15,11 @@ use crate::{CanonicalObject, ObjectId, StoreError};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BuildComponents {
     pub package_version: String,
-    pub executable_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub executable: Option<&'static str>,
     pub schema_reference: Option<ObjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<&'static str>,
-    /// The commit the executable was built from, `+dirty` when tracked files
-    /// differed from it, or `unavailable`. Recovery information, not proof
-    /// that the revision rebuilds to the same executable.
+    /// Always `"unavailable"`: executables are never stamped at build time,
+    /// and source identity is carried externally via `source_id`.
     pub source_revision: String,
 }
 
@@ -48,18 +41,18 @@ pub fn fingerprint(build: &BuildComponents) -> Result<ObjectId, StoreError> {
 /// The process's identity, latched once.
 static IDENTITY: Latch<BuildIdentity> = Latch::new();
 
-/// Latches executable bytes and the in-memory schema reference once per process.
-/// Long-lived MCP hosts call at startup before an install can replace their
-/// executable; short-lived CLI words call only when emitting diagnostics.
-/// Diagnostic unavailability must never refuse a word.
+/// Latches the in-memory schema reference and build components once per process.
+/// Executables are never stamped at build time or read/hashed on disk.
+/// Long-lived MCP hosts call at startup; short-lived CLI words call only when
+/// emitting diagnostics. Diagnostic unavailability must never refuse a word.
 #[must_use]
 pub fn current() -> &'static BuildIdentity {
     IDENTITY.get_or_init(identify)
 }
 
 /// [`current`], but waiting for its first latch only until `deadline`, which
-/// `None` leaves unbounded. The first latch hashes the running executable, so
-/// it runs on a thread of its own and goes on after a wait gives up; a later
+/// `None` leaves unbounded. The first latch computes the in-memory schema
+/// reference on a thread of its own and goes on after a wait gives up; a later
 /// call finds it latched. `None` means the identity was not read in time: the
 /// deadline passed first, no thread could be started to read it, or the
 /// reading this call started panicked. A bounded call never reads in its
@@ -74,12 +67,9 @@ pub fn current_by(deadline: Option<Instant>) -> Option<&'static BuildIdentity> {
 }
 
 fn identify() -> BuildIdentity {
-    let executable_sha256 = executable_digest().ok();
     let schema_reference = crate::storage::running_schema_reference().ok();
     let build = BuildComponents {
         package_version: env!("CARGO_PKG_VERSION").into(),
-        executable: executable_sha256.is_none().then_some("unavailable"),
-        executable_sha256,
         schema: schema_reference.is_none().then_some("unavailable"),
         schema_reference,
         source_revision: source_revision().into(),
@@ -232,11 +222,12 @@ impl<T: Send + Sync + 'static> Latch<T> {
     }
 }
 
-/// The source revision recorded when this executable was built: a commit id,
-/// that id followed by `+dirty`, or `unavailable`.
+/// Executables are never stamped at build time, so the compiled-in source
+/// revision is always `"unavailable"`. Source identity is carried externally
+/// via `source_id`.
 #[must_use]
 pub const fn source_revision() -> &'static str {
-    env!("ENGRAM_SOURCE_REVISION")
+    "unavailable"
 }
 
 /// A source revision shortened for display, keeping its `+dirty` marker.
@@ -251,15 +242,6 @@ pub fn short_revision(revision: &str) -> String {
     }
 }
 
-fn executable_digest() -> io::Result<String> {
-    // Hashing a large or cold executable can pass ten seconds.
-    let _warning = crate::operation_time::Warning::start("build identity read");
-    let mut executable = File::open(std::env::current_exe()?)?;
-    let mut digest = Sha256::new();
-    io::copy(&mut executable, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 /// Package version plus compact process and schema diagnostics for clap.
 #[must_use]
 pub fn version() -> &'static str {
@@ -267,10 +249,9 @@ pub fn version() -> &'static str {
     VERSION.get_or_init(|| {
         let identity = current();
         format!(
-            "{} build {} (exe {}, schema {}, rev {})",
+            "{} build {} (schema {}, rev {})",
             identity.build.package_version,
             short_hash(identity.build_fingerprint.as_ref().map(ObjectId::as_str)),
-            short_hash(identity.build.executable_sha256.as_deref()),
             short_hash(
                 identity
                     .build
@@ -296,7 +277,6 @@ mod tests {
     fn fingerprint_binds_the_visible_runtime_derived_components() {
         let identity = current();
         let build = &identity.build;
-        assert_eq!(build.executable_sha256, Some(executable_digest().unwrap()));
         assert_eq!(
             build.schema_reference,
             Some(crate::storage::running_schema_reference().unwrap())
@@ -307,15 +287,11 @@ mod tests {
             fingerprint(build).unwrap(),
             fingerprint(&build.clone()).unwrap()
         );
-        for component in 0..4 {
+        for component in 0..3 {
             let mut changed = build.clone();
             match component {
                 0 => changed.package_version.push_str("-different"),
-                1 => {
-                    changed.executable_sha256 =
-                        Some(format!("{:x}", Sha256::digest(b"different executable")));
-                }
-                2 => changed.source_revision.push_str("+different"),
+                1 => changed.source_revision.push_str("+different"),
                 _ => {
                     changed.schema_reference = Some(
                         CanonicalObject::freeze(&"different schema")
@@ -465,15 +441,13 @@ mod tests {
     fn unavailable_components_are_explicit_and_still_comparable() {
         let build = BuildComponents {
             package_version: env!("CARGO_PKG_VERSION").into(),
-            executable_sha256: None,
-            executable: Some("unavailable"),
             schema_reference: None,
             schema: Some("unavailable"),
             source_revision: "unavailable".into(),
         };
         let value = serde_json::to_value(&build).unwrap();
-        assert!(value["executable_sha256"].is_null());
-        assert_eq!(value["executable"], "unavailable");
+        assert!(value["schema_reference"].is_null());
+        assert_eq!(value["schema"], "unavailable");
         assert_eq!(
             fingerprint(&build).unwrap(),
             *CanonicalObject::freeze(&value).unwrap().key()

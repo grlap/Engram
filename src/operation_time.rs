@@ -13,6 +13,52 @@ pub const MINIMUM: Duration = Duration::from_secs(60);
 /// Warn once while the operation is still running; never cancel it here.
 pub const WARN_AFTER: Duration = Duration::from_secs(10);
 
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    static TEST_LOCK_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `operation` on this thread with a short busy/lock wait in test or debug
+/// builds. In release builds this is a no-op pass-through that keeps [`MINIMUM`].
+pub fn with_test_lock_wait<T>(wait: Duration, operation: impl FnOnce() -> T) -> T {
+    #[cfg(any(test, debug_assertions))]
+    {
+        struct Restore(Option<Duration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_LOCK_WAIT.with(|slot| slot.set(self.0));
+            }
+        }
+        let _restore = Restore(TEST_LOCK_WAIT.with(|slot| slot.replace(Some(wait))));
+        operation()
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        let _ = wait;
+        operation()
+    }
+}
+
+/// Effective busy/lock wait timeout: always [`MINIMUM`] in release builds, and
+/// in test or debug builds unless a test explicitly supplies a thread-local
+/// override or `ENGRAM_TEST_LOCK_WAIT_MS`.
+#[must_use]
+pub fn test_aware_lock_wait() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Some(wait) = TEST_LOCK_WAIT.with(std::cell::Cell::get) {
+            return wait;
+        }
+        if let Ok(raw) = std::env::var("ENGRAM_TEST_LOCK_WAIT_MS")
+            && let Ok(ms) = raw.parse::<u64>()
+            && (1..=60_000).contains(&ms)
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    MINIMUM
+}
+
 static STDERR_WARNINGS: AtomicBool = AtomicBool::new(true);
 
 /// Configure warning output before this process starts its operations.

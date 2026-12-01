@@ -5,7 +5,7 @@ import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { CutoverError, fingerprint as hashFile, inventory, verifyPreservation } from "./eo-cutover-values.mjs";
+import { CutoverError, inventory, verifyPreservation } from "./eo-cutover-values.mjs";
 import { asOneOperation, endWithinWarningBound, warningSink, warnWhileRunning } from "./operation-warning.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -65,11 +65,13 @@ async function child(command, args) {
 async function waited(operation, run) {
   return asOneOperation(operation, run);
 }
-// Hashing a whole store or binary file is one operation on its own; inside a
-// store copy or fingerprint it is covered by that operation.
-async function fingerprint(file) {
-  return waited("cutover file fingerprint", () => hashFile(file));
+// Metadata stamp (size + mtimeNs) for rename/quiescence checks without hashing files on disk.
+async function fileStamp(file) {
+  const stat = await fs.stat(file, { bigint: true });
+  if (!stat.isFile()) fail("store_packet_not_file", "preflight");
+  return `${stat.size}:${stat.mtimeNs}`;
 }
+const validStamp = value => typeof value === "string" && /^[0-9]+:-?[0-9]+$/u.test(value);
 async function host(action, target) {
   if (process.platform !== "win32") fail("windows_required", "preflight");
   const result = await waited(`cutover host ${action}`, () => child("pwsh", ["-NoProfile", "-NonInteractive", "-File", helper, "-Action", action, "-Target", target, "-EnginePid", String(process.pid)]));
@@ -93,7 +95,6 @@ async function cli(binary, args, stage, project, invoke) {
 }
 function identity(expected, actual) {
   return actual?.build_fingerprint === expected.build_fingerprint
-    && actual.build?.executable_sha256 === expected.sha256
     && actual.build?.source_revision === expected.source_revision
     && actual.build?.schema_reference === expected.schema_reference;
 }
@@ -101,8 +102,9 @@ function selectedStore(actual, project, database) {
   return actual?.project_id === project.id && typeof actual.database === "string" && samePath(path.resolve(actual.database), database);
 }
 function validateArtifact(artifact) {
-  if (!artifact || artifact.profile !== "release" || !/^[a-f0-9]{40}$/u.test(artifact.source_revision)
-      || ![artifact.sha256, artifact.build_fingerprint, artifact.schema_reference].every(value => /^[a-f0-9]{64}$/u.test(value))) fail("artifact_identity_required", "preflight");
+  if (!artifact || artifact.profile !== "release"
+      || !(artifact.source_revision === "unavailable" || /^[a-f0-9]{40}$/u.test(artifact.source_revision))
+      || ![artifact.build_fingerprint, artifact.schema_reference].every(value => /^[a-f0-9]{64}$/u.test(value))) fail("artifact_identity_required", "preflight");
   artifact.binary = safePath(artifact.binary);
 }
 function validatePlan(input) {
@@ -112,7 +114,6 @@ function validatePlan(input) {
   validateArtifact(plan.final);
   plan.home = safePath(plan.home);
   plan.install_path = safePath(plan.install_path);
-  if (!/^[a-f0-9]{64}$/u.test(plan.installed_sha256)) fail("installed_identity_required", "preflight");
   const names = new Set();
   const ids = new Set();
   for (const project of plan.projects) {
@@ -128,17 +129,17 @@ function storePath(home, project) {
   const directory = createHash("sha256").update(project.id).digest("hex");
   return path.join(home, "projects", directory, "engram.db");
 }
-// Hashing every file of a store is one operation.
+// Capturing file metadata of a store is one operation (never hashes files on disk).
 async function snapshot(database) {
-  return waited("cutover store fingerprint", async () => {
+  return waited("cutover store snapshot", async () => {
     const result = {};
     for (const suffix of suffixes) {
       const file = database + suffix;
       await noLinks(file);
       if (await exists(file)) {
-        const stat = await fs.stat(file);
+        const stat = await fs.stat(file, { bigint: true });
         if (!stat.isFile()) fail("store_packet_not_file", "preflight");
-        result[suffix] = { bytes: stat.size, fingerprint: await fingerprint(file) };
+        result[suffix] = { bytes: Number(stat.size), stamp: `${stat.size}:${stat.mtimeNs}` };
       }
     }
     if (!result[""]) fail("store_missing", "preflight");
@@ -148,13 +149,16 @@ async function snapshot(database) {
 async function sameSnapshot(database, expected) {
   return JSON.stringify(await snapshot(database)) === JSON.stringify(expected);
 }
-// Copying a store's files and hashing both sides is one operation, named once
-// if a large store keeps it past ten seconds.
+// Copying a store's files and verifying source quiescence + copied sizes is one operation.
 async function copyPacket(from, to, expected) {
   return waited("cutover store copy", async () => {
     await fs.mkdir(path.dirname(to), { recursive: true, mode: 0o700 });
     for (const suffix of Object.keys(expected)) await fs.copyFile(from + suffix, to + suffix, fs.constants.COPYFILE_EXCL);
-    if (!await sameSnapshot(from, expected) || !await sameSnapshot(to, expected)) fail("source_changed_during_capture", "capture");
+    if (!await sameSnapshot(from, expected)) fail("source_changed_during_capture", "capture");
+    const copied = await snapshot(to);
+    for (const [suffix, info] of Object.entries(expected)) {
+      if (copied[suffix]?.bytes !== info.bytes) fail("source_changed_during_capture", "capture");
+    }
   });
 }
 async function census(home, projects) {
@@ -180,7 +184,7 @@ async function move(action, journal, file, hooks) {
   if (action.from.startsWith(path.join(journal.work, "n") + path.sep)) {
     for (const suffix of suffixes) if (await exists(action.to + suffix)) fail("live_packet_reappeared", "activate", action.project);
   }
-  if (await exists(action.to) || !await exists(action.from) || await fingerprint(action.from) !== action.fingerprint) fail("rename_input_changed", "activate");
+  if (await exists(action.to) || !await exists(action.from) || await fileStamp(action.from) !== action.stamp) fail("rename_input_changed", "activate");
   await fs.mkdir(path.dirname(action.to), { recursive: true, mode: 0o700 });
   await fs.rename(action.from, action.to);
   await hooks.afterMove?.(action);
@@ -210,35 +214,35 @@ async function validateRecovery(journal) {
     || !["activating", "rolling_back", "rollback_failed", "rolled_back", "complete"].includes(journal.state)) fail("journal_invalid", "recovery");
   const expected = [];
   const names = new Set();
-  const hash = value => /^[a-f0-9]{64}$/u.test(value);
   for (const project of journal.projects) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(project.name) || names.has(project.name.toLowerCase())
       || path.dirname(path.dirname(project.database)) !== path.join(journal.home, "projects")
       || !/^[a-f0-9]{64}$/u.test(path.basename(path.dirname(project.database))) || path.basename(project.database) !== "engram.db"
-      || !hash(project.preparedFingerprint) || !project.old?.[""] || Object.keys(project.old).some(key => !suffixes.includes(key))) fail("journal_project_invalid", "recovery");
+      || !validStamp(project.preparedStamp) || !project.old?.[""] || Object.keys(project.old).some(key => !suffixes.includes(key))) fail("journal_project_invalid", "recovery");
     names.add(project.name.toLowerCase());
     for (const [suffix, info] of Object.entries(project.old)) {
-      if (!hash(info.fingerprint) || !Number.isSafeInteger(info.bytes) || info.bytes < 0) fail("journal_project_invalid", "recovery");
-      expected.push([project.database + suffix, path.join(journal.backup, "stores", project.name, `engram.db${suffix}`), info.fingerprint]);
+      if (!validStamp(info.stamp) || !Number.isSafeInteger(info.bytes) || info.bytes < 0) fail("journal_project_invalid", "recovery");
+      expected.push([project.database + suffix, path.join(journal.backup, "stores", project.name, `engram.db${suffix}`), info.stamp]);
     }
     const directory = path.basename(path.dirname(project.database));
-    expected.push([path.join(journal.work, "n", "projects", directory, "engram.db"), project.database, project.preparedFingerprint]);
+    expected.push([path.join(journal.work, "n", "projects", directory, "engram.db"), project.database, project.preparedStamp]);
   }
-  expected.push([journal.install, path.join(journal.backup, "binary", "engram.exe"), journal.installedFingerprint]);
-  expected.push([path.join(journal.work, "final", "engram.exe"), journal.install, journal.finalFingerprint]);
+  if (!validStamp(journal.installedStamp) || !validStamp(journal.finalStamp)) fail("journal_action_invalid", "recovery");
+  expected.push([journal.install, path.join(journal.backup, "binary", "engram.exe"), journal.installedStamp]);
+  expected.push([path.join(journal.work, "final", "engram.exe"), journal.install, journal.finalStamp]);
   if (expected.length !== journal.actions.length) fail("journal_action_invalid", "recovery");
   for (const [index, action] of journal.actions.entries()) {
     const project = journal.projects.find(item => action.from === item.database || action.to === item.database
       || suffixes.slice(1).some(suffix => action.from === item.database + suffix));
-    if (JSON.stringify([action.from, action.to, action.fingerprint]) !== JSON.stringify(expected[index])
-      || action.project !== project?.name || !hash(action.fingerprint)
+    if (JSON.stringify([action.from, action.to, action.stamp]) !== JSON.stringify(expected[index])
+      || action.project !== project?.name || !validStamp(action.stamp)
       || !["planned", "intent", "done", "reversed"].includes(action.status)) fail("journal_action_invalid", "recovery");
     await noLinks(action.from); await noLinks(action.to);
   }
   for (const action of journal.coordination ?? []) {
     const project = journal.projects.find(item => suffixes.slice(1).some(suffix => action.from === item.database + suffix
       && action.to === path.join(journal.backup, "new-coordination", item.name, `engram.db${suffix}`)));
-    if (!project || !hash(action.fingerprint) || !["intent", "done"].includes(action.status)) fail("journal_action_invalid", "recovery");
+    if (!project || !validStamp(action.stamp) || !["intent", "done"].includes(action.status)) fail("journal_action_invalid", "recovery");
     await noLinks(action.from); await noLinks(action.to);
   }
 }
@@ -262,14 +266,14 @@ async function recoverSteps(journalFile, options) {
   // Check every current managed main file before changing any of them.
   for (const project of journal.projects) {
     if (await exists(project.database)) {
-      const hash = await fingerprint(project.database);
-      if (![project.old[""].fingerprint, project.preparedFingerprint].includes(hash)) fail("managed_content_changed", "recovery", project.name);
-      if (hash === project.preparedFingerprint) {
+      const stamp = await fileStamp(project.database);
+      if (![project.old[""].stamp, project.preparedStamp].includes(stamp)) fail("managed_content_changed", "recovery", project.name);
+      if (stamp === project.preparedStamp) {
         for (const suffix of ["-wal", "-journal"]) if (await exists(project.database + suffix) && (await fs.stat(project.database + suffix)).size !== 0) fail("post_cutover_writes_observed", "recovery", project.name);
       }
     }
   }
-  if (await exists(journal.install) && ![journal.installedFingerprint, journal.finalFingerprint].includes(await fingerprint(journal.install))) fail("installed_content_changed", "recovery");
+  if (await exists(journal.install) && ![journal.installedStamp, journal.finalStamp].includes(await fileStamp(journal.install))) fail("installed_content_changed", "recovery");
   journal.coordination ??= [];
   const activeCoordination = new Set();
   for (const project of journal.projects) {
@@ -281,43 +285,43 @@ async function recoverSteps(journalFile, options) {
       const from = project.database + suffix;
       if (!await exists(from) || journal.coordination.some(action => action.from === from)) continue;
       journal.coordination.push({ from, to: path.join(journal.backup, "new-coordination", project.name, `engram.db${suffix}`),
-        fingerprint: await fingerprint(from), status: "intent" });
+        stamp: await fileStamp(from), status: "intent" });
     }
   }
   // Simulate every rollback move before performing the first one. This also
   // handles a crash after rename but before the completion journal write.
   const virtual = new Map();
   async function current(file) {
-    if (!virtual.has(file)) virtual.set(file, await exists(file) ? await fingerprint(file) : null);
+    if (!virtual.has(file)) virtual.set(file, await exists(file) ? await fileStamp(file) : null);
     return virtual.get(file);
   }
   for (const action of journal.coordination) {
     const from = await current(action.from); const to = await current(action.to);
     if (!activeCoordination.has(action.from)) {
-      if (to !== action.fingerprint) fail("recovery_content_differs", "recovery");
+      if (to !== action.stamp) fail("recovery_content_differs", "recovery");
       continue;
     }
-    if (from === action.fingerprint && to === null) { virtual.set(action.from, null); virtual.set(action.to, action.fingerprint); }
-    else if (from !== null || to !== action.fingerprint) fail("recovery_content_differs", "recovery");
+    if (from === action.stamp && to === null) { virtual.set(action.from, null); virtual.set(action.to, action.stamp); }
+    else if (from !== null || to !== action.stamp) fail("recovery_content_differs", "recovery");
   }
   for (const action of [...journal.actions].reverse()) {
     if (["planned", "reversed"].includes(action.status)) continue;
     const from = await current(action.from); const to = await current(action.to);
-    if (from === action.fingerprint && to === null) continue;
-    if (from !== null || to !== action.fingerprint) fail("recovery_content_differs", "recovery");
-    virtual.set(action.to, null); virtual.set(action.from, action.fingerprint);
+    if (from === action.stamp && to === null) continue;
+    if (from !== null || to !== action.stamp) fail("recovery_content_differs", "recovery");
+    virtual.set(action.to, null); virtual.set(action.from, action.stamp);
   }
   for (const project of journal.projects) for (const suffix of suffixes) {
-    if (await current(project.database + suffix) !== (project.old[suffix]?.fingerprint ?? null)) fail("recovery_packet_differs", "recovery", project.name);
+    if (await current(project.database + suffix) !== (project.old[suffix]?.stamp ?? null)) fail("recovery_packet_differs", "recovery", project.name);
   }
-  if (await current(journal.install) !== journal.installedFingerprint) fail("recovery_binary_differs", "recovery");
+  if (await current(journal.install) !== journal.installedStamp) fail("recovery_binary_differs", "recovery");
   journal.state = "rolling_back";
   await writeJournal(journal.file, journal);
   try {
     for (const action of journal.coordination) {
       if (!activeCoordination.has(action.from)) continue;
       if (await exists(action.from)) {
-        if (await exists(action.to) || await fingerprint(action.from) !== action.fingerprint) fail("recovery_content_differs", "recovery");
+        if (await exists(action.to) || await fileStamp(action.from) !== action.stamp) fail("recovery_content_differs", "recovery");
         await fs.mkdir(path.dirname(action.to), { recursive: true, mode: 0o700 });
         await fs.rename(action.from, action.to);
       }
@@ -327,12 +331,12 @@ async function recoverSteps(journalFile, options) {
       if (action.status === "planned" || action.status === "reversed") continue;
       const from = await exists(action.from);
       const to = await exists(action.to);
-      if (from && !to && await fingerprint(action.from) === action.fingerprint) {
+      if (from && !to && await fileStamp(action.from) === action.stamp) {
         action.status = "reversed";
         await writeJournal(journal.file, journal);
         continue;
       }
-      if (from || !to || await fingerprint(action.to) !== action.fingerprint) fail("recovery_content_differs", "recovery");
+      if (from || !to || await fileStamp(action.to) !== action.stamp) fail("recovery_content_differs", "recovery");
       await fs.mkdir(path.dirname(action.from), { recursive: true, mode: 0o700 });
       await fs.rename(action.to, action.from);
       await options.afterReverse?.(action);
@@ -394,17 +398,16 @@ async function executePlanSteps(input, options) {
   }
   await census(home, plan.projects);
   if (await exists(path.join(home, ".eo-cutover.lock"))) fail("maintenance_already_pending", "preflight");
-  const installedFingerprint = await fingerprint(install);
-  if (installedFingerprint !== (scope === "live" ? plan.installed_sha256 : plan.old.sha256)) fail("installed_identity_differs", "preflight");
+  const installedStamp = await fileStamp(install);
   const binaries = {};
   for (const [role, artifact] of [["old", plan.old], ["final", plan.final]]) {
-    if (await fingerprint(artifact.binary) !== artifact.sha256) fail("artifact_bytes_differ", "preflight");
+    await fileStamp(artifact.binary);
     const binary = path.join(work, role, "engram.exe");
     await fs.mkdir(path.dirname(binary), { recursive: true, mode: 0o700 });
     await fs.copyFile(artifact.binary, binary, fs.constants.COPYFILE_EXCL);
-    if (await fingerprint(binary) !== artifact.sha256) fail("artifact_copy_differs", "preflight");
     binaries[role] = binary;
   }
+  const finalStamp = await fileStamp(binaries.final);
   const capturedHome = path.join(work, "o");
   const preparedHome = path.join(work, "n");
   const projects = [];
@@ -454,9 +457,9 @@ async function executePlanSteps(input, options) {
     const ready = await cli(binaries.final, [...context(project, preparedHome), "readiness", "--json"], "prepared_readiness", project.name, invoke);
     if (!ready.ready || !identity(plan.final, ready) || !selectedStore(ready, project, project.prepared)) fail("prepared_readiness_identity_differs", "prepared_readiness", project.name);
     const packet = await snapshot(project.prepared);
-    if (packet[""].fingerprint !== importedPacket[""].fingerprint) fail("prepared_content_changed", "compare", project.name);
+    if (packet[""].stamp !== importedPacket[""].stamp) fail("prepared_content_changed", "compare", project.name);
     if ((packet["-wal"]?.bytes ?? 0) || (packet["-journal"]?.bytes ?? 0)) fail("prepared_writes_pending", "prepared_readiness", project.name);
-    project.preparedFingerprint = packet[""].fingerprint;
+    project.preparedStamp = packet[""].stamp;
     project.import_ms = Math.round(performance.now() - tick);
     emit({ stage: "prepared", project: project.name, ready: true, ...project.comparison, export_ms: project.export_ms, import_ms: project.import_ms });
   }));
@@ -465,9 +468,9 @@ async function executePlanSteps(input, options) {
   await checkConsumers(scope, scope === "rehearsal" ? work : home);
   for (const project of projects) {
     if (!await sameSnapshot(project.database, project.old)) fail("source_changed_after_capture", "activate", project.name);
-    if (await fingerprint(project.prepared) !== project.preparedFingerprint) fail("prepared_content_changed", "activate", project.name);
+    if (await fileStamp(project.prepared) !== project.preparedStamp) fail("prepared_content_changed", "activate", project.name);
   }
-  if (await fingerprint(install) !== installedFingerprint || await fingerprint(binaries.final) !== plan.final.sha256) fail("binary_changed_after_prepare", "activate");
+  if (await fileStamp(install) !== installedStamp || await fileStamp(binaries.final) !== finalStamp) fail("binary_changed_after_prepare", "activate");
   const backup = path.join(home, "backups", `eo-${randomUUID()}`);
   await noLinks(backup);
   await secure(backup);
@@ -475,14 +478,14 @@ async function executePlanSteps(input, options) {
   for (const directory of [work, path.dirname(install), backup]) if ((await fs.stat(directory)).dev !== device) fail("volume_differs", "preflight");
   const journalFile = path.join(backup, "journal.json");
   const journal = { format: "engram-cutover-journal-1", id: randomUUID(), state: "activating", scope, file: journalFile,
-    work, home, install, backup, installedFingerprint, finalFingerprint: plan.final.sha256,
-    projects: projects.map(({ name, database, old, preparedFingerprint }) => ({ name, database, old, preparedFingerprint })), actions: [] };
+    work, home, install, backup, installedStamp, finalStamp,
+    projects: projects.map(({ name, database, old, preparedStamp }) => ({ name, database, old, preparedStamp })), actions: [] };
   for (const project of projects) {
-    for (const [suffix, info] of Object.entries(project.old)) journal.actions.push({ from: project.database + suffix, to: path.join(backup, "stores", project.name, `engram.db${suffix}`), fingerprint: info.fingerprint, project: project.name, status: "planned" });
-    journal.actions.push({ from: project.prepared, to: project.database, fingerprint: project.preparedFingerprint, project: project.name, status: "planned" });
+    for (const [suffix, info] of Object.entries(project.old)) journal.actions.push({ from: project.database + suffix, to: path.join(backup, "stores", project.name, `engram.db${suffix}`), stamp: info.stamp, project: project.name, status: "planned" });
+    journal.actions.push({ from: project.prepared, to: project.database, stamp: project.preparedStamp, project: project.name, status: "planned" });
   }
-  journal.actions.push({ from: install, to: path.join(backup, "binary", "engram.exe"), fingerprint: installedFingerprint, status: "planned" });
-  journal.actions.push({ from: binaries.final, to: install, fingerprint: plan.final.sha256, status: "planned" });
+  journal.actions.push({ from: install, to: path.join(backup, "binary", "engram.exe"), stamp: installedStamp, status: "planned" });
+  journal.actions.push({ from: binaries.final, to: install, stamp: finalStamp, status: "planned" });
   // Publish a readable journal before taking the maintenance lock. No managed
   // file moves until both are durable, so a failed lock leaves stores intact.
   await writeJournal(journalFile, journal);
@@ -503,10 +506,10 @@ async function executePlanSteps(input, options) {
       const ready = await cli(install, [...context(project, home), "readiness", "--json"], "installed_readiness", project.name, invoke);
       if (!ready.ready || !identity(plan.final, ready) || !selectedStore(ready, project, project.database)) fail("installed_readiness_identity_differs", "installed_readiness", project.name);
       const actual = await snapshot(project.database);
-      if (actual[""].fingerprint !== project.preparedFingerprint || (actual["-wal"]?.bytes ?? 0) || (actual["-journal"]?.bytes ?? 0)) fail("installed_store_changed", "installed_readiness", project.name);
+      if (actual[""].stamp !== project.preparedStamp || (actual["-wal"]?.bytes ?? 0) || (actual["-journal"]?.bytes ?? 0)) fail("installed_store_changed", "installed_readiness", project.name);
     }
     await checkConsumers(scope, scope === "rehearsal" ? work : home);
-    if (await fingerprint(install) !== plan.final.sha256) fail("installed_binary_changed", "installed_readiness");
+    if (await fileStamp(install) !== finalStamp) fail("installed_binary_changed", "installed_readiness");
     journal.state = "complete";
     await writeJournal(journalFile, journal);
     try { await releaseLock(journal); } catch { emit({ stage: "complete", code: "maintenance_lock_retained" }); }

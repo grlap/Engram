@@ -70,41 +70,28 @@ commands, authenticated identity, or store-admission authority.
 
 Every `doctor --json` mode and `readiness --json` includes `build` and
 `build_fingerprint`. The build
-object contains `package_version`, `executable_sha256` (SHA-256 of the running
-executable's bytes), and `schema_reference` (SHA-256 of the RFC 8785 canonical
-ordered, whitespace-normalized SQLite definitions used by ordinary schema
-admission), and `source_revision`: the commit the executable was built from,
-that commit followed by `+dirty` when tracked files differed from it at build
-time, or `unavailable` when the build could not determine it (no Git, no
-checkout of this package, or a failed probe; the build itself never fails for
-it). The build script records it, read-only, and reruns when a tracked file,
-the index or the checked-out commit changes; after a failed probe it reruns
-when `PATH` or the checkout's Git entry changes. Because the revision is part
-of the executable, a commit or the first edit after one rebuilds it, so even
-a documentation-only change gives a new executable and fingerprint. The fingerprint hashes the
-RFC 8785 canonical build object, so the revision is part of it. These values
+object contains `package_version`, `schema_reference` (SHA-256 of the RFC 8785
+canonical ordered, whitespace-normalized SQLite definitions used by ordinary
+schema admission), and `source_revision` (always `"unavailable"`; executables
+are never stamped at build time and never read or hashed on disk, so Cargo
+build caching is preserved across documentation edits, staging, and commits;
+source identity is carried externally via `source_id`). The fingerprint hashes
+the RFC 8785 canonical build object. These values
 are captured once per process: at MCP startup, or when a short-lived CLI
 process emits diagnostics. Agent words other than `next` do not compute
 identity. There is no capability catalog or persisted last-writer row.
-The source revision is recovery information: it names where to look for the
-source, not proof that checking it out rebuilds the same executable. A
-`+dirty` revision names its base commit plus changes that no commit records,
-so the base alone does not hold them.
-Equal inputs produce equal fingerprints; different executable bytes, schema
-definitions or source revisions distinguish builds even when their package
-versions agree.
+Equal inputs produce equal fingerprints; different package versions or schema
+definitions distinguish builds.
 
-The fingerprint identifies the exact executable reporting those build
-components; it is not a reproducible identity for the runtime source tree.
-Link metadata can change executable bytes between release builds of the same
-clean commit. A landing record's installed build uses the fingerprint reported
-by the installed executable. A restart signal names that executable's build,
-the commit and the reason separately: a different fingerprint alone does not
-establish that restarting gains a behavior change or fix.
+The fingerprint identifies the reported build components (`package_version`,
+`schema_reference`, and `source_revision`). A landing record's installed build
+uses the fingerprint reported by the installed executable. A restart signal
+names that executable's build, the commit and the reason separately: a
+different fingerprint alone does not establish that restarting gains a behavior
+change or fix.
 
-An unreadable executable is explicitly `executable_sha256: null` with
-`executable: "unavailable"`; an unavailable in-memory schema reference likewise
-uses `schema_reference: null` and `schema: "unavailable"`. A canonicalization
+An unavailable in-memory schema reference uses `schema_reference: null` and
+`schema: "unavailable"`. A canonicalization
 failure leaves `build_fingerprint: null`, rendered as `unavailable`. Diagnostic
 unavailability never refuses an agent word and must not be mistaken for proof
 that two executables match.

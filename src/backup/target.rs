@@ -977,7 +977,7 @@ pub(super) fn write_record<T: Serialize>(path: &Path, record: &T) -> io::Result<
             .create_new(true)
             .open(&temporary)?;
         file.write_all(&bytes)?;
-        file.sync_all()?;
+        crate::durability::sync_file(&file)?;
         drop(file);
         fs::rename(&temporary, path)
     })();

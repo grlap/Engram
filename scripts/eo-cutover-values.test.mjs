@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import { CutoverError, fingerprint, inventory, retiredColumns, retiredTables, verifyPreservation } from "./eo-cutover-values.mjs";
+import { CutoverError, inventory, retiredColumns, retiredTables, verifyPreservation } from "./eo-cutover-values.mjs";
 import { assertTempClean, fixtureHome, tempSnapshot } from "./test-temp.mjs";
 
 const tempBefore = tempSnapshot();
@@ -48,12 +47,6 @@ function refusal(code) {
     return true;
   };
 }
-
-test("fingerprint derives its reference from the complete file bytes", async t => {
-  const text = transfer([table("durable", ["value"], [{ value: "fixture" }])]);
-  const { file } = await fixture(t)(text);
-  assert.equal(await fingerprint(file), createHash("sha256").update(text).digest("hex"));
-});
 
 test("large SQLite integers survive exactly and adjacent rounded values differ", async t => {
   const read = fixture(t);

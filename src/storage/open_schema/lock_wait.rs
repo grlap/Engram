@@ -25,7 +25,7 @@ pub(super) fn store_lock_wait() -> Duration {
     if let Some(wait) = STORE_LOCK_WAIT.with(Cell::get) {
         return wait;
     }
-    LOCK_WAIT
+    crate::operation_time::test_aware_lock_wait()
 }
 
 /// Runs `act` with the stores opened on this thread waiting `wait` for a

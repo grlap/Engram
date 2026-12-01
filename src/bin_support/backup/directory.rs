@@ -153,7 +153,7 @@ impl<'a> DirectoryAdapter<'a> {
                 .finish()?
                 .into_inner()
                 .map_err(io::IntoInnerError::into_error)?;
-            file.sync_all()
+            engram::durability::sync_file(&file)
         })();
         let written = written.and_then(|()| {
             if until.is_some_and(|until| Instant::now() >= until) {
@@ -785,7 +785,7 @@ impl BackupAdapter for DirectoryAdapter<'_> {
             writer
                 .into_inner()
                 .map_err(io::IntoInnerError::into_error)
-                .and_then(|file| file.sync_all())
+                .and_then(|file| engram::durability::sync_file(&file))
                 .map_err(|source| AdapterError::Io {
                     path: destination.to_path_buf(),
                     source,
@@ -1053,7 +1053,7 @@ fn publish(
         Ok(file) => file,
         Err(error) => return cleanup(classify_write(temporary, error.into_error())),
     };
-    if let Err(error) = file.sync_all() {
+    if let Err(error) = engram::durability::sync_file(&file) {
         return cleanup(classify_write(temporary, error));
     }
     drop(file);

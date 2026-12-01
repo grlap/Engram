@@ -826,7 +826,7 @@ pub fn write_admitted(
                 let pending = format!("revision-{id}.pending");
                 let mut file = directory.open_file(Path::new(&pending), true, true)?;
                 file.write_all(&bytes)?;
-                file.sync_all()?;
+                crate::durability::sync_file(&file)?;
                 drop(file);
                 directory
                     .dir()
@@ -843,7 +843,7 @@ pub fn write_admitted(
         let temporary = format!("head-{}.pending", uuid::Uuid::new_v4());
         let mut file = directory.open_file(Path::new(&temporary), true, true)?;
         file.write_all(&head)?;
-        file.sync_all()?;
+        crate::durability::sync_file(&file)?;
         drop(file);
         directory
             .dir()

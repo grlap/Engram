@@ -306,11 +306,8 @@ pub(super) fn sync(directory: &PrivateDirectory) -> Result<()> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    directory
-        .dir()
-        .open_with(".", &options)?
-        .into_std()
-        .sync_all()?;
+    let handle = directory.dir().open_with(".", &options)?.into_std();
+    crate::durability::sync_file(&handle)?;
     Ok(())
 }
 

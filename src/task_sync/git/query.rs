@@ -368,17 +368,57 @@ fn run_command_read_stdout<T: Send + 'static>(
     std::thread::spawn(move || {
         let _ = sender.send(read(stdout));
     });
-    let status = wait_for_exit(
-        &mut child,
-        start,
-        bound,
-        #[cfg(all(test, windows))]
-        pending_poll,
-    )?;
-    let (output, empty) = match receiver.recv_timeout(bound.saturating_sub(start.elapsed())) {
-        Ok(result) => result?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(Failure::Deadline.into()),
-        Err(error) => return Err(error).context("Git stdout read did not complete"),
+    // When a test clock injects a pending poll, exercise wait_for_exit first so
+    // the controlled deadline check fires before draining stdout. Otherwise wait
+    // on stdout EOF first (instant wakeup when Git closes stdout and exits) so
+    // short queries never stall on a 10-15ms try_wait sleep.
+    #[cfg(all(test, windows))]
+    let wait_first = pending_poll;
+    #[cfg(not(all(test, windows)))]
+    let wait_first = false;
+    let (status, (output, empty)) = if wait_first {
+        let status = wait_for_exit(
+            &mut child,
+            start,
+            bound,
+            #[cfg(all(test, windows))]
+            pending_poll,
+        )?;
+        let out = match receiver.recv_timeout(bound.saturating_sub(start.elapsed())) {
+            Ok(result) => result?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(Failure::Deadline.into()),
+            Err(error) => return Err(error).context("Git stdout read did not complete"),
+        };
+        (status, out)
+    } else {
+        let out = match receiver.recv_timeout(bound.saturating_sub(start.elapsed())) {
+            Ok(result) => match result {
+                Ok(out) => out,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Failure::Deadline.into());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("Git stdout read did not complete");
+            }
+        };
+        let status = wait_for_exit(
+            &mut child,
+            start,
+            bound,
+            #[cfg(all(test, windows))]
+            pending_poll,
+        )?;
+        (status, out)
     };
     if let Some(receiver) = input_result {
         receiver.recv_timeout(bound.saturating_sub(start.elapsed()))??;
@@ -495,6 +535,7 @@ fn wait_for_exit(
     bound: Duration,
     #[cfg(all(test, windows))] mut pending_poll: bool,
 ) -> Result<ExitStatus> {
+    let mut polls = 0u32;
     let result = wait_until_exit(
         || {
             #[cfg(all(test, windows))]
@@ -504,7 +545,14 @@ fn wait_for_exit(
             child.try_wait()
         },
         || bound.saturating_sub(start.elapsed()),
-        || std::thread::sleep(Duration::from_millis(10)),
+        || {
+            polls = polls.saturating_add(1);
+            match polls {
+                1..=4 => std::thread::yield_now(),
+                5..=8 => std::thread::sleep(Duration::from_millis(1)),
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        },
     );
     if result.is_err() {
         let _ = child.kill();

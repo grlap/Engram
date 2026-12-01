@@ -702,7 +702,7 @@ pub(in crate::task_sync) fn write_new(
 ) -> Result<()> {
     let mut file = directory.open_file(name, true, true)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    crate::durability::sync_file(&file)?;
     Ok(())
 }
 

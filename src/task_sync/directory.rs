@@ -839,7 +839,7 @@ pub fn enable_memory_profile(data: &super::data_worktree::DataWorktree) -> Resul
     let pending = format!("project-{}.pending", uuid::Uuid::new_v4());
     let mut file = root.open_file(Path::new(&pending), true, true)?;
     file.write_all(&bytes)?;
-    file.sync_all()?;
+    crate::durability::sync_file(&file)?;
     drop(file);
     anyhow::ensure!(
         root.read_bounded(Path::new("project.json"), file_limit)?
@@ -1059,7 +1059,7 @@ pub(crate) fn write_documents(path: &Path, documents: &BTreeMap<String, Vec<u8>>
             use std::io::Write;
             let mut file = fs::File::create(staging.join(relative))?;
             file.write_all(bytes)?;
-            file.sync_all()?;
+            crate::durability::sync_file(&file)?;
         }
         super::publication::publish(&staging, path)?;
         Ok(())
@@ -1299,7 +1299,7 @@ fn write_folder_documents(
         for (relative, bytes) in documents {
             let mut file = fs::File::create(pending.join(relative))?;
             file.write_all(bytes)?;
-            file.sync_all()?;
+            crate::durability::sync_file(&file)?;
         }
         // Re-parse before publication with structural validation and the
         // envelope fingerprint. Retained historical notes need not satisfy

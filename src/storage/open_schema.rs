@@ -974,10 +974,8 @@ impl SqliteStore {
         // apply inside a transaction, and before any write lock.
         connection.execute_batch("COMMIT;")?;
         protocol_retry::enter_phase(phase, OpenPhase::ConnectionSettings)?;
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
-        )?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        connection.execute_batch(crate::durability::sqlite_synchronous_normal())?;
         if !read_only {
             Self::use_write_ahead_log(connection, phase, lock_wait)?;
         }

@@ -54,7 +54,7 @@ pub(super) fn record(basis: Basis, attribution: Attribution) -> Result<Receipt> 
     let pending_name = format!("engram-task-sync-setup-{}.pending", intent.operation);
     let mut pending = bound.open_file(Path::new(&pending_name), true, true)?;
     pending.write_all(&bytes)?;
-    pending.sync_all()?;
+    crate::durability::sync_file(&pending)?;
     drop(pending);
     // A hard link publishes the complete file without replacing any entry.
     // Unsupported filesystems fail closed; a crash can leave only our named pending file.
@@ -78,7 +78,7 @@ fn acquire_lock(bound: &Directory) -> Result<HeldLock> {
             let pending_name = format!("engram-task-sync-lock-{}.pending", uuid::Uuid::now_v7());
             let mut pending = bound.open_file(Path::new(&pending_name), true, true)?;
             pending.write_all(LOCK)?;
-            pending.sync_all()?;
+            crate::durability::sync_file(&pending)?;
             drop(pending);
             let result = bound.dir().hard_link(&pending_name, bound.dir(), lock_name);
             let cleanup = bound.dir().remove_file(&pending_name);
