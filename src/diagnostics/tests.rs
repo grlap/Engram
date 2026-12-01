@@ -236,7 +236,11 @@ fn concurrent_writers_rotate_without_interleaving_or_exceeding_bounds() {
                         );
                         match ring.append(line.as_bytes()) {
                             Ok(()) => successes += 1,
-                            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+                            Err(error) => assert_eq!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock,
+                                "unexpected ring append error: {error}"
+                            ),
                         }
                     }
                     successes
@@ -414,7 +418,11 @@ fn diagnostic_ring_process_worker() {
         let line = format!("{{\"pid\":{pid},\"sequence\":{sequence},\"padding\":\"{padding}\"}}\n");
         match ring.append(line.as_bytes()) {
             Ok(()) => {}
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            Err(error) => assert_eq!(
+                error.kind(),
+                io::ErrorKind::WouldBlock,
+                "unexpected ring append error: {error}"
+            ),
         }
     }
 }

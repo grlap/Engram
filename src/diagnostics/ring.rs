@@ -232,8 +232,25 @@ fn check(directory: &Dir, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+// On macOS/APFS, concurrent `openat(..., O_CREAT | O_NOFOLLOW)` calls for a
+// newly created file (such as `engram.lock`) can return a spurious `ENOENT`
+// (`NotFound`) to a racing process. Retry a bounded number of times for
+// non-exclusive `O_CREAT` opens, re-checking symlink/file-type invariants on
+// every attempt so a deleted directory or hostile replacement still fails
+// closed.
+fn retry_creat_not_found<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match open() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && attempt < MAX_ATTEMPTS => {}
+            result => return result,
+        }
+    }
+}
+
 fn open(directory: &Dir, name: &str, create_new: bool) -> io::Result<File> {
-    check(directory, name)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).follow(FollowSymlinks::No);
     if create_new {
@@ -246,7 +263,15 @@ fn open(directory: &Dir, name: &str, create_new: bool) -> io::Result<File> {
         use cap_fs_ext::OpenOptionsSyncExt;
         options.nonblock(true);
     }
-    let file = directory.open_with(name, &options)?.into_std();
+    let open_once = || {
+        check(directory, name)?;
+        Ok(directory.open_with(name, &options)?.into_std())
+    };
+    let file = if create_new {
+        open_once()?
+    } else {
+        retry_creat_not_found(open_once)?
+    };
     let metadata = file.metadata()?;
     #[cfg(windows)]
     {
@@ -286,4 +311,51 @@ fn repair_tail(file: &mut File) -> io::Result<u64> {
     }
     file.set_len(end)?;
     Ok(end)
+}
+
+#[cfg(test)]
+mod creat_retry_tests {
+    use super::{io, retry_creat_not_found};
+
+    #[test]
+    fn transient_not_found_retries_and_succeeds() {
+        let mut attempts = 0;
+        let value = retry_creat_not_found(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } else {
+                Ok("opened")
+            }
+        })
+        .unwrap();
+        assert_eq!(value, "opened");
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn persistent_not_found_fails_closed_after_bounded_retries() {
+        let mut attempts = 0;
+        let error = retry_creat_not_found::<()>(|| {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn non_not_found_errors_fail_immediately_without_retry() {
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::PermissionDenied] {
+            let mut attempts = 0;
+            let error = retry_creat_not_found::<()>(|| {
+                attempts += 1;
+                Err(io::Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+    }
 }
