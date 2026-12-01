@@ -16,6 +16,22 @@ serial approval point. The integration owner coordinates landing; approval
 stays with the role named by the repository. Run independent tests and
 reviews concurrently on DL560 and Windows B without a host-wide slot or GO.
 
+## No chatter — send mail only when the recipient must act
+
+A mailbox message wakes the recipient and burns a full turn. Before sending, ask:
+**"What concrete action must this recipient take right now?"** If the answer is
+none, **do not send mail** — record status on the Engram item (`note --status`)
+or the coordination board instead (neither wakes anyone).
+
+- **Do not send:** "not ready yet", "my package failed so I have nothing for you"
+  to a Merger who has no active handoff from you, "still working", "tests still
+  running", "no update", "FYI", or "thanks / noted / ACK" replies (use mailbox
+  receipt ACK, never a courtesy reply).
+- **Send only when actionable:** a complete `READY` handoff, a concrete request
+  for work or a decision, a direct answer to a session waiting on you as its
+  named waker, or **withdrawing** a handoff the recipient is already acting on
+  (so they stop wasted work).
+
 ## Keep work moving
 
 Record each lane's owner and next action in the existing work record. For a

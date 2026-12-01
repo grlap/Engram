@@ -26,5 +26,11 @@ For a new mechanism or a significant behavior change, the item states the goal, 
   ordering, failure, and ownership invariants.
 - Flag modules that mix unrelated concerns or make rebuildable projections
   authoritative.
+- **Absolute ban on file hashing (`source_id` only):** Report as High/Medium,
+  for removal or rewrite, any code or design that hashes files or executables
+  on disk (such as reading `std::env::current_exe()` or binaries/workspace files
+  to compute SHA-256). Only `source_id` is allowed for source/build/input
+  identity; default answer is no — escalate to the developer (Greg) if an
+  exception is ever thought necessary (Greg, 2026-11-30).
 
 Do not flag small modules merely because an alternate arrangement is possible.

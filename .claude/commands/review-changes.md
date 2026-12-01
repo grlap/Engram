@@ -7,608 +7,73 @@ metadata:
       strategy: default
 ---
 
-Run this workflow from the writable parent session on a clean candidate commit.
+Run from the writable parent session on a clean candidate commit. **Never delegate `/review-changes` itself** — the parent owns gates, freeze, fan-in, consolidation, and tracker updates. Delegate only read-only `/review-code` leaves (`writePolicy: { kind: "readOnly" }`). Never commit, push, rebase, or sync without explicit authority under [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) or [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md).
 
-**Do not delegate `/review-changes` itself.** The parent owns build artifacts,
-quality gates, the worktree freeze, fan-in, and recording findings in
-Engram. Delegate review only to `/review-code` children: the pair and, when
-the parent commissions it, the optional third review below, each with
-`writePolicy: readOnly`. A bounded test worker may execute the parent's gate
-runner as described below; it does not become a reviewer or validation owner.
-
-**Never commit, push, rebase, or sync remotes without explicit user
-authority.** That is Greg's word or, for commit, push and install only, the
-standing approval in [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git),
-or, for a candidate commit only, its candidate-commits bullet, or, for a test
-ref or the data branch only,
-[remote test refs and data sync](../../.agents/skills/engram-integration/references/test-refs.md).
-
-This workflow requires TermAl MCP delegation tools. Obtain the review pair —
-at most two reviews that count, from different vendors: spawn one Codex and
-one Claude, with at most one Kimi stand-in, for an unavailable Codex or Claude.
-When Codex or Claude is unavailable (a usage limit or outage met in this round,
-with its refusal text recorded on the item), spawn Kimi in its place with the
-title `Kimi /review-code`. The stand-in replaces the unavailable reviewer,
-whether its spawn was refused or its result was lost to a usage limit or
-outage, so a round never has more than two reviews that count. Kimi never
-stands in for both reviewers of the same round. A round
-that ends with fewer than two reviews that count reports the missing reviewer
-as unavailable, spawns no further reviewer, and does not satisfy the standing
-approval's review condition. Do not substitute platform subagents, shell
-processes, raw HTTP, or nested TermAl review sessions for those reviewers.
-
-Under the family split the standing approval allows, record the family map on
-the item before the round, then obtain one such pair for each family on the
-same freeze, and give each pair's brief its family's paths. The
-integration-seam family's brief names the cross-family interfaces it covers,
-and its pair may read any path to judge them. What this command says about the
-pair or both reviewers, about a round's reviews that count, and about its Kimi
-stand-in applies to each family's pair: each pair has at most two reviews that
-count and at most one Kimi stand-in, Kimi never stands in for both reviewers of
-one pair, and the round counts only when every family's pair has delivered two
-reviews that count. When the host's delegation cap keeps a family's pair from
-starting with the others, it starts as soon as a slot frees; that is still one
-round on the same verified freeze. A fix round re-runs every family's pair on
-the new freeze. An optional
-third review may cover one family or the whole input. A Coder round adopted
-under section 6a that used the split includes its recorded family map.
-
-Kimi may give an optional third read-only review (Greg, 2026-09-29, 'mozemy
-trzymac Kimi jako 3 reviewer'a, decyzja dla rady obu projektow, moze byc
-niezalezna'; Engram's council chose optional on that date). The parent may
-commission it beside the pair on a round's frozen input; it is recommended for
-the first round of a changeset touching authority text, acceptance-evaluation
-enforcement, storage or migration, or a new subprocess or external surface,
-and decided case by case for a security-sensitive changeset, because the host
-cannot gate Kimi's network tools. It is spawned with the title
-`Kimi /review-code (optional third review)` and waited for through its own
-fan-in, apart from the pair's. It never counts toward the two reviews the
-standing approval requires, its absence or failure never blocks a landing, and
-none is commissioned on an input whose round has finished. Before landing it
-has returned, failed or been cancelled; the parent may cancel it to land. A
-justified in-scope finding of Medium or higher from it is fixed and reviewed
-again by the pair like any other finding; a justified Low or Note is handled
-as the standing approval's review condition describes. A finding of Medium or
-higher the parent refutes on evidence is recorded on the item with that
-evidence and goes to Greg, as the standing approval's review condition
-requires; showing it to the pair first is optional.
-
-Greg's 2026-09-26 decisions also cover the work around each review:
-
-- Before coding a new mechanism or a significant behavior change, the
-  project coordinator chooses read-only design reviewers, who cover edge
-  cases and real host (TermAl) behavior as described in the
-  [architecture lens](../reviewers/architecture.md).
-  Run the review during the previous item's gate or review. (coordinators'
-  decision of 2026-09-29, advisory)
-  For a security-sensitive item, the coordinator includes Kimi only case by
-  case, because the host cannot gate Kimi's network tools.
-- During an item's gate or review, do only non-mutating work on the next
-  one: no worktree or index edits, and no claim or other change of this
-  session's focus. Reading, planning and a read-only design review stay
-  allowed. When two or more code items are ready, a TermAl worker session
-  with its own claim and worktree implements the second, because one session
-  has one focus.
-
-## 1. Confirm the target
-
-Confirm that the checkout is clean and inspect the candidate's change against
-its base.
+## 1. Confirm target
 
 ```bash
-git status --porcelain --untracked-files=all
+git status --porcelain --untracked-files=all   # must be empty for a clean candidate
 git diff --name-only BASE COMMIT
 ```
 
-The status must be empty. If the candidate has no changes, report that and stop.
+Stop if empty.
 
-## 2. Run parent-owned gates
+## 2. Launch parent-owned gates (parallel with step 4; yield only in step 5)
 
-Use `node scripts/test-launcher.mjs full --input commit` to run the checks below
-in order.
-
-```bash
-cargo fmt --check
-cargo check
-cargo clippy --all-targets --all-features -- -D warnings
-scripts/test-rust.sh
-node --test scripts/test-launcher.test.mjs
-node --test scripts/mcp-dogfood.test.mjs
-node --test scripts/control-dogfood.test.mjs
-node --test scripts/parity.test.mjs
-node scripts/check-doc-links.mjs
-```
-
-On Windows, run `pwsh -NoProfile -File scripts/test-rust.ps1` in place of
-`scripts/test-rust.sh`; it runs the same ordinary and scale-test
-phases without the Unix-only file-descriptor-limit adjustment.
+Freeze the candidate identity (step 3) first, launch the gate here, then spawn the review pair (step 4) and register the fan-in wait (step 5) **before yielding**:
+- **Code / tests / scripts / config:** `node scripts/test-launcher.mjs full --input commit` (on Windows the launcher runs `scripts/test-rust.ps1`; full stages in [gates and review](../../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates)).
+- **Completion-driven execution (no polling):** In a TermAl root session, use `--detach` without `--notify` (the admitted worker registers the host test-run wait; retain `completion=host-test-run-wait`, run dir in a **new run-specific subdirectory** under `git rev-parse --path-format=absolute --git-path review-runs` — never overwrite an earlier run's evidence — and `input.json`; a PID alone is not a durable completion handle; never poll, mail yourself, or retry an ambiguous wait POST). Before yielding, checkpoint in the parent work status the exact runner command, execution owner, durable completion handle (including the host wait ID), and artifact paths so a resumed parent can recover the original runner without a duplicate launch. Reserve `--detach --notify RECIPIENT_SESSION` for a root worker notifying a different session; bounded delegation workers run foreground checks. On hosts without background execution or completion notification, run the gate after step 3 and before step 4 (or block-wait on the same runner with a timeout based on the last comparable run's duration).
+- **Bounded execution worker contract:** A bounded worker may run the logged gate batch once without becoming a reviewer or validation owner: no source/index edits, no duplicate runs or automatic retries, no tracker writes. The parent inspects results, records gates, and cites worker logs as attributed evidence (not parent-executed or host-attested).
+- **Interruption & invalidation:** After interruption, recover the existing runner before launching (never launch a second batch because the first is quiet; an unestablished outcome is an evidence gap, not a pass). A mismatched or unavailable `source_id` is an evidence gap; never claim raw-byte coverage for Git-normalized tracked files. A review finding that changes the input while a gate still runs voids that gate (do not record finished stages as passes for the corrected input).
+- **On failure:** A failed gate discards reviews of that input. Classify every failure (test/env vs in-scope product vs pre-existing out-of-scope), record the gate once (`engram work gate NAME --failed FAILURE --ref ...`), fix in-scope defects, and start a fresh round.
 
 ### Documentation-only changesets
 
-A changeset whose every changed path is a `.md` file (docs, AGENTS.md,
-CLAUDE.md, skills, commands) runs the link check instead of the full batch
-(Greg, 2026-09-26): no build step or test reads Markdown except the link
-checker. Run it through
-the launcher, so that its complete `source_id` is checked at completion
-as for the full gate. Review the same input under section 3.
+If **every** changed path is `.md` (docs, `AGENTS.md`, `CLAUDE.md`, skills, commands), run the focused link check instead of the full gate — both reviewers still review it:
 
 ```bash
 node scripts/test-launcher.mjs focused --input commit -- node scripts/check-doc-links.mjs
 ```
 
-Both reviewers still review it. A changeset with any other path runs the
-full gate.
-
-Choose by file type: `.md` prose, agent instructions, skills and review
-commands use the link check; executable tooling or examples, test-only
-changes, runtime code, CLI implementation and schemas use the full gate.
-A Markdown code block or quoted command is prose and does not trigger the
-full gate by itself. Even a comment-only change in a `.rs` test uses the full
-gate. Mixed or uncertain changes use the stronger applicable checks; focused
-correction checks never replace landing validation.
-
-### Gate and review in parallel
-
-Prepare the clean candidate commit and record its identity (section 3)
-before starting the foreground launcher
-under the host's background execution (for example a background shell task
-that reports when it exits). Spawn both reviewers
-(section 4) on the same input while the gate runs (Greg, 2026-09-26).
-For a TermAl root session's own run, `--detach` without `--notify` registers
-the host's test-run wait in the admitted worker before startup is acknowledged.
-Retain the `completion=host-test-run-wait` receipt and wait id, then end the
-turn; TermAl resumes that session with the result. Do not also register a
-manual run wait, mail yourself, relay through another session, or poll.
-`--detach --notify PARENT_SESSION` remains for a root worker notifying a
-different session; direct self-send stays forbidden. An unavailable registration
-or refused/unconfirmed wait has a named startup failure and retained artifacts,
-never a silent completion wait. Do not retry an ambiguous wait POST: it may
-already have persisted. Delegation children run checks in the foreground.
-The yield or blocking
-wait described below comes under section 5, only after the reviewers are
-spawned. A host without background execution cannot overlap them: it runs the
-gate after section 3, then section 4. The launcher's input checks and the reviewers' recorded scope bind to the
-parent's complete `source_id` for that unchanged input. A failed gate discards the reviews of that input.
-When a review finding will change the
-input while the gate still runs, the gate's result can no longer be used: the
-parent stops or discards it and starts the next round on the corrected input.
-It notes which stages finished and on which `source_id`, and does not record
-them as gate passes for the corrected input.
-
-### Completion-driven execution: do not babysit tests
-
-Use the maintained `scripts/test-launcher.mjs` entrypoint, including its Windows
-substitution; `scripts/check.sh` forwards to its full mode. See
-[launcher usage](../../docs/development.md#test-launcher) for focused checks,
-own-run host waits, detached root-worker delivery and notification-only retries. Launch one
-batch, retaining each command's full output and its exit code, start/end times,
-and log path in a compact result file. Halt the remaining commands at the first
-failure so the parent can investigate. Inspect the summary at completion;
-read detailed logs for failures or a specific evidence question, not streams
-of passing tests.
-
-Keep the runner, logs and result files outside review input. Resolve a location
-with `git rev-parse --path-format=absolute --git-path review-runs`, then use a
-new run-specific subdirectory; never overwrite an earlier run's evidence.
-Record the exact runner command, execution owner, completion handle and artifact
-paths in the parent work status before yielding. A PID alone is not a durable
-completion handle; use the host job/session identity and recorded start time.
-
-The launcher captures the owner's complete `source_id` in `input.json` and
-`request.json`, freezes it in `completion.request.json`, and compares it with
-the observations before execution and at completion. Before yielding, retain
-the run directory, input manifest path and execution receipt in the work status.
-Hold source and index unchanged during execution. At completion, and before
-reusing recovered results, require a matched comparison of the complete admitted,
-before and after `source_id` values against the reviewed input as described
-in section 3. A mismatch or unavailable identity is an evidence gap, not a
-current pass. A new non-ignored untracked file is an ordinary mismatch; there
-is no separate debris disposition.
-These boundary checks do not prove the absence of transient edits. A known
-intervening edit invalidates the run.
-Tracked content follows Git's clean/eol normalization, so changes erased by
-that conversion (including line-ending-only edits) are not detected by the
-source identity on any platform. Do not claim raw-byte coverage for tracked files.
-
-Use a completion notification or supported resume-on-completion mechanism, then
-yield the turn. If none is available, wait on the same runner's completion using
-a blocking tool, choosing its timeout from the last comparable run's duration
-within the tool's and session's limits. Re-wait only when it returns unfinished;
-do not substitute sleep-and-status loops. Do not repeatedly read growing logs,
-narrate "still running", or spawn an agent merely to watch a process. Meaningful
-updates report an outcome, a failure, or a decision needed.
-
-The parent may ask a bounded execution worker to run the batch once and send
-a completion message with the result/log paths. This worker is not a reviewer.
-Specify the input and command, and prohibit source/index changes, duplicate
-runs, automatic retries, and tracker writes. The parent remains responsible
-for inspecting results, classifying failures, recording each gate once, and
-freezing the reviewed input. The read-only `/review-code` leaves, the optional
-third review included, never run tests or gates.
-Record worker execution as attributed evidence, naming the worker and result
-file in a parent note and referencing its logs when recording the gates. Reading
-those results does not turn them into parent-executed or host-attested checks.
-
-After interruption or context recovery, recover the existing runner identity,
-result file and completion state before launching anything. Do not start a
-second batch because the first is quiet or its completion message was missed.
-If a run's outcome cannot be established, report the evidence gap; do not call
-it a pass. Rerun for a concrete correction, changed input, or stated diagnostic
-question, never merely to chase green. These execution rules do not remove any
-required gate or weaken assertions and failure investigation below.
-
-On any failure, the reviews of that input no longer count. A failed gate is
-an investigation, never a stop: classify every failing test or check in this
-same turn.
-Record every executed gate on the focused open item you hold: `engram work
-gate NAME` for a pass, or `engram work gate NAME --failed FAILURE --ref
-opaque-reference` for bounded failure evidence. For a late gate on completed
-work, any project-bound session records it with `engram work gate NAME
---work-ref REF ...`, without claiming or reopening the item. Bare `gate NAME`
-always means pass; when a failed check has no test id, use the check command or
-check name as its `--failed` label.
-
-- Test or environment defect (wrong assertion, stale fixture, host
-  contention, missing prerequisite): fix it in the current changeset and
-  start a new round on the corrected input: gate, freeze and both reviewers
-  in parallel.
-- Product defect: for an in-scope defect on open work, record the failed
-  check, diagnosis, correction and verification on the held item. Create a
-  required child when separate ownership, independently scoped work or a real
-  dependency warrants it, with the failing test as its acceptance criterion;
-  block landing on that child when necessary. A small correction stays on the
-  held item. Every in-scope defect must still be fixed before completion.
-  Track a pre-existing defect outside the changed scope as an independent
-  root, with its evidence and provenance. For a late failed gate on completed
-  work, record the gate against that item and file an independent root
-  follow-up (`engram work add
-  "Follow up the late gate failure" --accept "<test> passes" --kind bug
-  --label gate`); never make completed work its parent or reopen it merely to
-  file the finding.
-
-End the turn with the classification of every failure (test name, cause,
-action); "the suite failed" alone is not a report.
-
 ## 3. Freeze the review input
 
-Independent reviews and landing gates run on clean candidate commits.
-Staged inputs are for focused correction checks only. Reuse the launcher's
-complete admitted `source_id` for the exact candidate when available.
-Otherwise the parent obtains it with `engram source --root ABSOLUTE_WORKTREE --json`.
-Record its locator, the root, the base and the changed paths on the item and
-in the brief. Keep the input unchanged through validation and review.
+Independent reviews and landing gates run on clean candidate commits (staged inputs are for focused/pre-commit checks only). Reuse the launcher's complete admitted `source_id`, or capture it with `engram source --root ABSOLUTE_WORKTREE --json`. Record the locator, root, base commit, and changed paths on the Engram item and keep source/index unchanged through validation and review.
 
-Reviewers cite that record and read the diff from the base to its commit.
-At the start and end, use read-only Git checks that HEAD equals that commit
-and the checkout is clean. The parent checks the round against the
-launcher's admitted, before and after values for the same input.
+Reviewers cite that record locator at start and end, read the whole diff from base to commit (including added files), and verify via read-only Git checks that `HEAD` equals the commit and the checkout is clean. The parent compares those boundary checks against the launcher's admitted, before, and after `source_id` values on the same unchanged input. A known intervening edit invalidates the result; where correctness depends on a property Git normalizes (such as line endings), check that property directly. Candidate commits follow [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#candidate-commits), remote landing gates follow [test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review carry follows [section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry).
 
-A candidate commit follows the Candidate commits bullet in [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git), a
-remote final gate follows [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review reuse after a
-carry follows section 6a. A known intervening edit invalidates the affected
-result. Where correctness depends on a property Git normalizes, check that
-property directly and record what the check covers.
+## 4. Spawn the review pair (parallel with gate)
 
-Activate the launcher that omits `expectedFingerprint` only after TermAl's
-readers accepting the complete `source_id` records are running following its
-restart. Preparing a candidate does not activate it. Hold its landing until
-that condition holds; the restart need not wait for this candidate.
+Use `termal_spawn_session` once per reviewer (`mode: "reviewer"`, `writePolicy: { kind: "readOnly" }`), choosing exact model IDs from the live host catalog per [hiring](../../.agents/skills/hiring/SKILL.md), with multi-line prompts (never put context on a single slash-command line):
+1. **Codex**, title `Codex /review-code`
+2. **Claude**, title `Claude /review-code`
 
-## 4. Spawn the two reviewers
+- **Multi-line prompt:** Put **only** the instruction to read `.claude/commands/review-code.md` in the worktree and follow it on line 1; put the review context on lines 2+ (item ref, root, base commit, candidate commit/scope, changed paths, parent `source_id` record locator, and what changed since any prior round). Never put context on a single slash-command line — TermAl expands one-line slash commands with no arguments slot and drops trailing text.
+- **Unavailability stand-in:** Only if Codex or Claude fails due to a usage limit or outage (refusal text recorded on the item), spawn **Kimi** (`Kimi /review-code`) on the same freeze — max 1 stand-in per pair, never both. Never substitute platform subagents, shell commands, raw HTTP, or nested TermAl review sessions. A round that ends with fewer than two reviews that count (outside a valid stand-in) spawns no further reviewer.
+- **Special cases:** For module family splits, optional third Kimi reviews (commissioned only while the round is still open; never on an input whose round has finished), Coder-review carry (`section 6a`), or authority-text final-diff audits, read [review special cases](../../.agents/skills/engram-integration/references/review-special-cases.md).
+- **Fix rounds:** Keep both reviewers on the whole new freeze.
 
-Use `termal_spawn_session` once per reviewer from the current parent, each
-with mode `reviewer` and `writePolicy: readOnly`:
+## 5. Wait through TermAl fan-in and yield
 
-1. Codex, title `Codex /review-code`.
-2. Claude, title `Claude /review-code`.
+Call `termal_resume_after_delegations` on the pair's delegation IDs (`mode: "all"`), report the wait ID and child session IDs, and end the turn. Whenever two review delegations cannot be established (whether an initial spawn fails for a non-qualifying reason, a qualifying Kimi stand-in also fails, or the one stand-in has already been used), retain and wait on every created reviewer and report the missing member as unavailable. (An optional third Kimi review gets its own separate wait.) Gate completion may resume the parent before the pair — handle gate failure under step 2 (discarding/cancelling running reviews); otherwise wait until TermAl resumes the parent with the pair's fan-in.
 
-Use at most one Kimi stand-in, for an unavailable Codex or Claude. When Codex
-or Claude is unavailable (a usage limit or outage met in this round, with its
-refusal text recorded on the item), spawn Kimi in its place with the title
-`Kimi /review-code`. The optional third review, when commissioned, is spawned
-the same way, with its own title, and gets the same prompt.
+## 6. Verify freeze and collect results
 
-Give each a multi-line prompt. Its first line tells the reviewer to read
-`.claude/commands/review-code.md` in the worktree and follow it. The rest
-gives the review context: the item, root, base commit, HEAD or input commit,
-changed paths, the recorded complete `source_id` locator to cite at both
-boundaries, and what changed since the previous round. Do not put that context after `/review-code`
-on one line:
-TermAl expands a one-line slash command from the command file, which has no
-arguments slot, so everything after the command is dropped.
+1. Verify both reviewers cited the parent `source_id` locator with matching start/end Git boundary checks. For local landing gates, also verify equal admitted, before, and after `source_id` values from the launcher; for the remote test-ref lane ([test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs)), a clean verified review pair satisfies the pre-push review condition and the remote full gate runs after the push on the same complete `source_id`.
+2. Fetch both structured results (and any commissioned optional third Kimi review once returned) via `termal_get_session_result` — never infer clean from prose. If a required reviewer's submission is missing or failed due to a usage limit/outage and no stand-in has been used in that pair, record the refusal text, spawn Kimi on the same freeze, and re-wait through step 5; otherwise report the reviewer as unavailable without respawning. Before landing, any optional third review must have returned, failed, or been cancelled (parent may cancel to land).
+3. Deduplicate findings and present:
+   - `## Codex /review-code` (Status, Findings, Changed files, Commands run)
+   - `## Claude /review-code` (same; plus `## Kimi /review-code (optional third review)` if commissioned)
+   - `## Consolidated Action` (Critical/High/Medium in-scope; Low; Pre-existing out-of-scope; Notes)
+4. If the change touches authority text, the change is **neither landed nor pushed** until the final-diff audit in [review special cases](../../.agents/skills/engram-integration/references/review-special-cases.md#authority-text-final-diff-audit) passes on the item.
 
-Fix rounds keep both reviewers (Greg, 2026-09-26: a fix for a Low can turn
-into a High). The brief may point at the change since the previous freeze,
-but both reviewers review the whole input; under a family split, each family's
-pair reviews its whole family on the new freeze.
+## 7. Record findings and continue
 
-If one spawn fails after the other succeeds, continue waiting for the created
-reviewer. When the failure is Codex's or Claude's unavailability (a usage limit
-or outage), record the refusal text on the item and, if no stand-in has been
-spawned this round (under a family split, for that family's pair), spawn Kimi
-in its place on the same freeze. For any other
-failure, or when the stand-in fails too or was already used for the other
-reviewer, report the missing reviewer as unavailable.
+Follow the standing findings rule in [gates and review](../../.agents/skills/engram-integration/references/gates-and-review.md#review-findings):
+- **In-scope Medium+:** Fix before closure (record diagnosis, fix, and verification on the held item; use `--under` required child only when separate ownership/dependency warrants it — only the holder may add a required child, so a non-holder notes the finding on the item for the holder; never file an in-scope finding as `--optional`). Matching existing follow-ups record provenance only — in-scope Medium+ must still be fixed before closure.
+- **Pre-existing out-of-scope or unfixed Low:** Search Engram first (`ls --search`), then file as an **independent root** (no `--under`/`--optional`) with a provenance note (reviewed item ref/title, evidence, base-commit proof / why out-of-scope or deferred). Confirmed pre-existing out-of-scope findings do **not** block landing.
+- **Rejected finding:** Record evidence and cancel with a reason (with parent waiver / `update CHILD --reject` if required). Any **in-scope Medium+ finding left unfixed — even if rejected on evidence — still goes to Greg** per [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) (cancelling/waiving a child never overrides that rule). Never add children to completed work or reopen it merely to file a finding.
+- **Next iteration:** Only when this writable parent is also the implementer, continue directly into the fix and next review round without waiting for another prompt. A review-only parent hands findings to the implementer instead of assuming write authority. Pause for a real blocker, disputed acceptance, or a decision outside agreed scope or authority. Review completion grants no Git or external-action authority.
 
-## 5. Wait through TermAl fan-in
+## 8. Record landing metadata
 
-Call `termal_resume_after_delegations` with the pair's delegation ids and
-`mode: "all"`. A commissioned optional third review gets its own wait; its
-fan-in never leads to section 6 by itself. Report the wait id and child
-session ids, then end the turn.
-The gate's completion may resume the parent first; handle it under section
-2. On a gate failure, the reviews of that input no longer count: cancel the
-running reviewers or discard their results. Do not continue to section 6
-until TermAl resumes the parent with the pair's fan-in prompt.
-
-## 6. Verify the freeze and collect results
-
-When the pair returns, verify both reviews. Resolve findings under
-section 7. A clean, verified review round satisfies the review
-condition for a remote test-ref push under [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs).
-For that path the full gate runs after the push. Landing still requires the
-applicable gate to pass on the same candidate commit with matching complete
-admitted, before and after `source_id` values. For a Markdown-only candidate
-the link check is the applicable gate.
-
-Confirm each reviewer cited the parent's complete `source_id` and reported
-matching read-only Git boundary checks for the supplied diff scope. Compare
-the record with the launcher's available observations on the unchanged
-input. Investigate missing or mismatched evidence. If the input changed,
-renew the affected validation and review on the corrected input.
-
-Fetch both structured result packets using `termal_get_session_result`, and
-the optional third review's once it has returned. Validated structured
-submissions are authoritative. If a submission is missing or failed, report
-that reviewer as unavailable; when the cause is Codex's or Claude's
-unavailability met in this round, record the refusal text on the item and,
-if no stand-in has been
-spawned this round (under a family split, for that family's pair), spawn Kimi
-in its place on the same freeze, as section 4
-describes, then wait for it through section 5 and fetch its result before
-presenting; otherwise report the reviewer as unavailable. When the stand-in's
-own submission is missing or failed, report that reviewer as unavailable
-instead of spawning again. Never infer a clean review from prose output.
-
-Present:
-
-```markdown
-# Delegated Review
-
-## <vendor> /review-code
-- Status:
-- Findings:
-- Changed files:
-- Commands run:
-
-## <vendor> /review-code
-- Status:
-- Findings:
-- Changed files:
-- Commands run:
-
-## Consolidated Action
-- Critical/High/Medium (fixed before the landing):
-- Low (fixed, or filed as its own item; does not block):
-- Notes (no action needed):
-```
-
-When the optional third review was commissioned, add a section
-`## Kimi /review-code (optional third review)` marked as not counting toward
-the pair, and consolidate its findings with the pair's.
-
-Deduplicate overlapping findings and tracker suggestions.
-
-When the reviewed change touches authority text — the text whose change
-conditions (a), (b) and (c) of [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) (referenced by AGENTS.md and
-CLAUDE.md) cover — the parent sends the final frozen change against its recorded
-base, the recorded complete `source_id` and the review and launcher results,
-and the list of recorded messages that word each changed
-passage of authority text to the auditing coordinator by TermAl mailbox. The
-parent also sends the auditing coordinator the recorded message that carried
-each changed passage's final wording to Greg before the landing. The change
-is neither landed nor pushed before the audit of that input is
-recorded on the item as passed.
-
-Before judging the authority passages, the auditing coordinator confirms
-that the supplied authority diff matches a diff read from the frozen worktree
-against the same recorded base commit, including each added authority file
-and its placement. With the holder's confirmation that no check is carried
-in that root, the coordinator reads a committed authority diff from the
-commit in the parent's complete `source_id` record and verifies the read-only
-Git boundaries in section 3 before and after. Record the
-base commit, root, source record locator and both boundary results with the
-audit. Investigate a missing or mismatched result before passing the audit.
-Reading the complete diff establishes coverage. Boundary checks cannot
-exclude transient edits.
-
-Only when the auditing coordinator cannot read the worktree, record that
-access gap and retain the exact supplied authority diff, each added authority
-file and the base commit. After landing, the coordinator compares the landed
-commit's authority diff against that same base with the retained input,
-including placement and surrounding context, using only the audit's
-documented whitespace normalization. Passage lists alone do not establish
-identity. Record the landed commit and comparison result on the item; report
-a mismatch through the designated Assistant (human relay) to Greg and track its correction, without
-recording a successful identity check.
-
-The fallback establishes identity only after landing. The wording audit and
-existing concurrence, notice, gate, review and landing requirements still
-apply before landing; the fallback grants no additional authority.
-
-When an audited authority change is carried onto a new base, the auditing
-coordinator repeats the identity part above in full on the carried input: the
-diff read from the new frozen worktree against its base with the applicable
-boundary checks above, and the passage script. It records a new audit for
-that input. When the authority diff, its placement and its context are
-byte-identical to the audited ones, the new audit may cite the earlier
-wording judgment and its concurrence and notice records instead of
-gathering them again; any difference means a full audit.
-
-The auditing coordinator is the project's coordinator; where the project's
-coordinator worded the change, it is the other project's coordinator. A
-changed passage is each sentence or heading of authority text that the
-word-level diff of the change against its base commit (`git diff
---word-diff BASE`) adds, alters or removes, each sentence and heading of an
-untracked file of authority text counting as added; text that differs only
-in whitespace is not a changed passage. The auditing coordinator reads the
-final frozen change line by line against the sentences whose concurrence is
-recorded on the item, runs a script that looks for each added or altered
-passage in those sentences, as an exact string after whitespace normalisation
-and with Markdown list and quote markers at line starts removed, and judges
-for each removed passage whether a recorded concurrence names it as removed.
-The auditing coordinator notes on the item the review `source_id`, which
-recorded message governs each changed passage, which recorded message carried
-each passage's final wording to Greg before the landing, the script's result
-for each added or altered passage and the judgement for each removed one. The
-audit passes when the script finds every added or altered passage, every
-removed passage is named as removed, and every changed passage has a recorded
-message that carried its final wording to Greg before the landing; it fails
-otherwise. Other files in the frozen change are covered by the gate and the
-review pair, not by the audit.
-
-A passage of authority text that no recorded concurrence quotes whole is
-concurred, word for word, or taken out before the landing. A change of the
-input, such as taking a passage out, needs a new freeze, gate, review pair
-and audit. A concurrence recorded after the freeze leaves the input
-unchanged: it needs no new freeze, gate or review pair, but the audit is
-repeated, and the conditions of the Authority and Git section hold for that
-wording as for any other.
-
-## 6a. Adopt a completed Coder review after a clean carry
-
-Required independent reviews finish on the Coder's frozen package before its
-complete READY handoff. The Merger may adopt those reviews when carrying the
-reviewed changes unchanged onto current master. Master movement alone does
-not require a new review pair, including executable, build-input or governing
-changes. The Merger assesses dependency and conflict impact; another project's
-coordinator need not attest that assessment.
-
-A clean carry satisfies all of the following:
-
-1. The latest required review round has no outstanding in-scope Medium or
-   higher finding and meets the standing approval's remaining review
-   conditions. Full results, coverage and finding disposition are available.
-2. Record the reviewed and current bases, roots and complete `source_id`
-   values, all package paths, statuses and modes, the pre-image and post-image
-   blob ids on each side, and the paths changed between bases. Read each
-   clean candidate commit from the complete `source_id` already recorded
-   for it, with section 3's read-only Git boundary checks before and after.
-   Compute paths without rename detection. Prove each package's
-   unchanged contribution by either:
-   - equal pre-image and post-image blob ids, statuses and modes; or
-   - for regular text files, a recorded three-way blob/hunk proof that applies
-     the reviewed changes without conflict or manual edits and preserves
-     exactly the reviewed changes. Compare the reviewed and carried
-     contribution diffs using the same Git options with no rename detection,
-     full index and zero context. Discard only diff `index` metadata lines and
-     `@@` hunk-position header lines; every remaining byte, path, status, mode,
-     added/deleted line and no-newline marker must match. Record the compared
-     diffs and both sets of blob ids. Do not use this alternative for binary
-     content or symlinks. Base changes in another part of the same text file
-     do not by themselves require a new pair.
-3. The Merger records its dependency/conflict assessment of the changed base
-   and carried contribution. An actual conflict, a required content or
-   contract correction, or an unproven unchanged contribution goes back to
-   the Coder; a changed base path or dependency alone is not a reason for a
-   fresh pair. Do not treat unchanged hunk bytes as proof of unchanged
-   dependencies or behavior; the final integration still needs its gate.
-4. Several complete READY packages may share one integration tree when each
-   satisfies these conditions. Record their application order and the proof
-   for each carried contribution. The final tree
-   must contain only master plus those unchanged reviewed contributions,
-   with no unreviewed path, mode or manual integration change. Do not silently
-   discard a review finding.
-
-Conflicts or changed package content return to the Coder for a complete,
-applicably reviewed READY. The Merger does not commission a second review.
-Record an adopted round as adopted, citing its original review and freeze and
-its carried contribution and the final candidate's complete `source_id`.
-This binds the adopted review to that candidate for the Test refs bullet.
-
-Adoption carries no gate, Markdown check, readiness or acceptance evaluation.
-Run the required full gate, or the applicable Markdown-only checks, on the
-exact clean final integration commit, with matching complete admitted,
-before and after `source_id`
-values. A
-missing or failing check is not a pass. Diagnose a failure through its
-existing owner; a resulting content correction needs the Coder's required
-review before READY and applicable validation of the new final input. Adding
-review evidence alone does not invalidate a check on identical final input.
-Across successive carries, prove unchanged contributions from the reviewed
-input through the final integration tree.
-
-## 7. Record findings in Engram from the parent
-
-Only after consolidation, search Engram for each actionable finding
-(`engram work ls --search "<phrase>" --all`). A justified finding of Medium
-or higher about the scope this change modifies is fixed in this slice before
-completion, as the engram-repo skill (`.agents/skills/engram-repo/SKILL.md`)
-requires. Only a Low and a problem that already existed and is unrelated to
-that scope may be left for later; a Note needs no action.
-
-- Fix an in-scope finding of Medium or higher in this slice. Record the fix
-  with a note on the reviewed item. Create a required child only when
-  separate ownership, independently scoped work or a real dependency warrants
-  it:
-  `engram work add "<finding>" --kind bug --label review --priority
-  <0 for Critical … 3 for Low> --under <item under review>`. While another
-  session holds the reviewed item, only that holder can add the required child,
-  so a parent that does not hold it notes the finding on the item for the holder
-  to fix.
-- Never file an in-scope finding as an optional child, even when a refused
-  required child suggests one: optional children do not block completion, so
-  the item could close with the fix still open. An optional child is only for
-  work intentionally completed inside the parent's execution window that is not
-  a review finding.
-- A Low or an existing problem unrelated to the changed scope, which this
-  slice does not fix, is an independent root, even while the reviewed item
-  is open. Use
-  `engram work add "<finding>" --kind bug --label review --priority <0 for
-  Critical … 3 for Low>` without `--under` or `--optional`, then `note` the new
-  root with the reviewed item's reference and title, the review evidence, and
-  why it is left for later. Provenance belongs in that note, not in
-  a parent or prerequisite edge.
-- If a matching follow-up exists, note the new evidence and provenance on it
-  instead of duplicating it. A match records provenance only; an in-scope
-  finding of Medium or higher is still fixed in this slice. Do not turn an
-  existing child into an independent root by editing its history; use the
-  explicit detach workflow separately when admitted.
-
-Never add children to completed work or reopen it merely to record a finding.
-When evidence rejects a filed finding, note that evidence and cancel with a
-reason; if it is required, also record the parent's waiver with that reason.
-Use `update CHILD --reject "why"` when admitted to compose those two effects
-atomically; otherwise follow the conditional cancel/parent-waive remedy.
-`done` is reserved for satisfied current acceptance, with the successful
-receipt's visible criterion-count assertion and no-criterion-change disclosure.
-An actionable finding left for later, which this step allows only for a Low
-and an existing problem outside the changed scope, needs its independent
-work item before closure; an informational observation that requests no
-action needs no tracker mutation.
-
-Consolidation itself records evidence, not source changes or implementation
-completion. In pair work, when this writable parent is also the implementer,
-continue directly into the next authorized implementation iteration without
-waiting for another prompt: fix the in-scope findings the standing rule
-requires and start a new round on the corrected input, with gate, freeze and
-both reviewers in parallel. Keep the
-coordinator informed of material changes; pause for a real blocker, disputed
-acceptance, or a decision outside the agreed scope or authority. A review-only
-parent hands the findings to the implementer instead of assuming write authority.
-
-After clean acceptance, the implementer records the delivered outcome and uses
-`done` on owned implementation items when their acceptance and obligations are
-satisfied. Review completion does not authorize Git or external actions. The
-`/review-code` children remain read-only, non-nesting leaves throughout.
-
-## 8. Record the landing
-
-When `done` records a landing, copy each value from a command's output; never
-type it. The landed commit comes from `git rev-parse HEAD` run after the push,
-never typed or completed from a short hash. The push time comes from a UTC
-clock read in the same command as the push. The remote and branch are the
-ones the push command named; `git rev-parse REMOTE/BRANCH` run after the push
-must print the landed commit. The installed build is the
-`build_fingerprint` that `engram readiness --json` reports when run with the
-installed binary.
+When `done` records landing metadata, copy every value directly from command output (never type or expand from a short hash): `commit` (`git rev-parse HEAD` run **after** the push), `pushed_at` (UTC clock read in the push command), `remote`/`branch` (confirmed by running `git rev-parse REMOTE/BRANCH` after the push and verifying it equals `commit`), and `installed_build` (`build_fingerprint` reported by `engram readiness --json` on the installed binary).

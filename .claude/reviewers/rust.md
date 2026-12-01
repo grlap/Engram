@@ -17,5 +17,10 @@ Focus on error handling, type safety, portability, and maintainable APIs.
   around an external side effect.
 - Public APIs express invalid states through types where practical.
 - Paths, newlines, and executable behavior work on Windows, macOS, and Linux.
+- **Absolute ban on file hashing (`source_id` only):** Report as High/Medium,
+  for removal or rewrite, any Rust code that hashes files or executables on disk
+  (for example, hashing `std::env::current_exe()` in `build_identity.rs` or any
+  binary/workspace file on disk). Only `source_id` is allowed; default answer is
+  no — escalate to the developer (Greg) for any exception (Greg, 2026-11-30).
 
 Do not flag small, clear clones or test-only `unwrap` calls.

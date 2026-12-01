@@ -30,6 +30,14 @@ cross-platform coverage.
 - Coordination tests cover two connections contending for one live lease,
   expiry/recovery, idempotent claim replay, and ordered deltas.
 - Context tests cover pinned-budget overflow failing closed.
+- Report as Medium, for rewrite or deletion, any test that uses a real-time
+  timer, sleep, or wall-clock completion deadline (for example, expecting an
+  operation, child process, or check to finish within N seconds such as 60s, or
+  asserting real-clock elapsed time). Never ask for a wall-clock timer test.
+  Test timeouts, expirations, and retries deterministically with an
+  injected/controlled clock or explicit state/timestamps; test concurrency with
+  explicit synchronization (barriers, channels, locks); test performance by
+  counting operations (Greg, 2026-11-30).
 - Tests avoid timing, global-state, order, ambient network, and machine-specific
   assumptions.
 - Do not use arbitrary sleeps, retries, quarantine, or timeout inflation to
