@@ -1,0 +1,28 @@
+{
+  "id": "01a23275-ad24-7351-bb70-46abcc4a2718",
+  "external_ref": null,
+  "title": "Add targeted unit tests for DataWorktree Git batching fallbacks and branch validator",
+  "outcome": "Add targeted unit tests for DataWorktree Git batching fallbacks and branch validator",
+  "acceptance": [
+    "Add unit tests for is_simple_valid_branch edge cases against git check-ref-format and for DataWorktree rev-parse fallback paths (unborn/detached HEAD, sparse/filter config parsing)",
+    "Verify all new tests pass cleanly"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

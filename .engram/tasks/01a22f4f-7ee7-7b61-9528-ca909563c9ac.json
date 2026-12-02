@@ -1,0 +1,31 @@
+{
+  "id": "01a22f4f-7ee7-7b61-9528-ca909563c9ac",
+  "external_ref": null,
+  "title": "Remove real 60-second wall-clock waits from Rust and Node tests",
+  "outcome": "Tests exercising SQLite busy/locked refusals, stop-lock contention, control startup failure, and MCP shutdown use controlled clocks or short test deadlines instead of waiting real 60-91 seconds.",
+  "acceptance": [
+    "The 60-second operation timeout floor remains verified deterministically (controlled clock or a single bounded floor test) without relaxing production timeout floors",
+    "None of the busy/lock/shutdown refusal tests in Rust (local_restore_cli, task_sync_refusal_codes, bin_support/backup/restore/local, note_writer_admission, retained_construction) or Node (freeze stop-lock, control failed startup, mcp shutdown tracing) sit through real 60-91 second wall-clock waits",
+    "Full gate logs show zero >60s busy/lock/shutdown refusal tests and save the ~6-8 minutes currently lost to wall-clock waits"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a232ef-68ca-7f82-8a39-ffe682064ef0",
+  "external_ref": null,
+  "title": "Add wiring unit test for diagnostic ring non-exclusive O_CREAT retry",
+  "outcome": "Add wiring unit test for diagnostic ring non-exclusive O_CREAT retry",
+  "acceptance": [
+    "Add deterministic unit test covering ring::open wiring so non-exclusive O_CREAT opens retry transient NotFound while create_new opens do not",
+    "Optionally include failing file name in Ring::append I/O error diagnostics while preserving io::ErrorKind"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-file-hashing-source-id-only",
+    "revision_id": "43f2847a77b44335836fed6d2575208c",
+    "previous": null,
+    "body_sha256": "75df05fca1dbc21483a76c8ed3dd22d2b029c24e2bde8dd411da583a977adb3c",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent",
+      "actor_context": "agent=gemini;model=gemini-4-neon;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-01T02:02:02.128162300Z"
+    }
+  },
+  "body": "Absolute ban on hashing files on disk (Greg, 2026-11-30, session-21510): never hash files or executables on disk (for example, build_identity.rs opening std::env::current_exe() — a 67.8 MB debug engram.exe — to compute full SHA-256 on every CLI process, causing 100-200 GB of redundant disk hashing per integration test run). Use `source_id` only for source/build/input identity. Default answer to any file-hashing proposal or code is NO; agents must escalate to the developer (Greg) if they ever believe an exception is necessary. Also never add wall-clock timer/deadline tests (e.g. expecting an operation to finish in 60s) — test timeouts with an injected/controlled clock, concurrency with explicit synchronization, and performance by counting operations."
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a22f09-4195-74b2-a105-edabe3e94c67",
+  "external_ref": null,
+  "title": "Keep unreadable export journal evidence during a task-only saved-basis import",
+  "outcome": "Keep unreadable export journal evidence during a task-only saved-basis import",
+  "acceptance": [
+    "An ordinary import cannot consume a retained journal whose component or note profile cannot be verified. Exercise a damaged notes or combined journal against a task-only saved basis and verify journal bytes and explicit recovery behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,24 @@
+{
+  "id": "01a22e57-a2c8-7283-a5be-cbfddf0a53f7",
+  "external_ref": null,
+  "title": "Represent unavailable completion origin without implying native completion",
+  "outcome": "Represent unavailable completion origin without implying native completion",
+  "acceptance": [
+    "Represent unavailable completion origin without implying native completion is done"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

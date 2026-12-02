@@ -1,0 +1,28 @@
+{
+  "id": "01a2335d-9716-79e2-927b-aacc7141ad48",
+  "external_ref": null,
+  "title": "Clean up Low findings from parallel rust-scale and MCP trace review",
+  "outcome": "Clean up Low findings from parallel rust-scale and MCP trace review",
+  "acceptance": [
+    "Fix 2-sample median calculation in scripts/mcp-dogfood/transport.mjs summary() to average the two middle values or report min/max range",
+    "Update stale separate-scale-phase wording in docs/development.md (lines 179, 266, 275) and stale 1/12 stages comment in scripts/test-launcher.mjs:1605 to match the 10-stage parallel rust-scale layout"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-tooling",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

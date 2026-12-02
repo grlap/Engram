@@ -1,0 +1,32 @@
+{
+  "id": "01a22f4f-77e0-79d1-8807-9228d5848e2a",
+  "external_ref": null,
+  "title": "Forbid per-process binary SHA-256 hashing and ephemeral disk fsync/synchronous waits in tests",
+  "outcome": "Ordinary unit and integration tests never perform per-process executable SHA-256 hashing or physical disk fsync/synchronous flushes on ephemeral test fixtures, while production durability remains unchanged.",
+  "acceptance": [
+    "All File::sync_all / sync_data calls and SQLite PRAGMA synchronous settings route through one central durability helper; production/release builds retain full durability, while ephemeral test fixtures default to no-op sync and PRAGMA synchronous=OFF with explicit opt-in only for durability/crash-recovery tests",
+    "An automated check/lint refuses new direct File::sync_all calls outside the central durability helper",
+    "Per Greg's subsequent total ban on on-disk binary hashing (rules-greg-no-file-hashing-source-id-only), executable_sha256 / current_exe() hashing is eliminated completely across all runs, while build_identity, readiness, and doctor tests verify executable_modified (stat-only mtime) and build_fingerprint contracts without file hashing",
+    "Before/after timings demonstrate the reduction across src/lib.rs and CLI integration binaries on Windows"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

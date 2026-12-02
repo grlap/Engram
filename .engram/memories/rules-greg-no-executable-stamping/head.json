@@ -1,0 +1,11 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "rules-greg-no-executable-stamping",
+  "head": {
+    "state": "active",
+    "chain": [
+      "e6970fc625a145a4930417a2f2f9fac5"
+    ]
+  }
+}

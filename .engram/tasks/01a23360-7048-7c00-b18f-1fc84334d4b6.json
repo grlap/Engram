@@ -1,0 +1,30 @@
+{
+  "id": "01a23360-7048-7c00-b18f-1fc84334d4b6",
+  "external_ref": null,
+  "title": "Follow-up cleanup for verify_all object-scan conversion order and applicability fast path",
+  "outcome": "Polish minor tamper-only diagnostic ordering, test assertion specificity, and applicability inventory loop maintainability from the verify_all performance review.",
+  "acceptance": [
+    "Replay ordered `objects` scan on `FromSqlConversionFailure` in `SqliteStore::verify_all` so doubly-tampered non-UTF-8 `object_id`/`object_kind` rows preserve `ORDER BY object_id` first-error column order.",
+    "Pin explicit absence of `local applicability projection differs` for paired `(2,2)` in `verify_all_matches_sql_on_non_boolean_conflicted_and_invalidated_values`.",
+    "Deduplicate canonical JSON reads and repeated SQL fallback blocks in `applicability::verify_with_inventory`."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "doctor",
+    "follow-up"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

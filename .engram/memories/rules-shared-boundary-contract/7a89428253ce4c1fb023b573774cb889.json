@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-shared-boundary-contract",
+    "revision_id": "7a89428253ce4c1fb023b573774cb889",
+    "previous": "43363cce56d5493a80e468f0fdba479b",
+    "body_sha256": "eea94a0ef91a78e131e9a5bab607c3809440fe0854269c6a2f8c4a758e9e20e8",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-11-30T21:29:08.171968200Z"
+    }
+  },
+  "body": "Engram–TermAl technical agreement. The producer owns the meaning and format of shared data. TermAl observes execution and Engram records the result. Preserve original identifiers, scope and evidence provenance. Engram provides the shared source_id for reviews and runs. See docs/development.md for the format and w-ff34628d24a7 / c5c7fe63e0cf46d38ad9baad5ef140da for the agreed scope.\n\nSync preserves unsent work on both hosts and each host's local execution authority. Defer incoming changes to an active task until its execution ends. The contract and related design decisions are on w-d7826c4f78ec / 8b12019f8d524a9fbe5371e6dcbb69c0.\n\nGreg’s launcher verification instruction, relayed verbatim by Engram::Asistant in mailbox-93bffae2-e262-4b3a-8bfe-b8d753abd2bd #25 (52df7917-6c5a-4489-b5eb-ac99b1c1cdfd): „masz przekazac wszystkim, ze jest zakaz sprawdzania env i uzywania hashy MA BYC UZYWANY TYLKO SOURCE_ID”. Use the existing Engram source_id alone to verify a run’s input identity. The TermAl launcher must stop treating the installed Engram executable or environment fingerprints as conditions of source verification."
+}

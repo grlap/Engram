@@ -1,0 +1,31 @@
+{
+  "id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "external_ref": null,
+  "title": "Bring full Engram test-gate runtime down from ~60-85 min to single-digit minutes",
+  "outcome": "Full Engram test gate runs in single-digit minutes with multi-core utilization, per-test timing visibility, and strict bans on binary hashing, ephemeral fsyncs, and real 60-second waits in tests.",
+  "acceptance": [
+    "Full Engram test-launcher gate runtime on Windows drops from ~62-85 min to ~20-29 min (with rust-scale ~59s and mcp ~45s) without weakening production durability or coverage (further single-digit-minute stretch work deferred per Greg's direction on 2026-12-01)",
+    "Per-test execution times are recorded in timings.json and reported for both Rust and Node stages so slow-test regressions are immediately visible",
+    "On-disk executable SHA-256 hashing, ephemeral disk fsync/PRAGMA synchronous stalls, and real 60-second wall-clock waits are forbidden and eliminated from ordinary tests"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "epic",
+  "priority": 0,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a22ee8-e918-78f2-959c-98f4c3f74493",
+  "external_ref": null,
+  "title": "Recover an interrupted Windows launcher run when its saved result is zero-filled",
+  "outcome": "Recover an interrupted Windows launcher run when its saved result is zero-filled",
+  "acceptance": [
+    "An interrupted launcher run whose saved result is unreadable can be classified through the supported recovery command while preserving the damaged artifact.",
+    "Recovery never grants a passing verdict to a stage without terminal evidence."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "area-tooling",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

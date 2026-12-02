@@ -1,0 +1,13 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "team-roster",
+  "head": {
+    "state": "active",
+    "chain": [
+      "ab3b240e4d964f03ba393153e7bfb047",
+      "695b96fe1a524f65bd10da388f584a35",
+      "83a79ba6ed7b47858dbaec1f6b753bd9"
+    ]
+  }
+}

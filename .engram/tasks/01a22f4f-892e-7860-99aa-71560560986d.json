@@ -1,0 +1,30 @@
+{
+  "id": "01a22f4f-892e-7860-99aa-71560560986d",
+  "external_ref": null,
+  "title": "Cut cold-worktree test build time from ~14 min (consolidate tests/*.rs, sccache, drop duplicate cargo check)",
+  "outcome": "Cold worktrees build and lint tests in low single-digit minutes instead of ~14 minutes via integration crate consolidation, sccache, and eliminating duplicate check/clippy compilation.",
+  "acceptance": [
+    "The 34 separate tests/*.rs integration test binaries are consolidated into one tests/cli_integration/main.rs crate, eliminating ~33 redundant MSVC link steps per test build",
+    "Duplicate cargo check compilation is replaced by cargo build --bin engram and ensureEngramBuilt() is memoized in scripts/test-temp.mjs (sccache setup deferred per Greg's direction on 2026-12-01)"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

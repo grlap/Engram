@@ -1,0 +1,30 @@
+{
+  "id": "01a22f4f-8209-7b43-8b1b-0930152fbc57",
+  "external_ref": null,
+  "title": "Add per-test duration measurement, reporting, and multi-core test parallelism (nextest + Node concurrency)",
+  "outcome": "Every full and focused gate run measures and reports slowest individual Rust and Node tests, and uses multi-core parallelism across Rust binaries, Node scenarios, and independent post-build stages.",
+  "acceptance": [
+    "Per-test durations for both Rust and Node stages are captured in timings.json and reported via node scripts/test-launcher.mjs timings RUN_DIR with >10s slow-test rankings",
+    "Test parallelism eliminates major serialization bottlenecks: freeze sharded into 5 parallel worker files, Node describe concurrency enabled in mcp/control, 34 tests/*.rs crates consolidated into tests/cli_integration/main.rs, and the 3 scale families combined into one parallel rust-scale --lib pass (cargo-nextest and concurrent cross-stage Node scheduling deferred per Greg's direction on 2026-12-01)"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

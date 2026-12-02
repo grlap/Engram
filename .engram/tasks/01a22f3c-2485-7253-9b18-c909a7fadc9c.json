@@ -1,0 +1,28 @@
+{
+  "id": "01a22f3c-2485-7253-9b18-c909a7fadc9c",
+  "external_ref": null,
+  "title": "Remove real-time 60/120-second pass conditions from Engram tests",
+  "outcome": "Tests report behavioral failures without failing solely because Windows or another test host took 60 or 120 seconds. Preserve actual product timeout behavior and deterministic tests of it.",
+  "acceptance": [
+    "Remove real 60/120 second completion conditions from the Windows HTTPS workflow supervisor and other affected tests and fixture/launcher harnesses.",
+    "Keep equivalent outcome checks, cancellation/child custody and simulated-time validation where applicable."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,32 @@
+{
+  "id": "01a22f4f-8681-7de2-8bc8-af055d8ffad7",
+  "external_ref": null,
+  "title": "Eliminate task_sync subprocess storms in task_sync_cli, src/lib.rs, and serialized Windows HTTPS tests",
+  "outcome": "task_sync unit, CLI, and Windows HTTPS tests run in a couple of minutes total instead of 35-50+ minutes by eliminating redundant subprocess storms and single-slot serialization.",
+  "acceptance": [
+    "DataWorktree Git calls are batched (observe_within + check_head_within, reducing ordinary export Git starts 31 -> 17), committed_input rev-parse is batched with auto-gc/maintenance disabled, and in-memory DirSnapshot templates plus pruned Cartesian loops reduce src/lib.rs (2083s -> ~539s, 0 tests >60s) and cli_integration (980s -> ~122s)",
+    "Windows HTTPS isolated pass (data_branch::task_exchange_windows_*) removes its 120s wall-clock supervisor deadline and Semaphore serialization, dropping from ~811-840s to ~50s (5/5 passed) without losing real HTTPS transport coverage",
+    "[profile.dev.package.\"*\"] opt-level = 3 optimizes test dependencies across Rust stages; further in-process rewrites deferred per Greg's direction on 2026-12-01"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "gate",
+    "greg-directed",
+    "performance",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

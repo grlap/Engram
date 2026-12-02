@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-file-hashing-source-id-only",
+    "revision_id": "75c09ab204384ad0bd488795c253eccc",
+    "previous": "43f2847a77b44335836fed6d2575208c",
+    "body_sha256": "ac4e2a3cb348c2b1c0ce807a233c0ffe345bf68a8d423b8f1761ebddb3b753cf",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent",
+      "actor_context": "agent=gemini;model=gemini-4-neon;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-02T01:32:59.544645500Z"
+    }
+  },
+  "body": "Absolute ban on hashing files on disk (Greg, 2026-11-30, session-21510): never hash files or executables on disk (for example, build_identity.rs opening std::env::current_exe() — a 67.8 MB debug engram.exe — to compute full SHA-256 on every CLI process, causing 100-200 GB of redundant disk hashing per integration test run). Use `source_id` only for source/build/input identity. Default answer to any file-hashing proposal or code is NO; agents must escalate to the developer (Greg) if they ever believe an exception is necessary. Sole Greg-approved exception (2026-12-01, session-21564, w-f4808ae099da: \"aha, hash z backupu, to ma sens / po prostu hashujemy nasz backup, a nie to co do niego wchodzi / to rozsadnie\"): SHA-256 of the produced SQLite backup artifact during explicit `engram backup` / `restore` integrity verification (capture manifest, off-host directory gzip stream read-back/confirm/get, and restore verification) — never inputs, `engram.exe`, binaries, or ordinary files. Also never add wall-clock timer/deadline tests (e.g. expecting an operation to finish in 60s) — test timeouts with an injected/controlled clock, concurrency with explicit synchronization, and performance by counting operations."
+}

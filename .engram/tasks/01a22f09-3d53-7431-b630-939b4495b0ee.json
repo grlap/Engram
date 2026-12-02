@@ -1,0 +1,29 @@
+{
+  "id": "01a22f09-3d53-7431-b630-939b4495b0ee",
+  "external_ref": null,
+  "title": "Keep first-store rebuild confirmation provisional until import admits changes",
+  "outcome": "Keep first-store rebuild confirmation provisional until import admits changes",
+  "acceptance": [
+    "For a committed first-store rebuild export with every incoming edit held, the baseline and head stay absent and the journal survives; after release the same import succeeds for either note profile.",
+    "Preview, applied and replayed receipts agree on what changed."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "review",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

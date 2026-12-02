@@ -1,0 +1,29 @@
+{
+  "id": "01a23257-f6c6-79b0-8172-8c50f8880ad2",
+  "external_ref": null,
+  "title": "Resolve R5 review polish findings in compressed Engram skills and commands",
+  "outcome": "Resolve the remaining R5 documentation polish findings across Engram skills, commands, and integration references.",
+  "acceptance": [
+    "All 8 Medium R5 review findings (landing-authority.md:22 fresh-candidate branch wording; team-coordination/SKILL.md:21-30 mandatory-notices carve-out and routing-only delivery semantics; review-changes.md:42 expectedFingerprint rollout-hold disposition, :61 reviewer diff-coverage verification, :62 Kimi stand-in trigger wording; test-refs.md:7 focused checks cover change and exact commit; docs/skills/engram-use/SKILL.md:62 inline --remote/--branch on routine sync; cleanup.md:21 live worktree run-file retention) are resolved in the docs.",
+    "The 4 Low R5 review findings from Claude (landing-authority.md:12 explicit out-of-scope filing precondition, :36 installed_build/build_fingerprint transition note vs file-hashing ban, review-special-cases.md:28 whitespace-normalization limit in post-landing fallback, and consistent Greg escalation wording) are resolved.",
+    "node scripts/check-doc-links.mjs passes and AGENTS.md stays byte-identical to CLAUDE.md."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

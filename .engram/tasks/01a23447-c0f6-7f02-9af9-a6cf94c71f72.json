@@ -1,0 +1,29 @@
+{
+  "id": "01a23447-c0f6-7f02-9af9-a6cf94c71f72",
+  "external_ref": null,
+  "title": "Cover projection-only orphan and UNION deduplication in UTF-8 work_observation inventory test",
+  "outcome": "UTF-8 work_observation inventory parity test explicitly exercises both UNION arms (projection-only orphan and canonical+projection deduplication).",
+  "acceptance": [
+    "The UTF-8 work_observation inventory parity test in src/storage/doctor/tests.rs includes both a well-formed projection-only orphan row in work_observations and a row whose ID is present in both objects and work_observations, comparing exact unsorted findings between verify_all() and verify_work_projections().",
+    "Focused doctor tests and clippy pass cleanly."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "doctor",
+    "test-coverage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

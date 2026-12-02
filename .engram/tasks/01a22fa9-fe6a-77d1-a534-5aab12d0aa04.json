@@ -1,0 +1,30 @@
+{
+  "id": "01a22fa9-fe6a-77d1-a534-5aab12d0aa04",
+  "external_ref": null,
+  "title": "Forbid executable stamping and remove build.rs Git/repo-wide stamping that breaks Cargo caching",
+  "outcome": "Forbid executable stamping in Engram rules/reviewers/memory and remove build.rs Git/repo-wide stamping so Cargo build caching stops being invalidated on every doc edit, stage, or commit.",
+  "acceptance": [
+    "Standing instructions, repository skills, reviewer lenses, and Engram project memory record an explicit ban on executable stamping (compile-time build.rs stamping, post-build binary patching, and runtime stamping), with default answer no and escalation to Greg for any exception.",
+    "build.rs no longer runs git ls-files or emits cargo:rerun-if-changed over tracked repo files or .git metadata to stamp ENGRAM_SOURCE_REVISION into the executable, so editing docs, staging, or committing does not invalidate Cargo's build cache or trigger unnecessary crate/test rebuilds.",
+    "Build identity and diagnostics work cleanly without executable stamping or on-disk file hashing, passing full repository validation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "build-identity",
+    "greg-directed",
+    "rules"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

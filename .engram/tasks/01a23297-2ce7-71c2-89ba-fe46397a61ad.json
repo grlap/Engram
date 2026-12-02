@@ -1,0 +1,29 @@
+{
+  "id": "01a23297-2ce7-71c2-89ba-fe46397a61ad",
+  "external_ref": null,
+  "title": "Clean up Round 3 low-severity follow-ups in DataWorktree config query, git helper collection, and cutover mtime check",
+  "outcome": "Clean up Round 3 low-severity follow-ups in DataWorktree config query, git helper collection, and cutover mtime check",
+  "acceptance": [
+    "Use --name-only in DataWorktree batched Git config check so large filter values cannot hit OutputLimit",
+    "Give post-exit stdin/stderr helper reads in git/query.rs a bounded grace period after wait_for_exit returns Ok",
+    "Re-stat after utimes fallback in eo-cutover.mjs copyBinaryPreservingMtime with explicit error code and deterministic mtime-preservation test in eo-cutover.test.mjs"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

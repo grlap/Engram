@@ -1,0 +1,28 @@
+{
+  "id": "01a23297-0885-71c2-ab43-f4808ae099da",
+  "external_ref": null,
+  "title": "Decide or remove pre-existing on-disk SHA-256 hashing in SQLite backup capture and verification",
+  "outcome": "Decide or remove pre-existing on-disk SHA-256 hashing in SQLite backup capture and verification",
+  "acceptance": [
+    "Remove on-disk SHA-256 file hashing (hash_store_copy / hash_copy_file) from backup capture and verification with an explicit backup-format transition or Greg-approved exception",
+    "All backup capture, verification, and restore tests pass under full gate"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

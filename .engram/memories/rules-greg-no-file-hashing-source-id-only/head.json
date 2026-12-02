@@ -1,0 +1,12 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "rules-greg-no-file-hashing-source-id-only",
+  "head": {
+    "state": "active",
+    "chain": [
+      "43f2847a77b44335836fed6d2575208c",
+      "75c09ab204384ad0bd488795c253eccc"
+    ]
+  }
+}
