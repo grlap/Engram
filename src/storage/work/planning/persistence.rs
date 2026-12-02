@@ -1,3 +1,4 @@
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -236,6 +237,14 @@ pub(in crate::storage::work) fn persist_work_item(
     transaction: &Transaction<'_>,
     item: &WorkItem,
 ) -> Result<(), StoreError> {
+    let work_id_str = item.work_id.0.to_string();
+    let previous_lifecycle: Option<String> = transaction
+        .query_row(
+            "SELECT lifecycle FROM work_items WHERE work_id = ?1",
+            [&work_id_str],
+            |row| row.get(0),
+        )
+        .optional()?;
     transaction.execute(
         "UPDATE work_items SET
              lifecycle = ?2, priority = ?3, assigned_to = ?4,
@@ -243,7 +252,7 @@ pub(in crate::storage::work) fn persist_work_item(
              superseded_by = ?8, updated_at_ms = ?9, item_json = ?10
          WHERE work_id = ?1",
         params![
-            item.work_id.0.to_string(),
+            work_id_str,
             encode_state(item.lifecycle)?,
             item.priority,
             item.assigned_to,
@@ -255,6 +264,17 @@ pub(in crate::storage::work) fn persist_work_item(
             serde_json::to_vec(item)?
         ],
     )?;
+    if item.lifecycle == crate::domain::WorkLifecycle::Open
+        && previous_lifecycle
+            .as_deref()
+            .is_some_and(|prior| prior != "open")
+    {
+        super::super::open_participation::sync_work_on(
+            transaction,
+            &item.project_id.0,
+            item.work_id,
+        )?;
+    }
     refresh_work_catalog_projection(transaction, item)
 }
 

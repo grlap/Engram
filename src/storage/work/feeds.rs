@@ -159,6 +159,13 @@ fn insert_reserved_feed_entry(
             object,
             work_id.map(|work_id| work_id.0.to_string()).as_deref(),
         )?;
+        super::open_participation::record_on(
+            transaction,
+            &project.0,
+            position.position,
+            object_kind,
+            object,
+        )?;
         if object_kind == super::task_sync::folder::IMPORT_PLANNING_KIND {
             super::task_sync::baseline::record_on(
                 transaction,

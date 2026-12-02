@@ -1,8 +1,8 @@
 use super::{
     AgentNextOptions, DateTime, FeedId, LocalWorkService, MAX_CHANGE_SECTION_BYTES,
-    ProjectMemorySignal, SqliteStore, StoreError, Utc, WorkChange, WorkNextPeek, WorkNextQuery,
-    WorkNextSection, WorkNextView, agent_work_session, selected_work_next_sections,
-    verified_bounded_work_changes, work_delivery_boundary,
+    ProjectMemorySignal, StoreError, Utc, WorkChange, WorkNextPeek, WorkNextQuery, WorkNextSection,
+    WorkNextView, agent_work_session, selected_work_next_sections, verified_bounded_work_changes,
+    work_delivery_boundary,
 };
 
 // A bounded local scan, not a second persisted cursor or delivery stream.
@@ -22,8 +22,7 @@ impl LocalWorkService {
         show_page: impl Fn(&[WorkChange]) -> bool,
     ) -> Result<WorkNextView, StoreError> {
         crate::storage::validate_context_generation(query.context_generation.as_deref())?;
-        self.validate_read_attribution(now)?;
-        let store = SqliteStore::open_existing_read_only(&self.database)?;
+        let store = self.read_store_at(now)?;
         store.work_read_snapshot(|store| {
             let mut omissions = Vec::new();
             let mut advisory = self.next_advisory(

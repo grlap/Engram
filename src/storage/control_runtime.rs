@@ -104,7 +104,8 @@ impl SqliteStore {
             let prior_bound = if kind == super::NamedRootBindingKind::Ended {
                 let stored: Option<(String, Vec<u8>)> = transaction
                     .query_row(
-                        "SELECT object_id, canonical_json FROM objects
+                        "SELECT object_id, canonical_json
+                         FROM objects INDEXED BY objects_work_named_root_binding_bound
                          WHERE object_kind = 'named_root_binding'
                            AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
                            AND json_extract(canonical_json, '$.claim_id') = ?1

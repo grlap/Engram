@@ -167,17 +167,291 @@ fn continuity_treats_typed_host_evidence_as_no_participation_of_its_own() {
 }
 
 #[test]
-fn continuity_sql_names_every_shell_default_actor_marker() {
-    for literal in [
+fn continuity_excludes_every_shell_default_actor_marker() {
+    for source in [
         crate::domain::DEFAULTED_OS_USER_ACTOR_SOURCE,
         crate::domain::DEFAULTED_PROCESS_ACTOR_SOURCE,
-        crate::domain::DEFAULTED_ACTOR_REFERENCE,
     ] {
-        assert!(
-            ACTOR_CONTINUITY_SQL.contains(&format!("'{literal}'")),
-            "the SQL default-marker predicate must match actor_defaulted: {literal}"
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let project = ProjectId("defaulted-continuity".into());
+        let mut defaulted = as_agent("earlier");
+        defaulted
+            .provenance_chain
+            .push(crate::domain::ProvenanceLink {
+                relation: crate::domain::ProvenanceRelation::DerivedFrom,
+                source: source.into(),
+                reference: Some(crate::domain::DEFAULTED_ACTOR_REFERENCE.into()),
+            });
+        let mut request = root_request(&project.0, "defaulted-note", 0);
+        request.actor = defaulted;
+        request.notes = vec!["Defaulted actor note".into()];
+        let item = store
+            .create_work(&request, &DevelopmentNoopRedactor)
+            .unwrap();
+        let continuity = store
+            .work_discovery_same_actor(
+                &project,
+                &SessionId("replacement".into()),
+                "coordinator",
+                at(2),
+            )
+            .unwrap();
+        assert_eq!(
+            continuity.items.len(),
+            0,
+            "defaulted actor marker {source} must not appear in same-actor continuity"
         );
+        // The earlier session itself still sees its own participation.
+        let own = store
+            .work_discovery(
+                &project,
+                &SessionId("earlier".into()),
+                "coordinator",
+                false,
+                at(2),
+            )
+            .unwrap();
+        assert_eq!(own.items.len(), 1);
+        assert_eq!(own.items[0].work.work_id, item.work_id);
+        assert!(store.verify_all().unwrap().is_healthy());
     }
+}
+
+#[test]
+fn discovery_and_continuity_plans_use_open_participation_without_touching_objects() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let mut stmt = store
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+
+    let participated = explain(
+        discovery_sql(false),
+        &[&"p", &"s1", &0_i64, &DISCOVERY_LIMIT],
+    );
+    assert!(
+        participated
+            .iter()
+            .any(|line| line.contains("work_open_participation_session")),
+        "participated discovery must use work_open_participation_session: {participated:?}"
+    );
+    assert!(
+        !participated.iter().any(|line| line.contains("objects")),
+        "participated discovery must not read objects in SQL: {participated:?}"
+    );
+
+    let continuity = explain(
+        ACTOR_CONTINUITY_SQL,
+        &[
+            &"p",
+            &"s2",
+            &0_i64,
+            &DISCOVERY_LIMIT,
+            &"actor",
+            &crate::work_service::WORD_ACTOR_KIND,
+        ],
+    );
+    assert!(
+        continuity
+            .iter()
+            .any(|line| line.contains("work_open_participation_actor")),
+        "continuity discovery must use work_open_participation_actor: {continuity:?}"
+    );
+    assert!(
+        !continuity.iter().any(|line| line.contains("objects")),
+        "continuity discovery must not read objects in SQL: {continuity:?}"
+    );
+
+    let named_root = explain(
+        "SELECT object_id, canonical_json
+         FROM objects INDEXED BY objects_work_named_root_binding_bound
+         WHERE object_kind = 'named_root_binding'
+           AND json_extract(canonical_json, '$.claim_id') = ?1
+           AND json_extract(canonical_json, '$.generation') = ?2
+           AND json_extract(canonical_json, '$.kind') = 'bound'",
+        &[&"claim-1", &1_i64],
+    );
+    assert!(
+        named_root.iter().any(|line| line
+            .contains("SEARCH objects USING INDEX objects_work_named_root_binding_bound")),
+        "named-root bound lookup must use partial index: {named_root:?}"
+    );
+    assert!(
+        !named_root.iter().any(|line| line.contains("SCAN objects")),
+        "named-root bound lookup must never SCAN objects: {named_root:?}"
+    );
+}
+
+#[test]
+fn discovery_sql_work_does_not_grow_with_unrelated_open_items() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let project = ProjectId("open-scale-project".into());
+    let own_session = SessionId("own-session".into());
+    let replacement = SessionId("replacement-session".into());
+
+    let mut target_req = root_request(&project.0, "target-open", 0);
+    target_req.actor = as_agent(&own_session.0);
+    target_req.notes = vec!["Own target note".into()];
+    store
+        .create_work(&target_req, &DevelopmentNoopRedactor)
+        .unwrap();
+
+    let measure = |store: &SqliteStore| {
+        let own = store
+            .work_discovery(&project, &own_session, "coordinator", false, at(5))
+            .unwrap();
+        assert_eq!(own.items.len(), 1);
+        let cont = store
+            .work_discovery_same_actor(&project, &replacement, "coordinator", at(5))
+            .unwrap();
+        assert_eq!(cont.items.len(), 1);
+        (own.vm_steps, cont.vm_steps)
+    };
+
+    let mut before = None;
+    for index in 0..=32 {
+        let mut other = root_request(&project.0, &format!("other-open-{index}"), 0);
+        let mut other_actor = actor(&format!("other-session-{index}"));
+        other_actor.actor_id = format!("other-actor-{index}");
+        other_actor.actor_kind = crate::work_service::WORD_ACTOR_KIND.into();
+        other.actor = other_actor;
+        other.notes = (0..8)
+            .map(|n| format!("Unrelated open note {index}/{n}"))
+            .collect();
+        store.create_work(&other, &DevelopmentNoopRedactor).unwrap();
+        if index == 0 {
+            before = Some(measure(&store));
+        }
+    }
+    let (own_before, cont_before) = before.unwrap();
+    let (own_after, cont_after) = measure(&store);
+    assert!(
+        own_after <= own_before,
+        "unrelated open items increased participated discovery VM work: {own_before} -> {own_after}"
+    );
+    assert!(
+        cont_after <= cont_before,
+        "unrelated open items increased continuity discovery VM work: {cont_before} -> {cont_after}"
+    );
+    assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn open_participation_prunes_on_close_restores_on_reopen_and_survives_repair() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let project = ProjectId("reopen-participation".into());
+    let session = SessionId("owner".into());
+    let mut request = root_request(&project.0, "reopen-item", 0);
+    request.actor = as_agent(&session.0);
+    request.notes = vec!["Initial note".into()];
+    let item = store
+        .create_work(&request, &DevelopmentNoopRedactor)
+        .unwrap();
+
+    let count_rows = |store: &SqliteStore| -> i64 {
+        store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM work_open_participation WHERE work_id = ?1",
+                [item.work_id.0.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count_rows(&store), 1);
+
+    // Claim, record run evidence, and complete the item: trigger must prune its
+    // open-participation rows once it leaves `open`.
+    let held = claim(&mut store, &item, &session.0, "claim-for-complete", 1, 300);
+    let ev = evidence(&mut store, &item, &held, &session.0, "ev-for-complete", 2);
+    let _cp = checkpoint(
+        &mut store,
+        &item,
+        &held,
+        &session.0,
+        "cp-for-complete",
+        3,
+        std::slice::from_ref(&ev),
+    );
+    assert_eq!(count_rows(&store), 2);
+    let _seal = complete(
+        &mut store,
+        &item,
+        &held,
+        &session.0,
+        &ev,
+        "complete-for-prune",
+        4,
+    )
+    .expect("complete item");
+    assert_eq!(count_rows(&store), 0);
+    assert!(store.verify_all().unwrap().is_healthy());
+
+    // Reopen the item: sync_work_on must repopulate its participation rows.
+    let closed = store.get_work_item(item.work_id).expect("completed item");
+    store
+        .reopen_work(
+            &crate::ReopenWorkRequest {
+                work_id: closed.work_id,
+                expected_work_revision: closed.revision,
+                reason: "Reopening to test restore".into(),
+                actor: as_agent(&session.0),
+                idempotency_key: "reopen-for-restore".into(),
+                reopened_at: at(4),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    assert_eq!(count_rows(&store), 2);
+    let own = store
+        .work_discovery(&project, &session, "coordinator", false, at(5))
+        .unwrap();
+    assert_eq!(own.items.len(), 1);
+    assert_eq!(own.items[0].work.work_id, item.work_id);
+    assert!(store.verify_all().unwrap().is_healthy());
+
+    // Explicit projection repair rebuilds the exact same rows cleanly.
+    let findings =
+        crate::storage::work::schema::repair_rebuildable_schema_on(&store.connection).unwrap();
+    assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    assert_eq!(count_rows(&store), 2);
+    assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn ordinary_and_read_only_opens_configure_32_mib_sqlite_cache_without_mmap() {
+    let directory = crate::test_support::temp_home().expect("temp dir");
+    let database = directory.path().join("cache-check.db");
+    {
+        let rw = SqliteStore::open(&database).expect("open rw");
+        let cache: i64 = rw
+            .connection
+            .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))
+            .unwrap();
+        let mmap: i64 = rw
+            .connection
+            .pragma_query_value(Some("main"), "mmap_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache, -32_768);
+        assert_eq!(mmap, 0);
+    }
+    let ro = SqliteStore::open_existing_read_only(&database).expect("open ro");
+    let cache: i64 = ro
+        .connection
+        .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))
+        .unwrap();
+    let mmap: i64 = ro
+        .connection
+        .pragma_query_value(Some("main"), "mmap_size", |row| row.get(0))
+        .unwrap();
+    assert_eq!(cache, -32_768);
+    assert_eq!(mmap, 0);
 }
 
 #[test]

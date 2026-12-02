@@ -975,6 +975,10 @@ impl SqliteStore {
         connection.execute_batch("COMMIT;")?;
         protocol_retry::enter_phase(phase, OpenPhase::ConnectionSettings)?;
         connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Raise SQLite's 2 MiB default cache to 32 MiB so multi-GB stores do
+        // not evict hot B-tree pages on every read; mmap_size stays untouched
+        // so damaged-file I/O errors remain catchable.
+        connection.pragma_update(Some("main"), "cache_size", -32_768_i64)?;
         connection.execute_batch(crate::durability::sqlite_synchronous_normal())?;
         if !read_only {
             Self::use_write_ahead_log(connection, phase, lock_wait)?;

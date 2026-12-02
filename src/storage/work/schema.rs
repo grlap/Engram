@@ -61,6 +61,7 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_note_fts"),
     ("index", "objects_work_evidence_gate_name"),
     ("index", "objects_work_event_work_id"),
+    ("index", "objects_work_named_root_binding_bound"),
     ("index", "objects_work_remote_association_item"),
     ("index", "objects_task_sync_reconciliation_scope"),
     ("index", "objects_work_source_proposal_work"),
@@ -99,6 +100,10 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_feed_entries_planning"),
     ("index", "work_project_feed_tasks_task"),
     ("table", "work_project_feed_coverage"),
+    ("trigger", "work_open_participation_prune_closed"),
+    ("index", "work_open_participation_actor"),
+    ("index", "work_open_participation_session"),
+    ("table", "work_open_participation"),
     ("table", "work_task_sync_folder_heads"),
     ("table", "work_task_sync_baseline"),
     ("index", "work_task_sync_baseline_retired"),
@@ -525,6 +530,13 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
+             ON objects(
+                 json_extract(canonical_json, '$.claim_id'),
+                 json_extract(canonical_json, '$.generation')
+             )
+             WHERE object_kind = 'named_root_binding'
+               AND json_extract(canonical_json, '$.kind') = 'bound';
          CREATE INDEX IF NOT EXISTS objects_task_sync_reconciliation_scope
              ON objects(object_kind,
                  CASE WHEN object_kind='task_sync_reconciliation_hold'
@@ -603,6 +615,7 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
     super::task_sync::reconciliation::active::create_schema(connection)?;
     super::note_index::create_schema(connection)?;
     super::feed_tasks::create_schema(connection)?;
+    super::open_participation::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
     super::task_sync::ledger::view::create_schema(connection)?;
@@ -713,6 +726,13 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
+             ON objects(
+                 json_extract(canonical_json, '$.claim_id'),
+                 json_extract(canonical_json, '$.generation')
+             )
+             WHERE object_kind = 'named_root_binding'
+               AND json_extract(canonical_json, '$.kind') = 'bound';
          CREATE INDEX IF NOT EXISTS objects_task_sync_reconciliation_scope
              ON objects(object_kind,
                  CASE WHEN object_kind='task_sync_reconciliation_hold'
@@ -753,6 +773,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     super::task_sync::reconciliation::active::create_schema(connection)?;
     super::note_index::create_schema(connection)?;
     super::feed_tasks::create_schema(connection)?;
+    super::open_participation::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
     super::task_sync::ledger::view::create_schema(connection)?;
@@ -772,6 +793,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     restored_findings.extend(super::observation::rebuild(connection)?);
     restored_findings.extend(super::note_index::rebuild_for_repair(connection)?);
     restored_findings.extend(super::feed_tasks::rebuild(connection)?);
+    restored_findings.extend(super::open_participation::rebuild(connection)?);
     restored_findings.extend(super::task_sync::baseline::rebuild(connection)?);
     restored_findings.extend(super::task_sync::folder_head::rebuild(connection)?);
     restored_findings.extend(super::task_sync::closure::documents::rebuild(connection)?);

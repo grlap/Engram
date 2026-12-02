@@ -583,6 +583,7 @@ impl SqliteStore {
         verify_work_catalog_projections(connection, &mut checked, &mut invalid)?;
         super::super::note_index::verify(connection, &mut checked, &mut invalid)?;
         super::super::feed_tasks::verify(connection, &mut checked, &mut invalid)?;
+        super::super::open_participation::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::baseline::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::folder_head::verify(
             connection,

@@ -43,43 +43,33 @@ pub(crate) struct WorkDiscoveryPage {
     vm_steps: i32,
 }
 
-// Candidate-first relational probes keep unrelated closed history out of this
-// hot read. Only candidate note/event payloads are read; selected content then
-// passes the ordinary typed canonical readers before leaving storage.
-// CROSS JOIN intentionally keeps those small bindings on the outer side;
-// otherwise SQLite can scan an entire project feed before matching hashes.
-const DISCOVERY_SQL: &str = "
+// Indexed open-participation reads keep both unrelated closed history and
+// unrelated open-item `objects.canonical_json` blobs out of this hot read.
+// Selected items still pass through the typed canonical readers before leaving
+// storage.
+const DISCOVERY_ASSIGNED_SQL: &str = "
     WITH candidates AS MATERIALIZED (
         SELECT item.work_id, item.active_run_id
         FROM work_items item
-        WHERE item.project_id = ?1 AND item.lifecycle = 'open' {candidate_filter}
+        WHERE item.project_id = ?1 AND item.lifecycle = 'open'
+          AND item.assigned_to_key = ?3
+    ), sources AS MATERIALIZED (
+        SELECT p.work_id, p.project_position AS position, p.object_id,
+               p.object_kind, p.family
+        FROM candidates c
+        JOIN work_open_participation p
+            ON p.work_id = c.work_id
+           AND p.project_id = ?1
+           AND p.session_id = ?2
     ), note_bindings AS MATERIALIZED (
-        SELECT c.work_id, evidence.evidence_id AS hash, 'run' AS family
+        SELECT c.work_id, evidence.evidence_id AS hash
         FROM candidates c CROSS JOIN work_run_evidence evidence ON evidence.work_id = c.work_id
         UNION ALL
-        SELECT c.work_id, evidence.evidence_id, 'restored'
+        SELECT c.work_id, evidence.evidence_id
         FROM candidates c CROSS JOIN work_restored_evidence evidence ON evidence.work_id = c.work_id
         UNION ALL
-        SELECT c.work_id, observation.observation_id, 'observation'
+        SELECT c.work_id, observation.observation_id
         FROM candidates c CROSS JOIN work_observations observation ON observation.work_id = c.work_id
-    ), sources AS MATERIALIZED (
-        SELECT note.work_id, entry.position, note.hash AS object_id,
-               entry.object_kind, note.family
-        FROM note_bindings note
-        CROSS JOIN work_feed_entries entry ON entry.feed_kind = 'project' AND entry.feed_id = ?1
-            AND entry.object_id = note.hash
-        CROSS JOIN objects object ON object.object_id = note.hash
-        WHERE entry.object_kind IN ('work_evidence', 'work_observation', 'work_restored_evidence')
-          AND json_extract(object.canonical_json, '$.actor.session_id') = ?2
-        UNION ALL
-        SELECT c.work_id, entry.position, entry.object_id, entry.object_kind, 'handoff'
-        FROM candidates c CROSS JOIN work_feed_entries entry
-            ON entry.feed_kind = 'project' AND entry.feed_id = ?1
-              AND entry.work_id = c.work_id AND entry.work_id IS NOT NULL
-              AND entry.object_kind = 'work_event'
-        CROSS JOIN objects object ON object.object_id = entry.object_id
-        WHERE json_extract(object.canonical_json, '$.transition.kind') = 'handoff_offered'
-          AND json_extract(object.canonical_json, '$.handoff_offer.to') = ?2
     ), positions AS (
         SELECT c.work_id, (
             SELECT entry.position FROM work_feed_entries entry
@@ -105,7 +95,67 @@ const DISCOVERY_SQL: &str = "
     ), selected AS MATERIALIZED (
         SELECT c.work_id, COUNT(*) OVER() AS total, latest.latest_position
         FROM candidates c JOIN latest ON latest.work_id = c.work_id
-        {participation_filter}
+        ORDER BY latest.latest_position DESC, c.work_id LIMIT ?4
+    )
+    SELECT work_id, total,
+           (SELECT object_id FROM sources WHERE sources.work_id = selected.work_id
+            ORDER BY (family = 'handoff'), position DESC LIMIT 1),
+           (SELECT family FROM sources WHERE sources.work_id = selected.work_id
+            ORDER BY (family = 'handoff'), position DESC LIMIT 1),
+           (SELECT object_kind FROM sources WHERE sources.work_id = selected.work_id
+            ORDER BY (family = 'handoff'), position DESC LIMIT 1)
+    FROM selected ORDER BY latest_position DESC, work_id
+";
+
+const DISCOVERY_PARTICIPATED_SQL: &str = "
+    WITH sources AS MATERIALIZED (
+        SELECT p.work_id, p.project_position AS position, p.object_id,
+               p.object_kind, p.family
+        FROM work_open_participation p INDEXED BY work_open_participation_session
+        JOIN work_items item ON item.work_id = p.work_id
+        WHERE p.project_id = ?1
+          AND p.session_id = ?2
+          AND item.project_id = ?1
+          AND item.lifecycle = 'open'
+          AND NOT EXISTS(SELECT 1 FROM work_claims claim
+              WHERE claim.run_id = item.active_run_id AND claim.state = 'active'
+                AND claim.expires_at_ms > ?3 AND claim.holder_session_id = ?2)
+    ), candidates AS MATERIALIZED (
+        SELECT DISTINCT work_id FROM sources
+    ), note_bindings AS MATERIALIZED (
+        SELECT c.work_id, evidence.evidence_id AS hash
+        FROM candidates c CROSS JOIN work_run_evidence evidence ON evidence.work_id = c.work_id
+        UNION ALL
+        SELECT c.work_id, evidence.evidence_id
+        FROM candidates c CROSS JOIN work_restored_evidence evidence ON evidence.work_id = c.work_id
+        UNION ALL
+        SELECT c.work_id, observation.observation_id
+        FROM candidates c CROSS JOIN work_observations observation ON observation.work_id = c.work_id
+    ), positions AS (
+        SELECT c.work_id, (
+            SELECT entry.position FROM work_feed_entries entry
+            WHERE entry.feed_kind = 'project' AND entry.feed_id = ?1
+              AND entry.work_id = c.work_id AND entry.work_id IS NOT NULL
+              AND entry.object_kind = 'work_event'
+            ORDER BY entry.position DESC LIMIT 1
+        ) AS position FROM candidates c
+        UNION ALL
+        SELECT note.work_id, entry.position FROM note_bindings note
+        CROSS JOIN work_feed_entries entry ON entry.feed_kind = 'project' AND entry.feed_id = ?1
+            AND entry.object_id = note.hash
+        UNION ALL
+        SELECT c.work_id, project_entry.position
+        FROM candidates c CROSS JOIN work_runs run ON run.work_id = c.work_id
+        CROSS JOIN work_feed_heads head ON head.feed_kind = 'run_execution' AND head.feed_id = run.run_id
+        CROSS JOIN work_feed_entries tail ON tail.feed_kind = head.feed_kind
+            AND tail.feed_id = head.feed_id AND tail.position = head.position
+        CROSS JOIN work_feed_entries project_entry ON project_entry.feed_kind = 'project'
+            AND project_entry.feed_id = ?1 AND project_entry.object_id = tail.object_id
+    ), latest AS (
+        SELECT work_id, MAX(position) AS latest_position FROM positions GROUP BY work_id
+    ), selected AS MATERIALIZED (
+        SELECT c.work_id, COUNT(*) OVER() AS total, latest.latest_position
+        FROM candidates c JOIN latest ON latest.work_id = c.work_id
         ORDER BY latest.latest_position DESC, c.work_id LIMIT ?4
     )
     SELECT work_id, total,
@@ -123,59 +173,23 @@ const DISCOVERY_SQL: &str = "
 // same-actor continuity, listed after the session's own participation. The
 // actor predicate repeats in Rust on the selected canonical note.
 const ACTOR_CONTINUITY_SQL: &str = "
-    WITH candidates AS MATERIALIZED (
-        SELECT item.work_id, item.active_run_id
-        FROM work_items item
-        WHERE item.project_id = ?1 AND item.lifecycle = 'open'
+    WITH sources AS MATERIALIZED (
+        SELECT p.work_id, p.project_position AS position, p.object_id,
+               p.object_kind, p.family
+        FROM work_open_participation p INDEXED BY work_open_participation_actor
+        JOIN work_items item ON item.work_id = p.work_id
+        WHERE p.project_id = ?1
+          AND p.actor_id = ?5
+          AND p.actor_kind = ?6
+          AND p.session_id IS NOT NULL
+          AND p.session_id <> ?2
+          AND item.project_id = ?1
+          AND item.lifecycle = 'open'
           AND NOT EXISTS(SELECT 1 FROM work_claims claim
               WHERE claim.run_id = item.active_run_id AND claim.state = 'active'
                 AND claim.expires_at_ms > ?3 AND claim.holder_session_id = ?2)
-    ), note_bindings AS MATERIALIZED (
-        SELECT c.work_id, evidence.evidence_id AS hash, 'run' AS family
-        FROM candidates c CROSS JOIN work_run_evidence evidence ON evidence.work_id = c.work_id
-        UNION ALL
-        SELECT c.work_id, evidence.evidence_id, 'restored'
-        FROM candidates c CROSS JOIN work_restored_evidence evidence ON evidence.work_id = c.work_id
-        UNION ALL
-        SELECT c.work_id, observation.observation_id, 'observation'
-        FROM candidates c CROSS JOIN work_observations observation ON observation.work_id = c.work_id
-    ), own AS MATERIALIZED (
-        -- The same participation the own-row discovery counts: notes,
-        -- observations and gates (not typed host evidence) or a handoff offer.
-        SELECT note.work_id FROM note_bindings note
-        CROSS JOIN work_feed_entries entry ON entry.feed_kind = 'project' AND entry.feed_id = ?1
-            AND entry.object_id = note.hash
-        CROSS JOIN objects object ON object.object_id = note.hash
-        WHERE entry.object_kind IN ('work_evidence', 'work_observation', 'work_restored_evidence')
-          AND json_extract(object.canonical_json, '$.actor.session_id') = ?2
-        UNION
-        SELECT c.work_id FROM candidates c CROSS JOIN work_feed_entries entry
-            ON entry.feed_kind = 'project' AND entry.feed_id = ?1
-              AND entry.work_id = c.work_id AND entry.work_id IS NOT NULL
-              AND entry.object_kind = 'work_event'
-        CROSS JOIN objects object ON object.object_id = entry.object_id
-        WHERE json_extract(object.canonical_json, '$.transition.kind') = 'handoff_offered'
-          AND json_extract(object.canonical_json, '$.handoff_offer.to') = ?2
-    ), sources AS MATERIALIZED (
-        SELECT note.work_id, entry.position, note.hash AS object_id,
-               entry.object_kind, note.family
-        FROM note_bindings note
-        CROSS JOIN work_feed_entries entry ON entry.feed_kind = 'project' AND entry.feed_id = ?1
-            AND entry.object_id = note.hash
-        CROSS JOIN objects object ON object.object_id = note.hash
-        WHERE entry.object_kind IN ('work_evidence', 'work_observation', 'work_restored_evidence')
-          AND note.work_id NOT IN (SELECT work_id FROM own)
-          AND json_extract(object.canonical_json, '$.actor.actor_id') = ?5
-          AND json_extract(object.canonical_json, '$.actor.actor_kind') = ?6
-          AND json_extract(object.canonical_json, '$.actor.assurance') = 'asserted'
-          AND json_extract(object.canonical_json, '$.actor.session_id') IS NOT NULL
-          AND json_extract(object.canonical_json, '$.actor.session_id') <> ?2
-          AND NOT EXISTS(SELECT 1
-              FROM json_each(object.canonical_json, '$.actor.provenance_chain') link
-              WHERE json_extract(link.value, '$.relation') = 'derived_from'
-                AND json_extract(link.value, '$.source')
-                    IN ('defaulted:os_user_environment', 'defaulted:process_actor')
-                AND json_extract(link.value, '$.reference') = 'actor_id')
+          AND NOT EXISTS(SELECT 1 FROM work_open_participation own INDEXED BY work_open_participation_session
+              WHERE own.project_id = ?1 AND own.session_id = ?2 AND own.work_id = p.work_id)
     ), latest AS (
         SELECT work_id, MAX(position) AS latest_position FROM sources GROUP BY work_id
     ), selected AS MATERIALIZED (
@@ -192,21 +206,12 @@ const ACTOR_CONTINUITY_SQL: &str = "
     FROM selected ORDER BY latest_position DESC, work_id
 ";
 
-fn discovery_sql(assigned: bool) -> String {
-    // Separate statements expose assignment equality to work_items_assigned.
-    let (candidate_filter, participation_filter) = if assigned {
-        ("AND item.assigned_to_key = ?3", "")
+fn discovery_sql(assigned: bool) -> &'static str {
+    if assigned {
+        DISCOVERY_ASSIGNED_SQL
     } else {
-        (
-            "AND NOT EXISTS(SELECT 1 FROM work_claims claim
-              WHERE claim.run_id = item.active_run_id AND claim.state = 'active'
-                AND claim.expires_at_ms > ?3 AND claim.holder_session_id = ?2)",
-            "WHERE EXISTS(SELECT 1 FROM sources WHERE sources.work_id = c.work_id)",
-        )
-    };
-    DISCOVERY_SQL
-        .replace("{candidate_filter}", candidate_filter)
-        .replace("{participation_filter}", participation_filter)
+        DISCOVERY_PARTICIPATED_SQL
+    }
 }
 
 impl SqliteStore {
@@ -247,7 +252,7 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<WorkDiscoveryPage, StoreError> {
         self.work_read_snapshot(|store| {
-            let mut statement = store.connection.prepare(&discovery_sql(assigned))?;
+            let mut statement = store.connection.prepare(discovery_sql(assigned))?;
             let mode_parameter = if assigned {
                 rusqlite::types::Value::Text(super::planning::normalize_work_catalog_key(actor))
             } else {

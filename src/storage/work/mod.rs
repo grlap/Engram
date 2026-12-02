@@ -49,6 +49,7 @@ pub(in crate::storage) mod note_index;
 mod notes;
 pub(crate) use notes::validate_criterion_evidence_locator;
 mod observation;
+mod open_participation;
 mod planning;
 pub(in crate::storage) use planning::persist_operation_result;
 #[cfg(test)]
