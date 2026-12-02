@@ -2687,9 +2687,11 @@ fn memory_publication_refuses_dropped_memory_key() {
         &outgoing,
     )
     .unwrap_err();
+    let message = format!("{refused:#}");
     assert!(
-        format!("{refused:#}").contains("drops memory keys"),
-        "{refused:#}"
+        message.contains("drops memory keys")
+            && message.contains(".engram/memories/rule/head.json"),
+        "{message}"
     );
 }
 
@@ -2830,6 +2832,7 @@ fn another_hosts_revert_of_a_task_whose_export_was_discarded_is_never_overwritte
             .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
             .is_err()
     );
+    assert_eq!(fs::read(&file).unwrap(), original);
 }
 
 #[test]
@@ -2880,10 +2883,31 @@ fn import_refuses_prerequisite_targeting_cancelled_task() {
         .service
         .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
         .unwrap();
-    assert!(
-        imported.result.tasks.iter().any(|row| row.task == linked
-            && row.status == TaskSyncTaskStatus::Refused
-            && row.reason.as_deref() == Some("prerequisite_lifecycle")),
+    let unapplied = imported
+        .result
+        .tasks
+        .iter()
+        .filter(|row| row.status != TaskSyncTaskStatus::Applied)
+        .map(|row| (row.task, (row.status, row.reason.as_deref())))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        unapplied,
+        BTreeMap::from([
+            (
+                target,
+                (TaskSyncTaskStatus::Refused, Some("unsupported_fields"))
+            ),
+            (
+                linked,
+                (TaskSyncTaskStatus::Refused, Some("prerequisite_lifecycle")),
+            ),
+        ]),
         "{imported:?}"
+    );
+    assert_eq!(peer.lifecycle(target), crate::WorkLifecycle::Cancelled);
+    let peer_store = crate::SqliteStore::open(peer.database()).unwrap();
+    assert_eq!(
+        peer_store.work_prerequisites(linked).unwrap(),
+        Vec::<crate::WorkItem>::new()
     );
 }
