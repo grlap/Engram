@@ -197,6 +197,11 @@ impl FolderWrite {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_path(data: &DataWorktree, owner: Option<&ObjectId>) -> PathBuf {
+        journal_path(data, owner)
+    }
+
     pub(crate) fn restore_retained(
         &self,
         data: &DataWorktree,
