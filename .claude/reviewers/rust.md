@@ -22,10 +22,11 @@ Focus on error handling, type safety, portability, and maintainable APIs.
   (for example, hashing `std::env::current_exe()` in `build_identity.rs` or any
   binary/workspace file on disk). Only `source_id` is allowed; default answer is
   no — escalate to the developer (Greg) for any exception (Greg, 2026-11-30).
-  Sole Greg-approved exception (2026-12-01): SHA-256 of the SQLite backup
-  artifact during explicit `engram backup` / `push` / `fetch` / `restore`
-  integrity verification against its manifest digest (never source/build/workspace
-  inputs, executables, or ordinary files).
+  Sole Greg-approved exception (2026-12-01): recording the SHA-256 of a SQLite
+  backup artifact at capture and verifying it against its manifest digest during
+  explicit `engram backup` (`push`, `status --check-target`, `fetch`, `restore`)
+  and `engram restore` operations (never source/build/workspace inputs,
+  executables, or ordinary files).
 - **Absolute ban on executable stamping:** Report as High/Medium, for removal or
   rewrite, any compile-time `build.rs` stamping, post-build binary patching, or
   runtime executable stamping (default answer is no — escalate to Greg for any

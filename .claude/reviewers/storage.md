@@ -14,8 +14,10 @@ and explicitly rebuildable projections.
   identity. For canonical records it is never an id, a link, or a corruption
   check — SQLite guards the bytes on disk. (Separate from this canonical-record
   rule, Greg approved one narrow on-disk SHA-256 exception on 2026-12-01 for
-  verifying the SQLite backup artifact against its manifest digest during
-  explicit `engram backup` / `push` / `fetch` / `restore` operations.)
+  recording a SQLite backup artifact's digest at capture and verifying it
+  against its manifest digest during explicit `engram backup` (`push`,
+  `status --check-target`, `fetch`, `restore`) and `engram restore`
+  operations.)
 - No digest is pinned in source or tests; reference state is derived at runtime
   from the same writer being checked.
 - Established stores whose markers or durable shapes differ from the running
