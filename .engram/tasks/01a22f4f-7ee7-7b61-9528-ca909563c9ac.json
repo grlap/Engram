@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Eliminated real 60-91s wall-clock busy/lock/shutdown waits across Rust and Node tests while keeping production 60-second floor intact in src/operation_time.rs (commits 46cfd7e5..ec28d9dd, full gates test-906850af / test-265c08fb PASS, release installed from 1535dce1), verified by independent acceptance evaluation (delegation-fddd986c-840c-4e73-bdae-dce8728b9482, 3/3 criteria passed).",
+    "completed_at": "2026-12-02T02:31:28.684067200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

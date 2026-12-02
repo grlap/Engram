@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Eliminated multi-terabyte O(N^2) read thrashing and 2 MB SQLite cache limits in SqliteStore::verify_all() and projection maintenance via sequential DoctorObjectInventory scanning, per-run forward audits, indexed lookups, dynamic [256 MiB, 2 GiB] maintenance SQLite cache_size without mmap_size, inventory-backed work_observation verification, and prepared statements in feed_tasks::rebuild (commits 5edb2d61 and 6b801668 on origin/master; installed build 26050445bfbd570fcac53e4c153e5416b57a9d54b4918a362ff86a52ff4d8e7b; 2.820 GB live-store benchmark: doctor 284.19s / 12.669 GB (4.49x DB), doctor --repair-projections --verify-all 180.30s / 4.233 GB (1.50x DB), healthy: true).",
+    "completed_at": "2026-12-02T02:35:18.410547300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

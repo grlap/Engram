@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Fixed macOS APFS transient NotFound race on concurrent diagnostic lock-file creation in src/diagnostics/ring.rs with bounded retry and symlink/file-type invariant re-checks, added 3 unit tests, verified with full 12-stage gate test-f15f3004-8377-4511-8de2-733f2ed4892e, clean Codex+Claude review pair, macOS GitHub CI PASS (run 46719015652), installed release binary, and passed independent acceptance evaluation (delegation-1dfa638d-a861-44fc-ac24-6a7c9a1d1034).",
+    "completed_at": "2026-12-02T01:53:02.066639100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

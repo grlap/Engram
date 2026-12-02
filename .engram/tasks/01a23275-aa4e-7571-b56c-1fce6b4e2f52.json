@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Resolved backup SameBytesAsNewest build-scoped reuse criteria without binary hashing or build stamping by adding stat-only executable_modified (UTC mtime) to BuildComponents in src/build_identity.rs (commit ec28d9dd, full 12-stage gate test-906850af PASS, release installed from 1535dce1), verified by independent acceptance evaluation (delegation-28e97068-f49c-457c-91a3-0ab95682a0b2, 2/2 criteria passed).",
+    "completed_at": "2026-12-02T02:24:15.734648400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

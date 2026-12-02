@@ -1,0 +1,27 @@
+{
+  "id": "01a23473-b4ff-7d00-8618-2a0491adaabb",
+  "external_ref": null,
+  "title": "Add explicit non-backup exclusion clause to .claude/reviewers/storage.md backup SHA-256 note",
+  "outcome": "Add explicit non-backup exclusion clause to .claude/reviewers/storage.md backup SHA-256 note",
+  "acceptance": [
+    "The backup-artifact SHA-256 exception note in .claude/reviewers/storage.md explicitly includes the exclusion clause '(never source/build/workspace inputs, executables, or ordinary files)' matching the other six rule/lens files"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-docs",
+    "review-finding"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
