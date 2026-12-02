@@ -2269,3 +2269,354 @@ fn memory_sync_refuses_a_published_key_whose_target_a_held_removal_keeps_out() {
     );
     assert_eq!(folder_snapshot(&folder), before);
 }
+
+#[test]
+fn first_export_refuses_a_deleted_parent_task_missing_from_its_proof() {
+    let exchange = Exchange::unborn(1);
+    let service = &exchange.a.service;
+    crate::task_sync::directory::write_data_folder(&exchange.data(), &exchange.tree, &profile())
+        .unwrap();
+    exchange.commit("Publish a parent task");
+    let path = exchange
+        .checkout
+        .join(format!(".engram/tasks/{}.json", exchange.ids()[0].0));
+    fs::remove_file(&path).unwrap();
+    let data = exchange.data();
+    let envelope = exchange.checkout.join(".engram/project.json");
+    let original = fs::read(&envelope).unwrap();
+
+    let refused = service
+        .export_task_sync_data_folder(&data, &profile(), false, None, now())
+        .unwrap_err();
+    assert_basis_refusal(&refused, "uncommitted task deletion");
+    assert!(
+        service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .is_none()
+    );
+    assert!(owned_write(service, &data).is_none());
+    assert_eq!(fs::read(envelope).unwrap(), original);
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_edit_after_status_is_never_used_as_the_admitted_parent_preimage() {
+    for crlf in [false, true] {
+        let exchange = Exchange::new(2);
+        let service = &exchange.a.service;
+        let ids = exchange.ids();
+        let relative = format!(".engram/tasks/{}.json", ids[0].0);
+        if crlf {
+            checkout_crlf(&exchange, &[".engram/project.json", &relative]);
+        }
+        let data = exchange.data();
+        let head = service.task_sync_folder_head(&profile(), now()).unwrap();
+        let folder = data.checkout.join(".engram");
+        let path = data.checkout.join(relative);
+        let mut edited: crate::task_sync::TaskDocument =
+            crate::task_sync::parse(&fs::read(&path).unwrap()).unwrap();
+        edited.title.push_str(" — loose edit after status");
+        let bytes = crate::task_sync::pretty(&edited).unwrap();
+        let bytes = if crlf {
+            String::from_utf8(bytes)
+                .unwrap()
+                .replace('\n', "\r\n")
+                .into_bytes()
+        } else {
+            bytes
+        };
+        let envelope = fs::read(folder.join("project.json")).unwrap();
+        exchange.a.rename(&ids[..1], "local store edit");
+        let (edit_path, edit_bytes) = (path.clone(), bytes.clone());
+        super::task_sync_folder_export::BEFORE_EXPORT_PREIMAGES.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(edit_path, edit_bytes).unwrap();
+            }));
+        });
+
+        let refusal = service
+            .export_task_sync_data_folder(&data, &profile(), false, None, now())
+            .unwrap_err();
+        assert_basis_refusal(&refusal, "differs from the admitted commit");
+        assert_basis_refusal(&refusal, "Commit and import the edit");
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read(folder.join("project.json")).unwrap(), envelope);
+        assert_eq!(
+            service.task_sync_folder_head(&profile(), now()).unwrap(),
+            head
+        );
+        assert!(owned_write(service, &data).is_none());
+    }
+}
+
+#[test]
+fn export_names_the_basis_and_remedy_when_data_head_is_rewound() {
+    let exchange = Exchange::new(2);
+    let service = &exchange.a.service;
+    let older = exchange.data();
+    let older_commit = older.head_commit().unwrap();
+    exchange
+        .a
+        .rename(&exchange.ids()[..1], "publish a later edit");
+    service
+        .export_task_sync_data_folder(&older, &profile(), false, None, now())
+        .unwrap();
+    exchange.commit("Commit the later edit");
+    let latest = exchange.data();
+    let expected_commit = latest.head_commit().unwrap();
+    service
+        .export_task_sync_data_folder(&latest, &profile(), false, None, now())
+        .unwrap();
+    assert!(owned_write(service, &latest).is_none());
+    let basis = service.task_sync_folder_head(&profile(), now()).unwrap();
+
+    exchange.git(&["reset", "--hard", older_commit]);
+    let rewound = exchange.data();
+    assert_eq!(rewound.head_commit(), Some(older_commit));
+    let error = service
+        .export_task_sync_data_folder(&rewound, &profile(), false, None, now())
+        .unwrap_err();
+    assert_basis_refusal(
+        &error,
+        &format!(
+            "data HEAD {older_commit} does not match the admitted export basis {expected_commit}"
+        ),
+    );
+    let message = error.to_string();
+    assert!(message.contains(&format!("restore the data branch to {expected_commit}")));
+    assert!(message.contains("`engram task-sync export --rebuild`"));
+    assert!(!message.contains("ahead"));
+    assert!(!message.contains("`engram task-sync import`"));
+    assert_eq!(
+        service.task_sync_folder_head(&profile(), now()).unwrap(),
+        basis
+    );
+    assert!(owned_write(service, &rewound).is_none());
+}
+
+#[test]
+fn first_store_rebuild_of_an_existing_commit_requires_its_saved_basis() {
+    use crate::task_sync::{
+        TaskSyncRefusal::CommitContextRequired,
+        directory::{DestinationBasis, read_folder_basis},
+    };
+    let exchange = Exchange::unborn(1);
+    let service = &exchange.a.service;
+    crate::task_sync::directory::write_data_folder(&exchange.data(), &exchange.tree, &profile())
+        .unwrap();
+    exchange.commit("Publish another store's planning");
+    exchange.a.add("local replacement planning");
+    let export = |rebuild| {
+        service.export_task_sync_data_folder(&exchange.data(), &profile(), rebuild, None, now())
+    };
+    assert_eq!(export(true).unwrap().route, "rebuild");
+    let before = service.task_sync_folder_head(&profile(), now()).unwrap();
+    assert!(before.as_ref().unwrap().1.rebuild_needs_complete_import());
+    let journal = owned_write(service, &exchange.data()).unwrap();
+
+    let data = exchange.data();
+    let mut unfinished = journal.clone();
+    unfinished.published = false;
+    unfinished.retain(&data).unwrap();
+    let unfinished_bytes = unfinished.retained_bytes(&data).unwrap();
+    let envelope_path = data.checkout.join(".engram/project.json");
+    let envelope = fs::read(&envelope_path).unwrap();
+    for dry_run in [true, false] {
+        let refused = service
+            .import_task_sync_data_folder(&data, None, false, dry_run, None, now())
+            .unwrap_err();
+        assert_refused(
+            &refused,
+            CommitContextRequired,
+            "export` to finish the interrupted write",
+        );
+        assert_eq!(unfinished.retained_bytes(&data).unwrap(), unfinished_bytes);
+        assert_eq!(
+            service.task_sync_folder_head(&profile(), now()).unwrap(),
+            before
+        );
+        assert_eq!(fs::read(&envelope_path).unwrap(), envelope);
+    }
+    assert_eq!(export(false).unwrap().route, "unchanged");
+    assert_eq!(owned_write(service, &data).as_ref(), Some(&journal));
+
+    let basis = DestinationBasis::Recorded(Box::new(
+        read_folder_basis(&exchange.checkout.join(".engram/project.json")).unwrap(),
+    ));
+    for committed in [false, true] {
+        if committed {
+            exchange.commit("Publish the replacement planning");
+        }
+        assert_refused(
+            &export(false).unwrap_err(),
+            CommitContextRequired,
+            "this rebuild has no admitted comparison basis",
+        );
+        for dry_run in [false, true] {
+            assert_refused(
+                &service
+                    .import_task_sync_data_folder(
+                        &exchange.data(),
+                        None,
+                        false,
+                        dry_run,
+                        None,
+                        now(),
+                    )
+                    .unwrap_err(),
+                CommitContextRequired,
+                "this rebuild has no admitted comparison basis",
+            );
+        }
+        assert_eq!(
+            service.task_sync_folder_head(&profile(), now()).unwrap(),
+            before
+        );
+        assert_eq!(
+            owned_write(service, &exchange.data()).as_ref(),
+            Some(&journal)
+        );
+    }
+    let imported = service
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), false, false, None, now())
+        .unwrap();
+    assert_eq!(imported.route, "complete");
+    assert_eq!(
+        owned_write(service, &exchange.data()).as_ref(),
+        Some(&journal)
+    );
+    assert_eq!(export(false).unwrap().route, "unchanged");
+}
+
+#[test]
+fn import_refuses_a_task_resolution_commit_with_two_parents() {
+    use crate::task_sync::{
+        TaskSyncRefusal::CommitContextRequired,
+        folder_resolution::{TaskTextOverlap, TaskTextResolution},
+    };
+    let exchange = Exchange::new(1);
+    let task = exchange.ids()[0];
+    let base = exchange.data().head_commit().unwrap().to_owned();
+    let original_title = exchange.a.title(task);
+    exchange.a.rename(&[task], "local edit");
+    let local_title = exchange.a.title(task);
+    assert_ne!(local_title, original_title);
+
+    let second_raw = run(
+        &exchange.checkout,
+        &[
+            "commit-tree",
+            &format!("{base}^{{tree}}"),
+            "-p",
+            &base,
+            "-m",
+            "Second branch",
+        ],
+    );
+    let second = std::str::from_utf8(&second_raw).unwrap().trim().to_owned();
+    let merged_raw = run(
+        &exchange.checkout,
+        &[
+            "commit-tree",
+            &format!("{base}^{{tree}}"),
+            "-p",
+            &base,
+            "-p",
+            &second,
+            "-m",
+            "Two-parent merge commit",
+        ],
+    );
+    let merged = std::str::from_utf8(&merged_raw).unwrap().trim().to_owned();
+    exchange.git(&["merge", "--ff-only", &merged]);
+
+    let resolution = TaskTextResolution {
+        resolved_commit: merged,
+        overlaps: vec![TaskTextOverlap {
+            task,
+            incoming_commit: base,
+            base: None,
+            local: None,
+            incoming: None,
+        }],
+    };
+    let refused = exchange
+        .a
+        .service
+        .import_task_sync_data_folder_with_resolution(
+            &exchange.data(),
+            None,
+            false,
+            false,
+            None,
+            Some(&resolution),
+            now(),
+        )
+        .unwrap_err();
+    assert_refused(
+        &refused,
+        CommitContextRequired,
+        "must have exactly one parent",
+    );
+    assert_eq!(exchange.a.title(task), local_title);
+}
+
+#[test]
+fn export_refuses_an_inconsistent_task_graph_beside_held_removal() {
+    use crate::{task_sync::TaskSyncRefusal::InvalidGraph, work_service::WorkUpdateInput};
+    let exchange = Exchange::unborn(0);
+    let folder = exchange.checkout.join(".engram");
+    let held = exchange.a.add("Held task");
+    let sibling = exchange.a.add("Sibling task");
+    exchange
+        .a
+        .service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap();
+    let saved = exchange.root().join("own-basis.json");
+    fs::copy(folder.join("project.json"), &saved).unwrap();
+    exchange.commit("Publish held and sibling tasks");
+    let basis = crate::task_sync::directory::DestinationBasis::Recorded(Box::new(
+        crate::task_sync::directory::read_folder_basis(&saved).unwrap(),
+    ));
+    exchange
+        .a
+        .service
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), false, false, None, now())
+        .unwrap();
+
+    fs::remove_file(folder.join("tasks").join(format!("{}.json", held.0))).unwrap();
+    exchange.commit("Remove the held task elsewhere");
+    let imported = exchange
+        .a
+        .service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert_refused_and_held(&exchange.a, held, &imported.result);
+
+    exchange
+        .a
+        .service
+        .work_update_on(
+            Some(&sibling.0.to_string()),
+            WorkUpdateInput::AddPrerequisite {
+                prerequisite: held.0.to_string(),
+                idempotency_key: "add-prereq-held".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    let before = folder_snapshot(&folder);
+    let refused = exchange
+        .a
+        .service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap_err();
+    assert_refused(
+        &refused,
+        InvalidGraph,
+        "would publish an inconsistent task graph",
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+}
