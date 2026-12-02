@@ -2205,3 +2205,67 @@ fn a_git_commit_after_memory_planning_refuses_before_creating_the_component() {
     assert!(!folder.join("memories").exists());
     assert_eq!(fs::read(folder.join("project.json")).unwrap(), envelope);
 }
+
+#[test]
+fn memory_sync_refuses_a_published_key_whose_target_a_held_removal_keeps_out() {
+    use crate::{
+        domain::{ProjectMemoryRetiringTargetChange, ProjectMemoryRetiringTargetInput},
+        storage::TaskSyncTaskStatus,
+        task_sync::{
+            TaskSyncRefusal::RemovedPlanning,
+            directory::{DestinationBasis, read_folder_basis},
+        },
+    };
+    let exchange = Exchange::unborn(0);
+    let folder = exchange.checkout.join(".engram");
+    let target = exchange.a.add("Retiring target");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+
+    let saved = exchange.root().join("own-basis.json");
+    fs::copy(folder.join("project.json"), &saved).unwrap();
+    exchange.commit("Publish the target");
+    let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+    let empty = BTreeMap::new();
+    import_with_memories(&exchange.a, &exchange.data(), Some(&basis), false, &empty).unwrap();
+
+    exchange
+        .a
+        .service
+        .remember_project_memory_with_target(
+            "retires with the target".into(),
+            Some("rule".into()),
+            false,
+            None,
+            ProjectMemoryRetiringTargetChange::Set {
+                target: ProjectMemoryRetiringTargetInput::Local {
+                    work_ref: target.0.to_string(),
+                },
+            },
+            now(),
+        )
+        .unwrap();
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    exchange.commit("Publish the key");
+
+    fs::remove_file(folder.join("tasks").join(format!("{}.json", target.0))).unwrap();
+    exchange.commit("Remove the target elsewhere");
+    let held = import_with_memories(&exchange.a, &exchange.data(), None, false, &empty).unwrap();
+    assert!(
+        held.result.tasks.iter().any(|row| row.task == target
+            && row.status == TaskSyncTaskStatus::Refused
+            && row.reason.as_deref() == Some("execution_history")),
+        "{held:?}"
+    );
+
+    let before = folder_snapshot(&folder);
+    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
+    assert_refused(
+        &refused,
+        RemovedPlanning,
+        &format!(
+            "memory key rule is already in the folder and retires with task {}",
+            target.0
+        ),
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+}
