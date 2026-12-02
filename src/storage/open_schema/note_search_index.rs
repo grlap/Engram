@@ -18,7 +18,8 @@ impl SqliteStore {
         }
         let connection = open_sqlite_file(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(super::lock_wait::store_lock_wait())?;
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA cache_size = -262144;")?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        super::super::doctor::apply_maintenance_cache_size(&connection)?;
         connection.execute_batch(crate::durability::sqlite_synchronous_normal())?;
         if missing_note_index {
             work::note_index::require_missing_on(&connection)?;

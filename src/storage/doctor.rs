@@ -13,12 +13,23 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// Maintenance SQLite page cache (256 MiB) applied for the duration of
-/// `SqliteStore::verify_all()` so multi-gigabyte stores do not thrash SQLite's
-/// 2 MiB default cache. `mmap_size` is intentionally left untouched so I/O
-/// errors on damaged files or failing storage remain catchable SQLite errors
-/// rather than uncatchable SIGBUS / `EXCEPTION_IN_PAGE_ERROR` crashes.
+/// Minimum maintenance SQLite page cache (256 MiB) applied for the duration of
+/// `SqliteStore::verify_all()` and projection repair so multi-gigabyte stores
+/// do not thrash SQLite's 2 MiB default cache. `mmap_size` is intentionally
+/// left untouched so I/O errors on damaged files or failing storage remain
+/// catchable SQLite errors rather than uncatchable SIGBUS /
+/// `EXCEPTION_IN_PAGE_ERROR` crashes.
 const DOCTOR_VERIFY_CACHE_SIZE_KIB: i64 = -262_144;
+
+/// Upper cap for automatic maintenance SQLite page cache sizing (2 GiB on
+/// 64-bit hosts, 256 MiB on 32-bit hosts). SQLite allocates cache pages lazily
+/// on demand, so small databases consume only the pages they actually read
+/// while multi-gigabyte stores avoid 0%-hit-rate LRU thrashing across repeated
+/// index rebuilds and verification lookups.
+#[cfg(target_pointer_width = "64")]
+const DOCTOR_VERIFY_CACHE_MAX_KIB: i64 = -2_097_152;
+#[cfg(not(target_pointer_width = "64"))]
+const DOCTOR_VERIFY_CACHE_MAX_KIB: i64 = DOCTOR_VERIFY_CACHE_SIZE_KIB;
 
 /// Shared zero-allocation JSON wire helpers matching SQLite JSON1's
 /// first-key-wins selector and 1,000-level nesting depth limit (`JSON_MAX_DEPTH`).
@@ -728,6 +739,7 @@ impl DoctorObjectInventory {
                 "remote_terminal_origin"
                     | "remote_verification_association"
                     | "imported_evidence_consumption"
+                    | "work_observation"
             )
         {
             self.ids_by_kind
@@ -990,6 +1002,54 @@ pub(super) fn work_feed_required_object_kind(kind: &str) -> Option<&'static str>
     }
 }
 
+pub(in crate::storage) fn maintenance_cache_size_kib_for_db_bytes(db_bytes: i64) -> i64 {
+    let db_kib = db_bytes.max(0).saturating_add(1023) / 1024;
+    let min_kib = DOCTOR_VERIFY_CACHE_SIZE_KIB.saturating_neg();
+    let max_kib = DOCTOR_VERIFY_CACHE_MAX_KIB.saturating_neg();
+    -db_kib.clamp(min_kib, max_kib)
+}
+
+/// Computes the replacement `PRAGMA main.cache_size` value when the current
+/// setting is below the maintenance target for a database of `page_count` pages
+/// of `page_size` bytes.
+///
+/// Negative values (SQLite KiB units) are compared and raised in negative KiB
+/// units, where SQLite divides by `page_size + per-page metadata`. Positive
+/// values (explicit SQLite page counts) are compared and raised in positive
+/// page counts (`target_bytes / page_size`), guaranteeing that a caller's
+/// positive page-count limit is never lowered by SQLite's per-page overhead.
+fn maintenance_cache_target(current: i64, page_size: i64, page_count: i64) -> Option<i64> {
+    let safe_page_size = page_size.max(0);
+    let db_bytes = page_count.max(0).saturating_mul(safe_page_size);
+    let target_kib = maintenance_cache_size_kib_for_db_bytes(db_bytes);
+    if current > 0 && safe_page_size > 0 {
+        let target_bytes = target_kib.saturating_neg().saturating_mul(1024);
+        let target_pages = (target_bytes / safe_page_size).max(1);
+        (current < target_pages).then_some(target_pages)
+    } else if current <= 0 {
+        // Both `current` and `target_kib` are non-positive (0 means 0 pages,
+        // negative means KiB); more negative strictly increases capacity.
+        (current > target_kib).then_some(target_kib)
+    } else {
+        None
+    }
+}
+
+pub(in crate::storage) fn apply_maintenance_cache_size(
+    connection: &Connection,
+) -> Result<Option<i64>, StoreError> {
+    let main = Some("main");
+    let current: i64 = connection.pragma_query_value(main, "cache_size", |row| row.get(0))?;
+    let page_size: i64 = connection.pragma_query_value(main, "page_size", |row| row.get(0))?;
+    let page_count: i64 = connection.pragma_query_value(main, "page_count", |row| row.get(0))?;
+    if let Some(target) = maintenance_cache_target(current, page_size, page_count) {
+        connection.pragma_update(main, "cache_size", target)?;
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
 struct MaintenanceCacheGuard<'a> {
     connection: &'a Connection,
     previous_cache_size: Option<i64>,
@@ -997,23 +1057,7 @@ struct MaintenanceCacheGuard<'a> {
 
 impl<'a> MaintenanceCacheGuard<'a> {
     fn enter(connection: &'a Connection) -> Result<Self, StoreError> {
-        let main = Some("main");
-        let current: i64 = connection.pragma_query_value(main, "cache_size", |row| row.get(0))?;
-        let page_size: i64 = connection.pragma_query_value(main, "page_size", |row| row.get(0))?;
-        let current_bytes = if current < 0 {
-            current.saturating_neg().saturating_mul(1024)
-        } else {
-            current.saturating_mul(page_size)
-        };
-        let target_bytes = DOCTOR_VERIFY_CACHE_SIZE_KIB
-            .saturating_neg()
-            .saturating_mul(1024);
-        let previous_cache_size = if current_bytes < target_bytes {
-            connection.pragma_update(main, "cache_size", DOCTOR_VERIFY_CACHE_SIZE_KIB)?;
-            Some(current)
-        } else {
-            None
-        };
+        let previous_cache_size = apply_maintenance_cache_size(connection)?;
         Ok(Self {
             connection,
             previous_cache_size,

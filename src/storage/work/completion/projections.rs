@@ -557,7 +557,7 @@ impl SqliteStore {
         verify_blocker_rows(connection, &blocker_rows, &mut checked, &mut invalid)?;
         verify_evidence_rows(connection, &evidence_rows, &mut checked, &mut invalid)?;
         verify_restored_evidence_rows(connection, inventory, &mut checked, &mut invalid)?;
-        observation::verify_rows(connection, &mut checked, &mut invalid)?;
+        observation::verify_rows(connection, inventory, &mut checked, &mut invalid)?;
         verify_obligation_rows(
             connection,
             obligations,

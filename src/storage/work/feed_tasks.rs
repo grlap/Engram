@@ -67,18 +67,17 @@ pub(super) fn rebuild(connection: &Connection) -> Result<Vec<String>, StoreError
     connection.execute("DELETE FROM work_project_feed_tasks", [])?;
     connection.execute("DELETE FROM work_project_feed_coverage", [])?;
     let (rows, covered, findings) = derive(connection)?;
+    let mut insert_task = connection.prepare(
+        "INSERT INTO work_project_feed_tasks (project_id, position, work_id)
+         VALUES (?1, ?2, ?3)",
+    )?;
     for (project, position, work_id) in rows {
-        connection.execute(
-            "INSERT INTO work_project_feed_tasks (project_id, position, work_id)
-             VALUES (?1, ?2, ?3)",
-            params![project, position, work_id],
-        )?;
+        insert_task.execute(params![project, position, work_id])?;
     }
+    let mut insert_coverage = connection
+        .prepare("INSERT INTO work_project_feed_coverage (project_id, position) VALUES (?1, ?2)")?;
     for (project, position) in covered {
-        connection.execute(
-            "INSERT INTO work_project_feed_coverage (project_id, position) VALUES (?1, ?2)",
-            params![project, position],
-        )?;
+        insert_coverage.execute(params![project, position])?;
     }
     Ok(findings)
 }

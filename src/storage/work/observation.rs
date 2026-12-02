@@ -409,19 +409,58 @@ pub(super) fn rebuild(connection: &Connection) -> Result<Vec<String>, StoreError
     Ok(findings)
 }
 
-pub(super) fn verify_rows(
+fn collect_observation_ids(
     connection: &Connection,
-    checked: &mut usize,
-    invalid_rows: &mut Vec<String>,
-) -> Result<(), StoreError> {
-    let rows = connection
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+) -> Result<Vec<String>, StoreError> {
+    if let Some(inventory) = inventory {
+        // Rust `BTreeSet<String>` sorts by UTF-8 bytes, matching SQLite's
+        // `BINARY` collation only when the database encoding is UTF-8.
+        let encoding: String = connection.pragma_query_value(None, "encoding", |row| row.get(0))?;
+        if encoding.eq_ignore_ascii_case("UTF-8") {
+            let mut statement =
+                connection.prepare("SELECT observation_id FROM work_observations")?;
+            let mut rows = statement.query([])?;
+            let mut ids = std::collections::BTreeSet::new();
+            let mut valid_utf8 = true;
+            while let Some(row) = rows.next()? {
+                if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)?
+                    && let Ok(text) = std::str::from_utf8(bytes)
+                {
+                    ids.insert(text.to_owned());
+                } else {
+                    valid_utf8 = false;
+                    break;
+                }
+            }
+            if valid_utf8 {
+                for id in inventory.ids_by_kind("work_observation") {
+                    if !inventory.imported_evidence_ids.contains(id) {
+                        ids.insert(id.clone());
+                    }
+                }
+                return Ok(ids.into_iter().collect());
+            }
+        }
+    }
+    connection
         .prepare(
             "SELECT object_id FROM objects WHERE object_kind = 'work_observation'
         AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
         UNION SELECT observation_id FROM work_observations ORDER BY 1",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+pub(super) fn verify_rows(
+    connection: &Connection,
+    inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
+    checked: &mut usize,
+    invalid_rows: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let rows = collect_observation_ids(connection, inventory)?;
     let mut ordered = BTreeMap::<String, BTreeMap<i64, [i64; 2]>>::new();
     for stored_observation_id in rows {
         *checked += 1;

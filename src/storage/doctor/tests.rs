@@ -1023,3 +1023,270 @@ fn non_utf8_imported_row_ledger_order_and_non_string_use_project_match_sql() {
         "terminal contributor replay must preserve exact base first-error order"
     );
 }
+
+#[test]
+fn maintenance_cache_size_scales_with_db_bytes_and_clamps() {
+    assert_eq!(
+        maintenance_cache_size_kib_for_db_bytes(0),
+        DOCTOR_VERIFY_CACHE_SIZE_KIB
+    );
+    assert_eq!(
+        maintenance_cache_size_kib_for_db_bytes(-4096),
+        DOCTOR_VERIFY_CACHE_SIZE_KIB
+    );
+    assert_eq!(
+        maintenance_cache_size_kib_for_db_bytes(i64::MIN),
+        DOCTOR_VERIFY_CACHE_SIZE_KIB
+    );
+    assert_eq!(
+        maintenance_cache_size_kib_for_db_bytes(100 * 1024 * 1024),
+        DOCTOR_VERIFY_CACHE_SIZE_KIB
+    );
+    assert_eq!(
+        maintenance_cache_size_kib_for_db_bytes(i64::MAX),
+        DOCTOR_VERIFY_CACHE_MAX_KIB
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            maintenance_cache_size_kib_for_db_bytes(512 * 1024 * 1024),
+            -524_288
+        );
+        assert_eq!(
+            maintenance_cache_size_kib_for_db_bytes(512 * 1024 * 1024 + 1),
+            -524_289
+        );
+        assert_eq!(
+            maintenance_cache_size_kib_for_db_bytes(3 * 1024 * 1024 * 1024),
+            DOCTOR_VERIFY_CACHE_MAX_KIB
+        );
+        // Positive caller page counts near an adaptive threshold must be raised
+        // using a positive page count (never switched to a negative KiB value
+        // that SQLite divides by page_size + per-page metadata).
+        assert_eq!(
+            maintenance_cache_target(131_071, 4096, 131_072),
+            Some(131_072)
+        );
+        assert_eq!(maintenance_cache_target(131_072, 4096, 131_072), None);
+        assert_eq!(maintenance_cache_target(200_000, 4096, 131_072), None);
+        assert_eq!(
+            maintenance_cache_target(-2_000, 4096, 131_072),
+            Some(-524_288)
+        );
+        assert_eq!(maintenance_cache_target(-524_288, 4096, 131_072), None);
+        assert_eq!(maintenance_cache_target(-600_000, 4096, 131_072), None);
+    }
+
+    // Live connection check: positive page-count setting below target raises in
+    // positive page units and restores cleanly when MaintenanceCacheGuard drops;
+    // a positive setting at or above target is left untouched.
+    let store = SqliteStore::open_in_memory().expect("open cache target fixture");
+    let page_size: i64 = store
+        .connection
+        .pragma_query_value(Some("main"), "page_size", |row| row.get(0))
+        .expect("read page_size");
+    let expected_pages = (DOCTOR_VERIFY_CACHE_SIZE_KIB
+        .saturating_neg()
+        .saturating_mul(1024)
+        / page_size)
+        .max(1);
+    store
+        .connection
+        .pragma_update(Some("main"), "cache_size", expected_pages - 1)
+        .expect("set positive caller cache below threshold");
+    {
+        let _guard = MaintenanceCacheGuard::enter(&store.connection).expect("enter guard");
+        let active: i64 = store
+            .connection
+            .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))
+            .expect("read active cache_size");
+        assert_eq!(
+            active, expected_pages,
+            "positive caller cache below target must raise in positive page units"
+        );
+    }
+    let restored: i64 = store
+        .connection
+        .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))
+        .expect("read restored positive cache_size");
+    assert_eq!(restored, expected_pages - 1);
+
+    store
+        .connection
+        .pragma_update(Some("main"), "cache_size", expected_pages)
+        .expect("set positive caller cache at threshold");
+    assert_eq!(
+        apply_maintenance_cache_size(&store.connection).expect("no-op at threshold"),
+        None
+    );
+    let unchanged: i64 = store
+        .connection
+        .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))
+        .expect("read unchanged cache_size");
+    assert_eq!(unchanged, expected_pages);
+}
+
+#[test]
+fn work_observation_inventory_matches_sql_for_imported_non_utf8_and_utf16_stores() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OBS_TRACE_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let store = SqliteStore::open_in_memory().expect("open observation parity fixture");
+    let imported_obs = ObjectId::mint().to_string();
+    let native_obs = ObjectId::mint().to_string();
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = OFF;")
+        .expect("disable fk for fixture");
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES (?1, 'work_observation', ?2, '2026-11-30T00:00:00Z')",
+            params![imported_obs, b"{}".as_slice()],
+        )
+        .expect("insert imported work_observation");
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_task_sync_evidence_imported (object_id, admission_id)
+             VALUES (?1, '00000000000000000000000000000001')",
+            params![imported_obs],
+        )
+        .expect("mark work_observation imported");
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES (?1, 'work_observation', ?2, '2026-11-30T00:00:00Z')",
+            params![native_obs, b"{}".as_slice()],
+        )
+        .expect("insert native work_observation");
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("restore fk");
+
+    OBS_TRACE_SQL.with(|sql| sql.borrow_mut().clear());
+    store.connection.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                OBS_TRACE_SQL.with(|statements| statements.borrow_mut().push(sql.to_owned()));
+            }
+        }),
+    );
+    let all_findings = store
+        .verify_all()
+        .expect("verify_all on observation fixture")
+        .invalid_work_records;
+    store.connection.trace_v2(TraceEventCodes::empty(), None);
+    let traced = OBS_TRACE_SQL.with(RefCell::take);
+    assert!(
+        !traced
+            .iter()
+            .any(|sql| sql.contains("WHERE object_kind = 'work_observation'")),
+        "UTF-8 verify_all must use inventory fast path instead of rescanning objects for work_observation; traced={traced:?}"
+    );
+    let sql_findings = store
+        .verify_work_projections()
+        .expect("verify_work_projections on observation fixture")
+        .1;
+    assert!(
+        all_findings.contains(&format!("work_observation:{native_obs}")),
+        "native invalid work_observation must be flagged, got {all_findings:?}"
+    );
+    assert!(
+        !all_findings.contains(&format!("work_observation:{imported_obs}")),
+        "imported work_observation must be excluded, got {all_findings:?}"
+    );
+    assert_eq!(
+        all_findings, sql_findings,
+        "inventory path must preserve exact unsorted finding order"
+    );
+
+    // Non-UTF-8 observation_id in work_observations must fall back to base SQL
+    // and produce the exact same conversion error.
+    store
+        .connection
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO work_observations (observation_id, work_id, sequence, created_at_ms)
+             VALUES (CAST(x'ff' AS TEXT), '00000000-0000-0000-0000-000000000001', 1, 1);
+             PRAGMA foreign_keys = ON;",
+        )
+        .expect("insert non-UTF-8 observation_id");
+    let non_utf8_all = store.verify_all();
+    let non_utf8_sql = store.verify_work_projections();
+    assert!(
+        matches!(non_utf8_sql, Err(StoreError::Sqlite(_))),
+        "base SQL must fail on non-UTF-8 observation_id: {non_utf8_sql:?}"
+    );
+    assert_eq!(format!("{non_utf8_all:?}"), format!("{non_utf8_sql:?}"));
+
+    // UTF-16le database: Rust UTF-8 byte order differs from SQLite's UTF-16le
+    // BINARY collation for 'a' (0x61 0x00) vs U+0100 (0x00 0x01). Verify
+    // fallback to base SQL preserves exact unsorted finding order.
+    let directory = crate::test_support::temp_home().expect("utf16 temp dir");
+    let utf16_path = directory.path().join("utf16-obs.db");
+    {
+        let setup = Connection::open(&utf16_path).expect("create utf16 db");
+        setup
+            .execute_batch(
+                "PRAGMA encoding = 'UTF-16le'; CREATE TABLE __init (x INTEGER); DROP TABLE __init;",
+            )
+            .expect("initialize UTF-16le encoding");
+    }
+    let utf16_store = SqliteStore::open(&utf16_path).expect("open UTF-16le store");
+    let encoding: String = utf16_store
+        .connection
+        .pragma_query_value(None, "encoding", |row| row.get(0))
+        .expect("read encoding");
+    assert_eq!(encoding, "UTF-16le");
+    utf16_store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES ('a', 'work_observation', ?1, '2026-11-30T00:00:00Z')",
+            params![b"{}".as_slice()],
+        )
+        .expect("insert 'a' observation");
+    utf16_store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES ('\u{0100}', 'work_observation', ?1, '2026-11-30T00:00:00Z')",
+            params![b"{}".as_slice()],
+        )
+        .expect("insert U+0100 observation");
+    let utf16_obs_all: Vec<_> = utf16_store
+        .verify_all()
+        .expect("verify_all on UTF-16le store")
+        .invalid_work_records
+        .into_iter()
+        .filter(|finding| !finding.ends_with(":missing_work_feeds"))
+        .collect();
+    let utf16_obs_sql: Vec<_> = utf16_store
+        .verify_work_projections()
+        .expect("verify_work_projections on UTF-16le store")
+        .1
+        .into_iter()
+        .filter(|finding| !finding.ends_with(":missing_work_feeds"))
+        .collect();
+    assert_eq!(
+        utf16_obs_all,
+        vec![
+            "work_observation:\u{0100}".to_owned(),
+            "work_observation:a".to_owned(),
+        ],
+        "UTF-16le store must preserve SQLite UTF-16le BINARY order (U+0100 before 'a')"
+    );
+    assert_eq!(
+        utf16_obs_all, utf16_obs_sql,
+        "UTF-16le store must fall back to SQL and preserve exact unsorted observation finding order"
+    );
+}
