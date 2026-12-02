@@ -308,11 +308,6 @@ async fn observe(
 
 pub(super) struct DeltaGitIo<'a>(pub(super) GitIo<'a>);
 
-#[cfg(all(test, windows))]
-pub(in crate::task_sync::exchange) fn test_git_io(io: GitIo<'_>) -> impl DeltaAttemptIo + '_ {
-    DeltaGitIo(io)
-}
-
 impl DeltaAttemptIo for DeltaGitIo<'_> {
     async fn revalidate(
         &mut self,

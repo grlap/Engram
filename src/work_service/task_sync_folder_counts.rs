@@ -391,6 +391,10 @@ impl Exchange {
     pub(super) fn ids(&self) -> Vec<WorkId> {
         self.tree.tasks.iter().map(|task| task.id).collect()
     }
+
+    pub(super) fn root(&self) -> &Path {
+        self.home.path()
+    }
 }
 
 pub(super) fn counted_queries<T>(run: impl FnOnce() -> T) -> (T, BTreeMap<String, usize>) {

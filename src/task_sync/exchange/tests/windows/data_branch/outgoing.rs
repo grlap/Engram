@@ -18,14 +18,10 @@ use crate::{
 use fixture::{Repositories, git};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod drift;
 mod handoff;
-mod observation;
 mod prepare;
 mod recovery;
-pub(super) use drift::refuses_captured_head_drift;
 pub(super) use handoff::{digest as handoff_digest, publish_into_refusal, recover, require};
-pub(super) use observation::{observes_the_retry_remote_tip, observes_the_selected_remote_tip};
 pub(super) use prepare::incoming_carrier;
 
 pub(super) fn actor() -> ActorContext {

@@ -1453,3 +1453,548 @@ fn an_uncommitted_export_refuses_replacement_and_keeps_its_proof() {
         2
     );
 }
+
+fn remember(host: &super::task_sync_folder_counts::Host, key: &str, body: &str) {
+    host.service
+        .remember_project_memory(body.into(), Some(key.into()), false, None, now())
+        .unwrap();
+}
+
+fn export_with_memories(
+    host: &super::task_sync_folder_counts::Host,
+    data: &crate::task_sync::data_worktree::DataWorktree,
+    rebuild: bool,
+    recovery: Option<&std::path::Path>,
+) -> anyhow::Result<super::FolderExportReceipt> {
+    let lock = crate::task_sync::memories::directory::publication_lock(data)?;
+    let basis = crate::task_sync::memories::directory::committed(data, &host.service.project_id)?;
+    let resolutions = BTreeMap::new();
+    let mut admitted = None;
+    let export = super::FolderMemoryExport::publication(
+        data,
+        &host.service.project_id,
+        &basis,
+        &lock,
+        &resolutions,
+        recovery,
+        &mut admitted,
+    )?;
+    host.service
+        .export_task_sync_data_folder(data, &profile(), rebuild, Some(export), now())
+}
+
+fn import_with_memories(
+    host: &super::task_sync_folder_counts::Host,
+    data: &crate::task_sync::data_worktree::DataWorktree,
+    basis: Option<&crate::task_sync::directory::DestinationBasis>,
+    dry_run: bool,
+    options: &BTreeMap<String, crate::task_sync::memories::ImportOptions>,
+) -> anyhow::Result<super::FolderImportReceipt> {
+    let lock = crate::task_sync::memories::directory::publication_lock(data)?;
+    let (memories, bytes) =
+        crate::task_sync::memories::directory::read_locked_with_bytes(data, &lock)?;
+    let memory_import = super::MemoryImport {
+        fence: &lock,
+        selected: &memories,
+        options,
+        bytes,
+        on_retirement: None,
+    };
+    host.service.import_task_sync_data_folder(
+        data,
+        basis,
+        false,
+        dry_run,
+        Some(&memory_import),
+        now(),
+    )
+}
+
+fn folder_snapshot(folder: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(
+        base: &std::path::Path,
+        current: &std::path::Path,
+        out: &mut BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in fs::read_dir(current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if folder.exists() {
+        walk(folder, folder, &mut out);
+    }
+    out
+}
+
+fn copy_folder(source: &std::path::Path, target: &std::path::Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
+fn owned_journal_path(
+    service: &super::LocalWorkService,
+    data: &crate::task_sync::data_worktree::DataWorktree,
+) -> std::path::PathBuf {
+    let owner = service.folder_write_owner().unwrap();
+    data.git_directory.join(format!(
+        "engram-task-sync-folder-write-{}.json",
+        owner.as_str()
+    ))
+}
+
+fn confirmed_memory_exchange() -> Exchange {
+    let exchange = Exchange::unborn(0);
+    exchange.a.add("shared task");
+    remember(&exchange.a, "rule", "shared rule");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    exchange.commit("Publish task planning and memories");
+    let confirmed = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    assert_eq!(confirmed.route, "unchanged");
+    exchange
+}
+
+#[test]
+fn memory_sync_moved_tip_refuses_before_capability_cleanup() {
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    let retained = exchange.root().join("retained-memory-basis");
+    copy_folder(&folder, &retained);
+    let original = folder_snapshot(&folder);
+
+    let intended = fs::read(folder.join("project.json")).unwrap();
+    let pending = folder.join(format!("project-{}.pending", uuid::Uuid::new_v4()));
+    fs::write(&pending, &intended[..intended.len() / 2]).unwrap();
+    exchange.git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Move past the admitted tip",
+    ]);
+
+    let before = folder_snapshot(&folder);
+    let refused =
+        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap_err();
+    assert_basis_refusal(&refused, "restore the admitted tip");
+    let message = format!("{refused:#}");
+    assert!(message.contains("--memory-recovery-basis"), "{message}");
+    assert!(!message.contains("task-sync import"), "{message}");
+    assert_eq!(folder_snapshot(&folder), before);
+    assert!(pending.exists(), "capability staging must remain untouched");
+
+    exchange.git(&["reset", "--keep", "HEAD^"]);
+    let recovered =
+        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap();
+    assert_eq!(recovered.route, "unchanged");
+    assert!(!pending.exists());
+    assert_eq!(folder_snapshot(&folder), original);
+}
+
+#[test]
+fn memory_sync_discarded_combined_write_with_capability_staging_names_recovery() {
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    let retained = exchange.root().join("retained-memory-basis");
+    copy_folder(&folder, &retained);
+
+    exchange.a.add("second task");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    exchange.git(&["restore", "--worktree", "--", ".engram/project.json"]);
+    exchange.git(&["clean", "-f", "--", ".engram/tasks"]);
+    let intended = fs::read(folder.join("project.json")).unwrap();
+    let pending = folder.join(format!("project-{}.pending", uuid::Uuid::new_v4()));
+    fs::write(&pending, &intended[..intended.len() / 2]).unwrap();
+
+    let before = folder_snapshot(&folder);
+    let refused =
+        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap_err();
+    assert_basis_refusal(&refused, "the combined export is unfinished");
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("export --rebuild --include-memories --memory-recovery-basis"),
+        "{message}"
+    );
+    assert!(!message.contains("task-sync import"), "{message}");
+    assert_eq!(folder_snapshot(&folder), before);
+
+    let recovered =
+        export_with_memories(&exchange.a, &exchange.data(), true, Some(&retained)).unwrap();
+    assert_eq!(recovered.route, "rebuild");
+    assert_eq!(recovered.task_count, 2);
+    assert!(!pending.exists());
+}
+
+#[test]
+fn memory_sync_unbound_rebuild_names_combined_saved_basis() {
+    use crate::task_sync::{
+        TaskSyncRefusal::CommitContextRequired,
+        directory::{DestinationBasis, read_folder_basis},
+    };
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    exchange.git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Advance the unimported tip",
+    ]);
+    exchange.a.add("task to publish");
+    export_with_memories(&exchange.a, &exchange.data(), true, None).unwrap();
+    exchange.commit("Commit unbound rebuild");
+
+    let data = exchange.data();
+    let head = exchange
+        .a
+        .service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap();
+    let before = folder_snapshot(&folder);
+    let journal = owned_write(&exchange.a.service, &data).unwrap();
+    let proof_bytes = journal.retained_bytes(&data).unwrap();
+    let empty = BTreeMap::new();
+
+    for refused in [
+        export_with_memories(&exchange.a, &data, false, None).unwrap_err(),
+        import_with_memories(&exchange.a, &data, None, false, &empty).unwrap_err(),
+    ] {
+        assert_refused(
+            &refused,
+            CommitContextRequired,
+            "this rebuild has no admitted comparison basis",
+        );
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("import --basis OWN_EXPORT/project.json --include-memories"),
+            "{message}"
+        );
+        assert!(
+            message.contains("with your saved pre-merge rebuild envelope"),
+            "{message}"
+        );
+        assert_eq!(
+            exchange
+                .a
+                .service
+                .task_sync_folder_head(&profile(), now())
+                .unwrap(),
+            head
+        );
+        assert_eq!(journal.retained_bytes(&data).unwrap(), proof_bytes);
+        assert_eq!(folder_snapshot(&folder), before);
+    }
+
+    let basis = DestinationBasis::Recorded(Box::new(
+        read_folder_basis(&folder.join("project.json")).unwrap(),
+    ));
+    import_with_memories(&exchange.a, &data, Some(&basis), false, &empty).unwrap();
+    assert_ne!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        head
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+}
+
+#[test]
+fn memory_sync_invalid_proof_rebuild_names_combined_saved_basis() {
+    use crate::task_sync::directory::{DestinationBasis, read_folder_basis};
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    exchange.a.add("later task");
+    export_with_memories(&exchange.a, &exchange.data(), true, None).unwrap();
+    exchange.commit("Commit the combined rebuild");
+
+    let data = exchange.data();
+    let journal_path = owned_journal_path(&exchange.a.service, &data);
+    fs::write(&journal_path, b"{").unwrap();
+    let head = exchange
+        .a
+        .service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap();
+    let before = folder_snapshot(&folder);
+
+    let refused = export_with_memories(&exchange.a, &data, true, None).unwrap_err();
+    assert_basis_refusal(
+        &refused,
+        "import --basis OWN_EXPORT/project.json --include-memories",
+    );
+    assert!(
+        format!("{refused:#}").contains("with your saved pre-merge envelope"),
+        "{refused:#}"
+    );
+    assert_eq!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        head
+    );
+    assert_eq!(fs::read(&journal_path).unwrap(), b"{");
+    assert_eq!(folder_snapshot(&folder), before);
+
+    let basis = DestinationBasis::Recorded(Box::new(
+        read_folder_basis(&folder.join("project.json")).unwrap(),
+    ));
+    let empty = BTreeMap::new();
+    import_with_memories(&exchange.a, &data, Some(&basis), false, &empty).unwrap();
+    assert_ne!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        head
+    );
+}
+
+#[test]
+fn memory_sync_first_publication_recovery_requires_committed_memories() {
+    use crate::task_sync::{
+        TaskSyncRefusal::CommitContextRequired,
+        directory::{DestinationBasis, read_folder_basis},
+    };
+    let exchange = Exchange::unborn(0);
+    let folder = exchange.checkout.join(".engram");
+    exchange.a.add("first task");
+    remember(&exchange.a, "rule", "shared rule");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+
+    let saved = exchange.root().join("saved-project.json");
+    fs::copy(folder.join("project.json"), &saved).unwrap();
+    let data = exchange.data();
+    let mut unfinished = owned_write(&exchange.a.service, &data).unwrap();
+    assert_eq!(unfinished.parent, Some(ExportParent::Unborn));
+    assert!(unfinished.published);
+    unfinished.published = false;
+    unfinished.retain(&data).unwrap();
+    let proof_bytes = unfinished.retained_bytes(&data).unwrap();
+
+    exchange.git(&["add", "--", ".engram/project.json", ".engram/tasks"]);
+    exchange.git(&["commit", "-m", "Commit only the task phase"]);
+    assert!(folder.join("memories/rule/head.json").is_file());
+
+    let data = exchange.data();
+    let before = folder_snapshot(&folder);
+    let head = exchange
+        .a
+        .service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap();
+    let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+    let empty = BTreeMap::new();
+
+    let refused =
+        import_with_memories(&exchange.a, &data, Some(&basis), false, &empty).unwrap_err();
+    assert_refused(
+        &refused,
+        CommitContextRequired,
+        "clean committed task and memory folder",
+    );
+    assert!(
+        format!("{refused:#}")
+            .contains("import --basis OWN_EXPORT/project.json --include-memories"),
+        "{refused:#}"
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+    assert_eq!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        head
+    );
+    assert_eq!(unfinished.retained_bytes(&data).unwrap(), proof_bytes);
+
+    exchange.git(&["add", "--", ".engram/memories"]);
+    exchange.git(&["commit", "-m", "Commit the complete memory component"]);
+    let data = exchange.data();
+    import_with_memories(&exchange.a, &data, Some(&basis), false, &empty).unwrap();
+    assert_ne!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        head
+    );
+    assert!(owned_write(&exchange.a.service, &data).is_none());
+    assert_eq!(folder_snapshot(&folder), before);
+}
+
+#[test]
+fn memory_sync_explicit_recovery_restores_a_missing_retained_revision() {
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    let retained = exchange.root().join("retained-memory-basis");
+    copy_folder(&folder, &retained);
+    let expected = folder_snapshot(&folder);
+
+    let revision = fs::read_dir(folder.join("memories").join("rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "head.json")
+        .unwrap();
+    fs::remove_file(&revision).unwrap();
+
+    let before = folder_snapshot(&folder);
+    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
+    assert!(
+        matches!(
+            refused.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::InvalidProjectMemory(_))
+        ),
+        "{refused:#}"
+    );
+    assert!(
+        format!("{refused:#}").contains("active head must select exactly every revision file"),
+        "{refused:#}"
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+
+    let recovered =
+        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap();
+    assert_eq!(recovered.route, "unchanged");
+    assert_eq!(folder_snapshot(&folder), expected);
+    exchange.git(&["diff", "--exit-code", "HEAD", "--", ".engram"]);
+}
+
+#[test]
+fn memory_sync_revision_file_with_other_bytes_refuses_before_task_writes() {
+    use crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged;
+    let exchange = confirmed_memory_exchange();
+    let folder = exchange.checkout.join(".engram");
+    let revision = fs::read_dir(folder.join("memories").join("rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "head.json")
+        .unwrap();
+    let converted = String::from_utf8(fs::read(&revision).unwrap())
+        .unwrap()
+        .replace('\n', "\r\n");
+    fs::write(&revision, converted).unwrap();
+
+    exchange.a.add("task awaiting export");
+    let before = folder_snapshot(&folder);
+    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
+    assert_refused(&refused, MemoryExportComponentChanged, "CRLF");
+    assert_eq!(folder_snapshot(&folder), before, "no task file was written");
+}
+
+#[test]
+fn memory_sync_previews_its_own_combined_commit_without_consuming_the_proof() {
+    let exchange = Exchange::unborn(0);
+    let folder = exchange.checkout.join(".engram");
+    remember(&exchange.a, "rule", "shared rule");
+    exchange.a.add("shared task");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    exchange.commit("Publish combined planning");
+
+    let data = exchange.data();
+    let before_head = exchange
+        .a
+        .service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap();
+    let journal = owned_write(&exchange.a.service, &data).unwrap();
+    let before_proof = journal.retained_bytes(&data).unwrap();
+    let before_files = folder_snapshot(&folder);
+    let absent = BTreeMap::from([(
+        "absent".to_owned(),
+        crate::task_sync::memories::ImportOptions::default(),
+    )]);
+
+    for dry_run in [false, true] {
+        let refused = import_with_memories(&exchange.a, &data, None, dry_run, &absent).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("memory resolution names an absent selected key"),
+            "{refused:#}"
+        );
+        assert_eq!(folder_snapshot(&folder), before_files);
+        assert_eq!(
+            exchange
+                .a
+                .service
+                .task_sync_folder_head(&profile(), now())
+                .unwrap(),
+            before_head
+        );
+        assert_eq!(journal.retained_bytes(&data).unwrap(), before_proof);
+    }
+
+    let empty = BTreeMap::new();
+    let preview = import_with_memories(&exchange.a, &data, None, true, &empty).unwrap();
+    assert_eq!(preview.route, "incremental");
+    assert!(preview.memories.iter().any(|row| {
+        matches!(
+            row,
+            crate::task_sync::memories::KeyImportResult::Applied { key, .. } if key == "rule"
+        )
+    }));
+    assert_eq!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        before_head
+    );
+    assert_eq!(journal.retained_bytes(&data).unwrap(), before_proof);
+
+    import_with_memories(&exchange.a, &data, None, false, &empty).unwrap();
+    assert_ne!(
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap(),
+        before_head
+    );
+    assert!(owned_write(&exchange.a.service, &data).is_none());
+}
+
+#[test]
+fn export_refuses_unoccupied_folder_holding_other_hosts_planning() {
+    use crate::task_sync::TaskSyncRefusal::DestinationOccupied;
+    let exchange = Exchange::unborn(1);
+    crate::task_sync::directory::write_data_folder(&exchange.data(), &exchange.tree, &profile())
+        .unwrap();
+    exchange.commit("Publish another host's planning");
+
+    let folder = exchange.checkout.join(".engram");
+    let before = folder_snapshot(&folder);
+    let refused = exchange
+        .a
+        .service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap_err();
+    assert_refused(
+        &refused,
+        DestinationOccupied,
+        "the data folder already holds shared planning this host has not imported",
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+}

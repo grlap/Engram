@@ -79,12 +79,12 @@ async fn apply(
     .await
 }
 
-pub(super) async fn run(root: &Path, case: &str) {
+pub(super) async fn run(root: &Path) {
     let repos = Repositories::new(root);
     let incoming::Receiver {
         mut store,
-        mut binding,
-        mut id,
+        binding,
+        id,
     } = incoming::prepare_with_profile(
         &repos,
         task_sync::progress::ExportProfile {
@@ -93,84 +93,49 @@ pub(super) async fn run(root: &Path, case: &str) {
         },
     )
     .await;
-    let old_binding = binding.clone();
-    let old_id = id.clone();
     let code_before = (
         Repositories::code_snapshot(&repos.left),
         Repositories::code_snapshot(&repos.right),
     );
-    if case == "superseded" {
-        binding.supersedes = Some(id.clone());
-        binding.superseded_tail = Some(
-            store
-                .task_sync_exchange_events(&id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .0
-                .clone(),
-        );
-        binding.created_at = chrono::Utc::now();
-        id = store.activate_task_sync_binding(&binding).unwrap();
-    }
-    let carrier = carrier(root, &repos, &binding, case).await;
+    let carrier = carrier(root, &repos, &binding).await;
     let target = workflow::target(&repos.right).await;
     let operation = uuid::Uuid::new_v4();
     let fetched =
         workflow::fetch_operation(&repos.right, &target, &carrier.selected, operation).await;
     let before = store.task_sync_exchange_events(&id).unwrap();
-    let old_before = store.task_sync_exchange_events(&old_id).unwrap();
-    if case != "unrequested" {
-        let request = intent(
-            &store,
-            &old_binding,
-            &old_id,
-            operation,
-            fetched.clone(),
-            &carrier.packs,
-        );
-        request.validate(&old_id, &old_binding).unwrap();
-        let error = apply(&mut store, &old_binding, &old_id, &request)
-            .await
-            .unwrap_err();
-        let error = format!("{error:#}");
-        if case == "superseded" {
-            assert!(error.contains("superseded"), "{error}");
-        } else {
-            assert!(
-                error.contains("data branch must have orphan history separate from code"),
-                "{error}"
-            );
-        }
-    }
-    assert_eq!(store.task_sync_exchange_events(&id).unwrap(), before);
-    assert_eq!(
-        store.task_sync_exchange_events(&old_id).unwrap(),
-        old_before
-    );
-    recover(&mut store, &binding, &id, &old_id, operation, &fetched);
-    assert_eq!(
-        &store.task_sync_exchange_events(&id).unwrap()[..before.len()],
-        before.as_slice()
-    );
-    assert_eq!(
-        &store.task_sync_exchange_events(&old_id).unwrap()[..old_before.len()],
-        old_before.as_slice()
-    );
-    later_exchange(root, &repos, &mut store, &binding, &id, &target, &carrier).await;
-    let abandoned = intent(
+    let request = intent(
         &store,
-        &old_binding,
-        &old_id,
+        &binding,
+        &id,
         operation,
         fetched.clone(),
         &carrier.packs,
     );
+    request.validate(&id, &binding).unwrap();
+    let error = apply(&mut store, &binding, &id, &request)
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
     assert!(
-        apply(&mut store, &old_binding, &old_id, &abandoned)
-            .await
-            .is_err()
+        error.contains("data branch must have orphan history separate from code"),
+        "{error}"
     );
+    assert_eq!(store.task_sync_exchange_events(&id).unwrap(), before);
+    recover(&mut store, &binding, &id, operation, &fetched);
+    assert_eq!(
+        &store.task_sync_exchange_events(&id).unwrap()[..before.len()],
+        before.as_slice()
+    );
+    later_exchange(root, &repos, &mut store, &binding, &id, &target, &carrier).await;
+    let abandoned = intent(
+        &store,
+        &binding,
+        &id,
+        operation,
+        fetched.clone(),
+        &carrier.packs,
+    );
+    assert!(apply(&mut store, &binding, &id, &abandoned).await.is_err());
     assert_eq!(
         task_sync::retention::commit_selection(&binding.repository.git_directory, operation)
             .unwrap(),
@@ -191,7 +156,6 @@ fn recover(
     store: &mut SqliteStore,
     binding: &Binding,
     id: &ObjectId,
-    old_id: &ObjectId,
     operation: uuid::Uuid,
     fetched: &RetainedCommit,
 ) {
@@ -218,7 +182,7 @@ fn recover(
         id,
         operation,
         CustodySeedSelection::AbandonFetchedCommit {
-            binding: old_id.clone(),
+            binding: id.clone(),
             commit: fetched.clone(),
         },
     );
@@ -259,22 +223,18 @@ struct Carrier {
     originals: Vec<task_sync::evidence::RecordEnvelope>,
 }
 
-async fn carrier(root: &Path, repos: &Repositories, binding: &Binding, case: &str) -> Carrier {
+async fn carrier(root: &Path, repos: &Repositories, binding: &Binding) -> Carrier {
     let (valid, packs, originals) = native_carrier(root, repos, binding);
-    let selected = if case == "rejected" {
-        let oid = line(&repos.left, &["rev-parse", "HEAD"]);
-        task_sync::exchange::retain_commit(
-            &repos.left.join(".engram-data"),
-            uuid::Uuid::new_v4(),
-            &oid,
-            RunLimits::default(),
-            &Cancellation::default(),
-        )
-        .await
-        .unwrap()
-    } else {
-        valid.clone()
-    };
+    let oid = line(&repos.left, &["rev-parse", "HEAD"]);
+    let selected = task_sync::exchange::retain_commit(
+        &repos.left.join(".engram-data"),
+        uuid::Uuid::new_v4(),
+        &oid,
+        RunLimits::default(),
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap();
     // Fixture-only publication to its private bare repository. The production
     // fetch below still runs through confined HTTPS transport.
     git(

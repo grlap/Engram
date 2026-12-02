@@ -16,8 +16,8 @@ and explicitly rebuildable projections.
   rule, Greg approved one narrow on-disk SHA-256 exception on 2026-12-01 for
   recording a SQLite backup artifact's digest at capture and verifying it
   against its manifest digest during explicit `engram backup` (`push`,
-  `status --check-target`, `fetch`, `restore`) and `engram restore`
-  operations.)
+  `status --check-target`, `fetch`, `restore`) and `engram restore` operations
+  (never source/build/workspace inputs, executables, or ordinary files).)
 - No digest is pinned in source or tests; reference state is derived at runtime
   from the same writer being checked.
 - Established stores whose markers or durable shapes differ from the running

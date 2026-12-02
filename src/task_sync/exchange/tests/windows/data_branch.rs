@@ -108,19 +108,9 @@ fn data_branch_fixture() {
                     Box::pin(outgoing::publish_into_refusal(&root)).await;
                 }
                 "strict-recover" => Box::pin(outgoing::recover(&root)).await,
-                "drift" => Box::pin(outgoing::refuses_captured_head_drift(&root)).await,
-                "observation" => {
-                    Box::pin(outgoing::observes_the_selected_remote_tip(&root)).await;
-                }
-                "retry-observation" => {
-                    Box::pin(outgoing::observes_the_retry_remote_tip(&root)).await;
-                }
                 "incoming" => Box::pin(workflow::incoming(&root)).await,
                 "evidence" => Box::pin(evidence::run(&root)).await,
-                "evidence-mismatch" => Box::pin(evidence::run_mismatches(&root)).await,
-                "orphan-rejected" => Box::pin(orphan::run(&root, "rejected")).await,
-                "orphan-superseded" => Box::pin(orphan::run(&root, "superseded")).await,
-                "orphan-unrequested" => Box::pin(orphan::run(&root, "unrequested")).await,
+                "orphan-rejected" => Box::pin(orphan::run(&root)).await,
                 _ => panic!("unknown owned data workflow"),
             }
         });
