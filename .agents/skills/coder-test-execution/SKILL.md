@@ -5,6 +5,8 @@ description: Implement code and run meaningful tests without babysitting long-ru
 
 # Coder test execution
 
+**Primary goal — drive your package to completion:** You own your claimed item end to end until it closes with `done` and completes the project's cleanup procedure (for packages that land a change: implementation, focused checks, review pair, compact `READY` handoff, any integration bounce, and post-merge evaluation; for no-code items with no landing: direct evaluation on settled evidence). Stay focused and do not lose track of your active package to side issues, chatter, or unrelated work — file unrelated or confirmed out-of-scope discoveries as independent tracker roots and return immediately to finishing your own delivery, while keeping decision-owner routing and its named wake below for any unresolved open Medium+ finding or scope dispute.
+
 For a new mechanism or a significant behavior change, the item states the goal, the observed problem, the proposed behavior and its cost before code.
 
 1. Discover the project's own instructions, build commands, launcher and any changed-path/test mapping it has. Use those existing contracts and real commands; do not create another launcher, gate or selection guarantee.
