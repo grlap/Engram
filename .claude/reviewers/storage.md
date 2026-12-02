@@ -11,8 +11,11 @@ and explicitly rebuildable projections.
   digits and stay valid beside minted 32-digit ids.
 - A SHA-256 over RFC 8785 UTF-8 canonical JSON is a content fingerprint, used
   only where content is compared: idempotency intents, snapshot bodies, build
-  identity. It is never an id, a link, or a corruption check — SQLite guards
-  the bytes on disk.
+  identity. For canonical records it is never an id, a link, or a corruption
+  check — SQLite guards the bytes on disk. (Separate from this canonical-record
+  rule, Greg approved one narrow on-disk SHA-256 exception on 2026-12-01 for
+  verifying the SQLite backup artifact against its manifest digest during
+  explicit `engram backup` / `push` / `fetch` / `restore` operations.)
 - No digest is pinned in source or tests; reference state is derived at runtime
   from the same writer being checked.
 - Established stores whose markers or durable shapes differ from the running
@@ -42,5 +45,7 @@ and explicitly rebuildable projections.
 - Backups/exports are not confused with distributed sync or guaranteed erasure.
 - SQL uses parameters; paths and database creation cannot escape caller scope.
 
-Flag a check that presents a content fingerprint as if it were a record's
-identity, and a claim that recomputing one detects corruption.
+Flag a check that presents a canonical-record content fingerprint as if it were
+a record's identity, or claims recomputing a canonical-record fingerprint
+detects store corruption (outside the narrow Greg-approved SQLite backup-copy
+integrity exception).

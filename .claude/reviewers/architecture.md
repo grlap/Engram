@@ -32,9 +32,10 @@ For a new mechanism or a significant behavior change, the item states the goal, 
   to compute SHA-256). Only `source_id` is allowed for source/build/input
   identity; default answer is no — escalate to the developer (Greg) if an
   exception is ever thought necessary (Greg, 2026-11-30). Sole Greg-approved
-  exception (2026-12-01): SHA-256 of the produced SQLite backup artifact during
-  explicit `engram backup` / `restore` integrity verification (never inputs,
-  executables, or ordinary files).
+  exception (2026-12-01): SHA-256 of the SQLite backup artifact during explicit
+  `engram backup` / `push` / `fetch` / `restore` integrity verification against
+  its manifest digest (never source/build/workspace inputs, executables, or
+  ordinary files).
 - **Absolute ban on executable stamping:** Report as High/Medium, for removal or
   rewrite, any compile-time `build.rs` stamping, post-build binary patching, or
   runtime executable stamping (default answer is no — escalate to Greg for any
