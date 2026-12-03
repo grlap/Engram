@@ -55,16 +55,31 @@ mod store_copy;
 mod verification_applicability;
 use lock_wait::LockWait;
 #[cfg(test)]
-pub(crate) use lock_wait::with_store_lock_wait;
+pub(crate) use lock_wait::{copy_scope_depth, with_store_lock_wait};
+pub(in crate::storage) use lock_wait::{
+    in_copy_scope_for, install_copy_deadline_for, saved_ordinary_timeout_for,
+    wait_until as wait_for_lock_until,
+};
 use open_guard::OpenGuard;
 #[cfg(test)]
 pub(crate) use open_guard::again_while_another_opens;
 #[cfg(test)]
 pub(crate) use open_guard::overlap as open_lock_overlap;
-use protocol_retry::{OpenPhase, ProtocolRetry};
+#[cfg(not(test))]
+use protocol_retry::OpenPhase;
+use protocol_retry::ProtocolRetry;
+#[cfg(test)]
+pub(crate) use protocol_retry::{OpenPhase, inject_locking_protocol};
 pub use restore_copy::{LiveAuthority, RestoreCopyReport, installed_sidecar_problem};
 pub(crate) use store_copy::CopyProbePoint;
 pub use store_copy::{CopyInterrupt, VerifiedStoreCopy};
+
+/// Token returned by [`SqliteStore::enter_operation_deadline_wait`] to restore
+/// the connection's ordinary busy timeout when the lock guard drops.
+pub(crate) struct OperationWaitToken {
+    ordinary_timeout: std::time::Duration,
+    scope: lock_wait::CopyWaitScope,
+}
 
 #[cfg(test)]
 mod cold_open_tests;
@@ -160,12 +175,25 @@ impl SqliteStore {
     fn open_existing_read_only_with(path: &Path, retry: ProtocolRetry) -> Result<Self, StoreError> {
         let connection = Self::open_existing_read_only_connection(path)?;
         connection.pragma_update(None, "query_only", true)?;
-        Self::from_connection_with_lock_wait(
+        // Inside an operation's deadline the open's waits end at it, as a
+        // writable open's do; the store keeps its own wait afterwards.
+        let deadline = super::operation_deadline::current();
+        let _deadline = deadline.map(|deadline| lock_wait::CopyWaitScope::enter(Some(deadline)));
+        let ordinary = lock_wait::store_lock_wait();
+        let store = Self::from_connection_with_lock_wait(
             connection,
             None,
-            LockWait::Timeout(lock_wait::store_lock_wait()),
+            if deadline.is_some() {
+                LockWait::CopyDeadline
+            } else {
+                LockWait::Timeout(ordinary)
+            },
             retry,
-        )
+        )?;
+        if deadline.is_some() {
+            store.connection.busy_timeout(ordinary)?;
+        }
+        Ok(store)
     }
 
     /// A read-only SQLite connection to an existing store file, not yet
@@ -302,6 +330,7 @@ impl SqliteStore {
         Self::repair_core_rebuildable_content_on(&connection)?;
         let store = Self {
             connection,
+            connection_id: super::next_connection_id(),
             writer_admission: None,
             work_schema_version,
             host_path_policy: None,
@@ -662,8 +691,13 @@ impl SqliteStore {
         // lock wait of the open, for the open lock, each statement and each
         // retry, ends when the allowance does: the clock-read wait a copy uses
         // keeps that one expiry, so a busy store is refused while the host
-        // still waits for the answer.
-        let expiry = super::control_runtime::request_budget::expiry();
+        // still waits for the answer. Inside an operation's deadline, such as
+        // an evaluation's, the open's waits end at that deadline, so the open
+        // and the operation's later write share one budget.
+        let expiry = super::operation_deadline::earliest(
+            super::control_runtime::request_budget::expiry(),
+            super::operation_deadline::current(),
+        );
         // An open can wait a minute for another opener or writer. It is its
         // own operation, named even inside a control startup or request.
         let _warning = crate::operation_time::Warning::start("store open");
@@ -691,6 +725,54 @@ impl SqliteStore {
             store.connection.busy_timeout(ordinary)?;
         }
         Ok(store)
+    }
+
+    /// Bounds SQLite lock waits on this already-open connection to the active
+    /// operation's deadline; pass the returned token to
+    /// [`Self::leave_operation_deadline_wait`] before releasing the connection.
+    pub(crate) fn enter_operation_deadline_wait(
+        &self,
+    ) -> Result<Option<OperationWaitToken>, StoreError> {
+        let Some(deadline) = crate::storage::operation_deadline::current() else {
+            return Ok(None);
+        };
+        let pragma_timeout = std::time::Duration::from_millis(u64::from(
+            self.connection
+                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))?,
+        ));
+        let ordinary_timeout =
+            lock_wait::saved_ordinary_timeout_for(self.connection_id).unwrap_or(pragma_timeout);
+        let scope = lock_wait::wait_until_saving_timeout(
+            &self.connection,
+            self.connection_id,
+            deadline,
+            ordinary_timeout,
+        )?;
+        Ok(Some(OperationWaitToken {
+            ordinary_timeout,
+            scope,
+        }))
+    }
+
+    /// Restores the connection's ordinary busy timeout when no enclosing
+    /// clock-read wait scope remains for this connection.
+    pub(crate) fn leave_operation_deadline_wait(&self, token: OperationWaitToken) {
+        let OperationWaitToken {
+            ordinary_timeout,
+            scope,
+        } = token;
+        drop(scope);
+        if !lock_wait::in_copy_scope_for(self.connection_id) {
+            let _ = self.connection.busy_timeout(ordinary_timeout);
+        }
+    }
+
+    /// Current `PRAGMA busy_timeout` in milliseconds on this connection.
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_ms(&self) -> Result<u32, StoreError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))?)
     }
 
     /// The filesystem identity this opener resolved, if any.
@@ -843,10 +925,14 @@ impl SqliteStore {
         let mut restarted = false;
         // Where the refusal ended the first attempt, once the open retried.
         let mut retried_after: Option<OpenPhase> = None;
-        // SQLite's refusal comes after its own ten seconds; the open starts
-        // again until its lock wait ends, never earlier.
+        // SQLite's internal WAL-index recovery retry (`walTryBeginRead`) sleeps
+        // outside the busy handler (~10 s worst case) if entered before expiry;
+        // re-entering the open loop is gated by `retry_until` on the shared
+        // deadline clock.
         let retry_until = match retry {
-            ProtocolRetry::UntilWaitEnds => lock_wait.retry_limit(std::time::Instant::now()),
+            ProtocolRetry::UntilWaitEnds => {
+                lock_wait.retry_limit(crate::storage::operation_deadline::now())
+            }
             ProtocolRetry::Never => None,
         };
         loop {
@@ -874,6 +960,7 @@ impl SqliteStore {
                 }) => {
                     return Ok(Self {
                         connection,
+                        connection_id: super::next_connection_id(),
                         writer_admission: None,
                         work_schema_version,
                         host_path_policy,
@@ -885,7 +972,9 @@ impl SqliteStore {
                 Ok(OpenAttempt::InitializedMeanwhile) => restarted = true,
                 Err(error) if protocol_retry::is_locking_protocol(&error) => {
                     protocol_retry::end_attempt(&connection, phase)?;
-                    if retry_until.is_none_or(|until| std::time::Instant::now() >= until) {
+                    if retry_until
+                        .is_none_or(|until| crate::storage::operation_deadline::now() >= until)
+                    {
                         #[cfg(test)]
                         super::copy_trace::dispose(connection, "open admission failure");
                         return Err(protocol_retry::locking_protocol_refusal(
@@ -992,6 +1081,17 @@ impl SqliteStore {
             #[cfg(test)]
             if !building_schema_reference() {
                 cold_open_rendezvous();
+            }
+            if lock_wait == LockWait::CopyDeadline
+                && lock_wait
+                    .retry_limit(crate::storage::operation_deadline::now())
+                    .is_some_and(|limit| crate::storage::operation_deadline::now() >= limit)
+            {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("store open deadline passed before cold initialization".into()),
+                )
+                .into());
             }
             *phase = OpenPhase::ColdInitialization;
             connection.execute_batch("BEGIN IMMEDIATE;")?;
@@ -1210,6 +1310,18 @@ impl SqliteStore {
                     "injected cold-schema failure before commit".into(),
                 ));
             }
+            if lock_wait == LockWait::CopyDeadline
+                && lock_wait
+                    .retry_limit(crate::storage::operation_deadline::now())
+                    .is_some_and(|limit| crate::storage::operation_deadline::now() >= limit)
+            {
+                let _ = connection.execute_batch("ROLLBACK;");
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("store open deadline passed before cold initialization committed".into()),
+                )
+                .into());
+            }
             connection.execute_batch("COMMIT;")?;
             guard.release();
             protocol_retry::enter_phase(phase, OpenPhase::StoreSetup)?;
@@ -1231,13 +1343,22 @@ impl SqliteStore {
         phase: &mut OpenPhase,
         lock_wait: LockWait,
     ) -> Result<(), StoreError> {
-        let limit = lock_wait.retry_limit(std::time::Instant::now());
+        let limit = lock_wait.retry_limit(crate::storage::operation_deadline::now());
         loop {
             protocol_retry::enter_phase(phase, OpenPhase::JournalQuery)?;
             let mode =
                 connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
             if matches!(mode.as_str(), "wal" | "memory") {
                 return Ok(());
+            }
+            if lock_wait == LockWait::CopyDeadline
+                && limit.is_some_and(|limit| crate::storage::operation_deadline::now() >= limit)
+            {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("store open deadline passed before WAL journal switch".into()),
+                )
+                .into());
             }
             protocol_retry::enter_phase(phase, OpenPhase::JournalSwitch)?;
             match connection.execute_batch("PRAGMA journal_mode = WAL;") {
@@ -1252,9 +1373,18 @@ impl SqliteStore {
                             error.extended_code
                         )
                     });
-                    match lock_wait.retry_pause(limit, std::time::Instant::now()) {
-                        Some(pause) => std::thread::sleep(pause),
+                    match lock_wait.retry_pause(limit, crate::storage::operation_deadline::now()) {
+                        Some(pause) => crate::storage::operation_deadline::wait_pause(pause),
                         None => return Err(rusqlite::Error::SqliteFailure(error, message).into()),
+                    }
+                    // Inside a clock-read deadline (a copy's, a control
+                    // allowance's or an operation's), read the clock again
+                    // after the pause, so no try comes after the deadline.
+                    if lock_wait == LockWait::CopyDeadline
+                        && limit
+                            .is_some_and(|limit| crate::storage::operation_deadline::now() >= limit)
+                    {
+                        return Err(rusqlite::Error::SqliteFailure(error, message).into());
                     }
                 }
                 Err(error) => return Err(error.into()),

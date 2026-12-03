@@ -380,6 +380,13 @@ pub fn inspect(root: &Path, budget: Duration) -> Observation {
     inspect_with(root, budget, std::convert::identity)
 }
 
+/// Measure the sole committed-input predicate bounded by an exact absolute
+/// deadline, without re-anchoring a remaining duration against a later clock.
+pub(crate) fn inspect_until(root: &Path, deadline: Instant) -> Observation {
+    let _warning = crate::operation_time::Warning::start("source observation");
+    crate::committed_input::observe_until(root, deadline).finalized()
+}
+
 /// Keep the observation's warning active through the caller's final processing.
 pub fn inspect_with<T>(root: &Path, budget: Duration, finish: impl FnOnce(Observation) -> T) -> T {
     let _warning = crate::operation_time::Warning::start("source observation");

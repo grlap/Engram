@@ -117,10 +117,26 @@ impl LiveCurrency {
         {
             let workspace = &candidate.evidence.source_basis.workspace_id;
             result.roots.entry(workspace.clone()).or_insert_with(|| {
-                let observation = crate::source::inspect(
-                    std::path::Path::new(workspace),
-                    crate::source::MAX_BUDGET,
-                );
+                // Inside an operation's deadline the read uses that exact
+                // absolute instant directly, without re-anchoring a remaining
+                // duration against a later clock read.
+                let observation =
+                    if let Some(deadline) = crate::storage::operation_deadline::current() {
+                        let now = crate::storage::operation_deadline::now();
+                        if now >= deadline {
+                            return Err("the operation's time limit ended before the source read"
+                                .to_owned());
+                        }
+                        let cap = now
+                            .checked_add(crate::source::MAX_BUDGET)
+                            .map_or(deadline, |max| deadline.min(max));
+                        crate::source::inspect_until(std::path::Path::new(workspace), cap)
+                    } else {
+                        crate::source::inspect(
+                            std::path::Path::new(workspace),
+                            crate::source::MAX_BUDGET,
+                        )
+                    };
                 observation
                     .source_id
                     .map(|source_id| Measurement {

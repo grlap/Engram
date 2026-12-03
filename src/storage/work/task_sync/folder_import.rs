@@ -175,7 +175,7 @@ impl SqliteStore {
             // Dropping the transaction rolls every effect back.
             return Ok(outcome);
         }
-        transaction.commit().map_err(StoreError::from)?;
+        transaction.commit()?;
         Ok(outcome)
     }
 
@@ -248,7 +248,7 @@ impl SqliteStore {
         // no head either: the next import is the same complete one.
         if super::baseline::head(&transaction, &project)?.is_none() {
             check_tip()?;
-            transaction.commit().map_err(StoreError::from)?;
+            transaction.commit()?;
             return Ok(FolderImportApplied {
                 result,
                 head: None,
@@ -324,7 +324,7 @@ impl SqliteStore {
         };
         folder_head::append_on(&transaction, &next)?;
         check_tip()?;
-        transaction.commit().map_err(StoreError::from)?;
+        transaction.commit()?;
         Ok(FolderImportApplied {
             result,
             head: Some(next),

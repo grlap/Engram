@@ -39,6 +39,7 @@ fn diagnostics_writer_admission_keeps_native_fields_without_source_text() {
     let sink = Diagnostics::start(home.path(), "session-11296", Surface::Mcp);
     let error = crate::StoreError::WorkWriterAdmissionRefused {
         reason: crate::storage::WorkWriterAdmissionReason::BusyBudgetExhausted,
+        phase: crate::storage::WorkWriterAdmissionPhase::BeginImmediate,
         elapsed_ms: 10_007,
         budget_ms: 10_000,
         sqlite_primary_code: Some(rusqlite::ffi::SQLITE_BUSY),
@@ -67,6 +68,7 @@ fn diagnostics_writer_admission_keeps_native_fields_without_source_text() {
         .find(|row| row["event"]["code"] == "writer_admission_refused")
         .unwrap()["event"];
     assert_eq!(event["writer_admission"]["reason"], "busy_budget_exhausted");
+    assert_eq!(event["writer_admission"]["phase"], "begin_immediate");
     assert_eq!(event["writer_admission"]["elapsed_ms"], 10_007);
     assert_eq!(event["writer_admission"]["budget_ms"], 10_000);
     assert_eq!(
@@ -87,6 +89,33 @@ fn diagnostics_writer_admission_keeps_native_fields_without_source_text() {
     assert_eq!(mcp_event["writer_admission"], event["writer_admission"]);
     assert_eq!(mcp_event["reason"], event["reason"]);
     assert!(!serde_json::to_string(&rows).unwrap().contains(sentinel));
+
+    let rolled_back = crate::StoreError::WorkWriterAdmissionRefused {
+        reason: crate::storage::WorkWriterAdmissionReason::BusyBudgetExhausted,
+        phase: crate::storage::WorkWriterAdmissionPhase::BeforeCommit,
+        elapsed_ms: 1_200,
+        budget_ms: 1_000,
+        sqlite_primary_code: Some(rusqlite::ffi::SQLITE_BUSY),
+        sqlite_extended_code: Some(rusqlite::ffi::SQLITE_BUSY),
+        source: Box::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some(sentinel.into()),
+        )),
+    };
+    let rolled_back_json = serde_json::to_value(Fault::store(&rolled_back)).unwrap();
+    assert_eq!(
+        rolled_back_json["writer_admission"]["phase"],
+        "before_commit"
+    );
+    assert_eq!(rolled_back_json["writer_admission"]["elapsed_ms"], 1_200);
+    assert_eq!(rolled_back_json["writer_admission"]["budget_ms"], 1_000);
+    assert!(
+        rolled_back_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("rolled back")
+    );
+    assert!(!rolled_back_json.to_string().contains(sentinel));
 }
 
 #[test]

@@ -138,7 +138,7 @@ impl SqliteStore {
         if dry_run {
             transaction.rollback().map_err(StoreError::from)?;
         } else {
-            transaction.commit().map_err(StoreError::from)?;
+            transaction.commit()?;
         }
         Ok(crate::task_sync::memories::FolderImportOutcome {
             tasks,

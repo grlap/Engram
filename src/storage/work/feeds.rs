@@ -1593,7 +1593,7 @@ pub(super) fn expire_handoff_offers(
 }
 
 pub(super) fn replay_operation<T: DeserializeOwned>(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     operation: &str,
     key: &str,
     request_hash: &ObjectId,

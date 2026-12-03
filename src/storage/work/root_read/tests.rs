@@ -52,6 +52,47 @@ fn root_read_scope_never_joins_or_survives_a_writer() {
             .contains("read transaction")
     );
     transaction.rollback().unwrap();
+    // Settled-write response assembly may read inside a write transaction once
+    // writes are finished, but still refuses any mutation inside the scope.
+    let settled_tx = store.connection.unchecked_transaction().unwrap();
+    settled_tx
+        .execute(
+            "UPDATE work_root_executions SET revision = revision WHERE root_execution_id = ?1",
+            [id.0.to_string()],
+        )
+        .unwrap();
+    store
+        .work_root_read_settled_write(|scope| {
+            let active = scope.active_optional(work.work_id)?.unwrap();
+            let current = scope.current(id)?;
+            assert!(Rc::ptr_eq(&active, &current));
+            Ok(())
+        })
+        .unwrap();
+    let trailing_mutation = store.work_root_read_settled_write(|scope| {
+        let active = scope.active_optional(work.work_id)?.unwrap();
+        let current = scope.current(id)?;
+        assert!(Rc::ptr_eq(&active, &current));
+        store.connection.execute(
+            "UPDATE work_root_executions SET revision = revision WHERE root_execution_id = ?1",
+            [id.0.to_string()],
+        )?;
+        assert!(
+            scope
+                .current(id)
+                .unwrap_err()
+                .to_string()
+                .contains("read transaction")
+        );
+        Ok(())
+    });
+    assert!(
+        trailing_mutation
+            .unwrap_err()
+            .to_string()
+            .contains("read transaction")
+    );
+    settled_tx.rollback().unwrap();
     store
         .work_root_read_snapshot(|scope| {
             scope.current(id)?;

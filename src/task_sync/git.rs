@@ -28,9 +28,11 @@ pub(crate) use query::BEFORE_QUERY;
 pub(crate) use query::Failure as QueryFailure;
 pub(crate) use query::StderrPolicy as QueryStderrPolicy;
 pub(crate) use query::run as query;
+#[cfg(test)]
 pub(crate) use query::run_command as run_query_command;
+pub(crate) use query::run_command_until as run_query_command_until;
 pub(crate) use query::run_observed as query_observed;
-pub(crate) use query::stream_command as stream_query_command;
+pub(crate) use query::stream_command_until as stream_query_command_until;
 #[cfg(all(test, windows))]
 pub(crate) use query::test_clock::PendingQuery;
 #[cfg(test)]

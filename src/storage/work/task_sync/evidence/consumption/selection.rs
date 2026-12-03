@@ -186,7 +186,20 @@ pub(crate) fn measure_selected_on(
                 .map_err(store_error)
         })
         .transpose();
-    Ok(Some(LiveUses { measured, records }))
+    settle_measured_destination(measured, records)
+}
+
+fn settle_measured_destination(
+    measured: Result<Option<MeasuredDestination>>,
+    records: Vec<ImportedEvidenceConsumption>,
+) -> Result<Option<LiveUses>> {
+    match measured {
+        Err(error) if crate::storage::is_expired_phase_error(&error) => Err(error),
+        other => Ok(Some(LiveUses {
+            measured: other,
+            records,
+        })),
+    }
 }
 
 /// Recheck selection completeness at the caller's writer snapshot, including
@@ -390,5 +403,104 @@ impl LiveUses {
             });
         }
         Ok(selected_uses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{
+        StoreError, WorkWriterAdmissionPhase, WorkWriterAdmissionReason,
+        operation_deadline::{OperationDeadlineScope, advance_test_clock, with_test_clock},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn expired_destination_busy_surfaces_for_source_read_mapping() {
+        let busy_recovery = || {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy,
+                    extended_code: rusqlite::ffi::SQLITE_BUSY_RECOVERY,
+                },
+                Some("database is locked (recovery)".into()),
+            ))
+        };
+        with_test_clock(|_| {
+            let deadline = Duration::from_secs(6);
+            let scope = OperationDeadlineScope::lasting(deadline);
+            // Before expiry, measurement errors stay deferred inside LiveUses.
+            let deferred = settle_measured_destination(Err(busy_recovery()), Vec::new())
+                .expect("non-expired busy error stays deferred");
+            assert!(deferred.expect("some live uses").measured.is_err());
+
+            // Once expired, a transient busy error surfaces directly so the
+            // caller's SourceRead mapper preserves SQLITE_BUSY_RECOVERY.
+            advance_test_clock(deadline + Duration::from_millis(250));
+            let surfaced = settle_measured_destination(Err(busy_recovery()), Vec::new())
+                .err()
+                .expect("expired busy error must surface");
+            let mapped = crate::storage::map_expired_phase_error(
+                WorkWriterAdmissionPhase::SourceRead,
+                surfaced,
+            );
+            assert!(
+                matches!(
+                    &mapped,
+                    StoreError::WorkWriterAdmissionRefused {
+                        reason: WorkWriterAdmissionReason::BusyBudgetExhausted,
+                        phase: WorkWriterAdmissionPhase::SourceRead,
+                        elapsed_ms: 6_250,
+                        budget_ms: 6_000,
+                        sqlite_primary_code: Some(rusqlite::ffi::SQLITE_BUSY),
+                        sqlite_extended_code: Some(rusqlite::ffi::SQLITE_BUSY_RECOVERY),
+                        ..
+                    }
+                ),
+                "{mapped:?}"
+            );
+            // Non-busy measurement errors remain deferred even after expiry.
+            let non_busy = settle_measured_destination(Err(invalid("no named root")), Vec::new())
+                .expect("non-busy error stays deferred");
+            assert!(non_busy.expect("some live uses").measured.is_err());
+            drop(scope);
+
+            // SQLITE_PROTOCOL (15) also stays deferred before expiry and
+            // surfaces once expired so SourceRead preserves primary/extended 15.
+            let protocol = || {
+                StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_PROTOCOL),
+                    Some("locking protocol".into()),
+                ))
+            };
+            let _fresh_scope = OperationDeadlineScope::lasting(deadline);
+            let deferred_protocol = settle_measured_destination(Err(protocol()), Vec::new())
+                .expect("non-expired protocol error stays deferred");
+            assert!(deferred_protocol.expect("some live uses").measured.is_err());
+
+            advance_test_clock(deadline + Duration::from_millis(250));
+            let surfaced_protocol = settle_measured_destination(Err(protocol()), Vec::new())
+                .err()
+                .expect("expired protocol error must surface");
+            let mapped_protocol = crate::storage::map_expired_phase_error(
+                WorkWriterAdmissionPhase::SourceRead,
+                surfaced_protocol,
+            );
+            assert!(
+                matches!(
+                    &mapped_protocol,
+                    StoreError::WorkWriterAdmissionRefused {
+                        reason: WorkWriterAdmissionReason::BusyBudgetExhausted,
+                        phase: WorkWriterAdmissionPhase::SourceRead,
+                        elapsed_ms: 6_250,
+                        budget_ms: 6_000,
+                        sqlite_primary_code: Some(rusqlite::ffi::SQLITE_PROTOCOL),
+                        sqlite_extended_code: Some(rusqlite::ffi::SQLITE_PROTOCOL),
+                        ..
+                    }
+                ),
+                "{mapped_protocol:?}"
+            );
+        });
     }
 }

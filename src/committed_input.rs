@@ -28,7 +28,7 @@ struct Capture {
 
 // The source API owns the warning through observation and final result processing.
 pub(crate) fn observe(root: &Path, budget: Duration) -> crate::source::Observation {
-    use crate::source::{Observation, RefusalCode, Status};
+    use crate::source::{Observation, RefusalCode};
     if budget.is_zero() || budget > crate::source::MAX_BUDGET {
         return Observation::unavailable(
             None,
@@ -39,7 +39,22 @@ pub(crate) fn observe(root: &Path, budget: Duration) -> crate::source::Observati
             ),
         );
     }
-    let deadline = crate::operation_time::now() + budget;
+    observe_until(root, crate::operation_time::now() + budget)
+}
+
+/// Observe `root` bounded by the caller's exact absolute `deadline` without
+/// re-anchoring a remaining duration against a later clock read.
+pub(crate) fn observe_until(root: &Path, deadline: Instant) -> crate::source::Observation {
+    use crate::source::{Observation, RefusalCode, Status};
+    if crate::operation_time::now() >= deadline {
+        let mut observed = Observation::unavailable(
+            None,
+            RefusalCode::Deadline,
+            "source observation exceeded its deadline".into(),
+        );
+        observed.deadline = Some(deadline);
+        return observed;
+    }
     let mut known_root = None;
     let mut observed = match capture(root, deadline, &mut known_root) {
         Ok(value) => Observation {
@@ -266,11 +281,11 @@ impl Repository<'_, '_> {
         args: &[&str],
         read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let remaining = query_budget(self.deadline)?;
-        let result = crate::task_sync::git::stream_query_command(
+        ensure_before_deadline(self.deadline)?;
+        let result = crate::task_sync::git::stream_query_command_until(
             self.command(args),
             args[0],
-            remaining,
+            self.deadline,
             crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
             read,
         );
@@ -371,24 +386,23 @@ fn run_query(
     deadline: Instant,
     input: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let remaining = query_budget(deadline)?;
-    let result = crate::task_sync::git::run_query_command(
+    ensure_before_deadline(deadline)?;
+    let result = crate::task_sync::git::run_query_command_until(
         command,
         name,
         missing,
         input,
-        remaining,
+        deadline,
         crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
     );
     before_deadline(deadline, result)
 }
 
-fn query_budget(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(crate::operation_time::now());
-    if remaining.is_zero() {
+fn ensure_before_deadline(deadline: Instant) -> Result<()> {
+    if crate::operation_time::now() >= deadline {
         return Err(crate::task_sync::git::QueryFailure::Deadline.into());
     }
-    Ok(remaining)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,6 +23,46 @@ use super::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// The pause between two tries for the service's store connection while an
+/// operation's deadline bounds the wait.
+const CONNECTION_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Guard over the service's cached [`SqliteStore`] that also keeps its SQLite
+/// busy handler bounded to any active [`crate::storage::OperationDeadlineScope`]
+/// and restores its ordinary busy timeout before releasing the mutex.
+pub(super) struct LockedStore<'a> {
+    guard: MutexGuard<'a, SqliteStore>,
+    wait: Option<crate::storage::OperationWaitToken>,
+}
+
+impl std::ops::Deref for LockedStore<'_> {
+    type Target = SqliteStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for LockedStore<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for LockedStore<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.wait.take() {
+            self.guard.leave_operation_deadline_wait(token);
+        }
+    }
+}
+
+/// The refusal when another call held the service's store connection until
+/// the operation's deadline: a structured pre-write deadline refusal.
+fn connection_busy_past_deadline() -> StoreError {
+    crate::storage::deadline_passed_for(crate::storage::WorkWriterAdmissionPhase::StoreOpen)
+}
+
 thread_local! {
     /// One read word's read-only connection, while that word runs on this
     /// thread; see [`LocalWorkService::one_read_connection`].
@@ -222,10 +262,7 @@ impl LocalWorkService {
     /// The writable store with this session registered: the composition of
     /// [`Self::lock_store_at`] and [`Self::register_on`], for a path whose
     /// request checks all come before it.
-    pub(super) fn store_at(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<MutexGuard<'_, SqliteStore>, StoreError> {
+    pub(super) fn store_at(&self, now: DateTime<Utc>) -> Result<LockedStore<'_>, StoreError> {
         let mut store = self.lock_store_at(now)?;
         self.register_on(&mut store, now)?;
         Ok(store)
@@ -324,7 +361,14 @@ impl LocalWorkService {
                 return Ok(None);
             };
             if scope.store.is_none() {
-                let store = Rc::new(SqliteStore::open_existing_read_only(&self.database)?);
+                let store = Rc::new(
+                    SqliteStore::open_existing_read_only(&self.database).map_err(|error| {
+                        crate::storage::map_expired_phase_error(
+                            crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                            error,
+                        )
+                    })?,
+                );
                 // Every read of this word joins one transaction, so the
                 // word's parts share a single snapshot.
                 scope.origin_scope = Some(store.begin_held_read()?);
@@ -334,9 +378,14 @@ impl LocalWorkService {
         })?;
         match scoped {
             Some(store) => Ok(ReadStore(store)),
-            None => Ok(ReadStore(Rc::new(SqliteStore::open_existing_read_only(
-                &self.database,
-            )?))),
+            None => Ok(ReadStore(Rc::new(
+                SqliteStore::open_existing_read_only(&self.database).map_err(|error| {
+                    crate::storage::map_expired_phase_error(
+                        crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                        error,
+                    )
+                })?,
+            ))),
         }
     }
 
@@ -392,7 +441,7 @@ impl LocalWorkService {
     pub(super) fn record_store_at(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<MutexGuard<'_, SqliteStore>, StoreError> {
+    ) -> Result<LockedStore<'_>, StoreError> {
         self.lock_store_at(now)
     }
 
@@ -400,10 +449,7 @@ impl LocalWorkService {
     /// for reads a word makes before it knows its request is admitted, and
     /// for request checks that need the store. A word registers on this same
     /// guard with [`Self::register_on`] before its first write.
-    pub(super) fn lock_store_at(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<MutexGuard<'_, SqliteStore>, StoreError> {
+    pub(super) fn lock_store_at(&self, now: DateTime<Utc>) -> Result<LockedStore<'_>, StoreError> {
         self.validate_read_attribution(now)?;
         self.lock_validated_store()
     }
@@ -423,7 +469,7 @@ impl LocalWorkService {
         )
     }
 
-    fn lock_validated_store(&self) -> Result<MutexGuard<'_, SqliteStore>, StoreError> {
+    fn lock_validated_store(&self) -> Result<LockedStore<'_>, StoreError> {
         // Before opening, and before returning one already open.
         if self.read_only {
             return Err(StoreError::InvalidWork(
@@ -431,7 +477,12 @@ impl LocalWorkService {
             ));
         }
         if self.cached_store.get().is_none() {
-            let opened = SqliteStore::open_unresolved(&self.database)?;
+            let opened = SqliteStore::open_unresolved(&self.database).map_err(|error| {
+                crate::storage::map_expired_phase_error(
+                    crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                    error,
+                )
+            })?;
             // A simultaneous first call may win initialization. Dropping this
             // redundant opener is safe; both opened the same canonical store.
             let _ = self.cached_store.set(Mutex::new(opened));
@@ -443,15 +494,56 @@ impl LocalWorkService {
         })?;
         let started = crate::phase_trace::start();
         let mutex_started = crate::diagnostics::transaction::mutex_start();
-        let store = cached.lock();
+        let store = match crate::storage::operation_deadline::current() {
+            None => cached.lock(),
+            // Another call on this service, such as a concurrent MCP word,
+            // may hold the connection; an operation's deadline ends this wait
+            // as it ends the waits for SQLite's own locks.
+            Some(deadline) => {
+                let mut warning = None;
+                loop {
+                    match cached.try_lock() {
+                        Ok(store) => break Ok(store),
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => break Err(poisoned),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            warning.get_or_insert_with(|| {
+                                crate::operation_time::Warning::start("store connection wait")
+                            });
+                            // Never sleep past the deadline, and read the clock
+                            // again before the next try, so no try comes after it.
+                            let left = deadline.saturating_duration_since(
+                                crate::storage::operation_deadline::now(),
+                            );
+                            if !left.is_zero() {
+                                crate::storage::operation_deadline::wait_pause(
+                                    left.min(CONNECTION_POLL),
+                                );
+                            }
+                            if crate::storage::operation_deadline::now() >= deadline {
+                                crate::diagnostics::transaction::mutex_finished(mutex_started);
+                                crate::phase_trace::finish(
+                                    crate::phase_trace::Phase::StoreMutexWait,
+                                    started,
+                                );
+                                return Err(connection_busy_past_deadline());
+                            }
+                        }
+                    }
+                }
+            }
+        };
         crate::diagnostics::transaction::mutex_finished(mutex_started);
         crate::phase_trace::finish(crate::phase_trace::Phase::StoreMutexWait, started);
-        let store = store.map_err(|_| {
+        let guard = store.map_err(|_| {
             StoreError::InvalidWorkProjection(
                 "local work service SQLite connection lock is poisoned".into(),
             )
         })?;
-        Ok(store)
+        // When an operation deadline is active, bound SQLite lock waits on the
+        // cached connection for the full duration this guard is held (covering
+        // target resolution, preflight reads, writes, and post-commit reads).
+        let wait = guard.enter_operation_deadline_wait()?;
+        Ok(LockedStore { guard, wait })
     }
 
     pub(crate) fn diagnostic_store_fingerprint(&self) -> crate::diagnostics::Fingerprint {
@@ -459,7 +551,7 @@ impl LocalWorkService {
     }
 
     #[cfg(test)]
-    pub(super) fn store(&self) -> Result<MutexGuard<'_, SqliteStore>, StoreError> {
+    pub(super) fn store(&self) -> Result<LockedStore<'_>, StoreError> {
         self.store_at(Utc::now())
     }
 
@@ -1147,6 +1239,29 @@ impl LocalWorkService {
         Ok(view)
     }
 
+    pub(super) fn focus_view_settled_in_scope(
+        &self,
+        store: &SqliteStore,
+        work_id: WorkId,
+        with_memories: bool,
+        with_latest_evidence: bool,
+        now: DateTime<Utc>,
+        scope: &crate::storage::RootReadScope<'_>,
+    ) -> Result<WorkFocusView, StoreError> {
+        let mut view = self.focus_view_in_scope(
+            store,
+            work_id,
+            with_memories,
+            with_latest_evidence,
+            FocusText::Summary,
+            now,
+            scope,
+        )?;
+        fit_focus_response(&mut view)?;
+        ensure_agent_response_budget(&view, "work_focus")?;
+        Ok(view)
+    }
+
     // Count and field bounds apply here; only the emitted representation may
     // decide whether whole rows need shedding for bytes.
     #[allow(
@@ -1762,7 +1877,7 @@ impl LocalWorkService {
         })
     }
 
-    fn work_guidance_in_scope(
+    pub(super) fn work_guidance_in_scope(
         &self,
         store: &SqliteStore,
         work_id: WorkId,

@@ -25,7 +25,6 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use super::lock_wait::LockWait;
 use crate::storage::StoreError;
@@ -103,14 +102,23 @@ impl OpenGuard {
             crate::storage::copy_trace::mark(|| "open: no open lock to be had".into());
             return Ok(Self::none());
         };
-        let limit = lock_wait.retry_limit(Instant::now());
+        let limit = lock_wait.retry_limit(crate::storage::operation_deadline::now());
         loop {
             match file.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
-                    match lock_wait.retry_pause(limit, Instant::now()) {
-                        Some(pause) => std::thread::sleep(pause),
+                    match lock_wait.retry_pause(limit, crate::storage::operation_deadline::now()) {
+                        Some(pause) => crate::storage::operation_deadline::wait_pause(pause),
                         None => return Err(open_lock_busy()),
+                    }
+                    // Inside a clock-read deadline (a copy's, a control
+                    // allowance's or an operation's), read the clock again
+                    // after the pause, so no try comes after the deadline.
+                    if lock_wait == LockWait::CopyDeadline
+                        && limit
+                            .is_some_and(|limit| crate::storage::operation_deadline::now() >= limit)
+                    {
+                        return Err(open_lock_busy());
                     }
                 }
                 // A file system that cannot lock, or cannot lock through a
@@ -256,9 +264,9 @@ fn open_lock_busy() -> StoreError {
 pub(crate) fn again_while_another_opens<T, E: std::fmt::Display>(
     mut attempt: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
-    let waiting = Instant::now();
+    let waiting = std::time::Instant::now();
     loop {
-        let began = Instant::now();
+        let began = std::time::Instant::now();
         match attempt() {
             Err(error) if error.to_string().contains(OPEN_LOCK_BUSY_REFUSAL) => {
                 let waited = began.elapsed();

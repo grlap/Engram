@@ -6,14 +6,21 @@
 )]
 
 mod acceptance_evaluation;
-pub(crate) use acceptance_evaluation::attempt_identity as acceptance_attempt_identity;
 pub(in crate::storage) use acceptance_evaluation::read_named_root_sighting_on;
 pub use acceptance_evaluation::{
     AcceptanceEvaluationReadiness, AcceptanceEvaluationReceipt, AcceptanceEvaluationStatus,
 };
 pub(crate) use acceptance_evaluation::{AssessedAcceptanceEvaluation, SourceObservationRecord};
 pub(crate) use acceptance_evaluation::{
-    validate_evaluation_metadata, validate_evaluation_verdicts,
+    AttemptIdentity, attempt_identity as acceptance_attempt_identity,
+};
+pub(crate) use acceptance_evaluation::{
+    is_transient_busy as is_transient_busy_error, validate_evaluation_metadata,
+    validate_evaluation_verdicts,
+};
+#[cfg(test)]
+pub(crate) use acceptance_evaluation::{
+    with_after_measurement_hook, with_preflight_read_error_hook, with_replay_probe_error_hook,
 };
 mod binding_read;
 pub(crate) use binding_read::BindingReadRequest;
@@ -88,15 +95,26 @@ pub(crate) use session::PendingWorkProtocolAttempt;
 #[cfg(test)]
 pub(crate) use session::before_refused_retirement;
 pub(in crate::storage) use session::register_process_default_in_write;
-pub use writer_admission::WorkWriterAdmissionReason;
 pub(crate) use writer_admission::WriterAdmissionWindow;
 #[cfg(test)]
 pub(crate) use writer_admission::advance_writer_admission_window;
 pub(crate) use writer_admission::begin_immediate;
 #[cfg(test)]
+pub(crate) use writer_admission::classify_begin_immediate_error;
+#[cfg(test)]
 pub(crate) use writer_admission::last_writer_admission_allowance;
 #[cfg(test)]
 pub(crate) use writer_admission::with_writer_admission_test_policy;
+#[cfg(test)]
+pub(crate) use writer_admission::with_writer_commit_hook;
+#[cfg(test)]
+pub(crate) use writer_admission::with_writer_settle_hook;
+#[cfg(test)]
+pub(crate) use writer_admission::writer_admission_acquisitions;
+pub use writer_admission::{WorkWriterAdmissionPhase, WorkWriterAdmissionReason};
+pub(crate) use writer_admission::{
+    deadline_passed_for, is_expired_phase_error, map_expired_phase_error,
+};
 mod status;
 pub(in crate::storage) mod task_sync;
 pub(crate) use status::SelectedStatusNote;

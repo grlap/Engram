@@ -65,12 +65,22 @@ writer admission classification. Control-surface records keep their existing
 native codes, including `sqlite_busy`, `sqlite_locked` and
 `writer_admission_refused`.
 
-A typed writer-admission refusal retains the native admission reason,
-elapsed wait, budget and SQLite primary/extended codes in `writer_admission`.
-These timings describe admission for that transaction; they are distinct from
-the surrounding handler duration. The refusal proves that transaction was
-not started, while earlier transactions of the same word may have committed.
-No manual retry or attempts count is invented, and SQLite error text is excluded.
+A typed writer-admission refusal retains the admission reason, refusal phase
+(`begin_immediate`, `before_commit`, `read_only_replay`, `source_read`, or
+`store_open`), elapsed wait, budget and SQLite primary/extended codes in
+`writer_admission`. When `phase` is `begin_immediate` outside an expired shared
+operation deadline, those timings describe admission for that transaction, the
+SQLite codes are the native admission outcome, and the refusal proves that
+transaction was not started (while earlier transactions of the same word may
+have committed). When a shared operation deadline expires, `elapsed_ms` and
+`budget_ms` report the shared operation window, and refusals produced before a
+SQLite return carry a synthetic `SQLITE_BUSY` code: `begin_immediate` still
+proves that transaction was not started, `before_commit` confirms the
+transaction was rolled back before `COMMIT`, `read_only_replay` and
+`source_read` occurred with no write transaction started, and `store_open`
+establishes that word writer admission never started (rolling back any
+uncommitted cold store initialization attempt if one was in progress). No manual retry or attempts count
+is invented, and SQLite error text is excluded.
 
 ## Observed store transaction intervals
 

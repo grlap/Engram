@@ -1488,6 +1488,20 @@ impl LocalWorkService {
         receipt: serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<WorkUpdateResult, StoreError> {
+        store.work_root_read_snapshot(|scope| {
+            self.work_update_result_in_scope(store, operation, work_id, receipt, now, scope)
+        })
+    }
+
+    pub(super) fn work_update_result_in_scope(
+        &self,
+        store: &SqliteStore,
+        operation: &str,
+        work_id: WorkId,
+        receipt: serde_json::Value,
+        now: DateTime<Utc>,
+        scope: &crate::storage::RootReadScope<'_>,
+    ) -> Result<WorkUpdateResult, StoreError> {
         // Detach returns the independent successor and a next-ready claim the
         // selected child, not the item the request named. This also applies
         // when recovering a core commit without a protocol receipt.
@@ -1496,42 +1510,38 @@ impl LocalWorkService {
         } else {
             work_id
         };
-        // Built after the update committed: one read commit, so a concurrent
-        // write cannot make a committed update report a false inconsistency.
-        store.work_read_snapshot(|store| {
-            let guidance = self.work_guidance(store, work_id, now)?;
-            let control_binding = if operation == "claim" || operation == "claim_next_ready" {
-                guidance
-                    .claim
-                    .as_ref()
-                    .map(|claim| store.get_work_run(claim.run_id))
-                    .transpose()?
-                    .map(|run| {
-                        bindable_control_work_binding(
-                            store,
-                            &self.project_id,
-                            &self.session_id,
-                            &guidance.status.work,
-                            &run,
-                            guidance.claim.as_ref(),
-                            now,
-                        )
-                    })
-                    .transpose()?
-                    .flatten()
-            } else {
-                None
-            };
-            let result = WorkUpdateResult {
-                operation: operation.to_owned(),
-                receipt: compact_mutation_receipt(&guidance.status.work, control_binding, receipt),
-                obligations: compact_obligations(&guidance.status),
-                obligation_page: work_obligation_page(store, work_id)?,
-                allowed_next: guidance.allowed_next,
-            };
-            ensure_agent_response_budget(&result, "work_update")?;
-            Ok(result)
-        })
+        let guidance = self.work_guidance_in_scope(store, work_id, now, scope)?;
+        let control_binding = if operation == "claim" || operation == "claim_next_ready" {
+            guidance
+                .claim
+                .as_ref()
+                .map(|claim| store.get_work_run(claim.run_id))
+                .transpose()?
+                .map(|run| {
+                    bindable_control_work_binding(
+                        store,
+                        &self.project_id,
+                        &self.session_id,
+                        &guidance.status.work,
+                        &run,
+                        guidance.claim.as_ref(),
+                        now,
+                    )
+                })
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let result = WorkUpdateResult {
+            operation: operation.to_owned(),
+            receipt: compact_mutation_receipt(&guidance.status.work, control_binding, receipt),
+            obligations: compact_obligations(&guidance.status),
+            obligation_page: work_obligation_page(store, work_id)?,
+            allowed_next: guidance.allowed_next,
+        };
+        ensure_agent_response_budget(&result, "work_update")?;
+        Ok(result)
     }
 }
 

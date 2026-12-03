@@ -59,8 +59,103 @@ pub const EVALUATE_WORD_ONLY_RESERVE: usize = 3072;
 
 const SERVICE_ENVELOPE_BUDGET: usize = MAX_AGENT_WORK_RESPONSE_BYTES - EVALUATE_WORD_RESERVE;
 
+struct OwedReplay {
+    run: crate::domain::WorkRunId,
+    registration_owed: bool,
+    focus_owed: bool,
+}
+
+enum ReplaySnapshotOutcome {
+    Answered(Box<(WorkEvaluateResult, Option<crate::WorkFocusView>)>),
+    Owed(OwedReplay),
+    Miss,
+}
+
+fn map_preflight_expiry(error: StoreError) -> StoreError {
+    crate::storage::map_expired_phase_error(
+        crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+        error,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_REPLAY_SETTLE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_REPLAY_RESPONSE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_before_replay_settle_hook<T>(
+    hook: impl FnOnce() + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEFORE_REPLAY_SETTLE_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = BEFORE_REPLAY_SETTLE_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    act()
+}
+
+#[cfg(test)]
+fn fire_before_replay_settle_hook() {
+    let hook = BEFORE_REPLAY_SETTLE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_replay_response_hook<T>(
+    hook: impl FnOnce() + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_REPLAY_RESPONSE_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        AFTER_REPLAY_RESPONSE_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    act()
+}
+
+#[cfg(test)]
+fn fire_after_replay_response_hook() {
+    let hook = AFTER_REPLAY_RESPONSE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 impl LocalWorkService {
-    /// Records one acceptance evaluation on the targeted item's active run.
+    /// The evaluation alone, without the item's view, for tests that read
+    /// only the evaluation's result.
+    #[cfg(test)]
+    pub(crate) fn work_evaluate_on(
+        &self,
+        input: &WorkEvaluateInput,
+        now: DateTime<Utc>,
+    ) -> Result<WorkEvaluateResult, StoreError> {
+        self.evaluate_on(input, false, now)
+            .map(|(result, _)| result)
+    }
+
+    /// Records one acceptance evaluation on the targeted item's active run,
+    /// and returns it with the item's view captured atomically inside the
+    /// committing transaction (or read-only replay snapshot) before `COMMIT`,
+    /// so no SQLite read runs after commit.
     ///
     /// # Errors
     ///
@@ -69,11 +164,26 @@ impl LocalWorkService {
     /// for policy, identity, criteria, provenance, or size reasons, or the
     /// row-free response envelope cannot fit the agent budget (checked
     /// before anything is recorded).
-    pub(crate) fn work_evaluate_on(
+    pub(crate) fn work_evaluate_viewed_on(
         &self,
         input: &WorkEvaluateInput,
         now: DateTime<Utc>,
-    ) -> Result<WorkEvaluateResult, StoreError> {
+    ) -> Result<(WorkEvaluateResult, crate::WorkFocusView), StoreError> {
+        let (result, view) = self.evaluate_on(input, true, now)?;
+        let view = view.ok_or_else(|| {
+            StoreError::InvalidWorkProjection(
+                "work_evaluate response view missing after atomic evaluation".into(),
+            )
+        })?;
+        Ok((result, view))
+    }
+
+    fn evaluate_on(
+        &self,
+        input: &WorkEvaluateInput,
+        want_view: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkEvaluateResult, Option<crate::WorkFocusView>), StoreError> {
         let ParsedEvaluation {
             mode,
             verdicts,
@@ -81,11 +191,19 @@ impl LocalWorkService {
             supersedes,
             verdict_bytes,
         } = parse_evaluation_words(input)?;
+        // The open, the source read and the write share one deadline; inside
+        // the word's own, the earlier one holds.
+        let _deadline = crate::storage::OperationDeadlineScope::operation();
         // The session registers just before the evaluation's first write,
-        // after the checks below.
+        // after the checks below. `lock_store_at` scopes SQLite lock waits on
+        // the cached connection to the active operation deadline.
         let mut store = self.lock_store_at(now)?;
-        let target = self.resolve_target(&store, input.work_ref.as_deref())?;
-        let basis = self.protocol_basis(&store, true, false, target, now)?;
+        let target = self
+            .resolve_target(&store, input.work_ref.as_deref())
+            .map_err(map_preflight_expiry)?;
+        let basis = self
+            .protocol_basis(&store, true, false, target, now)
+            .map_err(map_preflight_expiry)?;
         let work = basis.focused_work.clone().ok_or_else(|| {
             StoreError::InvalidWorkProjection("evaluation attempt has no bound focused work".into())
         })?;
@@ -180,36 +298,200 @@ impl LocalWorkService {
         let run_id = match work.active_run_id {
             Some(run_id) => run_id,
             None => store
-                .latest_work_run(work.work_id)?
+                .latest_work_run(work.work_id)
+                .map_err(map_preflight_expiry)?
                 .map(|run| run.run_id)
                 .ok_or_else(|| StoreError::AcceptanceEvaluationRefused {
                     work: work.work_id,
                     reason: "the item has no active run to evaluate".into(),
                 })?,
         };
+        self.resolve_evaluation_citations(&store, &work, run_id, input, &mut request)?;
+        let full_detail = format!("engram work show {} --full", work.short_ref);
+        let attempt = crate::storage::acceptance_attempt_identity(&request, run_id)?;
+
+        // An exact resend recovers the committed attempt, current claim,
+        // session row, focus, and complete response on one consistent read
+        // snapshot before any fresh write admission, whatever the item's
+        // revision or lifecycle is now; a contradicting payload under the same
+        // explicit key conflicts here.
+        let register_at = self.process_default_registration_due(now);
+        if crate::storage::operation_deadline::is_expired() {
+            return Err(crate::storage::deadline_passed_for(
+                crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+            ));
+        }
+        let early = store
+            .work_read_snapshot(|store| {
+                let outcome = match store.probe_acceptance_evaluation_replay(
+                    &request,
+                    register_at.map(|at| (&self.session_id, at)),
+                    target.is_some(),
+                    &self.session_id,
+                    Some(run_id),
+                    Some((run_id, &attempt)),
+                )? {
+                    None => ReplaySnapshotOutcome::Miss,
+                    Some(probe) if !probe.registration_owed && !probe.focus_owed => {
+                        let (result, view) = self.build_evaluation_response(
+                            store,
+                            &probe.item,
+                            &probe.receipt,
+                            &full_detail,
+                            None,
+                            want_view,
+                            now,
+                        )?;
+                        #[cfg(test)]
+                        fire_after_replay_response_hook();
+                        ReplaySnapshotOutcome::Answered(Box::new((result, view)))
+                    }
+                    Some(probe) => ReplaySnapshotOutcome::Owed(OwedReplay {
+                        run: probe.run,
+                        registration_owed: probe.registration_owed,
+                        focus_owed: probe.focus_owed,
+                    }),
+                };
+                if crate::storage::operation_deadline::is_expired() {
+                    return Err(crate::storage::deadline_passed_for(
+                        crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                    ));
+                }
+                Ok(outcome)
+            })
+            .map_err(map_preflight_expiry)?;
+        match early {
+            ReplaySnapshotOutcome::Answered(answered) => {
+                if register_at.is_some() {
+                    self.process_default_registered();
+                }
+                return Ok(*answered);
+            }
+            ReplaySnapshotOutcome::Owed(owed) => {
+                return self.settle_replay_obligations(
+                    &mut store,
+                    &request,
+                    owed,
+                    register_at,
+                    target.is_some(),
+                    Some((run_id, &attempt)),
+                    &full_detail,
+                    want_view,
+                    now,
+                );
+            }
+            ReplaySnapshotOutcome::Miss => {}
+        }
+        // Preflight the actual representation before the commit. The item
+        // receipt, guidance, and obligation page do not change with the
+        // record, so the row prefix that fits now fits afterwards too; the
+        // placeholder fingerprint is at least as long as supported record ids,
+        // and the attempt key is the exact one the core will record.
+        let acceptance_basis = store
+            .acceptance_basis(&work)
+            .map_err(map_preflight_expiry)?;
+        if acceptance_basis != input.acceptance_basis {
+            return Err(StoreError::AcceptanceBasisConflict {
+                work: work.work_id,
+                expected: input.acceptance_basis,
+                current: acceptance_basis,
+            });
+        }
+        if work.active_run_id != Some(run_id) {
+            return Err(StoreError::AcceptanceEvaluationRefused {
+                work: work.work_id,
+                reason: "the item has no active run to evaluate".into(),
+            });
+        }
+        let preview = preview_projection(
+            &request,
+            &work,
+            run_id,
+            full_detail.clone(),
+            attempt.key.clone(),
+        );
+        let placeholder = ObjectId::from_canonical_bytes(b"acceptance evaluation preflight");
+        let mut preflight = self
+            .assemble(&store, &work, placeholder, false, preview, now)
+            .map_err(map_preflight_expiry)?;
+        if !fit_projection(&mut preflight)? {
+            return Err(StoreError::InvalidWorkProjection(
+                "work_evaluate response envelope exceeds the agent protocol limit before any verdict row; nothing was recorded"
+                    .into(),
+            ));
+        }
+        let visible = preflight.projection.verdicts.len();
+
+        // The record, the session's registration, a holder's focus, and the
+        // response assembly all run on the single committing transaction
+        // before COMMIT: once COMMIT returns, nothing is left to read or
+        // write, so no post-commit contention can delay or fail the answer.
+        // A holder's focus moves to a named item only, as it always has.
+        let register_at = self.process_default_registration_due(now);
+        let register = register_at.map(|now| (&self.session_id, now));
+        let outcome = store.record_acceptance_evaluation_for_run_with_response(
+            &request,
+            &DevelopmentNoopRedactor,
+            register,
+            target.is_some(),
+            run_id,
+            &attempt,
+            |store, committed_item, receipt| {
+                self.build_evaluation_response(
+                    store,
+                    committed_item,
+                    receipt,
+                    &full_detail,
+                    Some(visible),
+                    want_view,
+                    now,
+                )
+            },
+        )?;
+        if register_at.is_some() {
+            self.process_default_registered();
+        }
+        Ok(outcome)
+    }
+
+    fn resolve_evaluation_citations(
+        &self,
+        store: &SqliteStore,
+        work: &WorkItem,
+        run_id: crate::domain::WorkRunId,
+        input: &WorkEvaluateInput,
+        request: &mut RecordAcceptanceEvaluationRequest,
+    ) -> Result<(), StoreError> {
         // A citation is what the agent saw: a note/gate locator from `show
         // --notes --gates`, resolved exactly as `done --link` resolves it
         // (observations, inherited members, and other runs refuse), or the
         // full record id of host-minted verification or environment evidence on
         // this run, which no locator window prints.
-        let index = store.work_record_index(
-            &self.project_id,
-            work.work_id,
-            crate::storage::WorkRecordKind::NotesWithGates,
-        )?;
+        let index = store
+            .work_record_index(
+                &self.project_id,
+                work.work_id,
+                crate::storage::WorkRecordKind::NotesWithGates,
+            )
+            .map_err(map_preflight_expiry)?;
         let resolve_citation = |criterion: usize, value: &str| -> Result<ObjectId, StoreError> {
             if let Ok(record_id) = value.parse::<ObjectId>()
-                && store.host_minted_run_evidence(run_id, &record_id)?
+                && store
+                    .host_minted_run_evidence(run_id, &record_id)
+                    .map_err(map_preflight_expiry)?
             {
                 return Ok(record_id);
             }
-            match store.resolve_criterion_evidence_classified(
-                &self.project_id,
-                work.work_id,
-                run_id,
-                value,
-                &index,
-            )? {
+            match store
+                .resolve_criterion_evidence_classified(
+                    &self.project_id,
+                    work.work_id,
+                    run_id,
+                    value,
+                    &index,
+                )
+                .map_err(map_preflight_expiry)?
+            {
                 Ok(record) => Ok(record),
                 Err(failure) => {
                     let reason = format!("criterion {criterion} cites {value}: {}", failure.reason);
@@ -258,89 +540,209 @@ impl LocalWorkService {
                 .map(|value| resolve_citation(verdict.criterion, value))
                 .collect::<Result<Vec<_>, StoreError>>()?;
         }
-        let full_detail = format!("engram work show {} --full", work.short_ref);
+        Ok(())
+    }
 
-        // Preflight the actual representation before the commit. The item
-        // receipt, guidance, and obligation page do not change with the
-        // record, so the row prefix that fits now fits afterwards too; the
-        // placeholder fingerprint is at least as long as supported record ids,
-        // and the attempt key is the exact one the core will record.
-        let attempt = crate::storage::acceptance_attempt_identity(&request, run_id)?;
-        // An exact resend recovers the committed attempt before any fresh
-        // write admission, whatever the item's revision or lifecycle is now;
-        // a contradicting payload under the same explicit key conflicts here.
-        if let Some(receipt) = store.replay_acceptance_evaluation(&attempt)? {
-            let mut result = self.assemble(
-                &store,
-                &work,
-                receipt.evaluation,
-                true,
-                project_record(&receipt.record, full_detail),
-                now,
-            )?;
-            fit_projection(&mut result)?;
-            ensure_agent_response_budget(&result, "work_evaluate")?;
-            // A replay answers without a write of its own; the session
-            // registers here, after its last refusal.
-            self.register_on(&mut store, now)?;
-            return self.focus_held_result(
-                &mut store,
-                target,
-                basis.claim.as_ref(),
-                Ok(result),
-                now,
-            );
-        }
-        let acceptance_basis = store.acceptance_basis(&work)?;
-        if acceptance_basis != input.acceptance_basis {
-            return Err(StoreError::AcceptanceBasisConflict {
-                work: work.work_id,
-                expected: input.acceptance_basis,
-                current: acceptance_basis,
-            });
-        }
-        if work.active_run_id != Some(run_id) {
-            return Err(StoreError::AcceptanceEvaluationRefused {
-                work: work.work_id,
-                reason: "the item has no active run to evaluate".into(),
-            });
-        }
-        let preview = preview_projection(&request, &work, run_id, full_detail.clone(), attempt.key);
-        let placeholder = ObjectId::from_canonical_bytes(b"acceptance evaluation preflight");
-        let mut preflight = self.assemble(&store, &work, placeholder, false, preview, now)?;
-        if !fit_projection(&mut preflight)? {
-            return Err(StoreError::InvalidWorkProjection(
-                "work_evaluate response envelope exceeds the agent protocol limit before any verdict row; nothing was recorded"
-                    .into(),
+    #[allow(clippy::too_many_arguments)]
+    fn settle_replay_obligations(
+        &self,
+        store: &mut SqliteStore,
+        request: &RecordAcceptanceEvaluationRequest,
+        initial: OwedReplay,
+        register_at: Option<DateTime<Utc>>,
+        focus_holder: bool,
+        cached_attempt: Option<(crate::domain::WorkRunId, &crate::storage::AttemptIdentity)>,
+        full_detail: &str,
+        want_view: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkEvaluateResult, Option<crate::WorkFocusView>), StoreError> {
+        // Re-probe on the already-matched run right before writer admission in
+        // case a concurrent resend settled registration/focus, or the item
+        // completed/reopened (ending the old claim), while we prepared to
+        // settle obligations.
+        #[cfg(test)]
+        fire_before_replay_settle_hook();
+        if crate::storage::operation_deadline::is_expired() {
+            return Err(crate::storage::deadline_passed_for(
+                crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
             ));
         }
-        let visible = preflight.projection.verdicts.len();
-
-        let register_at = self.process_default_registration_due(now);
-        let receipt = store.record_acceptance_evaluation_registering(
-            &request,
+        let fresh = store
+            .work_read_snapshot(|store| {
+                let outcome = match store.probe_acceptance_evaluation_replay(
+                    request,
+                    register_at.map(|at| (&self.session_id, at)),
+                    focus_holder,
+                    &self.session_id,
+                    Some(initial.run),
+                    cached_attempt,
+                )? {
+                    None => ReplaySnapshotOutcome::Miss,
+                    Some(probe) if !probe.registration_owed && !probe.focus_owed => {
+                        let (result, view) = self.build_evaluation_response(
+                            store,
+                            &probe.item,
+                            &probe.receipt,
+                            full_detail,
+                            None,
+                            want_view,
+                            now,
+                        )?;
+                        ReplaySnapshotOutcome::Answered(Box::new((result, view)))
+                    }
+                    Some(probe) => ReplaySnapshotOutcome::Owed(OwedReplay {
+                        run: probe.run,
+                        registration_owed: probe.registration_owed,
+                        focus_owed: probe.focus_owed,
+                    }),
+                };
+                if crate::storage::operation_deadline::is_expired() {
+                    return Err(crate::storage::deadline_passed_for(
+                        crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                    ));
+                }
+                Ok(outcome)
+            })
+            .map_err(map_preflight_expiry)?;
+        let owed = match fresh {
+            ReplaySnapshotOutcome::Answered(answered) => {
+                if register_at.is_some() {
+                    self.process_default_registered();
+                }
+                return Ok(*answered);
+            }
+            ReplaySnapshotOutcome::Owed(owed) => owed,
+            ReplaySnapshotOutcome::Miss => initial,
+        };
+        let mut build = |store: &SqliteStore,
+                         item: &WorkItem,
+                         receipt: &crate::AcceptanceEvaluationReceipt| {
+            self.build_evaluation_response(store, item, receipt, full_detail, None, want_view, now)
+        };
+        match store.replay_acceptance_evaluation_owing_with_response(
+            request,
             &DevelopmentNoopRedactor,
-            register_at.map(|now| (&self.session_id, now)),
-        )?;
-        if register_at.is_some() {
-            self.process_default_registered();
+            owed.run,
+            register_at
+                .filter(|_| owed.registration_owed)
+                .map(|at| (&self.session_id, at)),
+            owed.focus_owed,
+            cached_attempt,
+            &mut build,
+        ) {
+            Ok(outcome) => {
+                if register_at.is_some() {
+                    self.process_default_registered();
+                }
+                Ok(outcome)
+            }
+            Err(error)
+                if crate::storage::is_transient_busy_error(&error)
+                    && !crate::storage::operation_deadline::is_expired() =>
+            {
+                // Re-probe the pinned run on one read snapshot: if a concurrent
+                // writer settled registration/focus or ended the claim, nothing
+                // remains owed and we answer the replay from that snapshot.
+                match store
+                    .work_read_snapshot(|store| {
+                        let found =
+                            if let Some(rechecked) = store.probe_acceptance_evaluation_replay(
+                                request,
+                                register_at.map(|at| (&self.session_id, at)),
+                                focus_holder,
+                                &self.session_id,
+                                Some(owed.run),
+                                cached_attempt,
+                            )? && !rechecked.registration_owed
+                                && !rechecked.focus_owed
+                            {
+                                let outcome = self.build_evaluation_response(
+                                    store,
+                                    &rechecked.item,
+                                    &rechecked.receipt,
+                                    full_detail,
+                                    None,
+                                    want_view,
+                                    now,
+                                )?;
+                                #[cfg(test)]
+                                fire_after_replay_response_hook();
+                                Some(outcome)
+                            } else {
+                                None
+                            };
+                        if crate::storage::operation_deadline::is_expired() {
+                            return Err(crate::storage::deadline_passed_for(
+                                crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                            ));
+                        }
+                        Ok(found)
+                    })
+                    .map_err(map_preflight_expiry)
+                {
+                    Ok(Some(outcome)) => {
+                        if register_at.is_some() {
+                            self.process_default_registered();
+                        }
+                        Ok(outcome)
+                    }
+                    Err(
+                        replay_error @ StoreError::WorkWriterAdmissionRefused {
+                            phase: crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                            ..
+                        },
+                    ) => Err(replay_error),
+                    Ok(None) | Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
-        let mut projection = project_record(&receipt.record, full_detail);
-        projection.verdicts.truncate(visible);
-        projection.verdicts_omitted = projection.verdicts_total - projection.verdicts.len();
-        let mut result = self.assemble(
-            &store,
-            &work,
-            receipt.evaluation,
-            receipt.replayed,
-            projection,
-            now,
-        )?;
-        // The envelope was measured before the commit; shedding here only
-        // covers drift and keeps every count exact.
-        fit_projection(&mut result)?;
-        ensure_agent_response_budget(&result, "work_evaluate")?;
-        self.focus_held_result(&mut store, target, basis.claim.as_ref(), Ok(result), now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_evaluation_response(
+        &self,
+        store: &SqliteStore,
+        work: &WorkItem,
+        receipt: &crate::AcceptanceEvaluationReceipt,
+        full_detail: &str,
+        visible: Option<usize>,
+        want_view: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkEvaluateResult, Option<crate::WorkFocusView>), StoreError> {
+        let mut projection = project_record(&receipt.record, full_detail.to_owned());
+        if let Some(visible) = visible {
+            projection.verdicts.truncate(visible);
+            projection.verdicts_omitted = projection.verdicts_total - projection.verdicts.len();
+        }
+        store.work_root_read_settled_write(|scope| {
+            let mut result = self.assemble_in_scope(
+                store,
+                work,
+                receipt.evaluation.clone(),
+                receipt.replayed,
+                projection,
+                now,
+                scope,
+            )?;
+            // Fit the envelope on the exact committed item and projection,
+            // keeping every count exact.
+            fit_projection(&mut result)?;
+            ensure_agent_response_budget(&result, "work_evaluate")?;
+            let view = if want_view {
+                Some(self.focus_view_settled_in_scope(
+                    store,
+                    work.work_id,
+                    false,
+                    true,
+                    now,
+                    scope,
+                )?)
+            } else {
+                None
+            };
+            Ok((result, view))
+        })
     }
 
     fn assemble(
@@ -351,6 +753,22 @@ impl LocalWorkService {
         replayed: bool,
         projection: WorkEvaluationProjection,
         now: DateTime<Utc>,
+    ) -> Result<WorkEvaluateResult, StoreError> {
+        store.work_root_read_snapshot(|scope| {
+            self.assemble_in_scope(store, work, evaluation, replayed, projection, now, scope)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_in_scope(
+        &self,
+        store: &SqliteStore,
+        work: &WorkItem,
+        evaluation: ObjectId,
+        replayed: bool,
+        projection: WorkEvaluationProjection,
+        now: DateTime<Utc>,
+        scope: &crate::storage::RootReadScope<'_>,
     ) -> Result<WorkEvaluateResult, StoreError> {
         // The compact mutation receipt keeps scalar facts only; the bounded
         // projection travels beside it as typed data.
@@ -364,12 +782,13 @@ impl LocalWorkService {
                 "replayed": replayed,
             }),
         };
-        let update = self.work_update_result(
+        let update = self.work_update_result_in_scope(
             store,
             "evaluate",
             work.work_id,
             serde_json::to_value(&mutation)?,
             now,
+            scope,
         )?;
         Ok(WorkEvaluateResult {
             operation: update.operation,

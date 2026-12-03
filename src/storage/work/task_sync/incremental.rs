@@ -238,7 +238,7 @@ impl SqliteStore {
             .map(|head| super::folder_head::append_on(&transaction, head))
             .transpose()?;
         publish(id.as_ref().zip(head.as_ref()))?;
-        transaction.commit().map_err(StoreError::from)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -259,7 +259,7 @@ impl SqliteStore {
         confirm_folder_export_on(&transaction, proof, now)?;
         check_tip()?;
         if !dry_run {
-            transaction.commit().map_err(StoreError::from)?;
+            transaction.commit()?;
         }
         Ok(())
     }

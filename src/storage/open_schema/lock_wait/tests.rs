@@ -206,3 +206,51 @@ fn installing_a_copy_wait_replaces_the_busy_timeout() {
         "the copy's handler replaced the timeout"
     );
 }
+
+#[test]
+fn interleaved_connections_keep_independent_read_deadlines() {
+    let dir = crate::test_support::temp_home().expect("temp home");
+    let db = dir.path().join("interleaved-read.sqlite3");
+    let blocker = rusqlite::Connection::open(&db).expect("blocker");
+    blocker
+        .execute_batch(
+            "PRAGMA journal_mode=DELETE; CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);",
+        )
+        .expect("init rollback-journal table");
+    let conn_a = rusqlite::Connection::open(&db).expect("conn A");
+    let conn_b = rusqlite::Connection::open(&db).expect("conn B");
+    blocker
+        .execute_batch("BEGIN EXCLUSIVE")
+        .expect("hold exclusive lock blocking reads");
+    crate::storage::operation_deadline::with_test_clock(|start| {
+        let deadline_a = start + Duration::from_millis(40);
+        let deadline_b = start + Duration::from_millis(10);
+        let scope_a = wait_until_saving_timeout(&conn_a, 101, deadline_a, Duration::from_secs(60))
+            .expect("scope A");
+        let scope_b = wait_until_saving_timeout(&conn_b, 202, deadline_b, Duration::from_secs(60))
+            .expect("scope B");
+        // Contended read on conn_b stops at conn_b's 10 ms deadline.
+        let err_b = conn_b
+            .query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+            .expect_err("conn B read refuses at its own 10 ms deadline");
+        assert_eq!(
+            err_b.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(crate::storage::operation_deadline::now(), deadline_b);
+        // With both tokens STILL live (and conn_b's expired 10 ms scope on top
+        // of the thread stack), a contended read on conn_a must still use
+        // conn_a's own 40 ms deadline rather than conn_b's 10 ms deadline.
+        let err_a = conn_a
+            .query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+            .expect_err("conn A read waits until its own 40 ms deadline");
+        assert_eq!(
+            err_a.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(crate::storage::operation_deadline::now(), deadline_a);
+        drop(scope_a);
+        drop(scope_b);
+    });
+    blocker.execute_batch("ROLLBACK").expect("release lock");
+}

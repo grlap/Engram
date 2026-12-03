@@ -87,6 +87,7 @@ pub struct Fault {
 #[derive(Clone, Copy, Debug, Serialize)]
 struct WriterAdmission {
     reason: crate::storage::WorkWriterAdmissionReason,
+    phase: crate::storage::WorkWriterAdmissionPhase,
     elapsed_ms: u64,
     budget_ms: u64,
     sqlite_primary_code: Option<i32>,
@@ -104,6 +105,7 @@ impl Fault {
     pub fn store(error: &crate::StoreError) -> Self {
         if let crate::StoreError::WorkWriterAdmissionRefused {
             reason,
+            phase,
             elapsed_ms,
             budget_ms,
             sqlite_primary_code,
@@ -113,10 +115,11 @@ impl Fault {
         {
             return Self {
                 code: "writer_admission_refused",
-                reason: "Inspect native SQLite writer admission; this transaction was not started.",
+                reason: phase.diagnostics_reason(),
                 sqlite_code: *sqlite_extended_code,
                 writer_admission: Some(WriterAdmission {
                     reason: *reason,
+                    phase: *phase,
                     elapsed_ms: *elapsed_ms,
                     budget_ms: *budget_ms,
                     sqlite_primary_code: *sqlite_primary_code,

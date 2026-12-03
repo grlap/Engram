@@ -30,19 +30,20 @@ pub fn store_error_value(error: &StoreError) -> Value {
     let details = match error {
         StoreError::WorkWriterAdmissionRefused {
             reason,
+            phase,
             elapsed_ms,
             budget_ms,
             sqlite_primary_code,
             sqlite_extended_code,
             ..
         } => json!({
-            "phase": "begin_immediate",
+            "phase": phase.as_str(),
             "reason": reason.as_str(),
             "elapsed_ms": elapsed_ms,
             "budget_ms": budget_ms,
             "sqlite_primary_code": sqlite_primary_code,
             "sqlite_extended_code": sqlite_extended_code,
-            "certainty": "acquisition_not_started",
+            "certainty": phase.certainty(),
             "remedy": "inspect the item's notes and current state before retrying; earlier transactions of this word may already have committed",
         }),
         StoreError::NoteIdempotencyConflict(key) => json!({ "idempotency_key": key }),

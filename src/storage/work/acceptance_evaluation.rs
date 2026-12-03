@@ -122,9 +122,23 @@ pub(crate) use source_check::historical_completion;
 /// fingerprint a same-key resend is checked against. The service computes
 /// the same identity before its preflight so the projected key is the
 /// recorded one.
+#[derive(Clone, Debug)]
 pub(crate) struct AttemptIdentity {
     pub key: String,
     pub fingerprint: ObjectId,
+}
+
+fn resolve_attempt_identity<'a>(
+    request: &RecordAcceptanceEvaluationRequest,
+    run: WorkRunId,
+    cached: Option<(WorkRunId, &'a AttemptIdentity)>,
+) -> Result<std::borrow::Cow<'a, AttemptIdentity>, StoreError> {
+    match cached {
+        Some((cached_run, identity)) if cached_run == run => {
+            Ok(std::borrow::Cow::Borrowed(identity))
+        }
+        _ => Ok(std::borrow::Cow::Owned(attempt_identity(request, run)?)),
+    }
 }
 
 /// Completion-side view of the newest evaluation.
@@ -170,6 +184,134 @@ fn refused(work: WorkId, reason: impl Into<String>) -> StoreError {
     }
 }
 
+#[cfg(test)]
+type ReplayProbeErrorHook = Box<dyn FnMut() -> Option<StoreError>>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_MEASUREMENT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static PREFLIGHT_READ_ERROR_HOOK: std::cell::RefCell<Option<ReplayProbeErrorHook>> =
+        const { std::cell::RefCell::new(None) };
+    static REPLAY_PROBE_ERROR_HOOK: std::cell::RefCell<Option<ReplayProbeErrorHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_preflight_read_error_hook<T>(
+    hook: impl FnMut() -> Option<StoreError> + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ReplayProbeErrorHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREFLIGHT_READ_ERROR_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = PREFLIGHT_READ_ERROR_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    act()
+}
+
+#[cfg(test)]
+fn fire_preflight_read_error_hook() -> Result<(), StoreError> {
+    let hook = PREFLIGHT_READ_ERROR_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(error) = hook.and_then(|mut hook| hook()) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn with_replay_probe_error_hook<T>(
+    hook: impl FnMut() -> Option<StoreError> + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ReplayProbeErrorHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLAY_PROBE_ERROR_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = REPLAY_PROBE_ERROR_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    act()
+}
+
+#[cfg(test)]
+fn fire_replay_probe_error_hook() -> Result<(), StoreError> {
+    let error =
+        REPLAY_PROBE_ERROR_HOOK.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook()));
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_measurement_hook<T>(
+    hook: impl FnOnce() + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_MEASUREMENT_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = AFTER_MEASUREMENT_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    act()
+}
+
+#[cfg(test)]
+fn fire_after_measurement_hook() {
+    let hook = AFTER_MEASUREMENT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Consistent read-snapshot result of probing for an already-committed
+/// acceptance-evaluation attempt and any session/focus obligations still owed.
+pub(crate) struct ReadOnlyReplayProbe {
+    pub(crate) item: WorkItem,
+    pub(crate) run: WorkRunId,
+    pub(crate) receipt: AcceptanceEvaluationReceipt,
+    pub(crate) registration_owed: bool,
+    pub(crate) focus_owed: bool,
+}
+
+enum ReplayProbeOutcome<T> {
+    Answered(T),
+    Owed {
+        run: WorkRunId,
+        registration_owed: bool,
+        focus_owed: bool,
+    },
+    Miss,
+}
+
+pub(crate) fn is_transient_busy(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::WorkWriterAdmissionRefused {
+            reason: crate::storage::WorkWriterAdmissionReason::BusyBudgetExhausted,
+            ..
+        }
+    ) || matches!(
+        error,
+        StoreError::Sqlite(sql)
+            if sql.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+    )
+}
+
 impl SqliteStore {
     /// Records one immutable acceptance evaluation on the item's active run.
     ///
@@ -213,82 +355,94 @@ impl SqliteStore {
         redactor: &R,
         register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
     ) -> Result<AcceptanceEvaluationReceipt, StoreError> {
-        self.record_acceptance_evaluation_inner(request, redactor, register, false)
+        self.record_acceptance_evaluation_inner(
+            request,
+            redactor,
+            register,
+            false,
+            false,
+            None,
+            None,
+            &mut |_, _, receipt| Ok(receipt.clone()),
+        )
     }
 
-    /// Seed immutable records from earlier builds for historical reader tests.
-    /// Current service and host entry points never call this fixture path.
-    #[cfg(test)]
-    pub(crate) fn seed_historical_acceptance_evaluation<R: Redactor>(
-        &mut self,
-        request: &RecordAcceptanceEvaluationRequest,
-        redactor: &R,
-    ) -> Result<AcceptanceEvaluationReceipt, StoreError> {
-        self.record_acceptance_evaluation_inner(request, redactor, None, true)
-    }
-
-    fn record_acceptance_evaluation_inner<R: Redactor>(
+    /// [`Self::record_acceptance_evaluation_registering`] for the evaluate
+    /// word, pinned to the `run` resolved for citations and optionally moving
+    /// the evaluator's focus to the item in the same transaction when it holds
+    /// the item's live claim. Reuses `cached_attempt` whenever the checked run
+    /// matches `run`, and builds the caller's response inside the committing
+    /// transaction (or read-only replay snapshot) before `COMMIT` so no SQLite
+    /// read runs after commit.
+    ///
+    /// # Errors
+    ///
+    /// Refuses as that function does.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_acceptance_evaluation_for_run_with_response<R, T, F>(
         &mut self,
         request: &RecordAcceptanceEvaluationRequest,
         redactor: &R,
         register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
-        historical: bool,
-    ) -> Result<AcceptanceEvaluationReceipt, StoreError> {
+        focus_holder: bool,
+        run: WorkRunId,
+        cached_attempt: &AttemptIdentity,
+        mut build_response: F,
+    ) -> Result<T, StoreError>
+    where
+        R: Redactor,
+        F: FnMut(&Self, &WorkItem, &AcceptanceEvaluationReceipt) -> Result<T, StoreError>,
+    {
+        self.record_acceptance_evaluation_inner(
+            request,
+            redactor,
+            register,
+            false,
+            focus_holder,
+            Some(run),
+            Some((run, cached_attempt)),
+            &mut build_response,
+        )
+    }
+
+    /// Answers an exact resend of an evaluation already recorded under
+    /// `attempt`, writing in one transaction only what the resend owes: the
+    /// fresh process-default session `register` names, and, when
+    /// `focus_holder` asks for it, the evaluator's focus while it holds
+    /// `run`'s live claim. Builds the caller's response inside that committing
+    /// transaction before `COMMIT` so no SQLite read runs after commit. It
+    /// never records an evaluation: when the attempt is no longer recorded on
+    /// the item as this transaction reads it, nothing is written and it is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the evaluator's session is not a live one, the item
+    /// belongs to another project, the attempt is not recorded, the
+    /// registration fails, or the writer is not admitted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay_acceptance_evaluation_owing_with_response<R, T, F>(
+        &mut self,
+        request: &RecordAcceptanceEvaluationRequest,
+        redactor: &R,
+        run: crate::domain::WorkRunId,
+        register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
+        focus_holder: bool,
+        cached_attempt: Option<(WorkRunId, &AttemptIdentity)>,
+        build_response: &mut F,
+    ) -> Result<T, StoreError>
+    where
+        R: Redactor,
+        F: FnMut(&Self, &WorkItem, &AcceptanceEvaluationReceipt) -> Result<T, StoreError>,
+    {
         inspect_work_request(redactor, request, &request.evaluator)?;
         crate::storage::admit_live_actor_session(&request.evaluator)?;
         let evaluator_session = IdentityShape::of_request(request)
             .evaluator()
             .cloned()
             .ok_or_else(|| refused(request.work_id, "the evaluator must carry a session id"))?;
-        validate_request_shape(request)?;
-        let retired_declaration = !historical
-            && request
-                .source_basis
-                .as_ref()
-                .is_some_and(|basis| basis.source_id().is_none());
-        let before = load_work_item(&self.connection, request.work_id)?;
-        let before_run = before
-            .active_run_id
-            .or(latest_run_id_on(&self.connection, before.work_id)?);
-        let has_pass = request
-            .verdicts
-            .iter()
-            .any(|verdict| verdict.verdict == AcceptanceVerdict::Pass);
-        let currency = if let Some(run) = before_run.filter(|_| has_pass && !retired_declaration) {
-            let attempt = attempt_identity(request, run)?;
-            if self.replay_acceptance_evaluation(&attempt)?.is_some() {
-                LiveCurrency::default()
-            } else {
-                LiveCurrency::measure(self, request.work_id, run)?
-            }
-        } else {
-            LiveCurrency::default()
-        };
-        let imported_citations: Vec<ObjectId> = request
-            .verdicts
-            .iter()
-            .filter(|verdict| verdict.verdict == AcceptanceVerdict::Pass)
-            .flat_map(|verdict| verdict.evidence.iter().cloned())
-            .collect();
-        let imported_uses =
-            if let Some(run) = before_run.filter(|_| has_pass && !retired_declaration) {
-                let attempt = attempt_identity(request, run)?;
-                if self.replay_acceptance_evaluation(&attempt)?.is_some() {
-                    None
-                } else {
-                    super::task_sync::evidence::consumption::measure_selected_on(
-                        &self.connection,
-                        request.work_id,
-                        run,
-                        &imported_citations,
-                        false,
-                        &currency,
-                    )?
-                }
-            } else {
-                None
-            };
-        let transaction = self.begin_work_mutation()?;
+        let attempt = resolve_attempt_identity(request, run, cached_attempt)?;
+        let transaction = self.begin_work_mutation_shared()?;
         if let Some((session_id, now)) = register {
             super::session::register_process_default_work_session_on(
                 &transaction,
@@ -301,6 +455,531 @@ impl SqliteStore {
         if item.project_id != request.project_id {
             return Err(refused(item.work_id, "the item belongs to another project"));
         }
+        let Some(mut receipt) = replay_operation::<AcceptanceEvaluationReceipt>(
+            &transaction,
+            OPERATION,
+            &attempt.key,
+            &attempt.fingerprint,
+        )?
+        else {
+            return Err(refused(
+                item.work_id,
+                "the resent evaluation is no longer recorded on this run; read the item and submit it again",
+            ));
+        };
+        let moved = focus_holder_on(
+            &transaction,
+            focus_holder,
+            &item,
+            run,
+            &evaluator_session,
+            request.recorded_at,
+        )?;
+        receipt.replayed = true;
+        let response = build_response(self, &item, &receipt)?;
+        transaction.commit()?;
+        if let Some(moved) = moved {
+            moved.record(&request.project_id, &evaluator_session);
+        }
+        Ok(response)
+    }
+
+    /// Seed immutable records from earlier builds for historical reader tests.
+    /// Current service and host entry points never call this fixture path.
+    #[cfg(test)]
+    pub(crate) fn seed_historical_acceptance_evaluation<R: Redactor>(
+        &mut self,
+        request: &RecordAcceptanceEvaluationRequest,
+        redactor: &R,
+    ) -> Result<AcceptanceEvaluationReceipt, StoreError> {
+        self.record_acceptance_evaluation_inner(
+            request,
+            redactor,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &mut |_, _, receipt| Ok(receipt.clone()),
+        )
+    }
+
+    /// Checks on one consistent read snapshot (`DEFERRED` transaction, joining
+    /// any enclosing snapshot) whether `request` is already durably recorded,
+    /// along with whether session registration or holder focus is still owed
+    /// on that same snapshot. When `pinned_run` is `Some(run)`, probes that
+    /// exact run so a concurrent completion and reopen never loses an
+    /// already-recognized receipt.
+    pub(crate) fn probe_acceptance_evaluation_replay(
+        &self,
+        request: &RecordAcceptanceEvaluationRequest,
+        register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
+        focus_holder: bool,
+        focus_session: &SessionId,
+        pinned_run: Option<WorkRunId>,
+        cached_attempt: Option<(WorkRunId, &AttemptIdentity)>,
+    ) -> Result<Option<ReadOnlyReplayProbe>, StoreError> {
+        #[cfg(test)]
+        fire_replay_probe_error_hook()?;
+        self.work_read_snapshot(|store| {
+            let connection = &store.connection;
+            let item = load_work_item(connection, request.work_id)?;
+            let run = match pinned_run {
+                Some(run) => run,
+                None => match item
+                    .active_run_id
+                    .or(latest_run_id_on(connection, item.work_id)?)
+                {
+                    Some(run) => run,
+                    None => return Ok(None),
+                },
+            };
+            let attempt = resolve_attempt_identity(request, run, cached_attempt)?;
+            let Some(mut receipt) = replay_operation::<AcceptanceEvaluationReceipt>(
+                connection,
+                OPERATION,
+                &attempt.key,
+                &attempt.fingerprint,
+            )?
+            else {
+                return Ok(None);
+            };
+            if item.project_id != request.project_id {
+                return Err(refused(item.work_id, "the item belongs to another project"));
+            }
+            let registration_owed = match register {
+                Some((session_id, _)) => {
+                    connection.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM work_session_state
+                             WHERE project_id = ?1 AND session_id = ?2
+                         )",
+                        params![request.project_id.0, session_id.0],
+                        |row| row.get::<_, i64>(0),
+                    )? != 1
+                }
+                None => false,
+            };
+            let expected_focus = item.work_id.0.to_string();
+            let focus_owed = focus_holder
+                && load_work_claim_optional(connection, run)?.is_some_and(|claim| {
+                    claim.holder == *focus_session
+                        && claim.state == crate::domain::WorkClaimState::Active
+                        && claim.expires_at > request.recorded_at
+                })
+                && connection
+                    .query_row(
+                        "SELECT focused_work_id FROM work_session_state
+                         WHERE project_id = ?1 AND session_id = ?2",
+                        params![request.project_id.0, focus_session.0],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .as_deref()
+                    != Some(expected_focus.as_str());
+            receipt.replayed = true;
+            Ok(Some(ReadOnlyReplayProbe {
+                item,
+                run,
+                receipt,
+                registration_owed,
+                focus_owed,
+            }))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_acceptance_evaluation_inner<R, T, F>(
+        &mut self,
+        request: &RecordAcceptanceEvaluationRequest,
+        redactor: &R,
+        register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
+        historical: bool,
+        focus_holder: bool,
+        pinned_run: Option<WorkRunId>,
+        cached_attempt: Option<(WorkRunId, &AttemptIdentity)>,
+        build_response: &mut F,
+    ) -> Result<T, StoreError>
+    where
+        R: Redactor,
+        F: FnMut(&Self, &WorkItem, &AcceptanceEvaluationReceipt) -> Result<T, StoreError>,
+    {
+        inspect_work_request(redactor, request, &request.evaluator)?;
+        crate::storage::admit_live_actor_session(&request.evaluator)?;
+        let evaluator_session = IdentityShape::of_request(request)
+            .evaluator()
+            .cloned()
+            .ok_or_else(|| refused(request.work_id, "the evaluator must carry a session id"))?;
+        validate_request_shape(request)?;
+        let retired_declaration = !historical
+            && request
+                .source_basis
+                .as_ref()
+                .is_some_and(|basis| basis.source_id().is_none());
+        let map_preflight_expiry = |error| {
+            super::writer_admission::map_expired_phase_error(
+                super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                error,
+            )
+        };
+        #[cfg(test)]
+        fire_preflight_read_error_hook().map_err(map_preflight_expiry)?;
+        let before =
+            load_work_item(&self.connection, request.work_id).map_err(map_preflight_expiry)?;
+        let before_run = match before.active_run_id {
+            Some(run_id) => Some(run_id),
+            None => {
+                latest_run_id_on(&self.connection, before.work_id).map_err(map_preflight_expiry)?
+            }
+        };
+        let replay_run = pinned_run.or(before_run);
+        let local_attempt = match (cached_attempt, replay_run) {
+            (Some((cached_run, _)), Some(run)) if cached_run == run => None,
+            (_, Some(run)) => Some((run, attempt_identity(request, run)?)),
+            _ => None,
+        };
+        let cached_attempt = match &local_attempt {
+            Some((run, identity)) => Some((*run, identity)),
+            None => cached_attempt,
+        };
+        let has_pass = request
+            .verdicts
+            .iter()
+            .any(|verdict| verdict.verdict == AcceptanceVerdict::Pass);
+        if crate::storage::operation_deadline::is_expired() {
+            return Err(super::writer_admission::deadline_passed_for(
+                super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+            ));
+        }
+        let pre_decision = self
+            .work_read_snapshot(|store| {
+                let outcome = match store.probe_acceptance_evaluation_replay(
+                    request,
+                    register,
+                    focus_holder,
+                    &evaluator_session,
+                    replay_run,
+                    cached_attempt,
+                )? {
+                    None => ReplayProbeOutcome::Miss,
+                    Some(probe) if !probe.registration_owed && !probe.focus_owed => {
+                        let response = build_response(store, &probe.item, &probe.receipt)?;
+                        ReplayProbeOutcome::Answered(response)
+                    }
+                    Some(probe) => ReplayProbeOutcome::Owed {
+                        run: probe.run,
+                        registration_owed: probe.registration_owed,
+                        focus_owed: probe.focus_owed,
+                    },
+                };
+                if crate::storage::operation_deadline::is_expired() {
+                    return Err(super::writer_admission::deadline_passed_for(
+                        super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                    ));
+                }
+                Ok(outcome)
+            })
+            .map_err(map_preflight_expiry)?;
+        let pre_probe_run = match pre_decision {
+            ReplayProbeOutcome::Answered(response) => return Ok(response),
+            ReplayProbeOutcome::Owed { run, .. } => Some(run),
+            ReplayProbeOutcome::Miss => None,
+        };
+        let replay_hit = pre_probe_run.is_some();
+        let currency = if !replay_hit
+            && let Some(run) = before_run.filter(|_| has_pass && !retired_declaration)
+        {
+            if crate::storage::operation_deadline::is_expired() {
+                return Err(super::writer_admission::deadline_passed_for(
+                    super::writer_admission::WorkWriterAdmissionPhase::SourceRead,
+                ));
+            }
+            LiveCurrency::measure(self, request.work_id, run).map_err(|error| {
+                super::writer_admission::map_expired_phase_error(
+                    super::writer_admission::WorkWriterAdmissionPhase::SourceRead,
+                    error,
+                )
+            })?
+        } else {
+            LiveCurrency::default()
+        };
+        let imported_citations: Vec<ObjectId> = request
+            .verdicts
+            .iter()
+            .filter(|verdict| verdict.verdict == AcceptanceVerdict::Pass)
+            .flat_map(|verdict| verdict.evidence.iter().cloned())
+            .collect();
+        let imported_uses = if !replay_hit
+            && let Some(run) = before_run.filter(|_| has_pass && !retired_declaration)
+        {
+            if crate::storage::operation_deadline::is_expired() {
+                return Err(super::writer_admission::deadline_passed_for(
+                    super::writer_admission::WorkWriterAdmissionPhase::SourceRead,
+                ));
+            }
+            super::task_sync::evidence::consumption::measure_selected_on(
+                &self.connection,
+                request.work_id,
+                run,
+                &imported_citations,
+                false,
+                &currency,
+            )
+            .map_err(|error| {
+                super::writer_admission::map_expired_phase_error(
+                    super::writer_admission::WorkWriterAdmissionPhase::SourceRead,
+                    error,
+                )
+            })?
+        } else {
+            None
+        };
+        #[cfg(test)]
+        fire_after_measurement_hook();
+        // Never start a fresh SQLite read snapshot after the shared deadline
+        // has already expired; return the busy deadline refusal immediately.
+        if crate::storage::operation_deadline::is_expired() {
+            return Err(super::writer_admission::deadline_passed_for(
+                super::writer_admission::WorkWriterAdmissionPhase::SourceRead,
+            ));
+        }
+        // A concurrent exact duplicate may have committed during Git or
+        // imported-evidence measurement, or a concurrent resend may have
+        // settled an owed registration/focus obligation; re-probe on the
+        // pinned run before writer admission so this request never waits behind
+        // an unrelated writer when nothing remains owed, and settles recognized
+        // replays on their matched run even if the item completes and reopens
+        // before BEGIN IMMEDIATE.
+        let probe_run = pre_probe_run.or(replay_run);
+        let post_probe = self
+            .work_read_snapshot(|store| {
+                let outcome = match store.probe_acceptance_evaluation_replay(
+                    request,
+                    register,
+                    focus_holder,
+                    &evaluator_session,
+                    probe_run,
+                    cached_attempt,
+                )? {
+                    None => ReplayProbeOutcome::Miss,
+                    Some(probe) if !probe.registration_owed && !probe.focus_owed => {
+                        let response = build_response(store, &probe.item, &probe.receipt)?;
+                        ReplayProbeOutcome::Answered(response)
+                    }
+                    Some(probe) => ReplayProbeOutcome::Owed {
+                        run: probe.run,
+                        registration_owed: probe.registration_owed,
+                        focus_owed: probe.focus_owed,
+                    },
+                };
+                if crate::storage::operation_deadline::is_expired() {
+                    return Err(super::writer_admission::deadline_passed_for(
+                        super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                    ));
+                }
+                Ok(outcome)
+            })
+            .map_err(map_preflight_expiry)?;
+        let matched_run = match post_probe {
+            ReplayProbeOutcome::Answered(response) => return Ok(response),
+            ReplayProbeOutcome::Owed {
+                run,
+                registration_owed,
+                focus_owed,
+            } => {
+                let settled = self.replay_acceptance_evaluation_owing_with_response(
+                    request,
+                    redactor,
+                    run,
+                    register.filter(|_| registration_owed),
+                    focus_owed,
+                    cached_attempt,
+                    build_response,
+                );
+                return match settled {
+                    Ok(response) => Ok(response),
+                    Err(error)
+                        if is_transient_busy(&error)
+                            && !crate::storage::operation_deadline::is_expired() =>
+                    {
+                        match self.work_read_snapshot(|store| {
+                            let found = if let Some(rechecked) = store
+                                .probe_acceptance_evaluation_replay(
+                                    request,
+                                    register,
+                                    focus_holder,
+                                    &evaluator_session,
+                                    Some(run),
+                                    cached_attempt,
+                                )?
+                                && !rechecked.registration_owed
+                                && !rechecked.focus_owed
+                            {
+                                Some(build_response(store, &rechecked.item, &rechecked.receipt)?)
+                            } else {
+                                None
+                            };
+                            if crate::storage::operation_deadline::is_expired() {
+                                return Err(super::writer_admission::deadline_passed_for(
+                                    super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                                ));
+                            }
+                            Ok(found)
+                        })
+                        .map_err(|replay_error| {
+                            super::writer_admission::map_expired_phase_error(
+                                super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                                replay_error,
+                            )
+                        }) {
+                            Ok(Some(response)) => return Ok(response),
+                            Err(
+                                replay_error @ StoreError::WorkWriterAdmissionRefused {
+                                    phase: super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                                    ..
+                                },
+                            ) => return Err(replay_error),
+                            Ok(None) | Err(_) => return Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            ReplayProbeOutcome::Miss => probe_run,
+        };
+        let outcome = self.record_acceptance_evaluation_write(
+            request,
+            register,
+            historical,
+            focus_holder,
+            &evaluator_session,
+            retired_declaration,
+            before_run,
+            matched_run,
+            cached_attempt,
+            has_pass,
+            &currency,
+            &imported_citations,
+            imported_uses,
+            build_response,
+        );
+        match outcome {
+            Ok(response) => Ok(response),
+            Err(error)
+                if is_transient_busy(&error)
+                    && !crate::storage::operation_deadline::is_expired() =>
+            {
+                // A concurrent exact duplicate may have committed while a
+                // third writer held the lock; recheck on one read snapshot
+                // before returning busy while operation budget remains.
+                match self
+                    .work_read_snapshot(|store| {
+                        let found = if let Some(probe) = store.probe_acceptance_evaluation_replay(
+                            request,
+                            register,
+                            focus_holder,
+                            &evaluator_session,
+                            matched_run,
+                            cached_attempt,
+                        )? && !probe.registration_owed
+                            && !probe.focus_owed
+                        {
+                            Some(build_response(store, &probe.item, &probe.receipt)?)
+                        } else {
+                            None
+                        };
+                        if crate::storage::operation_deadline::is_expired() {
+                            return Err(super::writer_admission::deadline_passed_for(
+                                super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                            ));
+                        }
+                        Ok(found)
+                    })
+                    .map_err(|replay_error| {
+                        super::writer_admission::map_expired_phase_error(
+                            super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                            replay_error,
+                        )
+                    }) {
+                    Ok(Some(response)) => Ok(response),
+                    Err(
+                        replay_error @ StoreError::WorkWriterAdmissionRefused {
+                            phase: super::writer_admission::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                            ..
+                        },
+                    ) => Err(replay_error),
+                    Ok(None) | Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn record_acceptance_evaluation_write<T, F>(
+        &mut self,
+        request: &RecordAcceptanceEvaluationRequest,
+        register: Option<(&SessionId, chrono::DateTime<chrono::Utc>)>,
+        historical: bool,
+        focus_holder: bool,
+        evaluator_session: &SessionId,
+        retired_declaration: bool,
+        before_run: Option<WorkRunId>,
+        pinned_replay_run: Option<WorkRunId>,
+        cached_attempt: Option<(WorkRunId, &AttemptIdentity)>,
+        has_pass: bool,
+        currency: &LiveCurrency,
+        imported_citations: &[ObjectId],
+        imported_uses: Option<super::task_sync::evidence::consumption::LiveUses>,
+        build_response: &mut F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnMut(&Self, &WorkItem, &AcceptanceEvaluationReceipt) -> Result<T, StoreError>,
+    {
+        let transaction = self.begin_work_mutation_shared()?;
+        if let Some((session_id, now)) = register {
+            super::session::register_process_default_work_session_on(
+                &transaction,
+                &request.project_id,
+                session_id,
+                now,
+            )?;
+        }
+        let item = load_work_item(&transaction, request.work_id)?;
+        if item.project_id != request.project_id {
+            return Err(refused(item.work_id, "the item belongs to another project"));
+        }
+        // Check the pinned run first so an exact duplicate committed on the
+        // resolved run still replays even if the item completed and reopened
+        // onto a newer run before BEGIN IMMEDIATE was acquired.
+        let mut checked_pinned: Option<(WorkRunId, std::borrow::Cow<'_, AttemptIdentity>)> = None;
+        if let Some(pinned) = pinned_replay_run {
+            let pinned_attempt = resolve_attempt_identity(request, pinned, cached_attempt)?;
+            if let Some(mut receipt) = replay_operation::<AcceptanceEvaluationReceipt>(
+                &transaction,
+                OPERATION,
+                &pinned_attempt.key,
+                &pinned_attempt.fingerprint,
+            )? {
+                let moved = focus_holder_on(
+                    &transaction,
+                    focus_holder,
+                    &item,
+                    pinned,
+                    evaluator_session,
+                    request.recorded_at,
+                )?;
+                receipt.replayed = true;
+                let response = build_response(self, &item, &receipt)?;
+                transaction.commit()?;
+                if let Some(moved) = moved {
+                    moved.record(&request.project_id, evaluator_session);
+                }
+                return Ok(response);
+            }
+            checked_pinned = Some((pinned, pinned_attempt));
+        }
         // The attempt identity binds the run the item is on now or, for a
         // resend after that run ended, its latest run, so a replay answers
         // exactly the attempt it recorded.
@@ -309,17 +988,35 @@ impl SqliteStore {
             None => latest_run_id_on(&transaction, item.work_id)?
                 .ok_or_else(|| refused(item.work_id, "the item has no active run to evaluate"))?,
         };
-        let attempt = attempt_identity(request, attempt_run)?;
-        if let Some(mut receipt) = replay_operation::<AcceptanceEvaluationReceipt>(
-            &transaction,
-            OPERATION,
-            &attempt.key,
-            &attempt.fingerprint,
-        )? {
-            transaction.commit()?;
-            receipt.replayed = true;
-            return Ok(receipt);
-        }
+        let attempt = match checked_pinned {
+            Some((pinned, pinned_attempt)) if pinned == attempt_run => pinned_attempt,
+            _ => {
+                let attempt = resolve_attempt_identity(request, attempt_run, cached_attempt)?;
+                if let Some(mut receipt) = replay_operation::<AcceptanceEvaluationReceipt>(
+                    &transaction,
+                    OPERATION,
+                    &attempt.key,
+                    &attempt.fingerprint,
+                )? {
+                    let moved = focus_holder_on(
+                        &transaction,
+                        focus_holder,
+                        &item,
+                        attempt_run,
+                        evaluator_session,
+                        request.recorded_at,
+                    )?;
+                    receipt.replayed = true;
+                    let response = build_response(self, &item, &receipt)?;
+                    transaction.commit()?;
+                    if let Some(moved) = moved {
+                        moved.record(&request.project_id, evaluator_session);
+                    }
+                    return Ok(response);
+                }
+                attempt
+            }
+        };
         if retired_declaration {
             return Err(refused(
                 request.work_id,
@@ -353,7 +1050,7 @@ impl SqliteStore {
             &transaction,
             item.work_id,
             run_id,
-            &imported_citations,
+            imported_citations,
             false,
             imported_uses,
         )? {
@@ -381,7 +1078,7 @@ impl SqliteStore {
             uses.validate_on(
                 &transaction,
                 &binding,
-                &imported_citations,
+                imported_citations,
                 Some(declared),
                 request.recorded_at,
                 super::task_sync::evidence::consumption::ProofSelection::Evaluation,
@@ -396,11 +1093,11 @@ impl SqliteStore {
                 item: &item,
                 policy: &policy,
                 mode: request.mode,
-                evaluator: Some(&evaluator_session),
+                evaluator: Some(evaluator_session),
                 parent: request.parent_session.as_ref(),
             },
             request,
-            &evaluator_session,
+            evaluator_session,
             holder.as_ref(),
             run.executor.as_ref(),
             &history,
@@ -412,7 +1109,7 @@ impl SqliteStore {
             request.supersedes.as_ref(),
             &EvaluatorStanding {
                 mode: request.mode,
-                session: &evaluator_session,
+                session: evaluator_session,
                 holder: holder.as_ref(),
                 executor: run.executor.as_ref(),
                 history: &history,
@@ -656,7 +1353,7 @@ impl SqliteStore {
                     &context,
                     judged.as_ref(),
                     named_root.as_ref(),
-                    &currency,
+                    currency,
                 )?;
                 let reason = format!("{}{original_reason}", citable::prefix(&records));
                 cause.citable_records = Some(records);
@@ -682,7 +1379,7 @@ impl SqliteStore {
             &policy,
             request.mode,
             &SessionStanding {
-                evaluator: Some(&evaluator_session),
+                evaluator: Some(evaluator_session),
                 holder: holder.as_ref(),
                 executor: run.executor.as_ref(),
                 history: &history,
@@ -692,7 +1389,7 @@ impl SqliteStore {
                 item: &item,
                 policy: &policy,
                 mode: request.mode,
-                evaluator: Some(&evaluator_session),
+                evaluator: Some(evaluator_session),
                 parent: request.parent_session.as_ref(),
             }
             .refused(failure.mismatch, failure.reason, failure.mark_author));
@@ -727,8 +1424,20 @@ impl SqliteStore {
                 None
             },
         )?;
+        let moved = focus_holder_on(
+            &transaction,
+            focus_holder,
+            &item,
+            run_id,
+            evaluator_session,
+            request.recorded_at,
+        )?;
+        let response = build_response(self, &item, &receipt)?;
         transaction.commit()?;
-        Ok(receipt)
+        if let Some(moved) = moved {
+            moved.record(&request.project_id, evaluator_session);
+        }
+        Ok(response)
     }
 
     /// The newest evaluation on the item's active (or latest) run, with the
@@ -892,33 +1601,6 @@ impl SqliteStore {
         )?)
     }
 
-    /// The committed receipt for an attempt identity, when one exists: the
-    /// same lookup the record path performs, without a write, so a caller
-    /// can recover an exact resend before admitting a fresh write.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::WorkOperationIdempotencyConflict`] when the
-    /// explicit key exists with a different payload, or another
-    /// [`StoreError`] when the receipt cannot be read.
-    pub(crate) fn replay_acceptance_evaluation(
-        &mut self,
-        attempt: &AttemptIdentity,
-    ) -> Result<Option<AcceptanceEvaluationReceipt>, StoreError> {
-        let transaction = self.connection.transaction()?;
-        let replayed = replay_operation::<AcceptanceEvaluationReceipt>(
-            &transaction,
-            OPERATION,
-            &attempt.key,
-            &attempt.fingerprint,
-        )?;
-        drop(transaction);
-        Ok(replayed.map(|mut receipt| {
-            receipt.replayed = true;
-            receipt
-        }))
-    }
-
     /// The evaluation a completion seal binds, validated against the seal;
     /// `None` for a self-asserted seal.
     ///
@@ -1047,6 +1729,32 @@ fn append_evaluation(
         &receipt,
     )?;
     Ok(receipt)
+}
+
+/// When `focus_holder` asks for it and `session` holds `run`'s live claim,
+/// moves that session's focus to `item` inside the evaluation's own
+/// transaction, so nothing is left to write once the evaluation commits.
+fn focus_holder_on(
+    transaction: &rusqlite::Transaction<'_>,
+    focus_holder: bool,
+    item: &crate::domain::WorkItem,
+    run: crate::domain::WorkRunId,
+    session: &SessionId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<super::session::FocusMove>, StoreError> {
+    if !focus_holder {
+        return Ok(None);
+    }
+    let held = load_work_claim_optional(transaction, run)?.is_some_and(|claim| {
+        &claim.holder == session
+            && claim.state == crate::domain::WorkClaimState::Active
+            && claim.expires_at > now
+    });
+    if !held {
+        return Ok(None);
+    }
+    super::session::focus_work_session_on(transaction, &item.project_id, session, item, now)
+        .map(Some)
 }
 
 /// The latest run of an item by generation, when any exists.

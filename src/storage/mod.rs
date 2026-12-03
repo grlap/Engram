@@ -43,10 +43,14 @@ pub use named_root_read::NamedRootReadRefusal;
 mod named_root_sighting_read;
 mod objects_tasks;
 mod open_schema;
+pub(crate) mod operation_deadline;
 #[cfg(test)]
 pub(crate) use open_schema::CopyProbePoint;
+pub(crate) use open_schema::OperationWaitToken;
 #[cfg(test)]
 pub(crate) use open_schema::again_while_another_opens;
+#[cfg(test)]
+pub(crate) use open_schema::copy_scope_depth;
 #[cfg(test)]
 pub(crate) use open_schema::open_lock_overlap;
 #[cfg(test)]
@@ -54,6 +58,7 @@ pub(crate) use open_schema::with_store_lock_wait;
 pub use open_schema::{
     CopyInterrupt, LiveAuthority, RestoreCopyReport, VerifiedStoreCopy, installed_sidecar_problem,
 };
+pub(crate) use operation_deadline::OperationDeadlineScope;
 mod policy_admin;
 mod project_memory;
 mod schema_diagnostics;
@@ -68,6 +73,8 @@ mod transaction_timing;
 mod unadmitted_observation;
 mod verification_bind;
 mod work;
+#[cfg(test)]
+pub(crate) use open_schema::{OpenPhase, inject_locking_protocol};
 pub(crate) use project_memory::{validate_forget_request, validate_remember_request};
 pub(crate) use work::PendingWorkProtocolAttempt;
 pub(crate) use work::WriterAdmissionWindow;
@@ -76,6 +83,7 @@ pub(crate) use work::advance_writer_admission_window;
 #[cfg(test)]
 pub(crate) use work::before_refused_retirement;
 pub(crate) use work::begin_immediate;
+pub(crate) use work::is_transient_busy_error;
 #[cfg(test)]
 pub(crate) use work::last_writer_admission_allowance;
 pub(crate) use work::search_budget;
@@ -84,11 +92,22 @@ pub(crate) use work::take_work_catalog_fts_delete_statements;
 pub(crate) use work::validate_work_import_input;
 #[cfg(test)]
 pub(crate) use work::with_writer_admission_test_policy;
+#[cfg(test)]
+pub(crate) use work::with_writer_commit_hook;
+#[cfg(test)]
+pub(crate) use work::with_writer_settle_hook;
+#[cfg(test)]
+pub(crate) use work::writer_admission_acquisitions;
+#[cfg(test)]
+pub(crate) use work::{
+    with_after_measurement_hook, with_preflight_read_error_hook, with_replay_probe_error_hook,
+};
 
 pub(crate) const UNKNOWN_BLOCKER_REFUSAL: &str =
     "blocker_id does not name an active blocker of this work item";
 pub(crate) const STALE_SELECTED_UNBLOCK_REFUSAL: &str =
     "the admitted selected unblock attempt is no longer current; this call cleared no blocker";
+pub(crate) use work::AttemptIdentity;
 pub(crate) use work::BindingReadRequest;
 #[cfg(test)]
 pub(crate) use work::FocusBinding;
@@ -97,6 +116,8 @@ pub(crate) use work::ServedNamedRoot;
 pub(crate) use work::VerificationReadRequest;
 pub(crate) use work::acceptance_attempt_identity;
 #[cfg(test)]
+pub(crate) use work::classify_begin_immediate_error;
+#[cfg(test)]
 pub(crate) use work::cost as work_cost;
 #[cfg(test)]
 pub(crate) use work::plan_validations;
@@ -104,7 +125,8 @@ pub(crate) use work::refusal_labels;
 pub(crate) use work::validate_work_plan;
 pub use work::{
     AcceptanceEvaluationReadiness, AcceptanceEvaluationReceipt, AcceptanceEvaluationStatus,
-    RecordedLanding, WorkObligationCompletionAction, WorkWriterAdmissionReason,
+    RecordedLanding, WorkObligationCompletionAction, WorkWriterAdmissionPhase,
+    WorkWriterAdmissionReason,
 };
 pub(crate) use work::{AssessedAcceptanceEvaluation, SourceObservationRecord};
 pub(crate) use work::{
@@ -113,6 +135,7 @@ pub(crate) use work::{
 };
 pub(crate) use work::{SealedSourceBasis, SealedSourceDiagnostic, SealedSourceFact};
 pub(crate) use work::{criteria_without_evidence_link, unlinked_criteria_owe_bound_check};
+pub(crate) use work::{deadline_passed_for, is_expired_phase_error, map_expired_phase_error};
 
 pub(crate) use project_memory::ProjectMemoryAdmission;
 pub(crate) use project_memory::validate_context_generation;
@@ -1227,6 +1250,7 @@ pub enum StoreError {
     #[error("SQLite writer admission refused ({reason}): {source}")]
     WorkWriterAdmissionRefused {
         reason: WorkWriterAdmissionReason,
+        phase: WorkWriterAdmissionPhase,
         elapsed_ms: u64,
         budget_ms: u64,
         sqlite_primary_code: Option<i32>,
@@ -2161,9 +2185,19 @@ fn parse_enum<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(StoreError::Json)
 }
 
+static NEXT_CONNECTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_connection_id() -> u64 {
+    NEXT_CONNECTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// V1's canonical local persistence backend.
 pub struct SqliteStore {
     connection: Connection,
+    /// Process-local identity of this connection, so scoped busy-handler
+    /// bookkeeping never leaks across distinct `SqliteStore` instances on the
+    /// same thread.
+    connection_id: u64,
     /// Transient note-scoped admission window; never durable execution state.
     writer_admission: Option<work::WriterAdmissionWindow>,
     /// Local-work schema generation this connection opened and understands.

@@ -105,6 +105,9 @@ impl AgentVerbs {
         input: EvaluateInput,
         now: DateTime<Utc>,
     ) -> Result<Receipt, VerbError> {
+        // One deadline for the submission: every store open, the source read
+        // and the write share it instead of each waiting anew.
+        let _deadline = crate::storage::OperationDeadlineScope::operation();
         let mut evaluation = crate::WorkEvaluateInput {
             work_ref: None,
             mode: input.mode,
@@ -121,22 +124,29 @@ impl AgentVerbs {
         // A malformed request is refused before its target is resolved, so
         // no refusal about the target can stand in front of it.
         crate::work_service::validate_evaluation_words(&evaluation)?;
-        let view = self.target_unfocused("evaluate", input.work_ref.as_deref(), now).map_err(|error| {
+        let view = self.target_unfocused("evaluate", input.work_ref.as_deref(), now).map_err(|mut error| {
             if matches!(&error.error, StoreError::InvalidWork(reason) if reason.contains("no focused work")) {
                 VerbError::from(StoreError::InvalidWork(
                     super::super::EVALUATE_WORK_REF_REQUIRED.into(),
                 ))
             } else {
+                error.error = crate::storage::map_expired_phase_error(
+                    crate::storage::WorkWriterAdmissionPhase::ReadOnlyReplay,
+                    error.error,
+                );
                 error
             }
         })?;
         let work_ref = view.status.work.short_ref.clone();
         evaluation.work_ref = Some(view.status.work.work_id.0.to_string());
-        let result = self
+        // The view after the evaluation is captured atomically inside the
+        // committing transaction (or read-only replay snapshot) before COMMIT,
+        // so answering runs no post-commit SQLite read and reflects the exact
+        // committed work state.
+        let (result, after) = self
             .service
-            .work_evaluate_on(&evaluation, now)
+            .work_evaluate_viewed_on(&evaluation, now)
             .map_err(|error| VerbError::at(error, &work_ref))?;
-        let after = self.refreshed(&view, now)?;
         let guidance = self.guidance(&after, "evaluate", now);
         let mut projection = result.projection;
         let mut evaluation_obligations =

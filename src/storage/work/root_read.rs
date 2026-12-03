@@ -25,6 +25,11 @@ struct MaterializedRoot {
 /// neither a selection result nor a claim-validity Boolean is cached here.
 pub(crate) struct RootReadScope<'a> {
     connection: &'a Connection,
+    /// When `Some(changes)`, this scope reads a settled write transaction
+    /// immediately before `COMMIT` and refuses any further mutation within
+    /// the scope (`total_changes != changes`). When `None`, it requires a
+    /// read-only transaction (`TransactionState != Write`).
+    settled_write_changes: Option<u64>,
     roots: RefCell<HashMap<RootExecutionId, Rc<MaterializedRoot>>>,
 }
 
@@ -36,10 +41,31 @@ impl SqliteStore {
         query::on_one_snapshot(&self.connection, |connection| {
             let scope = RootReadScope {
                 connection,
+                settled_write_changes: None,
                 roots: RefCell::new(HashMap::new()),
             };
             scope.check_connection(&self.connection)?;
             read(&scope)
+        })
+    }
+
+    /// Runs read-only response assembly over an already-settled write
+    /// transaction immediately before `COMMIT`, refusing any mutation during
+    /// the closure.
+    pub(crate) fn work_root_read_settled_write<T>(
+        &self,
+        read: impl FnOnce(&RootReadScope<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        query::on_one_snapshot(&self.connection, |connection| {
+            let scope = RootReadScope {
+                connection,
+                settled_write_changes: Some(connection.total_changes()),
+                roots: RefCell::new(HashMap::new()),
+            };
+            scope.check_connection(&self.connection)?;
+            let value = read(&scope)?;
+            scope.check_connection(&self.connection)?;
+            Ok(value)
         })
     }
 }
@@ -49,10 +75,11 @@ impl RootReadScope<'_> {
         &self,
         connection: &Connection,
     ) -> Result<(), StoreError> {
-        if !std::ptr::eq(self.connection, connection)
-            || connection.is_autocommit()
-            || connection.transaction_state::<&str>(None)? == TransactionState::Write
-        {
+        let mutated = match self.settled_write_changes {
+            Some(expected) => connection.total_changes() != expected,
+            None => connection.transaction_state::<&str>(None)? == TransactionState::Write,
+        };
+        if !std::ptr::eq(self.connection, connection) || connection.is_autocommit() || mutated {
             return Err(StoreError::InvalidWorkProjection(
                 "root read scope requires its unchanged read transaction".into(),
             ));

@@ -169,10 +169,27 @@ pub(in crate::storage) fn measure_binding_destination_reusing(
     )?
     .filter(|(_, _, event)| event.kind == crate::domain::NamedRootBindingKind::Bound)
     .ok_or_else(|| invalid("destination has no active named root"))?;
-    let source = match currency.and_then(|value| value.observed_source(&root, &event.workspace_id))
+    let source = if let Some(measured) =
+        currency.and_then(|value| value.observed_source(&root, &event.workspace_id))
     {
-        Some(measured) => measured.ok().cloned(),
-        None => {
+        measured.ok().cloned()
+    } else {
+        // Inside an operation's deadline the read uses that exact absolute
+        // instant directly, without re-anchoring a remaining duration.
+        if let Some(deadline) = crate::storage::operation_deadline::current() {
+            let now = crate::storage::operation_deadline::now();
+            if now >= deadline {
+                return Err(super::super::PersistenceError::Storage(
+                    crate::storage::deadline_passed_for(
+                        crate::storage::WorkWriterAdmissionPhase::SourceRead,
+                    ),
+                ));
+            }
+            let cap = now
+                .checked_add(crate::source::MAX_BUDGET)
+                .map_or(deadline, |max| deadline.min(max));
+            crate::source::inspect_until(std::path::Path::new(&event.workspace_id), cap).source_id
+        } else {
             crate::source::inspect(
                 std::path::Path::new(&event.workspace_id),
                 crate::source::MAX_BUDGET,
@@ -180,7 +197,15 @@ pub(in crate::storage) fn measure_binding_destination_reusing(
             .source_id
         }
     }
-    .ok_or_else(|| invalid("destination source identity is unavailable"))?;
+    .ok_or_else(|| {
+        if crate::storage::operation_deadline::is_expired() {
+            super::super::PersistenceError::Storage(crate::storage::deadline_passed_for(
+                crate::storage::WorkWriterAdmissionPhase::SourceRead,
+            ))
+        } else {
+            invalid("destination source identity is unavailable")
+        }
+    })?;
     Ok(MeasuredDestination { root, source })
 }
 
