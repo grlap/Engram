@@ -25,15 +25,115 @@ const CANDIDATES: &str = "
     ORDER BY parent.work_id, child.work_id
 ";
 
-const EVENT_ANCHOR: &str = "
-    SELECT object.object_id, object.object_kind, NULL
-    FROM work_feed_entries entry CROSS JOIN objects object USING(object_id)
-    WHERE entry.work_id = ?1 AND entry.work_id IS NOT NULL
-      AND entry.feed_kind = 'project' AND entry.feed_id = ?2
-      AND entry.object_kind = 'work_event'
-      AND json_extract(object.canonical_json, '$.actor.session_id') = ?3
-    LIMIT 1
-";
+macro_rules! actor_session_object_kinds {
+    () => {
+        "'work_event', 'work_evidence', 'verification_evidence', \
+         'environment_evidence', 'imported_evidence_consumption', \
+         'work_restored_evidence', 'work_observation'"
+    };
+}
+
+macro_rules! actor_session_work_id_expr {
+    () => {
+        "CASE WHEN json_valid(object.canonical_json) THEN \
+             CASE \
+                 WHEN object.object_kind IN ('verification_evidence', 'environment_evidence') \
+                      THEN json_extract(object.canonical_json, '$.binding.work_id') \
+                 WHEN object.object_kind = 'imported_evidence_consumption' \
+                      THEN json_extract(object.canonical_json, '$.request.binding.work_id') \
+                 ELSE json_extract(object.canonical_json, '$.work_id') \
+             END \
+         END"
+    };
+}
+
+macro_rules! actor_session_id_expr {
+    () => {
+        "CASE WHEN json_valid(object.canonical_json) \
+              THEN json_extract(object.canonical_json, '$.actor.session_id') END"
+    };
+}
+
+macro_rules! actor_session_text_guard {
+    () => {
+        "CASE WHEN json_valid(object.canonical_json) \
+              THEN json_type(object.canonical_json, '$.actor.session_id') END = 'text'"
+    };
+}
+
+macro_rules! note_anchor_sql {
+    ($table:literal, $id:literal, $kind_filter:literal) => {
+        concat!(
+            "SELECT object.object_id, object.object_kind, NULL
+             FROM objects object INDEXED BY objects_work_actor_session
+             CROSS JOIN ",
+            $table,
+            " note ON note.",
+            $id,
+            " = object.object_id
+             WHERE object.object_kind IN (",
+            actor_session_object_kinds!(),
+            ")
+               AND ",
+            actor_session_text_guard!(),
+            "
+               AND ",
+            actor_session_work_id_expr!(),
+            " = ?1
+               AND ",
+            actor_session_id_expr!(),
+            " = ?3
+               AND ",
+            $kind_filter,
+            "
+               AND note.work_id = ?1
+             LIMIT 1"
+        )
+    };
+}
+
+const EVENT_ANCHOR: &str = concat!(
+    "SELECT object.object_id, object.object_kind, NULL
+     FROM objects object INDEXED BY objects_work_actor_session
+     CROSS JOIN work_feed_entries entry
+         ON entry.feed_kind = 'project'
+        AND entry.feed_id = ?2
+        AND entry.object_id = object.object_id
+     WHERE object.object_kind IN (",
+    actor_session_object_kinds!(),
+    ")
+       AND ",
+    actor_session_text_guard!(),
+    "
+       AND ",
+    actor_session_work_id_expr!(),
+    " = ?1
+       AND ",
+    actor_session_id_expr!(),
+    " = ?3
+       AND object.object_kind = 'work_event'
+       AND entry.work_id = ?1 AND entry.work_id IS NOT NULL
+       AND entry.object_kind = 'work_event'
+     LIMIT 1"
+);
+
+const RUN_ANCHOR: &str = note_anchor_sql!(
+    "work_run_evidence",
+    "evidence_id",
+    "object.object_kind IN ('work_evidence', 'verification_evidence', 'environment_evidence', 'imported_evidence_consumption')"
+);
+
+const RESTORED_ANCHOR: &str = note_anchor_sql!(
+    "work_restored_evidence",
+    "evidence_id",
+    "object.object_kind = 'work_restored_evidence'"
+);
+
+const OBSERVATION_ANCHOR: &str = note_anchor_sql!(
+    "work_observations",
+    "observation_id",
+    "object.object_kind = 'work_observation'"
+);
 
 const HISTORY_ANCHOR: &str = "
     SELECT object.object_id, object.object_kind, record.generation_index
@@ -47,6 +147,14 @@ const HISTORY_ANCHOR: &str = "
                   WHERE json_extract(note.value, '$.actor.session_id') = ?3))
     LIMIT 1
 ";
+
+const ANCHOR_FAMILIES: [(&str, &str); 5] = [
+    ("event", EVENT_ANCHOR),
+    ("run", RUN_ANCHOR),
+    ("restored", RESTORED_ANCHOR),
+    ("observation", OBSERVATION_ANCHOR),
+    ("history", HISTORY_ANCHOR),
+];
 
 impl SqliteStore {
     /// Open candidates and item-bound probes share the caller's advisory
@@ -65,6 +173,8 @@ impl SqliteStore {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut statements: [Option<rusqlite::Statement<'_>>; ANCHOR_FAMILIES.len()] =
+                [None, None, None, None, None];
             let mut previous_parent = None;
             let mut eligible_parent = None;
             let mut total = 0;
@@ -77,7 +187,8 @@ impl SqliteStore {
                         return Err(invalid("stranded parent differs from its canonical basis"));
                     }
                     eligible_parent =
-                        participated(&store.connection, &parent, session)?.then_some(parent);
+                        participated(&store.connection, &mut statements, &parent, session)?
+                            .then_some(parent);
                     previous_parent = Some(parent_id);
                 }
                 let Some(parent) = &eligible_parent else {
@@ -105,27 +216,19 @@ impl SqliteStore {
     }
 }
 
-fn participated(
-    connection: &Connection,
+fn participated<'conn>(
+    connection: &'conn Connection,
+    statements: &mut [Option<rusqlite::Statement<'conn>>; ANCHOR_FAMILIES.len()],
     parent: &WorkItem,
     session: &SessionId,
 ) -> Result<bool, StoreError> {
     // Fixed family order, no sort: the anchor is existential, not presentation.
-    for (family, sql) in [
-        ("event", EVENT_ANCHOR.to_owned()),
-        ("run", note_anchor("work_run_evidence", "evidence_id")),
-        (
-            "restored",
-            note_anchor("work_restored_evidence", "evidence_id"),
-        ),
-        (
-            "observation",
-            note_anchor("work_observations", "observation_id"),
-        ),
-        ("history", HISTORY_ANCHOR.to_owned()),
-    ] {
-        let row = connection
-            .prepare(&sql)?
+    for (index, &(family, sql)) in ANCHOR_FAMILIES.iter().enumerate() {
+        let statement = match &mut statements[index] {
+            Some(existing) => existing,
+            slot @ None => slot.insert(connection.prepare(sql)?),
+        };
+        let row = statement
             .query_row(
                 params![parent.work_id.0.to_string(), parent.project_id.0, session.0],
                 |row| {
@@ -197,15 +300,6 @@ fn participated(
         return Ok(true);
     }
     Ok(false)
-}
-
-fn note_anchor(table: &str, id: &str) -> String {
-    format!(
-        "SELECT object.object_id, object.object_kind, NULL
-        FROM {table} note CROSS JOIN objects object ON object.object_id = note.{id}
-        WHERE note.work_id = ?1 AND json_extract(object.canonical_json, '$.actor.session_id') = ?3
-        LIMIT 1"
-    )
 }
 
 fn invalid(message: &str) -> StoreError {

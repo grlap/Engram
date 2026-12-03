@@ -61,6 +61,7 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_note_fts"),
     ("index", "objects_work_evidence_gate_name"),
     ("index", "objects_work_event_work_id"),
+    ("index", "objects_work_actor_session"),
     ("index", "objects_work_named_root_binding_bound"),
     ("index", "objects_work_remote_association_item"),
     ("index", "objects_task_sync_reconciliation_scope"),
@@ -530,6 +531,33 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_actor_session
+             ON objects(
+                 CASE WHEN json_valid(canonical_json) THEN
+                     CASE
+                         WHEN object_kind IN ('verification_evidence', 'environment_evidence')
+                              THEN json_extract(canonical_json, '$.binding.work_id')
+                         WHEN object_kind = 'imported_evidence_consumption'
+                              THEN json_extract(canonical_json, '$.request.binding.work_id')
+                         ELSE json_extract(canonical_json, '$.work_id')
+                     END
+                 END,
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.actor.session_id') END,
+                 object_kind,
+                 object_id
+             )
+             WHERE object_kind IN (
+                 'work_event',
+                 'work_evidence',
+                 'verification_evidence',
+                 'environment_evidence',
+                 'imported_evidence_consumption',
+                 'work_restored_evidence',
+                 'work_observation'
+             )
+               AND CASE WHEN json_valid(canonical_json)
+                        THEN json_type(canonical_json, '$.actor.session_id') END = 'text';
          CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
              ON objects(
                  CASE WHEN json_valid(canonical_json)
@@ -729,6 +757,33 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_actor_session
+             ON objects(
+                 CASE WHEN json_valid(canonical_json) THEN
+                     CASE
+                         WHEN object_kind IN ('verification_evidence', 'environment_evidence')
+                              THEN json_extract(canonical_json, '$.binding.work_id')
+                         WHEN object_kind = 'imported_evidence_consumption'
+                              THEN json_extract(canonical_json, '$.request.binding.work_id')
+                         ELSE json_extract(canonical_json, '$.work_id')
+                     END
+                 END,
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.actor.session_id') END,
+                 object_kind,
+                 object_id
+             )
+             WHERE object_kind IN (
+                 'work_event',
+                 'work_evidence',
+                 'verification_evidence',
+                 'environment_evidence',
+                 'imported_evidence_consumption',
+                 'work_restored_evidence',
+                 'work_observation'
+             )
+               AND CASE WHEN json_valid(canonical_json)
+                        THEN json_type(canonical_json, '$.actor.session_id') END = 'text';
          CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
              ON objects(
                  CASE WHEN json_valid(canonical_json)
