@@ -61,17 +61,23 @@ pub(super) fn create_schema(connection: &Connection) -> Result<(), StoreError> {
 }
 
 /// Records one project-feed append into `work_open_participation` when the
-/// target work item is currently open.
+/// target work item is currently open and carries the matching canonical
+/// binding (feed `work_id` for handoffs; family binding row for notes,
+/// observations, and restored evidence).
 pub(super) fn record_on(
     connection: &Connection,
     project: &str,
     position: i64,
     object_kind: &str,
     object: &CanonicalObject,
+    feed_work_id: Option<WorkId>,
 ) -> Result<(), StoreError> {
     let Some(row) = row_from_object(project, position, object_kind, object)? else {
         return Ok(());
     };
+    if !matches_binding(connection, &row, feed_work_id)? {
+        return Ok(());
+    }
     if !work_is_open(connection, project, &row.work_id)? {
         return Ok(());
     }
@@ -79,7 +85,9 @@ pub(super) fn record_on(
 }
 
 /// Re-derives participation rows for a single work item that just transitioned
-/// back to `open`.
+/// back to `open`. Unreadable historical records are skipped here (just as
+/// `verify()` excludes them from the derived set while reporting findings to
+/// the doctor) so reopen does not fail on unrelated historical corruption.
 pub(super) fn sync_work_on(
     connection: &Connection,
     project: &str,
@@ -90,13 +98,7 @@ pub(super) fn sync_work_on(
         "DELETE FROM work_open_participation WHERE work_id = ?1",
         [&work_id_str],
     )?;
-    let (rows, findings) = derive(connection, Some((project, &work_id_str)))?;
-    if !findings.is_empty() {
-        return Err(StoreError::InvalidWorkProjection(format!(
-            "reopen participation sync found unreadable records: {}",
-            findings.join(", ")
-        )));
-    }
+    let (rows, _findings) = derive(connection, Some((project, &work_id_str)))?;
     for row in rows {
         insert_row(connection, &row)?;
     }
@@ -167,6 +169,41 @@ pub(super) fn verify(
         ));
     }
     Ok(())
+}
+
+fn matches_binding(
+    connection: &Connection,
+    row: &OpenParticipationRow,
+    feed_work_id: Option<WorkId>,
+) -> Result<bool, StoreError> {
+    match row.family.as_str() {
+        "handoff" => Ok(feed_work_id.is_some_and(|id| id.0.to_string() == row.work_id)),
+        "run" => Ok(connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_run_evidence
+                 WHERE evidence_id = ?1 AND work_id = ?2
+             )",
+            params![row.object_id, row.work_id],
+            |r| r.get::<_, bool>(0),
+        )?),
+        "restored" => Ok(connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_restored_evidence
+                 WHERE evidence_id = ?1 AND work_id = ?2
+             )",
+            params![row.object_id, row.work_id],
+            |r| r.get::<_, bool>(0),
+        )?),
+        "observation" => Ok(connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_observations
+                 WHERE observation_id = ?1 AND work_id = ?2
+             )",
+            params![row.object_id, row.work_id],
+            |r| r.get::<_, bool>(0),
+        )?),
+        _ => Ok(false),
+    }
 }
 
 fn work_is_open(connection: &Connection, project: &str, work_id: &str) -> Result<bool, StoreError> {
@@ -366,7 +403,9 @@ fn derive(
             AND entry.object_kind = 'work_event'
          JOIN objects object ON object.object_id = entry.object_id
          WHERE item.lifecycle = 'open' {work_filter}
-           AND json_extract(object.canonical_json, '$.transition.kind') = 'handoff_offered'"
+           AND CASE WHEN json_valid(object.canonical_json)
+                    THEN json_extract(object.canonical_json, '$.transition.kind') = 'handoff_offered'
+                    ELSE 1 END"
     );
     collect_derived(
         connection,
@@ -412,6 +451,15 @@ fn collect_derived(
                 continue;
             }
         };
+        if expected_family == "handoff"
+            && let Err(error) = serde_json::from_slice::<serde::de::IgnoredAny>(object.bytes())
+        {
+            findings.push(crate::storage::decode_failure_label(
+                format!("work_open_participation:{stored_id}"),
+                &StoreError::Json(error),
+            ));
+            continue;
+        }
         match row_from_object(&project_id, position, &object_kind, &object) {
             Ok(Some(derived))
                 if derived.work_id == work_id && derived.family == expected_family =>

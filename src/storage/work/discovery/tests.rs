@@ -269,12 +269,7 @@ fn discovery_and_continuity_plans_use_open_participation_without_touching_object
     );
 
     let named_root = explain(
-        "SELECT object_id, canonical_json
-         FROM objects INDEXED BY objects_work_named_root_binding_bound
-         WHERE object_kind = 'named_root_binding'
-           AND json_extract(canonical_json, '$.claim_id') = ?1
-           AND json_extract(canonical_json, '$.generation') = ?2
-           AND json_extract(canonical_json, '$.kind') = 'bound'",
+        crate::storage::control_runtime::NAMED_ROOT_BOUND_LOOKUP_SQL,
         &[&"claim-1", &1_i64],
     );
     assert!(
@@ -285,6 +280,149 @@ fn discovery_and_continuity_plans_use_open_participation_without_touching_object
     assert!(
         !named_root.iter().any(|line| line.contains("SCAN objects")),
         "named-root bound lookup must never SCAN objects: {named_root:?}"
+    );
+}
+
+#[test]
+fn named_root_index_repair_tolerates_malformed_json_and_lookup_uses_index() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let valid_payload = br#"{"claim_id":"claim-valid","generation":7,"kind":"bound"}"#;
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'named_root_binding', ?2)",
+            params!["nrb-valid", valid_payload.as_slice()],
+        )
+        .unwrap();
+    // Inject a malformed non-JSON named_root_binding blob: index rebuild must
+    // still complete without a SQLite malformed-JSON error, and the valid row
+    // must remain discoverable through the forced index.
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'named_root_binding', ?2)",
+            params!["nrb-corrupt", b"{not-json".as_slice()],
+        )
+        .unwrap();
+    let findings =
+        crate::storage::work::schema::repair_rebuildable_schema_on(&store.connection).unwrap();
+    assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+
+    let found: Option<String> = store
+        .connection
+        .query_row(
+            crate::storage::control_runtime::NAMED_ROOT_BOUND_LOOKUP_SQL,
+            params!["claim-valid", 7_i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(found.as_deref(), Some("nrb-valid"));
+}
+
+#[test]
+fn open_participation_rebuild_verify_and_reopen_tolerate_malformed_handoff_blob() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let project = ProjectId("corrupt-event-tolerance".into());
+    let session = SessionId("owner".into());
+    let mut request = root_request(&project.0, "corrupt-event-item", 0);
+    request.actor = as_agent(&session.0);
+    request.notes = vec!["Healthy note".into()];
+    let item = store
+        .create_work(&request, &DevelopmentNoopRedactor)
+        .unwrap();
+    let held = claim(&mut store, &item, &session.0, "claim-corrupt-test", 1, 300);
+    let ev = evidence(&mut store, &item, &held, &session.0, "ev-corrupt-test", 2);
+    let _cp = checkpoint(
+        &mut store,
+        &item,
+        &held,
+        &session.0,
+        "cp-corrupt-test",
+        3,
+        std::slice::from_ref(&ev),
+    );
+    let _seal = complete(
+        &mut store,
+        &item,
+        &held,
+        &session.0,
+        &ev,
+        "complete-corrupt-test",
+        4,
+    )
+    .expect("complete item");
+
+    // Corrupt a non-work_event object and attach it as a work_event project
+    // feed entry so SQLite does not reject the write via objects_work_event_work_id.
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'corrupt_kind', ?2)",
+            params!["bad-feed-event", b"{not-json".as_slice()],
+        )
+        .unwrap();
+    let next_pos: i64 = store
+        .connection
+        .query_row(
+            "SELECT MAX(position) + 1 FROM work_feed_entries
+             WHERE feed_kind = 'project' AND feed_id = ?1",
+            [&project.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_heads SET position = ?2
+             WHERE feed_kind = 'project' AND feed_id = ?1",
+            params![&project.0, next_pos],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id, work_id)
+             VALUES ('project', ?1, ?2, 'work_event', 'bad-feed-event', ?3)",
+            params![&project.0, next_pos, item.work_id.0.to_string()],
+        )
+        .unwrap();
+
+    // Reopen must still succeed and restore the healthy participation rows.
+    let closed = store.get_work_item(item.work_id).expect("completed item");
+    store
+        .reopen_work(
+            &crate::ReopenWorkRequest {
+                work_id: closed.work_id,
+                expected_work_revision: closed.revision,
+                reason: "Reopen despite corrupt historical blob".into(),
+                actor: as_agent(&session.0),
+                idempotency_key: "reopen-corrupt-test".into(),
+                reopened_at: at(5),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("reopen should skip unreadable historical record");
+
+    // Rebuild and verify must produce a structured finding, not a raw SQLite error.
+    let rebuild_findings = crate::storage::work::open_participation::rebuild(&store.connection)
+        .expect("rebuild must not abort with malformed JSON error");
+    assert!(
+        rebuild_findings
+            .iter()
+            .any(|f| f.contains("bad-feed-event")),
+        "expected structured finding for bad-feed-event, got: {rebuild_findings:?}"
+    );
+    let mut checked = 0;
+    let mut invalid = Vec::new();
+    crate::storage::work::open_participation::verify(&store.connection, &mut checked, &mut invalid)
+        .expect("verify must not abort with malformed JSON error");
+    assert!(
+        invalid.iter().any(|f| f.contains("bad-feed-event")),
+        "expected verify finding for bad-feed-event, got: {invalid:?}"
     );
 }
 

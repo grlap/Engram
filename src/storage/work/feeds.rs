@@ -165,6 +165,7 @@ fn insert_reserved_feed_entry(
             position.position,
             object_kind,
             object,
+            work_id,
         )?;
         if object_kind == super::task_sync::folder::IMPORT_PLANNING_KIND {
             super::task_sync::baseline::record_on(

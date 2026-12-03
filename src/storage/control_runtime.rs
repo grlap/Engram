@@ -14,6 +14,18 @@ pub(super) use transaction::control_lifecycle_transaction;
 #[cfg(test)]
 pub(in crate::storage) use transaction::control_transaction;
 
+pub(in crate::storage) const NAMED_ROOT_BOUND_LOOKUP_SQL: &str =
+    "SELECT object_id, canonical_json
+     FROM objects INDEXED BY objects_work_named_root_binding_bound
+     WHERE object_kind = 'named_root_binding'
+       AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
+       AND CASE WHEN json_valid(canonical_json)
+                THEN json_extract(canonical_json, '$.claim_id') END = ?1
+       AND CASE WHEN json_valid(canonical_json)
+                THEN json_extract(canonical_json, '$.generation') END = ?2
+       AND CASE WHEN json_valid(canonical_json)
+                THEN json_extract(canonical_json, '$.kind') END = 'bound'";
+
 impl SqliteStore {
     /// Records the host's explicit source-root selection for the exact live
     /// claim on this work session. Agent-facing work operations do not
@@ -104,13 +116,7 @@ impl SqliteStore {
             let prior_bound = if kind == super::NamedRootBindingKind::Ended {
                 let stored: Option<(String, Vec<u8>)> = transaction
                     .query_row(
-                        "SELECT object_id, canonical_json
-                         FROM objects INDEXED BY objects_work_named_root_binding_bound
-                         WHERE object_kind = 'named_root_binding'
-                           AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
-                           AND json_extract(canonical_json, '$.claim_id') = ?1
-                           AND json_extract(canonical_json, '$.generation') = ?2
-                           AND json_extract(canonical_json, '$.kind') = 'bound'",
+                        NAMED_ROOT_BOUND_LOOKUP_SQL,
                         params![claim_id.0.to_string(), generation],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )

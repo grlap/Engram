@@ -532,11 +532,14 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              WHERE object_kind = 'work_event';
          CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
              ON objects(
-                 json_extract(canonical_json, '$.claim_id'),
-                 json_extract(canonical_json, '$.generation')
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.claim_id') END,
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.generation') END
              )
              WHERE object_kind = 'named_root_binding'
-               AND json_extract(canonical_json, '$.kind') = 'bound';
+               AND CASE WHEN json_valid(canonical_json)
+                        THEN json_extract(canonical_json, '$.kind') END = 'bound';
          CREATE INDEX IF NOT EXISTS objects_task_sync_reconciliation_scope
              ON objects(object_kind,
                  CASE WHEN object_kind='task_sync_reconciliation_hold'
@@ -728,11 +731,14 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              WHERE object_kind = 'work_event';
          CREATE INDEX IF NOT EXISTS objects_work_named_root_binding_bound
              ON objects(
-                 json_extract(canonical_json, '$.claim_id'),
-                 json_extract(canonical_json, '$.generation')
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.claim_id') END,
+                 CASE WHEN json_valid(canonical_json)
+                      THEN json_extract(canonical_json, '$.generation') END
              )
              WHERE object_kind = 'named_root_binding'
-               AND json_extract(canonical_json, '$.kind') = 'bound';
+               AND CASE WHEN json_valid(canonical_json)
+                        THEN json_extract(canonical_json, '$.kind') END = 'bound';
          CREATE INDEX IF NOT EXISTS objects_task_sync_reconciliation_scope
              ON objects(object_kind,
                  CASE WHEN object_kind='task_sync_reconciliation_hold'
