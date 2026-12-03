@@ -35,15 +35,29 @@ macro_rules! actor_session_object_kinds {
 
 macro_rules! actor_session_work_id_expr {
     () => {
-        "CASE WHEN json_valid(object.canonical_json) THEN \
-             CASE \
-                 WHEN object.object_kind IN ('verification_evidence', 'environment_evidence') \
-                      THEN json_extract(object.canonical_json, '$.binding.work_id') \
-                 WHEN object.object_kind = 'imported_evidence_consumption' \
-                      THEN json_extract(object.canonical_json, '$.request.binding.work_id') \
-                 ELSE json_extract(object.canonical_json, '$.work_id') \
-             END \
-         END"
+        "replace(\
+             replace(\
+                 replace(\
+                     replace(\
+                         lower(\
+                             CASE WHEN json_valid(object.canonical_json) THEN \
+                                 CASE \
+                                     WHEN object.object_kind IN ('verification_evidence', 'environment_evidence') \
+                                          THEN json_extract(object.canonical_json, '$.binding.work_id') \
+                                     WHEN object.object_kind = 'imported_evidence_consumption' \
+                                          THEN json_extract(object.canonical_json, '$.request.binding.work_id') \
+                                     ELSE json_extract(object.canonical_json, '$.work_id') \
+                                 END \
+                             END\
+                         ), \
+                         'urn:uuid:', ''\
+                     ), \
+                     '{', ''\
+                 ), \
+                 '}', ''\
+             ), \
+             '-', ''\
+         )"
     };
 }
 
@@ -79,7 +93,7 @@ macro_rules! note_anchor_sql {
             "
                AND ",
             actor_session_work_id_expr!(),
-            " = ?1
+            " = ?4
                AND ",
             actor_session_id_expr!(),
             " = ?3
@@ -107,7 +121,7 @@ const EVENT_ANCHOR: &str = concat!(
     "
        AND ",
     actor_session_work_id_expr!(),
-    " = ?1
+    " = ?4
        AND ",
     actor_session_id_expr!(),
     " = ?3
@@ -158,8 +172,14 @@ const ANCHOR_FAMILIES: [(&str, &str); 5] = [
 
 impl SqliteStore {
     /// Open candidates and item-bound probes share the caller's advisory
-    /// snapshot. Invalid attribution is an error, never a reason to try a
-    /// weaker anchor. Families stop at their first canonically verified match.
+    /// snapshot. Native and restored-note anchor candidates are narrowed by
+    /// `objects_work_actor_session` on normalized canonical work id and actor
+    /// session before joining their binding table and verifying the selected
+    /// canonical record; a matched record whose canonical attribution or
+    /// binding disagrees is an error, never a reason to try a weaker anchor,
+    /// while unindexed projection/canonical work-id drift is reported by
+    /// `verify_all` / doctor. Families stop at their first canonically verified
+    /// match.
     pub(crate) fn stranded_work_children(
         &self,
         project: &ProjectId,
@@ -222,24 +242,33 @@ fn participated<'conn>(
     parent: &WorkItem,
     session: &SessionId,
 ) -> Result<bool, StoreError> {
+    let work_id = parent.work_id.0.to_string();
+    let work_id_simple = parent.work_id.0.simple().to_string();
     // Fixed family order, no sort: the anchor is existential, not presentation.
     for (index, &(family, sql)) in ANCHOR_FAMILIES.iter().enumerate() {
         let statement = match &mut statements[index] {
             Some(existing) => existing,
             slot @ None => slot.insert(connection.prepare(sql)?),
         };
-        let row = statement
-            .query_row(
-                params![parent.work_id.0.to_string(), parent.project_id.0, session.0],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        };
+        let row = if family == "history" {
+            statement
+                .query_row(params![work_id, parent.project_id.0, session.0], map_row)
+                .optional()?
+        } else {
+            statement
+                .query_row(
+                    params![work_id, parent.project_id.0, session.0, work_id_simple],
+                    map_row,
+                )
+                .optional()?
+        };
         let Some((id, kind, generation)) = row else {
             continue;
         };

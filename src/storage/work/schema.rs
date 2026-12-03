@@ -533,15 +533,29 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              WHERE object_kind = 'work_event';
          CREATE INDEX IF NOT EXISTS objects_work_actor_session
              ON objects(
-                 CASE WHEN json_valid(canonical_json) THEN
-                     CASE
-                         WHEN object_kind IN ('verification_evidence', 'environment_evidence')
-                              THEN json_extract(canonical_json, '$.binding.work_id')
-                         WHEN object_kind = 'imported_evidence_consumption'
-                              THEN json_extract(canonical_json, '$.request.binding.work_id')
-                         ELSE json_extract(canonical_json, '$.work_id')
-                     END
-                 END,
+                 replace(
+                     replace(
+                         replace(
+                             replace(
+                                 lower(
+                                     CASE WHEN json_valid(canonical_json) THEN
+                                         CASE
+                                             WHEN object_kind IN ('verification_evidence', 'environment_evidence')
+                                                  THEN json_extract(canonical_json, '$.binding.work_id')
+                                             WHEN object_kind = 'imported_evidence_consumption'
+                                                  THEN json_extract(canonical_json, '$.request.binding.work_id')
+                                             ELSE json_extract(canonical_json, '$.work_id')
+                                         END
+                                     END
+                                 ),
+                                 'urn:uuid:', ''
+                             ),
+                             '{', ''
+                         ),
+                         '}', ''
+                     ),
+                     '-', ''
+                 ),
                  CASE WHEN json_valid(canonical_json)
                       THEN json_extract(canonical_json, '$.actor.session_id') END,
                  object_kind,
@@ -759,15 +773,29 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              WHERE object_kind = 'work_event';
          CREATE INDEX IF NOT EXISTS objects_work_actor_session
              ON objects(
-                 CASE WHEN json_valid(canonical_json) THEN
-                     CASE
-                         WHEN object_kind IN ('verification_evidence', 'environment_evidence')
-                              THEN json_extract(canonical_json, '$.binding.work_id')
-                         WHEN object_kind = 'imported_evidence_consumption'
-                              THEN json_extract(canonical_json, '$.request.binding.work_id')
-                         ELSE json_extract(canonical_json, '$.work_id')
-                     END
-                 END,
+                 replace(
+                     replace(
+                         replace(
+                             replace(
+                                 lower(
+                                     CASE WHEN json_valid(canonical_json) THEN
+                                         CASE
+                                             WHEN object_kind IN ('verification_evidence', 'environment_evidence')
+                                                  THEN json_extract(canonical_json, '$.binding.work_id')
+                                             WHEN object_kind = 'imported_evidence_consumption'
+                                                  THEN json_extract(canonical_json, '$.request.binding.work_id')
+                                             ELSE json_extract(canonical_json, '$.work_id')
+                                         END
+                                     END
+                                 ),
+                                 'urn:uuid:', ''
+                             ),
+                             '{', ''
+                         ),
+                         '}', ''
+                     ),
+                     '-', ''
+                 ),
                  CASE WHEN json_valid(canonical_json)
                       THEN json_extract(canonical_json, '$.actor.session_id') END,
                  object_kind,

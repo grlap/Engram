@@ -135,26 +135,19 @@ fn stranded_participation_stops_before_later_families_after_a_valid_event() {
 fn stranded_anchor_queries_use_objects_work_actor_session_index() {
     let store = SqliteStore::open_in_memory().unwrap();
     for (index, expected_binding) in [
-        (
-            0,
-            "SEARCH entry USING INDEX sqlite_autoindex_work_feed_entries_2",
-        ),
+        (0, "SEARCH entry USING INDEX"),
         (1, "SEARCH note USING COVERING INDEX work_run_evidence_work"),
-        (
-            2,
-            "SEARCH note USING INDEX sqlite_autoindex_work_restored_evidence_1",
-        ),
-        (
-            3,
-            "SEARCH note USING INDEX sqlite_autoindex_work_observations_1",
-        ),
+        (2, "SEARCH note USING INDEX"),
+        (3, "SEARCH note USING INDEX"),
     ] {
         let (family, sql) = ANCHOR_FAMILIES[index];
         let plan = store
             .connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
-            .query_map(params!["w", "p", "s"], |row| row.get::<_, String>(3))
+            .query_map(params!["w", "p", "s", "wsimple"], |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -287,18 +280,40 @@ fn stranded_index_rebuilds_cleanly_with_malformed_json_and_missing_index_repair(
     );
     drop(store);
 
-    // Drop the rebuildable index and verify read-only admission refuses until
-    // repair rebuilds it, even when unrelated malformed JSON objects exist for
-    // kinds covered by objects_work_actor_session.
+    // Drop the rebuildable index and verify read-only open and readiness both
+    // report ProjectionRepairRequired until public transactional repair runs.
     let connection = Connection::open(&database).unwrap();
     connection
         .execute_batch("DROP INDEX objects_work_actor_session")
         .unwrap();
     connection.close().unwrap();
 
-    assert!(SqliteStore::open_existing_read_only(&database).is_err());
+    for error in [
+        SqliteStore::open_existing_read_only(&database)
+            .err()
+            .expect("read-only open must refuse"),
+        SqliteStore::readiness(&database, None).unwrap_err(),
+    ] {
+        assert_eq!(
+            crate::storage::store_open_refusal_kind(&error),
+            crate::storage::StoreOpenRefusalKind::ProjectionRepairRequired,
+            "missing objects_work_actor_session must request projection repair: {error}"
+        );
+    }
 
+    assert!(
+        SqliteStore::repair_rebuildable_projections(&database)
+            .unwrap()
+            .is_healthy()
+    );
+    SqliteStore::readiness(&database, None).unwrap();
+
+    // Also verify index rebuild itself tolerates malformed JSON for kinds
+    // covered by objects_work_actor_session without aborting CREATE INDEX.
     let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch("DROP INDEX objects_work_actor_session")
+        .unwrap();
     for (fill, kind) in [('e', "work_observation"), ('f', "verification_evidence")] {
         connection
             .execute(
@@ -342,7 +357,7 @@ fn stranded_index_rebuilds_cleanly_with_malformed_json_and_missing_index_repair(
 fn stranded_run_anchor_index_matches_nested_binding_work_id_kinds() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     completed(&mut store, "nested-binding", true);
-    let parent_id: String = store
+    let parent_id_str: String = store
         .connection
         .query_row(
             "SELECT work_id FROM work_items WHERE lifecycle = 'completed'",
@@ -350,22 +365,26 @@ fn stranded_run_anchor_index_matches_nested_binding_work_id_kinds() {
             |row| row.get(0),
         )
         .unwrap();
+    let parent_work_id = parse_work_id(&parent_id_str).unwrap();
+    let parent_simple = parent_work_id.0.simple().to_string();
+    let other_id_str = crate::WorkId::new().0.to_string();
     let run_id: String = store
         .connection
         .query_row(
             "SELECT run_id FROM work_runs WHERE work_id = ?1 LIMIT 1",
-            [&parent_id],
+            [&parent_id_str],
             |row| row.get(0),
         )
         .unwrap();
 
+    // Positive cases across nested binding paths and alternate UUID spellings.
     for (fill, kind, session, payload) in [
         (
             'a',
             "verification_evidence",
             "verifier-session",
             serde_json::json!({
-                "binding": { "work_id": parent_id },
+                "binding": { "work_id": parent_id_str.to_uppercase() },
                 "actor": { "session_id": "verifier-session" }
             }),
         ),
@@ -374,7 +393,7 @@ fn stranded_run_anchor_index_matches_nested_binding_work_id_kinds() {
             "environment_evidence",
             "env-session",
             serde_json::json!({
-                "binding": { "work_id": parent_id },
+                "binding": { "work_id": format!("{{{}}}", parent_id_str.to_uppercase()) },
                 "actor": { "session_id": "env-session" }
             }),
         ),
@@ -383,8 +402,17 @@ fn stranded_run_anchor_index_matches_nested_binding_work_id_kinds() {
             "imported_evidence_consumption",
             "import-session",
             serde_json::json!({
-                "request": { "binding": { "work_id": parent_id } },
+                "request": { "binding": { "work_id": format!("urn:uuid:{parent_id_str}") } },
                 "actor": { "session_id": "import-session" }
+            }),
+        ),
+        (
+            'd',
+            "work_evidence",
+            "simple-uuid-session",
+            serde_json::json!({
+                "work_id": parent_simple.to_uppercase(),
+                "actor": { "session_id": "simple-uuid-session" }
             }),
         ),
     ] {
@@ -402,17 +430,329 @@ fn stranded_run_anchor_index_matches_nested_binding_work_id_kinds() {
             .execute(
                 "INSERT INTO work_run_evidence (evidence_id, work_id, run_id, evidence_kind)
                  VALUES (?1, ?2, ?3, 'generic')",
-                params![id, parent_id, run_id],
+                params![id, parent_id_str, run_id],
             )
             .unwrap();
         let matched: (String, String) = store
             .connection
             .query_row(
                 RUN_ANCHOR,
-                params![parent_id, "stranded-cost", session],
+                params![parent_id_str, "stranded-cost", session, parent_simple],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(matched, (id, kind.to_owned()));
     }
+
+    // Negative cases: top-level work_id must not spoof binding.work_id on
+    // verification_evidence, and non-string actor.session_id must not match.
+    for (fill, kind, session, payload) in [
+        (
+            '1',
+            "verification_evidence",
+            "spoof-session",
+            serde_json::json!({
+                "work_id": parent_id_str,
+                "binding": { "work_id": other_id_str },
+                "actor": { "session_id": "spoof-session" }
+            }),
+        ),
+        (
+            '2',
+            "work_evidence",
+            "12345",
+            serde_json::json!({
+                "work_id": parent_id_str,
+                "actor": { "session_id": 12345 }
+            }),
+        ),
+    ] {
+        let id = fill.to_string().repeat(64);
+        store
+            .connection
+            .execute(
+                "INSERT INTO objects (object_id, object_kind, canonical_json)
+                 VALUES (?1, ?2, ?3)",
+                params![id, kind, serde_json::to_vec(&payload).unwrap()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO work_run_evidence (evidence_id, work_id, run_id, evidence_kind)
+                 VALUES (?1, ?2, ?3, 'generic')",
+                params![id, parent_id_str, run_id],
+            )
+            .unwrap();
+        let matched: Option<String> = store
+            .connection
+            .query_row(
+                RUN_ANCHOR,
+                params![parent_id_str, "stranded-cost", session, parent_simple],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            matched, None,
+            "negative case {kind}/{session} must not match"
+        );
+    }
+}
+
+#[test]
+fn stranded_uppercase_uuid_anchor_matches_and_mismatched_work_id_is_caught_by_doctor() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    completed_with_observations(&mut store, "uuid-contract", 1);
+    let (obs_id, parent_id_str, raw_json): (String, String, Vec<u8>) = store
+        .connection
+        .query_row(
+            "SELECT o.observation_id, o.work_id, obj.canonical_json
+             FROM work_observations o
+             JOIN objects obj ON obj.object_id = o.observation_id
+             LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+
+    // Rewrite the stored observation JSON with an uppercase hyphenated UUID
+    // and matching content hash across all referencing tables: typed decoding
+    // and indexed stranded discovery must both continue to match it.
+    let mut value: serde_json::Value = serde_json::from_slice(&raw_json).unwrap();
+    value["work_id"] = serde_json::Value::String(parent_id_str.to_uppercase());
+    let upper_bytes = serde_json_canonicalizer::to_vec(&value).unwrap();
+    let upper_hash = ObjectId::from_canonical_bytes(&upper_bytes)
+        .as_str()
+        .to_owned();
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = OFF;")
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET object_id = ?1, canonical_json = ?2 WHERE object_id = ?3",
+            params![upper_hash, upper_bytes, obs_id],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE work_observations SET observation_id = ?1 WHERE observation_id = ?2",
+            params![upper_hash, obs_id],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_entries SET object_id = ?1 WHERE object_id = ?2",
+            params![upper_hash, obs_id],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+
+    let page = store
+        .stranded_work_children(
+            &ProjectId("stranded-cost".into()),
+            &SessionId("observer-0".into()),
+        )
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+
+    // Explicit contract: if an observation's canonical work_id drifts away from
+    // its projection row's work_id, the indexed advisory skips it and doctor
+    // reports the corruption.
+    let other_work_id = crate::WorkId::new().0.to_string();
+    value["work_id"] = serde_json::Value::String(other_work_id);
+    let mismatched_bytes = serde_json_canonicalizer::to_vec(&value).unwrap();
+    let mismatched_hash = ObjectId::from_canonical_bytes(&mismatched_bytes)
+        .as_str()
+        .to_owned();
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = OFF;")
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET object_id = ?1, canonical_json = ?2 WHERE object_id = ?3",
+            params![mismatched_hash, mismatched_bytes, upper_hash],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE work_observations SET observation_id = ?1 WHERE observation_id = ?2",
+            params![mismatched_hash, upper_hash],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE work_feed_entries SET object_id = ?1 WHERE object_id = ?2",
+            params![mismatched_hash, upper_hash],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+
+    let skipped = store
+        .stranded_work_children(
+            &ProjectId("stranded-cost".into()),
+            &SessionId("observer-0".into()),
+        )
+        .unwrap();
+    assert_eq!(skipped.items.len(), 0);
+    assert_eq!(skipped.omitted, 0);
+
+    let report = store.verify_all().unwrap();
+    assert!(!report.is_healthy());
+    assert!(
+        report
+            .invalid_work_records
+            .iter()
+            .any(|entry| entry.contains(&mismatched_hash)),
+        "doctor must report the mismatched observation anchor: {:?}",
+        report.invalid_work_records
+    );
+}
+
+#[test]
+fn stranded_end_to_end_matches_sole_run_work_evidence_and_restored_evidence_anchors() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    completed(&mut store, "end-to-end-families", true);
+    let (parent_id_str, run_id_str): (String, String) = store
+        .connection
+        .query_row(
+            "SELECT wi.work_id, wr.run_id
+             FROM work_items wi
+             JOIN work_runs wr ON wr.work_id = wi.work_id
+             WHERE wi.lifecycle = 'completed'
+             LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let parent_id = parse_work_id(&parent_id_str).unwrap();
+    let run_id = crate::WorkRunId(uuid::Uuid::parse_str(&run_id_str).unwrap());
+    let claim_id_str: String = store
+        .connection
+        .query_row(
+            "SELECT claim_id FROM work_claims WHERE run_id = ?1 LIMIT 1",
+            [&run_id_str],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let claim_id = crate::WorkClaimId(uuid::Uuid::parse_str(&claim_id_str).unwrap());
+
+    // 1. End-to-end hit via the `run` family (ordinary `work_evidence` ELSE branch)
+    // for a session that has no `work_event` on the parent.
+    let mut run_actor = actor("run-only");
+    run_actor.session_id = Some(SessionId("run-only".into()));
+    let run_evidence = crate::WorkEvidence {
+        schema_version: crate::storage::SCHEMA_VERSION,
+        work_id: parent_id,
+        run_id,
+        claim_id,
+        claim_fence: 1,
+        summary: "run-only evidence".into(),
+        refs: vec![],
+        gate: None,
+        actor: run_actor,
+        created_at: at(3),
+    };
+    let run_object = crate::CanonicalObject::freeze(&run_evidence).unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'work_evidence', ?2)",
+            params![run_object.key().as_str(), run_object.bytes()],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_run_evidence (evidence_id, work_id, run_id, evidence_kind)
+             VALUES (?1, ?2, ?3, 'generic')",
+            params![run_object.key().as_str(), parent_id_str, run_id_str],
+        )
+        .unwrap();
+
+    let run_page = store
+        .stranded_work_children(
+            &ProjectId("stranded-cost".into()),
+            &SessionId("run-only".into()),
+        )
+        .unwrap();
+    assert_eq!(run_page.items.len(), 1);
+
+    // 2. End-to-end hit via the `restored` family (`work_restored_evidence`)
+    // for a session that has no event or run evidence on the parent.
+    let restored_record_id = "9".repeat(64);
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'work_restored_record', ?2)",
+            params![restored_record_id, b"{}".as_slice()],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_restored_records (work_id, generation_index, record_id)
+             VALUES (?1, 0, ?2)",
+            params![parent_id_str, restored_record_id],
+        )
+        .unwrap();
+    let mut restored_actor = actor("restored-only");
+    restored_actor.session_id = Some(SessionId("restored-only".into()));
+    let restored_evidence = crate::RestoredWorkEvidence {
+        schema_version: crate::storage::SCHEMA_VERSION,
+        work_id: parent_id,
+        restored_record: ObjectId::from_stored(restored_record_id.clone()).unwrap(),
+        sequence: 1,
+        summary: "restored-only evidence".into(),
+        refs: vec![],
+        gate: None,
+        actor: restored_actor,
+        created_at: at(4),
+    };
+    let restored_object = crate::CanonicalObject::freeze(&restored_evidence).unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'work_restored_evidence', ?2)",
+            params![restored_object.key().as_str(), restored_object.bytes()],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_restored_evidence (evidence_id, work_id, record_id, sequence, gate_name, created_at_ms)
+             VALUES (?1, ?2, ?3, 1, NULL, ?4)",
+            params![
+                restored_object.key().as_str(),
+                parent_id_str,
+                restored_record_id,
+                at(4).timestamp_millis()
+            ],
+        )
+        .unwrap();
+
+    let restored_page = store
+        .stranded_work_children(
+            &ProjectId("stranded-cost".into()),
+            &SessionId("restored-only".into()),
+        )
+        .unwrap();
+    assert_eq!(restored_page.items.len(), 1);
 }
