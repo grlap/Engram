@@ -355,14 +355,17 @@ fn open_participation_rebuild_verify_and_reopen_tolerate_malformed_handoff_blob(
     )
     .expect("complete item");
 
-    // Corrupt a non-work_event object and attach it as a work_event project
-    // feed entry so SQLite does not reject the write via objects_work_event_work_id.
+    // Corrupt a non-work_event object with a valid 64-hex ObjectId and attach
+    // it as a work_event project feed entry so SQLite does not reject the write
+    // via objects_work_event_work_id, and collect_derived reaches the JSON
+    // decode path rather than invalid_id.
+    let bad_event_id = "000000000000000000000000000000000000000000000000000000000000bad1";
     store
         .connection
         .execute(
             "INSERT INTO objects (object_id, object_kind, canonical_json)
              VALUES (?1, 'corrupt_kind', ?2)",
-            params!["bad-feed-event", b"{not-json".as_slice()],
+            params![bad_event_id, b"{not-json".as_slice()],
         )
         .unwrap();
     let next_pos: i64 = store
@@ -386,12 +389,13 @@ fn open_participation_rebuild_verify_and_reopen_tolerate_malformed_handoff_blob(
         .connection
         .execute(
             "INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id, work_id)
-             VALUES ('project', ?1, ?2, 'work_event', 'bad-feed-event', ?3)",
-            params![&project.0, next_pos, item.work_id.0.to_string()],
+             VALUES ('project', ?1, ?2, 'work_event', ?3, ?4)",
+            params![&project.0, next_pos, bad_event_id, item.work_id.0.to_string()],
         )
         .unwrap();
 
-    // Reopen must still succeed and restore the healthy participation rows.
+    // Reopen must still succeed and restore the healthy participation rows
+    // before any explicit rebuild runs.
     let closed = store.get_work_item(item.work_id).expect("completed item");
     store
         .reopen_work(
@@ -406,23 +410,40 @@ fn open_participation_rebuild_verify_and_reopen_tolerate_malformed_handoff_blob(
             &DevelopmentNoopRedactor,
         )
         .expect("reopen should skip unreadable historical record");
-
-    // Rebuild and verify must produce a structured finding, not a raw SQLite error.
-    let rebuild_findings = crate::storage::work::open_participation::rebuild(&store.connection)
-        .expect("rebuild must not abort with malformed JSON error");
-    assert!(
-        rebuild_findings
-            .iter()
-            .any(|f| f.contains("bad-feed-event")),
-        "expected structured finding for bad-feed-event, got: {rebuild_findings:?}"
+    let restored_count: i64 = store
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM work_open_participation WHERE work_id = ?1",
+            [item.work_id.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        restored_count, 2,
+        "reopen must restore healthy participation rows"
     );
+
+    // Verify before rebuild: healthy rows match, and the corrupt blob produces
+    // a JSON/decode finding (never invalid_id, never a raw SQLite error).
     let mut checked = 0;
     let mut invalid = Vec::new();
     crate::storage::work::open_participation::verify(&store.connection, &mut checked, &mut invalid)
         .expect("verify must not abort with malformed JSON error");
     assert!(
-        invalid.iter().any(|f| f.contains("bad-feed-event")),
-        "expected verify finding for bad-feed-event, got: {invalid:?}"
+        invalid
+            .iter()
+            .any(|f| f.contains(bad_event_id) && !f.ends_with(":invalid_id")),
+        "expected JSON decode finding for {bad_event_id}, got: {invalid:?}"
+    );
+
+    // Rebuild must produce the same structured finding without aborting.
+    let rebuild_findings = crate::storage::work::open_participation::rebuild(&store.connection)
+        .expect("rebuild must not abort with malformed JSON error");
+    assert!(
+        rebuild_findings
+            .iter()
+            .any(|f| f.contains(bad_event_id) && !f.ends_with(":invalid_id")),
+        "expected structured decode finding for {bad_event_id}, got: {rebuild_findings:?}"
     );
 }
 

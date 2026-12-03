@@ -12,10 +12,26 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, params};
 
 use super::super::StoreError;
-use crate::domain::{
-    ActorContext, AssuranceLevel, WorkEvidence, WorkId, WorkObservation, WorkTransition,
-};
-use crate::{CanonicalObject, ObjectId, RestoredWorkEvidence, WorkEvent};
+use crate::domain::{ActorContext, AssuranceLevel, WorkHandoffOffer, WorkId, WorkTransition};
+use crate::{CanonicalObject, ObjectId};
+
+/// Fields a note, observation, or restored-evidence record contributes to
+/// `work_open_participation`. Reading only these fields avoids decoding full
+/// note bodies or gate payloads on every feed append; the doctor still
+/// validates every record in full.
+#[derive(serde::Deserialize)]
+struct ParticipationSubject {
+    work_id: WorkId,
+    actor: ActorContext,
+}
+
+#[derive(serde::Deserialize)]
+struct HandoffEventSubject {
+    work_id: WorkId,
+    transition: WorkTransition,
+    #[serde(default)]
+    handoff_offer: Option<WorkHandoffOffer>,
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct OpenParticipationRow {
@@ -258,54 +274,24 @@ fn row_from_object(
     object: &CanonicalObject,
 ) -> Result<Option<OpenParticipationRow>, StoreError> {
     match object_kind {
-        "work_evidence" => {
-            let evidence: WorkEvidence = object.decode()?;
-            let (session_id, actor_id, actor_kind) = classify_actor(&evidence.actor);
+        "work_evidence" | "work_observation" | "work_restored_evidence" => {
+            let subject: ParticipationSubject = serde_json::from_slice(object.bytes())?;
+            let (session_id, actor_id, actor_kind) = classify_actor(&subject.actor);
             if session_id.is_none() && actor_id.is_none() {
                 return Ok(None);
             }
+            let family = match object_kind {
+                "work_evidence" => "run",
+                "work_observation" => "observation",
+                "work_restored_evidence" => "restored",
+                _ => unreachable!(),
+            };
             Ok(Some(OpenParticipationRow {
                 project_id: project.to_owned(),
-                work_id: evidence.work_id.0.to_string(),
+                work_id: subject.work_id.0.to_string(),
                 object_id: object.key().as_str().to_owned(),
                 object_kind: object_kind.to_owned(),
-                family: "run".to_owned(),
-                project_position: position,
-                session_id,
-                actor_id,
-                actor_kind,
-            }))
-        }
-        "work_observation" => {
-            let observation: WorkObservation = object.decode()?;
-            let (session_id, actor_id, actor_kind) = classify_actor(&observation.actor);
-            if session_id.is_none() && actor_id.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(OpenParticipationRow {
-                project_id: project.to_owned(),
-                work_id: observation.work_id.0.to_string(),
-                object_id: object.key().as_str().to_owned(),
-                object_kind: object_kind.to_owned(),
-                family: "observation".to_owned(),
-                project_position: position,
-                session_id,
-                actor_id,
-                actor_kind,
-            }))
-        }
-        "work_restored_evidence" => {
-            let restored: RestoredWorkEvidence = object.decode()?;
-            let (session_id, actor_id, actor_kind) = classify_actor(&restored.actor);
-            if session_id.is_none() && actor_id.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(OpenParticipationRow {
-                project_id: project.to_owned(),
-                work_id: restored.work_id.0.to_string(),
-                object_id: object.key().as_str().to_owned(),
-                object_kind: object_kind.to_owned(),
-                family: "restored".to_owned(),
+                family: family.to_owned(),
                 project_position: position,
                 session_id,
                 actor_id,
@@ -321,7 +307,7 @@ fn row_from_object(
             {
                 return Ok(None);
             }
-            let event: WorkEvent = object.decode()?;
+            let event: HandoffEventSubject = serde_json::from_slice(object.bytes())?;
             if !matches!(event.transition, WorkTransition::HandoffOffered { .. }) {
                 return Ok(None);
             }
@@ -451,15 +437,6 @@ fn collect_derived(
                 continue;
             }
         };
-        if expected_family == "handoff"
-            && let Err(error) = serde_json::from_slice::<serde::de::IgnoredAny>(object.bytes())
-        {
-            findings.push(crate::storage::decode_failure_label(
-                format!("work_open_participation:{stored_id}"),
-                &StoreError::Json(error),
-            ));
-            continue;
-        }
         match row_from_object(&project_id, position, &object_kind, &object) {
             Ok(Some(derived))
                 if derived.work_id == work_id && derived.family == expected_family =>
