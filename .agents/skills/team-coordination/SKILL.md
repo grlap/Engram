@@ -83,7 +83,8 @@ for a one-line correction. It mechanically checks the recorded `READY` manifest
 `master`, runs the required landing gate, lands under landing authority, and
 records verbatim landing metadata (`commit`, `remote`, `branch`, `pushed_at`,
 `installed_build`, `landed_source_id`, required-gate locator) on the item for
-the Coder to complete against the recorded evidence. Any Git conflict or
+the Coder to complete against the recorded evidence under the project's
+acceptance policy. Any Git conflict or
 single-package gate failure returns straight to the implementation owner with
 the exact input, affected paths, and failing command/diagnostic locator (a
 multi-package combined-tree failure routes to every package owner in the

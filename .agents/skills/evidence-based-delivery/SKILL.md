@@ -64,14 +64,18 @@ verification. Obtain the narrowest qualifying check only when required
 evidence is missing. For items without a landing, use their settled evidence
 and any required registered checks.
 
-When all criteria are evidenced, close with `done` using the recorded landing
-values when applicable. Engram validates bound criteria against host-observed
-verification and the current source. Criterion links cite evidence for the
-reader. They do not create verification. The seal records self-asserted
-acceptance when evaluation is off. Bound verification remains enforced.
-Request no model-generated verdict and create no replacement verdict. If a host
-still requires evaluation, report the policy mismatch to the coordinator for
-correction. For both landed work and work without a landing, keep the item open
-while required evidence is missing and recover that evidence. If a criterion is
-disputed, cannot be met, or requires a human decision, keep the item open and
-refer the criterion to Greg. Retain artifacts needed for closure.
+Follow the project's [active acceptance policy](../../../docs/features/acceptance-evaluation.md#policy).
+When it requires independent evaluation, use the host's eligible evaluation
+route after landing and settling the required evidence, or directly on settled
+evidence for work without a landing. Close with `done` once every criterion
+is met and the required evaluation is recorded. Copy the recorded landing
+values when applicable. With evaluation off, `done` records self-asserted
+acceptance based on the evidence. Engram validates bound criteria against
+host-observed verification and the current source. Criterion links cite
+evidence for the reader and create no verification credit.
+
+Keep the item open while recovering missing evidence. If the evidence shows a
+source defect, land the follow-up fix and verify it before requesting a new
+evaluation. Refer disputed, impossible or human-decision criteria to Greg.
+Retain the artifacts needed for closure. Historical evaluations and completed
+seals remain available as originally recorded.
