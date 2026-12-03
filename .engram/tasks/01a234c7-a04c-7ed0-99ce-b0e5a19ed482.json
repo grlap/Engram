@@ -1,0 +1,35 @@
+{
+  "id": "01a234c7-a04c-7ed0-99ce-b0e5a19ed482",
+  "external_ref": null,
+  "title": "Restore fast in-process unit coverage for unique refusal paths pruned in 46cfd7e5 (e.g. restore the admitted tip)",
+  "outcome": "Restore fast in-process unit coverage in src/work_service/task_sync_folder_recovery.rs for the 25 unique refusal paths pruned in 46cfd7e5 (including 'restore the admitted tip' and moved-tip cleanup), with the 4 import-side check_head tip-move variants split out to w-5f99a6d84ebf per Greg's 2026-12-02T22:59:57Z Option A approval (note 4bee4952311849ad9f0d6587f5656fb3).",
+  "acceptance": [
+    "Audit the tests removed in commit 46cfd7e5 and restore fast in-process unit test coverage in src/work_service/task_sync_folder_recovery.rs covering the unique uncovered refusal paths from 46cfd7e5 — including 'restore the admitted tip' and moved-tip capability cleanup, combined-write/unbound/invalid-proof/first-publication/missing-and-CRLF-revision/ignored-staging/AFTER_EXPORT_RETAIN/BEFORE_MEMORY_WRITE/RemovedPlanning/DestinationOccupied/uncommitted-task-deletion/preimage-edit/rewound-HEAD/two-parent-resolution/inconsistent-graph/all-5-git-delta-memory-publication/discarded-revert/prerequisite_lifecycle refusals (25 restored tests total, zero remaining uncovered production refusal strings across the rename-aware audit of 46cfd7e5) — with the import-side check_head tip-move variant tracked separately in w-5f99a6d84ebf per Greg's Option A approval",
+    "All newly added in-process tests pass under full gate without reintroducing multi-subprocess CLI storms or wall-clock waits"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Restored 25 fast in-process refusal/recovery unit tests in src/work_service/task_sync_folder_recovery.rs covering all unique uncovered refusal strings pruned in 46cfd7e5 (landed on origin/master at b12460130cf4c5a7c399fff95c95bee9ba0df5a4, range ade74557..b1246013, pushed_at 2026-12-02T23:00:58Z). Passed spotless Round 2 dual independent review (Codex session-21975: 0 findings; Claude session-21976: 0 findings), full 10-stage gate test-9e5d95b3-1179-49a2-b1ac-0c2b3fed9b44 (PASS 10/10, rust 4461/4461), and independent acceptance evaluation 1f8be2a9a7214eb1a5c498ba94b42df9 (session-22009: 2/2 PASS, work_revision 3, superseding d332eb6c72004c898bf7909335b4e45c). Per Greg's 2026-12-02T22:59:57Z Option A approval (note 4bee4952311849ad9f0d6587f5656fb3), the 4 import-side check_head tip-move variants are tracked separately as independent root w-5f99a6d84ebf.",
+    "completed_at": "2026-12-02T23:07:45.078481700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

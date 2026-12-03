@@ -1,0 +1,29 @@
+{
+  "id": "01a239a3-ff93-7b42-bb2b-414d75728a75",
+  "external_ref": null,
+  "title": "Settle Engram delivery without LLM acceptance",
+  "outcome": "Engram work can close from exact, recorded mechanical evidence without requesting an LLM acceptance verdict. Historical evaluations and completion seals stay readable.",
+  "acceptance": [
+    "Live Engram acceptance policy disables model evaluation; two reviews and the exact committed-input verification remain required for landing.",
+    "The active Engram instructions and commands use deterministic package and evidence checks followed by done, without a TermAl LLM evaluator request or a fabricated verdict.",
+    "Record the agreed shared Engram and TermAl mechanics for exact reviewed, checked and landed package identity, with retained evidence and correct handling of missing proof and historical seals."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "acceptance-evaluation",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

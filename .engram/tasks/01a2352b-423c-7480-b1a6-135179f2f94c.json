@@ -1,0 +1,29 @@
+{
+  "id": "01a2352b-423c-7480-b1a6-135179f2f94c",
+  "external_ref": null,
+  "title": "Tighten post-recovery proof replacement assertion in memory_sync_ignored_staging_refusal_preserves_exact_proof",
+  "outcome": "Tighten post-recovery proof replacement assertion in memory_sync_ignored_staging_refusal_preserves_exact_proof",
+  "acceptance": [
+    "Assert in memory_sync_ignored_staging_refusal_preserves_exact_proof that the recovered export replaces or consumes the prior retained proof bytes (!= Some(proof)) and consider adding !reason.contains('commit the exported folder') where combined-rebuild remedy is expected",
+    "cargo test --lib task_sync_folder_recovery and cargo clippy --all-targets --all-features -- -D warnings pass"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "area-storage",
+    "review-finding",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

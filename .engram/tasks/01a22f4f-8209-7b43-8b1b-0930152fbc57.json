@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Delivered per-test timings.json and timings CLI rankings (>10s), sharded freeze suite into 5 parallel workers, enabled Node describe concurrency in mcp/control, consolidated 34 tests/*.rs crates into tests/cli_integration/main.rs, and combined 3 sequential scale phases into one parallel rust-scale --lib pass (commits 46cfd7e5..ec28d9dd and 74c2dbc0, full gates test-906850af and test-265c08fb PASS), verified by independent acceptance evaluation (delegation-65198bb4-e8bb-455e-81a2-1ae9f70ebb50, 2/2 criteria passed).",
+    "completed_at": "2026-12-02T02:37:26.007885Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

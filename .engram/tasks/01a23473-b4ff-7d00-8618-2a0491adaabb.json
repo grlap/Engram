@@ -16,12 +16,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Added explicit non-backup exclusion clause '(never source/build/workspace inputs, executables, or ordinary files)' to .claude/reviewers/storage.md backup SHA-256 note; landed on origin/master at 64d002173ee2bf12cb1ee95affead1f6a238e0e2 after clean Round 2 Codex+Claude review, 10/10 full gate PASS (test-8b3ba3c7-f3f6-40bb-8827-7825b7ea6560), and independent_session acceptance evaluation PASS (1/1, session-21925).",
+    "completed_at": "2026-12-02T15:17:53.213443100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

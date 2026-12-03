@@ -21,12 +21,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Centralized all File::sync_all/sync_data and SQLite PRAGMA synchronous controls in src/durability.rs enforced by clippy.toml disallowed-methods (full production durability preserved; ephemeral test fixtures default to no-op/OFF), eliminated all current_exe() SHA-256 binary hashing in favor of stat-only executable_modified (mtime) per Greg's standing ban, and verified per-binary before/after Windows speedups (src/lib.rs 1241-3448s -> 498.65s, CLI integration 686-2869s -> 183.63s, full gate 62-85 min -> 20m13s in test-906850af), confirmed by independent acceptance evaluation (delegation-72402d1a-6cdd-4d3d-991c-788f1c0af246, 4/4 criteria passed).",
+    "completed_at": "2026-12-02T02:38:12.250212Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

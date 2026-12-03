@@ -1,0 +1,28 @@
+{
+  "id": "01a239b6-1182-7261-87f3-67ebaccd0b97",
+  "external_ref": null,
+  "title": "Verify Engram authority changes by exact package match",
+  "outcome": "The final authority check confirms the exact package and recorded authority without re-judging the content.",
+  "acceptance": [
+    "The governing instructions require the existing complete source_id and Git to match the exact package concurred on by both coordinators, sent to Greg, reviewed, gated and published, including added, removed, moved and newly linked authority passages.",
+    "The Merger records the package comparison as part of the existing delivery flow. The procedure retains both independent reviews, the exact gate, exact-wording concurrence, notice and verbatim sourced Greg permission for any widening, with no separate audit or new file hashing."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "authority-text",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

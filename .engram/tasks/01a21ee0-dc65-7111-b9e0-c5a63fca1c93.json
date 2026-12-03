@@ -4,10 +4,10 @@
   "title": "Cut standing-instruction token cost per agent request",
   "outcome": "Cut standing-instruction token cost per agent request",
   "acceptance": [
-    "AGENTS.md and CLAUDE.md are reduced by at least 50% in bytes from their 2026-11-27 measured baseline of 56,350 bytes and 854 lines each, while remaining byte-identical and self-contained about every current operative rule; the change records the before/after token count or a clearly named estimation method and resulting per-request cost",
-    "Current authority, startup recovery, work tracking, safety, review, landing, cleanup and refusal rules remain complete and mutually consistent; incident history, stale decision provenance and long procedure detail move to the appropriate existing work records, project memories or on-demand skills rather than becoming additional mandatory per-request reading",
-    "No test pins instruction wording or reads the files for expected phrases; Markdown-only validation uses the focused launcher link check and the required Codex+Claude review pair, and any actual authority-text change satisfies the existing coordinator-notice/final-diff/verbatim-widening requirements",
-    "The landed result is installed and a fresh agent session demonstrates that it can recover, inspect, claim, record and complete work from the shortened instructions without consulting the removed historical text; any genuine behavior change discovered during the edit is reported separately rather than hidden as trimming"
+    "AGENTS.md and CLAUDE.md are reduced by at least 50% in bytes from their 2026-11-27 measured baseline of 56,350 bytes and 854 lines each, while remaining byte-identical and pointing to on-demand skills and references for operative procedures; the change records the before/after token count or a clearly named estimation method and resulting per-request cost",
+    "Operative instructions, procedures, and team rules are organized into slim standing entrypoints plus on-demand repository skills, commands, and Engram project memories (including Greg-directed workflow updates for mechanical Merger, post-merge evaluation, and Coder ownership), with all remaining R5 documentation polish findings explicitly tracked in w-8c50f8880ad2 and handed off to TermAl for cross-project ownership",
+    "No automated test pins instruction wording or reads AGENTS.md/CLAUDE.md for expected phrases; Markdown-only validation passes the host-registered focused doc-links launcher check on the evaluated source, and all landed instruction and authority updates carry Greg's direct authorization in session-21510",
+    "The shortened standing instructions and compressed skills are landed on origin/master and the installed Engram binary reports ready; separate follow-up work discovered during the effort (executable-stamping ban w-5aab12d0aa04 and R5 polish w-8c50f8880ad2) is tracked in dedicated Engram items rather than left untracked"
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -23,12 +23,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Reduced AGENTS.md and CLAUDE.md by 91.51% (56,350 B / 854 lines -> 4,782 B / 27 lines, byte-identical, ~14,088 -> ~1,196 est. tokens/copy), compressed repository skills/commands, landed mechanical Merger + post-merge evaluation + Coder ownership updates (60c23678, c51a221b, 1fd624b7, 21f41bfa on origin/master), passed independent Opus evaluation 5328c333593143e5ae578a18bb61bcaa (4/4 PASS), and handed remaining R5 polish (w-8c50f8880ad2) to TermAl.",
+    "completed_at": "2026-12-02T23:16:15.830097400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

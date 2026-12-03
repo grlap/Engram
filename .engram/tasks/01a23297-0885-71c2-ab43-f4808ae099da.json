@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Audited all Sha256 sites across src/ (zero executable/binary/source/ordinary disk file hashing remains) and recorded Greg's explicit narrow exception for SQLite backup-artifact SHA-256 capture recording and manifest verification across explicit engram backup (push, status --check-target, fetch, restore) and engram restore in memory rules-greg-no-file-hashing-source-id-only (rev 2) and clean master commit ade74557 (7 Markdown files, Round 3 clean Codex+Claude review, focused gate test-d9032bb3 PASS, GitHub CI Rust quality gates run 46791522484 ALL 4 JOBS SUCCESS + 247 backup tests PASS in test-265c08fb), verified by independent acceptance evaluation (delegation-38de0158-c03b-48cd-990e-3f20876a9378, 2/2 criteria passed).",
+    "completed_at": "2026-12-02T02:51:31.234657500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,38 @@
+{
+  "id": "01a23919-2064-7d41-9f2c-354f7428ea28",
+  "external_ref": null,
+  "title": "Eliminate 1.1–3.2 GB per-call NVMe read thrashing in work discovery, named-root lookup, and 2 MiB SQLite cache",
+  "outcome": "Cut per-call Engram NVMe read I/O on multi-GB stores from 1.1–3.2 GB/call down to low single-digit MB by indexing work discovery participation & named-root bound lookups and raising SQLite's default 2 MiB page cache",
+  "acceptance": [
+    "Eliminate multi-gigabyte object-table JSON scans in work discovery (DISCOVERY_ASSIGNED_SQL, DISCOVERY_PARTICIPATED_SQL, and ACTOR_CONTINUITY_SQL in src/storage/work/discovery.rs) — including eliminating the runtime work_feed_entries->objects handoff_offered scan and redundant own-participation scans via the rebuildable work_open_participation projection and its session/actor partial indexes so a single next/next--peek call on multi-GB stores (e.g. TermAl 3.55 GB / Engram 2.70 GB) reads <10 MB instead of 1.1–3.2 GB",
+    "Eliminate full-table SCAN objects in NamedRootBindingKind::Ended (src/storage/control_runtime.rs) via a targeted partial index on named_root_binding bound rows (verified by EXPLAIN QUERY PLAN)",
+    "Raise default SQLite PRAGMA cache_size above SQLite's 2 MiB default on ordinary store connections (src/storage/open_schema.rs) and avoid unnecessary cold page-cache thrash on read-only next --peek, without enabling mmap_size or weakening corruption/read-only safety",
+    "All targeted and full-gate tests pass with regression tests verifying bounded query plans (no SCAN objects on named_root_binding and no full open-item objects JSON scans in work_discovery / work_discovery_same_actor)"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-performance",
+    "area-storage",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed all 3 Engram SQLite NVMe I/O fixes on origin/master at 18ea5272681cfb7cd2e554b858ebe4de4de39f6c (pushed_at 2026-12-03T02:03:11Z): (1) rebuildable work_open_participation projection + session/actor partial indexes + close-pruning trigger cutting TermAl 3.55 GB discovery+continuity reads from 3,199.06 MB (820,861 ops, 4,505 ms) to 2.109 MB (540 ops, 11.17 ms) — 1,517x reduction; (2) guarded partial index objects_work_named_root_binding_bound eliminating SCAN objects on NamedRootBindingKind::Ended; (3) 32 MiB default SQLite PRAGMA cache_size (mmap_size=0) and shared read_store_at in next --peek. Passed Round 3 dual review (Claude 0/0/0/0; Codex 0/0/0 + 1 Low test assertion note) and full 10-stage gate test-039b4d16-f746-4e30-b1ff-c661e42dfa1a (PASS 10/10, rust 4467/4467). Note: live binary activation requires `cargo install --path .` + `engram doctor --repair-projections` on live stores.",
+    "completed_at": "2026-12-03T02:05:02.412212900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

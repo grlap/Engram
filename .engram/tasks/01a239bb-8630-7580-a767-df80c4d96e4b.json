@@ -1,0 +1,27 @@
+{
+  "id": "01a239bb-8630-7580-a767-df80c4d96e4b",
+  "external_ref": null,
+  "title": "Record installed_build only when Engram was installed",
+  "outcome": "Record installed_build only when Engram was installed",
+  "acceptance": [
+    "Landing metadata guidance, the review command and both Merger role instructions agree that installed_build is recorded from readiness for an actual installation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

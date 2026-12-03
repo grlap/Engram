@@ -2,10 +2,10 @@
   "id": "01a22f4f-08d9-79a0-9376-12c08747c66e",
   "external_ref": null,
   "title": "Bring full Engram test-gate runtime down from ~60-85 min to single-digit minutes",
-  "outcome": "Full Engram test gate runs in single-digit minutes with multi-core utilization, per-test timing visibility, and strict bans on binary hashing, ephemeral fsyncs, and real 60-second waits in tests.",
+  "outcome": "Full Engram test gate on Windows drops from ~62-85 min to ~20-29 min (with rust-scale ~59s and mcp ~45s) without weakening production durability (single-digit-minute stretch work, cargo-nextest, and sccache deferred per Greg's 2026-12-01 direction; deliberate heavy-test pruning in 46cfd7e5 accepted per Greg's 2026-12-01 Option A direction with fast in-process recovery of any unique uncovered assertions tracked separately in w-b0e5a19ed482), records timings.json visibility (Node per-test durations >10s plus Rust per-stage, per-binary, HTTPS workflow, and >60s warnings), and enforces strict bans on binary hashing, ephemeral fsyncs, and real 60-second waits in tests.",
   "acceptance": [
-    "Full Engram test-launcher gate runtime on Windows drops from ~62-85 min to ~20-29 min (with rust-scale ~59s and mcp ~45s) without weakening production durability or coverage (further single-digit-minute stretch work deferred per Greg's direction on 2026-12-01)",
-    "Per-test execution times are recorded in timings.json and reported for both Rust and Node stages so slow-test regressions are immediately visible",
+    "Full Engram test-launcher gate runtime on Windows drops from ~62-85 min to ~20-29 min (with rust-scale ~59s and mcp ~45s) without weakening production durability (single-digit-minute stretch work deferred per Greg's 2026-12-01 direction; deliberate heavy-test pruning in 46cfd7e5 accepted per Greg's 2026-12-01 Option A direction with unique missing-assertion recovery tracked in independent follow-up w-b0e5a19ed482)",
+    "Execution timings are recorded in timings.json and reported via node scripts/test-launcher.mjs timings RUN_DIR for both Rust (per-stage, per-binary totals, HTTPS workflow timings, and libtest >60s slow-test warnings; cargo-nextest sub-60s per-test Rust parsing deferred per Greg's direction on 2026-12-01) and Node (per-test durations with >10s slow-test rankings) so slow-stage and slow-test regressions are immediately visible",
     "On-disk executable SHA-256 hashing, ephemeral disk fsync/PRAGMA synchronous stalls, and real 60-second wall-clock waits are forbidden and eliminated from ordinary tests"
   ],
   "acceptance_bindings": [],
@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Brought full Engram Windows test-launcher gate down from ~62-85 min to ~20-29 min (test-906850af 20m13s, test-265c08fb 29m with rust-scale 58.7s and mcp 45.1s) while keeping full production durability intact, added timings.json and timings CLI reporting, eliminated executable SHA-256 hashing / build.rs stamping / ephemeral test fsyncs / real 60s wall-clock test waits, closed all 5 required children (w-9228d5848e2a, w-ca909563c9ac, w-0930152fbc57, w-af055d8ffad7, w-71560560986d), filed independent follow-ups w-7fa24233deea and w-b0e5a19ed482 per Greg's direction, and passed independent acceptance evaluation (delegation-d00af8ce-21f8-4bd5-87e2-7902d02e5abd, 3/3 criteria passed).",
+    "completed_at": "2026-12-02T03:26:04.114469700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

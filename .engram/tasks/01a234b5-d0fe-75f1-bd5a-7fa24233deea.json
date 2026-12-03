@@ -1,0 +1,35 @@
+{
+  "id": "01a234b5-d0fe-75f1-bd5a-7fa24233deea",
+  "external_ref": null,
+  "title": "Clean up unreachable Windows HTTPS fixture arms in data_branch_fixture",
+  "outcome": "Clean up unreachable Windows HTTPS fixture arms in data_branch_fixture",
+  "acceptance": [
+    "Remove or wire unreachable Windows HTTPS fixture cases (drift, observation, retry-observation, evidence-mismatch, orphan-superseded, orphan-unrequested) left in data_branch_fixture after commit 46cfd7e5 pruned 6 of 11 redundant full-HTTPS bootstraps",
+    "cargo clippy --all-targets --all-features -- -D warnings and Windows HTTPS data_branch tests pass"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Removed all 6 unreachable Windows HTTPS fixture arms (drift, observation, retry-observation, evidence-mismatch, orphan-superseded, orphan-unrequested), dead outgoing/drift.rs and outgoing/observation.rs, dead evidence::run_mismatches, and dead #[cfg(all(test, windows))] test_git_io in delta/attempt.rs; simplified orphan::run(&root). Landed on origin/master at 64d002173ee2bf12cb1ee95affead1f6a238e0e2 after clean Round 2 Codex+Claude review, 10/10 full gate PASS (test-8b3ba3c7-f3f6-40bb-8827-7825b7ea6560, including clippy and all 5/5 isolated Windows HTTPS tests), and independent_session acceptance evaluation PASS (2/2, session-21935).",
+    "completed_at": "2026-12-02T15:21:32.807906700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "id": "01a239bb-8506-7ba1-a82a-f93c0b7b62fe",
+  "external_ref": null,
+  "title": "Route an enabled Engram acceptance policy to the operator",
+  "outcome": "Route an enabled Engram acceptance policy to the operator",
+  "acceptance": [
+    "Completion instructions identify non-empty project allowed_modes as the blocker and route the policy change to Greg through the coordinator."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

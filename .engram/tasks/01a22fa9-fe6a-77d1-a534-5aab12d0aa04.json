@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Deleted build.rs Git/repo-wide executable stamping (46cfd7e5, verified across full gates test-906850af / test-f15f3004 / test-265c08fb and installed release 1535dce1) and recorded Greg's standing ban on executable stamping across Engram project memory (rules-greg-no-executable-stamping), AGENTS.md, CLAUDE.md, engram-repo/SKILL.md, gates-and-review.md, architecture.md, and rust.md (ade74557, Round 3 clean Codex+Claude review, gate test-d9032bb3 PASS), verified by independent acceptance evaluation (delegation-de7c2a67-465d-4e6b-a972-50223a81b976, 3/3 criteria passed).",
+    "completed_at": "2026-12-02T02:45:24.038272500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

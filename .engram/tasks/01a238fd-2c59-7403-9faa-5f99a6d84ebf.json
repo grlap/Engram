@@ -1,0 +1,28 @@
+{
+  "id": "01a238fd-2c59-7403-9faa-5f99a6d84ebf",
+  "external_ref": null,
+  "title": "Restore fast in-process import-side check_head tip-move refusal tests pruned in 46cfd7e5",
+  "outcome": "Restore fast in-process import-side check_head tip-move refusal tests pruned in 46cfd7e5",
+  "acceptance": [
+    "Restore fast in-process unit test coverage in src/work_service/task_sync_folder_recovery.rs exercising import-side writer-admission check_head tip-move refusals (src/work_service/task_sync_folder_import.rs:382, :452, :695 — quiet import confirmation, delta import confirmation, saved-basis recovery, and complete import) asserting proof and folder-head preservation without CLI subprocesses or wall-clock waits",
+    "All newly added tests pass under cargo test and cargo clippy --all-targets --all-features -- -D warnings"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

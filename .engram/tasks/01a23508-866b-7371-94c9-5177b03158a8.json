@@ -1,0 +1,29 @@
+{
+  "id": "01a23508-866b-7371-94c9-5177b03158a8",
+  "external_ref": null,
+  "title": "Add fast in-process exchange tests for captured-HEAD drift and caller-confirmation refusals",
+  "outcome": "Add fast in-process exchange tests for captured-HEAD drift and caller-confirmation refusals",
+  "acceptance": [
+    "Add fast in-process unit tests covering DeltaGitIo::revalidate ('data worktree changed since observation') and DeltaPublication caller-confirmation refusal ('the selected remote tip is not the exact retained commit'), plus any uncovered superseded/unrequested orphan-carrier exchange paths, without full Windows HTTPS fixture bootstrap overhead",
+    "All newly added exchange tests pass under cargo test and cargo clippy --all-targets --all-features -- -D warnings"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-finding",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
