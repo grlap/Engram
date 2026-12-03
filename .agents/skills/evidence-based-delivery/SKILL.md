@@ -1,6 +1,6 @@
 ---
 name: evidence-based-delivery
-description: Package and close engineering work from reusable evidence. Use for READY handoffs, acceptance evaluation, landing evidence, test-rerun decisions, or workspace recovery that appears to invalidate an existing result.
+description: Package and close engineering work from reusable evidence. Use for READY handoffs, evidence-based completion, landing evidence, test-rerun decisions, or workspace recovery that appears to invalidate an existing result.
 ---
 
 # Evidence-based delivery
@@ -54,20 +54,24 @@ event to verify and the artifact installed.
 
 ## Close against the evidence
 
-For items that land a change, run acceptance evaluation **once after landing**
-(not before merge): after the integration owner lands the change and records
-verbatim landing metadata (`commit`, `remote`, `branch`, `pushed_at`,
-`installed_build`, `landed_source_id`, and required-gate locator) on the item,
-the implementation owner copies those landing values from that note, aligns its
-evaluation root and checks for eligible registered evidence at
-`landed_source_id` (obtaining the narrowest qualifying check where required
-regardless of carry status), runs the project's independent evaluation route,
-and closes the item with `done`. For no-code items with no merge or landing,
-run acceptance evaluation directly once the required host-credited checks
-settle in the item's named root. On a refusal or unmet criterion: escalate
-`needs_human`, disputed, or impossible (`cannot be met`) verdicts to the
-operator while the item stays open; supply missing non-code evidence (such as a
-receipt or live observation) and re-evaluate when no source change is needed;
-and ship a follow-up commit only for a source defect (recording owner and
-release condition if pending). Keep any artifacts still needed until closure
-completes.
+Keep the criteria and their original evidence on the item. For a landed
+change, confirm both required reviews and any recorded unchanged-contribution
+proof, a terminal PASS from the required gate on the exact landed `source_id`,
+the remote landing confirmation, and any installation evidence owed by the
+criteria. Verify the Merger's landing note against those records. Align the
+item's clean named root to the landed input and reuse eligible registered
+verification. Obtain the narrowest qualifying check only when required
+evidence is missing. For items without a landing, use their settled evidence
+and any required registered checks.
+
+When all criteria are evidenced, close with `done` using the recorded landing
+values when applicable. Engram validates bound criteria against host-observed
+verification and the current source. Criterion links cite evidence for the
+reader. They do not create verification. The seal records self-asserted
+acceptance when evaluation is off. Bound verification remains enforced.
+Request no model-generated verdict and create no replacement verdict. If a host
+still requires evaluation, report the policy mismatch to the coordinator for
+correction. For both landed work and work without a landing, keep the item open
+while required evidence is missing and recover that evidence. If a criterion is
+disputed, cannot be met, or requires a human decision, keep the item open and
+refer the criterion to Greg. Retain artifacts needed for closure.
