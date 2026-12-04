@@ -1,0 +1,32 @@
+{
+  "id": "01a20cbf-bb46-7e33-8590-84645a95d438",
+  "external_ref": "Central Engram w-6ea6f92ccffc; Opus2 pair2894",
+  "title": "Run the macOS focused check for thin task-sync fix five",
+  "outcome": "Run the macOS focused check for thin task-sync fix five",
+  "acceptance": [
+    "Execute the exact one-shot foreground command on detached6cc4f863; return native terminal classification and original evidence directly to11323 and END toOpus2",
+    "Keep private roots pending author intake, then perform and record scoped cleanup"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": "dev/codex",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "One exact foreground macOS focused command on6cc4f863 passed2namedtests/0failed/0ignored with equal clean native source boundaries. Original6 author142,ENDOps2896; author143 independently verified and retained in3c70c41d0f634fdf96f4088a4cae15fc. Intake release followed by scoped normal removal only own exact worktree/admin/privatejob,3,452,204,375logicalbytes; allrefs/earlierdiagnostics retained. CleanupDONE author144,Ops2897,Merger3#20.",
+    "completed_at": "2026-11-24T08:58:50.697994Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

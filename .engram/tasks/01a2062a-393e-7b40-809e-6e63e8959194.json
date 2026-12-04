@@ -1,0 +1,25 @@
+{
+  "id": "01a2062a-393e-7b40-809e-6e63e8959194",
+  "external_ref": null,
+  "title": "Verify Engram MCP after enabling the Mac runner",
+  "outcome": "Verify Engram MCP after enabling the Mac runner",
+  "acceptance": [
+    "Runner project is enabled and native Engram MCP tools are observed after the next-turn runtime refresh",
+    "The enabled fit_friends root-session MCP discrepancy is explained or tracked by TermAl"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": "dev/codex",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

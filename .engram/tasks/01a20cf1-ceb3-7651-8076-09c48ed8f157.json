@@ -1,0 +1,32 @@
+{
+  "id": "01a20cf1-ceb3-7651-8076-09c48ed8f157",
+  "external_ref": "Central Engram w-6ea6f92ccffc; Opus2 pair2902",
+  "title": "Run the macOS focused check for thin task-sync fix seven",
+  "outcome": "Run the macOS focused check for thin task-sync fix seven",
+  "acceptance": [
+    "Run the exact one-shot foreground command on detached b15496b4; report terminal classification, four expected named tests and native originals directly to author 11323, plus END to Opus2",
+    "Retain private roots until author intake release, then perform and record scoped cleanup"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": "dev/codex",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Executed the exact one-shot focused command on b15496b4: four expected named tests passed, zero failed/ignored, native boundaries equal and clean. Original records delivered to author #150, END Opus2 #2904; author #151 independently verified and retained them in Central note d2111e2d77ca4e639cdee2beb93cdc7c. With explicit scoped permission removed only own exact private worktree/admin/job by nonforced removal, 3,452,605,367 logical bytes; all refs and unrelated diagnostics retained. Cleanup DONE author #152, Opus2 #2905, Merger3 #24.",
+    "completed_at": "2026-11-24T09:53:31.697309Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

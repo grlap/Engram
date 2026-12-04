@@ -1,0 +1,32 @@
+{
+  "id": "01a20c5d-c3c5-7432-903f-253bdc5a232c",
+  "external_ref": "Central Engram w-6ea6f92ccffc; owner11323 pair132 / Opus2 pair2886",
+  "title": "Run the requested macOS thin task-sync focused check",
+  "outcome": "Run the requested macOS thin task-sync focused check",
+  "acceptance": [
+    "Run the exact single requested foreground command once on detached 13ff2f3b, classify its terminal result and hand the original launcher evidence to owner11323 and END to Opus2",
+    "Retain the isolated job roots until owner11323 intake confirmation, then perform and record scoped cleanup"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": "dev/codex",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Executed the exact requested one-shot macOS focused command on13ff2f3b: one named rejected-push/refetch regression PASS1/0/0, native source boundaries equal and clean. Handed original6 to11323 and END toOps; author135 independently verified and retained them in85c41ffcb0dd42f39f9976b84f7ec616. After intake release removed only exact private worktree/admin/job, normal nonforced removal exit0,3,452,240,459logicalbytes; every ref and unrelated diagnostic retained. Scoped cleanup DONE sent toowner/Ops/Merger3.",
+    "completed_at": "2026-11-24T07:12:11.359584Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}
