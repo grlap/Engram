@@ -16955,7 +16955,10 @@ fn retire_active_run_via_import_for_test(
             .unwrap();
         (id, stored)
     } else {
-        let mut fresh = crate::storage::work::task_sync::tests::ledger::binding(home);
+        // Retention opens every Git path component without following links. A macOS
+        // temporary directory can sit under a system symlink such as /var.
+        let fixture_home = home.canonicalize().unwrap();
+        let mut fresh = crate::storage::work::task_sync::tests::ledger::binding(&fixture_home);
         fresh.project = project();
         fresh.store.database = db_path.to_path_buf();
         fresh.profile.include_notes = tree.project.notes_included;
