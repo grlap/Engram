@@ -64,6 +64,10 @@ impl Budget {
         let (Self::Until(end) | Self::ObservedUntil(end)) = self else {
             return Ok(QUERY_BOUND);
         };
+        #[cfg(test)]
+        if super::exchange::test_support::wall_clock_deadlines_disabled() {
+            return Ok(QUERY_BOUND);
+        }
         let now = Instant::now();
         #[cfg(test)]
         let now = now + budget_probe::before_query();

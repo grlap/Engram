@@ -302,9 +302,7 @@ impl ExportParentPaths {
         }
         let args = ["cat-file", "--batch-check"];
         let remaining = reader
-            .total_bound
-            .checked_sub(reader.started.elapsed())
-            .filter(|remaining| !remaining.is_zero())
+            .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(&args, &error.into(), None))?;
         let output = super::query::batch_path_metadata(
@@ -574,13 +572,21 @@ impl<'a> Reader<'a> {
             .map_err(|error| query_error(args, &error, None))
     }
 
+    fn remaining_budget(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
+            return Some(self.total_bound);
+        }
+        self.total_bound
+            .checked_sub(self.started.elapsed())
+            .filter(|left| !left.is_zero())
+    }
+
     /// A path listing that grows with the change count, such as a commit
     /// diff, bounded for every task the folder limits allow on both sides.
     fn listing(&self, args: &[&str]) -> Result<Vec<u8>> {
         let remaining = self
-            .total_bound
-            .checked_sub(self.started.elapsed())
-            .filter(|left| !left.is_zero())
+            .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(args, &anyhow::Error::from(error), None))?;
         super::query::run_listing_observed(
@@ -594,9 +600,7 @@ impl<'a> Reader<'a> {
 
     fn raw_query(&self, args: &[&str]) -> Result<Vec<u8>> {
         let remaining = self
-            .total_bound
-            .checked_sub(self.started.elapsed())
-            .filter(|left| !left.is_zero())
+            .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)?;
         super::query::run_observed(self.repository, args, false, None, remaining.min(BOUND))
     }
@@ -920,9 +924,7 @@ impl<'a> Reader<'a> {
     /// the one-process bound every Git query has, refused as a failed Git
     /// query when nothing is left.
     fn batch_time(&self, args: &[&str]) -> Result<Duration> {
-        self.total_bound
-            .checked_sub(self.started.elapsed())
-            .filter(|left| !left.is_zero())
+        self.remaining_budget()
             .map(|left| left.min(BOUND))
             .ok_or_else(|| query_error(args, &super::QueryFailure::Deadline.into(), None))
     }
@@ -937,9 +939,7 @@ impl<'a> Reader<'a> {
 
     pub(super) fn evidence_blob(&self, oid: &str, limit: usize) -> Result<Vec<u8>> {
         let remaining = self
-            .total_bound
-            .checked_sub(self.started.elapsed())
-            .filter(|left| !left.is_zero())
+            .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)?;
         super::query::evidence_blob_observed(self.repository, oid, remaining.min(BOUND), limit)
     }

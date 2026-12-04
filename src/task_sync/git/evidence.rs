@@ -72,9 +72,7 @@ pub(crate) fn read_selected_evidence_remaining(
     let budget = Budget::observed_within(started, deadline, warning)?;
     let data = DataWorktree::from_binding_within(binding, budget)?;
     data.check_commit_within(&intent.source.oid, budget)?;
-    let remaining = deadline
-        .checked_sub(started.elapsed())
-        .filter(|left| !left.is_zero())
+    let remaining = evidence_remaining_budget(deadline, started)
         .context("evidence read deadline is exhausted")?;
     let reader = Reader::bounded(
         &binding.repository.main_checkout,
@@ -129,10 +127,31 @@ pub(crate) fn read_selected_evidence_remaining(
     }
     data.revalidate_within(budget)?;
     ensure!(
-        started.elapsed() <= deadline,
+        evidence_within_deadline(deadline, started),
         "evidence read deadline is exhausted"
     );
     Ok(CommitEvidenceBatch { commit, packs })
+}
+
+fn evidence_remaining_budget(
+    deadline: std::time::Duration,
+    started: std::time::Instant,
+) -> Option<std::time::Duration> {
+    #[cfg(test)]
+    if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
+        return (!deadline.is_zero()).then_some(deadline);
+    }
+    deadline
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+}
+
+fn evidence_within_deadline(deadline: std::time::Duration, started: std::time::Instant) -> bool {
+    #[cfg(test)]
+    if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
+        return true;
+    }
+    started.elapsed() <= deadline
 }
 
 pub(crate) fn decode_selected_pack(

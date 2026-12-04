@@ -199,7 +199,7 @@ tests, and those workflow tests count once as ignored and once as passed; on
 that stage `filtered=yes` is therefore the normal outcome, not a sign of an
 accidental selection. A run with Cargo arguments selects its own tests and
 skips the isolated pass, saying so; select the workflows explicitly with
-`cargo test --lib data_branch::task_exchange_windows_ -- --ignored`.
+`cargo test --lib data_branch::task_exchange_windows_ -- --ignored --test-threads=1`.
 
 The claim-mutation scale phase also reports executing-thread SQLite statement,
 fullscan-step, sort and VM-step totals, p95 and maxima beside the existing decode

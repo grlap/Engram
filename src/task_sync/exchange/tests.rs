@@ -244,3 +244,34 @@ async fn spent_exchange_time_is_not_readmitted_or_extended_at_an_internal_captur
     ));
     assert_eq!(original.deadline, Duration::from_secs(60));
 }
+
+#[test]
+fn wall_clock_deadline_exemption_is_thread_scoped_and_preserves_limit_validation() {
+    let original = RunLimits::default();
+    let exhausted = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    assert_eq!(
+        remaining(original, exhausted).unwrap_err(),
+        RunError::Deadline
+    );
+
+    {
+        let _guard = test_support::DisableWallClockDeadlines::enter();
+        assert!(test_support::wall_clock_deadlines_disabled());
+        let kept = remaining(original, exhausted).unwrap();
+        assert_eq!(kept.deadline, original.deadline);
+        assert_eq!(
+            RunLimits {
+                deadline: Duration::from_secs(121),
+                ..original
+            }
+            .validate_request(),
+            Err(RunError::InvalidLimits),
+        );
+    }
+
+    assert!(!test_support::wall_clock_deadlines_disabled());
+    assert_eq!(
+        remaining(original, exhausted).unwrap_err(),
+        RunError::Deadline
+    );
+}

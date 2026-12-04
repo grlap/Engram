@@ -54,7 +54,7 @@ try {
                     Write-Output "Rust isolated gate: Windows HTTPS data-branch workflows"
                     # A filter that matches nothing would pass with "0 passed"; count what ran.
                     $isolatedPassed = 0
-                    & node scripts/test-temp.mjs -- cargo test --lib data_branch::task_exchange_windows_ -- --ignored --nocapture | ForEach-Object {
+                    & node scripts/test-temp.mjs -- cargo test --lib data_branch::task_exchange_windows_ -- --ignored --nocapture --test-threads=1 | ForEach-Object {
                         if ($_ -match '^test result: \S+\. (\d+) passed') { $isolatedPassed += [int]$Matches[1] }
                         $_
                     }

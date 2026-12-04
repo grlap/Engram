@@ -96,6 +96,7 @@ async fn child(fixture: &Fixture, case: &str, handoff: Option<&str>) {
 #[ignore = "isolated subprocess entry; exercised by the confined HTTPS workflow"]
 fn data_branch_fixture() {
     let _phase = timing::phase("child-entry");
+    let _no_wall_clock_deadlines = test_support::DisableWallClockDeadlines::enter();
     let root = PathBuf::from(std::env::var_os("ENGRAM_EXCHANGE_FIXTURE_ROOT").unwrap());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

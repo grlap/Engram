@@ -108,7 +108,7 @@ const rustPhaseArgs = [
 ];
 // On Windows a successful ordinary run without Cargo arguments is followed by
 // the isolated pass of the real-HTTPS data-branch workflows.
-const rustIsolatedArgs = ["--", "cargo", "test", "--lib", "data_branch::task_exchange_windows_", "--", "--ignored", "--nocapture"];
+const rustIsolatedArgs = ["--", "cargo", "test", "--lib", "data_branch::task_exchange_windows_", "--", "--ignored", "--nocapture", "--test-threads=1"];
 function rustPhaseCalls(platform, phases = ["ordinary", "scale"]) {
   const names = ["ordinary", "scale", "scale-claims", "scale-roots", "scale-planning"];
   return phases.flatMap((phase) => {

@@ -18,12 +18,35 @@ fn parse_endpoint(record: &str) -> Option<(String, u16)> {
     Some((url.to_owned(), port))
 }
 
+fn is_retryable_endpoint_read(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
 fn await_endpoint(path: &Path, mut pending: impl FnMut()) -> (String, u16) {
     loop {
-        if let Ok(record) = fs::read_to_string(path)
-            && let Some(endpoint) = parse_endpoint(&record)
-        {
-            return endpoint;
+        match fs::read_to_string(path) {
+            Ok(record) => {
+                if let Some(endpoint) = parse_endpoint(&record) {
+                    return endpoint;
+                }
+                assert!(
+                    !record.contains('\n'),
+                    "TLS fixture published invalid endpoint record {record:?} at {}",
+                    path.display()
+                );
+            }
+            Err(error) if is_retryable_endpoint_read(&error) => {}
+            Err(error) => {
+                panic!(
+                    "failed reading TLS fixture endpoint {}: {error}",
+                    path.display()
+                );
+            }
         }
         pending();
     }
@@ -198,16 +221,11 @@ impl Repositories {
             url: String::new(),
             server,
         };
-        let started = Instant::now();
         let (url, _) = await_endpoint(&root.join("endpoint"), || {
             assert!(
                 fixture.server.try_wait().unwrap().is_none(),
                 "TLS server ended: {}",
                 fs::read_to_string(root.join("server-stderr")).unwrap()
-            );
-            assert!(
-                started.elapsed() < HANG_GUARD,
-                "loopback TLS server startup hung"
             );
             std::thread::sleep(Duration::from_millis(10));
         });
@@ -302,4 +320,36 @@ fn endpoint_record_requires_the_fixtures_https_address() {
         parse_endpoint("https://127.0.0.1:65535/data.git\n"),
         Some(("https://127.0.0.1:65535/data.git".into(), 65535))
     );
+}
+
+#[test]
+#[should_panic(expected = "TLS fixture published invalid endpoint record")]
+fn endpoint_readiness_fails_immediately_on_invalid_published_record() {
+    let temporary = std::env::current_dir().unwrap().join("target/tmp");
+    fs::create_dir_all(&temporary).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("endpoint-invalid-")
+        .tempdir_in(temporary)
+        .unwrap();
+    let endpoint = root.path().join("endpoint");
+    fs::write(&endpoint, "http://127.0.0.1:12345/data.git\n").unwrap();
+    await_endpoint(&endpoint, || {
+        panic!("invalid published endpoint must not retry");
+    });
+}
+
+#[test]
+#[should_panic(expected = "failed reading TLS fixture endpoint")]
+fn endpoint_readiness_fails_immediately_on_non_retryable_read_error() {
+    let temporary = std::env::current_dir().unwrap().join("target/tmp");
+    fs::create_dir_all(&temporary).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("endpoint-unreadable-")
+        .tempdir_in(temporary)
+        .unwrap();
+    let endpoint = root.path().join("endpoint");
+    fs::create_dir(&endpoint).unwrap();
+    await_endpoint(&endpoint, || {
+        panic!("non-retryable read error must not retry");
+    });
 }

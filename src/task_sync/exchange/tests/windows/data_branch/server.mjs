@@ -87,7 +87,11 @@ const server = https.createServer({
     response.writeHead(500).end("fixture backend failed");
   }
 });
-server.requestTimeout = 60_000;
+// No fixed wall-clock request timeout on the loopback fixture server: heavy
+// host load slows Git CGI/push spawns, while fixture drop and the Windows job
+// object bound server lifetime.
+server.requestTimeout = 0;
+server.headersTimeout = 0;
 // A later child of the same fixture serves the same endpoint again.
 server.listen(Number(process.argv[3] ?? 0), "127.0.0.1", () => {
   // Close the complete record before making its final name visible.

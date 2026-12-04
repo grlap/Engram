@@ -70,13 +70,37 @@ mod target;
 #[cfg(test)]
 mod tests;
 
-// Single-thread Tokio tests observe the actual spawn boundary and inject an
-// earlier service start without sleeps or a production clock API.
+// Single-thread Tokio tests observe the actual spawn boundary, inject an
+// earlier service start, or disable real wall-clock deadline expiry in
+// isolated functional HTTPS workflows without sleeps or a production clock API.
 #[cfg(test)]
 pub(crate) mod test_support {
     std::thread_local! {
         pub(crate) static LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(crate) static SERVICE_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        static WALL_CLOCK_DEADLINES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn wall_clock_deadlines_disabled() -> bool {
+        WALL_CLOCK_DEADLINES_DISABLED.with(std::cell::Cell::get)
+    }
+
+    /// Thread-local guard disabling cumulative wall-clock budget expiry on the
+    /// isolated functional HTTPS workflow thread while keeping every individual
+    /// spawned Git process bounded by its own per-command deadline, and keeping
+    /// limit validation, cancellation, and explicit deadline-expiry tests unchanged.
+    pub(crate) struct DisableWallClockDeadlines(bool);
+
+    impl DisableWallClockDeadlines {
+        pub(crate) fn enter() -> Self {
+            WALL_CLOCK_DEADLINES_DISABLED.with(|flag| Self(flag.replace(true)))
+        }
+    }
+
+    impl Drop for DisableWallClockDeadlines {
+        fn drop(&mut self) {
+            WALL_CLOCK_DEADLINES_DISABLED.with(|flag| flag.set(self.0));
+        }
     }
 }
 
@@ -294,6 +318,10 @@ pub(crate) async fn run_remaining(
 }
 
 pub(crate) fn remaining(mut limits: RunLimits, started: Instant) -> Result<RunLimits, RunError> {
+    #[cfg(test)]
+    if test_support::wall_clock_deadlines_disabled() {
+        return Ok(limits);
+    }
     limits.deadline = limits
         .deadline
         .checked_sub(started.elapsed())
