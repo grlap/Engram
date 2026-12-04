@@ -14,7 +14,7 @@ Maintain one manifest in the existing work record or handoff package. Use it
 through integration and closure. Include:
 
 - Work item and acceptance revision.
-- Exact input identity as defined by the project, attested in-scope path list, and `cutover_class` (`none`, `projection_repair`, or `migration_required`).
+- Exact input identity as defined by the project, attested `--no-renames` in-scope path list, `cutover_class` (`none`, `projection_repair`, or `migration_required`), `landing_surface`, and `authority_text` (`none` or affected authority paths; when non-`none`, include both coordinators' `(a)` concurrence and Greg's `(b)` wording-and-consequence notice references — the Merger itself performs and records the `(c)` exact-package comparison before pushing per [Engram integration](../engram-integration/SKILL.md#engram-adoption-of-canonical-team-roles)).
 - Each criterion, its status, and links to the original evidence.
 - Each check's host, command or mode, scope, result, and eligibility for credit.
 - Compact review pointers (`delegationId`, `resultId`, `submissionAttempt`, clean status) and finding dispositions (do not paste full review transcripts).

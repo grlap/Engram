@@ -5,7 +5,7 @@ description: Coordinate multi-session engineering work through handoffs, shared 
 
 # Team coordination
 
-Use the repository's own instructions for authority, review and landing
+See [team roles](../team-roles/SKILL.md) (and per-role references such as [coordinator](../team-roles/references/coordinator.md), [coder](../team-roles/references/coder.md), and [merger](../team-roles/references/merger.md)) for canonical project-agnostic role boundaries, single-writer `team-roster` governance, and immediate mechanical stale-READY pre-checks, subject to Engram's project-specific adoption and precedence rules in [Engram integration](../engram-integration/SKILL.md#engram-adoption-of-canonical-team-roles). Use the repository's own instructions for authority, review and landing
 requirements, and cross-host execution and data exchange. Read the
 instructions for each repository involved. Use the supported runner,
 communication, and task-state routes those instructions identify.
