@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed macOS fixture canonicalization fix in 9dc01f862d5d12e2f2d0f4e3fa3626ed5cdb0438 on origin/master (installed_build 656ae0038c47904aa1928a248567b25c57b9fd3523d4e5c1a4df35bd28688603, 7/7 stores ready, f493b72fa83d401fae10953ea5f8546c): all 4 failing retirement tests verified PASS on S3 Mac macOS (test-d7a94740-54f6-492e-9211-0d1d7dad1109, gate 902a819ecd104540b522dd8ccb9e059f, verbatim originals dd11bb486fcc4dac9e2d0e384dd65687), dual read-only /review-code 0C/0H/0M/0L/0N confirming production retention confinement unchanged (317a72b1727b448f8f4956585131d952), DL560 FULL gate 10/10 PASS (test-c8582009-1770-4b72-b426-2455fa7cdbeb, ec9f7f56c4404718abdee00c53ec0a52), and independent acceptance evaluation passed.",
+    "completed_at": "2026-12-04T07:04:39.561602600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

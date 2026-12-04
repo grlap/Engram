@@ -1,0 +1,28 @@
+{
+  "id": "01a23ff6-b4a5-7301-8b79-46d704d4b493",
+  "external_ref": null,
+  "title": "Fail fast on truncated newline-less endpoint record in Windows data_branch fixture",
+  "outcome": "Reject any unparsable published endpoint file in data_branch fixture::await_endpoint",
+  "acceptance": [
+    "await_endpoint fails immediately on a readable final endpoint record lacking a trailing newline while keeping retries for missing files and transient read errors",
+    "Unit tests cover missing-newline published endpoint records and Windows data_branch fixture tests pass"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
