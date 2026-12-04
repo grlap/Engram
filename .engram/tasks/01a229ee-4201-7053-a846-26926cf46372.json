@@ -18,12 +18,19 @@
   ],
   "assigned_to": "session-21306",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Completed R83 delivery on exact landed commit 5e4f21d3295cdbed63c57841a18336b57e7cbd96 (origin/master, pushed_at 2026-12-04T04:44:47.9972338Z, installed_build 911f19cec8f43a5608721c44b05e0f1e45f6a1deeb2a9ad29e210d3c28d5fe8f, Merger landing b055cd2757ca41faa2b1d800a4b201a0): diagnosed Central engram-data divergence, restored TermAl sync without data loss (bcb9726c41e25e0605307733c30bf3586e3249e0; 5975 tasks / 1090 memories clean dry-run), executed live 7/7 Central store migration and verified post-R83 live Engram engram-data sync (0f4b3980f93e45fd9044e8d876cf81f6), passed dual /review-code 0C/0H/0M/0L/0N (e84658c9f673433989f4466596d91ed2) and DL560 FULL gate 10/10 (test-a2965495-4e05-4c78-897e-b1f23c674689 / 2ab859d5836746579ca17801020eac68), closed all 3 required children (w-ecdf19bc91cf, w-4d5ba879e511, w-26ef3d43a309), and passed independent acceptance evaluation on all 3 parent criteria (7590bef4abbf4ec39c69aec30129586f).",
+    "completed_at": "2026-12-04T05:27:33.802530Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,28 @@
+{
+  "id": "01a23f99-adfb-75a3-97ec-e340c7bafa05",
+  "external_ref": null,
+  "title": "Use canonical fixture paths in macOS task-sync retirement tests",
+  "outcome": "Restore the macOS Rust gate by letting the retirement fixtures reach the existing no-follow retention code through real directories.",
+  "acceptance": [
+    "The four retirement tests failing in GitHub Actions job 144831579358 pass on macOS, with confined production retention unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "ci",
+    "macos",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,27 @@
+{
+  "id": "01a23f8b-0456-7d52-8fa8-decc29937d21",
+  "external_ref": null,
+  "title": "Remove the unregistered R83 worktree residue on Central",
+  "outcome": "Remove the exact leftover directory after a permitted native cleanup route is available.",
+  "acceptance": [
+    "C:/github/Personal/Engram/.worktrees/sync-import-dec01-current is absent on disk and Git confirms no registration."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "cleanup",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a229ee-4201-7053-a846-26926cf46372",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed in R83 commit 5e4f21d3295cdbed63c57841a18336b57e7cbd96 on origin/master (installed_build 911f19cec8f43a5608721c44b05e0f1e45f6a1deeb2a9ad29e210d3c28d5fe8f) with independent acceptance evaluation passing all 2 criteria, DL560 FULL gate 10/10 PASS (e219b78c646b4899b3f7a2d54b309b82), native_capture::tests 38/38 PASS, shared_updates 15/15 PASS, restored 11/11 PASS, and projections 22/22 PASS (2aca69cf9ccc4b84b083d343caada88c).",
+    "completed_at": "2026-12-04T05:18:44.808138300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
