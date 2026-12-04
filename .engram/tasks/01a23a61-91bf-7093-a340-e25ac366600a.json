@@ -1,0 +1,27 @@
+{
+  "id": "01a23a61-91bf-7093-a340-e25ac366600a",
+  "external_ref": null,
+  "title": "Tighten stranded_work_children test fixtures, fail-closed anchor coverage, and query-plan assertions",
+  "outcome": "Polish stranded_work_children unit test fixtures and assertions from Round 2 code review Low notes.",
+  "acceptance": [
+    "Update stranded/tests.rs fixtures to keep existing observation IDs on JSON edits and use CanonicalObject::mint for synthetic notes, add a fail-closed test for a selected anchor with corrupted canonical binding outside the index key, and assert the binding-table constraint columns in EXPLAIN QUERY PLAN."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-performance",
+    "area-storage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a23e43-b32d-7963-834f-b100612bb65a",
+  "external_ref": null,
+  "title": "Remove wall-clock HANG_GUARD / 2 readiness assertion in Windows supervisor test",
+  "outcome": "Eliminate pre-existing wall-clock HANG_GUARD / 2 readiness assertion in Windows supervisor readiness test",
+  "acceptance": [
+    "Remove the real-time HANG_GUARD / 2 wall-clock readiness assertion from src/task_sync/exchange/tests/windows/readiness.rs:283 and replace it with explicit readiness or child-exit signaling",
+    "Windows supervisor readiness tests pass reliably without wall-clock startup deadlines"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

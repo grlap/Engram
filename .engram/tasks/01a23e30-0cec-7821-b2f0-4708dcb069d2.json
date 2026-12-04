@@ -1,0 +1,28 @@
+{
+  "id": "01a23e30-0cec-7821-b2f0-4708dcb069d2",
+  "external_ref": null,
+  "title": "Remove pre-existing disk-file SHA-256 in Windows data_branch handoff test fixture",
+  "outcome": "Eliminate pre-existing disk-file SHA-256 hashing in Windows data_branch strict_delta handoff fixture",
+  "acceptance": [
+    "Remove disk file SHA-256 hashing from src/task_sync/exchange/tests/windows/data_branch/outgoing/handoff.rs::digest while preserving exact bounded handoff verification between strict_delta fixture phases",
+    "Windows HTTPS data_branch strict_delta test passes without disk file hashing"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

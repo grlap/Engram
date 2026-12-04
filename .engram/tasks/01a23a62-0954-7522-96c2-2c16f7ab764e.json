@@ -1,0 +1,27 @@
+{
+  "id": "01a23a62-0954-7522-96c2-2c16f7ab764e",
+  "external_ref": null,
+  "title": "Specify scripted equality for authority package evidence",
+  "outcome": "Specify scripted equality for authority package evidence",
+  "acceptance": [
+    "State how the Merger runs the holder-supplied exact diff comparison using command outputs, pass or fail, and artifact locators."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

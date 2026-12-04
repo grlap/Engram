@@ -1,0 +1,28 @@
+{
+  "id": "01a23c1f-38e5-7ae1-aa79-33cba8cd9a96",
+  "external_ref": null,
+  "title": "Reuse pinned attempt identity in evaluation write and warn on contended cached-store mutex wait",
+  "outcome": "Reuse pinned attempt identity in evaluation write and warn on contended cached-store mutex wait",
+  "acceptance": [
+    "Reuse the pinned AttemptIdentity inside record_acceptance_evaluation_write when pinned_replay_run == Some(attempt_run) to avoid redundant canonical serialization and a duplicate idempotency lookup inside BEGIN IMMEDIATE",
+    "Start a scoped operation_time::Warning on entry to the contended cached-store mutex wait in LocalWorkService::lock_store_at so waits past 10 seconds emit the project warning"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-host-integration",
+    "area-performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Both Low items addressed directly in the R11 candidate commit (6ae28e0c): pinned AttemptIdentity reuse in acceptance_evaluation.rs and scoped Warning::start on contended mutex wait in service.rs.",
+  "completion": null
+}

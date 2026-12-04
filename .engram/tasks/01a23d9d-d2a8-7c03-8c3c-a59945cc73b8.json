@@ -1,0 +1,30 @@
+{
+  "id": "01a23d9d-d2a8-7c03-8c3c-a59945cc73b8",
+  "external_ref": null,
+  "title": "Follow-up P2: shared evaluation deadline edge-case timing, post-snapshot settlement, source-fs bounds, and feature docs",
+  "outcome": "Polish remaining shared evaluation deadline edge-case diagnostics, post-snapshot expiry settlement, synchronous source discovery bounding, and feature docs",
+  "acceptance": [
+    "Separate ordinary diagnostic allowance from deadline-capped wait budget for NotAutocommit and SQLITE_LOCKED in writer_admission.rs and cover both with deterministic controlled-clock tests",
+    "Settle expired ReadOnlyReplay deadlines after work_read_snapshot closes its read transaction across evaluate.rs and acceptance_evaluation.rs while preserving native SQLITE_BUSY*/SQLITE_PROTOCOL codes on error",
+    "Bound synchronous source discovery filesystem calls (canonicalize, PATH resolution, submodule metadata) and reaper setup in committed_input.rs / delta.rs / query.rs under the shared operation deadline with deterministic tests",
+    "Update docs/features/sqlite-store.md, docs/features/acceptance-evaluation.md, and docs/features/diagnostics.md to document the shared evaluation deadline, phase-dependent certainty, source_read expiry, and NotAutocommit/SQLITE_LOCKED ordinary-timing gating"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "acceptance-evaluation",
+    "area-storage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

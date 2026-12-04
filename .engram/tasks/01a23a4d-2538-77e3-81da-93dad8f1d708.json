@@ -1,0 +1,29 @@
+{
+  "id": "01a23a4d-2538-77e3-81da-93dad8f1d708",
+  "external_ref": null,
+  "title": "Restore policy-driven acceptance and use a single package identity check",
+  "outcome": "Engram instructions again follow the active acceptance policy and use one mechanical package comparison during ordinary integration.",
+  "acceptance": [
+    "The published instructions restore policy-controlled acceptance before done, preserve historical seals, and keep existing review, gate, bound-verification and landing proof.",
+    "Authority-text integration uses a single source_id and Git equality check with recorded coordinator concurrence and Greg notice, preserving scope and widening rules without separate semantic audit.",
+    "The Central Off window and completed seals in Engram and TermAl are accounted for with original receipts and any exceptions are sent to Greg without reopening completed work."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "acceptance-evaluation",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

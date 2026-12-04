@@ -1,0 +1,37 @@
+{
+  "id": "01a239e8-9f08-76c3-87bd-56234e37098a",
+  "external_ref": null,
+  "title": "Eliminate ~275 MB per-call NVMe read scan in stranded_work_children during work next and peek",
+  "outcome": "Eliminate the ~275 MB / ~70k random 4 KB read-op per-call NVMe scan in stranded_work_children during work next and work next --peek on multi-GB stores with completed parents holding open children.",
+  "acceptance": [
+    "stranded_work_children resolves eligible completed parents via a rebuildable indexed projection without scanning objects.canonical_json across all events/evidence/observations on every next/peek call, preserving exact canonical verification and fail-closed rejection of matched anchors, advisory error isolation, and doctor/verify detection of unindexed projection/canonical work_id drift (as reviewed in R1/R2).",
+    "The projection stays synchronized across live appends (events, notes/evidence, observations, restored records, parent completion, child open/close/reopen/detach/reparent), task-sync import, schema rebuild, doctor/verify, and read-only admission without schema breakage on existing stores.",
+    "Real-store benchmark on the 3.58 GB TermAl SQLite store demonstrates stranded_work_children read I/O drops by >10x (from ~275 MB / ~70k ops per call down to ~18 MB cold / single-digit MB warm inside the 32 MiB SQLite page cache, cutting full work next --peek from ~309 MB to ~37 MB), and automated tests cover cold-store rebuild, verification, malformed records, and read-only behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-performance",
+    "area-storage",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed indexed stranded_work_children anchor lookups (objects_work_actor_session partial expression index + lazy statement preparation) on origin/master@9a5a352803717e7fef5814c01f39df9af17acedf (range 4d012f0d..9a5a3528). Real 3.58 GB TermAl store benchmark dropped work next --peek from 308.91 MB / 79,641 ops / 669 ms to 36.60 MB / 9,378 ops / 135 ms and isolated stranded_work_children from 274.79 MB / 70,896 ops / 320.1 ms to 17.71 MB cold (~0 MB warm in 32 MiB SQLite cache) / 4,534 ops / 27.4 ms. Passed Round 2 dual code review (Codex + Claude: 0 Critical / 0 High / 0 Medium; 3 Low filed as w-e25ac366600a), full 10-stage gate test-b9fe7775-2c85-4f21-9d18-f4cbaa01bc0c (10/10 PASS), and independent acceptance evaluation 3/3 PASS (delegation-3d9f1269-7470-4055-85c6-a5fda8234c08). Coordinated with Engram::Coordinator for a single combined cutover window on b48f446b.",
+    "completed_at": "2026-12-03T05:47:18.556201600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a23c1f-359e-7c50-b7ee-aa6673303230",
+  "external_ref": null,
+  "title": "Cap or cancel detached pipe reader threads in local Git queries on sustained uninterruptible I/O",
+  "outcome": "Cap or cancel detached pipe reader threads in local Git queries on sustained uninterruptible I/O",
+  "acceptance": [
+    "Timed-out local Git queries cap outstanding detached stdout/stderr/stdin pipe worker threads or use cancellable pipe I/O so sustained uninterruptible I/O cannot exhaust process threads",
+    "Existing local Git query tests and full gate pass with no deadline increase"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Addressed directly in the R11 candidate commit (6ae28e0c) via MAX_OUTSTANDING_PIPE_WORKERS RAII permits in src/task_sync/git/query.rs.",
+  "completion": null
+}

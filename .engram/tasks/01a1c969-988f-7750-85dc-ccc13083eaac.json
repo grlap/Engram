@@ -19,14 +19,21 @@
   ],
   "assigned_to": "greg/codex",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Landed a184d86eb65c48f20dd7e2bec228df27adad9a93 on origin/master: acceptance evaluation shares one absolute operation deadline (minimum 60s) across store open, open lock, journal switch, protocol retry, cached connection wait, per-connection busy handlers, Git source reads, currency/destination measurement, preflight reads, replay probes, writer admission, and pre-commit rollback, assembling responses atomically before COMMIT with zero post-commit SQLite reads and uniform structured deadline refusal classification. Independent acceptance evaluation 8d086e89519d4e4ba32ead23d491f030 recorded 3/3 PASS against clean a184d86e (focused eligible run test-52c2d858-450b-40d3-9f33-03f44bb00226; landing/verification evidence note 45cfeda3f627488b8ffaa93b2b7dc037; deferred R29 Mediums P2 w-a59945cc73b8; unrelated wall-clock Windows HTTPS data_branch strict_delta test P0 w-29353120569e). Binary installation deferred pending coordinated Central projection-repair cutover.",
+    "completed_at": "2026-12-03T22:35:34.858042400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "311071883abb4a2d8405e4f17abbbc50": {

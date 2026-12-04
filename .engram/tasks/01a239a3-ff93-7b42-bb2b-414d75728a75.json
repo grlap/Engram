@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published Engram instructions for direct completion from recorded evidence with model acceptance disabled in the Central project. The exact reviewed and gated package landed on origin/master and the shared TermAl contract is recorded.",
+    "completed_at": "2026-12-03T03:11:30.229843600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

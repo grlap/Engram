@@ -1,0 +1,27 @@
+{
+  "id": "01a23a62-10bf-7190-ab4d-62ced7e8ce35",
+  "external_ref": null,
+  "title": "Make pre-push authority package proof explicit for test refs",
+  "outcome": "Make pre-push authority package proof explicit for test refs",
+  "acceptance": [
+    "State explicitly that the existing authority package comparison applies before all authorized test-ref pushes as well as master, with no new test-ref grant."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

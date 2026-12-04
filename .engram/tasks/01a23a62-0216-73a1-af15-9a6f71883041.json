@@ -1,0 +1,27 @@
+{
+  "id": "01a23a62-0216-73a1-af15-9a6f71883041",
+  "external_ref": null,
+  "title": "Document the provenance of historical authority-role designations",
+  "outcome": "Document the provenance of historical authority-role designations",
+  "acceptance": [
+    "Make the legacy grandfather clause cite an existing audited pass record or exact cited historical provenance for the previously named session."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
