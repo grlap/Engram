@@ -83,8 +83,14 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 pub(super) fn document(index: usize) -> TaskDocument {
+    let index_u128 = u128::try_from(index).expect("fixture task index fits in u128");
     TaskDocument {
-        id: WorkId(uuid::Uuid::new_v4()),
+        // Deterministic UUIDv4-shaped IDs ordered by index so smaller and larger
+        // fixtures (e.g. N=200 and N=2,000) share the exact same prefix of task
+        // paths and before/after documents for cross-size change-set comparisons.
+        id: WorkId(uuid::Uuid::from_u128(
+            0x0000_0000_0000_4000_8000_0000_0000_0001u128 + index_u128,
+        )),
         external_ref: None,
         title: format!("task {index}"),
         outcome: format!("Deliver task {index}"),

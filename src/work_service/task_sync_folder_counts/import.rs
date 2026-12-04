@@ -634,6 +634,7 @@ fn ordinary_import_git_starts_are_constant_across_total_and_changed_tasks() {
     let expected = import_counts(&small, 1);
 
     let large = Exchange::new(2_000);
+    assert_eq!(small.tree.tasks[0], large.tree.tasks[0]);
     assert_eq!(import_counts(&large, 0), unchanged);
     for (changed, label) in [
         (1, "one selected change"),
@@ -771,6 +772,7 @@ fn import_git_starts_are_constant_after_confirming_own_export_with_held_tasks() 
     let expected = held_import_counts(&small, 1);
 
     let large = Exchange::new(2_000);
+    assert_eq!(small.tree.tasks[0], large.tree.tasks[0]);
     assert_eq!(confirm_own_export_with_held_tasks(&large), confirmation);
     for (changed, label) in [
         (1, "One later peer change"),
