@@ -1,0 +1,28 @@
+{
+  "id": "01a242e0-4ed8-7720-89f2-4ac90eda01a5",
+  "external_ref": "github.com/grlap/TermAl#w-3ab7ce7c3e76",
+  "title": "Adopt the canonical team skill after TermAl publishes it",
+  "outcome": "Engram adopts the published project-agnostic team skill and retains its project-specific build, test and landing procedures.",
+  "acceptance": [
+    "The copied skill and per-role references match the published TermAl package. Engram links to the copied skill and keeps build, test and landing procedures in its project-specific skills.",
+    "The adoption records the TermAl source commit, satisfies Engram review and gate requirements, and records concurrence from both coordinators on exact authority wording when applicable."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "coordination",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

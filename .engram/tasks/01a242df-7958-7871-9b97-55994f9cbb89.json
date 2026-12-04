@@ -1,0 +1,27 @@
+{
+  "id": "01a242df-7958-7871-9b97-55994f9cbb89",
+  "external_ref": null,
+  "title": "Correct Engram team-roster and record its single writer",
+  "outcome": "Engram has one current team-roster with verified formal designations and a separate operational roster maintained by the Engram Project Coordinator.",
+  "acceptance": [
+    "The current team-roster records the source of both Central coordinator designations, identifies the sole Engram roster writer, and separates live-verified operational members from last-known positions on unreachable hosts."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "coordination",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

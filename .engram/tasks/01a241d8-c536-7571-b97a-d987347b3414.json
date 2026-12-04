@@ -1,0 +1,27 @@
+{
+  "id": "01a241d8-c536-7571-b97a-d987347b3414",
+  "external_ref": null,
+  "title": "Bound task_sync_import_planning lookup in folder_head::require_current_baseline_cut",
+  "outcome": "Bound task_sync_import_planning lookup in folder_head::require_current_baseline_cut",
+  "acceptance": [
+    "require_current_baseline_cut in src/storage/work/task_sync/folder_head.rs locates the latest task_sync_import_planning record without scanning an arbitrarily long unrelated project-feed suffix",
+    "A deterministic query-plan or operation-count test proves bounded lookup cost over a long unrelated project-feed suffix"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

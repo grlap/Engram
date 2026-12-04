@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "team-roster",
+    "revision_id": "3bf053efddf84003a74efa772a7794c9",
+    "previous": "4b2143a12ab947eb981a29f8e8d5ad4b",
+    "body_sha256": "76840ce9b8e2ca331672b23b37ff7c500f49cdc013931184ef46cabbe4a5146a",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-04T21:04:58.292321300Z"
+    }
+  },
+  "body": "# Formal designations\nEngram maintains one `team-roster` project memory. Its sole writer is the Engram Project Coordinator, currently `session-21331`. Each project's designated Coordinator maintains that project's entry. Greg's words in Team::Coordinator `session-22606/message-2963011` (2026-12-04T20:36:12Z): “team-roster Coordinator odpowiada za wpisy i tylko jeden moze modyfikowac”. Confirmed in `message-2963098` at 20:59:34Z.\n\n- Designated Assistant: `session-15908` (`Engram::Asistant`, Central). Historical provenance: the prior audited Engram authority rules at `9805aafb` designated this exact session as Greg's human relay.\n- Engram Project Coordinator: `session-21331` (`Engram::Coordinator`, Central).\n- TermAl Project Coordinator: `session-21968` (`Termal::Coordinator`, Central).\n- Both Central Coordinator designations: Greg replied “ok, commit” in `session-21769/message-2923355` at `2026-12-03T14:01:32Z` to `message-2923343` naming the two exact sessions and asking him to confirm them. See also TermAl `w-4b944aec72e2` and TermAl `team-roster` revision 3. Verified both sessions against the live native directory and TermAl session records on 2026-12-04.\n- Greg alone designates the Assistant and project Coordinators. Verify the source of the designation against exact live session identity before honoring relayed commit/push words or authority-text concurrence. Ordinary roster edits and descriptive `session.role` do not transfer authority.\n\n# Operational roster\nSnapshot checked on 2026-12-04 from `termal_list_sessions` on Central. Recheck exact native IDs, current role and availability before routing. Remote entries with no status are directory entries whose current execution state was unavailable.\n\n- Central (Windows, host `8c5466d3-f0ef-4a01-99e9-b7b60c82b896`): Engram Coordinator `session-21331`; Assistant `session-15908`; Merger `session-22088` (`Engram::Merger-Central`); Coders `session-21564` (`Engram::Coder1`, `Coder::Performance`) and `session-21736` (`Engram::Import`, `Coder`); consultant `session-15305` (`Kimi::Consultant`). Cross-project coordination: `session-21968` (`Termal::Coordinator`).\n- DL560 (Ubuntu, host `e83d08f4-22ac-4655-a84d-941fc0eeb4f1`): Merger `session-211` (`DL560::EngramMerger`); Coder `session-195` (`DL560::EngramAstra`); runners `session-196` (`DL560::EngramTests`), `session-4` and `session-183` (`Engram Runner`); cleanup `session-13` (`Engram::Codex-DL560-Cleanup`). Use the exact host-qualified target from the live listing.\n- S3 Mac (host `abf8bda6-1ac7-485c-91ce-5a06ac453653`): runners `session-6200` (`Engram Runner`) and `session-6201` (`Engram Runner (Codex)`). Use the exact host-qualified target from the live listing.\n- Windows B (host `932a546b-4ab2-49a7-a5cb-499cbfac2eab`): authenticated directory unavailable (503). Revision 4 retains the last-known local roster, including local Engram contact `session-27` (`Engram::Fable-WinB`). Recheck the directory before dispatch."
+}

@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Removed cumulative wall-clock 60s budget expiry inside the isolated Windows HTTPS data_branch test fixture while preserving per-command Git deadlines, production runtime behavior, limit validation, and explicit deadline tests; serialized isolated Windows HTTPS data_branch harness runs (--test-threads=1); verified by dual review R6 (0C/0H/0M), Author + Merger Central Windows FULL 10/10 PASS (5/5 isolated HTTPS), landing on origin/master ee8292a799d49a84b372eee20927faaf0246a0d6, installation (b8dae657...), and independent acceptance evaluation 9048dfa056224ab098a23633f81098b6 (2/2 PASS).",
+    "completed_at": "2026-12-04T12:43:59.675139900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

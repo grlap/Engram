@@ -1,0 +1,27 @@
+{
+  "id": "01a24313-fc81-7420-a07d-a1f161b41d82",
+  "external_ref": null,
+  "title": "Refine Engram team-roles precedence wording and landing_surface vocabulary",
+  "outcome": "Refine Engram team-roles precedence wording and landing_surface vocabulary",
+  "acceptance": [
+    "The precedence clause in .agents/skills/engram-integration/SKILL.md is illustrative and includes AGENTS.md/CLAUDE.md and engram-workspace cleanup rules.",
+    "The Engram adoption section in .agents/skills/engram-integration/SKILL.md defines the valid landing_surface vocabulary (md_only | full) mapped to the gates-and-review.md changed-surface table."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "coordination"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
