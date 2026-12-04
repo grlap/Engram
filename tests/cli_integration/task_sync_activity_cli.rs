@@ -90,7 +90,8 @@ fn task_sync_cli_activity_without_notes_preserves_origin_and_restores_no_authori
         receipt["activity_omissions"]["counts"],
         serde_json::json!({})
     );
-    let original = directory::read_folder(&candidate).unwrap().tree;
+    let exported = directory::read_folder(&candidate).unwrap();
+    let original = exported.tree;
     assert_eq!(original.tasks[0].notes.len(), 0);
     assert_eq!(original.tasks[0].activity["machine-A"].len(), 1);
     let notice = original.tasks[0].activity["machine-A"]
@@ -151,6 +152,16 @@ fn task_sync_cli_activity_without_notes_preserves_origin_and_restores_no_authori
             .unwrap(),
         documents
     );
+    let saved_basis = fixture.path().join("empty-basis");
+    directory::write_folder(
+        &saved_basis,
+        &engram::task_sync::TaskTree {
+            project: original.project.clone(),
+            tasks: Vec::new(),
+        },
+        &exported.profile,
+    )
+    .unwrap();
     let import = |session: &str| -> Value {
         data_worktree::stage_snapshot(&marker, &candidate);
         serde_json::from_slice(&success(
@@ -164,7 +175,8 @@ fn task_sync_cli_activity_without_notes_preserves_origin_and_restores_no_authori
                     "import",
                 ])
                 .arg(&live)
-                .arg("--empty-basis"),
+                .args(["--rebuild", "--basis"])
+                .arg(saved_basis.join("project.json")),
         ))
         .unwrap()
     };

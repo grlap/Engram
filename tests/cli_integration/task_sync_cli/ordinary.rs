@@ -110,14 +110,8 @@ fn enrolled_hosts(root: &Path, export_flags: &[&str]) -> (Host, Host, std::path:
     local.work(&["add", "Shared task"]);
     assert_eq!(local.receipt("export", export_flags)["route"], "bootstrap");
     local.commit("Seed shared tasks");
-    local.receipt(
-        "import",
-        &[
-            "--rebuild",
-            "--basis",
-            local.folder().join("project.json").to_str().unwrap(),
-        ],
-    );
+    // The first publisher enrolls by confirming its own committed export.
+    assert_eq!(local.receipt("import", &[])["route"], "unchanged");
     let seed = local.head();
     let published = run_sync(&local, &[]);
     assert_eq!(published["pushed"], true);
@@ -818,4 +812,44 @@ fn one_command_accepts_a_local_alias_after_a_notes_enabled_import() {
     let resumed = run_sync(&peer, &["--no-push"]);
     assert_eq!(resumed["pushed"], false);
     assert_eq!(peer.head(), first_export);
+}
+
+/// A host enrolled by confirming its own export, or by an import, resumes a
+/// sync interrupted after it committed its next export: sync confirms that
+/// commit and publishes it. A host whose folder was never imported or
+/// confirmed is refused.
+#[test]
+fn one_command_resumes_a_committed_export_and_refuses_an_unenrolled_host() {
+    for imported in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = enrolled_hosts(fixture.path(), &[]);
+        let host = if imported { &peer } else { &local };
+        host.work(&["add", "Next task"]);
+        host.receipt("export", &[]);
+        host.commit("Export the next task");
+        let committed = host.head();
+        let synced = run_sync(host, &[]);
+        assert_eq!(synced["pushed"], true, "imported={imported}");
+        let remote_tip = data_worktree::git(&remote, &["rev-parse", "refs/heads/engram-data"]);
+        assert_eq!(
+            String::from_utf8(remote_tip).unwrap().trim(),
+            committed,
+            "imported={imported}"
+        );
+    }
+
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let host = Host::new(root, "unenrolled");
+    let remote = root.join("data.git");
+    fs::create_dir(&remote).unwrap();
+    data_worktree::git(&remote, &["init", "--bare"]);
+    host.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    host.work(&["add", "Unpublished task"]);
+    assert_eq!(host.receipt("export", &[])["route"], "bootstrap");
+    host.commit("Commit an export nobody confirmed");
+    let output = ordinary_sync_output(&host, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("enroll this host"), "{stderr}");
 }

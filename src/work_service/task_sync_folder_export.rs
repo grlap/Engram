@@ -473,15 +473,21 @@ impl LocalWorkService {
                         memory_bytes,
                     )?;
                 }
-                self.finish_unchanged_export(data, confirmation.as_ref(), now, || {
-                    if let Some(clear) = clear_capability_staging {
-                        clear()?;
-                    }
-                    if let Some(publish) = publish_memories {
-                        publish(head.task_bytes)?;
-                    }
-                    Ok(())
-                })?;
+                self.finish_unchanged_export(
+                    data,
+                    confirmation.as_ref(),
+                    memory_bytes.is_some(),
+                    now,
+                    || {
+                        if let Some(clear) = clear_capability_staging {
+                            clear()?;
+                        }
+                        if let Some(publish) = publish_memories {
+                            publish(head.task_bytes)?;
+                        }
+                        Ok(())
+                    },
+                )?;
                 return Ok(FolderExportReceipt {
                     route: "unchanged",
                     notes_included: plan.project.notes_included,
@@ -786,7 +792,7 @@ impl LocalWorkService {
                         ""
                     };
                     return Err(changed_folder(&format!(
-                        "{reason}; run `engram task-sync import --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge envelope"
+                        "{reason}; run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge envelope"
                     )));
                 }
                 return Err(changed_folder(&format!(
@@ -801,15 +807,21 @@ impl LocalWorkService {
                     "restore the loose planning files to the admitted commit before exporting again",
                 ));
             }
-            self.finish_unchanged_export(data, confirmation.as_ref(), now, || {
-                if let Some(clear) = clear_capability_staging {
-                    clear()?;
-                }
-                if let Some(publish) = publish_memories {
-                    publish(task_bytes)?;
-                }
-                Ok(())
-            })?;
+            self.finish_unchanged_export(
+                data,
+                confirmation.as_ref(),
+                memory_bytes.is_some(),
+                now,
+                || {
+                    if let Some(clear) = clear_capability_staging {
+                        clear()?;
+                    }
+                    if let Some(publish) = publish_memories {
+                        publish(task_bytes)?;
+                    }
+                    Ok(())
+                },
+            )?;
             if discard_unrecorded {
                 FolderWrite::discard(data, Some(&owner))?;
             }
@@ -820,19 +832,25 @@ impl LocalWorkService {
         let mut retained = false;
         let recorded = self
             .lock_store_at(now)?
-            .record_task_sync_folder_publication(Some(next), proof, now, |head| {
-                let (id, head) = head.context("new export head missing")?;
-                write.head = serde_json::to_value(head)?;
-                write.head_id = Some(id.clone());
-                data.check_head()?;
-                retained = true;
-                write.retain(data)?;
-                #[cfg(test)]
-                if let Some(hook) = AFTER_EXPORT_RETAIN.with(std::cell::Cell::take) {
-                    hook()?;
-                }
-                Ok(())
-            });
+            .record_task_sync_folder_publication(
+                Some(next),
+                proof,
+                memory_bytes.is_some(),
+                now,
+                |head| {
+                    let (id, head) = head.context("new export head missing")?;
+                    write.head = serde_json::to_value(head)?;
+                    write.head_id = Some(id.clone());
+                    data.check_head()?;
+                    retained = true;
+                    write.retain(data)?;
+                    #[cfg(test)]
+                    if let Some(hook) = AFTER_EXPORT_RETAIN.with(std::cell::Cell::take) {
+                        hook()?;
+                    }
+                    Ok(())
+                },
+            );
         if let Err(error) = recorded {
             if retained {
                 write
@@ -917,13 +935,16 @@ impl LocalWorkService {
             }
             return Ok(RetainedExport::Replay(write, head));
         }
+        if head.reason == FolderHeadReason::Rebuild && !head.pending.is_empty() {
+            return Err(held_rebuild_basis_required(write.writes_memories()?));
+        }
         if !head.rebuild_needs_complete_import() && same_parent(data, &write) {
             if write.writes_memories()? {
                 return Err(rebuild_combined_export());
             }
             if dirty.is_empty() && data.head_commit().is_some() {
                 return Err(changed_folder(
-                    "the data folder is clean at the export's original commit; run `engram task-sync import` to account for the discarded export",
+                    "the data folder is clean at the export's original commit; restore and commit the exact export, or run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json` with the saved envelope",
                 ));
             }
             return Err(commit_export_first());
@@ -1017,11 +1038,35 @@ impl LocalWorkService {
                 Ok((id, document))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        // A complete write can inherit policy files outside its exact diff
+        // and can retain task files whose checkout lengths differ from Git.
+        // Admit its committed modes and sizes before binding the basis.
+        let task_bytes = if matches!(
+            head.reason,
+            FolderHeadReason::Bootstrap | FolderHeadReason::Rebuild
+        ) {
+            let (paths, bytes, _) = data.committed_task_files(commit)?;
+            let count = paths
+                .iter()
+                .filter(|path| path.starts_with(".engram/tasks/"))
+                .count();
+            if u64::try_from(count)? != head.task_count {
+                let recovery =
+                    task_sync::data_worktree::saved_basis_import_command(write.writes_memories()?);
+                return Err(changed_folder(&format!(
+                    "the complete export commit differs from the recorded task inventory; preserve the planning you want to keep and run `{recovery}` with your saved envelope"
+                )));
+            }
+            bytes
+        } else {
+            head.task_bytes
+        };
         data.check_head()?;
         Ok(Some(FolderExportConfirmation {
             expected: id.clone(),
             head: head.clone(),
             commit: commit.to_owned(),
+            task_bytes,
             changes: documents,
         }))
     }
@@ -1042,14 +1087,17 @@ impl LocalWorkService {
         dry_run: bool,
         now: DateTime<Utc>,
     ) -> Result<FolderImportRecovery> {
+        let include_memories = scope == FolderImportScope::TasksAndMemories;
         let saved_basis = matches!(basis, Some(directory::DestinationBasis::Recorded(_)));
-        let complete_recovery = |owner| FolderImportRecovery {
-            confirmation: None,
-            owner: if dry_run { None } else { owner },
-            requires_committed_basis: true,
-            uncertain_notes: BTreeMap::new(),
-            retained_comparison: None,
-        };
+        let complete_recovery =
+            |owner, replacement_profile, committed_basis| FolderImportRecovery {
+                confirmation: None,
+                owner: if dry_run { None } else { owner },
+                committed_basis: Some(committed_basis),
+                replacement_profile,
+                uncertain_notes: BTreeMap::new(),
+                retained_comparison: None,
+            };
         let (write, id, head) = match self.owned_export_slot(data, Some(include_notes), now)? {
             OwnedExportSlot::Inactive => return Ok(FolderImportRecovery::default()),
             OwnedExportSlot::RebuildRequired(_) if matches!(basis, Some(directory::DestinationBasis::Recorded(recorded)) if recorded.profile.include_notes) =>
@@ -1069,7 +1117,8 @@ impl LocalWorkService {
                         "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
                     ));
                 }
-                let mut recovery = complete_recovery(write.owner.clone());
+                let mut recovery =
+                    complete_recovery(write.owner.clone(), None, RecoveryBasis::MatchingCheckout);
                 recovery.retained_comparison =
                     self.retained_export_comparison(data, &write, basis)?;
                 recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
@@ -1084,7 +1133,11 @@ impl LocalWorkService {
                     FolderImportScope::TasksAndMemories => Some(self.folder_write_owner()?),
                     FolderImportScope::TasksOnly => None,
                 };
-                return Ok(complete_recovery(owner));
+                return Ok(complete_recovery(
+                    owner,
+                    None,
+                    RecoveryBasis::MatchingCheckout,
+                ));
             }
             OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
                 return Err(error);
@@ -1103,7 +1156,8 @@ impl LocalWorkService {
                         return Ok(FolderImportRecovery {
                             confirmation: Some(proof),
                             owner: if dry_run { None } else { write.owner },
-                            requires_committed_basis: true,
+                            committed_basis: Some(RecoveryBasis::MatchingCheckout),
+                            replacement_profile: Some(head.profile.include_notes),
                             uncertain_notes: BTreeMap::new(),
                             retained_comparison: None,
                         });
@@ -1123,7 +1177,11 @@ impl LocalWorkService {
                             "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
                         ));
                     }
-                    let mut recovery = complete_recovery(write.owner.clone());
+                    let mut recovery = complete_recovery(
+                        write.owner.clone(),
+                        Some(head.profile.include_notes),
+                        RecoveryBasis::MatchingCheckout,
+                    );
                     recovery.retained_comparison =
                         self.retained_export_comparison(data, &write, basis)?;
                     if head.profile.include_notes {
@@ -1142,32 +1200,84 @@ impl LocalWorkService {
         if basis.is_none() && head.rebuild_needs_complete_import() {
             return Err(unbound_rebuild_basis_required(write.writes_memories()?));
         }
-        {
+        let memory_flag = if include_memories {
+            " --include-memories"
+        } else {
+            ""
+        };
+        if head.reason == FolderHeadReason::Rebuild && !head.pending.is_empty() {
+            if rebuild && saved_basis {
+                if head.profile.include_notes && {
+                    let store = self.read_store_at(now)?;
+                    store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
+                        unconfirmed_note_removal(data, &write, |work, note| {
+                            Ok(was_admitted(work, note)?)
+                        })
+                    })?
+                } {
+                    return Err(changed_folder(
+                        "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
+                    ));
+                }
+                let mut recovery = complete_recovery(
+                    write.owner.clone(),
+                    Some(head.profile.include_notes),
+                    RecoveryBasis::Committed,
+                );
+                recovery.retained_comparison =
+                    self.retained_export_comparison(data, &write, basis)?;
+                if head.profile.include_notes {
+                    recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
+                }
+                return Ok(recovery);
+            }
+            if basis.is_none() && !rebuild {
+                return Err(held_rebuild_basis_required(include_memories));
+            }
+        }
+        if basis.is_none() && !rebuild {
             let dirty = data.folder_changes_admitted(true)?;
-            let proof = self.prove_export_commit(
-                data,
-                &dirty,
-                &write,
-                &id,
-                &head,
-                basis.is_some() || rebuild,
-            );
-            let proof = if basis.is_some() || rebuild {
-                optional_git_witness(proof)?
-            } else {
-                proof?
-            };
-            if let Some(proof) = proof {
+            if let Some(proof) =
+                self.prove_export_commit(data, &dirty, &write, &id, &head, false)?
+            {
                 return Ok(FolderImportRecovery {
                     confirmation: Some(proof),
                     owner: if dry_run { None } else { write.owner },
-                    requires_committed_basis: false,
+                    committed_basis: None,
+                    replacement_profile: None,
+                    uncertain_notes: BTreeMap::new(),
+                    retained_comparison: None,
+                });
+            }
+            let recovery = if same_parent(data, &write) {
+                format!(
+                    "restore the exact exported files and commit them at their original parent, then retry import before fetching or merging. If that is not possible, commit the planning you want to keep and run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memory_flag}`"
+                )
+            } else {
+                format!(
+                    "preserve the data branch and include any local edits you want to keep in the merged commit. Then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memory_flag}` using your saved envelope"
+                )
+            };
+            return Err(TaskSyncRefusal::IncrementalBasisUnavailable
+                .invalid(format!("cannot confirm the exact export: {recovery}"))
+                .into());
+        }
+        {
+            let dirty = data.folder_changes_admitted(true)?;
+            if let Some(proof) = optional_git_witness(
+                self.prove_export_commit(data, &dirty, &write, &id, &head, true),
+            )? {
+                return Ok(FolderImportRecovery {
+                    confirmation: Some(proof),
+                    owner: if dry_run { None } else { write.owner },
+                    committed_basis: None,
+                    replacement_profile: None,
                     uncertain_notes: BTreeMap::new(),
                     retained_comparison: None,
                 });
             }
         }
-        if (basis.is_some() || rebuild) && head.profile.include_notes && {
+        if head.profile.include_notes && {
             let store = self.read_store_at(now)?;
             store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
                 unconfirmed_note_removal(data, &write, |work, note| Ok(was_admitted(work, note)?))
@@ -1177,26 +1287,19 @@ impl LocalWorkService {
                 "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
             ));
         }
-        let uncertain_notes = if (basis.is_some() || rebuild) && head.profile.include_notes {
+        let uncertain_notes = if head.profile.include_notes {
             self.unconfirmed_native_notes(&write, now)?
         } else {
             BTreeMap::new()
         };
-        let retained_comparison = if basis.is_some() || rebuild {
-            self.retained_export_comparison(data, &write, basis)?
-        } else {
-            None
-        };
+        let retained_comparison = self.retained_export_comparison(data, &write, basis)?;
         Ok(FolderImportRecovery {
             confirmation: None,
             uncertain_notes,
             retained_comparison,
-            owner: if basis.is_none() && !rebuild && !dry_run {
-                write.owner
-            } else {
-                None
-            },
-            requires_committed_basis: false,
+            owner: None,
+            committed_basis: None,
+            replacement_profile: None,
         })
     }
 
@@ -1204,6 +1307,7 @@ impl LocalWorkService {
         &self,
         data: &DataWorktree,
         confirmation: Option<&(FolderExportConfirmation, Option<ObjectId>)>,
+        include_memories: bool,
         now: DateTime<Utc>,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -1213,9 +1317,13 @@ impl LocalWorkService {
         };
         if let Some((proof, owner)) = confirmation {
             self.lock_store_at(now)?
-                .record_task_sync_folder_publication(None, Some(proof), now, |_| {
-                    publish_checked()
-                })?;
+                .record_task_sync_folder_publication(
+                    None,
+                    Some(proof),
+                    include_memories,
+                    now,
+                    |_| publish_checked(),
+                )?;
             FolderWrite::discard(data, owner.as_ref())
         } else {
             publish_checked()
@@ -1567,9 +1675,19 @@ pub(super) enum FolderImportScope {
 pub(super) struct FolderImportRecovery {
     owner: Option<ObjectId>,
     pub(super) confirmation: Option<FolderExportConfirmation>,
-    pub(super) requires_committed_basis: bool,
+    pub(super) committed_basis: Option<RecoveryBasis>,
+    pub(super) replacement_profile: Option<bool>,
     pub(super) uncertain_notes: BTreeMap<WorkId, BTreeSet<ObjectId>>,
     pub(super) retained_comparison: Option<TaskTree>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryBasis {
+    /// An interrupted publication requires the checkout to match the commit.
+    MatchingCheckout,
+    /// A retained held task uses the clean commit's content, including when
+    /// checkout conversion materializes a different representation.
+    Committed,
 }
 
 impl FolderImportRecovery {
@@ -1614,7 +1732,7 @@ pub(super) fn unbound_rebuild_basis_required(include_memories: bool) -> anyhow::
         ""
     };
     TaskSyncRefusal::CommitContextRequired
-        .invalid(format!("this rebuild has no admitted comparison basis; commit the rebuilt folder, then run `engram task-sync import --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge rebuild envelope"))
+        .invalid(format!("this rebuild has no admitted comparison basis; commit the rebuilt folder, then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge rebuild envelope"))
         .into()
 }
 
@@ -1779,6 +1897,17 @@ fn interrupted_rebuild_commit_required() -> anyhow::Error {
         .into()
 }
 
+fn held_rebuild_basis_required(include_memories: bool) -> anyhow::Error {
+    let memories = if include_memories {
+        " --include-memories"
+    } else {
+        ""
+    };
+    TaskSyncRefusal::IncrementalBasisUnavailable
+        .invalid(format!("this rebuild retained held task files outside its exact write proof; commit the rebuilt folder, then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge envelope"))
+        .into()
+}
+
 /// A folder this host has no head for holds nothing, or exactly the planning
 /// this export writes. Anything else is another host's planning, which only
 /// an import or an explicit rebuild may replace.
@@ -1798,10 +1927,12 @@ fn require_unoccupied(data: &DataWorktree, tree: &TaskTree, memories: bool) -> R
     if same {
         return Ok(());
     }
+    let recovery = task_sync::data_worktree::saved_basis_import_command(memories);
+    let memory_flag = if memories { " --include-memories" } else { "" };
     Err(TaskSyncRefusal::DestinationOccupied
-        .invalid(
-            "the data folder already holds shared planning this host has not imported: import it first (`engram task-sync import --basis OWN_EXPORT/project.json`, or `--empty-basis` for an empty store), or replace it with `engram task-sync export --rebuild`",
-        )
+        .invalid(format!(
+            "the data folder already holds shared planning this host has not imported: import it first (`{recovery}`, or `--empty-basis` for an empty store), or replace it with `engram task-sync export DIRECTORY --rebuild{memory_flag}`"
+        ))
         .into())
 }
 
@@ -1845,9 +1976,11 @@ fn export_base(
             let written = bytes.as_deref().map(|bytes| fingerprint(bytes.as_bytes()));
             let current = fingerprint_path(&folder, relative)?;
             if current != written {
-                return Err(changed_folder(
-                    "the folder no longer holds the last export's files: restore them, or run `engram task-sync import` to account for a discarded export",
-                ));
+                let recovery =
+                    task_sync::data_worktree::saved_basis_import_command(include_memories);
+                return Err(changed_folder(&format!(
+                    "the folder no longer holds the last export's files: restore them, or preserve the current folder and run `{recovery}`"
+                )));
             }
         }
         if dirty.iter().any(|changed| {
@@ -1898,9 +2031,17 @@ fn export_base(
             Ok(None)
         }
         FolderDisk::Unbound if recovering => Err(rebuild_combined_export()),
-        FolderDisk::Unbound => Err(changed_folder(
-            "the last import or export has no committed comparison basis: commit the shared folder and import with `--rebuild --basis BASIS/project.json`, or export with `--rebuild`",
-        )),
+        FolderDisk::Unbound => {
+            let recovery = task_sync::data_worktree::saved_basis_import_command(include_memories);
+            let memory_flag = if include_memories {
+                " --include-memories"
+            } else {
+                ""
+            };
+            Err(changed_folder(&format!(
+                "the last import or export has no committed comparison basis: commit the shared folder and run `{recovery}` with your saved envelope, or run `engram task-sync export DIRECTORY --rebuild{memory_flag}`"
+            )))
+        }
         _ => Err(moved()),
     }
 }

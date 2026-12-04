@@ -24,15 +24,15 @@ engram --home HOME --project-file PROJECT/.engram-project task-sync export PROJE
 engram --home HOME --project-file PROJECT/.engram-project task-sync export PROJECT/.engram-data/.engram --include-notes --origin-machine host-A
 engram --home HOME --project-file PROJECT/.engram-project task-sync import PROJECT/.engram-data/.engram --json
 engram --home HOME --project-file PROJECT/.engram-project task-sync import PROJECT/.engram-data/.engram --empty-basis
-engram --home HOME --project-file PROJECT/.engram-project task-sync import PROJECT/.engram-data/.engram --basis OWN_EXPORT/project.json
 engram --home HOME --project-file PROJECT/.engram-project task-sync export PROJECT/.engram-data/.engram --rebuild
 engram --home HOME --project-file PROJECT/.engram-project task-sync import PROJECT/.engram-data/.engram --rebuild --basis OWN_EXPORT/project.json
 ```
 
 Each host selects its own main-code marker, store home and dedicated data
-worktree for the same stable project id. The ordinary cycle is: export, commit
-the folder in the data worktree, merge the other host's data branch and commit
-the merge, then import. Both commands are incremental by default: they write or
+worktree for the same stable project id. Export and commit the exact output
+in the data worktree, then run ordinary import or export on that clean commit
+to confirm it. Merge and commit peer changes after confirmation, then import
+them. Both commands are incremental by default: they write or
 read only the tasks that changed since this host's last export or import, so
 their cost follows the change, not the size of the folder. `--rebuild` is the
 explicit complete route; each receipt names its `route`. Export does not
@@ -65,8 +65,9 @@ Private snapshots may be retained under
 
 Each export and import records a folder head per project and note selection:
 the folder it left on disk (its membership root and count), the project-feed
-cut it reflects, the data commit the last import read (the next import's diff
-base), how the folder on disk relates to the data branch, the tasks an import
+cut it reflects, the data commit the last import read, how the folder on disk
+relates to the data branch (the next import diffs from the last applied or
+confirmed own commit), the tasks an import
 held, and the local changes an import passed over. An import records its head
 in its own transaction, with the cut read there, so no change committed after
 it can be mistaken for part of the folder. Recording a head checks that its
@@ -79,8 +80,8 @@ Heads are a rebuildable projection over immutable records.
 folder: every exported task, with every other task file removed. The first
 export writes only into an empty folder, or over exactly the planning it
 writes; a folder already holding other planning refuses as
-`task_sync_destination_occupied`, naming an import first (`--basis` or
-`--empty-basis`) or `--rebuild`. `--rebuild` overwrites the folder with this
+`task_sync_destination_occupied`, naming an import with `--rebuild --basis`
+or `--empty-basis`, or an export with `--rebuild`. `--rebuild` overwrites the folder with this
 host's planning, including any other host's edits merged into it but not yet
 imported; import those first. Ordinary export uses the recorded commit as
 its comparison basis. It checks the planning paths' status once and does not
@@ -94,8 +95,8 @@ bytes the retained write produced, and only `.engram/` at its root.
 On an unborn branch this requires a parentless commit. The proof reads the
 commit's parent list and a single raw Git diff. It records the published
 documents as the keyed comparison basis and keeps local edits made since the
-publication queued. A commit that also includes evidence needs ordinary import
-before the next export. A byte-identical rebuild keeps an already admitted
+publication queued. Commit evidence separately after confirming the export,
+then import that later commit before exporting again. A byte-identical rebuild keeps an already admitted
 basis at HEAD. Without that basis, import must establish it. A different tip
 refuses as
 `task_sync_incremental_basis_unavailable`, naming import first or `export
@@ -103,7 +104,7 @@ refuses as
 compares the completed write against its original Git parent.
 For a rebuild written over an unimported tip, save that rebuild's
 `project.json` before merging. Commit the rebuilt folder and import with
-`--basis OWN_EXPORT/project.json`, where `OWN_EXPORT` holds that saved copy.
+`--rebuild --basis OWN_EXPORT/project.json`, where `OWN_EXPORT` holds that saved copy.
 This complete import re-establishes comparison membership. If the export is
 still unfinished, finish it at its original parent before committing.
 The folder's state is read with every Git filter
@@ -149,7 +150,7 @@ before importing or previewing it. If the export began on an unborn branch
 and the branch now has a commit, preserve the tip and set aside loose files.
 Use the same recovery if an invalid owned journal blocks a rebuild whose
 output already matches HEAD. Import the clean committed folder with
-`--basis OWN_EXPORT/project.json` using your saved pre-merge envelope.
+`--rebuild --basis OWN_EXPORT/project.json` using your saved pre-merge envelope.
 Include `--include-memories` for a combined folder and commit the memories too.
 The journal is cleared when a live import records the comparison basis.
 Pending memory capability staging uses the
@@ -159,92 +160,41 @@ task and memory writers. This also applies when loose per-memory staging
 prevents confirmation. For a task-only export, commit the exported files and
 retry the task-only command.
 
-**Import.** With a head that names an applied commit, import is incremental. It
-requires the folder committed in the data worktree (otherwise
-`task_sync_commit_context_required`) and reads, through Git, only the task
-paths changed between that commit and the worktree's HEAD. That commit must be
-an ancestor of HEAD: a force-moved branch refuses as
-`task_sync_source_history_diverged`, and a shallow clone that cannot prove it as
-`task_sync_source_history_unavailable`, which names `git fetch --unshallow`;
-both name `--rebuild`. The tasks the last import held are read again at the
-incoming commit. So are the tasks this host's incremental exports wrote since
-that import and a commit published: another host may have returned one to
-exactly its bytes at that commit, or removed one this host added, which the
-diff cannot show, and each one no longer as this host wrote it is taken like a
-changed task, while one still as this host wrote it joins the import baseline
-as shared. Like any removal, another host's removal of a published task
-applies only to a task without execution here: a task this host created
-always has a run, so its removal is refused by name (`execution_history`), and
-the task joins the baseline with this host's document and stays held instead
-of published again, so each later import decides its removal as a member's.
-A published task whose incoming change the import holds or refuses, such as
-another host's edit of a task claimed here, joins the baseline the same way,
-so a later removal of it is a member's too. An applied removal of such a task
-stays retired, so no later export publishes it again. An export is only
-written onto a commit whose task files are this host's own state, and the
-import checks it: from the inventory that export recorded for that commit, the
-commits since must reach the incoming commit's root, or it refuses and names
-the complete import. A task whose last export was discarded before a commit is
-then read at that commit and at the incoming one. The same bytes carry nothing new: the task joins the
-baseline as shared, and the discarded edit stays owed to the next export.
-Anything else there, a removal or another host's return to older bytes
-included, meets that owed edit as divergent planning, and the refusal names
-that commit and how to set the other host's changes aside with it: nothing is
-overwritten, and no rebuild is needed. Before anything is admitted, the import
-baseline takes every task this host published since that import as this host
-wrote it, so another host's changes are judged against this host's last
-published folder as a whole graph: an edit of such a task, or a new task
-linked to one, never meets a mixture of those documents with older ones. A
-task the last import held keeps the baseline it was held at, and a published
-document whose link names a task neither holds yet joins after admission,
-beside the change that brings that task in. An
-export whose last files were
-discarded names the import as the way on. A removal of a task this host never
-published, such as one whose only file was a discarded loose edit, leaves it
-this host's own and owed to the next export. After a complete export, which no commit binds, its tasks are
-not read again: the next import reads the whole folder against this host's head
-and, like every complete import, keeps a local task the folder lacks that the
-baseline does not hold, which the next export publishes again.
-The changed tasks are admitted one by one inside one
-transaction; a local change not yet exported to any task the admission reads
-refuses as divergent planning: export and commit it, merge, then import again.
-Only a change to what governs a task diverges: a task whose governing fields
-are still as this host last agreed them, touched here only by a claim, its
-renewal or release, or a note of this host's own, never refuses. What this
-host last agreed is the version it published since the last import, when a
-commit took that export, and the baseline otherwise; an import moves the
-baseline to the version the incoming commit holds as this host wrote it. So a
-local edit made after an export, a return to older bytes included, still
-refuses. Nor,
-as in a strict delta, does one whose incoming change leaves its governing
-fields as this host holds them and only adds shared notes or activity. A held task's planning
-counts only its governing fields: a note of this host's own on a held task
-never conflicts with the held edit, and stays owed to the export once the hold
-resolves.
-Local changes to other tasks stay owed to the next export, although the head's
-cut moves past them, and so do the files an export wrote that no commit since
-its base holds, as when they were discarded before a commit; Git is asked only
-about the commits that touch those paths. A file a commit holds was published,
-even when another host changed it again later. An export never rewrites a file
-that already holds the same document. A removal of
-a task this host never applied is skipped, and so is one of a task the import
-baseline already holds as removed, such as a retired task whose refused return
-left the folder again: it changes nothing and stays held no longer. A task
-whose id another project in
-the store already holds, or one whose parent, prerequisite or replacement is
-such a task, means the folder carries another project's task: the incremental
-import then refuses as a whole, before anything is written
-(`task_sync_id_collision`), naming each such task with its project. A task the
-last import held is read again at every import, so this lasts until the folder
-no longer carries those tasks. The refusal names both exits: remove them, and
-every task that names them, from the folder and commit; until then, import with
-`engram task-sync import --rebuild --basis OWN_EXPORT/project.json`, whose
-complete import refuses each such task by name, holds the tasks that depend on
-it and applies the rest. `--basis` and `--empty-basis`
-select the complete route, which records a fresh head (`route: "complete"`)
-even once imports are incremental. An incoming commit equal to the recorded
-one, with nothing held and no memories included, reports
+**Import.** Ordinary import uses the last applied commit or this host's
+confirmed export commit as its comparison point. Run ordinary export or
+import on the exact own export commit before merging peers' changes.
+Import requires a clean committed
+folder and issues one raw Git diff to the incoming tip. It checks the changed
+paths and modes, and takes removals from the diff. One shared Git stream
+reads the old and current documents of changed paths, the outstanding held
+candidates, and the selected committed memory histories when requested.
+The writer checks the exact prior Git leaves against the keyed
+SQLite baseline. A separate import that advanced that baseline beyond the
+folder cut requires a named rebuild. With no incoming commit change, held
+tasks or selected memories, the receipt reports
 `route: "unchanged"`.
+
+The Git diff identifies file changes. The indexed feed and keyed SQLite
+baseline compare the incoming planning with the last shared planning and
+the local planning. A divergent local edit refuses before applying
+anything. Preserve both changes, export and confirm your own planning, then
+merge and import again. A pending export must be resolved before import. If
+its files were discarded or changed, preserve the data and explicitly
+rebuild against this host's saved export basis.
+
+An admitted removal retires the task. A removal the host never admitted, or
+one already recorded as retired, leaves the retained planning alone. Tasks
+with live work or local execution history can be held or refused by name.
+Their admitted planning stays in the comparison until the hold resolves.
+Unrelated local changes stay owed to the next export. A file or referenced
+task ID owned by another project refuses the incremental import as a whole
+with `task_sync_id_collision`. Correct the folder in Git and commit it, or
+explicitly rebuild against this host's saved export before continuing.
+
+The incoming tip must descend from the recorded basis. A divergent branch
+refuses as `task_sync_source_history_diverged`. If a shallow clone cannot
+prove ancestry, fetch full history with `git fetch --unshallow` or use the
+named complete import route.
 
 With `--include-memories`, either route imports the memory component after
 the tasks in the same transaction, under the memory publication fence, and an
@@ -260,19 +210,35 @@ key the folder already holds cannot be withheld, so the export refuses as
 anything: decide the held removal, as the import that held it names, then
 export again.
 
-A store that just exported can commit its exact output and run ordinary
-import to record that commit as its comparison basis. A first import
-without that proof, an explicitly selected basis or `--rebuild` uses the
-complete route. It reads the whole folder against a destination basis that
-the caller selects:
+If the retained export does not match the commit, ordinary import refuses.
+At the original parent, restore the exact export, commit it and import before
+fetching or merging. After the branch has advanced without exact confirmation,
+preserve the branch and merge any local edits you want to keep into the committed
+folder first. Then use `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json`
+with the saved envelope, adding `--include-memories` for a combined folder.
+Use the same saved-basis import after an export rebuild that retained held
+tasks outside its exact write. Both ordinary import and ordinary export direct
+you to this recovery. The rebuild applies the planning selected in that folder.
+An older Written record without a retained journal
+checks the task tree and raw history in fixed Git queries. Published versions
+are recognised and discarded edits stay owed to the next export.
 
-- `--basis FILE` names this host's own `project.json` from its export before
+An empty bootstrap or a named rebuild reads the complete folder against
+the destination basis the caller selects.
+
+- `--rebuild --basis FILE` names this host's own `project.json` from its export before
   the Git merge, for example as written by
   `git show PINNED_DATA_COMMIT:.engram/project.json`, retained privately before
-  editing the data folder. This command observes Git only to validate the data
-  worktree; it does not resolve the basis from `ORIG_HEAD` or any other ref.
-- `--empty-basis` imports into a destination that holds no shared planning yet.
+  editing the data folder. FILE supplies the destination basis. For a clean
+  committed folder, Git supplies the incoming task documents and selected
+  memory histories.
+- `--empty-basis` bootstraps an empty project without a prior baseline.
   The import checks inside its write transaction that the destination is empty.
+  Bootstrap from a clean commit to establish the comparison for ordinary import.
+  A bootstrap from loose files reports `enrol-unbound` and names the saved-basis
+  rebuild procedure. Preserve the incoming planning first, then use
+  `export --rebuild` to save this host's own envelope. Commit the planning you
+  want to keep and import it with `--rebuild --basis` and that envelope.
 
 Selecting both is a usage error; selecting neither on the complete route
 refuses and names both. The folder's own embedded basis is never used for this
@@ -301,13 +267,19 @@ per-task view of the latest baseline, so reading one task's baseline never
 replays the history. That view also carries an order-independent content
 fingerprint of the whole membership, which each record updates for exactly
 the tasks it changes; projection repair rebuilds both from the records in
-feed order. An exact repeat of the same import, by the same actor and session against the
-same basis, replays its first receipt and records nothing more. `--dry-run`
+feed order. An exact repeat of an applied saved-basis rebuild, by the same
+actor and session against the same basis, replays its first task receipt while
+that rebuild is still the recorded folder head for the same input. A later
+folder head or Git tip makes the repeat a fresh comparison against the saved
+basis. A receipt without the committed input and predecessor also requires a
+fresh comparison.
+After a successful committed `--empty-basis` bootstrap, retry with ordinary
+import to see the current outcome. `--dry-run`
 performs the whole import under the same identity, with every check, replay
 and refusal, then rolls it back explicitly: no task, baseline, receipt or feed
 entry remains, and a later real import checks everything again. Its receipt
-reports `dry_run: true`; a dry run of an already committed import replays
-that import's receipt, as the real repeat would.
+reports `dry_run: true`. An exact dry run of an already applied saved-basis
+rebuild replays that task receipt as a real repeat would.
 
 The CLI exits `0` only when no incoming task is held or refused. If any task
 is unapplied, both import and `--dry-run` exit `3`, distinct from a whole-import
@@ -1251,12 +1223,12 @@ replacement.
 | `task_sync_destination_unknown_entry` | The candidate directory holds an entry the format does not define. |
 | `task_sync_destination_missing_tasks` | A plain candidate directory, as read by preparation and setup materialization, has no `tasks` directory. A folder import accepts a folder without one. |
 | `task_sync_import_conflict` | A complete-folder import changes project-level fields or has a graph or batch conflict that cannot be attributed to individual tasks; the whole import is refused with exit 1. Strict delta admission also uses this code to refuse the whole candidate when any task is inadmissible. Attributable complete-folder conflicts instead leave independent changes applied and report every changed task in the receipt's `tasks` list, with `applied`, `held` or `refused` and a reason and detail for unapplied tasks; there is no 20-task receipt limit. A partial real import or dry run exits 3. [Per-task admission](#edits-on-an-enrolled-destination) supports title, outcome, acceptance and its bindings, priority, labels, assignment, prerequisite and blocker edits, additions referencing native endpoints, and reported completions under the rules above. A changed note selection refuses earlier, as `task_sync_divergent_planning` or `task_sync_invalid_graph`. |
-| `task_sync_incremental_basis_unavailable` | An incremental exchange's recorded project-feed cut no longer continues the store's feed: the cut is ahead of the feed head, or its anchor names a different object. The check reads the anchor's entry alone, never the interval since the cut. A first capture, from position zero, also refuses while the project holds tasks that no project-feed entry names, as a loaded graph's tasks are. Commit-delta intake also uses this code when Git completes its lookup but the selected commit is unavailable. The changed tasks cannot be named exactly; a full scan happens only on an explicit rebuild. |
+| `task_sync_incremental_basis_unavailable` | An incremental exchange's recorded basis cannot be continued: the project-feed cut is ahead of the feed head or its anchor names a different object; a first capture from position zero sees tasks not named by the project feed; a selected Git commit is unavailable; `--empty-basis` is given for a populated project or one with a recorded folder head; `--basis` is given without `--rebuild`; an own export commit is unconfirmed, discarded, or altered; another writer advanced the keyed baseline past the recorded folder cut; or a changed task's prior Git leaf disagrees with the keyed baseline. The changed tasks cannot be named safely from the recorded basis; import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope (or restore the exact export commit before retrying). |
 | `task_sync_feed_projection_gap` | The changed-task index does not cover every project-feed position of the interval a change capture asked for, so it cannot name every changed task. `engram doctor` names the missing rows; `engram doctor --repair-projections` rebuilds them from the feed. The capture never answers with fewer changes or a full scan. |
-| `task_sync_commit_context_required` | An incremental folder import found the data folder's task files or envelope uncommitted; it reads the commit, not loose files. Commit the merged folder, or import the complete folder with `--rebuild`. |
-| `task_sync_source_history_diverged` | The commit the last import read is not an ancestor of the incoming one, as after a force-moved data branch. Import the complete folder with `--rebuild`. |
-| `task_sync_source_history_unavailable` | A shallow clone cannot prove the incoming commit descends from the commit the last import read; nothing is fetched. Fetch the full history (`git fetch --unshallow`), or import the complete folder with `--rebuild`. |
-| `task_sync_inventory_root_mismatch` | The membership root a verified Git delta derives differs from the one the exchange declared or recorded. Import the complete folder with `--rebuild`. |
+| `task_sync_commit_context_required` | An incremental folder import found the data folder's task files or envelope uncommitted; it reads the commit, not loose files. Commit the merged folder, or import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope. |
+| `task_sync_source_history_diverged` | The last applied or confirmed own commit is not an ancestor of the incoming one, as after a force-moved data branch. Import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope. |
+| `task_sync_source_history_unavailable` | A shallow clone cannot prove the incoming commit descends from the last applied or confirmed own commit; nothing is fetched. Fetch the full history (`git fetch --unshallow`), or import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope. |
+| `task_sync_inventory_root_mismatch` | The membership root a verified Git delta derives differs from the one the exchange declared or recorded. Import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope. |
 | `task_sync_git_query_failed` | A local Git read could not complete, including repository/process failures or the query deadline. Correct that failure and retry; this does not request a rebuild. A response over its bound instead uses the file or tree limit code, and a blob refusal names the document path. |
 | `task_sync_baseline_head_moved` | An exchange baseline names a previous baseline that is no longer the project's latest one: another exchange was recorded after the one it was planned against. Each baseline continues exactly one predecessor, so the later exchange is refused and nothing is written; plan it again against the current baseline. |
 | `task_sync_folder_busy` | Another `task-sync export` or `import` holds the data worktree's folder. Nothing is written; run this one again when that one finishes. |

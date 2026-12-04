@@ -54,13 +54,12 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
     for home in [&a, &b] {
         initialize(home, &marker, project);
     }
-    let empty = root.join("empty");
-    export(&a, &marker, &empty);
     work(&a, &marker, &["add", "Held task"]);
     work(&a, &marker, &["add", "Independent task"]);
-    let original = root.join("original");
-    export(&a, &marker, &original);
-    let initial = tree(&original);
+    let live = data_worktree::folder(&marker);
+    let published = sync_output(&a, &marker, "export", &live, &["--json"]);
+    assert!(published.status.success(), "{published:?}");
+    let initial = tree(&live);
     let held = initial
         .tasks
         .iter()
@@ -78,8 +77,10 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
     let common_commit = commit_data(&marker, "Publish original tasks");
     let caller_base = root.join("last-applied-commit");
     fs::write(&caller_base, &common_commit).unwrap();
-    import(&b, &marker, &original, &empty);
-    import(&a, &marker, &original, &original);
+    let confirmed = sync_output(&a, &marker, "import", &live, &["--json"]);
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let enrolled = sync_output(&b, &marker, "import", &live, &["--empty-basis"]);
+    assert!(enrolled.status.success(), "{enrolled:?}");
     work(&a, &marker, &["claim", &held_ref]);
     work(
         &b,
@@ -96,31 +97,22 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
             "Independent edit from B",
         ],
     );
-    let incoming = root.join("incoming");
-    export(&b, &marker, &incoming);
+    let exported = sync_output(&b, &marker, "export", &live, &["--json"]);
+    assert!(exported.status.success(), "{exported:?}");
     let incoming_commit = commit_data(&marker, "Publish both edits from B");
+    let confirmed = sync_output(&b, &marker, "import", &live, &["--json"]);
+    assert!(confirmed.status.success(), "{confirmed:?}");
     let database = project_database_path(&a, &ProjectId(project.into()));
     let before = feed_rows(&database, false);
-    let dry = snapshot_output(
-        &a,
-        &marker,
-        "import",
-        &incoming,
-        &["--basis", &basis(&original), "--dry-run", "--json"],
-    );
-    assert_eq!(dry.status.code(), Some(3));
+    let dry = sync_output(&a, &marker, "import", &live, &["--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(3), "{dry:?}");
     let preview: Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(preview["dry_run"], true);
     assert_eq!(feed_rows(&database, false), before);
-    let output = snapshot_output(
-        &a,
-        &marker,
-        "import",
-        &incoming,
-        &["--basis", &basis(&original), "--json"],
-    );
-    assert_eq!(output.status.code(), Some(3));
+    let output = sync_output(&a, &marker, "import", &live, &["--json"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     let partial: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(partial["route"], "incremental");
     assert_eq!(partial["tasks"], preview["tasks"]);
     assert_eq!(partial["dry_run"], false);
     let tasks = partial["tasks"].as_array().unwrap();
@@ -155,7 +147,6 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
         "Independent edit from B"
     );
     drop(store);
-    let live = data_worktree::folder(&marker);
     let pending_file = live.join(format!("tasks/{}.json", held.0));
     let pending_bytes = fs::read(&pending_file).unwrap();
     // An ordinary export leaves the held task's incoming bytes in place.
@@ -178,7 +169,6 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
             "New local outcome after the partial import",
         ],
     );
-    // Preserve the incoming commit before preparing a fresh local basis.
     work(
         &a,
         &marker,
@@ -190,65 +180,40 @@ fn task_sync_cli_partial_import_stops_base_advancement_and_preserves_held_remote
             "Yield to the incoming edit",
         ],
     );
-    let fresh_basis = root.join("fresh-basis");
-    export(&a, &marker, &fresh_basis);
-    let data = marker.parent().unwrap().join(".engram-data");
+    // Export the independent local edit without replacing the held bytes.
+    let exported = sync_output(&a, &marker, "export", &live, &["--json"]);
+    assert!(exported.status.success(), "{exported:?}");
+    let receipt: Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(receipt["written"], 1);
+    assert_eq!(fs::read(&pending_file).unwrap(), pending_bytes);
+    let resolved_commit = commit_data(&marker, "Publish newer independent outcome");
     data_worktree::git(
-        &data,
+        live.parent().unwrap(),
         &[
-            "restore",
-            "--source",
+            "merge-base",
+            "--is-ancestor",
             &incoming_commit,
-            "--staged",
-            "--worktree",
-            "--",
-            ".engram",
+            &resolved_commit,
         ],
     );
-    assert_eq!(fs::read(&pending_file).unwrap(), pending_bytes);
-    // The agent re-merges the retained commit against the fresh local export.
-    // B did not change this outcome from the common commit, so A's newer
-    // outcome survives alongside B's title and the pending held-task edit.
-    let independent_file = live.join("tasks").join(format!("{}.json", independent.0));
-    let mut resolved: Value =
-        serde_json::from_slice(&fs::read(&independent_file).unwrap()).unwrap();
-    assert_eq!(
-        resolved["outcome"],
-        initial
-            .tasks
-            .iter()
-            .find(|task| task.id == independent)
-            .unwrap()
-            .outcome
-    );
-    let local = tree(&fresh_basis);
-    resolved["outcome"] = Value::String(
-        local
-            .tasks
-            .iter()
-            .find(|task| task.id == independent)
-            .unwrap()
-            .outcome
-            .clone(),
-    );
-    fs::write(
-        &independent_file,
-        serde_json::to_vec_pretty(&resolved).unwrap(),
-    )
-    .unwrap();
-    let resolved_commit = commit_data(&marker, "Merge pending edits with newer local planning");
-    // The partial import recorded a folder head, so the retry is incremental
-    // from it and takes no basis.
+
+    // The retry confirms A's exact commit and applies the held edit.
     let retried = sync_output(&a, &marker, "import", &live, &["--json"]);
-    assert!(
-        retried.status.success(),
-        "{}",
-        String::from_utf8_lossy(&retried.stderr)
+    assert!(retried.status.success(), "{retried:?}");
+    let receipt: Value = serde_json::from_slice(&retried.stdout).unwrap();
+    assert_eq!(receipt["route"], "incremental");
+    assert_eq!(
+        SqliteStore::open(&database)
+            .unwrap()
+            .get_work_item(held)
+            .unwrap()
+            .title,
+        "Held edit from B"
     );
     fs::write(&caller_base, &resolved_commit).unwrap();
-    let returned = root.join("returned");
-    export(&a, &marker, &returned);
-    import(&b, &marker, &returned, &incoming);
+    assert_eq!(fs::read(&pending_file).unwrap(), pending_bytes);
+    let returned = sync_output(&b, &marker, "import", &live, &["--json"]);
+    assert!(returned.status.success(), "{returned:?}");
     let store = SqliteStore::open(project_database_path(&b, &ProjectId(project.into()))).unwrap();
     assert_eq!(store.get_work_item(held).unwrap().title, "Held edit from B");
     let independent = store.get_work_item(independent).unwrap();
@@ -275,7 +240,7 @@ fn task_sync_cli_any_host_execution_and_three_host_chain_preserve_outcomes_and_c
 
     let empty = root.join("empty");
     export(&a, &marker, &empty);
-    for home in [&a, &b, &c] {
+    for home in [&b, &c] {
         exchange_snapshot(home, &marker, "import", &empty, &["--empty-basis"]);
     }
     work(

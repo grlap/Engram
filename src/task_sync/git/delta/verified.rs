@@ -3,15 +3,24 @@
 //!
 //! The base commit's root was verified when it was recorded, so the incoming
 //! root follows from the changed paths alone: remove each changed path's old
-//! member, add its new one. Unchanged blobs are never opened.
+//! member, add its new one. The body stream also carries held task documents
+//! and any selected memory histories needed by this import.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BatchRefusal, Reader, evidence_path, memory_path, nul_records, parse_changes, policy_path,
-    query_error, task_path,
+    BatchRefusal, MAX_DELTA_BYTES, Reader, decode_folder_basis, evidence_path, memory_path,
+    nul_records, parse_changes, policy_path, query_error, task_path,
+};
+use crate::task_sync::{
+    git::snapshot::memories::{MAX_TOTAL_BYTES, MemoryFiles},
+    memories::KeyHistory,
 };
 use crate::{
     ProjectId, WorkId,
@@ -145,8 +154,9 @@ pub fn read_verified_task_delta(
     deadline: Duration,
 ) -> Result<VerifiedTaskDelta> {
     read(
-        repository, project, base, base_root, incoming, deadline, true,
+        repository, project, base, base_root, incoming, deadline, true, None,
     )
+    .map(|read| read.delta)
 }
 
 /// The same rooted read between two exact commits whose ancestry is not part
@@ -164,10 +174,123 @@ pub fn read_rooted_task_diff(
     deadline: Duration,
 ) -> Result<VerifiedTaskDelta> {
     read(
-        repository, project, base, base_root, incoming, deadline, false,
+        repository, project, base, base_root, incoming, deadline, false, None,
+    )
+    .map(|read| read.delta)
+}
+
+type HeldTasks = BTreeMap<WorkId, Option<TaskDocument>>;
+
+pub(crate) struct FolderTaskDelta {
+    /// The rooted comparison over the exact selected Git blobs.
+    pub(crate) delta: VerifiedTaskDelta,
+    pub(crate) held: HeldTasks,
+    /// Explicitly resolved tasks omitted from the basis-to-tip diff, read in
+    /// the same stream from the incoming tree.
+    pub(crate) resolved_incoming: HeldTasks,
+    /// Compared parent documents for explicit `--task-resolution` operands,
+    /// read in the same stream from the resolved commit's sole parent tree.
+    pub(crate) resolved_parent: HeldTasks,
+    /// Exact old Git leaves that must agree with the keyed SQLite baseline.
+    /// Held tasks already have separate admission and can differ there.
+    pub(crate) prior_members: BTreeMap<WorkId, [u8; 32]>,
+    pub(crate) added: u64,
+    pub(crate) removed: u64,
+    pub(crate) memories: BTreeMap<String, KeyHistory>,
+    pub(crate) memory_bytes: u64,
+    pub(crate) metadata_bytes: u64,
+}
+
+pub(crate) struct FolderTaskSelection<'a> {
+    pub(crate) held: Option<&'a BTreeSet<WorkId>>,
+    /// Optional `(expected_parent_commit, resolved_task_ids)` for explicit
+    /// `--task-resolution` operands verified in the shared stream.
+    pub(crate) resolutions: Option<(&'a str, &'a BTreeSet<WorkId>)>,
+    /// The profile chosen by the caller, even if it supplied the histories.
+    pub(crate) include_memories: bool,
+    pub(crate) read_memories: bool,
+}
+
+/// The ordinary import also retries held candidates from the selected tip.
+/// Their bodies share the changed paths' stream. The writer checks the
+/// exact prior Git leaves against its keyed admission baseline.
+pub(crate) fn read_folder_task_delta(
+    repository: &Path,
+    project: &ProjectId,
+    base: &str,
+    base_root: InventoryRoot,
+    incoming: &str,
+    selection: FolderTaskSelection<'_>,
+    deadline: Duration,
+) -> Result<FolderTaskDelta> {
+    read(
+        repository,
+        project,
+        base,
+        base_root,
+        incoming,
+        deadline,
+        true,
+        Some(selection),
     )
 }
 
+/// Verify that a resolved commit has `expected_parent` as its sole parent.
+pub(crate) fn require_sole_parent<'a>(
+    commit: &'a super::super::CommitObject,
+    expected_parent: &str,
+) -> Result<&'a str> {
+    let [parent] = commit.parents.as_slice() else {
+        return Err(TaskSyncRefusal::CommitContextRequired
+            .invalid(
+                "the resolved task commit must have exactly one parent, the compared incoming commit",
+            )
+            .into());
+    };
+    anyhow::ensure!(
+        parent == expected_parent,
+        "task resolution must name each task once and use the resolved commit's sole parent as the compared input"
+    );
+    Ok(parent.as_str())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SELECTION_GROUP_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_DELTA_BYTES) };
+}
+
+fn selection_group_limit() -> usize {
+    #[cfg(test)]
+    {
+        SELECTION_GROUP_LIMIT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_DELTA_BYTES
+    }
+}
+
+fn check_selection_limit(
+    total: &mut usize,
+    add: usize,
+    limit: usize,
+    label: &str,
+    recovery: &str,
+) -> Result<()> {
+    *total = total.saturating_add(add);
+    anyhow::ensure!(
+        *total <= limit,
+        TaskSyncRefusal::DestinationTreeLimit.invalid(format!(
+            "the {label} exceed the Git delta byte bound; run `{recovery}` with your saved envelope"
+        ))
+    );
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "exact Git delta inputs and the held candidates for folder import"
+)]
 fn read(
     repository: &Path,
     project: &ProjectId,
@@ -176,41 +299,59 @@ fn read(
     incoming: &str,
     deadline: Duration,
     ancestry: bool,
-) -> Result<VerifiedTaskDelta> {
+    selection: Option<FolderTaskSelection<'_>>,
+) -> Result<FolderTaskDelta> {
     let _warning = crate::operation_time::Warning::start("Git verified task delta read");
     let reader = Reader::bounded(repository, project, deadline)?;
-    let base_object = reader.commit_object(base, "recorded source")?;
-    let incoming_object = reader.commit_object(incoming, "incoming")?;
+    let recovery = task_sync::data_worktree::saved_basis_import_command(
+        selection
+            .as_ref()
+            .is_some_and(|selection| selection.include_memories),
+    );
+    let base_object =
+        reader.commit_object_with_recovery(base, "recorded source", Some(recovery))?;
+    let incoming_object =
+        reader.commit_object_with_recovery(incoming, "incoming", Some(recovery))?;
+    let resolved_parent_selection = match selection
+        .as_ref()
+        .and_then(|selection| selection.resolutions)
+    {
+        Some((expected_parent, ids)) => {
+            require_sole_parent(&incoming_object, expected_parent)?;
+            let parent_tree = reader.commit_tree(expected_parent, "compared incoming")?;
+            Some((parent_tree, ids))
+        }
+        None => None,
+    };
     if ancestry {
-        require_ancestor(&reader, base, incoming)?;
+        require_ancestor(&reader, base, incoming, recovery)?;
     }
-    // The memory component, when the commits carry it, is no task path:
-    // the import that includes memories reads it separately.
-    let (old, _, _) = reader.metadata_with_size(&base_object.tree, project)?;
-    let (new, _, _) = reader.metadata_with_size(&incoming_object.tree, project)?;
-    if old.profile.include_notes != new.profile.include_notes {
-        return Err(TaskSyncRefusal::DivergentPlanning
-            .invalid(
-                "task commit delta note selection differs from its prior basis; import the complete folder with `--rebuild`",
-            )
-            .into());
-    }
-    let raw = reader.listing(&[
-        "diff-tree",
-        "-r",
-        "-t",
-        "--raw",
-        "-z",
-        "--no-commit-id",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-abbrev",
-        base,
-        incoming,
-        "--",
-        ".engram",
-    ])?;
+    let folder_held = selection.as_ref().and_then(|selection| selection.held);
+    let count_metadata_bytes = selection.is_some();
+    let read_memories = selection.is_some_and(|selection| selection.read_memories);
+    let base_envelope = reader.folder_envelope(&base_object.tree)?;
+    let (incoming_envelope, memory_root, metadata_bytes) =
+        reader.folder_metadata(&incoming_object.tree, read_memories, count_metadata_bytes)?;
+    let raw = if base == incoming {
+        Vec::new()
+    } else {
+        reader.listing(&[
+            "diff-tree",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--no-commit-id",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-abbrev",
+            base,
+            incoming,
+            "--",
+            ".engram",
+        ])?
+    };
     let mut tasks = Vec::new();
     let mut policies = Vec::new();
     for change in parse_changes(&raw)? {
@@ -226,18 +367,51 @@ fn read(
         }
         tasks.push((task_path(&change.path)?, change));
     }
-    // A policy file the commit changed keeps the per-file limit the complete
-    // reader applies; the batched read refuses one above it by name.
-    let policy_blobs = policies
-        .iter()
-        .filter(|change| change.status != "D")
-        .map(|change| (change.new_oid.as_str(), change.path.as_str()))
-        .collect::<Vec<_>>();
-    if !policy_blobs.is_empty() {
-        reader.blobs(&policy_blobs)?;
+    let mut held = folder_held
+        .into_iter()
+        .flatten()
+        .map(|&id| (id, None))
+        .collect::<HeldTasks>();
+    let retry_held = !held.is_empty();
+    let mut resolved_incoming = resolved_parent_selection
+        .as_ref()
+        .map(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>())
+        .unwrap_or_default();
+    for (id, _) in &tasks {
+        held.remove(id);
+        resolved_incoming.remove(id);
     }
-    // Every old and new blob through one batched read, in diff order.
-    let mut wanted = Vec::new();
+    for id in held.keys() {
+        resolved_incoming.remove(id);
+    }
+    let mut retry_ids = held.keys().copied().collect::<BTreeSet<_>>();
+    retry_ids.extend(resolved_incoming.keys().copied());
+    let retry_entries = if retry_held || resolved_parent_selection.is_some() {
+        list_selected(&reader, &incoming_object.tree, &retry_ids, &held)?
+    } else {
+        Vec::new()
+    };
+    let resolved_parent_entries = match resolved_parent_selection.as_ref() {
+        Some((parent_tree, ids)) => list_selected(&reader, parent_tree, ids, &BTreeMap::new())?,
+        None => Vec::new(),
+    };
+    let mut resolved_parent = resolved_parent_selection
+        .as_ref()
+        .map(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>())
+        .unwrap_or_default();
+    // Validate changed policy files under the same bound as the other
+    // selected objects, without a second launch.
+    let mut wanted = vec![
+        (base_envelope.oid.as_str(), ".engram/project.json"),
+        (incoming_envelope.oid.as_str(), ".engram/project.json"),
+    ];
+    wanted.extend(
+        policies
+            .iter()
+            .filter(|change| change.status != "D")
+            .map(|change| (change.new_oid.as_str(), change.path.as_str())),
+    );
+    let task_start = wanted.len();
     for (_, change) in &tasks {
         if change.status != "A" {
             wanted.push((change.old_oid.as_str(), change.path.as_str()));
@@ -246,19 +420,94 @@ fn read(
             wanted.push((change.new_oid.as_str(), change.path.as_str()));
         }
     }
-    let mut blobs = reader.blobs(&wanted)?.into_iter();
+    wanted.extend(
+        retry_entries
+            .iter()
+            .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str())),
+    );
+    wanted.extend(
+        resolved_parent_entries
+            .iter()
+            .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str())),
+    );
+    let memory_start = wanted.len();
+    let memory_files = memory_root
+        .as_ref()
+        .map(|root| MemoryFiles::list(&reader, root))
+        .transpose()?
+        .unwrap_or_default();
+    wanted.extend(memory_files.wanted());
+    // The changed old/new files keep their existing delta byte limit.
+    // Outstanding held candidates and explicit resolution operands share the
+    // stream, each under its separate folder bound.
+    let group_limit = selection_group_limit();
+    let metadata_limit = task_start * usize::try_from(task_sync::directory::MAX_FILE_BYTES)?;
+    let retry_limit = if retry_entries.is_empty() {
+        0
+    } else {
+        group_limit
+    };
+    let resolved_parent_limit = if resolved_parent_entries.is_empty() {
+        0
+    } else {
+        group_limit
+    };
+    let has_memory_bodies = wanted.len() > memory_start;
+    let memory_limit = if has_memory_bodies {
+        MAX_TOTAL_BYTES
+    } else {
+        0
+    };
+    let stderr_policy = if has_memory_bodies {
+        super::super::QueryStderrPolicy::RequireEmpty
+    } else {
+        super::super::QueryStderrPolicy::ErrorOnly
+    };
+    let mut bodies = reader.blobs_with_limit_and_stderr(
+        &wanted,
+        metadata_limit + group_limit + retry_limit + resolved_parent_limit + memory_limit,
+        recovery,
+        stderr_policy,
+    )?;
+    let old = decode_folder_basis(&bodies[0], project)?;
+    let new = decode_folder_basis(&bodies[1], project)?;
+    anyhow::ensure!(
+        memory_root.is_none() || new.memory_capable,
+        "memory Git tree requires its advertised project capability"
+    );
+    let (memories, memory_bytes) = memory_files.decode(bodies.split_off(memory_start), project)?;
+    if old.profile.include_notes != new.profile.include_notes {
+        return Err(TaskSyncRefusal::DivergentPlanning
+            .invalid(format!(
+                "task commit delta note selection differs from its prior basis; run `{recovery}` with your saved envelope"
+            ))
+            .into());
+    }
+    let mut bytes_before = 0_u64;
+    let mut changed_bytes = 0_usize;
+    let mut blobs = bodies.into_iter().skip(task_start);
     let mut next = |id| -> Result<(TaskDocument, u64)> {
         let bytes = blobs
             .next()
             .ok_or_else(|| anyhow::anyhow!("batched blob read returned too few objects"))?;
+        check_selection_limit(
+            &mut changed_bytes,
+            bytes.len(),
+            group_limit,
+            "changed task files",
+            recovery,
+        )?;
         Ok((document(&bytes, id)?, u64::try_from(bytes.len())?))
     };
-    let mut bytes_before = 0_u64;
     let mut bytes_after = 0_u64;
     let mut changed = BTreeMap::new();
+    let mut prior_members = BTreeMap::new();
+    let mut added = 0;
+    let mut removed = 0;
     let mut root = base_root;
     for (id, change) in tasks {
         let before = if change.status == "A" {
+            added += 1;
             None
         } else {
             let (document, size) = next(id)?;
@@ -266,6 +515,7 @@ fn read(
             Some(document)
         };
         let after = if change.status == "D" {
+            removed += 1;
             None
         } else {
             let (document, size) = next(id)?;
@@ -273,12 +523,49 @@ fn read(
             Some(document)
         };
         if let Some(before) = &before {
-            root = root.excluding(before)?;
+            let leaf = task_sync::inventory::leaf(before)?;
+            if folder_held.is_some_and(|held| !held.contains(&id)) {
+                prior_members.insert(id, leaf);
+            }
+            root = root.sub(&leaf);
         }
         if let Some(after) = &after {
             root = root.including(after)?;
         }
         changed.insert(id, ChangedTask { before, after });
+    }
+    let mut retry_bytes = 0_usize;
+    for (id, _) in retry_entries {
+        let bytes = blobs
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("batched blob read returned too few objects"))?;
+        check_selection_limit(
+            &mut retry_bytes,
+            bytes.len(),
+            group_limit,
+            "held or resolved task files",
+            recovery,
+        )?;
+        let doc = document(&bytes, id)?;
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = held.entry(id) {
+            entry.insert(Some(doc));
+        } else {
+            resolved_incoming.insert(id, Some(doc));
+        }
+    }
+    let mut resolved_parent_bytes = 0_usize;
+    for (id, _) in resolved_parent_entries {
+        let bytes = blobs
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("batched blob read returned too few objects"))?;
+        check_selection_limit(
+            &mut resolved_parent_bytes,
+            bytes.len(),
+            group_limit,
+            "compared parent task files",
+            recovery,
+        )?;
+        resolved_parent.insert(id, Some(document(&bytes, id)?));
     }
     let project_document = task_sync::ProjectDocument {
         format: task_sync::FORMAT.into(),
@@ -287,21 +574,72 @@ fn read(
     };
     task_sync::validate_selected_documents(
         &project_document,
-        changed.values().filter_map(|task| task.after.as_ref()),
+        changed
+            .values()
+            .filter_map(|task| task.after.as_ref())
+            .chain(held.values().flatten())
+            .chain(resolved_incoming.values().flatten()),
     )
     .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-    Ok(VerifiedTaskDelta {
-        base_commit: base.into(),
-        incoming_commit: incoming.into(),
-        base_object,
-        incoming_object,
-        base: old,
-        incoming: new,
-        changed,
-        root,
-        bytes_before,
-        bytes_after,
+    Ok(FolderTaskDelta {
+        delta: VerifiedTaskDelta {
+            base_commit: base.into(),
+            incoming_commit: incoming.into(),
+            base_object,
+            incoming_object,
+            base: old,
+            incoming: new,
+            changed,
+            root,
+            bytes_before,
+            bytes_after,
+        },
+        held,
+        resolved_incoming,
+        resolved_parent,
+        prior_members,
+        added,
+        removed,
+        memories,
+        memory_bytes: u64::try_from(memory_bytes)?,
+        metadata_bytes,
     })
+}
+
+fn list_selected(
+    reader: &Reader<'_>,
+    tree: &str,
+    ids: &BTreeSet<WorkId>,
+    held: &HeldTasks,
+) -> Result<Vec<(WorkId, super::Entry)>> {
+    let names = ids
+        .iter()
+        .map(|id| (format!(".engram/tasks/{}.json", id.0), *id))
+        .collect::<BTreeMap<_, _>>();
+    let entries = super::parse_entries(&reader.listing(&[
+        "ls-tree",
+        "-r",
+        "-t",
+        "-z",
+        tree,
+        "--",
+        ".engram/tasks",
+    ])?)?;
+    let mut selected = Vec::new();
+    for entry in entries {
+        if let Some(&id) = names.get(&entry.name) {
+            if entry.mode != "100644" || entry.kind != "blob" {
+                let message = if held.contains_key(&id) {
+                    "held task path must name an ordinary blob"
+                } else {
+                    "task snapshot requires ordinary task blobs"
+                };
+                return Err(TaskSyncRefusal::DestinationNotFile.invalid(message).into());
+            }
+            selected.push((id, entry));
+        }
+    }
+    Ok(selected)
 }
 
 impl VerifiedTaskDelta {
@@ -403,7 +741,7 @@ fn path_batches(paths: &[String]) -> Vec<&[String]> {
     batches
 }
 
-fn require_ancestor(reader: &Reader<'_>, base: &str, incoming: &str) -> Result<()> {
+fn require_ancestor(reader: &Reader<'_>, base: &str, incoming: &str, recovery: &str) -> Result<()> {
     if base == incoming {
         return Ok(());
     }
@@ -425,13 +763,13 @@ fn require_ancestor(reader: &Reader<'_>, base: &str, incoming: &str) -> Result<(
             {
                 return Err(TaskSyncRefusal::SourceHistoryUnavailable
                     .invalid(format!(
-                        "a shallow repository cannot prove {incoming} descends from the recorded source commit {base}; no object is fetched. Fetch the full history (`git fetch --unshallow`), or import the complete folder with `--rebuild`"
+                        "a shallow repository cannot prove {incoming} descends from the recorded source commit {base}; no object is fetched. Fetch the full history (`git fetch --unshallow`), or run `{recovery}` with your saved envelope"
                     ))
                     .into());
             }
             Err(TaskSyncRefusal::SourceHistoryDiverged
                 .invalid(format!(
-                    "the recorded source commit {base} is not an ancestor of {incoming}, as after a force-moved data branch; import the complete folder with `--rebuild`"
+                    "the recorded source commit {base} is not an ancestor of {incoming}, as after a force-moved data branch; run `{recovery}` with your saved envelope"
                 ))
                 .into())
         }
@@ -441,7 +779,7 @@ fn require_ancestor(reader: &Reader<'_>, base: &str, incoming: &str) -> Result<(
 
 /// One task document from its blob bytes, which must name the same task as
 /// its path; the batched read already bounded the bytes.
-fn document(bytes: &[u8], id: WorkId) -> Result<TaskDocument> {
+pub(super) fn document(bytes: &[u8], id: WorkId) -> Result<TaskDocument> {
     let task: TaskDocument =
         task_sync::parse(bytes).map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
     if task.id != id {
@@ -450,4 +788,43 @@ fn document(bytes: &[u8], id: WorkId) -> Result<TaskDocument> {
             .into());
     }
     Ok(task)
+}
+
+#[cfg(test)]
+pub(in crate::task_sync::git::delta) fn with_selection_group_limit<T>(
+    limit: usize,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Guard(usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SELECTION_GROUP_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = SELECTION_GROUP_LIMIT.with(|cell| cell.replace(limit));
+    let _guard = Guard(previous);
+    run()
+}
+
+#[cfg(test)]
+mod selection_limit_tests {
+    use super::*;
+
+    #[test]
+    fn selection_limit_enforces_independent_group_bound() {
+        let mut total = 0;
+        check_selection_limit(&mut total, 64, 100, "compared parent task files", "rebuild")
+            .unwrap();
+        assert_eq!(total, 64);
+        let error =
+            check_selection_limit(&mut total, 37, 100, "compared parent task files", "rebuild")
+                .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: TaskSyncRefusal::DestinationTreeLimit,
+                ..
+            })
+        ));
+    }
 }

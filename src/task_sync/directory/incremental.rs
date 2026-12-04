@@ -430,7 +430,7 @@ fn moved(reason: &str) -> anyhow::Error {
 fn import_interrupted_root(combined: bool) -> anyhow::Error {
     let memories = if combined { " --include-memories" } else { "" };
     moved(&format!(
-        "the interrupted export began on an unborn data branch; preserve the current tip and set aside any loose files, then import the clean committed folder with `engram task-sync import --basis OWN_EXPORT/project.json{memories}` using your saved pre-merge envelope"
+        "the interrupted export began on an unborn data branch; preserve the current tip and set aside any loose files, then import the clean committed folder with `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` using your saved pre-merge envelope"
     ))
 }
 

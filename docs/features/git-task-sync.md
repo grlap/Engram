@@ -29,13 +29,15 @@ The ordinary CLI folder route is confined to the selected project's
 observe the dedicated worktree, orphan branch and data-only paths; they refuse
 an arbitrary candidate directory or the code checkout's `.engram/`. Their
 `--branch` defaults to `engram-data`. Folder imports accept the data folder's
-ordinary policy files, and export leaves them alone. The ordinary cycle is
-export, commit, merge, commit, import. Both commands are incremental by
+ordinary policy files, and export leaves them alone. Commit the exact export,
+confirm it with ordinary import or export, then merge and commit peer changes
+and import them. Both commands are incremental by
 default: export writes only the tasks the project feed changed since this
 host's recorded folder head, and import reads, through a verified Git diff,
-only the task paths changed since the last commit it read, re-reading the
-tasks an earlier import held and those this host exported since, so their cost
-follows the change. `--rebuild` is the explicit complete route; see
+only the task paths changed since the last applied or confirmed own commit,
+re-reading only the tasks an earlier import held (confirmed own exports advance
+the comparison commit directly; journal-free legacy Written heads keep their
+bounded recovery route), so their cost follows the change. `--rebuild` is the explicit complete route; see
 [task planning text](task-planning-text.md#git-folder-exchange) for the head,
 the refusals and their remedies. The low-level
 filesystem-neutral directory port remains available for private candidates,

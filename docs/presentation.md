@@ -261,10 +261,10 @@ SQLite database on the developer's machine, behind a CLI and an MCP server.
 
 > Honesty here is what makes slide 6 credible.
 >
-> Folder export and import are incremental after a store's first exchange,
-> whose import requires `--empty-basis` or this host's own pre-merge
-> `project.json` through `--basis FILE`; `--rebuild` repeats that complete
-> route. Local planning changed since this host's last export refuses an import
+> A first publisher can confirm its exact committed export with ordinary import.
+> An empty receiver uses `--empty-basis`, and a named rebuild uses this host's
+> saved pre-merge `project.json` through `--rebuild --basis FILE`. Both read
+> the complete folder. Local planning changed since this host's last export refuses an import
 > that reads it. On an enrolled store, admitted additions, scalar
 > edits and removals apply together. Scalar edits require imported Open tasks
 > with no run and only admitted run-free project revision, prerequisite and

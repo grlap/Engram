@@ -78,6 +78,56 @@ fn a_verified_delta_reads_old_and_new_changed_blobs_only_and_derives_the_incomin
 }
 
 #[test]
+fn ordinary_delta_counts_committed_metadata_bytes_with_a_crlf_checkout() {
+    let fixture = Fixture::new(1);
+    let folder = fixture.root.join(".engram");
+    fs::write(folder.join(".gitignore"), "# first line\n# second line\n").unwrap();
+    fs::write(
+        folder.join(".gitattributes"),
+        "project.json text eol=crlf\n.gitignore text eol=crlf\n.gitattributes text eol=crlf\n",
+    )
+    .unwrap();
+    let base = fixture.commit();
+    let mut changed = fixture.tree.tasks[0].clone();
+    changed.title = "Peer edit".into();
+    fixture.write(&changed);
+    let incoming = fixture.commit();
+
+    let mut committed_bytes = 0;
+    for path in [
+        ".engram/project.json",
+        ".engram/.gitignore",
+        ".engram/.gitattributes",
+    ] {
+        let raw = fixture.git(&["show", &format!("{incoming}:{path}")]);
+        let checkout = fixture.root.join(path);
+        fs::remove_file(&checkout).unwrap();
+        fixture.git(&["checkout", "--", path]);
+        let raw_size = u64::try_from(raw.len()).unwrap();
+        assert!(fs::metadata(checkout).unwrap().len() > raw_size, "{path}");
+        committed_bytes += raw_size;
+    }
+    assert_eq!(fixture.git(&["status", "--porcelain"]), [] as [u8; 0]);
+    let actual = crate::task_sync::git::read_folder_task_delta(
+        &fixture.root,
+        &fixture.tree.project.project_id,
+        &base,
+        root(&fixture.tree.tasks),
+        &incoming,
+        crate::task_sync::git::FolderTaskSelection {
+            held: None,
+            resolutions: None,
+            include_memories: false,
+            read_memories: false,
+        },
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(actual.metadata_bytes, committed_bytes);
+    assert_eq!(actual.delta.changed[&changed.id].after, Some(changed));
+}
+
+#[test]
 fn a_delta_whose_path_listing_outgrows_a_general_query_is_read_whole() {
     let fixture = Fixture::new(0);
     let base = fixture.commit();
@@ -166,6 +216,68 @@ fn a_shallow_clone_cannot_prove_descent_and_names_the_unshallow_remedy() {
     // Both commits are branch tips of a depth-one clone: present, but with
     // the history between them cut, so descent cannot be proved there.
     fixture.git(&["branch", "earlier", &first]);
+    let shallow = shallow_clone(&fixture);
+    let error = read_verified_task_delta(
+        &shallow,
+        &fixture.tree.project.project_id,
+        &first,
+        root(&fixture.tree.tasks),
+        &second,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap_err();
+    assert_eq!(
+        code(&error),
+        "task_sync_source_history_unavailable",
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("--unshallow"), "{error:#}");
+    // The complete history proves the same pair.
+    verified(&fixture, &first, root(&fixture.tree.tasks), &second).unwrap();
+}
+
+#[test]
+fn a_missing_recorded_commit_names_the_saved_basis_recovery_for_the_selected_profile() {
+    use crate::task_sync::git::{FolderTaskSelection, read_folder_task_delta};
+
+    let fixture = Fixture::new(2);
+    let first = fixture.commit();
+    let mut edited = fixture.tree.tasks[0].clone();
+    edited.title = "Changed beyond the shallow boundary".into();
+    fixture.write(&edited);
+    let second = fixture.commit();
+    let shallow = shallow_clone(&fixture);
+
+    for include_memories in [false, true] {
+        let result = read_folder_task_delta(
+            &shallow,
+            &fixture.tree.project.project_id,
+            &first,
+            root(&fixture.tree.tasks),
+            &second,
+            FolderTaskSelection {
+                held: None,
+                resolutions: None,
+                include_memories,
+                read_memories: include_memories,
+            },
+            std::time::Duration::from_secs(60),
+        );
+        let error = result.err().expect("the recorded commit is missing");
+        assert_eq!(code(&error), "task_sync_incremental_basis_unavailable");
+        let message = format!("{error:#}");
+        assert!(message.contains(&first), "{message}");
+        assert!(
+            message.contains(
+                "`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json"
+            ),
+            "{message}"
+        );
+        assert_eq!(message.contains("--include-memories"), include_memories);
+    }
+}
+
+fn shallow_clone(fixture: &Fixture) -> std::path::PathBuf {
     let home = fixture.root.parent().unwrap();
     let shallow = home.join("shallow-clone");
     // A plain Git process: the hardened command forbids every transport, and
@@ -196,23 +308,7 @@ fn a_shallow_clone_cannot_prove_descent_and_names_the_unshallow_remedy() {
         "{}",
         String::from_utf8_lossy(&clone.stderr)
     );
-    let error = read_verified_task_delta(
-        &shallow,
-        &fixture.tree.project.project_id,
-        &first,
-        root(&fixture.tree.tasks),
-        &second,
-        std::time::Duration::from_secs(60),
-    )
-    .unwrap_err();
-    assert_eq!(
-        code(&error),
-        "task_sync_source_history_unavailable",
-        "{error:#}"
-    );
-    assert!(format!("{error:#}").contains("--unshallow"), "{error:#}");
-    // The complete history proves the same pair.
-    verified(&fixture, &first, root(&fixture.tree.tasks), &second).unwrap();
+    shallow
 }
 
 #[test]
@@ -297,4 +393,127 @@ fn a_force_moved_branch_refuses_even_when_its_contents_match() {
         .unwrap()
         .require_root(root(&tasks))
         .unwrap();
+}
+
+#[test]
+fn combined_delta_refuses_oversized_memory_blob_before_reading_its_body() {
+    let fixture = Fixture::new(2);
+    let base_root = root(&fixture.tree.tasks);
+    let base = fixture.commit();
+    let limit = usize::try_from(crate::task_sync::directory::MAX_FILE_BYTES).unwrap();
+    let memory_dir = fixture.root.join(".engram/memories/oversized");
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::write(memory_dir.join("head.json"), "x".repeat(limit + 1)).unwrap();
+    let incoming = fixture.commit();
+
+    let _ = reads();
+    let error = crate::task_sync::git::read_folder_task_delta(
+        &fixture.root,
+        &fixture.tree.project.project_id,
+        &base,
+        base_root,
+        &incoming,
+        crate::task_sync::git::FolderTaskSelection {
+            held: None,
+            resolutions: None,
+            include_memories: true,
+            read_memories: true,
+        },
+        Duration::from_secs(60),
+    )
+    .err()
+    .expect("oversized memory blob must refuse");
+    assert!(
+        format!("{error:#}").contains("exceeds the per-file limit"),
+        "{error:#}"
+    );
+    // Refused during the recursive tree listing before cat-file opens any body.
+    assert_eq!(reads(), Vec::<String>::new());
+}
+
+#[test]
+fn folder_delta_enforces_independent_group_bounds_without_cross_group_borrowing() {
+    let fixture = Fixture::new(3);
+    let base_root = root(&fixture.tree.tasks);
+    let base = fixture.commit();
+    // Adding a single task produces only one changed body (after), which fits
+    // within `group_limit`. Two held tasks exceed the held group's own bound
+    // even though the aggregate stream budget sums multiple groups.
+    let mut added = fixture.tree.tasks[0].clone();
+    added.id = WorkId(uuid::Uuid::new_v4());
+    added.title = "Added task".into();
+    fixture.write(&added);
+    let added_commit = fixture.commit();
+
+    let one_doc_bytes = crate::task_sync::pretty(&fixture.tree.tasks[1])
+        .unwrap()
+        .len();
+    let group_limit = one_doc_bytes + 64;
+    let held_two = BTreeSet::from([fixture.tree.tasks[1].id, fixture.tree.tasks[2].id]);
+    let held_error = super::super::verified::with_selection_group_limit(group_limit, || {
+        crate::task_sync::git::read_folder_task_delta(
+            &fixture.root,
+            &fixture.tree.project.project_id,
+            &base,
+            base_root,
+            &added_commit,
+            crate::task_sync::git::FolderTaskSelection {
+                held: Some(&held_two),
+                resolutions: None,
+                include_memories: false,
+                read_memories: false,
+            },
+            Duration::from_secs(60),
+        )
+    })
+    .err()
+    .expect("held group bound must refuse cross-group budget borrowing");
+    assert_eq!(
+        code(&held_error),
+        "task_sync_destination_tree_limit",
+        "{held_error:#}"
+    );
+    assert!(
+        format!("{held_error:#}").contains("held or resolved task files"),
+        "{held_error:#}"
+    );
+
+    // Mirror case on a fresh base-only fixture: modifying one task produces
+    // exactly two changed bodies (before + after), exceeding the changed
+    // group's own bound while the single held task leaves unused headroom.
+    let edited_fixture = Fixture::new(3);
+    let edited_base_root = root(&edited_fixture.tree.tasks);
+    let edited_base = edited_fixture.commit();
+    let mut edited = edited_fixture.tree.tasks[0].clone();
+    edited.title = "Edited task".into();
+    edited_fixture.write(&edited);
+    let edited_commit = edited_fixture.commit();
+    let held_one = BTreeSet::from([edited_fixture.tree.tasks[1].id]);
+    let changed_error = super::super::verified::with_selection_group_limit(group_limit, || {
+        crate::task_sync::git::read_folder_task_delta(
+            &edited_fixture.root,
+            &edited_fixture.tree.project.project_id,
+            &edited_base,
+            edited_base_root,
+            &edited_commit,
+            crate::task_sync::git::FolderTaskSelection {
+                held: Some(&held_one),
+                resolutions: None,
+                include_memories: false,
+                read_memories: false,
+            },
+            Duration::from_secs(60),
+        )
+    })
+    .err()
+    .expect("changed group bound must refuse cross-group budget borrowing");
+    assert_eq!(
+        code(&changed_error),
+        "task_sync_destination_tree_limit",
+        "{changed_error:#}"
+    );
+    assert!(
+        format!("{changed_error:#}").contains("changed task files"),
+        "{changed_error:#}"
+    );
 }

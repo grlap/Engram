@@ -137,7 +137,9 @@ impl Fixture {
             data_worktree::clear(&self.marker);
         }
         let mut extra = extra.to_vec();
-        extra.push("--rebuild");
+        if !extra.contains(&"--empty-basis") {
+            extra.push("--rebuild");
+        }
         self.raw_command_with(
             home,
             operation,
@@ -276,7 +278,10 @@ fn task_sync_import_refusals_carry_stable_codes_with_unchanged_text() {
     let native = fixture.store("native");
     fixture.add(&native, "native task");
     let refused = refusal(&fixture.exchange_snapshot(&native, "import", &candidate, true));
-    assert_eq!(refused["error"]["code"], "task_sync_divergent_planning");
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
 
     let target = fixture.store("target");
     let mut folder = directory::read_folder(&candidate).unwrap();
@@ -348,9 +353,11 @@ fn task_sync_import_refusals_carry_stable_codes_with_unchanged_text() {
     );
 
     // Nothing above was imported, so the candidate still lands, and its
-    // exact repeat replays the same receipt under --json too.
+    // exact repeat replays the same receipt against the retained basis.
+    let empty = fixture.store("empty-basis-source");
+    let empty_basis = fixture.own_basis(&empty, "empty-basis");
     let receipts = [0, 1].map(|_| {
-        let output = fixture.exchange_snapshot(&target, "import", &candidate, true);
+        let output = fixture.import_with_basis(&target, &candidate, &empty_basis, true);
         assert!(output.status.success(), "{}", stderr(&output));
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     });
@@ -373,13 +380,10 @@ fn task_sync_import_refusals_carry_stable_codes_with_unchanged_text() {
             refused["error"]
         );
     }
-    // The already committed intent still replays its first receipt.
-    let output = fixture.exchange_snapshot(&target, "import", &candidate, true);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        receipts[0]
-    );
+    // A later folder head ends exact-repeat replay, so repeating the earlier
+    // saved-basis import performs a fresh comparison and refuses the local edit.
+    let refused = refusal(&fixture.import_with_basis(&target, &candidate, &empty_basis, true));
+    assert_eq!(refused["error"]["code"], "task_sync_divergent_planning");
 
     // A refusal outside the task-sync families keeps its generic code, and
     // still carries no work-item remedy.
@@ -493,7 +497,10 @@ fn task_sync_resolved_folder_edits_import_and_omitted_members_are_cancelled() {
     // The destination's selected basis still binds: the source holds
     // planning, so the empty basis does not match it.
     let refused = refusal(&fixture.exchange_snapshot(&source, "import", &resolved, true));
-    assert_eq!(refused["error"]["code"], "task_sync_divergent_planning");
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
 
     // A resolved folder that lost a task file reads as a deletion, which an
     // enrolled destination materializes without creating a local run.

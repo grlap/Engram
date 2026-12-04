@@ -20,10 +20,16 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::Digest;
 
 mod verified;
+mod written;
+
 pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
-pub(crate) use verified::{GitTaskConflict, read_unmerged_task_text};
+pub(crate) use verified::{
+    FolderTaskSelection, GitTaskConflict, read_folder_task_delta, read_unmerged_task_text,
+    require_sole_parent,
+};
+pub(crate) use written::read_legacy_writes;
 
 const BOUND: Duration = crate::operation_time::MINIMUM;
 pub(super) const MAX_DELTA_BYTES: usize = 128 * 1024 * 1024;
@@ -582,8 +588,8 @@ impl<'a> Reader<'a> {
             .filter(|left| !left.is_zero())
     }
 
-    /// A path listing that grows with the change count, such as a commit
-    /// diff, bounded for every task the folder limits allow on both sides.
+    /// A path listing that can grow with the size of the folder, bounded
+    /// for every task the folder limits allow on both sides of a diff.
     fn listing(&self, args: &[&str]) -> Result<Vec<u8>> {
         let remaining = self
             .remaining_budget()
@@ -614,6 +620,15 @@ impl<'a> Reader<'a> {
         commit: &str,
         selection: &str,
     ) -> Result<super::CommitObject> {
+        self.commit_object_with_recovery(commit, selection, None)
+    }
+
+    pub(super) fn commit_object_with_recovery(
+        &self,
+        commit: &str,
+        selection: &str,
+        recovery: Option<&str>,
+    ) -> Result<super::CommitObject> {
         task_sync::ledger::oid(commit)
             .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
         let expression = format!("{commit}^{{commit}}");
@@ -632,7 +647,7 @@ impl<'a> Reader<'a> {
                     Some(super::QueryFailure::Nonzero { code: Some(1), .. })
                 ) =>
             {
-                return Err(missing_commit(selection).into());
+                return Err(missing_commit(commit, selection, recovery).into());
             }
             Err(error) => return Err(query_error(&args, &error, None)),
         };
@@ -652,9 +667,22 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn entries(&self, tree: &str, names: &[&str]) -> Result<Vec<Entry>> {
-        let mut args = vec!["ls-tree", "-z", tree, "--"];
+        self.tree_entries(tree, names, false)
+    }
+
+    fn tree_entries(&self, tree: &str, names: &[&str], with_sizes: bool) -> Result<Vec<Entry>> {
+        let mut args = vec!["ls-tree", "-z"];
+        if with_sizes {
+            args.push("--long");
+        }
+        args.extend([tree, "--"]);
         args.extend_from_slice(names);
-        parse_entries(&self.query(&args)?)
+        let bytes = if names.is_empty() {
+            self.listing(&args)?
+        } else {
+            self.query(&args)?
+        };
+        parse_entries(&bytes)
     }
 
     pub(super) fn metadata_with_size(
@@ -662,6 +690,25 @@ impl<'a> Reader<'a> {
         tree: &str,
         expected: &ProjectId,
     ) -> Result<(FolderBasis, usize, bool)> {
+        let entry = self.folder_envelope(tree)?;
+        let bytes = self.blob(&entry.oid, ".engram/project.json")?;
+        let basis = decode_folder_basis(&bytes, expected)?;
+        let memory_profile = basis.memory_capable;
+        Ok((basis, bytes.len(), memory_profile))
+    }
+
+    /// Locate the envelope and optional tasks tree without reading any file.
+    pub(super) fn folder_envelope(&self, tree: &str) -> Result<Entry> {
+        self.folder_metadata(tree, false, false)
+            .map(|(envelope, _, _)| envelope)
+    }
+
+    fn folder_metadata(
+        &self,
+        tree: &str,
+        include_memories: bool,
+        count_metadata_bytes: bool,
+    ) -> Result<(Entry, Option<Entry>, u64)> {
         let root = self.entries(tree, &[".engram"])?;
         let root = root
             .first()
@@ -675,16 +722,24 @@ impl<'a> Reader<'a> {
                 TaskSyncRefusal::InvalidGraph
                     .invalid("task commit basis requires an ordinary .engram tree")
             })?;
-        let entries = self.entries(&root.oid, &["project.json", "tasks"])?;
+        let mut names = vec!["project.json", "tasks"];
+        if include_memories {
+            names.push("memories");
+        }
+        if count_metadata_bytes {
+            names.extend([".gitignore", ".gitattributes"]);
+        }
+        let mut entries = self.tree_entries(&root.oid, &names, count_metadata_bytes)?;
         let project = entries
             .iter()
-            .find(|entry| {
+            .position(|entry| {
                 entry.name == "project.json" && entry.mode == "100644" && entry.kind == "blob"
             })
             .ok_or_else(|| {
                 TaskSyncRefusal::DestinationNotFile
                     .invalid("task commit basis requires an ordinary project.json blob")
             })?;
+        let project = entries.swap_remove(project);
         if entries
             .iter()
             .any(|entry| entry.name == "tasks" && (entry.mode != "040000" || entry.kind != "tree"))
@@ -693,18 +748,36 @@ impl<'a> Reader<'a> {
                 .invalid("task commit tasks entry must be a tree")
                 .into());
         }
-        let bytes = self.blob(&project.oid, ".engram/project.json")?;
-        let basis = directory::folder_basis_from_bytes(&bytes)?;
-        if basis.project_id != *expected {
-            return Err(TaskSyncRefusal::OriginMismatch
-                .invalid("task commit project differs from selected project")
-                .into());
+        let mut metadata_bytes = 0;
+        if count_metadata_bytes {
+            let policies = entries
+                .iter()
+                .filter(|entry| matches!(entry.name.as_str(), ".gitignore" | ".gitattributes"));
+            for entry in std::iter::once(&project).chain(policies) {
+                if entry.mode != "100644" || entry.kind != "blob" {
+                    return Err(TaskSyncRefusal::DestinationNotFile
+                        .invalid(format!(
+                            "committed folder file .engram/{} must be an ordinary blob",
+                            entry.name
+                        ))
+                        .into());
+                }
+                let size = entry
+                    .size
+                    .context("committed folder metadata blob is missing its size")?;
+                if size > directory::MAX_FILE_BYTES {
+                    return Err(TaskSyncRefusal::DestinationFileLimit
+                        .invalid(format!(
+                            "committed folder file .engram/{} exceeds the per-file limit",
+                            entry.name
+                        ))
+                        .into());
+                }
+                metadata_bytes += size;
+            }
         }
-        let memory_profile = serde_json::from_slice::<serde_json::Value>(&bytes)?
-            .get("memory_profile")
-            .and_then(serde_json::Value::as_str)
-            == Some(crate::task_sync::memories::FORMAT);
-        Ok((basis, bytes.len(), memory_profile))
+        let memories = entries.into_iter().find(|entry| entry.name == "memories");
+        Ok((project, memories, metadata_bytes))
     }
 
     fn blob(&self, oid: &str, path: &str) -> Result<Vec<u8>> {
@@ -715,39 +788,67 @@ impl<'a> Reader<'a> {
             .map_err(|error| query_error(&args, &error, Some(path)))
     }
 
-    /// Task blobs through one Git process per batch, never one per blob, so a
-    /// large delta stays within its deadline. Each blob keeps the per-file
-    /// limit and all of them together the delta byte bound.
+    /// All requested task blobs through one Git process, under the per-file
+    /// and aggregate task-delta bounds.
     pub(super) fn blobs(&self, wanted: &[(&str, &str)]) -> Result<Vec<Vec<u8>>> {
+        self.blobs_with_limit(
+            wanted,
+            MAX_DELTA_BYTES,
+            task_sync::data_worktree::saved_basis_import_command(false),
+        )
+    }
+
+    pub(super) fn blobs_with_limit(
+        &self,
+        wanted: &[(&str, &str)],
+        limit: usize,
+        recovery: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.blobs_with_limit_and_stderr(
+            wanted,
+            limit,
+            recovery,
+            super::QueryStderrPolicy::ErrorOnly,
+        )
+    }
+
+    pub(super) fn blobs_with_limit_and_stderr(
+        &self,
+        wanted: &[(&str, &str)],
+        limit: usize,
+        recovery: &str,
+        stderr_policy: super::QueryStderrPolicy,
+    ) -> Result<Vec<Vec<u8>>> {
         self.batch(
             wanted,
             directory::MAX_FILE_BYTES,
-            MAX_DELTA_BYTES,
-            super::QueryStderrPolicy::ErrorOnly,
+            limit,
+            stderr_policy,
             &|refusal| match refusal {
                 BatchRefusal::Output => TaskSyncRefusal::DestinationTreeLimit
                     .invalid(format!(
-                        "the changed folder files of this commit delta, old and new together, exceed its byte bound of {MAX_DELTA_BYTES} bytes; import the complete folder with `--rebuild`"
+                        "the selected folder files exceed their byte bound of {limit} bytes, or one of them exceeds the per-file limit of {} bytes; run `{recovery}` with your saved envelope",
+                        directory::MAX_FILE_BYTES
                     ))
                     .into(),
                 BatchRefusal::Missing(path) => TaskSyncRefusal::GitQueryFailed
                     .invalid(format!(
-                        "the object of folder file {path} is not in the local repository: fetch the data branch completely, or import the complete folder with `--rebuild`"
+                        "the object of folder file {path} is not in the local repository: fetch the data branch completely, or run `{recovery}` with your saved envelope"
                     ))
                     .into(),
                 BatchRefusal::File(path) => TaskSyncRefusal::DestinationFileLimit
                     .invalid(format!("folder file {path} exceeds the per-file limit"))
                     .into(),
                 BatchRefusal::Total => TaskSyncRefusal::DestinationTreeLimit
-                    .invalid(
-                        "the changed folder files of this commit delta, old and new together, exceed its byte bound; import the complete folder with `--rebuild`",
-                    )
+                    .invalid(format!(
+                        "the changed folder files of this commit delta, old and new together, exceed its byte bound; run `{recovery}` with your saved envelope",
+                    ))
                     .into(),
             },
         )
     }
 
-    /// Memory files through one Git process per batch, never one per file,
+    /// Memory files through one size check and one body stream,
     /// each within `per_file` bytes and all of them within `total`. Every size
     /// is checked before any body is read, so an oversized file is refused
     /// without Git streaming it, as the single-file read it replaces bounded
@@ -775,9 +876,7 @@ impl<'a> Reader<'a> {
         self.batch(wanted, per_file, total, policy, refuse)
     }
 
-    /// The size of every blob through one `cat-file --batch-check` process
-    /// per chunk, refused as `refuse` names when a blob is missing, one
-    /// exceeds `per_file` bytes or all of them together exceed `total_limit`.
+    /// Total raw size from one `cat-file --batch-check` process.
     fn check_sizes(
         &self,
         wanted: &[(&str, &str)],
@@ -785,53 +884,48 @@ impl<'a> Reader<'a> {
         total_limit: usize,
         stderr_policy: super::QueryStderrPolicy,
         refuse: &dyn Fn(BatchRefusal<'_>) -> anyhow::Error,
-    ) -> Result<()> {
-        let mut total = 0_usize;
-        for chunk in wanted.chunks(BATCH) {
-            let mut input = Vec::with_capacity(chunk.len() * 65);
-            for &(oid, _) in chunk {
-                task_sync::ledger::oid(oid)
-                    .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-                input.extend_from_slice(oid.as_bytes());
-                input.push(b'\n');
-            }
-            let args = ["cat-file", "--batch-check"];
-            let remaining = self.batch_time(&args)?;
-            let output = super::query::batch_blobs_observed(
-                self.repository,
-                &input,
-                remaining,
-                u64::try_from(chunk.len() * 128)?,
-                stderr_policy,
-                true,
-            )
-            .map_err(|error| query_error(&args, &error, None))?;
-            let mut rest = output.as_slice();
-            for &(oid, path) in chunk {
-                let end = rest
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .ok_or_else(|| malformed_batch(path))?;
-                let size = blob_size(&rest[..end], oid, path, refuse)?;
-                if size as u64 > per_file {
-                    return Err(refuse(BatchRefusal::File(path)));
-                }
-                total = total.saturating_add(size);
-                if total > total_limit {
-                    return Err(refuse(BatchRefusal::Total));
-                }
-                rest = &rest[end + 1..];
-            }
-            if !rest.is_empty() {
-                return Err(TaskSyncRefusal::GitQueryFailed
-                    .invalid("local Git cat-file returned more batch records than asked")
-                    .into());
-            }
+    ) -> Result<usize> {
+        if wanted.is_empty() {
+            return Ok(0);
         }
-        Ok(())
+        let mut total = 0_usize;
+        let input = blob_input(wanted)?;
+        let args = ["cat-file", "--batch-check"];
+        let remaining = self.batch_time(&args)?;
+        let output = super::query::batch_blobs_observed(
+            self.repository,
+            &input,
+            remaining,
+            u64::try_from(wanted.len() * 128)?,
+            stderr_policy,
+            true,
+        )
+        .map_err(|error| query_error(&args, &error, None))?;
+        let mut rest = output.as_slice();
+        for &(oid, path) in wanted {
+            let end = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(|| malformed_batch(path))?;
+            let size = blob_size(&rest[..end], oid, path, refuse)?;
+            if size as u64 > per_file {
+                return Err(refuse(BatchRefusal::File(path)));
+            }
+            total = total.saturating_add(size);
+            if total > total_limit {
+                return Err(refuse(BatchRefusal::Total));
+            }
+            rest = &rest[end + 1..];
+        }
+        if !rest.is_empty() {
+            return Err(TaskSyncRefusal::GitQueryFailed
+                .invalid("local Git cat-file returned more batch records than asked")
+                .into());
+        }
+        Ok(total)
     }
 
-    /// Blobs through one `cat-file --batch` process per chunk, refused as
+    /// Blobs through one `cat-file --batch` process, refused as
     /// `refuse` names when a blob is missing, one exceeds `per_file` bytes or
     /// all of them together exceed `total_limit`.
     fn batch(
@@ -842,80 +936,68 @@ impl<'a> Reader<'a> {
         stderr_policy: super::QueryStderrPolicy,
         refuse: &dyn Fn(BatchRefusal<'_>) -> anyhow::Error,
     ) -> Result<Vec<Vec<u8>>> {
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut blobs = Vec::with_capacity(wanted.len());
         let mut total = 0_usize;
-        for chunk in wanted.chunks(BATCH) {
-            let mut input = Vec::with_capacity(chunk.len() * 65);
-            for &(oid, path) in chunk {
-                task_sync::ledger::oid(oid)
-                    .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-                #[cfg(test)]
-                BLOB_READS.with(|reads| reads.borrow_mut().push(path.to_owned()));
-                #[cfg(not(test))]
-                let _ = path;
-                input.extend_from_slice(oid.as_bytes());
-                input.push(b'\n');
+        let input = blob_input(wanted)?;
+        #[cfg(test)]
+        for &(_, path) in wanted {
+            BLOB_READS.with(|reads| reads.borrow_mut().push(path.to_owned()));
+        }
+        let args = ["cat-file", "--batch"];
+        let remaining = self.batch_time(&args)?;
+        // The remaining byte budget and a header per object.
+        let limit = u64::try_from(total_limit + wanted.len() * 128)?;
+        let output = match super::query::batch_blobs_observed(
+            self.repository,
+            &input,
+            remaining,
+            limit,
+            stderr_policy,
+            false,
+        ) {
+            Ok(output) => output,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<super::QueryFailure>(),
+                    Some(super::QueryFailure::OutputLimit)
+                ) =>
+            {
+                // Name an oversized file when the body stream reached its
+                // output limit before its individual headers could be read.
+                self.check_sizes(wanted, per_file, total_limit, stderr_policy, refuse)?;
+                return Err(refuse(BatchRefusal::Output));
             }
-            let args = ["cat-file", "--batch"];
-            let remaining = self.batch_time(&args)?;
-            // The remaining byte budget and a header per object.
-            let limit = u64::try_from(total_limit.saturating_sub(total) + chunk.len() * 128)?;
-            let output = match super::query::batch_blobs_observed(
-                self.repository,
-                &input,
-                remaining,
-                limit,
-                stderr_policy,
-                false,
-            ) {
-                Ok(output) => output,
-                // The batch output outgrew what the remaining bound admits
-                // before its headers could be checked one by one. Read the
-                // sizes alone to name the file over its limit, if one is.
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<super::QueryFailure>(),
-                        Some(super::QueryFailure::OutputLimit)
-                    ) =>
-                {
-                    self.check_sizes(
-                        chunk,
-                        per_file,
-                        total_limit.saturating_sub(total),
-                        stderr_policy,
-                        refuse,
-                    )?;
-                    return Err(refuse(BatchRefusal::Output));
-                }
-                Err(error) => return Err(query_error(&args, &error, None)),
-            };
-            let mut rest = output.as_slice();
-            for &(oid, path) in chunk {
-                let malformed = || malformed_batch(path);
-                let end = rest
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .ok_or_else(malformed)?;
-                let size = blob_size(&rest[..end], oid, path, refuse)?;
-                if size as u64 > per_file {
-                    return Err(refuse(BatchRefusal::File(path)));
-                }
-                total = total.saturating_add(size);
-                if total > total_limit {
-                    return Err(refuse(BatchRefusal::Total));
-                }
-                let body = rest.get(end + 1..end + 1 + size).ok_or_else(malformed)?;
-                if rest.get(end + 1 + size) != Some(&b'\n') {
-                    return Err(malformed().into());
-                }
-                blobs.push(body.to_vec());
-                rest = &rest[end + 2 + size..];
+            Err(error) => return Err(query_error(&args, &error, None)),
+        };
+        let mut rest = output.as_slice();
+        for &(oid, path) in wanted {
+            let malformed = || malformed_batch(path);
+            let end = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(malformed)?;
+            let size = blob_size(&rest[..end], oid, path, refuse)?;
+            if size as u64 > per_file {
+                return Err(refuse(BatchRefusal::File(path)));
             }
-            if !rest.is_empty() {
-                return Err(TaskSyncRefusal::GitQueryFailed
-                    .invalid("local Git cat-file returned more batch records than asked")
-                    .into());
+            total = total.saturating_add(size);
+            if total > total_limit {
+                return Err(refuse(BatchRefusal::Total));
             }
+            let body = rest.get(end + 1..end + 1 + size).ok_or_else(malformed)?;
+            if rest.get(end + 1 + size) != Some(&b'\n') {
+                return Err(malformed().into());
+            }
+            blobs.push(body.to_vec());
+            rest = &rest[end + 2 + size..];
+        }
+        if !rest.is_empty() {
+            return Err(TaskSyncRefusal::GitQueryFailed
+                .invalid("local Git cat-file returned more batch records than asked")
+                .into());
         }
         Ok(blobs)
     }
@@ -934,7 +1016,7 @@ impl<'a> Reader<'a> {
     pub(super) fn recursive_entries(&self, tree: &str) -> Result<Vec<Entry>> {
         task_sync::ledger::oid(tree)
             .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-        parse_entries(&self.listing(&["ls-tree", "-r", "-t", "-z", tree])?)
+        parse_entries(&self.listing(&["ls-tree", "-r", "-t", "-l", "-z", tree])?)
     }
 
     pub(super) fn evidence_blob(&self, oid: &str, limit: usize) -> Result<Vec<u8>> {
@@ -943,6 +1025,23 @@ impl<'a> Reader<'a> {
             .ok_or(super::QueryFailure::Deadline)?;
         super::query::evidence_blob_observed(self.repository, oid, remaining.min(BOUND), limit)
     }
+}
+
+fn blob_input(wanted: &[(&str, &str)]) -> Result<Vec<u8>> {
+    // Each selected oid and LF is smaller than the listing record naming
+    // it, including on the larger memory snapshot route.
+    let mut input = Vec::new();
+    for &(oid, _) in wanted {
+        task_sync::ledger::oid(oid)
+            .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
+        anyhow::ensure!(
+            (input.len() + oid.len() + 1) as u64 <= MAX_LISTING_BYTES,
+            "Git blob request exceeds the folder listing byte limit"
+        );
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
+    }
+    Ok(input)
 }
 
 fn query_error(args: &[&str], error: &anyhow::Error, document: Option<&str>) -> anyhow::Error {
@@ -974,20 +1073,31 @@ fn query_error(args: &[&str], error: &anyhow::Error, document: Option<&str>) -> 
     }
 }
 
-fn missing_commit(selection: &str) -> StoreError {
+fn missing_commit(commit: &str, selection: &str, recovery: Option<&str>) -> StoreError {
+    let remedy = recovery.map_or_else(
+        || "rebuild explicitly".to_owned(),
+        |command| format!("fetch the missing commit, or run `{command}` with your saved envelope"),
+    );
     TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
-        "{selection} source commit basis is missing or is not an exact commit; rebuild explicitly"
+        "{selection} commit {commit} is missing or is not an exact commit; {remedy}"
     ))
 }
-
-/// Object ids per `cat-file` batch process: a full SHA-256 id and its newline
-/// each, well under the input bound.
-const BATCH: usize = 8 * 1024;
 
 fn malformed_batch(path: &str) -> StoreError {
     TaskSyncRefusal::GitQueryFailed.invalid(format!(
         "local Git cat-file returned a malformed batch record for {path}"
     ))
+}
+
+/// Decode the committed folder envelope and check its project identity.
+fn decode_folder_basis(bytes: &[u8], expected: &ProjectId) -> Result<FolderBasis> {
+    let basis = directory::folder_basis_from_bytes(bytes)?;
+    if basis.project_id != *expected {
+        return Err(TaskSyncRefusal::OriginMismatch
+            .invalid("task commit project differs from selected project")
+            .into());
+    }
+    Ok(basis)
 }
 
 /// The size a `cat-file` batch header gives for blob `oid`, or `refuse`'s
@@ -1023,6 +1133,7 @@ pub(super) struct Entry {
     pub(super) kind: String,
     pub(super) oid: String,
     pub(super) name: String,
+    pub(super) size: Option<u64>,
 }
 
 fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
@@ -1030,8 +1141,8 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
     let mut names = BTreeSet::new();
     for record in nul_records(bytes)? {
         let (header, name) = record.split_once('\t').context("invalid Git tree entry")?;
-        let fields = header.split(' ').collect::<Vec<_>>();
-        if fields.len() != 3 {
+        let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
+        if !(3..=4).contains(&fields.len()) {
             return Err(TaskSyncRefusal::InvalidGraph
                 .invalid("invalid Git tree entry")
                 .into());
@@ -1047,6 +1158,11 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
             kind: fields[1].into(),
             oid: fields[2].into(),
             name: name.into(),
+            size: fields
+                .get(3)
+                .filter(|&&value| value != "-")
+                .map(|value| value.parse())
+                .transpose()?,
         });
     }
     Ok(entries)

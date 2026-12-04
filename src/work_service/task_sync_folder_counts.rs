@@ -29,6 +29,8 @@ use crate::{
 const PROJECT: &str = "folder-counts";
 const BRANCH: &str = "engram-data";
 
+mod import;
+
 fn project() -> ProjectId {
     ProjectId(PROJECT.into())
 }
@@ -583,7 +585,9 @@ fn count_bootstrap_confirmation(size: usize) -> BTreeMap<String, usize> {
         ("unchanged", 0, 0)
     );
     assert_eq!((phase.blob_reads, phase.file_reads), (0, 0));
-    assert_eq!(queries.values().sum::<usize>(), 17);
+    // Complete confirmation admits the committed modes and byte sizes with
+    // one metadata listing. It still opens no task documents.
+    assert_eq!(queries.values().sum::<usize>(), 18);
     assert_eq!(queries.get("status"), Some(&2));
     assert_eq!(queries.get("diff-tree"), Some(&1));
     let (_, head) = service
@@ -626,8 +630,22 @@ fn count_inexact_rebuild_import(size: usize) -> BTreeMap<String, usize> {
         host.service
             .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
     });
-    let phase = observed(receipt.unwrap().route, 0, 0);
-    assert_eq!(phase.route, "complete");
+    let refusal = receipt.unwrap_err();
+    assert!(
+        matches!(
+            refusal.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: task_sync::TaskSyncRefusal::IncrementalBasisUnavailable,
+                ..
+            })
+        ),
+        "{refusal:#}"
+    );
+    assert!(
+        refusal.to_string().contains("--rebuild --basis"),
+        "{refusal:#}"
+    );
+    let phase = observed("refused", 0, 0);
     assert_eq!(phase.blob_reads, 0);
     eprintln!("import after inexact rebuild: tasks={size} Git starts={queries:?}");
     queries
@@ -717,6 +735,12 @@ fn measure(size: usize) -> [Phase; 5] {
         .export_task_sync_data_folder(&data(), &profile(), false, None, now())
         .unwrap();
     let export = observed(receipt.route, receipt.written, receipt.removed);
+    commit("Publish the exact five edits and addition");
+    let confirmation = a
+        .service
+        .import_task_sync_data_folder(&data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(confirmation.route, "unchanged");
     // The merge resolution also removes one task.
     let removed = ids[5];
     fs::remove_file(
@@ -725,7 +749,7 @@ fn measure(size: usize) -> [Phase; 5] {
             .join(format!("{}.json", removed.0)),
     )
     .unwrap();
-    commit("Edit five tasks, add one and remove one");
+    commit("Remove one task in the peer resolution");
 
     // B reads only the seven changed paths, then nothing on a repeat.
     reset();
@@ -807,8 +831,8 @@ fn assert_folder_route_counts(small_size: usize, large_size: usize) {
             ("incremental", 6, 0)
         );
         assert_eq!(export.file_reads, 5);
-        // Old and new blobs of five edits, the removal's old blob, the
-        // addition's new one.
+        // Both blobs of five edits, one addition, and one prior blob for
+        // the verified removal. The writer checks the keyed prior leaves.
         assert_eq!(
             (import.route.as_str(), import.blob_reads),
             ("incremental", 12)

@@ -221,6 +221,7 @@ impl SqliteStore {
         &mut self,
         mut head: Option<super::folder_head::FolderHead>,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        include_memories: bool,
         now: chrono::DateTime<chrono::Utc>,
         publish: impl FnOnce(
             Option<(&crate::ObjectId, &super::folder_head::FolderHead)>,
@@ -228,10 +229,20 @@ impl SqliteStore {
     ) -> anyhow::Result<()> {
         let transaction = self.begin_work_mutation()?;
         if let Some(proof) = confirmation {
-            let previous = confirm_folder_export_on(&transaction, proof, now)?;
+            let previous = confirm_folder_export_on(&transaction, proof, include_memories, now)?;
             if let Some(head) = head.as_mut() {
                 head.previous = Some(previous);
             }
+        } else if let Some(next) = &head
+            && next.reason == super::folder_head::FolderHeadReason::Export
+            && let Some((_, previous)) =
+                super::folder_head::head_on(&transaction, &next.project_id, &next.profile)?
+        {
+            super::folder_head::require_current_baseline_cut(
+                &transaction,
+                &previous,
+                include_memories,
+            )?;
         }
         let id = head
             .as_ref()
@@ -252,11 +263,12 @@ impl SqliteStore {
         &mut self,
         proof: &super::folder_head::FolderExportConfirmation,
         dry_run: bool,
+        include_memories: bool,
         now: chrono::DateTime<chrono::Utc>,
         check_tip: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let transaction = self.begin_work_mutation()?;
-        confirm_folder_export_on(&transaction, proof, now)?;
+        confirm_folder_export_on(&transaction, proof, include_memories, now)?;
         check_tip()?;
         if !dry_run {
             transaction.commit()?;
@@ -348,6 +360,7 @@ impl SqliteStore {
 pub(super) fn confirm_folder_export_on(
     transaction: &rusqlite::Transaction<'_>,
     proof: &super::folder_head::FolderExportConfirmation,
+    include_memories: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<crate::ObjectId, StoreError> {
     use super::{baseline, folder_head, producing_origin, reconciliation};
@@ -360,8 +373,15 @@ pub(super) fn confirm_folder_export_on(
             .invalid("another export or import recorded the shared folder first; export again"));
     }
 
+    folder_head::require_current_baseline_cut(transaction, &proof.head, include_memories)?;
     let cut = producing_origin::cut_on(transaction, project)?;
-    require_continuous(transaction, project, &head.cut, cut.position)?;
+    require_continuous(
+        transaction,
+        project,
+        &head.cut,
+        cut.position,
+        include_memories,
+    )?;
     head.unexported
         .extend(super::super::feed_tasks::changed_between(
             transaction,
@@ -697,6 +717,7 @@ pub(super) fn require_continuous(
     project: &ProjectId,
     previous: &ExportCut,
     head: i64,
+    include_memories: bool,
 ) -> Result<(), StoreError> {
     let continuous = previous.position >= 0
         && previous.position <= head
@@ -721,9 +742,11 @@ pub(super) fn require_continuous(
     if continuous {
         Ok(())
     } else {
-        Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(
-            "the folder head's cut is not on this store's project feed; import the complete folder with `engram task-sync import --rebuild --basis OWN_EXPORT/project.json`",
-        ))
+        let recovery =
+            crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
+        Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+            "the folder head's cut is not on this store's project feed; run `{recovery}` with your saved envelope"
+        )))
     }
 }
 

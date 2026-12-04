@@ -457,6 +457,22 @@ impl Host {
         self.git(&["commit", "-m", subject]);
     }
 
+    #[track_caller]
+    fn publish(&self, subject: &str) {
+        let basis = directory::read_folder_basis(&self.folder().join("project.json")).unwrap();
+        let mut flags = Vec::new();
+        if basis.profile.include_notes {
+            flags.push("--include-notes");
+        }
+        if let Some(alias) = basis.profile.origin_machine.as_deref() {
+            flags.extend(["--origin-machine", alias]);
+        }
+        self.commit(subject);
+        let confirmed = self.receipt("export", &flags);
+        assert_eq!(confirmed["route"], "unchanged");
+        assert_eq!(confirmed["written"], 0);
+    }
+
     /// The data branch's current commit.
     fn head(&self) -> String {
         let data = self.data();
@@ -549,13 +565,10 @@ fn noted_exchange(root: &Path) -> (Host, Host, engram::WorkId) {
     let b = Host::new(root, "b");
     a.work(&["add", "Shared"]);
     assert_eq!(a.receipt("export", &NOTES_A)["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
+    a.publish("Publish planning from A");
     let id = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
     b.merge_from(&a);
     b.receipt("import", &["--empty-basis"]);
-    a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
     (a, b, id)
 }
 
@@ -622,7 +635,7 @@ fn task_sync_cli_a_note_on_a_held_task_stays_owed_and_never_conflicts() {
     // B edits the task while A works on it: A's import holds the edit.
     b.work(&["update", &reference, "--title", "Shared, edited on B"]);
     assert_eq!(b.receipt("export", &NOTES_B)["written"], 1);
-    b.commit("Edit on B");
+    b.publish("Edit on B");
     a.work(&["claim", &reference]);
     a.merge_from(&b);
     let held = a.sync("import", &[]);
@@ -686,6 +699,52 @@ fn task_sync_cli_a_note_on_a_held_task_stays_owed_and_never_conflicts() {
 }
 
 #[test]
+fn task_sync_cli_loose_bootstrap_names_the_committed_rebuild_path() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let publisher = Host::new(root, "publisher");
+    let receiver = Host::new(root, "receiver");
+    publisher.work(&["add", "Shared planning"]);
+    publisher.receipt("export", &[]);
+    data_worktree::stage_snapshot(&receiver.marker, &publisher.folder());
+
+    let output = receiver.sync("import", &["--empty-basis"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["route"], "enrol-unbound");
+    assert_eq!(receipt["task_count"], 1);
+    let next = receipt["next"].as_array().unwrap();
+    for command in [
+        "engram task-sync export DIRECTORY --rebuild",
+        "engram task-sync import DIRECTORY --rebuild --basis",
+    ] {
+        assert!(
+            next.iter()
+                .any(|step| step.as_str().unwrap().contains(command))
+        );
+    }
+
+    receiver.commit("Keep incoming planning");
+    assert_eq!(
+        receiver.refusal("import", &[]).0,
+        "task_sync_incremental_basis_unavailable"
+    );
+    receiver.work(&["add", "Local planning"]);
+    receiver.receipt("export", &["--rebuild"]);
+    let saved = root.join("own-project.json");
+    fs::copy(receiver.folder().join("project.json"), &saved).unwrap();
+    receiver.commit("Publish the reconciled planning");
+    let rebuilt = receiver.receipt("import", &["--rebuild", "--basis", saved.to_str().unwrap()]);
+    assert_eq!(rebuilt["route"], "rebuild");
+    assert_eq!(rebuilt["task_count"], 2);
+    assert_eq!(receiver.receipt("import", &[])["route"], "unchanged");
+}
+
+#[test]
 fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
     let fixture = test_support::temp_home().unwrap();
     let root = fixture.path();
@@ -695,16 +754,14 @@ fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
         a.work(&["add", title]);
     }
 
-    // A writes its complete folder once and keeps its own basis.
+    // A writes its complete folder once and confirms it.
     let bootstrap = a.receipt("export", &[]);
     assert_eq!(bootstrap["route"], "bootstrap");
     assert_eq!(
         (&bootstrap["written"], &bootstrap["task_count"]),
         (&4.into(), &4.into())
     );
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
+    a.publish("Publish planning from A");
     let tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
     let id = |title: &str| tasks.iter().find(|task| task.title == title).unwrap().id;
     let reference = |title: &str| id(title).0.to_string();
@@ -738,14 +795,14 @@ fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
         (&1.into(), &0.into(), &4.into())
     );
     assert!(exported.get("export_basis").is_none());
-    b.commit("Edit Second on B");
+    b.publish("Edit Second on B");
 
-    // A enrols from the merged folder against its own export.
+    // A imports the merge against its confirmed export.
     a.merge_from(&b);
-    let enrolled = a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
+    let enrolled = a.receipt("import", &[]);
     assert_eq!(
         (&enrolled["route"], &enrolled["changed"]),
-        (&"enrol".into(), &true.into())
+        (&"incremental".into(), &true.into())
     );
     assert_eq!(a.title(id("Second")), "Second, edited on B");
 
@@ -767,7 +824,7 @@ fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
         let exported = host.receipt("export", &[]);
         assert_eq!(exported["route"], "incremental");
         assert_eq!(exported["written"], 1);
-        host.commit("Edit one task");
+        host.publish("Edit one task");
     }
     b.merge_from(&a);
     assert_eq!(b.receipt("import", &[])["route"], "incremental");
@@ -783,7 +840,7 @@ fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
         (&"unchanged".into(), &0.into())
     );
 
-    // An incremental import reads a commit, never loose files.
+    // An unfinished local publication needs a confirmed commit.
     a.work(&[
         "update",
         &reference("Fourth"),
@@ -792,16 +849,21 @@ fn task_sync_cli_ordinary_exchange_writes_and_reads_only_changed_tasks() {
     ]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
     let (code, message) = a.refusal("import", &[]);
-    assert_eq!(code, "task_sync_commit_context_required");
+    assert_eq!(code, "task_sync_incremental_basis_unavailable");
     assert!(message.contains("--rebuild"), "{message}");
-    a.commit("Edit Fourth on A");
+    a.publish("Edit Fourth on A");
 
     // A force-moved data branch is refused by name. The complete route
     // imports it again against this host's own fresh export.
     b.git(&["commit", "--amend", "-m", "Rewrite the merged planning"]);
     let (code, message) = b.refusal("import", &[]);
     assert_eq!(code, "task_sync_source_history_diverged");
-    assert!(message.contains("--rebuild"), "{message}");
+    assert!(
+        message.contains(
+            "`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json`"
+        ),
+        "{message}"
+    );
     let rebuilt = b.receipt("export", &["--rebuild"]);
     assert_eq!(rebuilt["route"], "rebuild");
     assert_eq!(rebuilt["task_count"], 4);
@@ -831,9 +893,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         a.work(&["add", title]);
     }
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
+    a.publish("Publish planning from A");
     let tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
     let id = |title: &str| tasks.iter().find(|task| task.title == title).unwrap().id;
     let reference = |title: &str| id(title).0.to_string();
@@ -848,10 +908,10 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         "First, edited on B",
     ]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit First on B");
+    b.publish("Edit First on B");
     a.work(&["claim", &reference("First")]);
     a.merge_from(&b);
-    let partial = a.sync("import", &["--basis", a_basis.to_str().unwrap()]);
+    let partial = a.sync("import", &[]);
     assert_eq!(
         partial.status.code(),
         Some(3),
@@ -868,11 +928,11 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
     assert_eq!(held["status"], "held");
     assert_eq!(a.title(id("First")), "First");
 
-    // That import applied nothing, so it recorded neither a baseline nor a
-    // head: the next import is the same complete one, named by its basis.
-    let (code, message) = a.refusal("import", &[]);
-    assert_eq!(code, "task_sync_incremental_basis_unavailable");
-    assert!(message.contains("--basis"), "{message}");
+    let retry = a.sync("import", &[]);
+    assert_eq!(retry.status.code(), Some(3));
+    let retry: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(retry["route"], "incremental");
+    assert_eq!(retry["tasks"], partial["tasks"]);
     a.work(&[
         "update",
         &reference("First"),
@@ -880,10 +940,10 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         "--reason",
         "Yield to the edit from B",
     ]);
-    // A starts on another task before enrolling.
+    // A starts on another task before retrying the held edit.
     a.work(&["claim", &reference("Second")]);
-    let enrolled = a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
-    assert_eq!(enrolled["route"], "enrol");
+    let enrolled = a.receipt("import", &[]);
+    assert_eq!(enrolled["route"], "incremental");
     assert_eq!(a.title(id("First")), "First, edited on B");
 
     // An incremental import holds B's edit to the task A is working on.
@@ -896,7 +956,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         "Second, edited on B",
     ]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Second on B");
+    b.publish("Edit Second on B");
     a.merge_from(&b);
     let partial = a.sync("import", &[]);
     assert_eq!(
@@ -939,7 +999,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         "Third, edited on B",
     ]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Third on B");
+    b.publish("Edit Third on B");
     a.merge_from(&b);
     assert_eq!(a.receipt("import", &[])["route"], "incremental");
     assert_eq!(a.title(id("Third")), "Third, edited on B");
@@ -948,7 +1008,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         (&exported["route"], &exported["written"]),
         (&"incremental".into(), &1.into())
     );
-    a.commit("Edit Second on A");
+    a.publish("Edit Second on A");
     b.merge_from(&a);
     assert_eq!(b.receipt("import", &[])["route"], "incremental");
     assert_eq!(b.title(id("Second")), "Second, edited on A");
@@ -962,7 +1022,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         "Third, edited again on B",
     ]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Third again on B");
+    b.publish("Edit Third again on B");
     a.merge_from(&b);
     a.work(&[
         "update",
@@ -986,7 +1046,7 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
         (&exported["route"], &exported["written"]),
         (&"incremental".into(), &1.into())
     );
-    a.commit("Edit First on A");
+    a.publish("Edit First on A");
 
     // This host's own incremental export is a basis for the complete route
     // while nothing changed since it.
@@ -1015,13 +1075,8 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
         a.work(&["add", title]);
     }
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    assert_eq!(
-        a.receipt("import", &["--basis", a_basis.to_str().unwrap()])["route"],
-        "enrol"
-    );
+    a.publish("Publish planning from A");
+    assert_eq!(a.receipt("import", &[])["route"], "unchanged");
     let first = directory::read_folder(&a.folder()).unwrap().tree.tasks;
     let parent = first.iter().find(|task| task.title == "Parent").unwrap().id;
     let other = first.iter().find(|task| task.title == "Other").unwrap().id;
@@ -1076,7 +1131,7 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
     ]);
     b.work(&["update", &reference(child), "--title", "Child, edited on B"]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Child on B");
+    b.publish("Edit Child on B");
     let before_merge = a.head();
     a.merge_from(&b);
     let (code, message) = a.refusal("import", &[]);
@@ -1084,10 +1139,12 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
     let set_aside = format!("--source={before_merge}");
     assert!(message.contains(&set_aside), "{message}");
     assert!(
-        message.contains("and commit that; import, then export and commit;"),
+        message
+            .find("`engram task-sync export DIRECTORY`")
+            .zip(message.find("`git revert --no-edit`"))
+            .is_some_and(|(confirm, revert)| confirm < revert),
         "{message}"
     );
-    assert!(message.contains("git revert"), "{message}");
     let merged = a.head();
     a.git(&[
         "restore",
@@ -1107,6 +1164,9 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
     a.work(&["claim", &reference(other)]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
     a.commit("Edit Parent on A");
+    let confirmed = a.receipt("export", &[]);
+    assert_eq!(confirmed["route"], "unchanged");
+    assert_eq!(confirmed["written"], 0);
     a.git(&["revert", "--no-edit", &aside]);
     assert_eq!(a.receipt("import", &[])["route"], "incremental");
     // The branch only moved forward.
@@ -1122,7 +1182,7 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
     assert_eq!(b.receipt("import", &[])["route"], "incremental");
     b.work(&["update", &reference(other), "--title", "Other, edited on B"]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Other on B");
+    b.publish("Edit Other on B");
     a.merge_from(&b);
     let held = a.sync("import", &[]);
     assert_eq!(held.status.code(), Some(3));
@@ -1154,14 +1214,14 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
         (&"rebuild".into(), &serde_json::json!([reference(other)]))
     );
     assert_eq!(a.task_file(other)["title"], "Other, edited on A");
-    a.commit("Keep A's version of Other");
+    a.publish("Keep A's version of Other");
     a.receipt("import", &[]);
     b.merge_from(&a);
     assert_eq!(b.receipt("import", &[])["route"], "incremental");
     assert_eq!(b.title(other), "Other, edited on A");
 
-    // An exported change discarded before its commit stays owed through the
-    // next import, and the export after it writes the change again.
+    // A discarded publication followed by a peer commit needs a named
+    // rebuild. Keep A's edit in the merged folder before importing it.
     a.work(&[
         "update",
         &reference(other),
@@ -1169,6 +1229,10 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
         "Other, edited again on A",
     ]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
+    let discarded_basis = root.join("discarded-export.json");
+    fs::copy(a.folder().join("project.json"), &discarded_basis).unwrap();
+    let local_file = a.folder().join("tasks").join(format!("{}.json", other.0));
+    let local_edit = fs::read(&local_file).unwrap();
     a.git(&["checkout", "--", ".engram"]);
     b.work(&[
         "update",
@@ -1177,14 +1241,30 @@ fn task_sync_cli_ordinary_exchange_names_an_exit_for_every_conflict() {
         "Child, edited again on B",
     ]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Child again on B");
+    b.publish("Edit Child again on B");
     a.merge_from(&b);
-    assert_eq!(a.receipt("import", &[])["route"], "incremental");
-    let exported = a.receipt("export", &[]);
+    let (code, message) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_incremental_basis_unavailable");
+    assert!(message.contains("--rebuild --basis"), "{message}");
+    assert_eq!(a.title(other), "Other, edited again on A");
+    a.work(&[
+        "update",
+        &reference(other),
+        "--release",
+        "--reason",
+        "Resolve the held edit in the committed folder",
+    ]);
+    fs::write(&local_file, local_edit).unwrap();
+    a.commit("Keep the local edit alongside the incoming child");
     assert_eq!(
-        (&exported["route"], &exported["written"]),
-        (&"incremental".into(), &1.into())
+        a.receipt(
+            "import",
+            &["--rebuild", "--basis", discarded_basis.to_str().unwrap()]
+        )["route"],
+        "rebuild",
     );
+    assert_eq!(a.title(child), "Child, edited again on B");
+    assert_eq!(a.title(other), "Other, edited again on A");
     assert_eq!(a.task_file(other)["title"], "Other, edited again on A");
     for host in [&a, &b] {
         let store = SqliteStore::open(project_database_path(
@@ -1221,10 +1301,7 @@ fn published_on_a(root: &Path, plan: impl FnOnce(&Host)) -> (Host, Host) {
     }
     plan(&a);
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
+    a.publish("Publish planning from A");
     push(&a);
     b.merge_from(&a);
     b.receipt("import", &["--empty-basis"]);
@@ -1945,7 +2022,7 @@ fn run_printed_set_aside(
         .into_iter()
         .map(|title| exported_id(b, title))
         .collect::<Vec<_>>();
-    b.commit("Change planning under A's work on B");
+    b.publish("Change planning under A's work on B");
     a.merge_from(b);
     assert_eq!(a.sync("import", &[]).status.code(), Some(3));
 
@@ -1953,7 +2030,7 @@ fn run_printed_set_aside(
     b.work(&["add", "Newcomer", "--under", &newcomer_parent.0.to_string()]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
     let newcomer = exported_id(b, "Newcomer");
-    b.commit("Add Newcomer on B");
+    b.publish("Add Newcomer on B");
     let before_merge = a.head();
     a.merge_from(b);
     let merged = a.head();
@@ -1999,7 +2076,7 @@ fn run_printed_set_aside(
             .collect::<std::collections::BTreeMap<_, _>>()
     );
     assert_eq!(a.receipt("export", &[])["written"], 1);
-    a.commit("Publish A's planning");
+    a.publish("Publish A's planning");
     a.git(&["revert", "--no-edit", &aside]);
     a.work(&[
         "update",
@@ -2088,13 +2165,13 @@ fn task_sync_cli_complete_import_keeps_a_retained_local_task_owed_to_the_export(
     let b = Host::new(root, "b");
     b.work(&["add", "Shared from B"]);
     assert_eq!(b.receipt("export", &[])["route"], "bootstrap");
-    b.commit("Publish planning from B");
+    b.publish("Publish planning from B");
     a.work(&["add", "Only on A"]);
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
+    let own_basis = root.join("a-basis.json");
+    fs::copy(a.folder().join("project.json"), &own_basis).unwrap();
     let only_on_a = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
-    a.commit("Publish planning from A");
+    a.commit("Compose planning on A before selecting the shared branch");
 
     // A takes B's folder in place of its own and imports it completely: B's
     // task joins, and A's own task, which no shared folder has held, stays
@@ -2102,8 +2179,11 @@ fn task_sync_cli_complete_import_keeps_a_retained_local_task_owed_to_the_export(
     let source = b.checkout().to_str().unwrap().to_owned();
     a.git(&["fetch", &source, "engram-data"]);
     a.git(&["reset", "--hard", "FETCH_HEAD"]);
-    let enrolled = a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
-    assert_eq!(enrolled["route"], "enrol");
+    let rebuilt = a.receipt(
+        "import",
+        &["--rebuild", "--basis", own_basis.to_str().unwrap()],
+    );
+    assert_eq!(rebuilt["route"], "rebuild");
     assert_eq!(a.title(only_on_a), "Only on A");
     let exported = a.receipt("export", &[]);
     assert_eq!(
@@ -2128,13 +2208,8 @@ fn task_sync_cli_another_hosts_supersession_and_cancellation_import_incrementall
         a.work(&["add", title]);
     }
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    assert_eq!(
-        a.receipt("import", &["--basis", a_basis.to_str().unwrap()])["route"],
-        "enrol"
-    );
+    a.publish("Publish planning from A");
+    assert_eq!(a.receipt("import", &[])["route"], "unchanged");
     let tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
     let id = |title: &str| tasks.iter().find(|task| task.title == title).unwrap().id;
     let (old, replacement, dropped) = (id("Old"), id("Replacement"), id("Dropped"));
@@ -2214,20 +2289,15 @@ fn published_rename(root: &Path) -> (Host, Host, engram::WorkId) {
     let b = Host::new(root, "b");
     a.work(&["add", "Shared"]);
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    assert_eq!(
-        a.receipt("import", &["--basis", a_basis.to_str().unwrap()])["route"],
-        "enrol"
-    );
+    a.publish("Publish planning from A");
+    assert_eq!(a.receipt("import", &[])["route"], "unchanged");
     let id = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
     b.merge_from(&a);
     b.receipt("import", &["--empty-basis"]);
     let reference = id.0.to_string();
     a.work(&["update", &reference, "--title", "Renamed on A"]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
-    a.commit("Rename on A");
+    a.publish("Rename on A");
     b.merge_from(&a);
     assert_eq!(b.receipt("import", &[])["route"], "incremental");
     assert_eq!(b.title(id), "Renamed on A");
@@ -2244,7 +2314,7 @@ fn task_sync_cli_a_local_revert_of_a_published_edit_meets_another_hosts_edit_as_
     a.work(&["update", &reference, "--title", "Shared"]);
     b.work(&["update", &reference, "--title", "Renamed on A, then on B"]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Rename on B");
+    b.publish("Rename on B");
     a.merge_from(&b);
     let (code, message) = a.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
@@ -2260,13 +2330,8 @@ fn task_sync_cli_an_exact_revert_of_a_rebuilt_folder_is_imported() {
     let b = Host::new(root, "b");
     a.work(&["add", "Shared"]);
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    assert_eq!(
-        a.receipt("import", &["--basis", a_basis.to_str().unwrap()])["route"],
-        "enrol"
-    );
+    a.publish("Publish planning from A");
+    assert_eq!(a.receipt("import", &[])["route"], "unchanged");
     let shared = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
     let reference = shared.0.to_string();
     let file = format!("tasks/{reference}.json");
@@ -2279,38 +2344,34 @@ fn task_sync_cli_an_exact_revert_of_a_rebuilt_folder_is_imported() {
     // import.
     a.work(&["update", &reference, "--title", "Shared, renamed on A"]);
     assert_eq!(a.receipt("export", &["--rebuild"])["route"], "rebuild");
-    a.commit("Rebuild the folder on A");
+    a.publish("Rebuild the folder on A");
     b.merge_from(&a);
     b.receipt("import", &[]);
     assert_eq!(b.title(shared), "Shared, renamed on A");
     b.work(&["update", &reference, "--title", "Shared"]);
     b.receipt("export", &[]);
-    b.commit("Rename Shared back on B");
+    b.publish("Rename Shared back on B");
     assert_eq!(fs::read(b.folder().join(&file)).unwrap(), original);
 
-    // No diff from A's last import shows the task, and the rebuild kept no
-    // record of what it published; A imports the folder completely against
-    // its own head and takes B's revert.
+    // A compares B's revert with its own confirmed rebuild commit. The
+    // resulting delta contains the task even though it matches A's last import.
     a.merge_from(&b);
-    assert_eq!(a.receipt("import", &[])["route"], "complete");
+    assert_eq!(a.receipt("import", &[])["route"], "incremental");
     assert_eq!(a.title(shared), "Shared");
     assert_eq!(a.receipt("export", &[])["route"], "unchanged");
 }
 
 #[test]
-fn task_sync_cli_a_merge_keeping_the_other_hosts_version_imports_it_and_a_discarded_export_is_owed_again()
- {
+fn task_sync_cli_takes_the_merged_choice_and_recovers_a_discarded_exact_export() {
     let fixture = test_support::temp_home().unwrap();
     let root = fixture.path();
     let a = Host::new(root, "a");
     let b = Host::new(root, "b");
     a.work(&["add", "Shared"]);
     assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
-    let a_basis = root.join("a-basis.json");
-    fs::copy(a.folder().join("project.json"), &a_basis).unwrap();
-    a.commit("Publish planning from A");
-    let enrolled = a.receipt("import", &["--basis", a_basis.to_str().unwrap()]);
-    assert_eq!(enrolled["route"], "enrol");
+    a.publish("Publish planning from A");
+    let enrolled = a.receipt("import", &[]);
+    assert_eq!(enrolled["route"], "unchanged");
     let shared = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
     let reference = shared.0.to_string();
     b.merge_from(&a);
@@ -2321,10 +2382,10 @@ fn task_sync_cli_a_merge_keeping_the_other_hosts_version_imports_it_and_a_discar
     // published, and the import applies B's version.
     a.work(&["update", &reference, "--title", "Shared, edited on A"]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
-    a.commit("Edit Shared on A");
+    a.publish("Edit Shared on A");
     b.work(&["update", &reference, "--title", "Shared, edited on B"]);
     assert_eq!(b.receipt("export", &[])["written"], 1);
-    b.commit("Edit Shared on B");
+    b.publish("Edit Shared on B");
     let source = b.checkout().to_str().unwrap().to_owned();
     a.git(&["fetch", &source, "engram-data"]);
     let data = a.data();
@@ -2348,16 +2409,30 @@ fn task_sync_cli_a_merge_keeping_the_other_hosts_version_imports_it_and_a_discar
     assert_eq!(a.receipt("import", &[])["route"], "incremental");
     assert_eq!(a.title(shared), "Shared, edited on B");
 
-    // A change exported and then discarded, with no commit since, is owed
-    // again by the next import and written by the export after it.
+    // No commit followed the pending write. Restore its exact files on
+    // the original parent to recover without a complete rebuild.
     a.work(&["update", &reference, "--title", "Shared, edited again on A"]);
     assert_eq!(a.receipt("export", &[])["written"], 1);
+    let envelope = a.folder().join("project.json");
+    let task = a.data().join(&path);
+    let written = [fs::read(&envelope).unwrap(), fs::read(&task).unwrap()];
     a.git(&["checkout", "--", ".engram"]);
-    assert_eq!(a.receipt("import", &[])["route"], "incremental");
+    let (code, message) = a.refusal("import", &[]);
+    assert_eq!(code, "task_sync_incremental_basis_unavailable");
+    assert!(
+        message.contains("restore the exact exported files"),
+        "{message}"
+    );
+    assert_eq!(a.title(shared), "Shared, edited again on A");
+    for (path, bytes) in [envelope, task].into_iter().zip(written) {
+        fs::write(path, bytes).unwrap();
+    }
+    a.commit("Publish the recovered exact export");
+    assert_eq!(a.receipt("import", &[])["route"], "unchanged");
     let exported = a.receipt("export", &[]);
     assert_eq!(
         (&exported["route"], &exported["written"]),
-        (&"incremental".into(), &1.into())
+        (&"unchanged".into(), &0.into())
     );
     assert_eq!(a.task_file(shared)["title"], "Shared, edited again on A");
 }

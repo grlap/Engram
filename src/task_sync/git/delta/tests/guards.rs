@@ -219,6 +219,17 @@ fn aggregate_payload_limit_counts_real_selected_blob_bytes() {
     )
     .unwrap_err();
     assert_eq!(code(&error), "task_sync_destination_tree_limit");
+    let delta = changes();
+    let selected = delta
+        .iter()
+        .map(|change| (change.new_oid.as_str(), change.path.as_str()))
+        .collect::<Vec<_>>();
+    let recovery = task_sync::data_worktree::saved_basis_import_command(true);
+    let error = reader
+        .blobs_with_limit(&selected, total - 1, recovery)
+        .unwrap_err();
+    assert_eq!(code(&error), "task_sync_destination_tree_limit");
+    assert!(error.to_string().contains(recovery), "{error:#}");
 }
 
 fn changes_between(fixture: &Fixture, prior: &str, incoming: &str) -> Vec<Change> {

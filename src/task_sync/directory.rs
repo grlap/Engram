@@ -1,7 +1,7 @@
 //! Directory candidates are explicit, immutable inputs, never Git or store backups.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::Path,
@@ -298,6 +298,53 @@ pub fn matching_memory_task_export(
         return Err(occupied().into());
     }
     Ok(Some(folder))
+}
+
+/// Admit the checkout inventory before reading its committed task documents.
+/// A clean checkout can contain bodies transformed by Git attributes.
+pub(crate) fn committed_task_paths(
+    data: &super::data_worktree::DataWorktree,
+) -> Result<BTreeSet<String>> {
+    let folder = data.select_folder(&data.checkout.join(".engram"))?;
+    regular_directory(&folder)?;
+    let mut paths = BTreeSet::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        match entry.file_name().to_str() {
+            Some("project.json") => {
+                regular_file(&path)?;
+                paths.insert(".engram/project.json".into());
+            }
+            Some(".gitignore" | ".gitattributes") => {
+                regular_file(&path)?;
+            }
+            Some("tasks") => {
+                regular_directory(&path)?;
+                for (index, task) in fs::read_dir(path)?.enumerate() {
+                    if index >= MAX_TASKS {
+                        return Err(TaskSyncRefusal::DestinationTaskLimit
+                            .invalid("task candidate count limit exceeded")
+                            .into());
+                    }
+                    let task = task?;
+                    let name = task.file_name().into_string().map_err(|_| {
+                        TaskSyncRefusal::DestinationNonUtf8Name.invalid("non-UTF8 task filename")
+                    })?;
+                    regular_file(&task.path())?;
+                    paths.insert(format!(".engram/tasks/{name}"));
+                }
+            }
+            Some("evidence") => evidence::validate(&path)?,
+            Some("memories") => regular_directory(&path)?,
+            _ => {
+                return Err(TaskSyncRefusal::DestinationUnknownEntry
+                    .invalid("unknown task directory entry")
+                    .into());
+            }
+        }
+    }
+    Ok(paths)
 }
 
 pub(crate) fn read_resolved_data_folder_profile(
@@ -1375,18 +1422,8 @@ fn regular_directory(path: &Path) -> Result<()> {
 }
 
 fn read_file_with(path: &Path, limits: Limits, checkpoint: &mut Checkpoint<'_>) -> Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    let refusal = if meta.file_type().is_symlink() {
-        Some(TaskSyncRefusal::DestinationLink)
-    } else if !meta.is_file() {
-        Some(TaskSyncRefusal::DestinationNotFile)
-    } else if meta.len() > limits.file_bytes {
-        Some(TaskSyncRefusal::DestinationFileLimit)
-    } else {
-        None
-    };
-    if let Some(refusal) = refusal {
-        return Err(refusal
+    if regular_file(path)?.len() > limits.file_bytes {
+        return Err(TaskSyncRefusal::DestinationFileLimit
             .invalid("task candidate file must be an ordinary bounded file")
             .into());
     }
@@ -1401,6 +1438,23 @@ fn read_file_with(path: &Path, limits: Limits, checkpoint: &mut Checkpoint<'_>) 
             .into());
     }
     Ok(bytes)
+}
+
+fn regular_file(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    let refusal = if meta.file_type().is_symlink() {
+        Some(TaskSyncRefusal::DestinationLink)
+    } else if !meta.is_file() {
+        Some(TaskSyncRefusal::DestinationNotFile)
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        return Err(refusal
+            .invalid("task candidate file must be an ordinary bounded file")
+            .into());
+    }
+    Ok(meta)
 }
 
 #[cfg(test)]

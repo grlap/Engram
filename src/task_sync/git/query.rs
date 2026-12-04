@@ -266,7 +266,7 @@ pub(super) fn batch_blobs_observed(
         command,
         "cat-file",
         false,
-        Some((input, MAX_BYTES)),
+        Some((input, MAX_LISTING_BYTES)),
         bound,
         stderr_policy,
         output_limit,

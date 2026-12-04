@@ -394,6 +394,7 @@ fn the_keyed_reader_returns_exactly_the_requested_entries_and_refuses_a_mismatch
             record: latest.record.clone(),
             position: latest.position,
             document: Some(edited.clone()),
+            leaf: Some(crate::task_sync::inventory::leaf(&edited).unwrap()),
         }
     );
     assert_eq!(found[&removed].record, latest.record);

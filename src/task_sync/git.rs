@@ -14,8 +14,9 @@ pub use delta::{
     read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use delta::{
-    ExportParentPaths, GitTaskConflict, matches_export_commit, memory_publication_retirements,
-    read_unmerged_task_text, require_immutable_memory_revisions,
+    ExportParentPaths, FolderTaskSelection, GitTaskConflict, matches_export_commit,
+    memory_publication_retirements, read_folder_task_delta, read_legacy_writes,
+    read_unmerged_task_text, require_immutable_memory_revisions, require_sole_parent,
 };
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;
@@ -40,9 +41,8 @@ pub(crate) use query::wait_until_exit;
 pub(crate) use query::{MAX_LISTING_BYTES, ignored_paths, run_listing_observed as query_listing};
 pub(crate) use snapshot::observe_commit;
 pub use snapshot::read_memory_snapshot;
-pub(crate) use snapshot::read_memory_snapshot_with_bytes;
-pub(crate) use snapshot::read_task_snapshot_bounded;
 pub use snapshot::{CommitObject, CommitTaskSnapshot, read_task_snapshot};
+pub(crate) use snapshot::{read_folder_snapshot_bounded, read_task_snapshot_bounded};
 
 use std::{
     path::Path,

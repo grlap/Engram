@@ -237,6 +237,7 @@ pub(in crate::storage::work) struct BaselineEntry {
     pub record: ObjectId,
     pub position: i64,
     pub document: Option<TaskDocument>,
+    pub leaf: Option<[u8; 32]>,
 }
 
 /// The baseline entries of exactly `ids`: one keyed row read and one keyed
@@ -297,6 +298,7 @@ pub(in crate::storage::work) fn entries(
                 record: row.record,
                 position: row.position,
                 document,
+                leaf: row.leaf,
             },
         );
     }

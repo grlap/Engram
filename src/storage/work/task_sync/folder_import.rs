@@ -1,7 +1,7 @@
 //! The ordinary folder imports and the folder head they record.
 //!
 //! An incremental import reads its changed task documents from a verified
-//! Git delta between the folder head's source commit and the incoming one,
+//! Git delta between the recorded comparison commit and the incoming one,
 //! together with the tasks the last import held, read again at the incoming
 //! commit. They are admitted per task, like a complete folder import: a task
 //! that cannot take its change is held or refused by name while the others
@@ -38,7 +38,7 @@ use super::{
     origin, producing_origin, reconciliation, selected,
 };
 use crate::{
-    ActorContext, ObjectId, ProjectId, WorkId,
+    ActorContext, CanonicalObject, ObjectId, ProjectId, WorkId,
     storage::{
         SqliteStore, StoreError, TaskSyncFolderApply, TaskSyncImportResult, TaskSyncTaskResult,
         TaskSyncTaskStatus,
@@ -52,6 +52,10 @@ use crate::{
         progress::ExportProfile,
     },
 };
+
+mod legacy;
+
+pub(crate) use legacy::LegacyFolderWrites;
 
 /// One complete (enrolment or rebuild) folder import and the folder head it
 /// records in the same transaction.
@@ -116,6 +120,17 @@ pub struct FolderDeltaApply<'a> {
     pub now: DateTime<Utc>,
 }
 
+/// Provenance of the comparison supplied to the folder writer.
+#[derive(Clone, Copy)]
+pub(crate) enum FolderDeltaBasis<'a> {
+    /// The public storage entry point receives an already computed Git delta.
+    Caller,
+    /// The service reconstructed a journal-free Written comparison.
+    Recovered,
+    /// Exact prior Git leaves to verify against the keyed membership.
+    Verified(&'a BTreeMap<WorkId, [u8; 32]>),
+}
+
 /// What an incremental folder import applied, and the head it recorded.
 #[derive(Debug)]
 pub struct FolderDeltaOutcome {
@@ -126,10 +141,54 @@ pub struct FolderDeltaOutcome {
 }
 
 impl SqliteStore {
+    pub(crate) fn require_task_sync_folder_bootstrap(
+        &self,
+        project: &ProjectId,
+        recovery: &str,
+    ) -> Result<(), StoreError> {
+        self.work_read_snapshot(|store| {
+            require_empty_basis_on(&store.connection, project, recovery)
+        })
+    }
+
+    pub(crate) fn check_task_sync_folder_unchanged(
+        &self,
+        project: &ProjectId,
+        profile: &ExportProfile,
+        head_id: &ObjectId,
+        include_memories: bool,
+    ) -> Result<(), StoreError> {
+        self.work_read_snapshot(|store| {
+            let connection = &store.connection;
+            let head = selected_head(
+                connection,
+                project,
+                profile,
+                head_id,
+                FolderDeltaBasis::Verified(&BTreeMap::new()),
+                include_memories,
+            )?;
+            let cut = producing_origin::cut_on(connection, project)?;
+            super::incremental::require_continuous(
+                connection,
+                project,
+                &head.cut,
+                cut.position,
+                include_memories,
+            )?;
+            super::super::feed_tasks::require_coverage(
+                connection,
+                project,
+                head.cut.position,
+                cut.position,
+            )
+        })
+    }
+
     /// Apply one incremental folder import in one transaction.
     ///
     /// # Errors
-    /// Refuses a moved or missing folder head, a head with no source commit,
+    /// Refuses a moved or missing folder head, a head with no confirmed commit,
     /// local planning changed since the head for a task the change touches
     /// (remedy: export and commit it first), and every admission refusal.
     pub fn apply_task_sync_folder_delta(
@@ -139,6 +198,8 @@ impl SqliteStore {
         self.apply_task_sync_folder_delta_with_confirmation(
             request,
             None,
+            FolderDeltaBasis::Caller,
+            !request.memories.is_empty(),
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
@@ -146,10 +207,16 @@ impl SqliteStore {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "folder delta transaction inputs including confirmation, basis provenance, resolutions and uncertain notes"
+    )]
     pub(crate) fn apply_task_sync_folder_delta_with_confirmation<E: From<StoreError>>(
         &mut self,
         request: &FolderDeltaApply<'_>,
         proof: Option<&super::folder_head::FolderExportConfirmation>,
+        basis: FolderDeltaBasis<'_>,
+        include_memories: bool,
         resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
         comparisons: Option<&mut TaskComparisonOutput>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
@@ -164,8 +231,12 @@ impl SqliteStore {
         let confirmed;
         let confirmed_request;
         let request = if let Some(proof) = proof {
-            confirmed =
-                super::incremental::confirm_folder_export_on(&transaction, proof, request.now)?;
+            confirmed = super::incremental::confirm_folder_export_on(
+                &transaction,
+                proof,
+                include_memories,
+                request.now,
+            )?;
             confirmed_request = FolderDeltaApply {
                 head: &confirmed,
                 incoming: request.incoming.clone(),
@@ -176,7 +247,14 @@ impl SqliteStore {
             request
         };
         let mut outcome = origin::with_origin_scope(&transaction, || {
-            apply_on(&transaction, request, resolutions, comparisons)
+            apply_on(
+                &transaction,
+                request,
+                basis,
+                include_memories,
+                resolutions,
+                comparisons,
+            )
         })?;
         let admitted = baseline::entries(
             &transaction,
@@ -237,19 +315,37 @@ impl SqliteStore {
         &mut self,
         request: FolderCompleteApply<'_>,
     ) -> Result<FolderImportApplied, StoreError> {
-        self.apply_task_sync_folder_complete_checked(request, None, &BTreeMap::new(), false, || {
-            Ok(())
-        })
+        let include_memories = !request.memories.is_empty();
+        self.apply_task_sync_folder_complete_checked(
+            request,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            include_memories,
+            false,
+            || Ok(()),
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "complete folder import transaction inputs including optional confirmation, bootstrap guard, basis resolver, uncertain notes and dry-run"
+    )]
     pub(crate) fn apply_task_sync_folder_complete_checked<E: From<StoreError>>(
         &mut self,
         request: FolderCompleteApply<'_>,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        empty_basis_recovery: Option<&str>,
+        resolve_basis: Option<&dyn Fn() -> Result<String, StoreError>>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
+        include_memories: bool,
         dry_run: bool,
         check_tip: impl FnOnce() -> Result<(), E>,
     ) -> Result<FolderImportApplied, E> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(super::invalid("task folder idempotency key is required").into());
+        }
         super::folder::validate_memory_selection(
             request.apply.project,
             request.memories,
@@ -258,7 +354,52 @@ impl SqliteStore {
         let transaction = self.begin_work_mutation()?;
         let project = request.apply.project.clone();
         let profile = request.apply.profile.clone();
+        if let Some(recovery) = empty_basis_recovery {
+            require_empty_basis_on(&transaction, &project, recovery)?;
+        }
         let (actor, now) = (request.apply.actor, request.apply.now);
+        let mut dropped_witness_notes: BTreeMap<WorkId, BTreeSet<ObjectId>> = BTreeMap::new();
+        let confirmation = match confirmation {
+            Some(proof) if request.rebuild => {
+                match super::folder_head::require_current_baseline_cut(
+                    &transaction,
+                    &proof.head,
+                    include_memories,
+                ) {
+                    Ok(()) => Some(proof),
+                    Err(StoreError::TaskSyncRefused {
+                        refusal: TaskSyncRefusal::IncrementalBasisUnavailable,
+                        ..
+                    }) => {
+                        if proof.head.profile.include_notes {
+                            for (task_id, document) in &proof.changes {
+                                let Some(document) = document else { continue };
+                                if document.notes.is_empty() {
+                                    continue;
+                                }
+                                let candidates: BTreeSet<ObjectId> =
+                                    document.notes.iter().map(|note| note.id.clone()).collect();
+                                let unadmitted = super::shared::unadmitted_native_notes_on(
+                                    &transaction,
+                                    &project,
+                                    *task_id,
+                                    &candidates,
+                                )?;
+                                if !unadmitted.is_empty() {
+                                    dropped_witness_notes
+                                        .entry(*task_id)
+                                        .or_default()
+                                        .extend(unadmitted);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            other => other,
+        };
         // Admission needs the exact published membership to classify
         // removals and note withdrawals. Keep that proof provisional until
         // the first import actually enrols the host.
@@ -270,36 +411,78 @@ impl SqliteStore {
                 .map_err(StoreError::from)?;
         }
         let confirmed = confirmation
-            .map(|proof| super::incremental::confirm_folder_export_on(&transaction, proof, now))
+            .map(|proof| {
+                super::incremental::confirm_folder_export_on(
+                    &transaction,
+                    proof,
+                    include_memories,
+                    now,
+                )
+            })
             .transpose()?;
         let previous = confirmed.as_ref().or(request.previous);
         // The head keeps the alias this host last exported under, never the
         // alias of the folder or basis an import read, which may be another
         // host's.
-        let (carried, exported_alias) = match previous {
-            Some(id) => {
-                let (current, head) = folder_head::head_on(&transaction, &project, &profile)?
-                    .ok_or_else(|| {
-                        TaskSyncRefusal::BaselineHeadMoved.invalid(
-                            "another export or import recorded the shared folder first; import again",
+        let current = folder_head::head_on(&transaction, &project, &profile)?;
+        if current.as_ref().map(|(id, _)| id) != previous {
+            return Err(TaskSyncRefusal::BaselineHeadMoved
+                .invalid("another export or import recorded the shared folder first; import again")
+                .into());
+        }
+        let current = current.map(|(_, head)| head);
+        // The task request alone identifies documents, not the context in
+        // which they were applied. Only an exact retry of the current folder
+        // whose baseline cut still owns SQLite's planning baseline may use the
+        // receipt that admitted its tip.
+        let replay = current
+            .as_ref()
+            .filter(|head| request.matches_admitted_head(head))
+            .map(|head| {
+                match super::folder_head::require_current_baseline_cut(
+                    &transaction,
+                    head,
+                    include_memories,
+                ) {
+                    Ok(()) => {
+                        let key = request.operation_key(head.previous.as_ref());
+                        super::folder::replay_task_sync_folder_on(
+                            &transaction,
+                            &request.apply,
+                            &key,
                         )
-                    })?;
-                if current != *id {
-                    return Err(TaskSyncRefusal::BaselineHeadMoved.invalid(
-                        "another export or import recorded the shared folder first; import again",
-                    ).into());
+                    }
+                    Err(StoreError::TaskSyncRefused {
+                        refusal: TaskSyncRefusal::IncrementalBasisUnavailable,
+                        ..
+                    }) => Ok(None),
+                    Err(error) => Err(error),
                 }
-                (head.unexported, head.profile.origin_machine)
-            }
-            None => (BTreeSet::new(), None),
-        };
+            })
+            .transpose()?
+            .flatten();
+        let replayed = replay.is_some();
         let incoming = request.apply.tree;
-        let mut result = super::folder::apply_task_sync_folder_on(
-            &transaction,
-            request.apply,
-            request.idempotency_key,
-        )?;
-        result.dry_run = dry_run;
+        let mut applied_key = None;
+        let mut result = if let Some(receipt) = replay {
+            receipt
+        } else {
+            let key = request.operation_key(previous);
+            let intent = CanonicalObject::freeze(&request.apply)?;
+            let resolved = resolve_basis.map(|resolve| resolve()).transpose()?;
+            let apply = TaskSyncFolderApply {
+                export_basis: resolved.as_deref().unwrap_or(request.apply.export_basis),
+                ..request.apply
+            };
+            let result = super::folder::apply_task_sync_folder_with_hash_on(
+                &transaction,
+                apply,
+                &key,
+                intent.key(),
+            )?;
+            applied_key = Some(key);
+            result
+        };
         if first_confirmation {
             if !result.changed
                 && result
@@ -310,21 +493,29 @@ impl SqliteStore {
                 transaction
                     .execute_batch("ROLLBACK TO first_folder_import")
                     .map_err(StoreError::from)?;
-            } else {
+            } else if !result.changed {
                 result.changed = true;
+                if !dry_run && let Some(key) = applied_key.as_deref() {
+                    super::folder::update_task_sync_folder_receipt_on(&transaction, key, &result)?;
+                }
             }
             transaction
                 .execute_batch("RELEASE first_folder_import")
                 .map_err(StoreError::from)?;
         }
-        let admitted = baseline::entries(&transaction, &project, uncertain_notes.keys().copied())?;
+        result.dry_run = dry_run;
+        let mut guarded_notes = uncertain_notes.clone();
+        for (task, notes) in dropped_witness_notes {
+            guarded_notes.entry(task).or_default().extend(notes);
+        }
+        let admitted = baseline::entries(&transaction, &project, guarded_notes.keys().copied())?;
         let held_tasks: BTreeSet<WorkId> = result
             .tasks
             .iter()
             .filter(|task| task.status != TaskSyncTaskStatus::Applied)
             .map(|task| task.task)
             .collect();
-        for (task, notes) in uncertain_notes {
+        for (task, notes) in &guarded_notes {
             if held_tasks.contains(task)
                 || !admitted
                     .get(task)
@@ -351,14 +542,9 @@ impl SqliteStore {
             request.memory_options,
             dry_run,
         )?;
-        // A first import that applied nothing, every change held, records no
-        // baseline, and an incremental import admits against one. It records
-        // no head either: the next import is the same complete one.
-        if super::baseline::head(&transaction, &project)?.is_none() {
+        if dry_run {
             check_tip()?;
-            if !dry_run {
-                transaction.commit()?;
-            }
+            transaction.rollback().map_err(StoreError::from)?;
             return Ok(FolderImportApplied {
                 result,
                 head: None,
@@ -366,6 +552,23 @@ impl SqliteStore {
                 memory_partial,
             });
         }
+        // A receipt replay leaves the current head exactly where it is.
+        // A first import that applied nothing, every change held, records no
+        // baseline, and an incremental import admits against one. It records
+        // no head either: the next import is the same complete one.
+        if replayed || super::baseline::head(&transaction, &project)?.is_none() {
+            check_tip()?;
+            transaction.commit()?;
+            return Ok(FolderImportApplied {
+                result,
+                head: if replayed { current } else { None },
+                memories,
+                memory_partial,
+            });
+        }
+        let (carried, exported_alias) = current
+            .map(|head| (head.unexported, head.profile.origin_machine))
+            .unwrap_or_default();
         let pending = super::incremental::planning_fingerprints(
             &transaction,
             &project,
@@ -434,41 +637,203 @@ impl SqliteStore {
         };
         folder_head::append_on(&transaction, &next)?;
         check_tip()?;
-        if !dry_run {
-            transaction.commit()?;
-        }
+        transaction.commit()?;
         Ok(FolderImportApplied {
             result,
-            head: (!dry_run).then_some(next),
+            head: Some(next),
             memories,
             memory_partial,
         })
     }
 }
 
+impl FolderCompleteApply<'_> {
+    fn operation_key(&self, predecessor: Option<&ObjectId>) -> String {
+        let tip = self.commit.as_deref().unwrap_or("loose");
+        let predecessor = predecessor.map_or("first", ObjectId::as_str);
+        format!("{}:folder:{tip}:{predecessor}", self.idempotency_key)
+    }
+
+    fn matches_admitted_head(&self, head: &FolderHead) -> bool {
+        let same_tip = match (&head.disk, &self.commit) {
+            (FolderDisk::Committed { commit: recorded }, Some(incoming)) => recorded == incoming,
+            (FolderDisk::Unbound, None) => true,
+            _ => false,
+        };
+        same_tip
+            && matches!(
+                head.reason,
+                FolderHeadReason::Import | FolderHeadReason::Rebuild
+            )
+            && !head.rewritten
+            && head.inventory_root == self.inventory_root
+            && head.task_count == self.task_count
+    }
+}
+
+fn require_empty_basis_on(
+    connection: &rusqlite::Connection,
+    project: &ProjectId,
+    recovery: &str,
+) -> Result<(), StoreError> {
+    let populated: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_items WHERE project_id = ?1)",
+        [&project.0],
+        |row| row.get(0),
+    )?;
+    if populated || baseline::head(connection, project)?.is_some() {
+        return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+            "an empty-basis bootstrap requires an empty project with no prior baseline; run `{recovery}` with your saved envelope"
+        )));
+    }
+    Ok(())
+}
+
+fn selected_head(
+    connection: &rusqlite::Connection,
+    project: &ProjectId,
+    profile: &ExportProfile,
+    expected: &ObjectId,
+    basis: FolderDeltaBasis<'_>,
+    include_memories: bool,
+) -> Result<FolderHead, StoreError> {
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
+    let (id, head) = folder_head::head_on(connection, project, profile)?.ok_or_else(|| {
+        TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+            "no recorded folder head; bootstrap an empty project with `--empty-basis` or run `{recovery}` with your saved envelope"
+        ))
+    })?;
+    if id != *expected {
+        return Err(TaskSyncRefusal::BaselineHeadMoved
+            .invalid("another export or import recorded the shared folder first; import again"));
+    }
+    let admitted = match basis {
+        FolderDeltaBasis::Caller => folder_head::import_basis_on(connection, &head)?.is_some(),
+        FolderDeltaBasis::Recovered => {
+            !head.rewritten
+                && matches!(head.disk, FolderDisk::Written { .. })
+                && folder_head::import_basis_on(connection, &head)?.is_some()
+        }
+        FolderDeltaBasis::Verified(_) => head.import_basis().is_some(),
+    };
+    if !admitted {
+        return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+            "the folder has no confirmed import basis; preserve the data and confirm the exact export commit before merging, or run `{recovery}` with your saved envelope"
+        )));
+    }
+    if !matches!(basis, FolderDeltaBasis::Caller) {
+        folder_head::require_current_baseline_cut(connection, &head, include_memories)?;
+    }
+    Ok(head)
+}
+
+/// An exact publication can establish an empty committed folder without
+/// ever appending task planning, as in a memory-only exchange.
+fn seed_empty_folder_baseline(
+    transaction: &rusqlite::Transaction<'_>,
+    head: &FolderHead,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let project = &head.project_id;
+    if head.task_count != 0
+        || head.inventory_root != InventoryRoot::ZERO
+        || head.task_bytes != 0
+        || !head.pending.is_empty()
+        || !matches!(head.disk, FolderDisk::Committed { .. })
+        || baseline::head(transaction, project)?.is_some()
+    {
+        return Ok(());
+    }
+    let has_planning_history: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_feed_entries
+         WHERE feed_kind = 'project' AND feed_id = ?1
+               AND object_kind = 'task_sync_import_planning')",
+        [&project.0],
+        |row| row.get(0),
+    )?;
+    if has_planning_history {
+        return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(
+            "the task baseline projection is missing; run `engram doctor --repair-projections` before importing",
+        ));
+    }
+    baseline::append(
+        transaction,
+        project,
+        None,
+        BTreeMap::new(),
+        None,
+        &head.profile,
+        now,
+    )?;
+    Ok(())
+}
+
 fn apply_on(
     transaction: &rusqlite::Transaction<'_>,
     request: &FolderDeltaApply<'_>,
+    basis: FolderDeltaBasis<'_>,
+    include_memories: bool,
     resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
     mut comparisons: Option<&mut TaskComparisonOutput>,
 ) -> Result<FolderDeltaOutcome, StoreError> {
     let project = request.project;
-    let (id, head) = folder_head::head_on(transaction, project, request.profile)?.ok_or_else(|| {
-        TaskSyncRefusal::IncrementalBasisUnavailable.invalid(
-            "no recorded folder head; enrol with `engram task-sync import --basis` or `--empty-basis` first",
-        )
-    })?;
-    if id != *request.head {
-        return Err(TaskSyncRefusal::BaselineHeadMoved
-            .invalid("another export or import recorded the shared folder first; import again"));
-    }
+    let head = selected_head(
+        transaction,
+        project,
+        request.profile,
+        request.head,
+        basis,
+        include_memories,
+    )?;
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
     let source = folder_head::import_basis_on(transaction, &head)?.ok_or_else(|| {
-        TaskSyncRefusal::IncrementalBasisUnavailable.invalid(
-            "the folder head records no imported commit yet: commit the folder, then import it completely once with `engram task-sync import --rebuild --basis OWN_EXPORT/project.json`",
-        )
+        TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+            "the folder has no confirmed import basis; preserve the data and confirm the exact export commit before merging, or run `{recovery}` with your saved envelope"
+        ))
     })?;
+    let published = if matches!(basis, FolderDeltaBasis::Caller) {
+        head.exported
+            .keys()
+            .copied()
+            .filter(|id| {
+                !request.discarded.contains(id)
+                    || request.written.get(id).is_some_and(Option::is_some)
+            })
+            .collect()
+    } else {
+        request
+            .written
+            .iter()
+            // A discarded write may follow an earlier committed publication.
+            // The recovered document is the member at that earlier commit.
+            .filter_map(|(id, document)| document.as_ref().map(|_| id))
+            .chain(request.shared.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+    };
     let cut = producing_origin::cut_on(transaction, project)?;
-    super::incremental::require_continuous(transaction, project, &head.cut, cut.position)?;
+    super::incremental::require_continuous(
+        transaction,
+        project,
+        &head.cut,
+        cut.position,
+        include_memories,
+    )?;
+    let previous = baseline::entries(transaction, project, request.changes.keys().copied())?;
+    let incoming = request.incoming.clone();
+    if let FolderDeltaBasis::Verified(prior_members) = basis {
+        for (id, leaf) in prior_members {
+            let matching = previous.get(id).is_some_and(|entry| {
+                entry.position <= head.cut.position && entry.leaf.as_ref() == Some(leaf)
+            });
+            if !matching {
+                return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+                    "task {} differs from its admitted prior Git member; run `{recovery}` with your saved envelope",
+                    id.0
+                )));
+            }
+        }
+    }
     // Every local change not yet in the folder: those since the head, and
     // those an earlier import passed over.
     let mut local = super::super::feed_tasks::changed_between(
@@ -478,12 +843,7 @@ fn apply_on(
         cut.position,
     )?;
     local.extend(head.unexported.iter().copied());
-    // The files the last export wrote reach the folder only through a commit.
-    // One that no commit since holds, as when discarded, stays owed to the
-    // next export; a change the commit makes to it meets that local change
-    // like any other. One a commit holds was published, even when a later
-    // commit changed it again.
-    if matches!(head.disk, FolderDisk::Written { .. }) {
+    if matches!(&head.disk, FolderDisk::Written { .. }) {
         local.extend(request.discarded.iter().copied());
     }
     // A held task whose governing planning is still what it was when held
@@ -613,15 +973,6 @@ fn apply_on(
             detail: Some(detail),
         });
     }
-    let previous = baseline::entries(transaction, project, changes.keys().copied())?;
-    let published = head
-        .exported
-        .keys()
-        .copied()
-        .filter(|id| {
-            !request.discarded.contains(id) || request.written.get(id).is_some_and(Option::is_some)
-        })
-        .collect::<BTreeSet<_>>();
     let mut unpublished = Vec::new();
     let mut collisions = Vec::new();
     for (task, document) in changes.clone() {
@@ -647,10 +998,8 @@ fn apply_on(
             (None, Some(owner)) if owner != project.0 => {
                 changes.remove(&task);
             }
-            // A task of this host's that neither the baseline nor an export
-            // since the last import shares was never published from here, as
-            // when its only folder file was a discarded loose edit: it stays
-            // this host's own, owed to the next export.
+            // A local task absent from the admitted comparison stays owed
+            // to the next export.
             (None, Some(_)) if !published.contains(&task) => {
                 changes.remove(&task);
                 unpublished.push(task);
@@ -701,7 +1050,7 @@ fn apply_on(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(TaskSyncRefusal::IdCollision.invalid(format!(
-            "the folder at the incoming commit holds {names}: a task whose id another project in this store already holds, or one that names such a task, so the incremental import takes none of the folder and nothing was imported. Remove those tasks, and every task that names them, from the folder and commit; until then, import with `engram task-sync import --rebuild --basis OWN_EXPORT/project.json`, whose complete import refuses each such task by name, holds the tasks that depend on it and applies the rest"
+            "the folder at the incoming commit holds {names}: a task whose id another project in this store already holds, or one that names such a task, so the incremental import takes none of the folder and nothing was imported. Remove those tasks, and every task that names them, from the folder and commit; until then, run `{recovery}` with your saved envelope. A complete import refuses each such task by name, holds the tasks that depend on it and applies the rest"
         )));
     }
     let mut seeds = changes.keys().copied().collect::<BTreeSet<_>>();
@@ -712,181 +1061,74 @@ fn apply_on(
                 .map(|(_, target)| target),
         );
     }
-    // What this host published since the last import is what it last agreed
-    // with the folder, so the baseline takes it first, as this host wrote it,
-    // also for a task it already holds at older bytes: every task this host
-    // published, whatever the incoming commit made of it since, and every one
-    // that commit holds as this host wrote it. Admission then judges against
-    // this host's last published folder, a whole graph, never a mixture of
-    // those documents with older ones: another host's change of such a task
-    // is judged against what this host published, one that links to such a
-    // task, such as a new child of it, finds it, and every later import
-    // compares this host's planning with what it published. A task the last
-    // import held keeps the baseline it was held at.
-    let published_documents = request
-        .written
-        .iter()
-        .filter_map(|(id, document)| document.as_ref().map(|document| (*id, document)))
-        .chain(request.shared.iter().map(|(id, document)| (*id, document)))
-        .filter(|(id, _)| !head.pending.contains_key(id))
-        .collect::<BTreeMap<_, _>>();
-    let shared_known =
-        baseline::entries(transaction, project, published_documents.keys().copied())?;
-    let mut joining_shared = published_documents
-        .into_iter()
-        .filter(|(id, document)| {
-            shared_known
-                .get(id)
-                .is_none_or(|entry| entry.document.as_ref() != Some(*document))
-        })
-        .map(|(id, document)| (id, Some(document.clone())))
-        .collect::<BTreeMap<_, _>>();
-    // A document whose parent or other link still names a task neither the
-    // baseline nor this join holds would leave the baseline with a dangling
-    // link: it joins with the recorded changes after admission, which bring
-    // that task in.
-    let mut deferred_shared = BTreeMap::new();
-    loop {
-        let linked = joining_shared
-            .values()
-            .flatten()
-            .flat_map(graph::document_edges)
-            .map(|(_, target)| target)
-            .filter(|target| !joining_shared.contains_key(target))
-            .collect::<BTreeSet<_>>();
-        let present = baseline::entries(transaction, project, linked.iter().copied())?;
-        let dangling = joining_shared
-            .iter()
-            .filter(|(_, document)| {
-                document.as_ref().is_some_and(|document| {
-                    graph::document_edges(document)
-                        .into_iter()
-                        .any(|(_, target)| {
-                            !joining_shared.contains_key(&target)
-                                && present
-                                    .get(&target)
-                                    .is_none_or(|entry| entry.document.is_none())
-                        })
-                })
-            })
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>();
-        if dangling.is_empty() {
-            break;
+    let legacy_join = match basis {
+        FolderDeltaBasis::Caller | FolderDeltaBasis::Recovered => {
+            Some(legacy::join(transaction, request, &head)?)
         }
-        for id in dangling {
-            if let Some(document) = joining_shared.remove(&id) {
-                deferred_shared.insert(id, document);
-            }
-        }
-    }
-    let already_joined = joining_shared.clone();
-    if !joining_shared.is_empty() {
-        let recorded = baseline::head(transaction, project)?.map(|head| head.record);
-        let advanced = joining_shared.keys().copied().collect::<Vec<_>>();
-        baseline::append_retiring(
-            transaction,
-            project,
-            recorded,
-            joining_shared,
-            BTreeSet::new(),
-            None,
-            request.profile,
-            request.now,
-        )?;
-        reconciliation::advance_on(transaction, project, advanced, &shared_known)?;
-    }
-    // A held task is decided again by its own rules, never as divergence:
-    // one whose planning changed here is set aside above.
-    let mut refusing = local
-        .iter()
-        .filter(|id| !head.pending.contains_key(*id) && !resolutions.contains_key(*id))
-        .copied()
-        .collect::<BTreeSet<_>>();
-    // Only a change to what governs a task diverges. A task the feed names for
-    // a claim, its renewal or release, or a note of this host's own still
-    // governs as this host last agreed, and so never refuses; nor does one
-    // whose incoming change, as in a strict delta, leaves its governing
-    // fields as this host holds them and only adds shared notes or activity.
-    // What this host last agreed is what it published since the last import,
-    // when it did, and the baseline otherwise.
-    let baseline_agreed = baseline::entries(transaction, project, refusing.iter().copied())?;
-    let mut overlaps = BTreeMap::new();
-    let mut withheld_comparisons = BTreeMap::new();
-    for id in refusing.clone() {
-        let entry = baseline_agreed.get(&id);
-        // A retired task retains its native history but has no local
-        // exchange document. Ordinary addition admission owns its old ID.
-        if entry.is_some_and(|entry| entry.document.is_none()) {
-            refusing.remove(&id);
-            continue;
-        }
-        let agreed = match request.written.get(&id) {
-            Some(written) => written.as_ref(),
-            None => entry.and_then(|entry| entry.document.as_ref()),
-        };
-        let incoming = changes.get(&id).and_then(Option::as_ref);
-        if agreed.is_none() && incoming.is_none() {
-            continue;
-        }
-        let current = comparison_document(transaction, &head.profile, id, entry)?;
-        if current.as_ref().is_some_and(|current| {
-            agreed
-                .into_iter()
-                .chain(incoming)
-                .any(|document| crate::task_sync::shared::governing_equal(document, current))
-        }) {
-            refusing.remove(&id);
-        } else if changes.contains_key(&id) && real_overlap(agreed, current.as_ref(), incoming) {
-            let overlap = TaskTextOverlap {
-                task: id,
-                incoming_commit: request.incoming.commit.clone(),
-                base: agreed.cloned(),
-                local: current,
-                incoming: incoming.cloned(),
-            };
-            match retain_comparison(&mut comparison_budget, &overlap, inline_comparisons)? {
-                Some(limit) => {
-                    withheld_comparisons.insert(id, limit);
-                }
-                None => {
-                    overlaps.insert(id, overlap);
-                }
-            }
-        }
-    }
+        FolderDeltaBasis::Verified(_) => None,
+    };
     // A task the last import held is read again at every import, whether or
     // not the incoming commit changed it. Beside this host's unpublished
-    // planning it stays held, and the rest of the import goes ahead.
-    if !refusing.is_empty()
-        && hold_back_beside_unpublished(
-            transaction,
-            request,
-            &head,
-            &published,
-            &refusing,
-            &mut changes,
-            &mut set_aside,
-        )?
-    {
-        seeds = changes.keys().copied().collect();
-        for document in changes.values().flatten() {
-            seeds.extend(
-                graph::document_edges(document)
-                    .into_iter()
-                    .map(|(_, target)| target),
-            );
+    // planning it stays held, and the rest of the import goes ahead. Only
+    // evaluate local governing differences when retried held tasks are present.
+    if changes.keys().any(|id| head.pending.contains_key(id)) {
+        let mut refusing = local
+            .iter()
+            .filter(|id| !head.pending.contains_key(*id) && !resolutions.contains_key(*id))
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if !refusing.is_empty() {
+            let baseline_agreed =
+                baseline::entries(transaction, project, refusing.iter().copied())?;
+            for id in refusing.clone() {
+                let entry = baseline_agreed.get(&id);
+                if entry.is_some_and(|entry| entry.document.is_none()) {
+                    refusing.remove(&id);
+                    continue;
+                }
+                let agreed = match request.written.get(&id) {
+                    Some(written) => written.as_ref(),
+                    None => entry.and_then(|entry| entry.document.as_ref()),
+                };
+                let incoming_doc = changes.get(&id).and_then(Option::as_ref);
+                if agreed.is_none() && incoming_doc.is_none() {
+                    continue;
+                }
+                let current = comparison_document(transaction, &head.profile, id, entry)?;
+                if current.as_ref().is_some_and(|current| {
+                    agreed.into_iter().chain(incoming_doc).any(|document| {
+                        crate::task_sync::shared::governing_equal(document, current)
+                    })
+                }) {
+                    refusing.remove(&id);
+                }
+            }
+        }
+        if !refusing.is_empty()
+            && hold_back_beside_unpublished(
+                transaction,
+                request,
+                &head,
+                &published,
+                &refusing,
+                &mut changes,
+                &mut set_aside,
+            )?
+        {
+            seeds = changes.keys().copied().collect();
+            for document in changes.values().flatten() {
+                seeds.extend(
+                    graph::document_edges(document)
+                        .into_iter()
+                        .map(|(_, target)| target),
+                );
+            }
         }
     }
-    let exit = |commit: Option<&str>| {
-        format!(
-            ". If the data branch already holds another host's commits merged on top, {}",
-            crate::task_sync::data_worktree::set_aside_exit(commit)
-        )
-    };
     let committed = match &head.disk {
         FolderDisk::Committed { commit } => Some(commit.as_str()),
-        FolderDisk::Written { .. } | FolderDisk::Unbound => None,
+        FolderDisk::Written { from, .. } => Some(from.commit.as_str()),
+        FolderDisk::Unbound => None,
     };
     // The commit the last export was written onto, when that export never
     // reached a commit: its task files are this host's last known state.
@@ -894,6 +1136,7 @@ fn apply_on(
         FolderDisk::Written { from, .. } => Some(from.commit.as_str()),
         FolderDisk::Committed { .. } | FolderDisk::Unbound => None,
     };
+    seed_empty_folder_baseline(transaction, &head, request.now)?;
     let (_, application) = selected::admit_on(
         transaction,
         project,
@@ -901,11 +1144,66 @@ fn apply_on(
         request.actor,
         &changes,
         seeds,
-        // A task this host exported is shared even before any import put it
-        // in the baseline, so another host may remove it.
         &published,
         |read| {
-            let touched = read.intersection(&refusing).copied().collect::<Vec<_>>();
+            let compared = read
+                .intersection(&local)
+                .filter(|id| !head.pending.contains_key(id) && !resolutions.contains_key(id))
+                .copied()
+                .collect::<Vec<_>>();
+            if compared.is_empty() {
+                return Ok(());
+            }
+            let agreed_entries = baseline::entries(transaction, project, compared.iter().copied())?;
+            let mut touched = Vec::new();
+            let mut overlaps = BTreeMap::new();
+            let mut withheld_comparisons = BTreeMap::new();
+            for id in compared {
+                let entry = agreed_entries.get(&id);
+                // A retired task retains its native history but has no local
+                // exchange document. Ordinary addition admission owns its old ID.
+                if entry.is_some_and(|entry| entry.document.is_none()) {
+                    continue;
+                }
+                let before = match request.written.get(&id) {
+                    Some(written) => written.as_ref(),
+                    None => entry.and_then(|entry| entry.document.as_ref()),
+                };
+                let incoming_doc = changes.get(&id).and_then(Option::as_ref);
+                if before.is_none() && incoming_doc.is_none() {
+                    touched.push(id);
+                    continue;
+                }
+                let current = comparison_document(transaction, &head.profile, id, entry)?;
+                // Only governing changes conflict. Notes, activity and execution
+                // state do not replace shared planning.
+                if current.as_ref().is_some_and(|current| {
+                    before.into_iter().chain(incoming_doc).any(|document| {
+                        crate::task_sync::shared::governing_equal(document, current)
+                    })
+                }) {
+                    continue;
+                }
+                if changes.contains_key(&id) && real_overlap(before, current.as_ref(), incoming_doc)
+                {
+                    let overlap = TaskTextOverlap {
+                        task: id,
+                        incoming_commit: incoming.commit.clone(),
+                        base: before.cloned(),
+                        local: current,
+                        incoming: incoming_doc.cloned(),
+                    };
+                    match retain_comparison(&mut comparison_budget, &overlap, inline_comparisons)? {
+                        Some(limit) => {
+                            withheld_comparisons.insert(id, limit);
+                        }
+                        None => {
+                            overlaps.insert(id, overlap);
+                        }
+                    }
+                }
+                touched.push(id);
+            }
             if touched.is_empty() {
                 return Ok(());
             }
@@ -937,8 +1235,8 @@ fn apply_on(
                 )));
             }
             Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-                "local planning of {names} changed since the last export or import; export and commit it, then import again{}{comparison}",
-                exit(committed)
+                "local planning of {names} changed since the last confirmed export or import; export and commit it, then import again. If the data branch already holds another host's commits merged on top, {}{comparison}",
+                crate::task_sync::data_worktree::set_aside_exit(committed, include_memories)
             )))
         },
         request.now,
@@ -984,75 +1282,29 @@ fn apply_on(
         .collect::<BTreeMap<_, _>>();
     let mut tasks = application.tasks;
     tasks.extend(set_aside);
-    // A task this host exported is shared once a commit carries it, so this
-    // import records it in the baseline, and every later import decides its
-    // changes and its removal as a member's: one the incoming commit holds as
-    // this host wrote it joins with that document, and one whose incoming
-    // change or removal admission held or refused joins with this host's
-    // document, held. The exported set clears with this import, so a task left
-    // out here would read as never published to every later one. An admitted
-    // removal of one retires it, so no later export, rebuild included,
-    // publishes it again.
-    let mut recorded_changes = applied.clone();
-    let held_published = unapplied
-        .iter()
-        .filter(|id| published.contains(*id) && changes.contains_key(*id))
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let removed = applied
-        .iter()
-        .filter(|(_, document)| document.is_none())
-        .map(|(id, _)| *id)
-        .collect::<BTreeSet<_>>();
-    let known = baseline::entries(
-        transaction,
-        project,
-        held_published.iter().chain(&removed).copied(),
-    )?;
-    let joining = held_published
-        .into_iter()
-        .filter(|id| !known.contains_key(id))
-        .collect::<BTreeSet<_>>();
-    if !joining.is_empty() {
-        let captured = super::capture::capture_on(transaction, project, request.profile, joining)?;
-        for (id, task) in captured.documents {
-            if let crate::task_sync::CapturedTask::Present(document) = task {
-                recorded_changes.insert(id, Some(*document));
-            }
-        }
-    }
-    // The shared documents held back above join now, beside the tasks they
-    // name; an incoming change admission applied to one wins.
-    recorded_changes.extend(
-        deferred_shared
-            .into_iter()
-            .filter(|(id, _)| !applied.contains_key(id)),
-    );
-    // A change admission applied as this host published it is in the
-    // baseline already.
-    recorded_changes.retain(|id, document| already_joined.get(id) != Some(&*document));
-    if !recorded_changes.is_empty() {
-        let retired_unshared = removed
-            .into_iter()
-            .filter(|id| !known.contains_key(id))
-            .collect();
-        // What each task's baseline holds now, after the join before
-        // admission, so that an imported head advances to this record even
-        // when it returns a task to the bytes it held before that join.
-        let prior = baseline::entries(transaction, project, recorded_changes.keys().copied())?;
+    if let Some(join) = legacy_join {
+        join.finish(
+            transaction,
+            request,
+            &applied,
+            &unapplied,
+            &changes,
+            &published,
+        )?;
+    } else if !applied.is_empty() {
+        let ids = applied.keys().copied().collect::<Vec<_>>();
+        let prior = baseline::entries(transaction, project, ids.iter().copied())?;
         let recorded = baseline::head(transaction, project)?.map(|head| head.record);
-        let advanced = recorded_changes.keys().copied().collect::<Vec<_>>();
-        baseline::append_retiring(
+        baseline::append(
             transaction,
             project,
             recorded,
-            recorded_changes,
-            retired_unshared,
+            applied.clone(),
             None,
             request.profile,
             request.now,
         )?;
-        reconciliation::advance_on(transaction, project, advanced, &prior)?;
+        reconciliation::advance_on(transaction, project, ids, &prior)?;
     }
     for task in applied.values().filter_map(Option::as_ref) {
         super::reported::refresh_restored_completion_on(
@@ -1116,25 +1368,24 @@ fn apply_on(
             origin_machine: head.profile.origin_machine.clone(),
             ..request.profile.clone()
         },
-        previous: Some(id),
+        previous: Some(request.head.clone()),
         reason: FolderHeadReason::Import,
         cut: after,
         // The folder on disk is the incoming commit, held tasks included:
         // the next import reads them again at its own incoming commit.
-        inventory_root: request.incoming.inventory_root,
-        task_count: request.incoming.task_count,
-        task_bytes: request.incoming.task_bytes,
-        source: Some(request.incoming.clone()),
+        inventory_root: incoming.inventory_root,
+        task_count: incoming.task_count,
+        task_bytes: incoming.task_bytes,
+        source: Some(incoming.clone()),
         disk: FolderDisk::Committed {
-            commit: request.incoming.commit.clone(),
+            commit: incoming.commit,
         },
         pending,
         // The cut moves past the local changes this import did not touch;
         // they stay owed to the next export.
         unexported: local,
-        // This import read every task the earlier exports wrote again.
+        // An import starts the next exchange at the selected committed folder.
         exported: BTreeMap::new(),
-        // A rewritten folder is never imported incrementally.
         rewritten: false,
     };
     folder_head::append_on(transaction, &next)?;

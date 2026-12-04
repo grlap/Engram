@@ -652,7 +652,7 @@ pub struct PublicationLock {
 }
 
 impl PublicationLock {
-    pub(in crate::task_sync) fn validate(&self, data: &DataWorktree) -> Result<()> {
+    pub(crate) fn validate(&self, data: &DataWorktree) -> Result<()> {
         ensure!(
             self.git_directory == data.git_directory,
             "memory publication fence belongs to another checkout"

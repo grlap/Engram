@@ -6,12 +6,12 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 mod evidence;
-mod memories;
+pub(super) mod memories;
 
 use super::delta::{self, Change, Reader};
 use crate::{
     ObjectId, ProjectId,
-    task_sync::{TaskSyncRefusal, TaskTree, directory::FolderBasis},
+    task_sync::{TaskSyncRefusal, TaskTree, directory::FolderBasis, memories::KeyHistory},
 };
 
 /// Exact local commit bytes observed without creating a retention reference.
@@ -30,6 +30,12 @@ pub struct CommitTaskSnapshot {
     pub tree: TaskTree,
     /// Embedded export comparison may be stale after a task-text merge.
     pub envelope: FolderBasis,
+}
+
+pub(crate) struct CommitFolderSnapshot {
+    pub tasks: CommitTaskSnapshot,
+    pub memories: BTreeMap<String, KeyHistory>,
+    pub memory_bytes: usize,
 }
 
 /// Parse the same commit object for cold reads and explicit retained execution.
@@ -173,7 +179,7 @@ pub(super) fn read_with_limit(
 ) -> Result<CommitTaskSnapshot> {
     let _warning = crate::operation_time::Warning::start("Git task snapshot read");
     let reader = Reader::cold(repository, project)?;
-    read_selected(&reader, project, commit, byte_limit)
+    Ok(read_selected(&reader, project, commit, byte_limit)?.tasks)
 }
 
 pub(crate) fn read_task_snapshot_bounded(
@@ -182,6 +188,15 @@ pub(crate) fn read_task_snapshot_bounded(
     commit: &str,
     deadline: std::time::Duration,
 ) -> Result<CommitTaskSnapshot> {
+    Ok(read_folder_snapshot_bounded(repository, project, commit, deadline)?.tasks)
+}
+
+pub(crate) fn read_folder_snapshot_bounded(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    deadline: std::time::Duration,
+) -> Result<CommitFolderSnapshot> {
     let _warning = crate::operation_time::Warning::start("Git task snapshot read");
     let reader = Reader::bounded(repository, project, deadline)?;
     read_selected(&reader, project, commit, delta::MAX_DELTA_BYTES)
@@ -192,7 +207,7 @@ fn read_selected(
     project: &ProjectId,
     commit: &str,
     byte_limit: usize,
-) -> Result<CommitTaskSnapshot> {
+) -> Result<CommitFolderSnapshot> {
     let commit = reader.commit_object(commit, "cold audit")?;
     let (envelope, mut metadata_bytes, memory_profile) =
         reader.metadata_with_size(&commit.tree, project)?;
@@ -201,6 +216,8 @@ fn read_selected(
     let root = roots.first().context("task snapshot root disappeared")?;
     let entries = reader.entries(&root.oid, &[])?;
     let mut changes = Vec::new();
+    let mut histories = BTreeMap::new();
+    let mut memory_bytes = 0;
     for entry in entries {
         match entry.name.as_str() {
             "project.json" => (), // The same immutable blob was strictly decoded above.
@@ -239,8 +256,9 @@ fn read_selected(
                     memory_profile,
                     "memory Git tree requires its advertised project capability"
                 );
+                (histories, memory_bytes) = memories::read(reader, &entry, project)?;
                 metadata_bytes = metadata_bytes
-                    .checked_add(memories::validate(reader, &entry, project)?)
+                    .checked_add(memory_bytes)
                     .context("memory snapshot byte overflow")?;
             }
             _ => {
@@ -270,9 +288,13 @@ fn read_selected(
     };
     tree.validate_folder()
         .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-    Ok(CommitTaskSnapshot {
-        commit,
-        tree,
-        envelope,
+    Ok(CommitFolderSnapshot {
+        tasks: CommitTaskSnapshot {
+            commit,
+            tree,
+            envelope,
+        },
+        memories: histories,
+        memory_bytes,
     })
 }

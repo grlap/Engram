@@ -2,6 +2,7 @@ use super::*;
 use engram::task_sync::data_worktree::DataWorktree;
 use std::collections::BTreeMap;
 
+#[track_caller]
 fn success(output: Output) -> Output {
     assert!(
         output.status.success(),
@@ -132,6 +133,34 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+fn copy_tree(source: &Path, target: &Path) {
+    fs::create_dir(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        assert!(!kind.is_symlink());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target.join(entry.file_name()));
+        } else {
+            fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn combined_folder_head(home: &Path) -> engram::ObjectId {
+    let project = ProjectId("memory-cli-fixture".into());
+    let profile = ExportProfile {
+        include_notes: false,
+        origin_machine: None,
+    };
+    SqliteStore::open(project_database_path(home, &project))
+        .unwrap()
+        .task_sync_folder_head(&project, &profile)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
 fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     fn collect(
         root: &Path,
@@ -237,6 +266,13 @@ fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_ret
     git(data, &["add", ".engram"]);
     git(data, &["commit", "-m", "Record first revision"]);
     success(sync_output(
+        &author_home,
+        &marker,
+        "import",
+        &folder,
+        &export_args,
+    ));
+    success(sync_output(
         &peer_home,
         &marker,
         "import",
@@ -257,6 +293,13 @@ fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_ret
     ));
     git(data, &["add", ".engram"]);
     git(data, &["commit", "-m", "Record peer suffix"]);
+    success(sync_output(
+        &peer_home,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
     let project = ProjectId("memory-cli-fixture".into());
     let store = SqliteStore::open(project_database_path(&peer_home, &project)).unwrap();
     let suffix = store
@@ -271,9 +314,14 @@ fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_ret
         &marker,
         "import",
         &folder,
-        &["--include-memories", "--empty-basis", "--json", "--dry-run"],
+        &["--include-memories", "--json", "--dry-run"],
     );
-    assert_eq!(pending.status.code(), Some(3));
+    assert_eq!(
+        pending.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&pending.stderr)
+    );
     let receipt: Value = serde_json::from_slice(&pending.stdout).unwrap();
     let conflict = &receipt["memories"][0];
     assert_eq!(conflict["status"], "memory_concurrent_retirement");
@@ -289,7 +337,7 @@ fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_ret
     );
     // Advance the task comparison basis to the peer commit. The memory
     // retirement still needs its own explicit decision.
-    let applied = sync_output(&author_home, &marker, "import", &folder, &import_args);
+    let applied = sync_output(&author_home, &marker, "import", &folder, &export_args);
     assert_eq!(applied.status.code(), Some(3), "{applied:?}");
     let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(
@@ -345,12 +393,19 @@ fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_ret
     );
     git(data, &["add", ".engram"]);
     git(data, &["commit", "-m", "Explicitly retire unseen suffix"]);
+    success(sync_output(
+        &author_home,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
     let received = success(sync_output(
         &peer_home,
         &marker,
         "import",
         &folder,
-        &import_args,
+        &export_args,
     ));
     let receipt: Value = serde_json::from_slice(&received.stdout).unwrap();
     let retired = &receipt["memories"][0]["outcome"];
@@ -452,7 +507,7 @@ fn memory_sync_cli_invalid_committed_envelope_refuses_before_export_writes() {
 
 #[test]
 fn memory_sync_cli_withholds_a_key_whose_target_a_held_removal_keeps_out_of_the_folder() {
-    let (owned, marker, home) = setup();
+    let (_owned, marker, home) = setup();
     let folder = data_worktree::folder(&marker);
     let data = folder.parent().unwrap();
     work(&home, &marker, &["add", "Retiring target"]);
@@ -474,8 +529,6 @@ fn memory_sync_cli_withholds_a_key_whose_target_a_held_removal_keeps_out_of_the_
         })
         .and_then(|path| path.file_stem()?.to_str().map(str::to_owned))
         .unwrap();
-    let basis = owned.path().join("own-basis.json");
-    fs::copy(folder.join("project.json"), &basis).unwrap();
     git(data, &["add", ".engram"]);
     git(data, &["commit", "-m", "Publish the target"]);
     success(sync_output(
@@ -483,12 +536,7 @@ fn memory_sync_cli_withholds_a_key_whose_target_a_held_removal_keeps_out_of_the_
         &marker,
         "import",
         &folder,
-        &[
-            "--include-memories",
-            "--basis",
-            basis.to_str().unwrap(),
-            "--json",
-        ],
+        &["--include-memories", "--json"],
     ));
     work(
         &home,
@@ -634,14 +682,64 @@ fn memory_sync_cli_incremental_import_applies_new_memories() {
         &["remember", "second rule", "--key", "second"],
     );
     work(&source, &marker, &["add", "second task"]);
-    export_and_commit("Record the second exchange");
-    let imported = success(sync_output(
-        &target,
+    success(sync_output(
+        &source,
         &marker,
-        "import",
+        "export",
         &folder,
         &["--include-memories", "--json"],
     ));
+    git(
+        data,
+        &["add", "--", ".engram/project.json", ".engram/tasks"],
+    );
+    git(data, &["commit", "-m", "Record the task exchange alone"]);
+
+    let import = || {
+        sync_output(
+            &target,
+            &marker,
+            "import",
+            &folder,
+            &["--include-memories", "--json"],
+        )
+    };
+    let assert_uncommitted = || {
+        let refused = refusal_json(&import());
+        assert_eq!(
+            refused["error"]["code"], "task_sync_commit_context_required",
+            "{refused}"
+        );
+    };
+    assert_uncommitted();
+
+    let excludes = owned.path().join("ignore-second-memory");
+    fs::write(&excludes, "/.engram/memories/second/\n").unwrap();
+    git(
+        data,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    git(
+        data,
+        &["check-ignore", "--", ".engram/memories/second/head.json"],
+    );
+    assert_uncommitted();
+
+    fs::write(excludes, "").unwrap();
+    git(data, &["add", "--", ".engram/memories"]);
+    assert_uncommitted();
+    let project = ProjectId("memory-cli-fixture".into());
+    let store = SqliteStore::open(project_database_path(&target, &project)).unwrap();
+    assert!(
+        store
+            .project_memory_sync_head(&project, "second")
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+
+    git(data, &["commit", "-m", "Record the shared memory"]);
+    let imported = success(import());
     let receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
     assert_eq!(receipt["route"], "incremental", "{receipt}");
     assert!(
@@ -652,7 +750,6 @@ fn memory_sync_cli_incremental_import_applies_new_memories() {
             .any(|entry| entry["key"] == "second" && entry["status"] == "applied"),
         "{receipt}"
     );
-    let project = ProjectId("memory-cli-fixture".into());
     let store = SqliteStore::open(project_database_path(&target, &project)).unwrap();
     let observed = DataWorktree::observe(marker.parent().unwrap(), data, "engram-data").unwrap();
     let published = directory::read_resolved_data_folder_with_memories(&observed).unwrap();
@@ -803,6 +900,7 @@ fn memory_sync_cli_import_reports_refusals_and_requires_explicit_seed_override()
             .any(|entry| entry["key"] == "seed" && entry["status"] == "refused")
     );
     let mut override_args = args.to_vec();
+    override_args.retain(|flag| *flag != "--empty-basis");
     override_args.push("--mark-untagged-seeds");
     let second = sync_output(&target, &marker, "import", &folder, &override_args);
     assert_eq!(second.status.code(), Some(3));
@@ -849,4 +947,392 @@ fn memory_sync_cli_concurrent_publication_refuses_before_task_writes() {
     assert!(!refused.status.success());
     assert_eq!(files(&folder), before);
     drop(held);
+}
+
+#[test]
+fn memory_sync_cli_committed_imports_preserve_git_memory_bodies() {
+    let (owned, marker, source) = setup();
+    let target = owned.path().join("second-home");
+    let project = ProjectId("memory-cli-fixture".into());
+    task_sync_opt_in::enable(&target, &project.0);
+    success(command(&target, &marker).arg("init").output().unwrap());
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    for (route, key, body) in [
+        ("enrol", "first", "First rule with $Id$"),
+        ("incremental", "second", "Second rule with $Id$"),
+    ] {
+        if route == "enrol" {
+            work(&source, &marker, &["remember", body, "--key", key]);
+            success(sync_output(
+                &source,
+                &marker,
+                "export",
+                &folder,
+                &["--include-memories", "--json"],
+            ));
+            fs::write(folder.join(".gitattributes"), "memories/*/*.json ident\n").unwrap();
+        } else {
+            // Publish the new key and task independently, then add them to
+            // the receiver's Git branch as a peer change.
+            let (_peer, peer_marker, peer_home) = setup();
+            let peer_folder = data_worktree::folder(&peer_marker);
+            work(&peer_home, &peer_marker, &["remember", body, "--key", key]);
+            work(
+                &peer_home,
+                &peer_marker,
+                &["add", "A task beside the second rule"],
+            );
+            success(sync_output(
+                &peer_home,
+                &peer_marker,
+                "export",
+                &peer_folder,
+                &["--include-memories", "--json"],
+            ));
+            let memory_dir = Path::new("memories").join(key);
+            copy_tree(&peer_folder.join(&memory_dir), &folder.join(&memory_dir));
+            let tasks = folder.join("tasks");
+            fs::create_dir_all(&tasks).unwrap();
+            for entry in fs::read_dir(peer_folder.join("tasks")).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), tasks.join(entry.file_name())).unwrap();
+            }
+        }
+        git(data, &["add", "--", ".engram"]);
+        git(data, &["commit", "-m", "Publish a memory"]);
+
+        let revision = fs::read_dir(folder.join("memories").join(key))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name != "head.json")
+            .unwrap();
+        let relative = format!(".engram/memories/{key}/{revision}");
+        let path = data.join(&relative);
+        fs::remove_file(&path).unwrap();
+        git(data, &["checkout", "--", &relative]);
+        assert!(fs::read_to_string(&path).unwrap().contains("$Id: "));
+
+        let mut args = vec!["--include-memories", "--json"];
+        if route == "enrol" {
+            args.push("--empty-basis");
+        }
+        let imported = success(sync_output(&target, &marker, "import", &folder, &args));
+        let receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
+        assert_eq!(receipt["route"], route, "{receipt}");
+        if route == "incremental" {
+            assert_eq!(receipt["task_count"], 1, "{receipt}");
+        }
+        assert!(
+            receipt["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|memory| memory["key"] == key && memory["status"] == "applied"),
+            "{receipt}"
+        );
+
+        let memory = success(
+            command(&target, &marker)
+                .args([
+                    "work",
+                    "--actor-id",
+                    "memory-fixture",
+                    "--session-id",
+                    "memory-session",
+                    "memories",
+                    key,
+                    "--full",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        );
+        let memory: Value = serde_json::from_slice(&memory.stdout).unwrap();
+        assert_eq!(memory["body"], body);
+    }
+}
+
+#[test]
+fn memory_sync_cli_bootstrap_requires_an_ordinary_committed_memory_file() {
+    let (owned, marker, source) = setup();
+    let target = owned.path().join("second-home");
+    let project = ProjectId("memory-cli-fixture".into());
+    task_sync_opt_in::enable(&target, &project.0);
+    success(command(&target, &marker).arg("init").output().unwrap());
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    work(
+        &source,
+        &marker,
+        &["remember", "first rule", "--key", "first"],
+    );
+    success(sync_output(
+        &source,
+        &marker,
+        "export",
+        &folder,
+        &["--include-memories", "--json"],
+    ));
+    let head = ".engram/memories/first/head.json";
+    git(data, &["config", "core.filemode", "false"]);
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["update-index", "--chmod=+x", "--", head]);
+    git(
+        data,
+        &["commit", "-m", "Publish memory with an executable head"],
+    );
+    let import = || {
+        sync_output(
+            &target,
+            &marker,
+            "import",
+            &folder,
+            &["--include-memories", "--empty-basis", "--json"],
+        )
+    };
+    let refused = import();
+    assert!(!refused.status.success());
+    let store = SqliteStore::open(project_database_path(&target, &project)).unwrap();
+    assert!(
+        store
+            .project_memory_sync_head(&project, "first")
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+
+    git(data, &["update-index", "--chmod=-x", "--", head]);
+    git(
+        data,
+        &["commit", "-m", "Correct the committed memory file mode"],
+    );
+    let imported = success(import());
+    let receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(receipt["route"], "enrol", "{receipt}");
+    let store = SqliteStore::open(project_database_path(&target, &project)).unwrap();
+    assert!(
+        store
+            .project_memory_sync_head(&project, "first")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn memory_sync_cli_bootstrap_refuses_ignored_memories_before_and_after_first_commit() {
+    let (owned, marker, source) = setup();
+    let receiver = owned.path().join("receiver-home");
+    let project = ProjectId("memory-cli-fixture".into());
+    task_sync_opt_in::enable(&receiver, &project.0);
+    success(command(&receiver, &marker).arg("init").output().unwrap());
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    for (key, body) in [("first", "Published rule"), ("second", "Loose rule")] {
+        work(&source, &marker, &["remember", body, "--key", key]);
+    }
+    success(sync_output(
+        &source,
+        &marker,
+        "export",
+        &folder,
+        &["--include-memories", "--json"],
+    ));
+    let excludes = owned.path().join("ignore-bootstrap-memory");
+    git(
+        data,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    let import = || {
+        sync_output(
+            &receiver,
+            &marker,
+            "import",
+            &folder,
+            &["--include-memories", "--empty-basis", "--json"],
+        )
+    };
+    let database = project_database_path(&receiver, &project);
+    let assert_ignored = |rule| {
+        fs::write(&excludes, rule).unwrap();
+        git(
+            data,
+            &["check-ignore", "--", ".engram/memories/second/head.json"],
+        );
+        let error = refusal_json(&import());
+        assert_eq!(error["error"]["code"], "task_sync_commit_context_required");
+        let store = SqliteStore::open(&database).unwrap();
+        for key in ["first", "second"] {
+            assert!(
+                store
+                    .project_memory_sync_head(&project, key)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    };
+    // Git can report the ignored parent rather than the selected memory path.
+    assert_ignored("/.engram/\n");
+    fs::write(&excludes, "").unwrap();
+    git(
+        data,
+        &[
+            "add",
+            "--",
+            ".engram/project.json",
+            ".engram/memories/first",
+        ],
+    );
+    git(data, &["commit", "-m", "Publish the first memory only"]);
+    assert_ignored("/.engram/memories/second/\n");
+
+    fs::write(excludes, "").unwrap();
+    git(data, &["add", "--", ".engram/memories/second"]);
+    git(data, &["commit", "-m", "Publish the second memory"]);
+    let receipt: Value = serde_json::from_slice(&success(import()).stdout).unwrap();
+    assert_eq!(receipt["route"], "enrol");
+    let store = SqliteStore::open(database).unwrap();
+    for key in ["first", "second"] {
+        assert!(
+            store
+                .project_memory_sync_head(&project, key)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn memory_sync_cli_loose_bootstrap_names_combined_saved_basis() {
+    let (_source, source_marker, source) = setup();
+    let (_target, marker, home) = setup();
+    work(&source, &source_marker, &["add", "Shared task"]);
+    work(
+        &source,
+        &source_marker,
+        &["remember", "Shared rule", "--key", "rule"],
+    );
+    let args = ["--include-memories", "--json"];
+    let source_folder = data_worktree::folder(&source_marker);
+    success(sync_output(
+        &source,
+        &source_marker,
+        "export",
+        &source_folder,
+        &args,
+    ));
+    let folder = data_worktree::folder(&marker);
+    data_worktree::clear(&marker);
+    copy_tree(&source_folder, &folder);
+    let checkout = folder.parent().unwrap();
+    let refused = refusal_json(&sync_output(&home, &marker, "import", &folder, &args));
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let reason = refused["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories`"),
+        "{reason}"
+    );
+    let (_populated, populated_marker, populated_home) = setup();
+    work(&populated_home, &populated_marker, &["add", "Local task"]);
+    let populated_folder = data_worktree::folder(&populated_marker);
+    data_worktree::clear(&populated_marker);
+    copy_tree(&source_folder, &populated_folder);
+    let refused = refusal_json(&sync_output(
+        &populated_home,
+        &populated_marker,
+        "import",
+        &populated_folder,
+        &["--include-memories", "--empty-basis", "--json"],
+    ));
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let reason = refused["error"]["details"]["reason"].as_str().unwrap();
+    assert!(reason.contains("empty project"), "{reason}");
+    assert!(
+        reason.contains("`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories`"),
+        "{reason}"
+    );
+    let imported = success(sync_output(
+        &home,
+        &marker,
+        "import",
+        &folder,
+        &["--include-memories", "--empty-basis", "--json"],
+    ));
+    let receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(receipt["route"], "enrol-unbound");
+    git(checkout, &["add", "--", ".engram"]);
+    git(checkout, &["commit", "-m", "Commit the received folder"]);
+    let head = combined_folder_head(&home);
+    let before = files(&folder);
+
+    let refused = refusal_json(&sync_output(&home, &marker, "export", &folder, &args));
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let reason = refused["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`engram task-sync export DIRECTORY --rebuild --include-memories`"),
+        "{reason}"
+    );
+    assert_eq!(combined_folder_head(&home), head);
+    assert_eq!(files(&folder), before);
+
+    let refused = refusal_json(&sync_output(&home, &marker, "import", &folder, &args));
+    assert_eq!(
+        refused["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let reason = refused["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories`"),
+        "{reason}"
+    );
+    assert_eq!(combined_folder_head(&home), head);
+    assert_eq!(files(&folder), before);
+}
+
+#[test]
+fn memory_sync_cli_divergent_planning_names_combined_confirmation() {
+    let (_owned, marker, home) = setup();
+    work(&home, &marker, &["add", "Shared task"]);
+    let folder = data_worktree::folder(&marker);
+    let checkout = folder.parent().unwrap();
+    let args = ["--include-memories", "--json"];
+    success(sync_output(&home, &marker, "export", &folder, &args));
+    git(checkout, &["add", "--", ".engram"]);
+    git(checkout, &["commit", "-m", "Publish the combined folder"]);
+    success(sync_output(&home, &marker, "export", &folder, &args));
+
+    let path = fs::read_dir(folder.join("tasks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = path.file_stem().unwrap().to_str().unwrap();
+    work(&home, &marker, &["update", id, "--title", "Local edit"]);
+    let mut task: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    task["title"] = "Peer edit".into();
+    fs::write(&path, serde_json::to_vec_pretty(&task).unwrap()).unwrap();
+    git(checkout, &["add", "--", ".engram/tasks"]);
+    git(checkout, &["commit", "-m", "Receive a task edit"]);
+    let head = combined_folder_head(&home);
+    let before = files(&folder);
+
+    let refused = refusal_json(&sync_output(&home, &marker, "import", &folder, &args));
+    assert_eq!(refused["error"]["code"], "task_sync_divergent_planning");
+    let reason = refused["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`engram task-sync export DIRECTORY --include-memories`"),
+        "{reason}"
+    );
+    assert_eq!(combined_folder_head(&home), head);
+    assert_eq!(files(&folder), before);
 }

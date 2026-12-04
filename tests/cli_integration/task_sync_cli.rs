@@ -131,7 +131,9 @@ fn snapshot_output(
         _ => panic!("unsupported snapshot operation"),
     }
     let mut extra = extra.to_vec();
-    extra.push("--rebuild");
+    if !extra.contains(&"--empty-basis") {
+        extra.push("--rebuild");
+    }
     let output = sync_output(
         home,
         marker,
@@ -267,6 +269,17 @@ fn task_sync_cli_round_trips_a_git_folder_without_creating_runtime_state() {
             .export_basis,
         Some(original.export_basis)
     );
+    let empty = fixture.path().join("empty-own-basis");
+    directory::write_folder(
+        &empty,
+        &engram::task_sync::TaskTree {
+            project: original.tree.project.clone(),
+            tasks: Vec::new(),
+        },
+        &original.profile,
+    )
+    .unwrap();
+    let empty_basis = basis(&empty);
 
     // A dry run performs the import and leaves nothing behind.
     let database = project_database_path(&target, &project);
@@ -276,7 +289,7 @@ fn task_sync_cli_round_trips_a_git_folder_without_creating_runtime_state() {
         &marker,
         "import",
         &path,
-        &["--empty-basis", "--dry-run"],
+        &["--basis", &empty_basis, "--dry-run"],
     );
     assert_eq!(
         (&dry["dry_run"], &dry["changed"]),
@@ -301,7 +314,13 @@ fn task_sync_cli_round_trips_a_git_folder_without_creating_runtime_state() {
     assert_eq!(feed_rows(&database, true), 0);
     assert_eq!(receipts(&database), no_receipts);
 
-    let first = exchange_snapshot(&target, &marker, "import", &path, &["--empty-basis"]);
+    let first = exchange_snapshot(
+        &target,
+        &marker,
+        "import",
+        &path,
+        &["--basis", &empty_basis],
+    );
     assert_eq!(
         (&first["dry_run"], &first["changed"]),
         (&Value::Bool(false), &Value::Bool(true))
@@ -309,7 +328,13 @@ fn task_sync_cli_round_trips_a_git_folder_without_creating_runtime_state() {
     // The exact repeat replays its first receipt and records nothing more;
     // a dry run of it predicts that replay.
     assert_eq!(
-        exchange_snapshot(&target, &marker, "import", &path, &["--empty-basis"]),
+        exchange_snapshot(
+            &target,
+            &marker,
+            "import",
+            &path,
+            &["--basis", &empty_basis]
+        ),
         first
     );
     let committed = receipts(&database);
@@ -321,7 +346,7 @@ fn task_sync_cli_round_trips_a_git_folder_without_creating_runtime_state() {
             &marker,
             "import",
             &path,
-            &["--empty-basis", "--dry-run"]
+            &["--basis", &empty_basis, "--dry-run"]
         ),
         predicted
     );
@@ -649,7 +674,13 @@ fn task_sync_enrolled_hosts_exchange_new_tasks_both_ways_with_notes_and_activity
     let empty = fixture.path().join("empty");
     exchange_snapshot(&host_a, &marker, "export", &empty, &notes_a);
     for home in [&host_a, &host_b] {
-        let enrolled = exchange_snapshot(home, &marker, "import", &empty, &["--empty-basis"]);
+        let enrolled = exchange_snapshot(
+            home,
+            &marker,
+            "import",
+            &empty,
+            &["--basis", &basis(&empty)],
+        );
         assert_eq!(enrolled["changed"], true);
     }
 
@@ -801,6 +832,23 @@ fn task_sync_cli_uses_only_data_worktree_and_keeps_code_source_unchanged() {
     let code_index = fs::read(fixture.path().join(".git/index")).unwrap();
     let data = folder.parent().unwrap();
     let data_branch = data_worktree::git(data, &["symbolic-ref", "HEAD"]);
+    fs::create_dir(&folder).unwrap();
+    // Commit the data folder policy before producing the exact export.
+    fs::write(folder.join(".gitignore"), "*.pending\n").unwrap();
+    fs::write(folder.join(".gitattributes"), "*.json text eol=lf\n").unwrap();
+    data_worktree::git(data, &["add", "--", ".engram"]);
+    data_worktree::git(
+        data,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "Configure the data folder",
+        ],
+    );
     let exported = sync_output(&source, &marker, "export", &folder, &["--json"]);
     assert!(
         exported.status.success(),
@@ -828,10 +876,6 @@ fn task_sync_cli_uses_only_data_worktree_and_keeps_code_source_unchanged() {
             "Publish shared planning",
         ],
     );
-    // Policy files belong to the data folder and survive a repeat, which
-    // finds nothing changed and writes nothing.
-    fs::write(folder.join(".gitignore"), "*.pending\n").unwrap();
-    fs::write(folder.join(".gitattributes"), "*.json text eol=lf\n").unwrap();
     let repeat = sync_output(&source, &marker, "export", &folder, &["--json"]);
     assert!(
         repeat.status.success(),

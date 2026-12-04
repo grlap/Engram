@@ -41,6 +41,12 @@ fn task_sync_export_requires_the_fixed_data_folder_even_when_other_parent_exists
     assert!(initial.status.success(), "{}", stderr(&initial));
     let receipt: Value = serde_json::from_slice(&initial.stdout).unwrap();
     assert_eq!(receipt["route"], "bootstrap");
+    let next = receipt["next"].as_array().unwrap();
+    assert!(
+        next.iter()
+            .filter_map(Value::as_str)
+            .any(|step| step.contains("`engram task-sync export DIRECTORY`"))
+    );
     let blocked = refusal(&export());
     assert_eq!(
         blocked["error"]["code"],
@@ -139,8 +145,13 @@ fn task_sync_json_oversized_note_keeps_byte_details_without_a_work_remedy() {
 
 /// The folder lands, and its exact repeat replays the same receipt.
 fn assert_imports_once(fixture: &Fixture, target: &Path, folder: &Path) {
+    let mut empty = directory::read_folder(folder).unwrap();
+    empty.tree.tasks.clear();
+    let saved = fixture.root.join("empty-basis");
+    directory::write_folder(&saved, &empty.tree, &empty.profile).unwrap();
+    let empty_basis = saved.join("project.json");
     let receipts = [0, 1].map(|_| {
-        let output = fixture.exchange_snapshot(target, "import", folder, true);
+        let output = fixture.import_with_basis(target, folder, &empty_basis, true);
         assert!(output.status.success(), "{}", stderr(&output));
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     });

@@ -76,11 +76,8 @@ pub struct FolderHead {
     /// removal. They stay owed to import until that import adjudicates them
     /// or an exact own commit becomes the comparison basis.
     pub exported: BTreeMap<WorkId, Option<String>>,
-    /// Whether a complete export rewrote the folder since the last import.
-    /// It publishes every task without tracking them in `exported`, so no
-    /// diff from `source` can show another host returning one of them to its
-    /// bytes there: the next import reads the complete folder against this
-    /// head instead. Later incremental exports keep it; an import clears it.
+    /// Whether a complete export rewrote the folder after its last import.
+    /// Exact confirmation or an applied import clears it.
     pub rewritten: bool,
 }
 
@@ -113,6 +110,7 @@ pub(crate) struct FolderExportConfirmation {
     pub(crate) expected: ObjectId,
     pub(crate) head: FolderHead,
     pub(crate) commit: String,
+    pub(crate) task_bytes: u64,
     pub(crate) changes: BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
 }
 
@@ -124,6 +122,7 @@ impl FolderExportConfirmation {
         head.disk = FolderDisk::Committed {
             commit: self.commit.clone(),
         };
+        head.task_bytes = self.task_bytes;
         head.exported.clear();
         head.rewritten = false;
         head
@@ -235,6 +234,63 @@ pub(in crate::storage::work) fn head_on(
         ));
     }
     Ok(Some((id, head)))
+}
+
+/// The latest task baseline must belong to the recorded Git comparison.
+pub(super) fn require_current_baseline_cut(
+    connection: &Connection,
+    head: &FolderHead,
+    include_memories: bool,
+) -> Result<(), StoreError> {
+    let baseline = super::baseline::head(connection, &head.project_id)?;
+    let latest = connection
+        .query_row(
+            "SELECT object_id, position FROM work_feed_entries
+             WHERE feed_kind = 'project' AND feed_id = ?1
+               AND object_kind = 'task_sync_import_planning'
+             ORDER BY position DESC LIMIT 1",
+            [&head.project_id.0],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    if baseline
+        .as_ref()
+        .map(|head| (head.record.as_str(), head.position))
+        != latest
+            .as_ref()
+            .map(|(id, position)| (id.as_str(), *position))
+    {
+        return Err(TaskSyncRefusal::FeedProjectionGap.invalid(
+            "the task baseline projection disagrees with the planning feed; repair the projections with `engram doctor --repair-projections`",
+        ));
+    }
+    let Some(baseline) = baseline else {
+        return Ok(());
+    };
+    if baseline.position <= head.cut.position {
+        return Ok(());
+    }
+    // An export can confirm the previous commit and record the next write
+    // together. The write keeps its planning cut, taken before confirmation.
+    // Its exact committed predecessor owns the ensuing baseline advance.
+    if let (FolderDisk::Written { from, .. }, Some(previous_id)) = (&head.disk, &head.previous)
+        && let Some(previous) = SqliteStore::get_typed_object_on::<FolderHead>(
+            connection,
+            previous_id,
+            FOLDER_HEAD_KIND,
+        )?
+        && previous.project_id == head.project_id
+        && previous.profile.include_notes == head.profile.include_notes
+        && previous.import_basis().as_ref() == Some(from)
+        && baseline.position <= previous.cut.position
+    {
+        super::producing_origin::check_cut_on(connection, &head.project_id, &previous.cut)?;
+        return Ok(());
+    }
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
+    Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+        "the task baseline advanced after the recorded folder cut; run `{recovery}` with your saved envelope"
+    )))
 }
 
 /// The import comparison base when a newer write is awaiting its commit.

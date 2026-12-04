@@ -7,18 +7,31 @@ use std::time::{Duration, Instant};
 
 use super::{git, setup::PrivateDirectory};
 
+pub(crate) fn saved_basis_import_command(include_memories: bool) -> &'static str {
+    if include_memories {
+        "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories"
+    } else {
+        "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json"
+    }
+}
+
 /// The forward-only way past another host's commits merged in before this
 /// host exported its own changes: a new commit sets their task files aside,
-/// this host exports on top, and reverting the set-aside commit brings them
-/// back for the import. The data branch only moves forward. `commit` is the
+/// this host exports and confirms its commit, and reverting the set-aside
+/// commit brings the peer changes back for import. `commit` is the
 /// folder this host last recorded, when it was a commit.
-pub(crate) fn set_aside_exit(commit: Option<&str>) -> String {
+pub(crate) fn set_aside_exit(commit: Option<&str>, include_memories: bool) -> String {
     let source = commit.map_or_else(
         || "COMMIT, the data branch's commit that holds this host's last export".to_owned(),
         str::to_owned,
     );
+    let memory_flag = if include_memories {
+        " --include-memories"
+    } else {
+        ""
+    };
     format!(
-        "set the other host's task changes aside without moving the branch back: in the data worktree run `git restore --source={source} --staged --worktree -- .engram/tasks` and commit that; import, then export and commit; then `git revert --no-edit` the set-aside commit, resolving any conflict on a task both hosts changed as an agent merge and committing it, and import"
+        "set the other host's task changes aside without moving the branch back. In the data worktree, run `git restore --source={source} --staged --worktree -- .engram/tasks` and commit the restored files, then import. Export and commit your planning, then confirm that exact commit by running `engram task-sync export DIRECTORY{memory_flag}` again with the same data branch and profile. Run `git revert --no-edit` on the set-aside commit. Resolve any conflict as an agent merge and commit the result. Then import again"
     )
 }
 
@@ -160,10 +173,27 @@ impl DataWorktree {
     /// # Errors
     /// Refuses a failed or unbounded Git status read, and drift.
     pub fn committed_folder(&self) -> Result<Option<String>> {
-        let Some(head) = &self.head else {
-            return Ok(None);
+        let (commit, _) = self.folder_import_tip(false)?;
+        Ok(commit)
+    }
+
+    /// Return the clean committed tip, if any, and whether Git ignored any
+    /// selected memory paths. Those paths must not enter a loose import.
+    pub(crate) fn folder_import_tip(
+        &self,
+        include_memories: bool,
+    ) -> Result<(Option<String>, bool)> {
+        if self.head.is_none() && !include_memories {
+            return Ok((None, false));
+        }
+        let (paths, ignored_memories) = self.folder_status(include_memories, include_memories)?;
+        self.revalidate()?;
+        let commit = if paths.is_empty() && !ignored_memories {
+            self.head.clone()
+        } else {
+            None
         };
-        Ok(self.folder_changes()?.is_empty().then(|| head.clone()))
+        Ok((commit, ignored_memories))
     }
 
     /// The observed HEAD commit, if the branch has one.
@@ -199,6 +229,15 @@ impl DataWorktree {
         &self,
         include_memories: bool,
     ) -> Result<std::collections::BTreeSet<String>> {
+        let (paths, _) = self.folder_status(include_memories, false)?;
+        Ok(paths)
+    }
+
+    fn folder_status(
+        &self,
+        include_memories: bool,
+        include_ignored_memories: bool,
+    ) -> Result<(std::collections::BTreeSet<String>, bool)> {
         // The same bound as every other folder listing: a status over a folder
         // at its task limit on a slow disk must finish, not time out.
         let deadline = QUERY_BOUND;
@@ -228,11 +267,15 @@ impl DataWorktree {
             "-z",
             "--untracked-files=all",
             "--no-renames",
-            "--",
         ]);
+        if include_ignored_memories {
+            args.push("--ignored=matching");
+        }
+        args.push("--");
         args.extend_from_slice(paths);
         let status = listing(args.as_slice())?;
         let mut paths = std::collections::BTreeSet::new();
+        let mut ignored_memories = false;
         for record in status
             .split(|byte| *byte == 0)
             .filter(|record| !record.is_empty())
@@ -240,9 +283,17 @@ impl DataWorktree {
             let path = record
                 .get(3..)
                 .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
+            if record.starts_with(b"!! ") {
+                // Git can report an ignored ancestor of a selected pathspec.
+                let path = path.strip_suffix(b"/").unwrap_or(path);
+                ignored_memories |= path == b".engram"
+                    || path == b".engram/memories"
+                    || path.starts_with(b".engram/memories/");
+                continue;
+            }
             paths.insert(String::from_utf8(path.to_vec())?);
         }
-        Ok(paths)
+        Ok((paths, ignored_memories))
     }
 
     /// Refuse folder files, named relative to `.engram/`, that an ignore rule
@@ -300,35 +351,88 @@ impl DataWorktree {
             .into())
     }
 
-    /// The envelope and task file paths a data commit holds, for a complete
-    /// import that records the folder on disk as that commit.
+    /// The envelope and task paths and total raw task blob bytes in a data
+    /// commit, for a complete publication or import that records that commit.
+    /// Separately return the size of the envelope and ordinary policy blobs.
     ///
     /// # Errors
-    /// Refuses a failed or unbounded Git read.
+    /// Refuses a failed or unbounded Git read or an invalid committed file.
     pub(crate) fn committed_task_files(
         &self,
         commit: &str,
-    ) -> Result<std::collections::BTreeSet<String>> {
+    ) -> Result<(std::collections::BTreeSet<String>, u64, u64)> {
         super::ledger::oid(commit)?;
         let listing = git::query_listing(
             &self.checkout,
             &[
                 "ls-tree",
                 "-z",
-                "--name-only",
+                "-r",
+                "-t",
+                "--long",
                 commit,
                 "--",
                 ".engram/project.json",
+                ".engram/.gitignore",
+                ".engram/.gitattributes",
                 ".engram/tasks/",
             ],
             QUERY_BOUND,
             git::MAX_LISTING_BYTES,
         )?;
-        listing
+        let mut paths = std::collections::BTreeSet::new();
+        let mut task_bytes = 0_u64;
+        let mut metadata_bytes = 0_u64;
+        for record in listing
             .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| Ok(String::from_utf8(path.to_vec())?))
-            .collect()
+            .filter(|record| !record.is_empty())
+        {
+            let (header, path) = std::str::from_utf8(record)?
+                .split_once('\t')
+                .context("committed folder entry is missing its path")?;
+            let mut fields = header.split_ascii_whitespace();
+            let entry_type = (fields.next(), fields.next());
+            if matches!(
+                (path, entry_type),
+                (".engram" | ".engram/tasks", (Some("040000"), Some("tree")))
+            ) {
+                continue;
+            }
+            if entry_type != (Some("100644"), Some("blob")) {
+                return Err(super::TaskSyncRefusal::DestinationNotFile
+                    .invalid(format!(
+                        "committed folder file {path} must be a regular Git blob with mode 100644"
+                    ))
+                    .into());
+            }
+            let size = fields
+                .nth(1)
+                .context("committed folder entry is missing its size")?
+                .parse::<u64>()
+                .context("committed folder entry is missing its blob size")?;
+            let limit = super::directory::MAX_FILE_BYTES;
+            if size > limit {
+                return Err(super::TaskSyncRefusal::DestinationFileLimit
+                    .invalid(format!(
+                        "committed folder file {path} holds {size} bytes, over the {limit}-byte limit"
+                    ))
+                    .into());
+            }
+            if path.starts_with(".engram/tasks/") {
+                task_bytes = task_bytes
+                    .checked_add(size)
+                    .context("committed task byte count overflow")?;
+            } else {
+                metadata_bytes = metadata_bytes
+                    .checked_add(size)
+                    .context("committed folder metadata byte count overflow")?;
+                if matches!(path, ".engram/.gitignore" | ".engram/.gitattributes") {
+                    continue;
+                }
+            }
+            paths.insert(path.to_owned());
+        }
+        Ok((paths, task_bytes, metadata_bytes))
     }
 
     /// Prevent worktree reads and effects from invoking configured Git filters.

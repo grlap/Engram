@@ -58,22 +58,7 @@ impl super::SqliteStore {
             return Ok(Vec::new());
         }
         super::query::on_one_snapshot(&self.connection, |connection| {
-            super::with_origin_scope(connection, || {
-                let mut native_stmt = connection.prepare_cached(&format!(
-                    "SELECT EXISTS(SELECT 1 FROM ({}) notes WHERE notes.hash=?2)",
-                    super::super::notes::NOTE_OBJECTS
-                ))?;
-                let work_str = work.0.to_string();
-                let mut unadmitted = Vec::new();
-                for note in candidates {
-                    let is_native: bool = native_stmt
-                        .query_row(rusqlite::params![work_str, note.as_str()], |row| row.get(0))?;
-                    if is_native && !note_was_admitted_on(connection, project, work, note)? {
-                        unadmitted.push(note.clone());
-                    }
-                }
-                Ok(unadmitted)
-            })
+            unadmitted_native_notes_on(connection, project, work, candidates)
         })
     }
 
@@ -172,6 +157,33 @@ struct DurableAdmittedNoteRow {
     first_pos: Option<i64>,
     first_index: Option<i64>,
     first_json: Option<Vec<u8>>,
+}
+
+pub(super) fn unadmitted_native_notes_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    work: crate::WorkId,
+    candidates: &std::collections::BTreeSet<ObjectId>,
+) -> Result<Vec<ObjectId>, StoreError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::with_origin_scope(connection, || {
+        let mut native_stmt = connection.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM ({}) notes WHERE notes.hash=?2)",
+            super::super::notes::NOTE_OBJECTS
+        ))?;
+        let work_str = work.0.to_string();
+        let mut unadmitted = Vec::new();
+        for note in candidates {
+            let is_native: bool = native_stmt
+                .query_row(rusqlite::params![work_str, note.as_str()], |row| row.get(0))?;
+            if is_native && !note_was_admitted_on(connection, project, work, note)? {
+                unadmitted.push(note.clone());
+            }
+        }
+        Ok(unadmitted)
+    })
 }
 
 fn note_was_admitted_on(

@@ -132,20 +132,7 @@ pub(super) fn changed_between(
     after: i64,
     through: i64,
 ) -> Result<BTreeSet<WorkId>, StoreError> {
-    let covered: i64 = connection.query_row(
-        "SELECT count(*) FROM work_project_feed_coverage
-         WHERE project_id = ?1 AND position > ?2 AND position <= ?3",
-        params![project.0, after, through],
-        |row| row.get(0),
-    )?;
-    if covered != through.saturating_sub(after).max(0) {
-        return Err(
-            crate::task_sync::TaskSyncRefusal::FeedProjectionGap.invalid(format!(
-                "the changed-task index covers {covered} of the {} project-feed positions after {after}; repair the projections with `engram doctor --repair-projections`",
-                through.saturating_sub(after).max(0)
-            )),
-        );
-    }
+    require_coverage(connection, project, after, through)?;
     connection
         .prepare(
             "SELECT DISTINCT work_id FROM work_project_feed_tasks
@@ -161,6 +148,29 @@ pub(super) fn changed_between(
                 .map_err(|_| invalid(format!("feed task row names an invalid work id {stored}")))
         })
         .collect()
+}
+
+pub(super) fn require_coverage(
+    connection: &Connection,
+    project: &ProjectId,
+    after: i64,
+    through: i64,
+) -> Result<(), StoreError> {
+    let covered: i64 = connection.query_row(
+        "SELECT count(*) FROM work_project_feed_coverage
+         WHERE project_id = ?1 AND position > ?2 AND position <= ?3",
+        params![project.0, after, through],
+        |row| row.get(0),
+    )?;
+    if covered != through.saturating_sub(after).max(0) {
+        return Err(
+            crate::task_sync::TaskSyncRefusal::FeedProjectionGap.invalid(format!(
+                "the changed-task index covers {covered} of the {} project-feed positions after {after}; repair the projections with `engram doctor --repair-projections`",
+                through.saturating_sub(after).max(0)
+            )),
+        );
+    }
+    Ok(())
 }
 
 /// Whether `project` holds a task that no project-feed entry names, as a

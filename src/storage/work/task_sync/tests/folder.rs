@@ -146,6 +146,92 @@ fn task_sync_folder_reuses_a_key_only_for_the_identical_request() {
 }
 
 #[test]
+fn public_complete_folder_import_can_enroll_populated_planning() {
+    use std::collections::BTreeMap;
+
+    use crate::{storage::FolderCompleteApply, task_sync::inventory::InventoryRoot};
+
+    let seed = candidate();
+    let project = seed.project.project_id.clone();
+    let profile = profile();
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    apply_folder(
+        &mut store,
+        &seed,
+        "seed-planning-without-folder-head",
+        at(5),
+    );
+    assert!(
+        store
+            .task_sync_folder_head(&project, &profile)
+            .unwrap()
+            .is_none()
+    );
+    let current = store.export_task_sync_folder(&project, &profile).unwrap();
+    let incoming = current.tree;
+    assert_ne!(incoming.tasks, [] as [crate::task_sync::TaskDocument; 0]);
+    let inventory_root = incoming
+        .tasks
+        .iter()
+        .try_fold(InventoryRoot::ZERO, InventoryRoot::including)
+        .unwrap();
+    let task_bytes = incoming
+        .tasks
+        .iter()
+        .map(|task| u64::try_from(crate::task_sync::pretty(task).unwrap().len()).unwrap())
+        .sum();
+    let importer = actor("folder-importer");
+    let memories = BTreeMap::new();
+    let options = BTreeMap::new();
+    let request = |idempotency_key| FolderCompleteApply {
+        apply: folder_apply_request(
+            &project,
+            &importer,
+            &incoming,
+            &current.export_basis,
+            &profile,
+            true,
+            at(6),
+        ),
+        idempotency_key,
+        previous: None,
+        commit: None,
+        inventory_root,
+        task_count: incoming.tasks.len().try_into().unwrap(),
+        task_bytes,
+        rebuild: false,
+        memories: &memories,
+        memory_options: &options,
+    };
+    for key in ["", " \t "] {
+        let error = store
+            .apply_task_sync_folder_complete(request(key))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("idempotency key is required"),
+            "{error}"
+        );
+        assert!(
+            store
+                .task_sync_folder_head(&project, &profile)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let applied = store
+        .apply_task_sync_folder_complete(request("enrol-populated-planning"))
+        .unwrap();
+    assert!(!applied.result.changed);
+    assert_eq!(applied.result.task_count, incoming.tasks.len());
+    let (_, recorded) = store
+        .task_sync_folder_head(&project, &profile)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.head.as_ref(), Some(&recorded));
+    assert_eq!(recorded.inventory_root, inventory_root);
+}
+
+#[test]
 fn task_sync_folder_fresh_key_noop_does_not_append_a_planning_baseline() {
     let tree = candidate();
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -1152,5 +1238,137 @@ fn task_sync_folder_apply_refuses_removing_proposed_members_but_allows_their_sca
     let item = store.get_work_item(proposed).unwrap();
     assert_eq!(item.title, "Revised proposal");
     assert_eq!(item.lifecycle, WorkLifecycle::Proposed);
+    assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn verified_folder_delta_refuses_mismatched_prior_git_leaf_without_writing() {
+    use std::collections::BTreeMap;
+
+    use super::super::folder_head::FolderSource;
+    use super::super::folder_import::{FolderCompleteApply, FolderDeltaApply, FolderDeltaBasis};
+    use crate::task_sync::inventory::InventoryRoot;
+
+    let tree = candidate();
+    let project = tree.project.project_id.clone();
+    let export_profile = profile();
+    let importer = actor("folder-importer");
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let basis = destination_basis(&store, &project);
+    let root = tree
+        .tasks
+        .iter()
+        .try_fold(InventoryRoot::ZERO, InventoryRoot::including)
+        .unwrap();
+    let task_bytes = tree
+        .tasks
+        .iter()
+        .map(|task| u64::try_from(crate::task_sync::pretty(task).unwrap().len()).unwrap())
+        .sum();
+    let memories = BTreeMap::new();
+    let memory_options = BTreeMap::new();
+    store
+        .apply_task_sync_folder_complete(FolderCompleteApply {
+            apply: folder_apply_request(
+                &project,
+                &importer,
+                &tree,
+                &basis,
+                &export_profile,
+                true,
+                at(5),
+            ),
+            idempotency_key: "enrol-verified-leaf-guard",
+            previous: None,
+            commit: Some("1111111111111111111111111111111111111111".into()),
+            inventory_root: root,
+            task_count: tree.tasks.len().try_into().unwrap(),
+            task_bytes,
+            rebuild: false,
+            memories: &memories,
+            memory_options: &memory_options,
+        })
+        .unwrap();
+
+    let (head_id, head_before) = store
+        .task_sync_folder_head(&project, &export_profile)
+        .unwrap()
+        .unwrap();
+    let state_before = state(&store);
+    let baseline_before = super::super::baseline::load(&store.connection, &project)
+        .unwrap()
+        .map(|baseline| baseline.head);
+
+    let mut updated = tree.tasks[0].clone();
+    updated.title = "Incoming change with wrong prior leaf".into();
+    let changes = BTreeMap::from([(updated.id, Some(updated.clone()))]);
+    let mut wrong_leaf = crate::task_sync::inventory::leaf(&tree.tasks[0]).unwrap();
+    wrong_leaf[0] ^= 0xff;
+    let prior_members = BTreeMap::from([(updated.id, wrong_leaf)]);
+    let incoming_root = root
+        .sub(&crate::task_sync::inventory::leaf(&tree.tasks[0]).unwrap())
+        .including(&updated)
+        .unwrap();
+    let empty_docs = BTreeMap::new();
+    let empty_written = BTreeMap::new();
+    let empty_ids = std::collections::BTreeSet::new();
+    let empty_resolutions = BTreeMap::new();
+    let empty_notes = BTreeMap::new();
+
+    let error = store
+        .apply_task_sync_folder_delta_with_confirmation(
+            &FolderDeltaApply {
+                project: &project,
+                actor: &importer,
+                profile: &export_profile,
+                head: &head_id,
+                incoming: FolderSource {
+                    commit: "2222222222222222222222222222222222222222".into(),
+                    inventory_root: incoming_root,
+                    task_count: tree.tasks.len().try_into().unwrap(),
+                    task_bytes,
+                },
+                changes: &changes,
+                shared: &empty_docs,
+                discarded: &empty_ids,
+                written: &empty_written,
+                memories: &memories,
+                memory_options: &memory_options,
+                dry_run: false,
+                now: at(6),
+            },
+            None,
+            FolderDeltaBasis::Verified(&prior_members),
+            false,
+            &empty_resolutions,
+            None,
+            &empty_notes,
+            || Ok::<(), crate::storage::StoreError>(()),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::IncrementalBasisUnavailable,
+                inner,
+            } if inner.to_string().contains("differs from its admitted prior Git member")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(state(&store), state_before);
+    assert_eq!(
+        super::super::baseline::load(&store.connection, &project)
+            .unwrap()
+            .map(|baseline| baseline.head),
+        baseline_before
+    );
+    assert_eq!(
+        store
+            .task_sync_folder_head(&project, &export_profile)
+            .unwrap(),
+        Some((head_id, head_before))
+    );
     assert!(store.verify_all().unwrap().is_healthy());
 }

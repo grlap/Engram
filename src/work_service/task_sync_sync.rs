@@ -1,6 +1,6 @@
 //! The one-command workflow over the ordinary folder owners and Git.
 
-use super::{FolderMemoryExport, LocalWorkService, MemoryImport};
+use super::{FolderMemoryExport, LocalWorkService};
 use crate::{
     WorkId,
     storage::{TaskSyncTaskResult, TaskSyncTaskStatus},
@@ -163,9 +163,14 @@ impl LocalWorkService {
         .await?;
         let basis = directory::read_folder_basis(&data.checkout.join(".engram/project.json"))
             .context("initialize and import the committed data folder before syncing")?;
+        // An import, or the confirmation of this host's own committed export,
+        // enrolls the host. A later export writes on that committed basis, so
+        // only a folder never bound to a commit is unenrolled.
         let (_, head) = self
             .task_sync_folder_head(&basis.profile, Utc::now())?
-            .filter(|(_, head)| head.source.is_some())
+            .filter(|(_, head)| {
+                head.source.is_some() || !matches!(head.disk, crate::storage::FolderDisk::Unbound)
+            })
             .context("import the committed data folder to enroll this host before syncing")?;
         let mut profile = head.profile;
         if let Some(alias) = options.origin_machine {
@@ -345,7 +350,7 @@ impl LocalWorkService {
         Ok(())
     }
 
-    fn import_sync_folder(
+    pub(super) fn import_sync_folder(
         &self,
         data: &DataWorktree,
         include_memories: bool,
@@ -355,22 +360,15 @@ impl LocalWorkService {
     ) -> Result<Vec<TaskSyncTaskResult>> {
         let receipt = if include_memories {
             let fence = memory_directory::publication_lock(data)?;
-            let head = data.head_commit().context("missing data commit")?;
-            let (selected, bytes) =
-                git::read_memory_snapshot_with_bytes(&data.checkout, &self.project_id, head)?;
-            let memory = MemoryImport {
-                fence: &fence,
-                selected: &selected,
-                options: &BTreeMap::new(),
-                bytes: u64::try_from(bytes)?,
-                on_retirement: Some(on_retirement),
-            };
-            self.import_task_sync_data_folder_observed(
+            let options = BTreeMap::new();
+            self.import_task_sync_data_folder_with_shared_memories_observed(
                 data,
                 None,
                 false,
                 false,
-                Some(&memory),
+                &fence,
+                &options,
+                Some(on_retirement),
                 None,
                 comparisons,
                 Utc::now(),

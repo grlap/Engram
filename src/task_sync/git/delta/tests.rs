@@ -13,6 +13,86 @@ mod validation;
 mod verified;
 
 #[test]
+fn unfiltered_tree_reads_every_entry_in_a_large_task_directory() {
+    use std::{io::Write, process::Stdio};
+
+    let fixture = Fixture::new(1);
+    let commit = fixture.commit();
+    let path = Fixture::relative(fixture.tree.tasks[0].id);
+    let blob = fixture.text(&["rev-parse", &format!("{commit}:{path}")]);
+    // Construct ordinary Git tree metadata without a large worktree checkout.
+    let count = 12_000;
+    let mut input = Vec::new();
+    for index in 0..count {
+        writeln!(
+            input,
+            "100644 blob {blob}\t01234567-89ab-4def-8123-{index:012x}.json"
+        )
+        .unwrap();
+    }
+    let mut git = crate::task_sync::git::command(&fixture.root, &["mktree"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin.take().unwrap().write_all(&input).unwrap();
+    let output = git.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = std::str::from_utf8(&output.stdout).unwrap().trim();
+
+    let reader = Reader::new(&fixture.root, &fixture.tree.project.project_id).unwrap();
+    let entries = reader.entries(tree, &[]).unwrap();
+    assert_eq!(entries.len(), count);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(
+            entry.name,
+            format!("01234567-89ab-4def-8123-{index:012x}.json")
+        );
+        assert_eq!(
+            (&*entry.mode, &*entry.kind, &entry.oid),
+            ("100644", "blob", &blob)
+        );
+    }
+}
+
+#[test]
+fn task_and_memory_blob_streams_do_not_split_large_requests() {
+    use std::{cell::Cell, rc::Rc};
+
+    let fixture = Fixture::new(1);
+    let commit = fixture.commit();
+    let path = Fixture::relative(fixture.tree.tasks[0].id);
+    let oid = fixture.text(&["rev-parse", &format!("{commit}:{path}")]);
+    let wanted = vec![(oid.as_str(), path.as_str()); 30_000];
+    let reader = Reader::new(&fixture.root, &fixture.tree.project.project_id).unwrap();
+    let starts = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&starts);
+    let previous = crate::task_sync::git::BEFORE_QUERY.with(|hook| {
+        hook.replace(Some(Box::new(move |command| {
+            if command == "cat-file" {
+                observed.set(observed.get() + 1);
+            }
+        })))
+    });
+    let bodies = reader.blobs(&wanted).unwrap();
+    let task_starts = starts.replace(0);
+    let memories = reader.memory_blobs(&wanted, 1024 * 1024, MAX_DELTA_BYTES);
+    crate::task_sync::git::BEFORE_QUERY.with(|hook| hook.replace(previous));
+    let memories = memories.unwrap();
+    assert_eq!(task_starts, 1);
+    assert_eq!(starts.get(), 2);
+    assert_eq!(bodies.len(), wanted.len());
+    assert_eq!(bodies[0], fs::read(fixture.root.join(path)).unwrap());
+    assert_eq!(bodies.last(), bodies.first());
+    assert_eq!(memories, bodies);
+}
+
+#[test]
 fn memory_sync_task_delta_skips_memory_files_and_tree_entries() {
     let fixture = Fixture::new(1);
     let before = fixture.commit();

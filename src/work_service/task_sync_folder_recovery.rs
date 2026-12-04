@@ -71,6 +71,7 @@ fn incremental_import_refuses_ambiguous_removal_of_partially_published_note() {
     service
         .export_task_sync_data_folder(&exchange.data(), &profile, false, None, now())
         .unwrap();
+    discard_journal_for_legacy_fixture(&exchange, service);
     let path = exchange
         .data()
         .checkout
@@ -163,6 +164,7 @@ fn incremental_import_admits_unchanged_partially_published_note() {
     service
         .export_task_sync_data_folder(&exchange.data(), &profile, false, None, now())
         .unwrap();
+    discard_journal_for_legacy_fixture(&exchange, service);
     let path = exchange
         .data()
         .checkout
@@ -204,6 +206,7 @@ fn incremental_import_ignores_repaired_malformed_history_after_exact_export() {
         .export_task_sync_data_folder(&exchange.data(), &profile, false, None, now())
         .unwrap();
     exchange.commit("Publish exact local export");
+    discard_journal_for_legacy_fixture(&exchange, service);
     let path = exchange
         .data()
         .checkout
@@ -249,6 +252,7 @@ fn incremental_import_ignores_repaired_malformed_history_without_exact_export() 
     service
         .export_task_sync_data_folder(&exchange.data(), &profile, false, None, now())
         .unwrap();
+    discard_journal_for_legacy_fixture(&exchange, service);
     let path = exchange
         .data()
         .checkout
@@ -648,6 +652,48 @@ fn assert_basis_refusal(error: &anyhow::Error, remedy: &str) {
         "{error:#}"
     );
     assert!(format!("{error:#}").contains(remedy), "{error:#}");
+}
+
+fn assert_rebuild_basis_required(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::CommitContextRequired,
+                ..
+            })
+        ),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("--basis OWN_EXPORT/project.json")
+    );
+}
+
+fn confirm_export(host: &super::task_sync_folder_counts::Host, exchange: &Exchange) {
+    let receipt = host
+        .service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap();
+    assert_eq!((receipt.route, receipt.written), ("unchanged", 0));
+}
+
+fn saved_export_basis(exchange: &Exchange) -> crate::task_sync::directory::DestinationBasis {
+    let basis = crate::task_sync::directory::read_folder_basis(
+        &exchange.checkout.join(".engram/project.json"),
+    )
+    .unwrap();
+    crate::task_sync::directory::DestinationBasis::Recorded(Box::new(basis))
+}
+
+// Model a store with a Written head from before retained publication journals.
+fn discard_journal_for_legacy_fixture(exchange: &Exchange, service: &super::LocalWorkService) {
+    let data = exchange.data();
+    assert!(owned_write(service, &data).is_some());
+    let owner = service.folder_write_owner().unwrap();
+    FolderWrite::discard(&data, Some(&owner)).unwrap();
 }
 
 #[test]
@@ -1260,6 +1306,7 @@ fn an_addition_whose_id_another_project_holds_refuses_the_incremental_import_and
     )
     .unwrap();
     exchange.commit("Publish a task from A");
+    confirm_export(a, &exchange);
     // Another host's commit adds a task whose id another project holds in
     // this store, a child of it, and an independent task.
     let foreign = a.add_to_project("another-project", "held by another project");
@@ -1594,15 +1641,302 @@ fn checkout_crlf(exchange: &Exchange, paths: &[&str]) {
 }
 
 #[test]
+fn committed_bootstrap_refuses_executable_task_envelope_or_policy() {
+    use crate::task_sync::{TaskSyncRefusal, directory::DestinationBasis};
+
+    for name in ["project.json", "task", ".gitignore", ".gitattributes"] {
+        let exchange = Exchange::unborn(1);
+        let service = &exchange.a.service;
+        let task = exchange.ids()[0];
+        let path = if name == "task" {
+            format!(".engram/tasks/{}.json", task.0)
+        } else {
+            format!(".engram/{name}")
+        };
+        let expected = if name == "project.json" {
+            TaskSyncRefusal::MemoryExportBasisInvalid
+        } else {
+            TaskSyncRefusal::DestinationNotFile
+        };
+        crate::task_sync::directory::write_data_folder(
+            &exchange.data(),
+            &exchange.tree,
+            &profile(),
+        )
+        .unwrap();
+        if matches!(name, ".gitignore" | ".gitattributes") {
+            fs::write(exchange.checkout.join(&path), "# Task sync policy\n").unwrap();
+        }
+        exchange.git(&["config", "core.filemode", "false"]);
+        exchange.git(&["add", "--", ".engram"]);
+        exchange.git(&["update-index", "--chmod=+x", "--", &path]);
+        exchange.git(&["commit", "-m", "Publish an executable folder file"]);
+
+        let import = || {
+            service.import_task_sync_data_folder(
+                &exchange.data(),
+                Some(&DestinationBasis::Empty),
+                false,
+                false,
+                None,
+                now(),
+            )
+        };
+        let refused = import().unwrap_err();
+        assert_refused(&refused, expected, &path);
+        assert!(
+            service
+                .task_sync_folder_head(&profile(), now())
+                .unwrap()
+                .is_none()
+        );
+
+        exchange.git(&["update-index", "--chmod=-x", "--", &path]);
+        exchange.git(&["commit", "-m", "Publish the ordinary file mode"]);
+        let imported = import().unwrap();
+        assert_eq!(imported.route, "enrol");
+        assert_eq!(imported.result.task_count, 1);
+    }
+}
+
+#[test]
+fn committed_bootstrap_counts_git_task_bytes_with_a_crlf_checkout() {
+    let exchange = Exchange::unborn(1);
+    let service = &exchange.a.service;
+    let task = exchange.ids()[0];
+    let relative = format!(".engram/tasks/{}.json", task.0);
+    crate::task_sync::directory::write_data_folder(&exchange.data(), &exchange.tree, &profile())
+        .unwrap();
+    exchange.commit("Publish planning with LF bytes");
+    let git_bytes =
+        u64::try_from(run(&exchange.checkout, &["show", &format!("HEAD:{relative}")]).len())
+            .unwrap();
+    checkout_crlf(&exchange, &[&relative]);
+    assert!(
+        fs::metadata(exchange.checkout.join(&relative))
+            .unwrap()
+            .len()
+            > git_bytes
+    );
+
+    service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&crate::task_sync::directory::DestinationBasis::Empty),
+            false,
+            false,
+            None,
+            now(),
+        )
+        .unwrap();
+    let head = || {
+        service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    assert_eq!(head().import_basis().unwrap().task_bytes, git_bytes);
+
+    fs::remove_file(exchange.checkout.join(&relative)).unwrap();
+    exchange.commit("Remove the published task");
+    let imported = service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(imported.route, "incremental");
+    let basis = head().import_basis().unwrap();
+    assert_eq!((basis.task_count, basis.task_bytes), (0, 0));
+
+    // Upgrade compatibility: an existing committed head written by the base
+    // version recorded CRLF checkout bytes (`checkout_bytes > git_bytes`).
+    // Deleting the sole task must normalize from Git tree metadata instead of
+    // refusing with a positive residue.
+    let upgraded = Exchange::unborn(1);
+    let u_service = &upgraded.a.service;
+    let u_task = upgraded.ids()[0];
+    let u_rel = format!(".engram/tasks/{}.json", u_task.0);
+    crate::task_sync::directory::write_data_folder(&upgraded.data(), &upgraded.tree, &profile())
+        .unwrap();
+    upgraded.commit("Publish single LF task for base-era head");
+    let u_git_bytes =
+        u64::try_from(run(&upgraded.checkout, &["show", &format!("HEAD:{u_rel}")]).len()).unwrap();
+    checkout_crlf(&upgraded, &[&u_rel]);
+    let u_crlf_bytes = fs::metadata(upgraded.checkout.join(&u_rel)).unwrap().len();
+    assert!(u_crlf_bytes > u_git_bytes);
+    u_service
+        .import_task_sync_data_folder(
+            &upgraded.data(),
+            Some(&crate::task_sync::directory::DestinationBasis::Empty),
+            false,
+            false,
+            None,
+            now(),
+        )
+        .unwrap();
+    let (u_head_id, mut u_head) = u_service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap();
+    u_head.task_bytes = u_crlf_bytes;
+    u_head.previous = Some(u_head_id);
+    u_service
+        .record_task_sync_folder_head(&u_head, now())
+        .unwrap();
+
+    fs::remove_file(upgraded.checkout.join(&u_rel)).unwrap();
+    upgraded.commit("Remove the only task from base-era CRLF head");
+    let deleted = u_service
+        .import_task_sync_data_folder(&upgraded.data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(deleted.route, "incremental");
+    let u_basis = u_service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap()
+        .1
+        .import_basis()
+        .unwrap();
+    assert_eq!((u_basis.task_count, u_basis.task_bytes), (0, 0));
+
+    // Upgrade compatibility for nonempty folders: inflated base-era byte totals
+    // that would push size admission past MAX_TREE_BYTES must also normalize
+    // from Git tree metadata without opening unrelated task blobs.
+    let nonempty = Exchange::new(2);
+    let n_service = &nonempty.a.service;
+    let edited_id = nonempty.ids()[0];
+    let untouched_id = nonempty.ids()[1];
+    let (n_head_id, mut n_head) = n_service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap();
+    n_head.task_bytes = crate::task_sync::directory::MAX_TREE_BYTES as u64;
+    n_head.previous = Some(n_head_id);
+    n_service
+        .record_task_sync_folder_head(&n_head, now())
+        .unwrap();
+
+    let mut edited_doc = nonempty.tree.tasks[0].clone();
+    edited_doc.title = "Edited under inflated base-era byte total".into();
+    let edited_rel = format!(".engram/tasks/{}.json", edited_id.0);
+    let untouched_rel = format!(".engram/tasks/{}.json", untouched_id.0);
+    fs::write(
+        nonempty.checkout.join(&edited_rel),
+        crate::task_sync::pretty(&edited_doc).unwrap(),
+    )
+    .unwrap();
+    nonempty.commit("Edit one task with inflated base-era head");
+    let expected_git_bytes = u64::try_from(
+        run(&nonempty.checkout, &["show", &format!("HEAD:{edited_rel}")]).len()
+            + run(
+                &nonempty.checkout,
+                &["show", &format!("HEAD:{untouched_rel}")],
+            )
+            .len(),
+    )
+    .unwrap();
+    let _ = crate::task_sync::git::take_blob_reads();
+    let normalized = n_service
+        .import_task_sync_data_folder(&nonempty.data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(normalized.route, "incremental");
+    let reads = crate::task_sync::git::take_blob_reads();
+    assert!(
+        !reads.iter().any(|path| path == &untouched_rel),
+        "normalization must not open unrelated task blobs: {reads:?}"
+    );
+    let n_basis = n_service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap()
+        .1
+        .import_basis()
+        .unwrap();
+    assert_eq!(
+        (n_basis.task_count, n_basis.task_bytes),
+        (2, expected_git_bytes)
+    );
+}
+
+#[test]
+fn unchanged_import_refuses_a_missing_baseline_projection() {
+    let exchange = Exchange::new(1);
+    let service = &exchange.a.service;
+    let data = exchange.data();
+    let import = || service.import_task_sync_data_folder(&data, None, false, false, None, now());
+    assert_eq!(import().unwrap().route, "unchanged");
+
+    let connection = rusqlite::Connection::open(exchange.a.database()).unwrap();
+    let removed = connection
+        .execute("DELETE FROM work_task_sync_baseline_heads", [])
+        .unwrap();
+    assert_eq!(removed, 1);
+    drop(connection);
+
+    let refused = import().unwrap_err();
+    assert_refused(
+        &refused,
+        crate::task_sync::TaskSyncRefusal::FeedProjectionGap,
+        "engram doctor --repair-projections",
+    );
+}
+
+#[test]
+fn committed_bootstrap_applies_git_content_before_the_next_delta() {
+    use crate::task_sync::directory::{self, DestinationBasis};
+
+    let mut exchange = Exchange::unborn(1);
+    let task = exchange.ids()[0];
+    exchange.tree.tasks[0].title = "Task with $Id$".into();
+    directory::write_data_folder(&exchange.data(), &exchange.tree, &profile()).unwrap();
+    let relative = format!(".engram/tasks/{}.json", task.0);
+    let path = exchange.checkout.join(&relative);
+    fs::write(
+        exchange.checkout.join(".engram/.gitattributes"),
+        "tasks/*.json ident\n",
+    )
+    .unwrap();
+    exchange.commit("Publish task with an ident checkout rule");
+    fs::remove_file(&path).unwrap();
+    exchange.git(&["checkout", "--", &relative]);
+    assert!(fs::read_to_string(&path).unwrap().contains("$Id: "));
+
+    let service = &exchange.a.service;
+    let imported = service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&DestinationBasis::Empty),
+            false,
+            false,
+            None,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(imported.route, "enrol");
+    let store = crate::storage::SqliteStore::open(exchange.a.database()).unwrap();
+    assert_eq!(store.get_work_item(task).unwrap().title, "Task with $Id$");
+    drop(store);
+
+    fs::remove_file(&path).unwrap();
+    exchange.commit("Remove peer task");
+    let imported = service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(
+        (imported.route, imported.result.task_count),
+        ("incremental", 0)
+    );
+}
+
+#[test]
 fn incremental_export_and_exact_confirmation_accept_clean_crlf_preimages() {
     let exchange = Exchange::new(2);
     let service = &exchange.a.service;
     let ids = exchange.ids();
     let selected = format!(".engram/tasks/{}.json", ids[0].0);
     let untouched = format!(".engram/tasks/{}.json", ids[1].0);
-    let untouched_bytes = fs::metadata(exchange.checkout.join(&untouched))
-        .unwrap()
-        .len();
+    let untouched_bytes =
+        u64::try_from(run(&exchange.checkout, &["show", &format!("HEAD:{untouched}")]).len())
+            .unwrap();
     assert!(!exchange.checkout.join(".engram/.gitattributes").exists());
     checkout_crlf(&exchange, &[".engram/project.json", &selected, &untouched]);
     let untouched_preimage = fs::read(exchange.checkout.join(&untouched)).unwrap();
@@ -1799,8 +2133,9 @@ fn a_task_published_here_and_removed_elsewhere_is_held_by_its_return_import_not_
         .unwrap();
     assert_eq!((receipt.route, receipt.written), ("incremental", 1));
     exchange.commit("Add a task on A");
-    // Another host removes it in a merge resolution before A imports again,
-    // so the task never reached A's import baseline.
+    confirm_export(a, &exchange);
+    let published = exchange.data().head_commit().unwrap().to_owned();
+    // Another host removes it before A imports again.
     fs::remove_file(
         exchange
             .checkout
@@ -1814,13 +2149,7 @@ fn a_task_published_here_and_removed_elsewhere_is_held_by_its_return_import_not_
         .task_sync_folder_head(&profile(), now())
         .unwrap()
         .unwrap();
-    assert!(
-        head.exported.contains_key(&added)
-            && matches!(head.disk, crate::storage::FolderDisk::Written { .. }),
-        "the export recorded the file it published: {:?} {:?}",
-        head.disk,
-        head.exported
-    );
+    assert_eq!(head.import_basis().unwrap().commit, published);
     let receipt = a
         .service
         .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
@@ -1954,18 +2283,12 @@ fn an_explicit_empty_basis_refuses_without_adopting_an_exact_export() {
                 )
                 .unwrap_err();
             if published {
-                assert!(
-                    matches!(
-                        refusal.downcast_ref::<crate::storage::StoreError>(),
-                        Some(crate::storage::StoreError::TaskSyncRefused {
-                            refusal: crate::task_sync::TaskSyncRefusal::DivergentPlanning,
-                            ..
-                        })
-                    ),
-                    "{refusal:#}"
-                );
+                assert_basis_refusal(&refusal, "empty-basis bootstrap requires");
             } else {
-                assert_basis_refusal(&refusal, "import --basis OWN_EXPORT/project.json");
+                assert_basis_refusal(
+                    &refusal,
+                    "import DIRECTORY --rebuild --basis OWN_EXPORT/project.json",
+                );
             }
             assert_eq!(
                 service.task_sync_folder_head(&profile(), now()).unwrap(),
@@ -2001,7 +2324,7 @@ fn task_only_import_preserves_an_unreadable_export_journal() {
     journal.restore_retained(&data, Some(b"{")).unwrap();
     for dry_run in [true, false] {
         service
-            .import_task_sync_data_folder(&data, Some(&basis), false, dry_run, None, now())
+            .import_task_sync_data_folder(&data, Some(&basis), true, dry_run, None, now())
             .unwrap();
         assert_eq!(
             journal.retained_bytes(&data).unwrap().as_deref(),
@@ -2453,7 +2776,7 @@ fn bootstrap_proof_preserves_published_removal_and_retries_wholly_held_import() 
                 .import_task_sync_data_folder(
                     &exchange.data(),
                     Some(&basis),
-                    false,
+                    true,
                     dry_run,
                     None,
                     now(),
@@ -2462,7 +2785,7 @@ fn bootstrap_proof_preserves_published_removal_and_retries_wholly_held_import() 
         };
         for dry_run in [true, false] {
             let receipt = import(dry_run);
-            assert_eq!(receipt.route, if rebuild { "complete" } else { "enrol" });
+            assert_eq!(receipt.route, "rebuild");
             assert!(
                 receipt
                     .result
@@ -2555,7 +2878,7 @@ fn ordinary_export_after_empty_bootstrap_preserves_journal_when_wholly_held() {
             .import_task_sync_data_folder(
                 &exchange.data(),
                 Some(&basis),
-                false,
+                true,
                 dry_run,
                 None,
                 now(),
@@ -2686,7 +3009,7 @@ fn a_displaced_proof_keeps_export_decodes_constant_across_head_history() {
         read_folder_basis(&data.checkout.join(".engram/project.json")).unwrap(),
     ));
     service
-        .import_task_sync_data_folder(&data, Some(&basis), false, false, None, now())
+        .import_task_sync_data_folder(&data, Some(&basis), true, false, None, now())
         .unwrap();
     // The confirmed import consumes its journal. Restore the old proof to
     // model a displaced journal left behind after the new head was recorded.
@@ -2826,7 +3149,10 @@ fn import_with_memories(
     host.service.import_task_sync_data_folder(
         data,
         basis,
-        false,
+        matches!(
+            basis,
+            Some(crate::task_sync::directory::DestinationBasis::Recorded(_))
+        ),
         dry_run,
         Some(&memory_import),
         now(),
@@ -3002,7 +3328,9 @@ fn memory_sync_unbound_rebuild_names_combined_saved_basis() {
         );
         let message = format!("{refused:#}");
         assert!(
-            message.contains("import --basis OWN_EXPORT/project.json --include-memories"),
+            message.contains(
+                "import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories"
+            ),
             "{message}"
         );
         assert!(
@@ -3058,7 +3386,7 @@ fn memory_sync_invalid_proof_rebuild_names_combined_saved_basis() {
     let refused = export_with_memories(&exchange.a, &data, true, None).unwrap_err();
     assert_basis_refusal(
         &refused,
-        "import --basis OWN_EXPORT/project.json --include-memories",
+        "import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories",
     );
     assert!(
         format!("{refused:#}").contains("with your saved pre-merge envelope"),
@@ -3136,8 +3464,9 @@ fn memory_sync_first_publication_recovery_requires_committed_memories() {
         "clean committed task and memory folder",
     );
     assert!(
-        format!("{refused:#}")
-            .contains("import --basis OWN_EXPORT/project.json --include-memories"),
+        format!("{refused:#}").contains(
+            "import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories"
+        ),
         "{refused:#}"
     );
     assert_eq!(folder_snapshot(&folder), before);
@@ -3569,6 +3898,7 @@ fn memory_sync_refuses_a_published_key_whose_target_a_held_removal_keeps_out() {
         .unwrap();
     export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
     exchange.commit("Publish the key");
+    import_with_memories(&exchange.a, &exchange.data(), None, false, &empty).unwrap();
 
     fs::remove_file(folder.join("tasks").join(format!("{}.json", target.0))).unwrap();
     exchange.commit("Remove the target elsewhere");
@@ -3802,9 +4132,9 @@ fn first_store_rebuild_of_an_existing_commit_requires_its_saved_basis() {
         );
     }
     let imported = service
-        .import_task_sync_data_folder(&exchange.data(), Some(&basis), false, false, None, now())
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
         .unwrap();
-    assert_eq!(imported.route, "complete");
+    assert_eq!(imported.route, "rebuild");
     // Proving and confirming the committed rebuild export during `import --basis`
     // consumes and discards the retained journal.
     assert!(owned_write(service, &exchange.data()).is_none());
@@ -3905,7 +4235,7 @@ fn export_refuses_an_inconsistent_task_graph_beside_held_removal() {
     exchange
         .a
         .service
-        .import_task_sync_data_folder(&exchange.data(), Some(&basis), false, false, None, now())
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
         .unwrap();
 
     fs::remove_file(folder.join("tasks").join(format!("{}.json", held.0))).unwrap();
@@ -4110,7 +4440,6 @@ fn memory_publication_refuses_rolled_back_or_removed_memory_revisions() {
 
 #[test]
 fn another_hosts_revert_of_a_task_whose_export_was_discarded_is_never_overwritten() {
-    use crate::task_sync::TaskSyncRefusal::DivergentPlanning;
     let exchange = Exchange::new(2);
     let ids = exchange.ids();
     let a = &exchange.a;
@@ -4127,7 +4456,6 @@ fn another_hosts_revert_of_a_task_whose_export_was_discarded_is_never_overwritte
         .unwrap();
     assert_eq!((receipt.route, receipt.written), ("incremental", 1));
     exchange.commit("Edit a task on A");
-    let published = exchange.data().head_commit().unwrap().to_owned();
 
     a.rename(&ids[..1], "again");
     let receipt = a
@@ -4143,12 +4471,7 @@ fn another_hosts_revert_of_a_task_whose_export_was_discarded_is_never_overwritte
         .service
         .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
         .unwrap_err();
-    assert_refused(&refusal, DivergentPlanning, "nothing is overwritten");
-    let message = format!("{refusal:#}");
-    assert!(
-        message.contains(&ids[0].0.to_string()) && message.contains(&published),
-        "{message}"
-    );
+    assert_basis_refusal(&refusal, "--rebuild --basis");
     assert!(
         a.service
             .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
@@ -4266,6 +4589,7 @@ fn export_witness_is_recovered_through_a_merge_second_parent() {
         .export_task_sync_data_folder(&exchange.data(), &profile, false, None, now())
         .unwrap();
     assert!(owned_write(service, &exchange.data()).is_some());
+    let saved_basis = saved_export_basis(&exchange);
 
     // Commit the exact export E on a side branch from P, then advance the main branch
     // from P with a peer edit on `second`, and merge the side branch so E is the merge's
@@ -4291,10 +4615,23 @@ fn export_witness_is_recovered_through_a_merge_second_parent() {
         "Merge exact export as second parent",
     ]);
 
-    // Importing must recover the exact export witness E through the merge's second parent,
-    // confirm the published note, clear the journal, and apply the peer edit on `second`.
-    service
+    // Ordinary import refuses an unconfirmed export after the branch advanced;
+    // explicit saved-basis rebuild recovers the exact export witness E through the
+    // merge's second parent, confirms the published note, clears the journal, and
+    // applies the peer edit on `second`.
+    let refused = service
         .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap_err();
+    assert_basis_refusal(&refused, "--rebuild --basis");
+    service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&saved_basis),
+            true,
+            false,
+            None,
+            now(),
+        )
         .unwrap();
     assert!(owned_write(service, &exchange.data()).is_none());
     assert!(
@@ -4378,7 +4715,7 @@ fn witness_commit_limit_is_treated_as_unavailable_witness_on_explicit_basis_reco
         "expected QueryFailure::OutputLimit, got {witness_err:#}"
     );
 
-    // Explicit `import --basis` absorbs QueryFailure::OutputLimit via optional_git_witness
+    // Explicit `import --rebuild --basis` absorbs QueryFailure::OutputLimit via optional_git_witness
     // as an unavailable witness and reconciles cleanly instead of failing with a loop message.
     let receipt = service
         .import_task_sync_data_folder(
@@ -4386,7 +4723,7 @@ fn witness_commit_limit_is_treated_as_unavailable_witness_on_explicit_basis_reco
             Some(&crate::task_sync::directory::DestinationBasis::Recorded(
                 Box::new(basis),
             )),
-            false,
+            true,
             false,
             None,
             now(),
@@ -4757,6 +5094,7 @@ fn discarded_writes_with_peer_note_history_avoids_per_peer_note_lookups_when_loc
         .unwrap();
     assert_eq!((exported.route, exported.written), ("incremental", 1));
     exchange.git(&["checkout", "--", ".engram"]);
+    discard_journal_for_legacy_fixture(&exchange, &exchange.a.service);
 
     // Peer publishes 6 separate commits, each adding a distinct peer note to `target`.
     for idx in 0..6 {
@@ -4827,7 +5165,7 @@ fn saved_basis_preview_of_first_exact_published_export_matches_apply_changed_fla
     let preview = exchange
         .a
         .service
-        .import_task_sync_data_folder(&data, Some(&basis), false, true, None, now())
+        .import_task_sync_data_folder(&data, Some(&basis), true, true, None, now())
         .unwrap();
     assert!(preview.result.dry_run);
     assert!(
@@ -4840,7 +5178,7 @@ fn saved_basis_preview_of_first_exact_published_export_matches_apply_changed_fla
     let applied = exchange
         .a
         .service
-        .import_task_sync_data_folder(&data, Some(&basis), false, false, None, now())
+        .import_task_sync_data_folder(&data, Some(&basis), true, false, None, now())
         .unwrap();
     assert!(!applied.result.dry_run);
     assert_eq!(
@@ -4848,4 +5186,692 @@ fn saved_basis_preview_of_first_exact_published_export_matches_apply_changed_fla
         "preview and apply must agree on changed for first exact export confirmation"
     );
     assert!(owned_write(&exchange.a.service, &data).is_none());
+}
+
+#[test]
+fn successive_exact_exports_confirm_the_predecessors_task_baseline() {
+    let exchange = Exchange::new(2);
+    let host = &exchange.a;
+    let id = host.add("Own publication");
+    let export = || {
+        host.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap()
+    };
+    assert_eq!(export().written, 1);
+    exchange.commit("Publish the fresh task");
+    host.rename(&[id], "edited before confirming");
+    assert_eq!(export().written, 1);
+    exchange.commit("Publish the next edit");
+
+    let imported_tip = exchange.data().head_commit().unwrap().to_owned();
+    let receipt = host
+        .service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert_eq!(
+        (receipt.route, receipt.result.changed),
+        ("unchanged", false)
+    );
+    let (_, head) = host
+        .service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.import_basis().unwrap().commit, imported_tip);
+    assert!(host.title(id).ends_with("edited before confirming"));
+    assert_eq!(export().written, 0);
+}
+
+#[test]
+fn a_legacy_discarded_edit_does_not_hide_a_published_tasks_removal() {
+    use crate::storage::{FolderDisk, FolderSource};
+    use crate::task_sync::TaskDocument;
+
+    let exchange = Exchange::new(2);
+    let host = &exchange.a;
+    let service = &host.service;
+    let id = host.add("Published on A");
+    service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap();
+    exchange.commit("Publish a task without advancing the import basis");
+    discard_journal_for_legacy_fixture(&exchange, service);
+    let first_commit = exchange.data().head_commit().unwrap().to_owned();
+    let (previous, mut head) = service
+        .task_sync_folder_head(&profile(), now())
+        .unwrap()
+        .unwrap();
+    assert_ne!(head.source.as_ref().unwrap().commit, first_commit);
+    let from = FolderSource {
+        commit: first_commit.clone(),
+        inventory_root: head.inventory_root,
+        task_count: head.task_count,
+        task_bytes: head.task_bytes,
+    };
+
+    // An older writer planned a second export based on the published folder
+    // without adding those bytes to the admitted import baseline.
+    host.rename(&[id], "discarded edit");
+    let plan = service
+        .plan_task_sync_folder_export(&profile(), false, now())
+        .unwrap();
+    let edited = plan.changes[&id].as_ref().unwrap();
+    let path = exchange
+        .checkout
+        .join(".engram/tasks")
+        .join(format!("{}.json", id.0));
+    let published_bytes = fs::read(&path).unwrap();
+    let published: TaskDocument = crate::task_sync::parse(&published_bytes).unwrap();
+    let edited_bytes = crate::task_sync::pretty(edited).unwrap();
+    let fingerprint = super::task_sync_folder_export::written_fingerprint(edited).unwrap();
+    head.previous = Some(previous);
+    head.cut = plan.cut;
+    head.inventory_root = from
+        .inventory_root
+        .excluding(&published)
+        .unwrap()
+        .including(edited)
+        .unwrap();
+    head.task_bytes = from.task_bytes - u64::try_from(published_bytes.len()).unwrap()
+        + u64::try_from(edited_bytes.len()).unwrap();
+    head.exported.insert(id, Some(fingerprint.clone()));
+    head.disk = FolderDisk::Written {
+        from,
+        files: BTreeMap::from([(id, Some(fingerprint))]),
+    };
+    service.record_task_sync_folder_head(&head, now()).unwrap();
+
+    fs::remove_file(&path).unwrap();
+    exchange.commit("Remove the published task after discarding the edit");
+    let refusal = service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap_err();
+    assert_refused(
+        &refusal,
+        crate::task_sync::TaskSyncRefusal::DivergentPlanning,
+        &first_commit,
+    );
+    assert!(refusal.to_string().contains(&id.0.to_string()));
+    assert_eq!(
+        service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .unwrap()
+            .1,
+        head
+    );
+    assert!(host.title(id).ends_with("discarded edit"));
+}
+
+#[test]
+fn first_import_after_own_bootstrap_refuses_invalid_inherited_policy() {
+    use crate::task_sync::{
+        TaskSyncRefusal::{DestinationFileLimit, DestinationNotFile},
+        directory::MAX_FILE_BYTES,
+    };
+
+    enum Policy {
+        Executable,
+        Directory,
+        Oversized,
+    }
+
+    for (name, policy) in [
+        (".gitignore", Policy::Executable),
+        (".gitattributes", Policy::Executable),
+        (".gitignore", Policy::Directory),
+        (".gitattributes", Policy::Oversized),
+    ] {
+        let exchange = Exchange::unborn(0);
+        let a = &exchange.a;
+        let path = format!(".engram/{name}");
+        let file = exchange.checkout.join(&path);
+        fs::create_dir(exchange.checkout.join(".engram")).unwrap();
+        let expected = match policy {
+            Policy::Executable => {
+                fs::write(file, "# Task sync policy\n").unwrap();
+                DestinationNotFile
+            }
+            Policy::Directory => {
+                fs::create_dir(&file).unwrap();
+                fs::write(file.join("README"), "Not a policy file\n").unwrap();
+                DestinationNotFile
+            }
+            Policy::Oversized => {
+                let mut comments = b"#\n".repeat(usize::try_from(MAX_FILE_BYTES / 2).unwrap());
+                comments.push(b'#');
+                fs::write(file, comments).unwrap();
+                DestinationFileLimit
+            }
+        };
+        exchange.git(&["config", "core.filemode", "false"]);
+        exchange.git(&["add", "--", &path]);
+        if matches!(policy, Policy::Executable) {
+            exchange.git(&["update-index", "--chmod=+x", "--", &path]);
+        }
+        exchange.git(&["commit", "-m", "Publish only the invalid policy entry"]);
+
+        a.add("authored after the policy commit");
+        let publication = a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!((publication.route, publication.written), ("bootstrap", 1));
+        exchange.commit("Publish the exact first export");
+
+        let data = exchange.data();
+        let before = a.service.task_sync_folder_head(&profile(), now()).unwrap();
+        let journal = owned_write(&a.service, &data).unwrap();
+        let refused = a
+            .service
+            .import_task_sync_data_folder(&data, None, false, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, expected, &path);
+        assert_eq!(
+            a.service.task_sync_folder_head(&profile(), now()).unwrap(),
+            before
+        );
+        assert_eq!(owned_write(&a.service, &data).as_ref(), Some(&journal));
+    }
+}
+
+#[test]
+fn bound_rebuild_confirmation_refuses_an_ignored_held_task_copy() {
+    let exchange = Exchange::new(2);
+    let host = &exchange.a;
+    let service = &host.service;
+    let held = exchange.ids()[0];
+    let relative = format!("tasks/{}.json", held.0);
+    let path = exchange.checkout.join(".engram").join(&relative);
+    let previous = fs::read(&path).unwrap();
+    host.claim(held, now());
+    fs::remove_file(&path).unwrap();
+    fs::write(
+        exchange.checkout.join(".engram/.gitignore"),
+        format!("/{relative}\n"),
+    )
+    .unwrap();
+    exchange.commit("Remove the held task and ignore its restored copy");
+    let imported = service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert!(
+        imported.result.tasks.iter().any(|entry| entry.task == held
+            && entry.status == crate::storage::TaskSyncTaskStatus::Held
+            && entry.reason.as_deref() == Some("active_run")),
+        "{:?}",
+        imported.result
+    );
+    assert!(
+        service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .unwrap()
+            .1
+            .pending
+            .contains_key(&held)
+    );
+    fs::write(&path, previous).unwrap();
+    host.add("Independent planning for the rebuild");
+    let rebuilt = service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+        .unwrap();
+    assert_eq!((rebuilt.route, rebuilt.task_count), ("rebuild", 3));
+    exchange.commit("Publish the exact rebuild without the ignored copy");
+    let data = exchange.data();
+    let before = service.task_sync_folder_head(&profile(), now()).unwrap();
+    let journal = owned_write(service, &data).unwrap();
+    let _ = crate::task_sync::git::take_blob_reads();
+    let refused = service
+        .import_task_sync_data_folder(&data, None, false, false, None, now())
+        .unwrap_err();
+    assert_basis_refusal(&refused, "--rebuild --basis");
+    assert_eq!(crate::task_sync::git::take_blob_reads(), [] as [String; 0]);
+    let refused = service
+        .export_task_sync_data_folder(&data, &profile(), false, None, now())
+        .unwrap_err();
+    assert_basis_refusal(&refused, "--rebuild --basis");
+    assert_eq!(crate::task_sync::git::take_blob_reads(), [] as [String; 0]);
+    assert_eq!(
+        service.task_sync_folder_head(&profile(), now()).unwrap(),
+        before
+    );
+    assert_eq!(owned_write(service, &data), Some(journal));
+}
+
+#[test]
+fn saved_basis_rebuild_keeps_matching_existing_members_beside_held_edits() {
+    let exchange = Exchange::new(2);
+    let host = &exchange.a;
+    let service = &host.service;
+    let ids = exchange.ids();
+    let held = ids[0];
+    let matching = ids[1];
+    let write_incoming = |id, title: &str| {
+        let path = exchange.checkout.join(format!(".engram/tasks/{id}.json"));
+        let mut document: crate::task_sync::TaskDocument =
+            crate::task_sync::parse(&fs::read(&path).unwrap()).unwrap();
+        document.title = title.into();
+        fs::write(path, crate::task_sync::pretty(&document).unwrap()).unwrap();
+        exchange.commit(title);
+    };
+    let import = |basis, rebuild| {
+        service.import_task_sync_data_folder(&exchange.data(), basis, rebuild, false, None, now())
+    };
+
+    host.claim(held, now());
+    write_incoming(held.0, "Hold the peer edit during a local claim");
+    let partial = import(None, false).unwrap();
+    assert!(
+        partial.result.tasks.iter().any(
+            |task| task.task == held && task.status == crate::storage::TaskSyncTaskStatus::Held
+        )
+    );
+
+    host.rename(&[matching], "renamed locally");
+    let rebuilt = service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+        .unwrap();
+    assert_eq!((rebuilt.route, rebuilt.task_count), ("rebuild", 2));
+    let basis = saved_export_basis(&exchange);
+    exchange.commit("Publish the rebuild beside the held edit");
+    let recovered = import(Some(&basis), true).unwrap();
+    assert_eq!(recovered.route, "rebuild");
+    // The rebuild updated the comparison baseline without applying a task edit.
+    assert!(recovered.result.changed);
+    assert_eq!(recovered.result.tasks.len(), 1);
+    let task = &recovered.result.tasks[0];
+    assert_eq!(
+        (task.task, task.status),
+        (held, crate::storage::TaskSyncTaskStatus::Held)
+    );
+
+    write_incoming(matching.0, "Peer edits the matching task after the rebuild");
+    let result = import(None, false).unwrap();
+    assert_eq!(result.route, "incremental");
+    assert_eq!(
+        host.title(matching),
+        "Peer edits the matching task after the rebuild"
+    );
+}
+
+#[test]
+fn saved_basis_rebuild_imports_a_clean_ident_checkout_with_a_held_task() {
+    use crate::task_sync::{
+        directory::{self, DestinationBasis},
+        memories,
+    };
+
+    let mut exchange = Exchange::unborn(2);
+    let disclosed = crate::task_sync::progress::ExportProfile {
+        include_notes: true,
+        origin_machine: Some("fixture".into()),
+    };
+    exchange.tree.project.notes_included = true;
+    directory::write_data_folder(&exchange.data(), &exchange.tree, &disclosed).unwrap();
+    exchange.commit("Publish the shared planning with notes");
+    let host = &exchange.a;
+    let service = &host.service;
+    service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&DestinationBasis::Empty),
+            false,
+            false,
+            None,
+            now(),
+        )
+        .unwrap();
+    let held = exchange.ids()[0];
+    let relative = format!(".engram/tasks/{}.json", held.0);
+    let path = exchange.checkout.join(&relative);
+    host.claim(held, now());
+
+    publish_ident_peer_edit(&exchange, &path);
+    let receipt = service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+    assert!(receipt.result.tasks.iter().any(
+        |entry| entry.task == held && entry.status == crate::storage::TaskSyncTaskStatus::Held
+    ));
+
+    host.add("Independent planning for the rebuild");
+    let rebuilt = service
+        .export_task_sync_data_folder(
+            &exchange.data(),
+            &disclosed,
+            true,
+            Some(combined_export()),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(rebuilt.route, "rebuild");
+    let basis = saved_export_basis(&exchange);
+    exchange.commit("Publish the rebuild while retaining the held peer edit");
+    fs::remove_file(&path).unwrap();
+    exchange.git(&["checkout", "--", &relative]);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("Git expands $Id: ")
+    );
+    let data = exchange.data();
+    let fence = memories::directory::publication_lock(&data).unwrap();
+    let options = BTreeMap::new();
+    let import = |basis, rebuild| {
+        service.import_task_sync_data_folder_with_memory_options(
+            &data,
+            basis,
+            rebuild,
+            false,
+            &fence,
+            &options,
+            now(),
+        )
+    };
+    let refused = import(None, false).unwrap_err();
+    assert_basis_refusal(&refused, "--rebuild --basis");
+    assert!(owned_write(service, &data).is_some());
+
+    let loose = add_ignored_rebuild_memory(&exchange);
+    assert_rebuild_basis_required(&import(Some(&basis), true).unwrap_err());
+    assert!(owned_write(service, &data).is_some());
+    fs::remove_file(loose.join("head.json")).unwrap();
+    fs::remove_dir(loose).unwrap();
+    let recovered = import(Some(&basis), true).unwrap();
+    assert_eq!(
+        (recovered.route, recovered.result.task_count),
+        ("rebuild", 3)
+    );
+    let (_, recorded) = service
+        .task_sync_folder_head(&disclosed, now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded.import_basis().unwrap().commit,
+        data.head_commit().unwrap()
+    );
+    assert!(recorded.pending.contains_key(&held));
+    assert!(owned_write(service, &data).is_none());
+}
+
+fn publish_ident_peer_edit(exchange: &Exchange, path: &std::path::Path) {
+    use crate::task_sync::{
+        SharedActor, TaskDocument,
+        notes::{SharedNote, SharedNoteKind},
+        pretty,
+    };
+
+    let mut document: TaskDocument = crate::task_sync::parse(&fs::read(path).unwrap()).unwrap();
+    document.title = "Peer edit with $Id$".into();
+    document.notes.push(SharedNote {
+        id: crate::ObjectId::mint(),
+        kind: SharedNoteKind::Generic,
+        body: "Git expands $Id$ here".into(),
+        author: SharedActor {
+            actor_id: "peer".into(),
+            actor_kind: "planner".into(),
+        },
+        recorded_at: now(),
+        origin_machine: "peer".into(),
+    });
+    fs::write(path, pretty(&document).unwrap()).unwrap();
+    fs::write(
+        exchange.checkout.join(".engram/.gitattributes"),
+        "tasks/*.json ident\n",
+    )
+    .unwrap();
+    exchange.commit("Publish a held peer edit and its checkout rule");
+}
+
+fn add_ignored_rebuild_memory(exchange: &Exchange) -> std::path::PathBuf {
+    use crate::task_sync::memories;
+
+    let loose = exchange.checkout.join(".engram/memories/second");
+    fs::create_dir_all(&loose).unwrap();
+    let selection = serde_json::json!({
+        "format": memories::FORMAT,
+        "project_id": exchange.tree.project.project_id,
+        "key": "second",
+        "head": {
+            "state": "tombstone",
+            "source": {
+                "actor_id": "peer", "actor_kind": "planner",
+                "reason": "Retire a shared key", "remembered_at": now(),
+            },
+        },
+    });
+    fs::write(
+        loose.join("head.json"),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
+    let excludes = exchange
+        .checkout
+        .parent()
+        .unwrap()
+        .join("ignore-rebuild-memory");
+    fs::write(&excludes, "/.engram/memories/second/\n").unwrap();
+    exchange.git(&["config", "core.excludesFile", &git_path(&excludes)]);
+    exchange.git(&["check-ignore", "--", ".engram/memories/second/head.json"]);
+    loose
+}
+
+#[test]
+fn inexact_continued_export_requires_a_rebuild_even_after_confirmed_bootstrap() {
+    let exchange = Exchange::unborn(0);
+    let a = &exchange.a;
+    let task = a.add("authored here");
+    let export = || {
+        a.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap()
+    };
+    export();
+    exchange.commit("Publish the bootstrap");
+    let import = || {
+        a.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+    };
+    assert_eq!(import().unwrap().route, "unchanged");
+    assert!(
+        a.service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .unwrap()
+            .1
+            .source
+            .is_none()
+    );
+    a.rename(&[task], "first edit");
+    a.rename(&[task], "second edit");
+    assert_eq!(export().written, 1);
+    let basis = saved_export_basis(&exchange);
+    let path = exchange
+        .checkout
+        .join(format!(".engram/tasks/{}.json", task.0));
+    let saved_task = fs::read(&path).unwrap();
+    exchange.git(&["restore", "--worktree", "--", ".engram"]);
+    assert_basis_refusal(&import().unwrap_err(), "--rebuild --basis");
+    assert!(owned_write(&a.service, &exchange.data()).is_some());
+    assert!(a.title(task).ends_with("second edit"));
+
+    // An operator commits the merged planning, preserving the saved edit.
+    exchange.git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Advance past the export parent",
+    ]);
+    fs::write(path, saved_task).unwrap();
+    exchange.commit("Keep the saved edit in the merged folder");
+    let refusal = import().unwrap_err();
+    assert_basis_refusal(&refusal, "--rebuild --basis");
+    assert!(refusal.to_string().contains("local edits you want to keep"));
+    let receipt = a
+        .service
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+        .unwrap();
+    assert_eq!(receipt.route, "rebuild");
+    assert!(a.title(task).ends_with("second edit"));
+    assert!(owned_write(&a.service, &exchange.data()).is_some());
+    assert_eq!(
+        a.service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+            .unwrap()
+            .1
+            .import_basis()
+            .unwrap()
+            .commit,
+        exchange.data().head_commit().unwrap()
+    );
+    assert_eq!(export().route, "unchanged");
+}
+
+#[test]
+fn saved_basis_rebuild_guards_published_note_withdrawal_after_separate_baseline_advance() {
+    use crate::task_sync::{
+        directory::{self, DestinationBasis},
+        progress::ExportProfile,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+
+    let exchange = Exchange::unborn(0);
+    let task_a = exchange.a.add("task with published note");
+    let task_b = exchange.a.add("independent task");
+    let service = &exchange.a.service;
+    let notes_profile = ExportProfile {
+        include_notes: true,
+        origin_machine: Some("host-a".into()),
+    };
+    service
+        .export_task_sync_data_folder(&exchange.data(), &notes_profile, false, None, now())
+        .unwrap();
+    exchange.commit("Publish initial notes-enabled folder");
+    service
+        .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+        .unwrap();
+
+    // Add a local native note on task_a, export and commit the exact own write
+    // so the retained confirmation witness holds task_a's published note.
+    let note = add_local_observation(
+        &exchange,
+        task_a,
+        "published-note",
+        "Note published by exact export",
+    );
+    service
+        .export_task_sync_data_folder(&exchange.data(), &notes_profile, false, None, now())
+        .unwrap();
+    exchange.commit("Commit exact own export publishing native note");
+    let task_a_path = exchange
+        .data()
+        .checkout
+        .join(format!(".engram/tasks/{}.json", task_a.0));
+    let published_bytes = fs::read(&task_a_path).unwrap();
+
+    // A separate folder import advances SQLite's planning baseline on task_b
+    // without admitting task_a's newly published note.
+    let local_before = service
+        .export_task_sync_folder(&notes_profile, now())
+        .unwrap();
+    let sep_basis_dir = temp.path().join("sep-basis-notes");
+    directory::write_folder(&sep_basis_dir, &local_before.tree, &notes_profile).unwrap();
+    let sep_basis = DestinationBasis::Recorded(Box::new(
+        directory::read_folder_basis(&sep_basis_dir.join("project.json")).unwrap(),
+    ));
+    let mut sep_tree = local_before.tree.clone();
+    sep_tree
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == task_b)
+        .unwrap()
+        .title = "Separate baseline advance on task_b".into();
+    // Keep task_a without the new note so the separate import does not admit it.
+    sep_tree
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == task_a)
+        .unwrap()
+        .notes
+        .retain(|candidate| candidate.id != note);
+    let sep_dir = temp.path().join("sep-import-notes");
+    directory::write_folder(&sep_dir, &sep_tree, &notes_profile).unwrap();
+    let sep_folder = directory::read_folder(&sep_dir).unwrap();
+    service
+        .import_task_sync_folder(&sep_folder, &sep_basis, false, now())
+        .unwrap();
+
+    // A descendant Git commit withdraws the published note from task_a.
+    let mut withdrawn: crate::task_sync::TaskDocument =
+        crate::task_sync::parse(&published_bytes).unwrap();
+    withdrawn.notes.retain(|candidate| candidate.id != note);
+    fs::write(&task_a_path, crate::task_sync::pretty(&withdrawn).unwrap()).unwrap();
+    exchange.commit("Descendant commit withdraws published note");
+
+    // Prepare a saved basis from the post-separate-import store and attempt
+    // explicit `--rebuild --basis`. Dropping the stale confirmation must still
+    // guard the witness's published unadmitted native note and refuse.
+    let local_after = service
+        .export_task_sync_folder(&notes_profile, now())
+        .unwrap();
+    let recovery_basis_dir = temp.path().join("recovery-basis-notes");
+    directory::write_folder(&recovery_basis_dir, &local_after.tree, &notes_profile).unwrap();
+    let recovery_basis = DestinationBasis::Recorded(Box::new(
+        directory::read_folder_basis(&recovery_basis_dir.join("project.json")).unwrap(),
+    ));
+    let head_before = service
+        .task_sync_folder_head(&notes_profile, now())
+        .unwrap();
+    let refused = service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&recovery_basis),
+            true,
+            false,
+            None,
+            now(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::DivergentPlanning,
+                ..
+            })
+        ),
+        "{refused:#}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("unconfirmed published note that was not admitted"),
+        "{refused:#}"
+    );
+    assert_eq!(
+        service
+            .task_sync_folder_head(&notes_profile, now())
+            .unwrap(),
+        head_before
+    );
+
+    // Restoring the published note in Git lets the saved-basis rebuild succeed
+    // and admit the note cleanly.
+    fs::write(&task_a_path, &published_bytes).unwrap();
+    exchange.commit("Restore published note for safe saved-basis rebuild");
+    let rebuilt = service
+        .import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&recovery_basis),
+            true,
+            false,
+            None,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(rebuilt.route, "rebuild");
 }

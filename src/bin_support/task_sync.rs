@@ -219,19 +219,17 @@ enum TaskSyncCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Apply the dedicated data worktree's .engram against this host's own basis;
-    /// an exact repeat replays its first receipt.
+    /// Apply the dedicated data worktree's .engram against this host's own basis.
+    /// After an empty bootstrap from a commit, use ordinary import to retry.
     Import {
         directory: PathBuf,
         #[arg(long, default_value = "engram-data")]
         branch: String,
-        /// This host's own project.json from its export before the merge, for
-        /// the complete route: the first import of a store, or `--rebuild`.
-        /// An incremental import reads its basis from the recorded folder head.
+        /// This host's saved pre-merge export project.json, used with `--rebuild`.
+        /// An ordinary import uses the recorded last import or confirmed export.
         #[arg(long, value_name = "PROJECT_JSON", conflicts_with = "empty_basis")]
         basis: Option<PathBuf>,
-        /// Import into a destination holding no shared planning yet; the import
-        /// checks that it is empty.
+        /// Bootstrap an empty project with no prior task-sync baseline.
         #[arg(long)]
         empty_basis: bool,
         /// Import the complete folder against `--basis` and record it afresh,
@@ -848,8 +846,23 @@ fn run_folder_exchange(
                     if let Some(memories) = memory_receipt {
                         value["memories"] = memories;
                     }
+                    let memory_flag = if include_memories {
+                        " --include-memories"
+                    } else {
+                        ""
+                    };
+                    let confirm = if receipt.route == "rebuild" {
+                        format!(
+                            "save your own exported project.json and run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memory_flag}` on the rebuild commit before merging, using the same data branch"
+                        )
+                    } else {
+                        format!(
+                            "confirm the exact export commit before merging by running `engram task-sync export DIRECTORY{memory_flag}` with the same profile and data branch"
+                        )
+                    };
                     value["next"] = serde_json::json!([
-                        "commit the exported folder in the data worktree before merging or importing"
+                        "commit any exported changes in the data worktree",
+                        confirm
                     ]);
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 } else {
@@ -883,12 +896,6 @@ fn run_folder_exchange(
                 let memory_lock = include_memories
                     .then(|| engram::task_sync::memories::directory::publication_lock(&data))
                     .transpose()?;
-                let (memories, memory_bytes) = match &memory_lock {
-                    Some(held) => {
-                        engram::task_sync::memories::directory::read_locked_with_bytes(&data, held)?
-                    }
-                    None => (BTreeMap::default(), 0),
-                };
                 let mut resolutions = match memory_resolution {
                     Some(path) => engram::task_sync::memories::directory::read_options(&path)?,
                     None => std::collections::BTreeMap::new(),
@@ -902,26 +909,51 @@ fn run_folder_exchange(
                     .map(engram::task_sync::folder_resolution::TaskTextResolution::read)
                     .transpose()?;
                 data.revalidate()?;
-                let receipt = service.import_task_sync_data_folder_with_resolution(
-                    &data,
-                    basis.as_ref(),
-                    rebuild,
-                    dry_run,
-                    memory_lock
-                        .as_ref()
-                        .map(|fence| engram::work_service::MemoryImport {
+                let now = chrono::Utc::now();
+                let receipt = match &memory_lock {
+                    Some(fence) => service
+                        .import_task_sync_data_folder_with_memory_options_and_resolution(
+                            &data,
+                            basis.as_ref(),
+                            rebuild,
+                            dry_run,
                             fence,
-                            selected: &memories,
-                            options: &resolutions,
-                            bytes: memory_bytes,
-                            on_retirement: Some(&print_memory_retirement),
-                        })
-                        .as_ref(),
-                    task_resolution.as_ref(),
-                    chrono::Utc::now(),
-                )?;
+                            &resolutions,
+                            Some(&print_memory_retirement),
+                            task_resolution.as_ref(),
+                            now,
+                        ),
+                    None => service.import_task_sync_data_folder_with_resolution(
+                        &data,
+                        basis.as_ref(),
+                        rebuild,
+                        dry_run,
+                        None,
+                        task_resolution.as_ref(),
+                        now,
+                    ),
+                }?;
                 attribution.print_notices();
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                if receipt.route == "enrol-unbound" && !dry_run {
+                    let memories = if include_memories {
+                        " --include-memories"
+                    } else {
+                        ""
+                    };
+                    let mut output = serde_json::to_value(&receipt)?;
+                    output["next"] = serde_json::json!([
+                        "preserve the incoming planning in Git before replacing any files",
+                        format!(
+                            "run `engram task-sync export DIRECTORY --rebuild{memories}` with the same note selection and data branch, and save your exported project.json separately"
+                        ),
+                        format!(
+                            "commit the planning you want to keep, then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with that saved envelope and the same data branch"
+                        ),
+                    ]);
+                    println!("{}", serde_json::to_string_pretty(&output)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&receipt)?);
+                }
                 Ok((receipt.result, receipt.memory_partial))
             })();
             match outcome {

@@ -130,7 +130,12 @@ impl SqliteStore {
         validate_memory_selection(request.project, memories, options)?;
         let transaction = self.begin_work_mutation()?;
         if let Some(proof) = confirmation {
-            super::incremental::confirm_folder_export_on(&transaction, proof, request.now)?;
+            super::incremental::confirm_folder_export_on(
+                &transaction,
+                proof,
+                !memories.is_empty(),
+                request.now,
+            )?;
         }
         let mut tasks = apply_task_sync_folder_on(&transaction, request, idempotency_key)?;
         tasks.dry_run = dry_run;
@@ -369,12 +374,59 @@ pub(super) fn import_memories_on(
     Ok((results, partial))
 }
 
+pub(super) fn replay_task_sync_folder_on(
+    transaction: &rusqlite::Transaction<'_>,
+    request: &TaskSyncFolderApply<'_>,
+    idempotency_key: &str,
+) -> Result<Option<TaskSyncImportResult>, StoreError> {
+    let request_object = CanonicalObject::freeze(request)?;
+    super::super::feeds::replay_operation(
+        transaction,
+        APPLY_OPERATION,
+        idempotency_key,
+        request_object.key(),
+    )
+}
+
+pub(super) fn update_task_sync_folder_receipt_on(
+    transaction: &rusqlite::Transaction<'_>,
+    idempotency_key: &str,
+    result: &TaskSyncImportResult,
+) -> Result<(), StoreError> {
+    super::super::receipts::admit_core_receipt(APPLY_OPERATION)?;
+    let receipt = serde_json::to_vec(result)?;
+    #[cfg(test)]
+    super::super::receipts::assert_core_receipt_decodes(APPLY_OPERATION, &receipt);
+    let updated = transaction.execute(
+        "UPDATE work_operation_results
+         SET result_json = ?3
+         WHERE operation = ?1 AND idempotency_key = ?2",
+        params![APPLY_OPERATION, idempotency_key, receipt],
+    )?;
+    if updated != 1 {
+        return Err(invalid(
+            "expected one stored task folder import receipt to update",
+        ));
+    }
+    Ok(())
+}
+
 /// Applies one complete folder inside the caller's transaction; the public
 /// method owns commit or rollback of that transaction.
 pub(super) fn apply_task_sync_folder_on(
     transaction: &rusqlite::Transaction<'_>,
     request: TaskSyncFolderApply<'_>,
     idempotency_key: &str,
+) -> Result<TaskSyncImportResult, StoreError> {
+    let request_object = CanonicalObject::freeze(&request)?;
+    apply_task_sync_folder_with_hash_on(transaction, request, idempotency_key, request_object.key())
+}
+
+pub(super) fn apply_task_sync_folder_with_hash_on(
+    transaction: &rusqlite::Transaction<'_>,
+    request: TaskSyncFolderApply<'_>,
+    idempotency_key: &str,
+    request_hash: &ObjectId,
 ) -> Result<TaskSyncImportResult, StoreError> {
     if idempotency_key.trim().is_empty() {
         return Err(invalid("task folder idempotency key is required"));
@@ -402,12 +454,11 @@ pub(super) fn apply_task_sync_folder_on(
         .tree
         .validate_folder()
         .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-    let request_object = CanonicalObject::freeze(&request)?;
     if let Some(result) = super::super::feeds::replay_operation::<TaskSyncImportResult>(
         transaction,
         APPLY_OPERATION,
         idempotency_key,
-        request_object.key(),
+        request_hash,
     )? {
         return Ok(result);
     }
@@ -469,7 +520,7 @@ pub(super) fn apply_task_sync_folder_on(
             transaction,
             APPLY_OPERATION,
             idempotency_key,
-            request_object.key(),
+            request_hash,
             &result,
         )?;
         return Ok(result);
@@ -495,7 +546,7 @@ pub(super) fn apply_task_sync_folder_on(
         &current.tree,
         baseline.as_ref(),
         idempotency_key,
-        &request_object,
+        request_hash,
     )
 }
 
@@ -549,7 +600,7 @@ fn apply_planned_changes(
     current: &TaskTree,
     baseline: Option<&Baseline>,
     idempotency_key: &str,
-    request_object: &CanonicalObject,
+    request_hash: &ObjectId,
 ) -> Result<TaskSyncImportResult, StoreError> {
     let application = super::folder_admission::apply_plan(
         transaction,
@@ -610,18 +661,21 @@ fn apply_planned_changes(
         .flat_map(|baseline| baseline.tree.tasks.iter())
         .map(|task| (task.id, task.clone()))
         .collect::<BTreeMap<_, _>>();
+    let mut matching_members_changed = false;
     for task in expected.values() {
         if !unapplied.contains(&task.id) {
+            matching_members_changed |= members.get(&task.id) != Some(task);
             members.insert(task.id, task.clone());
         }
     }
     for id in &removed {
         members.remove(id);
     }
-    // When no requested task applied, do not enroll carried membership or
-    // create even a first baseline just to record the refusal. The same
-    // intent must stay retryable after local execution ends.
-    if !unapplied.is_empty() && changed.is_empty() && removed.is_empty() {
+    // With no applied delta, record an existing baseline only when matching
+    // incoming tasks join it or bring its stored documents up to date. A
+    // refusal on its own must leave the baseline alone.
+    let existing_baseline_changed = baseline.is_some() && matching_members_changed;
+    if !unapplied.is_empty() && !result.changed && !existing_baseline_changed {
         return Ok(result);
     }
     // For admitted (`changed`) tasks whose disclosure can widen after admission
@@ -927,7 +981,7 @@ fn apply_planned_changes(
             transaction,
             APPLY_OPERATION,
             idempotency_key,
-            request_object.key(),
+            request_hash,
             &result,
         )?;
     }
