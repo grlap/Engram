@@ -18,6 +18,10 @@ fn fixture() -> (FeedBoundary, ObjectId, OriginFeedSegment, OriginFeedCut) {
             position,
             object_kind: "work_event".into(),
             object_id: ObjectId::mint(),
+            withheld_reason: None,
+            withheld_work_id: None,
+            withheld_parent_id: None,
+            withheld_child_requirement: None,
         })
         .collect::<Vec<_>>();
     let segment = OriginFeedSegment {
@@ -112,6 +116,10 @@ fn tail_requires_the_exact_predecessor_and_endpoint_anchor() {
             position: 4,
             object_kind: "named_root_binding".into(),
             object_id: ObjectId::mint(),
+            withheld_reason: None,
+            withheld_work_id: None,
+            withheld_parent_id: None,
+            withheld_child_requirement: None,
         }],
     };
     tail.validate(&previous).unwrap();

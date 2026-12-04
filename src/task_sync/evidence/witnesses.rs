@@ -16,12 +16,70 @@ pub struct OriginFeed {
     pub feed: FeedId,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedMemberWithheldReason {
+    SupersededCompletionText,
+}
+
+impl FeedMemberWithheldReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SupersededCompletionText => "superseded_completion_text",
+        }
+    }
+
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "superseded_completion_text" => Some(Self::SupersededCompletionText),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeedMember {
     pub position: i64,
     pub object_kind: String,
     pub object_id: ObjectId,
+    /// When set, this dense feed position's body is intentionally withheld from
+    /// transport while retaining its exact feed position and record identity so
+    /// independent native evidence can still be captured, paged, and retained
+    /// without disclosing superseded completion prose. Historical acceptance
+    /// qualification skips a withheld row only when the receiver already holds
+    /// canonical, typed-valid withheld object bytes qualified for that origin
+    /// whose structural fields match the feed scope and these fields; a fresh
+    /// receiver without those origin-qualified bytes fails closed on
+    /// qualification while keeping transport and store verification intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_reason: Option<FeedMemberWithheldReason>,
+    /// Scoped work item identity for a withheld `work_event` position,
+    /// cross-checked against verified canonical `WorkEvent` bytes before
+    /// historical acceptance qualification may skip an unrelated work item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_work_id: Option<crate::WorkId>,
+    /// Non-prose parent identity for a withheld `work_event` position,
+    /// cross-checked against verified canonical `WorkEvent` bytes before
+    /// root-feed required-child walks may skip an unrelated or optional sibling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_parent_id: Option<crate::WorkId>,
+    /// Non-prose child requirement (`required` vs `optional`) for a withheld
+    /// `work_event` position, cross-checked against verified canonical
+    /// `WorkEvent` bytes during acceptance qualification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_child_requirement: Option<crate::ChildRequirement>,
+}
+
+impl FeedMember {
+    #[must_use]
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.position == other.position
+            && self.object_kind == other.object_kind
+            && self.object_id == other.object_id
+    }
 }
 
 /// The caller supplies a previously admitted boundary from its origin-context view.
@@ -169,7 +227,11 @@ impl OriginFeedSegment {
             || self.through <= self.from_exclusive
             || self.from_exclusive != previous.through
             || self.predecessor != previous.segment
-            || self.anchor != previous.endpoint
+            || match (&self.anchor, &previous.endpoint) {
+                (Some(left), Some(right)) => !left.same_identity(right),
+                (None, None) => false,
+                _ => true,
+            }
         {
             return Err(refusal(WitnessProblem::ContinuityDiffers));
         }
@@ -195,7 +257,26 @@ impl OriginFeedSegment {
                     position: expected,
                 }));
             }
-            RecordKind::parse(&entry.object_kind)?;
+            let kind = RecordKind::parse(&entry.object_kind)?;
+            if entry.withheld_reason.is_some() {
+                if kind == RecordKind::WorkEvent {
+                    if entry.withheld_work_id.is_none()
+                        || entry.withheld_child_requirement.is_none()
+                    {
+                        return Err(refusal(WitnessProblem::SourceScopeDiffers));
+                    }
+                } else if entry.withheld_work_id.is_some()
+                    || entry.withheld_parent_id.is_some()
+                    || entry.withheld_child_requirement.is_some()
+                {
+                    return Err(refusal(WitnessProblem::SourceScopeDiffers));
+                }
+            } else if entry.withheld_work_id.is_some()
+                || entry.withheld_parent_id.is_some()
+                || entry.withheld_child_requirement.is_some()
+            {
+                return Err(refusal(WitnessProblem::SourceScopeDiffers));
+            }
             position = expected;
         }
         if position != self.through {
@@ -243,7 +324,7 @@ impl OriginFeedCut {
         if let Some(endpoint) = &prefix.endpoint
             && known
                 .get(&endpoint.position)
-                .is_some_and(|entry| entry != endpoint)
+                .is_some_and(|entry| !entry.same_identity(endpoint))
         {
             return Err(refusal(WitnessProblem::SourceFeedConflict {
                 position: endpoint.position,
@@ -262,7 +343,7 @@ impl OriginFeedCut {
             for entry in &segment.entries {
                 if known
                     .get(&entry.position)
-                    .is_some_and(|prior| prior != entry)
+                    .is_some_and(|prior| !prior.same_identity(entry))
                 {
                     return Err(refusal(WitnessProblem::SourceFeedConflict {
                         position: entry.position,
@@ -277,7 +358,12 @@ impl OriginFeedCut {
                 endpoint: segment.entries.last().cloned(),
             };
         }
-        if boundary.through != self.through || boundary.endpoint != self.endpoint {
+        let endpoint_matches = match (&boundary.endpoint, &self.endpoint) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => true,
+            _ => false,
+        };
+        if boundary.through != self.through || !endpoint_matches {
             return Err(refusal(WitnessProblem::CutUnavailable));
         }
         Ok(membership)

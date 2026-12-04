@@ -411,9 +411,10 @@ produce a per-task refusal with their field names. A note selection that
 differs from the baseline's refuses earlier as `task_sync_divergent_planning`,
 or `task_sync_invalid_graph` when the folder and requested selection disagree.
 
-Edits and returned completions may carry additive immutable shared notes and
-new or advancing activity notices. Retained entries cannot be removed, rolled
-back or assigned conflicting identities. Shared-only changes are informational;
+Edits and returned completions may carry immutable shared notes and new or
+advancing activity notices. A resolved folder may remove a shared note;
+retained activity cannot be removed or rolled back. Neither kind may be assigned
+a conflicting identity. Shared-only changes are informational;
 mixing them with planning or completion keeps the task's admission atomic.
 A planning-only export omits unwitnessed native entries; retained or confirmed
 published entries keep their original aliases. Reporting completion never
@@ -424,8 +425,26 @@ Creation host does not control editability. Native and restored Open or
 Proposed tasks accept shared planning when they have no engaged local
 execution. A live unexpired claim holds an incoming change as `active_run`.
 An initial dormant run does not hold it, nor does a released or expired claim;
-old execution and planning history remain unchanged. A completed task keeps
-its `restored_completion` refusal and other terminal states keep `lifecycle`.
+old execution and planning history remain unchanged. A resolved scalar planning
+edit to a completed task applies without reopening it, except for acceptance
+criteria and bindings tied to its completion; other terminal states
+keep the `lifecycle` refusal.
+A completed task can also receive a correction to its shared completion
+summary when the completion actor and time still identify the same completion.
+The actor identifies who completed the task, not who edited the shared text;
+the folder format does not record that editor. Current task reads and future
+exports use the corrected text, while the original sealed or restored record
+remains historical. A native completion checkpoint and its explicitly linked
+evidence are withheld when their full text equals the superseded completion
+text. Independent notes retain their IDs and content even if their text is
+equal. This does not erase earlier Git commits, snapshots, local records or
+copies already published, and it does not remove unlinked copies.
+Graph snapshots retain the original historical records too, even though their
+current completion projection uses the corrected shared text.
+For a reopened task, a graph snapshot carries inert shared-text revisions with
+the completion's actor and time as identifiers. The editor is not recorded;
+the history display labels it accordingly. This changes the graph format
+fingerprint, so snapshots made for a different format are refused on load.
 A required-child waiver does not by itself hold a later description edit.
 Execution of another task does not block a scalar edit. Relation edits also
 check the [affected ancestor chain and root](task-folder-relations.md), where
@@ -988,11 +1007,14 @@ those local additions a new origin-machine alias; a later aliased export can
 include them under the ordinary disclosure rules.
 
 Complete-folder and strict-delta exchange accept additional immutable notes on
-existing native or restored tasks. Agents merge by original note id: retain all
-previous notes, union independent additions, and preserve each note's body,
-author, kind, time and original machine alias. Two different ids with identical
-bodies remain two notes. Removing a retained note reports `note_removal`;
-rewriting its immutable content or ownership reports `shared_identity`.
+existing native or restored tasks. Agents merge by original note id and preserve
+each note's body, author, kind, time and original machine alias. Two different
+ids with identical bodies remain two notes. A resolved folder may remove a
+previously shared note; the accepted document records that choice and later
+exports do not recreate that ID from local history. New local notes outside the
+previous shared baseline remain available. This does not erase canonical history
+or older Git commits. Rewriting an existing note's immutable content or
+ownership still reports `shared_identity`.
 
 Accepted late notes are composed into ordinary note windows and detail as
 reported generic prose, with stable `RECORD:shared-note-N` locators anchored at
@@ -1000,8 +1022,9 @@ their first admitted baseline document. They carry no status-owner, gate,
 verification or completion authority. Existing initial imported note locators
 remain valid. Graph snapshots include each known original note once, retaining
 the graph format's existing loss of original note ids on re-import. Full-store
-migration retains the immutable original and baseline records. This adds no
-persisted note/search projection; shared note text is not added to FTS.
+migration retains the immutable original and baseline records, along with the
+durable `work_task_sync_admitted_notes` ledger (rebuilding the first-admission
+and withdrawal projections on repair); shared note text is not added to FTS.
 
 Shared note bodies have the native write boundary's 64 KiB UTF-8 limit;
 oversized shared bodies refuse on import and export. Notes are inline in each
@@ -1454,11 +1477,18 @@ registered, conveys no execution authority and never enters the shared files.
 Live session admission reserves this marker. Display uses the reported actor
 principal, so unrelated reported authors have distinct actor labels.
 
-Doctor validates new origins, restored bindings and graph closure. Projection
-repair retains imported task state and canonical bytes. Full-store migration
-export/import preserves new object ids and links through the existing generic
-row format. This slice requires no migration of live stores and changes no
-existing durable row shape or projection derivation.
+Doctor validates new origins, restored bindings, durable planning membership,
+admitted notes, completion-episode bounds, and graph closure. Projection repair
+retains imported task state and canonical bytes and rebuilds disposable views
+(including `work_restored_coverage`). Full-store migration export/import
+preserves new object ids and links through the existing generic row format.
+This storage contract adds the `work_schema_metadata.task_sync_durable_format`
+fence and three durable tables (`work_task_sync_planning_members`,
+`work_task_sync_admitted_notes`, and `work_completion_episode_bounds`), so
+existing pre-fence stores require explicit `engram migration export` and
+`engram migration import` cutover (see `docs/features/sqlite-store.md`);
+neither a binary upgrade nor `--repair-projections` converts a pre-fence store
+in place.
 After a store imports planning text, a binary predating this capability cannot
 read those imported items. Reverting the installed binary requires retaining a
 build that understands them; a binary backup alone is not a store rollback.

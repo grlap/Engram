@@ -384,6 +384,20 @@ fn apply_on(
         &input.binding.profile,
         now,
     )?;
+    for task in input
+        .intent
+        .candidate
+        .changed
+        .iter()
+        .filter_map(|id| input.payload.documents.get(id).and_then(Option::as_ref))
+    {
+        super::super::reported::refresh_restored_completion_on(
+            transaction,
+            task,
+            &input.intent.actor,
+            now,
+        )?;
+    }
     reconciliation::advance_on(
         transaction,
         &input.binding.project,

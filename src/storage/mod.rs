@@ -36,6 +36,10 @@ pub use work::task_sync::folder_import::{
 };
 pub(crate) use work::task_sync::ledger::custody::Observed as TaskSyncCustodyObservation;
 pub(crate) use work::task_sync::ledger::origin_repositories_on as task_sync_origin_repositories_on;
+pub(crate) use work::task_sync::shared::{
+    RestoredMarkerClassification, SupersededCompletionSets, is_superseded_restored_checkpoint,
+    restored_event_lifecycle_segments,
+};
 pub use work::task_sync::{TaskSyncTaskResult, TaskSyncTaskStatus};
 pub mod migration;
 mod named_root_read;
@@ -368,7 +372,7 @@ pub(crate) use work::{VerificationFacts, WorkNoteRecord};
 pub(crate) use work::{WorkEvidenceProjectionSummary, WorkObligationRecord};
 pub(crate) use work::{
     WorkRecordAddress, WorkRecordContent, WorkRecordFamily, WorkRecordIndex, WorkRecordKind,
-    WorkRecordOrder,
+    WorkRecordOrder, WorkRecordReader,
 };
 
 pub(crate) use work::{

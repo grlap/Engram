@@ -1,4 +1,119 @@
 use super::*;
+
+#[test]
+fn strict_completion_correction_refreshes_restored_proof() {
+    let mut tree = claimable();
+    let task = tree
+        .tasks
+        .iter_mut()
+        .find(|task| task.parent_id.is_none() && task.lifecycle == crate::WorkLifecycle::Open)
+        .unwrap();
+    task.lifecycle = crate::WorkLifecycle::Completed;
+    task.completion = Some(crate::task_sync::SharedCompletion {
+        summary: "Original completion".into(),
+        completed_at: at(20),
+        actor: crate::task_sync::SharedActor::from_actor(&actor("remote")),
+    });
+    let id = task.id;
+    let mut f = Fixture::with_changes(&tree, |tree| {
+        let mut task = tree
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .unwrap()
+            .clone();
+        task.completion.as_mut().unwrap().summary = "Corrected completion".into();
+        BTreeMap::from([(id, Some(task))])
+    });
+    f.apply().unwrap();
+    let (_, proof) = crate::storage::work::query::latest_restored_record(&f.store.connection, id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        proof.history.completion.unwrap().summary,
+        "Corrected completion"
+    );
+    let health = f.store.verify_all().unwrap();
+    assert!(health.is_healthy(), "{health:?}");
+}
+
+#[test]
+fn strict_delta_does_not_refresh_source_only_addition() {
+    let tree = claimable();
+    let source_only = crate::WorkId(uuid::Uuid::new_v4());
+    let mut remote = tree
+        .tasks
+        .iter()
+        .find(|task| task.parent_id.is_none() && task.lifecycle == crate::WorkLifecycle::Open)
+        .unwrap()
+        .clone();
+    remote.id = source_only;
+    remote.title = "Source only addition".into();
+    remote.external_ref = None;
+    remote.prerequisites.clear();
+    let mut f = Fixture::with_store_changes_selection(
+        &tree,
+        |_, tree| {
+            let mut selected = tree
+                .tasks
+                .iter()
+                .find(|task| {
+                    task.parent_id.is_none() && task.lifecycle == crate::WorkLifecycle::Open
+                })
+                .unwrap()
+                .clone();
+            selected.title = "Locally selected edit".into();
+            BTreeMap::from([
+                (selected.id, Some(selected)),
+                (remote.id, Some(remote.clone())),
+            ])
+        },
+        |store, _| {
+            let profile = crate::task_sync::progress::ExportProfile {
+                include_notes: false,
+                origin_machine: None,
+            };
+            let mut local = store
+                .export_task_sync_folder(&tree.project.project_id, &profile)
+                .unwrap();
+            local.tree.tasks.push(remote.clone());
+            local.tree.tasks.sort_by_key(|task| task.id);
+            store
+                .apply_task_sync_folder(
+                    crate::storage::TaskSyncFolderApply {
+                        project: &tree.project.project_id,
+                        actor: &actor("local"),
+                        tree: &local.tree,
+                        export_basis: &local.export_basis,
+                        profile: &profile,
+                        complete: true,
+                        now: at(31),
+                    },
+                    "source-only-preexisting",
+                )
+                .unwrap();
+        },
+        |_, _, _| {},
+        false,
+        Some(source_only),
+    );
+    crate::storage::work::task_sync::reported::REFRESHED_WORKS
+        .with(|works| works.borrow_mut().clear());
+    f.apply().unwrap();
+    crate::storage::work::task_sync::reported::REFRESHED_WORKS.with(|works| {
+        assert_eq!(works.borrow().as_slice(), &[f.selected]);
+    });
+    assert_eq!(
+        f.store.get_work_item(f.selected).unwrap().title,
+        "Locally selected edit"
+    );
+    assert_eq!(
+        f.store.get_work_item(source_only).unwrap().title,
+        "Source only addition"
+    );
+    let health = f.store.verify_all().unwrap();
+    assert!(health.is_healthy(), "{health:?}");
+}
 use crate::storage::work::task_sync::baseline;
 use crate::storage::work::test_support::{DevelopmentNoopRedactor, actor};
 use crate::task_sync::activity::{ActivityNotice, ActivityState};
@@ -412,6 +527,140 @@ fn strict_returned_completion_keeps_exact_input_while_next_export_closes_native_
             .completed_task_sync_delta_import(&f.input.binding_id, &f.input.intent)
             .unwrap(),
         Some(applied)
+    );
+    let health = f.store.verify_all().unwrap();
+    assert!(health.is_healthy(), "{health:?}");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end deferred strict-delta successor applying completion text correction and terminal scalars"
+)]
+fn a_deferred_successor_applies_completion_text_correction_and_terminal_scalars() {
+    use crate::storage::work::test_support::{checkpoint, complete, evidence};
+
+    let mut tree = claimable();
+    tree.tasks
+        .retain(|task| task.parent_id.is_none() && task.lifecycle == crate::WorkLifecycle::Open);
+    tree.tasks.truncate(1);
+    tree.tasks[0].acceptance_bindings.clear();
+    tree.tasks[0].evaluation_mode = None;
+    let mut completed_task = tree.tasks[0].clone();
+    completed_task.id = crate::WorkId(uuid::Uuid::new_v4());
+    completed_task.external_ref = None;
+    completed_task.title = "Already completed task".into();
+    completed_task.outcome = "Original completed outcome".into();
+    completed_task.lifecycle = crate::WorkLifecycle::Completed;
+    completed_task.completion = Some(crate::task_sync::SharedCompletion {
+        summary: "Initial reported summary".into(),
+        completed_at: at(25),
+        actor: crate::task_sync::SharedActor::from_actor(&actor("peer")),
+    });
+    let completed_id = completed_task.id;
+    let open_id = tree.tasks[0].id;
+    tree.tasks.push(completed_task);
+    tree.tasks.sort_by_key(|task| task.id);
+
+    let mut f = Fixture::with_setup(
+        &tree,
+        |tree| {
+            let mut open = tree.tasks.iter().find(|t| t.id == open_id).unwrap().clone();
+            open.title.push_str(" updated");
+            add_activity(&mut open);
+            let mut done = tree
+                .tasks
+                .iter()
+                .find(|t| t.id == completed_id)
+                .unwrap()
+                .clone();
+            done.outcome = "Corrected completed outcome".into();
+            done.priority = 0;
+            done.completion.as_mut().unwrap().summary = "Corrected via successor".into();
+            BTreeMap::from([(open.id, Some(open)), (done.id, Some(done))])
+        },
+        |store, _| {
+            claim_local(store, open_id, 31);
+        },
+    );
+
+    let original = f.apply().unwrap();
+    assert!(
+        matches!(
+            original.event.transition,
+            Transition::PlanningDeferred { .. }
+        ),
+        "held open task must defer the batch as a whole"
+    );
+
+    let claim = f.store.claim_fixture(open_id);
+    let item = f.store.get_work_item(open_id).unwrap();
+    let proof = evidence(&mut f.store, &item, &claim, "local", "proof", 41);
+    checkpoint(
+        &mut f.store,
+        &item,
+        &claim,
+        "local",
+        "checkpoint",
+        42,
+        std::slice::from_ref(&proof),
+    );
+    complete(&mut f.store, &item, &claim, "local", &proof, "complete", 43).unwrap();
+
+    let mut request = deferred::successor_request(&f, &original);
+    request.intent.candidate.directory = retention::delta::candidate_directory(
+        &f.input.binding.repository.git_directory,
+        request.intent.operation,
+    );
+    let mut payload = f.input.payload.clone();
+    payload.operation = request.intent.operation;
+    payload.output.inventory_root = InventoryRoot::parse(
+        &baseline::next_root(
+            &f.store.connection,
+            &f.input.binding.project,
+            &payload.documents,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    request.intent.candidate.output = payload.output.clone();
+    request.intent.candidate.content_fingerprint =
+        CanonicalObject::freeze(&payload).unwrap().key().clone();
+    let retained = f
+        .store
+        .retain_task_sync_planning_successor(
+            &f.input.binding_id,
+            &request,
+            &payload,
+            at(70),
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    f.store
+        .apply_task_sync_planning_successor(&f.input.binding, &retained, &DevelopmentNoopRedactor)
+        .unwrap();
+
+    let updated = f.store.get_work_item(completed_id).unwrap();
+    assert_eq!(updated.outcome, "Corrected completed outcome");
+    assert_eq!(updated.priority, 0);
+    assert_eq!(
+        crate::storage::work::task_sync::shared::current_completion(
+            &f.store.connection,
+            completed_id
+        )
+        .unwrap()
+        .unwrap()
+        .summary,
+        "Corrected via successor"
+    );
+    assert_eq!(
+        f.store
+            .task_sync_completion_text_correction(completed_id)
+            .unwrap(),
+        Some((
+            "Initial reported summary".into(),
+            "Corrected via successor".into()
+        ))
     );
     let health = f.store.verify_all().unwrap();
     assert!(health.is_healthy(), "{health:?}");

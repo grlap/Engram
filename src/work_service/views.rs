@@ -801,6 +801,17 @@ pub struct WorkFocusView {
     /// General revision where the current acceptance contract began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_basis: Option<i64>,
+    /// The completion origin is not asserted when its proof cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_origin_error_class: Option<String>,
+    /// Current shared task text; the completion actor is not its author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_completion_text: Option<String>,
+    /// Safe diagnostic when the optional shared completion text cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_completion_text_error_class: Option<String>,
+    #[serde(skip)]
+    pub(crate) revised_completion_text_bytes: Option<usize>,
     #[serde(skip)]
     pub(crate) sealed_source: Option<super::SealedSourceView>,
     /// Agent `show` only: the reading session's selected navigation focus,

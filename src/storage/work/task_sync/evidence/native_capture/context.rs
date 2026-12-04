@@ -7,8 +7,8 @@ use super::{
 };
 use crate::storage::work::query;
 use crate::task_sync::evidence::witnesses::{
-    FeedBoundary, FeedMember, GoverningBasis, GoverningSnapshotWitness, OriginFeed, OriginFeedCut,
-    OriginFeedSegment, SnapshotAvailability,
+    FeedBoundary, FeedMember, FeedMemberWithheldReason, GoverningBasis, GoverningSnapshotWitness,
+    OriginFeed, OriginFeedCut, OriginFeedSegment, SnapshotAvailability,
 };
 use crate::task_sync::evidence::{RecordKind, limits};
 use crate::{CanonicalObject, FeedId, ObjectId, WorkItem};
@@ -46,8 +46,21 @@ fn feed_scope(selection: &Selection<'_>, feed: &FeedId) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn feeds(selection: &mut Selection<'_>) -> Result<Vec<ObjectId>> {
+pub(super) fn feeds(
+    selection: &mut Selection<'_>,
+    probe_state: &mut super::disclosure::ClosureProbeState,
+) -> Result<Vec<ObjectId>> {
     let mut cuts = Vec::new();
+    let project_may_have_superseded: bool = selection.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_task_sync_baseline WHERE project_id=?1)
+             OR EXISTS(
+                 SELECT 1 FROM work_restored_records r
+                 JOIN work_items i ON i.work_id=r.work_id
+                 WHERE i.project_id=?1
+             )",
+        [selection.project.0.as_str()],
+        |row| row.get(0),
+    )?;
     for cut in &selection.request.feeds {
         feed_scope(selection, &cut.feed)?;
         let (kind, feed) = query::feed_parts(&cut.feed);
@@ -78,7 +91,7 @@ pub(super) fn feeds(selection: &mut Selection<'_>) -> Result<Vec<ObjectId>> {
                 if position != i64::try_from(entries.len()).unwrap_or(i64::MAX) + 1 {
                     return Err(invalid("native evidence feed contains an interior gap"));
                 }
-                RecordKind::parse(&object_kind)?;
+                let parsed_kind = RecordKind::parse(&object_kind)?;
                 let object_id = stored_id(object_id)?;
                 super::super::require_native(selection.connection, &object_id)?;
                 limits::enforce(
@@ -89,19 +102,55 @@ pub(super) fn feeds(selection: &mut Selection<'_>) -> Result<Vec<ObjectId>> {
                     limits::MAX_BATCH_OBJECTS,
                 )
                 .map_err(crate::task_sync::evidence::EvidenceError::from)?;
+                let withheld_reason =
+                    if !project_may_have_superseded || selection.records.contains_key(&object_id) {
+                        None
+                    } else if super::disclosure::closure_contains_superseded_completion(
+                        selection.connection,
+                        &selection.request.origin,
+                        &object_id,
+                        probe_state,
+                    )? {
+                        Some(FeedMemberWithheldReason::SupersededCompletionText)
+                    } else {
+                        None
+                    };
+                let (withheld_work_id, withheld_parent_id, withheld_child_requirement) =
+                    if withheld_reason.is_some() && parsed_kind == RecordKind::WorkEvent {
+                        let bytes: Vec<u8> = selection.connection.query_row(
+                            "SELECT canonical_json FROM objects WHERE object_id=?1",
+                            [object_id.as_str()],
+                            |row| row.get(0),
+                        )?;
+                        let event: crate::WorkEvent = serde_json::from_slice(&bytes)?;
+                        (
+                            Some(event.work_id),
+                            event.work.parent_id,
+                            Some(event.work.child_requirement),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
                 entries.push(FeedMember {
                     position,
                     object_kind,
                     object_id,
+                    withheld_reason,
+                    withheld_work_id,
+                    withheld_parent_id,
+                    withheld_child_requirement,
                 });
             }
         }
         if i64::try_from(entries.len()).ok() != Some(cut.through) {
             return Err(invalid("native evidence cut endpoint is missing"));
         }
-        selection
-            .pending
-            .extend(entries.iter().map(|entry| entry.object_id.clone()));
+        selection.pending.extend(
+            entries
+                .iter()
+                .filter(|entry| entry.withheld_reason.is_none())
+                .map(|entry| entry.object_id.clone()),
+        );
         let source = OriginFeed {
             origin: selection.request.origin.clone(),
             project_id: selection.project.clone(),

@@ -215,6 +215,7 @@ enum RetainedExport {
 enum OwnedExportSlot {
     Inactive,
     RebuildRequired(anyhow::Error),
+    Unrecorded(anyhow::Error, Option<Box<FolderWrite>>),
     Current(Box<(FolderWrite, ObjectId, FolderHead)>),
 }
 
@@ -275,9 +276,11 @@ impl LocalWorkService {
         // Explicit replacement plans against the admitted worktree and does
         // not adopt or replay the previous proof.
         let (previous_write, discard_unrecorded) = if rebuild {
-            match self.owned_export_slot(data, now)? {
+            match self.owned_export_slot(data, None, now)? {
                 OwnedExportSlot::Inactive => (None, false),
-                OwnedExportSlot::RebuildRequired(_) => (None, true),
+                OwnedExportSlot::RebuildRequired(_) | OwnedExportSlot::Unrecorded(_, _) => {
+                    (None, true)
+                }
                 OwnedExportSlot::Current(write) => (Some(*write), false),
             }
         } else {
@@ -927,7 +930,7 @@ impl LocalWorkService {
         }
         if !head.rebuild_needs_complete_import()
             && head.profile.include_notes == profile.include_notes
-            && let Some(proof) = self.prove_export_commit(data, dirty, &write, &id, &head)?
+            && let Some(proof) = self.prove_export_commit(data, dirty, &write, &id, &head, false)?
         {
             return Ok(RetainedExport::Confirm(proof, write.owner));
         }
@@ -941,8 +944,9 @@ impl LocalWorkService {
         write: &FolderWrite,
         id: &ObjectId,
         head: &FolderHead,
+        allow_descendant: bool,
     ) -> Result<Option<FolderExportConfirmation>> {
-        let (Some(commit), Some(parent), Some(paths)) = (
+        let (Some(tip), Some(parent), Some(paths)) = (
             data.head_commit().filter(|_| dirty.is_empty()),
             &write.parent,
             &write.commit_paths,
@@ -953,6 +957,14 @@ impl LocalWorkService {
             ExportParent::Unborn => None,
             ExportParent::Commit(commit) => Some(commit.as_str()),
         };
+        let candidates = if allow_descendant {
+            commits_after_parent(&data.checkout, tip, parent)?
+        } else {
+            vec![tip.to_owned()]
+        };
+        if candidates.is_empty() {
+            return Ok(None);
+        }
         let postimages = write
             .files
             .iter()
@@ -965,16 +977,26 @@ impl LocalWorkService {
                 "the retained export proof is incomplete; run `engram task-sync export --rebuild`",
             ));
         }
-        if !task_sync::git::matches_export_commit(
-            &data.checkout,
-            &self.project_id,
-            parent,
-            commit,
-            &postimages,
-            GIT_DEADLINE,
-        )? {
-            return Ok(None);
+        let mut matched = Vec::new();
+        for candidate in &candidates {
+            if task_sync::git::matches_export_commit(
+                &data.checkout,
+                &self.project_id,
+                parent,
+                candidate,
+                &postimages,
+                GIT_DEADLINE,
+            )? {
+                matched.push(candidate.as_str());
+                if matched.len() > 1 {
+                    return Ok(None);
+                }
+            }
         }
+        let [commit] = matched.as_slice() else {
+            return Ok(None);
+        };
+        let commit = *commit;
         // The proven commit becomes the comparison basis: like every data
         // commit it holds only `.engram/` at its root, inherited entries too.
         data.check_root_tree(commit)?;
@@ -1006,10 +1028,16 @@ impl LocalWorkService {
 
     /// Inspect a retained write without replaying or adopting it. An ordinary
     /// import can apply the exact proof with its other database changes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "folder import recovery depends on basis, note/memory components, rebuild, dry-run, and clock"
+    )]
     pub(super) fn prepare_folder_import(
         &self,
         data: &DataWorktree,
         basis: Option<&directory::DestinationBasis>,
+        include_notes: bool,
+        scope: FolderImportScope,
         rebuild: bool,
         dry_run: bool,
         now: DateTime<Utc>,
@@ -1019,13 +1047,48 @@ impl LocalWorkService {
             confirmation: None,
             owner: if dry_run { None } else { owner },
             requires_committed_basis: true,
+            uncertain_notes: BTreeMap::new(),
+            retained_comparison: None,
         };
-        let (write, id, head) = match self.owned_export_slot(data, now)? {
+        let (write, id, head) = match self.owned_export_slot(data, Some(include_notes), now)? {
             OwnedExportSlot::Inactive => return Ok(FolderImportRecovery::default()),
-            OwnedExportSlot::RebuildRequired(_) if saved_basis => {
-                return Ok(complete_recovery(Some(self.folder_write_owner()?)));
+            OwnedExportSlot::RebuildRequired(_) if matches!(basis, Some(directory::DestinationBasis::Recorded(recorded)) if recorded.profile.include_notes) =>
+            {
+                return Err(changed_folder(
+                    "the retained export journal is unreadable, so shared note removals cannot be verified; restore the journal or reconcile the notes with the source before retrying",
+                ));
             }
-            OwnedExportSlot::RebuildRequired(error) => return Err(error),
+            OwnedExportSlot::Unrecorded(_, Some(write)) if saved_basis => {
+                let store = self.read_store_at(now)?;
+                if store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
+                    unconfirmed_note_removal(data, &write, |work, note| {
+                        Ok(was_admitted(work, note)?)
+                    })
+                })? {
+                    return Err(changed_folder(
+                        "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
+                    ));
+                }
+                let mut recovery = complete_recovery(write.owner.clone());
+                recovery.retained_comparison =
+                    self.retained_export_comparison(data, &write, basis)?;
+                recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
+                return Ok(recovery);
+            }
+            OwnedExportSlot::RebuildRequired(_) if saved_basis => {
+                // A saved task basis can support task-only import, but an
+                // undecodable journal cannot prove it had no memory component.
+                // A combined saved-basis import (`TasksAndMemories`) reconciles
+                // both components and may clear this host's own malformed slot.
+                let owner = match scope {
+                    FolderImportScope::TasksAndMemories => Some(self.folder_write_owner()?),
+                    FolderImportScope::TasksOnly => None,
+                };
+                return Ok(complete_recovery(owner));
+            }
+            OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
+                return Err(error);
+            }
             OwnedExportSlot::Current(write) => *write,
         };
         if !write.published {
@@ -1033,7 +1096,40 @@ impl LocalWorkService {
                 if saved_basis && write.parent == Some(ExportParent::Unborn) {
                     // An explicit basis may reconcile the committed folder
                     // without replaying or adopting the interrupted write.
-                    return Ok(complete_recovery(write.owner));
+                    let dirty = data.folder_changes_admitted(true)?;
+                    if let Some(proof) = optional_git_witness(
+                        self.prove_export_commit(data, &dirty, &write, &id, &head, true),
+                    )? {
+                        return Ok(FolderImportRecovery {
+                            confirmation: Some(proof),
+                            owner: if dry_run { None } else { write.owner },
+                            requires_committed_basis: true,
+                            uncertain_notes: BTreeMap::new(),
+                            retained_comparison: None,
+                        });
+                    }
+                    if head.profile.include_notes && {
+                        let store = self.read_store_at(now)?;
+                        store.with_task_sync_note_admission_cache(
+                            &self.project_id,
+                            |was_admitted| {
+                                unconfirmed_note_removal(data, &write, |work, note| {
+                                    Ok(was_admitted(work, note)?)
+                                })
+                            },
+                        )?
+                    } {
+                        return Err(changed_folder(
+                            "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
+                        ));
+                    }
+                    let mut recovery = complete_recovery(write.owner.clone());
+                    recovery.retained_comparison =
+                        self.retained_export_comparison(data, &write, basis)?;
+                    if head.profile.include_notes {
+                        recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
+                    }
+                    return Ok(recovery);
                 }
                 return Err(write.moved_interrupted_export()?);
             }
@@ -1046,18 +1142,55 @@ impl LocalWorkService {
         if basis.is_none() && head.rebuild_needs_complete_import() {
             return Err(unbound_rebuild_basis_required(write.writes_memories()?));
         }
-        if basis.is_none() && !rebuild {
+        {
             let dirty = data.folder_changes_admitted(true)?;
-            if let Some(proof) = self.prove_export_commit(data, &dirty, &write, &id, &head)? {
+            let proof = self.prove_export_commit(
+                data,
+                &dirty,
+                &write,
+                &id,
+                &head,
+                basis.is_some() || rebuild,
+            );
+            let proof = if basis.is_some() || rebuild {
+                optional_git_witness(proof)?
+            } else {
+                proof?
+            };
+            if let Some(proof) = proof {
                 return Ok(FolderImportRecovery {
                     confirmation: Some(proof),
                     owner: if dry_run { None } else { write.owner },
                     requires_committed_basis: false,
+                    uncertain_notes: BTreeMap::new(),
+                    retained_comparison: None,
                 });
             }
         }
+        if (basis.is_some() || rebuild) && head.profile.include_notes && {
+            let store = self.read_store_at(now)?;
+            store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
+                unconfirmed_note_removal(data, &write, |work, note| Ok(was_admitted(work, note)?))
+            })?
+        } {
+            return Err(changed_folder(
+                "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
+            ));
+        }
+        let uncertain_notes = if (basis.is_some() || rebuild) && head.profile.include_notes {
+            self.unconfirmed_native_notes(&write, now)?
+        } else {
+            BTreeMap::new()
+        };
+        let retained_comparison = if basis.is_some() || rebuild {
+            self.retained_export_comparison(data, &write, basis)?
+        } else {
+            None
+        };
         Ok(FolderImportRecovery {
             confirmation: None,
+            uncertain_notes,
+            retained_comparison,
             owner: if basis.is_none() && !rebuild && !dry_run {
                 write.owner
             } else {
@@ -1098,16 +1231,133 @@ impl LocalWorkService {
         Ok(ObjectId::from_canonical_bytes(&filename_key))
     }
 
+    fn unconfirmed_native_notes(
+        &self,
+        write: &FolderWrite,
+        now: DateTime<Utc>,
+    ) -> Result<BTreeMap<WorkId, BTreeSet<ObjectId>>> {
+        let store = self.read_store_at(now)?;
+        let mut uncertain = BTreeMap::<WorkId, BTreeSet<ObjectId>>::new();
+        for (relative, bytes) in &write.files {
+            if !relative.starts_with("tasks/") {
+                continue;
+            }
+            let Some(bytes) = bytes else { continue };
+            let id = task_id(relative)?;
+            let document: TaskDocument = task_sync::parse(bytes.as_bytes())?;
+            anyhow::ensure!(document.id == id, "retained task file differs from its id");
+            let note_ids: BTreeSet<ObjectId> =
+                document.notes.into_iter().map(|note| note.id).collect();
+            let unadmitted =
+                store.task_sync_unadmitted_native_notes(&self.project_id, id, &note_ids)?;
+            if !unadmitted.is_empty() {
+                uncertain.entry(id).or_default().extend(unadmitted);
+            }
+        }
+        Ok(uncertain)
+    }
+
+    fn retained_export_comparison(
+        &self,
+        data: &DataWorktree,
+        write: &FolderWrite,
+        basis: Option<&directory::DestinationBasis>,
+    ) -> Result<Option<TaskTree>> {
+        let (Some(directory::DestinationBasis::Recorded(basis)), Some(parent)) =
+            (basis, &write.parent)
+        else {
+            return Ok(None);
+        };
+        let Some(incremental) = &basis.incremental else {
+            return Ok(None);
+        };
+        let planned: FolderHead = serde_json::from_value(write.head.clone())?;
+        if planned.project_id != self.project_id
+            || planned.profile != basis.profile
+            || planned.inventory_root != incremental.inventory_root
+            || planned.task_count != incremental.task_count
+            || planned.cut != incremental.cut
+        {
+            return Ok(None);
+        }
+        let mut tree = match parent {
+            ExportParent::Unborn => TaskTree {
+                project: task_sync::ProjectDocument {
+                    format: task_sync::FORMAT.into(),
+                    project_id: self.project_id.clone(),
+                    notes_included: basis.profile.include_notes,
+                },
+                tasks: Vec::new(),
+            },
+            ExportParent::Commit(parent) => {
+                if !optional_git_witness(
+                    retained_parent_available(&data.checkout, parent).map(Some),
+                )?
+                .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                let Some(snapshot) = optional_git_witness(
+                    task_sync::git::read_task_snapshot_bounded(
+                        &data.checkout,
+                        &self.project_id,
+                        parent,
+                        GIT_DEADLINE,
+                    )
+                    .map(Some),
+                )?
+                else {
+                    return Ok(None);
+                };
+                snapshot.tree
+            }
+        };
+        tree.project.notes_included = basis.profile.include_notes;
+        let mut tasks = tree
+            .tasks
+            .into_iter()
+            .map(|task| (task.id, task))
+            .collect::<BTreeMap<_, _>>();
+        for (path, bytes) in &write.files {
+            if !path.starts_with("tasks/") {
+                continue;
+            }
+            let id = task_id(path)?;
+            if let Some(bytes) = bytes {
+                let task: TaskDocument = task_sync::parse(bytes.as_bytes())?;
+                anyhow::ensure!(task.id == id, "retained task file differs from its id");
+                tasks.insert(id, task);
+            } else {
+                tasks.remove(&id);
+            }
+        }
+        tree.tasks = tasks.into_values().collect();
+        let root = tree
+            .tasks
+            .iter()
+            .try_fold(InventoryRoot::ZERO, InventoryRoot::including)?;
+        if root != incremental.inventory_root || tree.tasks.len() as u64 != incremental.task_count {
+            return Ok(None);
+        }
+        Ok(Some(tree))
+    }
+
     fn recorded_export(
         &self,
         data: &DataWorktree,
         replace_unrecorded: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<(FolderWrite, ObjectId, FolderHead)>> {
-        match self.owned_export_slot(data, now)? {
+        match self.owned_export_slot(data, None, now)? {
             OwnedExportSlot::Inactive => Ok(None),
-            OwnedExportSlot::RebuildRequired(_) if replace_unrecorded => Ok(None),
-            OwnedExportSlot::RebuildRequired(error) => Err(error),
+            OwnedExportSlot::RebuildRequired(_) | OwnedExportSlot::Unrecorded(_, _)
+                if replace_unrecorded =>
+            {
+                Ok(None)
+            }
+            OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
+                Err(error)
+            }
             OwnedExportSlot::Current(write) => Ok(Some(*write)),
         }
     }
@@ -1115,6 +1365,7 @@ impl LocalWorkService {
     fn owned_export_slot(
         &self,
         data: &DataWorktree,
+        import_notes: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<OwnedExportSlot> {
         let malformed = || {
@@ -1145,6 +1396,14 @@ impl LocalWorkService {
         if planned.project_id != self.project_id {
             return Ok(OwnedExportSlot::Inactive);
         }
+        // Only an import of this profile may adjudicate or consume its
+        // journal, including one whose publication was interrupted.
+        if import_notes.is_some_and(|notes| planned.profile.include_notes != notes) {
+            if write.writes_memories()? {
+                return Err(rebuild_combined_export());
+            }
+            return Ok(OwnedExportSlot::Inactive);
+        }
         if let Some((id, head)) = store.task_sync_folder_head(&self.project_id, &planned.profile)?
             && head == planned
             && write.head_id.as_ref().is_none_or(|key| *key == id)
@@ -1158,14 +1417,16 @@ impl LocalWorkService {
         {
             return Ok(OwnedExportSlot::Inactive);
         }
-        Ok(OwnedExportSlot::RebuildRequired(
-            if write.writes_memories()? {
+        let memory = write.writes_memories()?;
+        Ok(OwnedExportSlot::Unrecorded(
+            if memory {
                 rebuild_combined_export()
             } else {
                 changed_folder(
                     "the retained export has no recorded head. Run `engram task-sync export --rebuild` to replace the interrupted write",
                 )
             },
+            (!memory).then(|| Box::new(write)),
         ))
     }
 
@@ -1296,11 +1557,19 @@ impl LocalWorkService {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FolderImportScope {
+    TasksOnly,
+    TasksAndMemories,
+}
+
 #[derive(Default)]
 pub(super) struct FolderImportRecovery {
     owner: Option<ObjectId>,
     pub(super) confirmation: Option<FolderExportConfirmation>,
     pub(super) requires_committed_basis: bool,
+    pub(super) uncertain_notes: BTreeMap<WorkId, BTreeSet<ObjectId>>,
+    pub(super) retained_comparison: Option<TaskTree>,
 }
 
 impl FolderImportRecovery {
@@ -1347,6 +1616,161 @@ pub(super) fn unbound_rebuild_basis_required(include_memories: bool) -> anyhow::
     TaskSyncRefusal::CommitContextRequired
         .invalid(format!("this rebuild has no admitted comparison basis; commit the rebuilt folder, then run `engram task-sync import --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge rebuild envelope"))
         .into()
+}
+
+pub(super) fn unconfirmed_note_removal(
+    data: &DataWorktree,
+    write: &FolderWrite,
+    mut was_admitted: impl FnMut(WorkId, &ObjectId) -> Result<bool>,
+) -> Result<bool> {
+    for (relative, bytes) in &write.files {
+        if !relative.starts_with("tasks/") {
+            continue;
+        }
+        let id = task_id(relative)?;
+        let Some(bytes) = bytes else { continue };
+        let before: TaskDocument = task_sync::parse(bytes.as_bytes())?;
+        anyhow::ensure!(before.id == id, "retained task file differs from its id");
+        if before.notes.is_empty() {
+            continue;
+        }
+        let current = folder_file_bytes(&data.checkout.join(".engram"), relative)?
+            .map(|bytes| task_sync::parse::<TaskDocument>(&bytes))
+            .transpose()?;
+        if let Some(current) = &current {
+            anyhow::ensure!(current.id == id, "task folder file differs from its id");
+        }
+        let current_note_ids: std::collections::HashSet<&ObjectId> = current
+            .as_ref()
+            .map_or_default(|task| task.notes.iter().map(|after| &after.id).collect());
+        for note in &before.notes {
+            if !current_note_ids.contains(&note.id) && !was_admitted(id, &note.id)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn optional_git_witness<T>(result: Result<Option<T>>) -> Result<Option<T>> {
+    match result {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<task_sync::git::QueryFailure>(),
+                Some(
+                    task_sync::git::QueryFailure::OutputLimit
+                        | task_sync::git::QueryFailure::Deadline
+                )
+            ) =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+const MAX_REACHABLE_WITNESS_COMMITS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WITNESS_COMMIT_LIMIT_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_reachable_witness_commits() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = WITNESS_COMMIT_LIMIT_OVERRIDE.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_REACHABLE_WITNESS_COMMITS
+}
+
+/// All direct children of `parent` (or root commits when `parent` is `None`)
+/// reachable from `tip` within the bounded revision window, including commits
+/// merged via a non-first parent. Returns `QueryFailure::OutputLimit` when
+/// more than `max_reachable_witness_commits()` commits follow `parent` so
+/// explicit `--basis` / `--rebuild` callers treat the witness as unavailable
+/// through `optional_git_witness` instead of silently reporting no witness or
+/// looping on a self-referential refusal.
+pub(super) fn commits_after_parent(
+    checkout: &Path,
+    tip: &str,
+    parent: Option<&str>,
+) -> Result<Vec<String>> {
+    if let Some(parent) = parent
+        && !retained_parent_available(checkout, parent)?
+    {
+        return Ok(Vec::new());
+    }
+    let max_commits = max_reachable_witness_commits();
+    let probe_limit = max_commits.saturating_add(1).to_string();
+    let range = parent.map_or_else(|| tip.to_owned(), |parent| format!("{parent}..{tip}"));
+    let bytes = task_sync::git::query(
+        checkout,
+        &[
+            "rev-list",
+            "--parents",
+            "--reverse",
+            "--max-count",
+            &probe_limit,
+            &range,
+        ],
+        false,
+        None,
+        GIT_DEADLINE,
+    )?;
+    let mut visited = 0usize;
+    let mut direct_children = Vec::new();
+    for line in std::str::from_utf8(&bytes)?.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        visited += 1;
+        if visited > max_commits {
+            return Err(task_sync::git::QueryFailure::OutputLimit.into());
+        }
+        let parents: Vec<&str> = parts.collect();
+        let matches_parent = match parent {
+            Some(expected) => parents.as_slice() == [expected],
+            None => parents.is_empty(),
+        };
+        if matches_parent {
+            direct_children.push(oid.to_owned());
+        }
+    }
+    Ok(direct_children)
+}
+
+#[cfg(test)]
+pub(super) fn first_commit_after_parent(
+    checkout: &Path,
+    tip: &str,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(commits_after_parent(checkout, tip, parent)?
+        .into_iter()
+        .next())
+}
+
+fn retained_parent_available(checkout: &Path, parent: &str) -> Result<bool> {
+    let input = format!("{parent}\n");
+    let metadata = task_sync::git::query(
+        checkout,
+        &["cat-file", "--batch-check"],
+        false,
+        Some(input.as_bytes()),
+        GIT_DEADLINE,
+    )?;
+    let metadata = std::str::from_utf8(&metadata)?;
+    if metadata.trim_end() == format!("{parent} missing") {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        metadata.starts_with(&format!("{parent} commit ")),
+        "retained export parent is not a commit"
+    );
+    Ok(true)
 }
 
 fn interrupted_rebuild_commit_required() -> anyhow::Error {

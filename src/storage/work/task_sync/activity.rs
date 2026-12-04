@@ -11,6 +11,12 @@ use crate::task_sync::{
 };
 use crate::{WorkClaim, WorkEvent, WorkTransition};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ACTIVITY_EVENT_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn capture(
     connection: &Connection,
     item: &WorkItem,
@@ -19,42 +25,38 @@ pub(super) fn capture(
     comparison: bool,
     omissions: &mut NoteOmissions,
 ) -> Result<ActivityMap, StoreError> {
-    let mut activity = super::shared::retained_for_capture(connection, item)?
+    let mut activity = super::shared::retained_for_activity_capture(connection, item)?
         .map_or_else(ActivityMap::new, |task| task.activity);
     if !comparison {
         // Previously retained native episodes keep their original aliases even
         // in a planning-only export. An unwitnessed episode stays private.
-        let mut aliases = activity
-            .keys()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        aliases.extend(machine.map(str::to_owned));
-        for alias in aliases {
-            for (id, notice) in native(item, records, &alias)? {
-                let published_alias = activity.iter().find_map(|(alias, entries)| {
-                    entries.contains_key(&id).then_some(alias.clone())
-                });
-                if let Some(previous) = &published_alias
-                    && machine.is_some_and(|requested| requested != previous)
-                {
-                    return Err(TaskSyncRefusal::DivergentPlanning.invalid("shared_identity: a retained native episode cannot change its origin-machine alias"));
-                }
-                if published_alias
-                    .as_ref()
-                    .is_some_and(|previous| previous != &alias)
-                {
-                    continue;
-                }
-                if published_alias.is_none() && machine != Some(alias.as_str()) {
-                    continue;
-                }
-                let entries = activity.entry(alias.clone()).or_default();
-                if let Some(retained) = entries.get(&id) {
-                    crate::task_sync::shared::advance(retained, &notice)
-                        .map_err(super::shared::refusal)?;
-                }
-                entries.insert(id, notice);
+        let mut published_alias_by_id = std::collections::HashMap::<ObjectId, String>::new();
+        for (alias, entries) in &activity {
+            for id in entries.keys() {
+                published_alias_by_id
+                    .entry(id.clone())
+                    .or_insert_with(|| alias.clone());
             }
+        }
+        let local_episodes = native(item, records, "")?;
+        for (id, base_notice) in local_episodes {
+            let published_alias = published_alias_by_id.get(&id);
+            if let Some(previous) = published_alias
+                && machine.is_some_and(|requested| requested != previous)
+            {
+                return Err(TaskSyncRefusal::DivergentPlanning.invalid("shared_identity: a retained native episode cannot change its origin-machine alias"));
+            }
+            let Some(alias) = published_alias.map(String::as_str).or(machine) else {
+                continue;
+            };
+            let mut notice = base_notice;
+            alias.clone_into(&mut notice.origin_machine);
+            let entries = activity.entry(alias.to_owned()).or_default();
+            if let Some(retained) = entries.get(&id) {
+                crate::task_sync::shared::advance(retained, &notice)
+                    .map_err(super::shared::refusal)?;
+            }
+            entries.insert(id, notice);
         }
         for entries in activity.values_mut() {
             entries.retain(|_, notice| {
@@ -128,59 +130,110 @@ impl PendingSuccessor {
     }
 }
 
-pub(super) fn native(
-    item: &WorkItem,
-    records: &[(ObjectId, WorkEvent)],
-    machine: &str,
-) -> Result<std::collections::BTreeMap<ObjectId, ActivityNotice>, StoreError> {
-    let mut entries = std::collections::BTreeMap::new();
-    let mut current: Option<(ObjectId, WorkClaim)> = None;
-    let mut pending = PendingSuccessor::default();
-    for (id, event) in records {
-        if event.project_id != item.project_id || event.work_id != item.work_id {
+struct NativeReplay<'a> {
+    item: &'a WorkItem,
+    machine: &'a str,
+    entries: std::collections::BTreeMap<ObjectId, ActivityNotice>,
+    current: Option<(ObjectId, WorkClaim)>,
+    pending: PendingSuccessor,
+    history: Option<std::collections::HashMap<(ObjectId, ObjectId), ActivityNotice>>,
+}
+
+impl<'a> NativeReplay<'a> {
+    fn new(item: &'a WorkItem, machine: &'a str, record_history: bool) -> Self {
+        Self {
+            item,
+            machine,
+            entries: std::collections::BTreeMap::new(),
+            current: None,
+            pending: PendingSuccessor::default(),
+            history: record_history.then(std::collections::HashMap::new),
+        }
+    }
+
+    fn step(&mut self, id: &ObjectId, event: &WorkEvent) -> Result<(), StoreError> {
+        #[cfg(test)]
+        ACTIVITY_EVENT_VISITS.with(|count| count.set(count.get().saturating_add(1)));
+        if event.project_id != self.item.project_id || event.work_id != self.item.work_id {
             return Err(invalid("activity event belongs to another task"));
         }
-        if let Some(claim) = pending.observe(event) {
-            start(&mut entries, &mut current, id, event, &claim, machine)?;
+        if let Some(claim) = self.pending.observe(event) {
+            start(
+                &mut self.entries,
+                &mut self.current,
+                id,
+                event,
+                &claim,
+                self.machine,
+                self.history.as_mut(),
+            )?;
         }
         match &event.transition {
             WorkTransition::Claimed { claim, .. } => {
                 if operator_acquisition(event) {
                     // The operator chose the successor. Only the successor's
                     // own event supplies the worker attribution for export.
-                    current = None;
+                    self.current = None;
                 } else {
-                    start(&mut entries, &mut current, id, event, claim, machine)?;
+                    start(
+                        &mut self.entries,
+                        &mut self.current,
+                        id,
+                        event,
+                        claim,
+                        self.machine,
+                        self.history.as_mut(),
+                    )?;
                 }
             }
             WorkTransition::HandedOff { from, claim_id, .. } => {
-                if let Some((activity_id, claim)) = &current
+                if let Some((activity_id, claim)) = self.current.as_ref()
                     && &claim.holder == from
                     && &claim.claim_id == claim_id
                     && Some(claim.run_id) == event.run_id
                 {
-                    close(&mut entries, activity_id, id, ActivityState::Released)?;
+                    close(
+                        &mut self.entries,
+                        activity_id,
+                        id,
+                        ActivityState::Released,
+                        self.history.as_mut(),
+                    )?;
                 }
                 let claim = event
                     .claim
                     .as_ref()
                     .ok_or_else(|| invalid("activity handoff lacks claim"))?;
-                start(&mut entries, &mut current, id, event, claim, machine)?;
+                start(
+                    &mut self.entries,
+                    &mut self.current,
+                    id,
+                    event,
+                    claim,
+                    self.machine,
+                    self.history.as_mut(),
+                )?;
             }
             WorkTransition::Released { claim_id, .. } => {
-                if let Some((activity_id, claim)) = &current
+                if let Some((activity_id, claim)) = self.current.as_ref()
                     && &claim.claim_id == claim_id
                     && Some(claim.run_id) == event.run_id
                 {
-                    close(&mut entries, activity_id, id, ActivityState::Released)?;
-                    current = None;
+                    close(
+                        &mut self.entries,
+                        activity_id,
+                        id,
+                        ActivityState::Released,
+                        self.history.as_mut(),
+                    )?;
+                    self.current = None;
                 }
             }
             WorkTransition::Completed { .. }
             | WorkTransition::CompletionReported { .. }
             | WorkTransition::Disposed { .. }
             | WorkTransition::SupersededByImport { .. } => {
-                if let Some((activity_id, claim)) = &current
+                if let Some((activity_id, claim)) = self.current.as_ref()
                     && Some(claim.run_id) == event.run_id
                 {
                     let state = if matches!(event.transition, WorkTransition::Completed { .. }) {
@@ -188,8 +241,14 @@ pub(super) fn native(
                     } else {
                         ActivityState::Abandoned
                     };
-                    close(&mut entries, activity_id, id, state)?;
-                    current = None;
+                    close(
+                        &mut self.entries,
+                        activity_id,
+                        id,
+                        state,
+                        self.history.as_mut(),
+                    )?;
+                    self.current = None;
                 }
             }
             // These transitions carry no shared activity change.
@@ -212,8 +271,62 @@ pub(super) fn native(
             | WorkTransition::Reopened { .. }
             | WorkTransition::ReconciliationHoldAbandoned { .. } => {}
         }
+        Ok(())
     }
-    Ok(entries)
+}
+
+pub(super) fn native(
+    item: &WorkItem,
+    records: &[(ObjectId, WorkEvent)],
+    machine: &str,
+) -> Result<std::collections::BTreeMap<ObjectId, ActivityNotice>, StoreError> {
+    let mut replay = NativeReplay::new(item, machine, false);
+    for (id, event) in records {
+        replay.step(id, event)?;
+    }
+    Ok(replay.entries)
+}
+
+pub(super) type NativeActivityWithHistory = (
+    std::collections::BTreeMap<ObjectId, ActivityNotice>,
+    std::collections::HashMap<(ObjectId, ObjectId), ActivityNotice>,
+);
+
+pub(super) fn native_with_history(
+    item: &WorkItem,
+    records: &[(ObjectId, WorkEvent)],
+    machine: &str,
+) -> Result<NativeActivityWithHistory, StoreError> {
+    let mut replay = NativeReplay::new(item, machine, true);
+    for (id, event) in records {
+        replay.step(id, event)?;
+    }
+    Ok((replay.entries, replay.history.unwrap_or_default()))
+}
+
+/// Account for already published native episodes that advanced locally.
+pub(super) fn advance_known_native(
+    connection: &Connection,
+    task: &mut crate::task_sync::TaskDocument,
+) -> Result<(), StoreError> {
+    if task.activity.is_empty() {
+        return Ok(());
+    }
+    let item = super::super::query::load_work_item(connection, task.id)?;
+    let records = super::super::query::canonical_work_event_records_for_item(connection, task.id)?;
+    let local_episodes = native(&item, &records, "")?;
+    for (alias, entries) in &mut task.activity {
+        for (id, retained) in entries.iter_mut() {
+            if let Some(base) = local_episodes.get(id) {
+                let mut notice = base.clone();
+                notice.origin_machine.clone_from(alias);
+                crate::task_sync::shared::advance(retained, &notice)
+                    .map_err(super::shared::refusal)?;
+                *retained = notice;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A reported completion, cancellation or supersession can abandon this
@@ -223,31 +336,46 @@ pub(super) fn native(
 pub(super) fn after_reported_outcome(
     connection: &Connection,
     task: &mut crate::task_sync::TaskDocument,
-    machine: Option<&str>,
 ) -> Result<(), StoreError> {
-    let Some(machine) = machine else {
+    if task.activity.is_empty() {
         return Ok(());
-    };
+    }
     let item = super::super::query::load_work_item(connection, task.id)?;
     let records = super::super::query::canonical_work_event_records_for_item(connection, task.id)?;
-    let Some(((_, event), preceding)) = records.split_last() else {
+    let Some(((last_id, last_event), preceding)) = records.split_last() else {
         return Err(invalid("reported activity lacks its outcome event"));
     };
     if !matches!(
-        event.transition,
+        last_event.transition,
         WorkTransition::CompletionReported { .. } | WorkTransition::Disposed { .. }
     ) {
         return Err(invalid("reported activity lacks its outcome event"));
     }
-    let before = native(&item, preceding, machine)?;
-    let after = native(&item, &records, machine)?;
-    if let Some(entries) = task.activity.get_mut(machine) {
-        for (id, notice) in after {
-            if let Some(previous) = before.get(&id)
-                && previous != &notice
-                && entries.get(&id) == Some(previous)
-            {
-                entries.insert(id, notice);
+    let mut replay = NativeReplay::new(&item, "", false);
+    for (id, event) in preceding {
+        replay.step(id, event)?;
+    }
+    let before = replay.entries.clone();
+    replay.step(last_id, last_event)?;
+    let after = replay.entries;
+    let changed: Vec<(ObjectId, ActivityNotice, ActivityNotice)> = after
+        .into_iter()
+        .filter_map(|(id, notice)| {
+            let previous = before.get(&id)?;
+            (previous != &notice).then(|| (id, previous.clone(), notice))
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    for (alias, entries) in &mut task.activity {
+        for (id, previous_base, notice_base) in &changed {
+            let mut previous = previous_base.clone();
+            previous.origin_machine.clone_from(alias);
+            if entries.get(id) == Some(&previous) {
+                let mut notice = notice_base.clone();
+                notice.origin_machine.clone_from(alias);
+                entries.insert(id.clone(), notice);
             }
         }
     }
@@ -261,11 +389,15 @@ fn start(
     event: &WorkEvent,
     claim: &WorkClaim,
     machine: &str,
+    history: Option<&mut std::collections::HashMap<(ObjectId, ObjectId), ActivityNotice>>,
 ) -> Result<(), StoreError> {
     if claim.work_id != event.work_id || Some(claim.run_id) != event.run_id {
         return Err(invalid("activity start claim binding differs"));
     }
     let notice = started_notice(id, event, machine);
+    if let Some(history) = history {
+        history.insert((id.clone(), id.clone()), notice.clone());
+    }
     if entries.insert(id.clone(), notice).is_some() {
         return Err(invalid("duplicate activity start event"));
     }
@@ -291,6 +423,7 @@ fn close(
     activity_id: &ObjectId,
     event_id: &ObjectId,
     state: ActivityState,
+    history: Option<&mut std::collections::HashMap<(ObjectId, ObjectId), ActivityNotice>>,
 ) -> Result<(), StoreError> {
     let notice = entries
         .get_mut(activity_id)
@@ -298,6 +431,9 @@ fn close(
     notice.state = state;
     notice.state_revision += 1;
     notice.event_id.clone_from(event_id);
+    if let Some(history) = history {
+        history.insert((activity_id.clone(), event_id.clone()), notice.clone());
+    }
     Ok(())
 }
 

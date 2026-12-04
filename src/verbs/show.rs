@@ -825,6 +825,13 @@ fn evaluation_lines(
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct ShowReceiptValue {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) completion_origin_error_class: Option<String>,
+    /// Shared task text; its editor is not recorded by the exchange format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) revised_completion_text: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) revised_completion_text_error_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sealed_source: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<ShowSource>,
@@ -1138,6 +1145,22 @@ pub(super) fn show_lines(
         identity,
         now,
     )];
+    if let Some(text) = &view.revised_completion_text {
+        lines.push(format!(
+            "completion text (shared edit; editor not recorded): {}",
+            short(text)
+        ));
+    }
+    if let Some(class) = &view.completion_origin_error_class {
+        lines.push(format!(
+            "completion origin: unavailable (diagnostic class: {class})"
+        ));
+    }
+    if let Some(class) = &view.revised_completion_text_error_class {
+        lines.push(format!(
+            "completion text: unavailable (diagnostic class: {class})"
+        ));
+    }
     if view.title_truncated {
         lines.push(format!(
             "title: {} UTF-8 bytes stored; {}",
@@ -1600,6 +1623,15 @@ pub(super) fn show_receipt_value(
     });
     let notes = show_notes(view, identity);
     ShowReceiptValue {
+        completion_origin_error_class: view.completion_origin_error_class.clone(),
+        revised_completion_text_error_class: view.revised_completion_text_error_class.clone(),
+        revised_completion_text: view.revised_completion_text.as_ref().map(|text| {
+            serde_json::json!({
+            "text": super::short_with_limit(text, super::MAX_TEXT_LINE_BYTES),
+            "stored_bytes": view.revised_completion_text_bytes.unwrap_or(text.len()),
+                "source": "shared task text; editor not recorded"
+            })
+        }),
         source_error_class: view.source_error_class,
         source: view.source.as_ref().map(|source| ShowSource {
             source_key: source.source_key.clone(),

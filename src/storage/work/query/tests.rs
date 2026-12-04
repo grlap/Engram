@@ -321,9 +321,11 @@ fn resolver_sql_bounds_collisions_and_recovers_an_omitted_target_by_full_id() {
         .connection
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
              CREATE TABLE work_items_collision AS SELECT * FROM work_items;
              DROP TABLE work_items;
-             ALTER TABLE work_items_collision RENAME TO work_items;",
+             ALTER TABLE work_items_collision RENAME TO work_items;
+             PRAGMA legacy_alter_table = OFF;",
         )
         .expect("remove short-ref uniqueness for collision fixture");
     let transaction = store

@@ -70,6 +70,12 @@ pub(crate) fn shorten_status_previews(
             .is_some_and(WorkCurrentStatus::shorten_preview)
 }
 
+pub(crate) type AdvisoryItemStatus = (
+    Option<WorkCurrentStatus>,
+    Option<WorkCurrentStatus>,
+    Option<StoreError>,
+);
+
 impl LocalWorkService {
     pub(crate) fn status_for_item(
         &self,
@@ -87,6 +93,26 @@ impl LocalWorkService {
         Ok((
             current.map(|note| self.status_summary(note)),
             peer.map(|note| self.status_summary(note)),
+        ))
+    }
+
+    pub(crate) fn status_for_item_advisory(
+        &self,
+        store: &SqliteStore,
+        id: WorkId,
+        now: DateTime<Utc>,
+    ) -> Result<AdvisoryItemStatus, StoreError> {
+        let item = store.get_work_item(id)?;
+        if item.project_id != self.project_id {
+            return Err(StoreError::InvalidWorkProjection(
+                "status read crosses its project".into(),
+            ));
+        }
+        let (current, peer, error) = store.current_status_notes_advisory(&item, now)?;
+        Ok((
+            current.map(|note| self.status_summary(note)),
+            peer.map(|note| self.status_summary(note)),
+            error,
         ))
     }
 

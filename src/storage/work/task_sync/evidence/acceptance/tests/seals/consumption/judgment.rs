@@ -96,11 +96,19 @@ fn forged_citation(
             position: prior.through + 1,
             object_kind: CONSUMPTION_KIND.into(),
             object_id: copy_id.clone(),
+            withheld_reason: None,
+            withheld_work_id: None,
+            withheld_parent_id: None,
+            withheld_child_requirement: None,
         },
         FeedMember {
             position: prior.through + 2,
             object_kind: "acceptance_evaluation".into(),
             object_id: id.clone(),
+            withheld_reason: None,
+            withheld_work_id: None,
+            withheld_parent_id: None,
+            withheld_child_requirement: None,
         },
     ];
     let segment_id = ObjectId::mint();

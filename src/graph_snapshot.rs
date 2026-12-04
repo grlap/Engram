@@ -21,6 +21,14 @@ pub(crate) mod json_input;
 /// Current pre-release work-graph snapshot schema.
 pub const WORK_GRAPH_SNAPSHOT_SCHEMA_VERSION: u16 = 1;
 
+pub(crate) fn shared_completion_proof_links(reason: &str) -> Option<(ObjectId, ObjectId)> {
+    let (previous, planning) = reason.split_once(' ')?;
+    Some((
+        ObjectId::from_stored(previous.to_owned())?,
+        ObjectId::from_stored(planning.to_owned())?,
+    ))
+}
+
 /// Work-feed and project-memory heads captured by one snapshot transaction.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +193,15 @@ pub struct WorkGraphSnapshotEvent {
     pub related_work_id: Option<WorkId>,
     pub related_work_revision: Option<i64>,
     pub actor: ActorContext,
+    /// True only when this checkpoint/handoff event directly references a
+    /// completion seal's checkpoint in the exporting store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completion_checkpoint: bool,
+    /// Inert 0-based episode ordinal linking a completion checkpoint or shared
+    /// completion text marker to its exact completion episode without carrying
+    /// private seal or run identifiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_episode: Option<usize>,
 }
 
 /// Human completion proof retained in a history layer, never as a seal.
@@ -194,6 +211,14 @@ pub struct WorkGraphSnapshotCompletion {
     pub summary: String,
     pub completed_at: DateTime<Utc>,
     pub actor: ActorContext,
+    /// True when this layer carries a shared task-sync text correction rather
+    /// than a distinct completion episode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_text_revision: bool,
+    /// Inert 0-based episode ordinal linking this completion proof to its
+    /// exact episode across graph transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_episode: Option<usize>,
 }
 
 /// History payload that is safe to recreate as one inert restored record.
@@ -252,6 +277,33 @@ pub struct RestoredRecord {
     pub item: WorkGraphSnapshotItem,
     pub relations: RestoredRelationBasis,
     pub history: WorkGraphSnapshotHistory,
+}
+
+/// Maximum portable 0-based completion episode ordinal admitted in graph
+/// snapshots and restored completion history. Bounded to `i32::MAX` so
+/// cross-platform serialization and checked `max + 1` allocation never wrap.
+pub const MAX_COMPLETION_EPISODE_ORDINAL: usize = i32::MAX as usize;
+
+/// Later text for the same completion is shared planning, with no recorded editor.
+pub(crate) fn is_shared_completion_revision_layer(record: &RestoredRecord) -> bool {
+    record
+        .history
+        .completion
+        .as_ref()
+        .is_some_and(|completion| completion.shared_text_revision)
+        || record
+            .history
+            .events
+            .iter()
+            .any(|event| event.kind == "shared_completion_proof")
+}
+
+/// Later text for the same completion is shared planning, with no recorded editor.
+pub(crate) fn shared_completion_revision_layers(records: &[RestoredRecord]) -> Vec<bool> {
+    records
+        .iter()
+        .map(is_shared_completion_revision_layer)
+        .collect()
 }
 
 /// Later terminal notice/late-note layers carry their predecessor's disposal
@@ -787,7 +839,9 @@ fn compiled_work_graph_snapshot_format() -> Result<Value, StoreError> {
         "sections": ["items", "blockers", "sources", "records", "memories"],
         "record_rules": {
             "restored": "verbatim_canonical_json",
-            "native": "planning_history_without_execution_authority"
+            "native": "planning_history_without_execution_authority",
+            "shared_completion_text": "inert_shared_text_revision_actor_identifies_completer_editor_unrecorded",
+            "shared_completion_proof": "inert_link_to_previous_proof_and_admitted_planning"
         },
         "ordering": {
             "items": ["ref"],

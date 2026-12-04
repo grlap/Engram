@@ -1327,18 +1327,23 @@ impl LocalWorkService {
         } else {
             store.latest_work_run(work_id)?
         };
-        let completed_by_record = store.work_completed_by_restored_record(work_id)?;
+        let (completed_by_record, completion_origin_error_class) =
+            match store.work_completed_by_restored_record(work_id) {
+                Ok(restored) => (restored, None),
+                Err(error) => (false, Some(super::advisory_error_class(&error))),
+            };
         let (acceptance_evidence, acceptance_evidence_error_class) =
             if matches!(text, FocusText::Full)
                 && status.work.lifecycle == crate::WorkLifecycle::Completed
                 && !completed_by_record
+                && completion_origin_error_class.is_none()
             {
                 match super::acceptance::for_completed_run(store, run.as_ref(), work_id) {
                     Ok(facts) => (Some(facts), None),
                     Err(error) => (None, Some(super::advisory_error_class(&error))),
                 }
             } else {
-                (None, None)
+                (None, completion_origin_error_class)
             };
         let obligation_records = run
             .as_ref()
@@ -1491,7 +1496,41 @@ impl LocalWorkService {
                 delivery: WorkChangeProjection::Visible(summary),
             });
         }
-        let restored_history = restored_history_view(store.work_restored_records(work_id)?);
+        // A correction is advisory: damaged proof must not hide intact work.
+        // Strict capture and audit paths still validate the same proof.
+        let (restored_records, restored_layer_error) =
+            store.work_restored_records_advisory(work_id)?;
+        let completion_view = store.task_sync_completion_projection_view(
+            work_id,
+            status.work.lifecycle == crate::WorkLifecycle::Completed,
+            !restored_records.is_empty(),
+        )?;
+        let (correction, mut revised_completion_text_error_class) = match completion_view.correction
+        {
+            Ok(correction) => (correction, None),
+            Err(error) => (None, Some(super::advisory_error_class(&error).to_owned())),
+        };
+        if let Some(error) = restored_layer_error {
+            revised_completion_text_error_class
+                .get_or_insert_with(|| super::advisory_error_class(&error).to_owned());
+        }
+        let superseded_sets = match completion_view.superseded {
+            Ok(sets) => sets,
+            Err(error) => {
+                revised_completion_text_error_class
+                    .get_or_insert_with(|| super::advisory_error_class(&error).to_owned());
+                crate::storage::SupersededCompletionSets::default()
+            }
+        };
+        let revised_completion_text = correction
+            .as_ref()
+            .map(|(_, current)| compact_text(current));
+        let revised_completion_text_bytes = correction.as_ref().map(|(_, current)| current.len());
+        let restored_history = restored_history_view(
+            restored_records,
+            &superseded_sets,
+            revised_completion_text_error_class.is_some(),
+        );
         #[cfg(test)]
         if matches!(text, FocusText::Full)
             && let Some(hook) = &self.focus_children_hook
@@ -1682,7 +1721,7 @@ impl LocalWorkService {
                         .as_ref()
                         .map(|seal_id| (run.run_id, seal_id))
                 })
-                .filter(|_| !completed_by_record)
+                .filter(|_| !completed_by_record && completion_origin_error_class.is_none())
                 .map(|(run_id, seal_id)| {
                     super::acceptance::bound_seal(store, seal_id, work_id, run_id)
                 });
@@ -1701,8 +1740,14 @@ impl LocalWorkService {
                 }
                 None => {}
             }
-            (landing, landing_unavailable) =
-                completed_landing(completed_by_record, sealed.as_ref());
+            (landing, landing_unavailable) = if let Some(class) = completion_origin_error_class {
+                (None, Some(class))
+            } else {
+                completed_landing(completed_by_record, sealed.as_ref())
+            };
+            if acceptance_provenance_error_class.is_none() {
+                acceptance_provenance_error_class = completion_origin_error_class;
+            }
         }
         // Agent detail for an open item under an evaluated policy: the
         // evidence basis an evaluator passes back, and the newest record with
@@ -1758,8 +1803,14 @@ impl LocalWorkService {
         .transpose()?;
         let mut status = ready_work_summary(status);
         if matches!(text, FocusText::Full) {
-            (status.work.current_status, status.work.status_observation) =
-                self.status_for_item(store, status.work.work_id, now)?;
+            let (current_status, status_observation, status_layer_error) =
+                self.status_for_item_advisory(store, status.work.work_id, now)?;
+            status.work.current_status = current_status;
+            status.work.status_observation = status_observation;
+            if let Some(error) = status_layer_error {
+                revised_completion_text_error_class
+                    .get_or_insert_with(|| super::advisory_error_class(&error).to_owned());
+            }
         }
         status.work.required_child_successor = successor;
         if let Some(acceptance) = full_acceptance {
@@ -1767,18 +1818,23 @@ impl LocalWorkService {
         }
         let view = WorkFocusView {
             acceptance_basis,
+            completion_origin_error_class: completion_origin_error_class.map(str::to_owned),
+            revised_completion_text,
+            revised_completion_text_error_class,
+            revised_completion_text_bytes,
             sealed_source: (status.work.lifecycle == crate::WorkLifecycle::Completed
-                && !completed_by_record)
-                .then(|| run.as_ref().and_then(|run| run.completion_seal.as_ref()))
-                .flatten()
-                .map(|seal| {
-                    super::sealed_source::view(
-                        store,
-                        seal,
-                        &self.project_id,
-                        run.as_ref().map(|run| (work_id, run.run_id)),
-                    )
-                }),
+                && !completed_by_record
+                && completion_origin_error_class.is_none())
+            .then(|| run.as_ref().and_then(|run| run.completion_seal.as_ref()))
+            .flatten()
+            .map(|seal| {
+                super::sealed_source::view(
+                    store,
+                    seal,
+                    &self.project_id,
+                    run.as_ref().map(|run| (work_id, run.run_id)),
+                )
+            }),
             session_focus: None,
             source,
             source_error_class,
@@ -1935,11 +1991,45 @@ impl LocalWorkService {
     }
 }
 
-fn restored_history_view(records: Vec<crate::RestoredRecord>) -> RestoredHistoryView {
+fn restored_history_view(
+    records: Vec<crate::RestoredRecord>,
+    superseded_sets: &crate::storage::SupersededCompletionSets,
+    completion_text_unavailable: bool,
+) -> RestoredHistoryView {
     let mut entries = Vec::new();
     let carried_disposals = crate::graph_snapshot::carried_disposal_layers(&records);
-    for (record, carried_disposal) in records.into_iter().zip(carried_disposals) {
+    let shared_revisions = crate::graph_snapshot::shared_completion_revision_layers(&records);
+    let mut previous_uncorrected_completion: Option<(
+        Option<usize>,
+        chrono::DateTime<chrono::Utc>,
+        crate::task_sync::SharedActor,
+        String,
+    )> = None;
+    for ((record, carried_disposal), shared_revision) in records
+        .into_iter()
+        .zip(carried_disposals)
+        .zip(shared_revisions)
+    {
         let generation_index = record.generation_index;
+        let generation_superseded = superseded_sets.generations.contains(&generation_index);
+        let events_empty = record.history.events.is_empty();
+        let record_marker_keys: std::collections::BTreeSet<(
+            Option<usize>,
+            chrono::DateTime<chrono::Utc>,
+            crate::task_sync::SharedActor,
+        )> = record
+            .history
+            .events
+            .iter()
+            .filter(|event| event.kind == "shared_completion_text")
+            .map(|event| {
+                (
+                    event.completion_episode,
+                    event.occurred_at,
+                    crate::task_sync::SharedActor::from_actor(&event.actor),
+                )
+            })
+            .collect();
         entries.extend(record.history.notes.into_iter().map(|note| {
             RestoredHistoryEntry {
                 generation_index,
@@ -1958,13 +2048,101 @@ fn restored_history_view(records: Vec<crate::RestoredRecord>) -> RestoredHistory
                 created_at: note.recorded_at,
             }
         }));
+        let event_segments =
+            crate::storage::restored_event_lifecycle_segments(&record.history.events);
         entries.extend(
             record
                 .history
                 .events
                 .into_iter()
-                .filter(|_| !carried_disposal)
-                .map(|event| {
+                .zip(event_segments)
+                .enumerate()
+                .filter(|(_, (event, _))| !carried_disposal && event.kind != "shared_completion_proof")
+                .map(|(event_idx, (event, event_segment))| {
+                    if completion_text_unavailable
+                        && (event.completion_checkpoint
+                            || matches!(
+                                event.kind.as_str(),
+                                "shared_completion_text" | "completed" | "completion_reported"
+                            ))
+                    {
+                        return RestoredHistoryEntry {
+                            generation_index,
+                            kind: "completion_text_unavailable".into(),
+                            summary: "Completion text unavailable; shared correction could not be verified".into(),
+                            actor: event.actor,
+                            created_at: event.occurred_at,
+                        };
+                    }
+                    if crate::storage::is_superseded_restored_checkpoint(
+                        &event,
+                        generation_index,
+                        event_segment,
+                        superseded_sets,
+                    ) {
+                        return RestoredHistoryEntry {
+                            generation_index,
+                            kind: event.kind,
+                            summary: "Historical completion checkpoint superseded by shared task text".into(),
+                            actor: event.actor,
+                            created_at: event.occurred_at,
+                        };
+                    }
+                    if event.kind == "shared_completion_text" {
+                        let class = superseded_sets
+                            .marker_classifications
+                            .get(&(generation_index, event_idx))
+                            .copied()
+                            .unwrap_or(crate::storage::RestoredMarkerClassification::SharedEdit);
+                        let unrecorded = || {
+                            crate::task_sync::SharedActor {
+                                actor_id: "unrecorded".into(),
+                                actor_kind: "unrecorded".into(),
+                            }
+                            .reported()
+                        };
+                        return match class {
+                            crate::storage::RestoredMarkerClassification::SupersededOriginal => {
+                                RestoredHistoryEntry {
+                                    generation_index,
+                                    kind: "completed_superseded".into(),
+                                    summary: "Historical completion text superseded by shared task text".into(),
+                                    actor: event.actor,
+                                    created_at: event.occurred_at,
+                                }
+                            }
+                            crate::storage::RestoredMarkerClassification::SupersededEdit => {
+                                RestoredHistoryEntry {
+                                    generation_index,
+                                    kind: "completed_superseded".into(),
+                                    summary: "Historical completion text superseded by shared task text".into(),
+                                    actor: unrecorded(),
+                                    created_at: event.occurred_at,
+                                }
+                            }
+                            crate::storage::RestoredMarkerClassification::Original => {
+                                RestoredHistoryEntry {
+                                    generation_index,
+                                    kind: "original_completion_text".into(),
+                                    summary: compact_text(event.reason.as_deref().unwrap_or("")),
+                                    actor: event.actor,
+                                    created_at: event.occurred_at,
+                                }
+                            }
+                            crate::storage::RestoredMarkerClassification::SharedEdit => {
+                                RestoredHistoryEntry {
+                                    generation_index,
+                                    kind: "shared_completion_text".into(),
+                                    summary: format!(
+                                        "Shared completion text (editor not recorded): {}",
+                                        compact_text(event.reason.as_deref().unwrap_or(""))
+                                    ),
+                                    actor: unrecorded(),
+                                    created_at: event.occurred_at,
+                                }
+                            }
+                        };
+                    }
                     let summary = event.reason.unwrap_or_else(|| {
                         event.lifecycle.map_or_else(
                             || event.kind.clone(),
@@ -1985,13 +2163,68 @@ fn restored_history_view(records: Vec<crate::RestoredRecord>) -> RestoredHistory
                 }),
         );
         if let Some(completion) = record.history.completion {
-            entries.push(RestoredHistoryEntry {
-                generation_index,
-                kind: "completed".into(),
-                summary: compact_text(&completion.summary),
-                actor: completion.actor,
-                created_at: completion.completed_at,
-            });
+            let actor_key = crate::task_sync::SharedActor::from_actor(&completion.actor);
+            let comp_tuple = (
+                completion.completion_episode,
+                completion.completed_at,
+                actor_key.clone(),
+                completion.summary.clone(),
+            );
+            let duplicate_clean_carrier = shared_revision
+                && events_empty
+                && !generation_superseded
+                && !completion_text_unavailable
+                && previous_uncorrected_completion.as_ref() == Some(&comp_tuple);
+            if !duplicate_clean_carrier {
+                entries.push(RestoredHistoryEntry {
+                    generation_index,
+                    kind: if completion_text_unavailable {
+                        "completion_text_unavailable"
+                    } else if generation_superseded {
+                        "completed_superseded"
+                    } else if shared_revision {
+                        "shared_completion_text"
+                    } else {
+                        "completed"
+                    }
+                    .into(),
+                    summary: if completion_text_unavailable {
+                        "Completion text unavailable; shared correction could not be verified"
+                            .into()
+                    } else if generation_superseded {
+                        "Historical completion text superseded by shared task text".into()
+                    } else if shared_revision {
+                        format!(
+                            "Shared completion text (editor not recorded): {}",
+                            compact_text(&completion.summary)
+                        )
+                    } else {
+                        compact_text(&completion.summary)
+                    },
+                    actor: if shared_revision {
+                        crate::task_sync::SharedActor {
+                            actor_id: "unrecorded".into(),
+                            actor_kind: "unrecorded".into(),
+                        }
+                        .reported()
+                    } else {
+                        completion.actor
+                    },
+                    created_at: completion.completed_at,
+                });
+            }
+            let has_matching_marker = record_marker_keys.contains(&(
+                completion.completion_episode,
+                completion.completed_at,
+                actor_key,
+            ));
+            if !shared_revision && !generation_superseded && !has_matching_marker {
+                previous_uncorrected_completion = Some(comp_tuple);
+            } else {
+                previous_uncorrected_completion = None;
+            }
+        } else {
+            previous_uncorrected_completion = None;
         }
     }
     // A deterministic presentation order, not a chronology: by generation,

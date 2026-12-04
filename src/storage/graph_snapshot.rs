@@ -676,6 +676,10 @@ struct SnapshotWorkSections {
     records: Vec<WorkGraphSnapshotRecord>,
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "snapshot sections are captured together at one read cut"
+)]
 fn work_sections_on(
     connection: &Connection,
     project_id: &ProjectId,
@@ -741,8 +745,140 @@ fn work_sections_on(
             }
         }
         let notes = notes_for_item_on(connection, project_id, work_id)?;
-        if !events.is_empty() || !notes.is_empty() || !source_notices.is_empty() {
-            let mut history_events = snapshot_events_on(connection, &events)?;
+        let mut completion =
+            original_completion_from_events(connection, &item, &events, &restored_records)?;
+        let episodes = if item.lifecycle == WorkLifecycle::Completed
+            || !restored_records.is_empty()
+            || events.iter().any(|event| {
+                matches!(
+                    event.transition,
+                    WorkTransition::Completed { .. } | WorkTransition::CompletionReported { .. }
+                )
+            }) {
+            super::work::task_sync::shared::completion_episodes(connection, work_id)?
+        } else {
+            Vec::new()
+        };
+        let current_episode_id = episodes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ep)| ep.end_position.is_none())
+            .map(|(idx, ep)| ep.episode_id(idx));
+        let mut completion_revised = false;
+        if let Some(original) = completion.as_mut()
+            && let Some(text) =
+                super::work::task_sync::shared::revised_completion_text_with_episodes(
+                    connection, &item, original, &episodes,
+                )?
+        {
+            if !restored_records.iter().any(|(_, _, record)| {
+                record.history.completion.as_ref().is_some_and(|existing| {
+                    existing.summary == original.summary
+                        && existing.completed_at == original.completed_at
+                        && existing.actor == original.actor
+                })
+            }) {
+                let mut orig_layer = original.clone();
+                if orig_layer.completion_episode.is_none() {
+                    orig_layer.completion_episode = current_episode_id;
+                }
+                records.push(WorkGraphSnapshotRecord {
+                    work_id,
+                    generation_index: restored_records.len(),
+                    payload: WorkGraphSnapshotRecordPayload::Native {
+                        history: Box::new(WorkGraphSnapshotHistory {
+                            source_notices: Vec::new(),
+                            notes: Vec::new(),
+                            events: Vec::new(),
+                            completion: Some(orig_layer),
+                        }),
+                    },
+                });
+            }
+            original.summary = text;
+            completion_revised = true;
+        }
+        let carried_untagged_restored = !completion_revised
+            && !events.iter().any(|event| {
+                matches!(
+                    event.transition,
+                    WorkTransition::Completed { .. } | WorkTransition::Reopened { .. }
+                )
+            })
+            && restored_records
+                .last()
+                .and_then(|(_, _, record)| record.history.completion.as_ref())
+                .is_some_and(|prior| prior.completion_episode.is_none());
+        if let Some(comp) = completion.as_mut()
+            && comp.completion_episode.is_none()
+            && !carried_untagged_restored
+        {
+            comp.completion_episode = current_episode_id;
+        }
+        let pending_markers = pending_shared_completion_events(&item, &restored_records, &episodes);
+        let clean_completion = (item.lifecycle == WorkLifecycle::Completed
+            && !pending_markers.is_empty())
+        .then(|| completion.clone())
+        .flatten();
+        if !events.is_empty()
+            || !notes.is_empty()
+            || !source_notices.is_empty()
+            || completion_revised
+            || !pending_markers.is_empty()
+        {
+            let seal_to_episode: BTreeMap<&ObjectId, usize> = episodes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, ep)| {
+                    #[cfg(test)]
+                    GRAPH_SAVE_MARKER_WORK.with(|work| work.set(work.get().saturating_add(1)));
+                    ep.seal_id.as_ref().map(|seal| (seal, ep.episode_id(idx)))
+                })
+                .collect();
+            let mut completion_checkpoints = BTreeMap::new();
+            for event in &events {
+                if let WorkTransition::Completed { seal: seal_id } = &event.transition {
+                    #[cfg(test)]
+                    GRAPH_SAVE_MARKER_WORK.with(|work| work.set(work.get().saturating_add(1)));
+                    let seal: CompletionSeal = super::work::load_typed_work_object(
+                        connection,
+                        seal_id,
+                        "completion_seal",
+                    )?;
+                    if let Some(checkpoint) = seal.checkpoint {
+                        let episode_id = seal_to_episode.get(seal_id).copied();
+                        completion_checkpoints.insert(checkpoint, episode_id);
+                    }
+                }
+            }
+            let superseded_checkpoints = if completion_checkpoints.is_empty() {
+                BTreeMap::new()
+            } else {
+                super::work::task_sync::shared::superseded_completion_record_ids_from_episodes(
+                    connection, &episodes,
+                )?
+            };
+            let mut history_events = snapshot_events_on(
+                connection,
+                &events,
+                &seal_to_episode,
+                &completion_checkpoints,
+                &superseded_checkpoints,
+            )?;
+            if !pending_markers.is_empty() {
+                let insert_at = history_events
+                    .iter()
+                    .rposition(|event| event.kind == "disposed")
+                    .unwrap_or(history_events.len());
+                #[cfg(test)]
+                GRAPH_SAVE_MARKER_WORK.with(|work| {
+                    work.set(work.get().saturating_add(
+                        history_events.len().saturating_add(pending_markers.len()),
+                    ));
+                });
+                history_events.splice(insert_at..insert_at, pending_markers);
+            }
             if events.is_empty()
                 && matches!(
                     item.lifecycle,
@@ -770,21 +906,42 @@ fn work_sections_on(
             }
             records.push(WorkGraphSnapshotRecord {
                 work_id,
-                generation_index: restored_records.len(),
+                generation_index: records
+                    .iter()
+                    .rev()
+                    .take_while(|record| record.work_id == work_id)
+                    .count(),
                 payload: WorkGraphSnapshotRecordPayload::Native {
                     history: Box::new(WorkGraphSnapshotHistory {
                         source_notices,
                         notes,
                         events: history_events,
-                        completion: completion_from_events(
-                            connection,
-                            &item,
-                            &events,
-                            &restored_records,
-                        )?,
+                        completion,
                     }),
                 },
             });
+            if let Some(mut completion) = clean_completion {
+                completion.shared_text_revision = true;
+                if completion.completion_episode.is_none() {
+                    completion.completion_episode = current_episode_id;
+                }
+                records.push(WorkGraphSnapshotRecord {
+                    work_id,
+                    generation_index: records
+                        .iter()
+                        .rev()
+                        .take_while(|record| record.work_id == work_id)
+                        .count(),
+                    payload: WorkGraphSnapshotRecordPayload::Native {
+                        history: Box::new(WorkGraphSnapshotHistory {
+                            source_notices: Vec::new(),
+                            notes: Vec::new(),
+                            events: Vec::new(),
+                            completion: Some(completion),
+                        }),
+                    },
+                });
+            }
         }
     }
     Ok(SnapshotWorkSections {
@@ -793,6 +950,104 @@ fn work_sections_on(
         sources: sources.into_values().collect(),
         records,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GRAPH_SAVE_MARKER_WORK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn pending_shared_completion_events(
+    item: &crate::WorkItem,
+    records: &[(ObjectId, Value, RestoredRecord)],
+    episodes: &[super::work::task_sync::shared::CompletionEpisode],
+) -> Vec<WorkGraphSnapshotEvent> {
+    type MarkerKey = (Option<usize>, DateTime<Utc>, crate::task_sync::SharedActor);
+    struct InheritedMarkers<'a> {
+        reasons: Vec<&'a str>,
+        consumed: usize,
+    }
+    let mut pending = Vec::new();
+    let mut inherited_by_key: BTreeMap<MarkerKey, InheritedMarkers<'_>> = BTreeMap::new();
+    for event in records
+        .iter()
+        .flat_map(|(_, _, record)| &record.history.events)
+    {
+        #[cfg(test)]
+        GRAPH_SAVE_MARKER_WORK.with(|work| work.set(work.get().saturating_add(1)));
+        if event.kind == "shared_completion_text"
+            && let Some(reason) = event.reason.as_deref()
+        {
+            let key = (
+                event.completion_episode,
+                event.occurred_at,
+                crate::task_sync::SharedActor::from_actor(&event.actor),
+            );
+            inherited_by_key
+                .entry(key)
+                .or_insert_with(|| InheritedMarkers {
+                    reasons: Vec::new(),
+                    consumed: 0,
+                })
+                .reasons
+                .push(reason);
+        }
+    }
+    for (idx, episode) in episodes.iter().enumerate() {
+        #[cfg(test)]
+        GRAPH_SAVE_MARKER_WORK.with(|work| work.set(work.get().saturating_add(1)));
+        let group = &episode.revisions;
+        if group.len() < 2 || group.iter().all(|entry| entry.summary == group[0].summary) {
+            continue;
+        }
+        let episode_id = episode.episode_id(idx);
+        let mut revisions = Vec::new();
+        for entry in group {
+            #[cfg(test)]
+            GRAPH_SAVE_MARKER_WORK.with(|work| work.set(work.get().saturating_add(1)));
+            if revisions.last() != Some(entry) {
+                revisions.push(entry.clone());
+            }
+        }
+        let exact_key = (
+            Some(episode_id),
+            revisions[0].completed_at,
+            revisions[0].actor.clone(),
+        );
+        let legacy_key = (None, revisions[0].completed_at, revisions[0].actor.clone());
+        let bucket = if inherited_by_key.contains_key(&exact_key) {
+            inherited_by_key.get_mut(&exact_key)
+        } else {
+            inherited_by_key.get_mut(&legacy_key)
+        };
+        let common = if let Some(bucket) = bucket {
+            let common = revisions
+                .iter()
+                .zip(bucket.reasons[bucket.consumed..].iter())
+                .take_while(|(entry, existing)| entry.summary.as_str() == **existing)
+                .count();
+            bucket.consumed += common;
+            common
+        } else {
+            0
+        };
+        for entry in revisions.into_iter().skip(common) {
+            pending.push(WorkGraphSnapshotEvent {
+                kind: "shared_completion_text".into(),
+                work_revision: item.revision,
+                occurred_at: entry.completed_at,
+                reason: Some(entry.summary),
+                lifecycle: None,
+                related_work_id: None,
+                related_work_revision: None,
+                actor: entry.actor.reported(),
+                completion_checkpoint: false,
+                completion_episode: Some(episode_id),
+            });
+        }
+    }
+    pending
 }
 
 fn snapshot_work_ids_on(
@@ -876,6 +1131,107 @@ fn current_disposal_reason(
     })
 }
 
+fn decode_restored_record_only(
+    connection: &Connection,
+    work_id: WorkId,
+    generation_index: i64,
+    stored_hash: String,
+) -> Result<RestoredRecord, StoreError> {
+    #[cfg(test)]
+    super::work::RESTORED_RECORD_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+    let expected = usize::try_from(generation_index).map_err(|_| {
+        StoreError::InvalidWorkProjection(format!(
+            "restored history for {work_id:?} has negative generation index"
+        ))
+    })?;
+    let hash = ObjectId::from_stored(stored_hash.clone())
+        .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
+    let object = SqliteStore::get_canonical_object_on(connection, &hash, "work_restored_record")?
+        .ok_or_else(|| {
+        StoreError::InvalidWorkProjection("restored record is missing".into())
+    })?;
+    let record: RestoredRecord = object.decode()?;
+    if record.work_id != work_id || record.generation_index != expected {
+        return Err(StoreError::InvalidWorkProjection(format!(
+            "restored history for {work_id:?} differs from its projection binding"
+        )));
+    }
+    Ok(record)
+}
+
+pub(in crate::storage) fn current_disposal_reason_indexed(
+    connection: &Connection,
+    work_id: WorkId,
+    lifecycle: WorkLifecycle,
+    events: &[crate::WorkEvent],
+) -> Result<Option<String>, StoreError> {
+    if !matches!(
+        lifecycle,
+        WorkLifecycle::Cancelled | WorkLifecycle::Superseded
+    ) {
+        return Ok(None);
+    }
+    if let Some(reason) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.transition {
+            WorkTransition::Disposed {
+                lifecycle: disposed,
+                reason,
+                ..
+            } if *disposed == lifecycle => Some(reason.clone()),
+            _ => None,
+        })
+    {
+        return Ok(Some(reason));
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT generation_index, record_id FROM work_restored_records
+         WHERE work_id = ?1 ORDER BY generation_index DESC",
+    )?;
+    let rows = statement.query_map([work_id.0.to_string()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (generation_index, stored_hash) = row?;
+        let record =
+            decode_restored_record_only(connection, work_id, generation_index, stored_hash)?;
+        if let Some(reason) = record.history.events.iter().rev().find_map(|event| {
+            (event.kind == "disposed" && event.lifecycle == Some(lifecycle))
+                .then(|| event.reason.clone())
+                .flatten()
+        }) {
+            return Ok(Some(reason));
+        }
+    }
+    Err(StoreError::InvalidWorkProjection(
+        "terminal snapshot item has no matching disposal event".into(),
+    ))
+}
+
+fn latest_restored_completion_on(
+    connection: &Connection,
+    work_id: WorkId,
+) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT generation_index, record_id FROM work_restored_records
+         WHERE work_id = ?1 ORDER BY generation_index DESC",
+    )?;
+    let rows = statement.query_map([work_id.0.to_string()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (generation_index, stored_hash) = row?;
+        let record =
+            decode_restored_record_only(connection, work_id, generation_index, stored_hash)?;
+        if let Some(mut comp) = record.history.completion {
+            comp.shared_text_revision = false;
+            return Ok(Some(comp));
+        }
+    }
+    Ok(None)
+}
+
 pub(in crate::storage) fn restored_records_on(
     connection: &Connection,
     work_id: WorkId,
@@ -891,6 +1247,8 @@ pub(in crate::storage) fn restored_records_on(
         .collect::<Result<Vec<_>, _>>()?;
     let mut records = Vec::with_capacity(rows.len());
     for (expected, (generation_index, stored_hash)) in rows.into_iter().enumerate() {
+        #[cfg(test)]
+        super::work::RESTORED_RECORD_DECODES.with(|count| count.set(count.get().saturating_add(1)));
         if i64::try_from(expected).ok() != Some(generation_index) {
             return Err(StoreError::InvalidWorkProjection(format!(
                 "restored history for {work_id:?} is not dense"
@@ -1202,19 +1560,74 @@ fn snapshot_note_from_row(
     Ok((note, hash))
 }
 
-pub(in crate::storage) fn completion_from_events(
+pub(in crate::storage) fn completion_from_events_indexed(
+    connection: &Connection,
+    item: &crate::WorkItem,
+    events: &[crate::WorkEvent],
+    verified_durable_bounds: &super::work::VerifiedDurableEpisodeBounds,
+) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
+    let mut completion = original_completion_from_events_indexed(connection, item, events)?;
+    if let Some(original) = completion.as_mut()
+        && let Some(text) =
+            super::work::task_sync::shared::revised_completion_text_with_verified_bounds(
+                connection,
+                item,
+                original,
+                verified_durable_bounds,
+            )?
+    {
+        original.summary = text;
+    }
+    Ok(completion)
+}
+
+pub(in crate::storage) fn original_completion_from_events_indexed(
+    connection: &Connection,
+    item: &crate::WorkItem,
+    events: &[crate::WorkEvent],
+) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
+    original_completion_from_events_with(connection, item, events, || {
+        latest_restored_completion_on(connection, item.work_id)
+    })
+}
+
+pub(in crate::storage) fn original_completion_from_events(
     connection: &Connection,
     item: &crate::WorkItem,
     events: &[crate::WorkEvent],
     restored_records: &[(ObjectId, Value, RestoredRecord)],
 ) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
+    original_completion_from_events_with(connection, item, events, || {
+        Ok(restored_records
+            .iter()
+            .rev()
+            .find_map(|(_, _, record)| record.history.completion.clone())
+            .map(|mut comp| {
+                comp.shared_text_revision = false;
+                comp
+            }))
+    })
+}
+
+fn original_completion_from_events_with(
+    connection: &Connection,
+    item: &crate::WorkItem,
+    events: &[crate::WorkEvent],
+    load_restored: impl FnOnce() -> Result<Option<WorkGraphSnapshotCompletion>, StoreError>,
+) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
     if item.lifecycle != WorkLifecycle::Completed {
         return Ok(None);
     }
-    if let Some(event) = events.last()
+    if let Some(event) = events
+        .iter()
+        .rev()
+        .find(|event| !matches!(event.transition, WorkTransition::Revised { .. }))
         && let Some(record) = super::work::task_sync::reported::validate_on(connection, event)?
     {
-        return Ok(record.history.completion);
+        return Ok(record.history.completion.map(|mut comp| {
+            comp.shared_text_revision = false;
+            comp
+        }));
     }
     let event = events
         .iter()
@@ -1222,16 +1635,11 @@ pub(in crate::storage) fn completion_from_events(
         .find(|event| matches!(event.transition, WorkTransition::Completed { .. }));
     let Some(event) = event else {
         if item.restored {
-            return restored_records
-                .iter()
-                .rev()
-                .find_map(|(_, _, record)| record.history.completion.clone())
-                .map(Some)
-                .ok_or_else(|| {
-                    StoreError::InvalidWorkProjection(
-                        "completed restored snapshot item has no completion proof".into(),
-                    )
-                });
+            return load_restored()?.map(Some).ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "completed restored snapshot item has no completion proof".into(),
+                )
+            });
         }
         return Err(StoreError::InvalidWorkProjection(
             "completed snapshot item has no completion event".into(),
@@ -1264,16 +1672,29 @@ pub(in crate::storage) fn completion_from_events(
         summary,
         completed_at: seal.completed_at,
         actor: event.actor.clone(),
+        shared_text_revision: false,
+        completion_episode: None,
     }))
 }
 
 fn snapshot_events_on(
     connection: &Connection,
     events: &[crate::WorkEvent],
+    seal_to_episode: &BTreeMap<&ObjectId, usize>,
+    completion_checkpoints: &BTreeMap<ObjectId, Option<usize>>,
+    superseded_checkpoints: &BTreeMap<ObjectId, String>,
 ) -> Result<Vec<WorkGraphSnapshotEvent>, StoreError> {
     events
         .iter()
-        .map(|event| snapshot_event_on(connection, event))
+        .map(|event| {
+            snapshot_event_on(
+                connection,
+                event,
+                seal_to_episode,
+                completion_checkpoints,
+                superseded_checkpoints,
+            )
+        })
         .collect()
 }
 
@@ -1284,7 +1705,29 @@ fn snapshot_events_on(
 fn snapshot_event_on(
     connection: &Connection,
     event: &crate::WorkEvent,
+    seal_to_episode: &BTreeMap<&ObjectId, usize>,
+    completion_checkpoints: &BTreeMap<ObjectId, Option<usize>>,
+    superseded_checkpoints: &BTreeMap<ObjectId, String>,
 ) -> Result<WorkGraphSnapshotEvent, StoreError> {
+    let mut completion_checkpoint = false;
+    let mut completion_episode = None;
+    let checkpoint_reason = |checkpoint: &ObjectId,
+                             is_completion_cp: &mut bool,
+                             episode_out: &mut Option<usize>|
+     -> Result<String, StoreError> {
+        if let Some(ep) = completion_checkpoints.get(checkpoint) {
+            *is_completion_cp = true;
+            *episode_out = *ep;
+        }
+        let summary = checkpoint_summary_on(connection, event.work_id, checkpoint)?;
+        if superseded_checkpoints
+            .get(checkpoint)
+            .is_some_and(|old| old == &summary)
+        {
+            return Ok("Historical completion checkpoint superseded by shared task text".into());
+        }
+        Ok(summary)
+    };
     let (kind, reason, lifecycle, related_work_id, related_work_revision) = match &event.transition
     {
         WorkTransition::Created { .. } => ("created", None, None, None, None),
@@ -1352,10 +1795,10 @@ fn snapshot_event_on(
         }
         WorkTransition::Checkpointed { checkpoint } => (
             "checkpointed",
-            Some(checkpoint_summary_on(
-                connection,
-                event.work_id,
+            Some(checkpoint_reason(
                 checkpoint,
+                &mut completion_checkpoint,
+                &mut completion_episode,
             )?),
             None,
             None,
@@ -1363,10 +1806,10 @@ fn snapshot_event_on(
         ),
         WorkTransition::HandoffOffered { checkpoint, .. } => (
             "handoff_offered",
-            Some(checkpoint_summary_on(
-                connection,
-                event.work_id,
+            Some(checkpoint_reason(
                 checkpoint,
+                &mut completion_checkpoint,
+                &mut completion_episode,
             )?),
             None,
             None,
@@ -1378,10 +1821,10 @@ fn snapshot_event_on(
         }
         WorkTransition::HandedOff { checkpoint, .. } => (
             "handed_off",
-            Some(checkpoint_summary_on(
-                connection,
-                event.work_id,
+            Some(checkpoint_reason(
                 checkpoint,
+                &mut completion_checkpoint,
+                &mut completion_episode,
             )?),
             None,
             None,
@@ -1392,7 +1835,10 @@ fn snapshot_event_on(
         WorkTransition::TypedEvidenceAdded { .. } => {
             ("typed_evidence_added", None, None, None, None)
         }
-        WorkTransition::Completed { .. } => ("completed", None, None, None, None),
+        WorkTransition::Completed { seal } => {
+            completion_episode = seal_to_episode.get(seal).copied();
+            ("completed", None, None, None, None)
+        }
         WorkTransition::CompletionReported { .. } => {
             ("completion_reported", None, None, None, None)
         }
@@ -1445,6 +1891,8 @@ fn snapshot_event_on(
         related_work_id,
         related_work_revision,
         actor: event.actor.clone(),
+        completion_checkpoint,
+        completion_episode,
     })
 }
 

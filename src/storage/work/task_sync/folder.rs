@@ -108,10 +108,15 @@ impl SqliteStore {
             memories,
             options,
             dry_run,
+            None,
             || Ok(()),
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the checked import shares one transaction across task, memory and optional publication confirmation"
+    )]
     pub(crate) fn apply_task_sync_folder_with_memories_checked<E: From<StoreError>>(
         &mut self,
         request: TaskSyncFolderApply<'_>,
@@ -119,10 +124,14 @@ impl SqliteStore {
         memories: &BTreeMap<String, crate::task_sync::memories::KeyHistory>,
         options: &BTreeMap<String, crate::task_sync::memories::ImportOptions>,
         dry_run: bool,
+        confirmation: Option<&super::folder_head::FolderExportConfirmation>,
         check_tip: impl FnOnce() -> Result<(), E>,
     ) -> Result<crate::task_sync::memories::FolderImportOutcome, E> {
         validate_memory_selection(request.project, memories, options)?;
         let transaction = self.begin_work_mutation()?;
+        if let Some(proof) = confirmation {
+            super::incremental::confirm_folder_export_on(&transaction, proof, request.now)?;
+        }
         let mut tasks = apply_task_sync_folder_on(&transaction, request, idempotency_key)?;
         tasks.dry_run = dry_run;
         let (results, partial) = import_memories_on(
@@ -615,6 +624,79 @@ fn apply_planned_changes(
     if !unapplied.is_empty() && changed.is_empty() && removed.is_empty() {
         return Ok(result);
     }
+    // For admitted (`changed`) tasks whose disclosure can widen after admission
+    // — either transitioning out of a restricted label or changing completion
+    // text (e.g. reverting a prior completion correction) while notes are
+    // enabled — pre-apply `current` hid eligible local notes (or activity on
+    // un-restriction). Capture that pre-baseline local disclosure now — after
+    // admission filtered held/refused tasks out of `changed` and before
+    // `record_baseline` writes the new baseline — deferring completion
+    // supersession to the postcondition so it evaluates against the admitted
+    // state.
+    let mut admitted_pre_baseline_disclosure = std::collections::HashMap::<
+        WorkId,
+        (
+            Vec<crate::task_sync::notes::SharedNote>,
+            Option<crate::task_sync::activity::ActivityMap>,
+        ),
+    >::new();
+    super::origin::with_origin_scope(transaction, || -> Result<(), StoreError> {
+        for before in &current.tasks {
+            if !changed.contains(&before.id) {
+                continue;
+            }
+            let Some(incoming) = expected.get(&before.id) else {
+                continue;
+            };
+            if crate::task_sync::notes::restricted(&incoming.labels) {
+                continue;
+            }
+            let unrestricting = crate::task_sync::notes::restricted(&before.labels);
+            let completion_text_changed =
+                request.profile.include_notes && before.completion != incoming.completion;
+            if !unrestricting && !completion_text_changed {
+                continue;
+            }
+            let item = super::super::query::load_work_item(transaction, before.id)?;
+            let notes = if request.profile.include_notes {
+                let mut note_omissions = crate::task_sync::notes::NoteOmissions::default();
+                super::notes::capture_candidates_without_supersession(
+                    transaction,
+                    &item,
+                    request.profile.origin_machine.as_deref(),
+                    true,
+                    false,
+                    &mut note_omissions,
+                )
+                .map_err(super::origin::classify_binding)?
+                .0
+            } else {
+                Vec::new()
+            };
+            let activity = if unrestricting {
+                let records = super::super::query::canonical_work_event_records_for_item(
+                    transaction,
+                    item.work_id,
+                )?;
+                let mut activity_omissions = crate::task_sync::notes::NoteOmissions::default();
+                Some(
+                    super::activity::capture(
+                        transaction,
+                        &item,
+                        &records,
+                        request.profile.origin_machine.as_deref(),
+                        false,
+                        &mut activity_omissions,
+                    )
+                    .map_err(super::origin::classify_binding)?,
+                )
+            } else {
+                None
+            };
+            admitted_pre_baseline_disclosure.insert(before.id, (notes, activity));
+        }
+        Ok(())
+    })?;
     // An admitted task can reference an existing, previously unenrolled task
     // whose incoming edit is held/refused. Enrol its LOCAL document as support,
     // never the unapplied incoming value, and close that support transitively.
@@ -623,28 +705,58 @@ fn apply_planned_changes(
         .iter()
         .map(|task| (task.id, task))
         .collect::<BTreeMap<_, _>>();
-    for task in members.values_mut() {
-        if unapplied.contains(&task.id) {
-            *task = (*local
-                .get(&task.id)
-                .ok_or_else(|| invalid("unapplied baseline task has no local document"))?)
-            .clone();
+    super::origin::with_origin_scope(transaction, || -> Result<(), StoreError> {
+        for task in members.values_mut() {
+            if unapplied.contains(&task.id) {
+                let item = super::super::query::load_work_item(transaction, task.id)?;
+                let prior = super::shared::retained_for_capture(transaction, &item)?;
+                let shared_notes = prior
+                    .as_ref()
+                    .map_or_else(|| task.notes.clone(), |shared| shared.notes.clone());
+                let shared_activity =
+                    prior.map_or_else(|| task.activity.clone(), |shared| shared.activity);
+                *task = (*local
+                    .get(&task.id)
+                    .ok_or_else(|| invalid("unapplied baseline task has no local document"))?)
+                .clone();
+                task.notes = if request.profile.include_notes {
+                    shared_notes
+                } else {
+                    Vec::new()
+                };
+                task.activity = shared_activity;
+            }
         }
-    }
-    let mut pending = members
-        .values()
-        .flat_map(super::origin::native_references)
-        .collect::<Vec<_>>();
-    while let Some(id) = pending.pop() {
-        if members.contains_key(&id) {
-            continue;
+        let mut pending = members
+            .values()
+            .flat_map(super::origin::native_references)
+            .collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if members.contains_key(&id) {
+                continue;
+            }
+            let task = local
+                .get(&id)
+                .ok_or_else(|| invalid("partial baseline reference has no local endpoint"))?;
+            pending.extend(super::origin::native_references(task));
+            let mut support = (*task).clone();
+            let item = super::super::query::load_work_item(transaction, id)?;
+            let prior = super::shared::retained_for_capture(transaction, &item)?;
+            if let Some(prior) = prior {
+                support.notes = if request.profile.include_notes {
+                    prior.notes
+                } else {
+                    Vec::new()
+                };
+                support.activity = prior.activity;
+            } else {
+                support.notes.clear();
+                support.activity.clear();
+            }
+            members.insert(id, support);
         }
-        let task = local
-            .get(&id)
-            .ok_or_else(|| invalid("partial baseline reference has no local endpoint"))?;
-        pending.extend(super::origin::native_references(task));
-        members.insert(id, (*task).clone());
-    }
+        Ok(())
+    })?;
     let applied_tree = TaskTree {
         project: request.tree.project.clone(),
         tasks: members.into_values().collect(),
@@ -665,6 +777,19 @@ fn apply_planned_changes(
             request.now,
         )?;
     }
+    for task in request
+        .tree
+        .tasks
+        .iter()
+        .filter(|task| changed.contains(&task.id))
+    {
+        super::reported::refresh_restored_completion_on(
+            transaction,
+            task,
+            request.actor,
+            request.now,
+        )?;
+    }
     if !changed.is_empty() || !removed.is_empty() {
         // Each added or edited task exports exactly as admitted, including
         // the local activity closure produced by a reported completion.
@@ -675,27 +800,102 @@ fn apply_planned_changes(
             .iter()
             .map(|task| (task.id, task))
             .collect::<std::collections::HashMap<_, _>>();
+        let previous_tasks = current
+            .tasks
+            .iter()
+            .map(|task| (task.id, task))
+            .collect::<std::collections::HashMap<_, _>>();
+        let baseline_tasks = baseline.map(|baseline| {
+            baseline
+                .tree
+                .tasks
+                .iter()
+                .map(|task| (task.id, task))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let reported = plan
+            .tasks
+            .iter()
+            .filter_map(|task| match &task.delta {
+                folder_plan::TaskDelta::Changed(change)
+                    if change.reported_completion || change.reported_disposal =>
+                {
+                    Some(task.id)
+                }
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
         let resolved = expected.values().filter(|task| changed.contains(&task.id));
-        for task in resolved {
-            // The baseline is the exact admitted input. Native facts that
-            // existed before admission survive it, and an actual reported
-            // completion may additionally close this host's own episode.
-            let mut outgoing = task.clone();
-            if let Some(before) = current.tasks.iter().find(|before| before.id == task.id) {
-                super::shared::merge_notes(&mut outgoing.notes, before.notes.clone())?;
-                super::shared::merge_activity(&mut outgoing.activity, before.activity.clone())?;
-            }
-            if plan.tasks.iter().any(|change| change.id == task.id && matches!(&change.delta, folder_plan::TaskDelta::Changed(change) if change.reported_completion || change.reported_disposal)) {
-                for alias in outgoing.activity.keys().cloned().collect::<Vec<_>>() {
-                    super::activity::after_reported_outcome(transaction, &mut outgoing, Some(&alias))?;
+        super::origin::with_origin_scope(transaction, || {
+            for task in resolved {
+                // The baseline is the exact admitted input. Native facts that
+                // existed before admission survive it, and an actual reported
+                // completion may additionally close this host's own episode.
+                let mut outgoing = task.clone();
+                if !crate::task_sync::notes::restricted(&outgoing.labels) {
+                    let pre_baseline = admitted_pre_baseline_disclosure.get(&task.id);
+                    let before_notes =
+                        pre_baseline.map(|(notes, _)| notes.as_slice()).or_else(|| {
+                            previous_tasks
+                                .get(&task.id)
+                                .map(|before| before.notes.as_slice())
+                        });
+                    let before_activity = pre_baseline
+                        .and_then(|(_, activity)| activity.as_ref())
+                        .or_else(|| previous_tasks.get(&task.id).map(|before| &before.activity));
+                    if let Some(before_notes) = before_notes {
+                        let old = baseline_tasks
+                            .as_ref()
+                            .and_then(|tasks| tasks.get(&task.id));
+                        let shared_note_ids = old.map(|old| {
+                            old.notes
+                                .iter()
+                                .map(|note| &note.id)
+                                .collect::<std::collections::HashSet<_>>()
+                        });
+                        let unshared = before_notes
+                            .iter()
+                            .filter(|note| {
+                                !shared_note_ids
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(&note.id))
+                            })
+                            .cloned();
+                        super::shared::merge_notes(&mut outgoing.notes, unshared)?;
+                    }
+                    if let Some(before_activity) = before_activity {
+                        super::shared::merge_activity(
+                            &mut outgoing.activity,
+                            before_activity.clone(),
+                        )?;
+                    }
+                    if !outgoing.notes.is_empty() {
+                        let item = super::super::query::load_work_item(transaction, task.id)?;
+                        let candidate_ids: std::collections::BTreeSet<ObjectId> =
+                            outgoing.notes.iter().map(|note| note.id.clone()).collect();
+                        let superseded =
+                            super::shared::native_superseded_completion_record_ids_for_candidates(
+                                transaction,
+                                &item,
+                                &candidate_ids,
+                            )?;
+                        outgoing
+                            .notes
+                            .retain(|note| superseded.get(&note.id) != Some(&note.body));
+                    }
+                    super::activity::advance_known_native(transaction, &mut outgoing)?;
+                    if reported.contains(&task.id) {
+                        super::activity::after_reported_outcome(transaction, &mut outgoing)?;
+                    }
+                }
+                if applied.get(&task.id).copied() != Some(&outgoing) {
+                    return Err(StoreError::InvalidWorkProjection(
+                        "a folder change does not export as the folder carries it".into(),
+                    ));
                 }
             }
-            if applied.get(&task.id).copied() != Some(&outgoing) {
-                return Err(StoreError::InvalidWorkProjection(
-                    "a folder change does not export as the folder carries it".into(),
-                ));
-            }
-        }
+            Ok(())
+        })?;
         if removed.iter().any(|id| applied.contains_key(id)) {
             return Err(StoreError::InvalidWorkProjection(
                 "a folder removal remained in the new exchange membership".into(),

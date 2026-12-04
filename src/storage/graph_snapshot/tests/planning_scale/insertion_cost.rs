@@ -223,6 +223,8 @@ fn graph_snapshot_supersession_cycle_keeps_the_whole_original_insertion_order() 
         related_work_id: Some(child_id),
         related_work_revision: None,
         actor: actor("planner-session"),
+        completion_checkpoint: false,
+        completion_episode: None,
     });
     rebind_snapshot_body(&mut document);
     let (_, _, mut destination) = sample("supersession-cycle", &document, true);

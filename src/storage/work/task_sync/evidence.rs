@@ -18,6 +18,8 @@ mod schema;
 pub(crate) mod verification;
 mod witnesses;
 
+#[cfg(test)]
+pub(in crate::storage::work::task_sync) use native_capture::check_restored_completion;
 pub use native_capture::{
     NativeEvidenceCapture, NativeEvidenceCaptureRequest, NativeEvidenceCursor, NativeEvidenceFeed,
     NativeEvidencePage,
@@ -28,7 +30,16 @@ pub(crate) use packs::load_on as load_retained_pack_on;
 pub(crate) use packs::load_probe as retained_pack_load_probe;
 pub use packs::{PackBatch, PackCursor, Retention};
 pub(crate) use packs::{retain_batch_on, retain_pack_on};
-pub(in crate::storage) use schema::{create_schema, rebuild, verify};
+pub(in crate::storage) use schema::{
+    BoundedAdmissionCache, EVIDENCE_ADMISSION_CACHE_MEMBER_CAP, canonical_imported_object_ids_on,
+    create_schema, rebuild, verify, verify_imported_custody_admission_batch,
+    verify_imported_custody_if_cached,
+};
+#[cfg(test)]
+pub(in crate::storage) use schema::{
+    EVIDENCE_ADMISSION_CACHE_EVICTIONS, EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS,
+    EVIDENCE_ADMISSION_DECODES,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -33,6 +33,12 @@ fn project() -> ProjectId {
     ProjectId(PROJECT.into())
 }
 
+pub(super) fn fixture_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
 pub(super) fn profile() -> ExportProfile {
     ExportProfile {
         include_notes: false,
@@ -118,7 +124,7 @@ impl Host {
             Some("fixture: explicit task sync opt-in for the folder counts"),
             "counts-fixture",
             "counts-fixture",
-            chrono::Utc::now(),
+            fixture_now(),
         )
         .unwrap();
         let service = LocalWorkService::new(
@@ -152,7 +158,7 @@ impl Host {
                         authority: crate::WorkPlanningAuthority::Project,
                         actor: actor(),
                         idempotency_key: format!("{suffix}-{}", id.0),
-                        updated_at: chrono::Utc::now(),
+                        updated_at: fixture_now(),
                     },
                     &DevelopmentNoopRedactor,
                 )
@@ -166,6 +172,58 @@ impl Host {
             .get_work_item(id)
             .unwrap()
             .lifecycle
+    }
+
+    pub(super) fn claim(
+        &self,
+        id: WorkId,
+        claimed_at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::domain::WorkClaim {
+        let mut store = SqliteStore::open(&self.database).unwrap();
+        let item = store.get_work_item(id).unwrap();
+        store
+            .claim_work(
+                &crate::ClaimWorkRequest {
+                    work_id: id,
+                    expected_work_revision: item.revision,
+                    expected_run_id: item.active_run_id,
+                    holder: SessionId("planner".into()),
+                    ttl_seconds: 3600,
+                    recovery_reason: None,
+                    actor: actor(),
+                    idempotency_key: format!("claim-{}", id.0),
+                    claimed_at,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap()
+    }
+
+    pub(super) fn release(
+        &self,
+        claim: &crate::domain::WorkClaim,
+        released_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut store = SqliteStore::open(&self.database).unwrap();
+        let item = store.get_work_item(claim.work_id).unwrap();
+        store
+            .release_work(
+                &crate::domain::ReleaseWorkRequest {
+                    work_id: claim.work_id,
+                    run_id: claim.run_id,
+                    expected_work_revision: item.revision,
+                    holder: claim.holder.clone(),
+                    claim_id: claim.claim_id,
+                    claim_fence: claim.fence,
+                    reason: "finish the claim before retrying the import".into(),
+                    waiver_reason: Some("the fixture records no task contribution".into()),
+                    actor: actor(),
+                    idempotency_key: format!("release-{}", claim.claim_id.0),
+                    released_at,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
     }
 
     pub(super) fn add(&self, title: &str) -> WorkId {
@@ -192,7 +250,7 @@ impl Host {
                     source_snapshot_id: None,
                     actor: actor(),
                     idempotency_key: format!("add-{title}"),
-                    created_at: chrono::Utc::now(),
+                    created_at: fixture_now(),
                 },
                 &DevelopmentNoopRedactor,
             )
@@ -233,7 +291,7 @@ impl Host {
                     source_snapshot_id: None,
                     actor: actor(),
                     idempotency_key: format!("add-{project_id}-{title}"),
-                    created_at: chrono::Utc::now(),
+                    created_at: fixture_now(),
                 },
                 &DevelopmentNoopRedactor,
             )
@@ -322,7 +380,7 @@ impl Exchange {
                 false,
                 false,
                 None,
-                chrono::Utc::now(),
+                fixture_now(),
             )
             .unwrap();
         assert_eq!(receipt.route, "enrol");
@@ -423,7 +481,7 @@ fn counted_export(exchange: &Exchange) -> (Phase, BTreeMap<String, usize>) {
             &profile(),
             false,
             None,
-            chrono::Utc::now(),
+            fixture_now(),
         )
     });
     let receipt = receipt.unwrap();
@@ -473,7 +531,7 @@ fn task_sync_status_queries_keep_their_verb_with_filter_overrides() {
 fn unenrolled_exchange(size: usize) -> Exchange {
     let exchange = Exchange::unborn(size);
     let host = &exchange.a;
-    let now = chrono::Utc::now;
+    let now = fixture_now;
     let seed = directory::write_folder(
         &exchange.home.path().join("bootstrap-seed"),
         &exchange.tree,
@@ -498,7 +556,7 @@ fn count_bootstrap_confirmation(size: usize) -> BTreeMap<String, usize> {
     let data = exchange.data();
     assert!(data.head_commit().is_none());
     let publication = service
-        .export_task_sync_data_folder(&data, &profile(), true, None, chrono::Utc::now())
+        .export_task_sync_data_folder(&data, &profile(), true, None, fixture_now())
         .unwrap();
     assert_eq!(
         (publication.route, publication.written),
@@ -529,7 +587,7 @@ fn count_bootstrap_confirmation(size: usize) -> BTreeMap<String, usize> {
     assert_eq!(queries.get("status"), Some(&2));
     assert_eq!(queries.get("diff-tree"), Some(&1));
     let (_, head) = service
-        .task_sync_folder_head(&profile(), chrono::Utc::now())
+        .task_sync_folder_head(&profile(), fixture_now())
         .unwrap()
         .unwrap();
     assert_eq!(head.import_basis().unwrap().commit, commit);
@@ -539,7 +597,7 @@ fn count_bootstrap_confirmation(size: usize) -> BTreeMap<String, usize> {
 fn count_inexact_rebuild_import(size: usize) -> BTreeMap<String, usize> {
     let exchange = unenrolled_exchange(size);
     let host = &exchange.a;
-    let now = chrono::Utc::now;
+    let now = fixture_now;
     host.service
         .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
         .unwrap();
@@ -592,7 +650,7 @@ fn assert_export_git_counts(cases: [(usize, &[usize]); 2]) {
         let exchange = Exchange::new(size);
         let ids = exchange.ids();
         let host = &exchange.a;
-        let now = chrono::Utc::now;
+        let now = fixture_now;
         host.service
             .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
             .unwrap();
@@ -647,7 +705,7 @@ fn measure(size: usize) -> [Phase; 5] {
     let (a, b, tree, checkout) = (&exchange.a, &peer, &exchange.tree, &exchange.checkout);
     let data = || exchange.data();
     let commit = |subject: &str| exchange.commit(subject);
-    let now = chrono::Utc::now;
+    let now = fixture_now;
     let ids = exchange.ids();
 
     // A edits five tasks and adds one; its export writes those six files.
@@ -794,13 +852,7 @@ fn a_dropped_exchange_removes_its_home_after_both_hosts_have_used_their_stores()
     for host in [&exchange.a, &peer] {
         let receipt = host
             .service
-            .export_task_sync_data_folder(
-                &exchange.data(),
-                &profile(),
-                false,
-                None,
-                chrono::Utc::now(),
-            )
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, fixture_now())
             .unwrap();
         assert_eq!(receipt.route, "unchanged");
     }

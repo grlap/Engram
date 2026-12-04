@@ -934,6 +934,19 @@ impl SqliteStore {
             created_at: request.completed_at,
         };
         append_work_event(&transaction, &event)?;
+        let updated_projected = transaction.execute(
+            "UPDATE work_native_completion_counts
+             SET native_completed = native_completed + 1
+             WHERE work_id = ?1",
+            [item.work_id.0.to_string()],
+        )?;
+        if updated_projected != 1 {
+            return Err(StoreError::InvalidWorkProjection(
+                "rebuildable native completion counts missing lifecycle row for native completion"
+                    .into(),
+            ));
+        }
+        super::query::increment_durable_native_completion_bound(&transaction, item.work_id)?;
         persist_operation_result(
             &transaction,
             "complete_work",

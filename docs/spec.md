@@ -467,11 +467,19 @@ Runtime heads, status, ordering, authority, and idempotency tables are durable
 parts of the exact-current store and are recovered from a verified current
 backup. `engram doctor --repair-projections` rebuilds declared indexes, triggers,
 FTS5 content, project-memory state (`project_memory_state`), and the work
-projection tables (`work_restored_records`, `work_observations`, and
+projection tables (`work_restored_records` including its cumulative
+`max_explicit_episode` and `untagged_episode_slots` bounds,
+`work_restored_coverage` and `work_restored_binding_state` holding
+trigger-maintained per-work row and valid-binding state verified by `engram doctor`,
+`work_native_completion_counts` (including its `native_lifecycle_count`,
+`latest_lifecycle_position`, and `latest_lifecycle_event_id` mirror), `work_observations`, and
 `work_restored_evidence`) from verified retained state. Rebuildable task-sync
-views include affected tasks (`work_project_feed_tasks`) and their per-position
-coverage (`work_project_feed_coverage`), baseline members and
-heads (`work_task_sync_baseline`, `work_task_sync_baseline_heads`), ordinary
+views include affected tasks (`work_project_feed_tasks`, including
+`is_planning` and its `work_project_feed_tasks_planning` partial index) and their per-position
+coverage (`work_project_feed_coverage`), baseline members, heads, and note views
+(`work_task_sync_baseline`, `work_task_sync_baseline_heads`,
+`work_task_sync_last_noted`, `work_task_sync_withdrawn_notes`,
+`work_task_sync_note_first_admissions`), ordinary
 folder heads (`work_task_sync_folder_heads`), active holds
 (`work_task_sync_reconciliation_active`), exchange operation/head links
 (`work_task_sync_exchange_operations`, `work_task_sync_exchange_heads`),
@@ -479,7 +487,12 @@ producing-origin members/heads (`work_task_sync_producing_origin_members`,
 `work_task_sync_producing_origin_heads`), embedded documents and identities
 (`work_task_sync_document_members`, `work_task_sync_shared_identity_members`),
 and graph nodes, edges and heads (`work_task_sync_graph_nodes`,
-`work_task_sync_graph_edges`, `work_task_sync_graph_heads`). It recreates disposable
+`work_task_sync_graph_edges`, `work_task_sync_graph_heads`). Durable
+`work_task_sync_planning_members`, `work_task_sync_admitted_notes`, and
+`work_completion_episode_bounds` are
+recorded atomically with planning, restored-record (including `inherited_restored_count` and cumulative restored note totals), and completion-lifecycle (`completed`, `completion_reported`, `reopened`, including `native_lifecycle_count`) appends, verified by `engram doctor`, and
+materialized once during explicit `engram migration import` only when a
+pre-fence export predates them (reporting exact backfill counts). It recreates disposable
 project-memory advertisement bookkeeping (`project_memory_advertisements`)
 empty; it never recreates durable tables from `objects`.
 `engram doctor` checks that stored records decode and agree, along with graph

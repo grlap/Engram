@@ -7,7 +7,7 @@ use crate::storage::work::acceptance_evaluation::{
     contract::same_contract, seal_acceptance_matches_evaluation,
 };
 use crate::storage::work::task_sync::evidence::acceptance::{
-    History, Refusal, Result, invalid, params,
+    History, Refusal, Result, RootWorkFeedRow, invalid, params,
 };
 use crate::storage::work::task_sync::evidence::{store_error, verification};
 use crate::{FeedId, ObjectId, WorkItem};
@@ -108,8 +108,9 @@ fn validate_node(
     if history.cut(&FeedId::RootWork(seal.root_id)).is_none() {
         return Ok(Some(Refusal::OriginContextUnavailable));
     }
-    let Some((root, completed_at)) = root_at_completion(history, id, &seal, budget)? else {
-        return Ok(Some(Refusal::IncompleteClosure));
+    let (root, completed_at) = match root_at_completion(history, id, &seal, budget)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(refusal)),
     };
     children::validate(history, &seal, &root, completed_at, seen, budget, depth)
 }
@@ -171,6 +172,7 @@ fn evaluation_link(
             "SELECT position, object_id FROM work_task_sync_evidence_feed_members
          WHERE project_id = ?1 AND origin_id = ?2 AND feed = ?3
            AND position <= ?4 AND object_kind = 'acceptance_evaluation'
+           AND withheld_reason IS NULL
          ORDER BY position DESC LIMIT 1",
             params![
                 history.project.0,
@@ -321,28 +323,31 @@ fn root_at_completion(
     id: &ObjectId,
     seal: &CompletionSeal,
     budget: &mut crate::task_sync::evidence::limits::StagingBudget,
-) -> Result<Option<(RootExecution, i64)>> {
+) -> Result<std::result::Result<(RootExecution, i64), Refusal>> {
     let root_feed = FeedId::RootWork(seal.root_id);
     let Some(root_cut) = history.cut(&root_feed) else {
-        return Ok(None);
+        return Ok(Err(Refusal::OriginContextUnavailable));
     };
     let mut completion = None;
-    if !history.walk(&root_feed, root_cut.through, |position, event_id, kind| {
-        if kind == "work_event" {
-            let event: WorkEvent = history.load(event_id, kind)?;
-            if matches!(&event.transition,WorkTransition::Completed {seal} if seal==id) {
-                if completion.is_some() {
-                    return Err(invalid("foreign completion repeats its native event"));
+    if !history.walk_work_events_with_withheld(&root_feed, root_cut.through, |row| match row {
+        RootWorkFeedRow::Withheld(withheld) => Ok(withheld.work_id != seal.work_id),
+        RootWorkFeedRow::Present(position, event_id, kind) => {
+            if kind == "work_event" {
+                let event: WorkEvent = history.load(event_id, kind)?;
+                if matches!(&event.transition, WorkTransition::Completed { seal } if seal == id) {
+                    if completion.is_some() {
+                        return Err(invalid("foreign completion repeats its native event"));
+                    }
+                    completion = Some((event, position));
                 }
-                completion = Some((event, position));
             }
+            Ok(true)
         }
-        Ok(())
     })? {
-        return Ok(None);
+        return Ok(Err(Refusal::OriginContextUnavailable));
     }
     let Some((event, position)) = completion else {
-        return Ok(None);
+        return Ok(Err(Refusal::IncompleteClosure));
     };
     crate::storage::work::completion::validate_seal_event_fields(seal, id, &event)?;
     let after = event
@@ -374,7 +379,7 @@ fn root_at_completion(
         || (seal.work_id == seal.root_id
             && crate::storage::work::planning::first_unaccounted_root_contributor(&root).is_some())
     {
-        return Ok(None);
+        return Ok(Err(Refusal::IncompleteClosure));
     }
     for contribution in &root.contributions {
         verification::applicability::qualified_bytes(
@@ -384,5 +389,5 @@ fn root_at_completion(
             &contribution.object,
         )?;
     }
-    Ok(Some((root, position)))
+    Ok(Ok((root, position)))
 }

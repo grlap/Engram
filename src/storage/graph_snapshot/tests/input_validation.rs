@@ -45,6 +45,45 @@ fn assert_corrupt_without_writes(project: &ProjectId, bytes: &[u8], message: &st
 }
 
 #[test]
+fn malformed_shared_completion_proof_is_refused_without_writes() {
+    let project = ProjectId("snapshot-invalid-proof".into());
+    let mut source = SqliteStore::open_in_memory().unwrap();
+    create_imported_root(&mut source, &project);
+    let mut document = source
+        .save_work_graph_snapshot(
+            &project,
+            &actor("save-session"),
+            None,
+            WorkGraphSnapshotDestinationKind::Stdout,
+            at(3),
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap()
+        .document;
+    let history = document
+        .body
+        .records
+        .iter_mut()
+        .find_map(|record| {
+            if let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload {
+                Some(history)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let mut marker = history.events[0].clone();
+    marker.kind = "shared_completion_proof".into();
+    marker.reason = Some("not-an-object-id".into());
+    marker.lifecycle = None;
+    marker.related_work_id = None;
+    marker.related_work_revision = None;
+    history.events.push(marker);
+    rebind_snapshot_body(&mut document);
+    assert_corrupt_without_writes(&project, &snapshot_bytes(&document), "history event");
+}
+
+#[test]
 fn duplicate_json_members_refuse_before_canonical_hashing() {
     let project = ProjectId("snapshot-duplicate-members".into());
     let mut source = SqliteStore::open_in_memory().expect("source");
@@ -330,6 +369,8 @@ fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
                             summary: "completed work".into(),
                             completed_at: at(2),
                             actor: actor("planner-session"),
+                            shared_text_revision: false,
+                            completion_episode: None,
                         }
                     });
                     let mut disposed = history.events[0].clone();

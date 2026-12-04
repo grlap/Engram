@@ -121,6 +121,29 @@ pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result
              inventory_root TEXT NOT NULL,
              export_basis TEXT NOT NULL,
              include_notes INTEGER NOT NULL CHECK(include_notes IN (0, 1))
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS work_task_sync_last_noted (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             record_id TEXT NOT NULL,
+             document BLOB NOT NULL,
+             PRIMARY KEY(project_id, work_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS work_task_sync_withdrawn_notes (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             note_id TEXT NOT NULL,
+             PRIMARY KEY(project_id, work_id, note_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS work_task_sync_note_first_admissions (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             note_id TEXT NOT NULL,
+             record_id TEXT NOT NULL,
+             position INTEGER NOT NULL CHECK(position > 0),
+             note_index INTEGER NOT NULL CHECK(note_index >= 0),
+             note_json BLOB NOT NULL,
+             PRIMARY KEY(project_id, work_id, note_id)
          ) STRICT;",
     )?;
     Ok(())
@@ -149,6 +172,47 @@ pub(in crate::storage::work) fn head(
     project: &ProjectId,
 ) -> Result<Option<BaselineHead>, StoreError> {
     SqlView(connection).head(&project.0)
+}
+
+/// Keyed O(1) lookup of the latest admitted document that included notes for `work_id`.
+pub(in crate::storage::work) fn last_noted_document(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+) -> Result<Option<(ObjectId, TaskDocument)>, StoreError> {
+    let found: Option<(String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT record_id, document FROM work_task_sync_last_noted
+             WHERE project_id = ?1 AND work_id = ?2",
+            params![project.0, id.0.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(|(record_id, bytes)| {
+            let record = parse_record(record_id)?;
+            let document: TaskDocument = serde_json::from_slice(&bytes)?;
+            Ok((record, document))
+        })
+        .transpose()
+}
+
+/// Keyed O(1) lookup of note ids withdrawn by a later notes-included baseline for `work_id`.
+pub(in crate::storage::work) fn withdrawn_note_ids(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+) -> Result<BTreeSet<ObjectId>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT note_id FROM work_task_sync_withdrawn_notes
+         WHERE project_id = ?1 AND work_id = ?2",
+    )?;
+    let ids = statement
+        .query_map(params![project.0, id.0.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.into_iter().map(parse_record).collect()
 }
 
 /// Note disclosure stays bound to the admitted exchange baseline. Machine
@@ -392,6 +456,188 @@ pub(in crate::storage::work) fn append_retiring(
     append_object(transaction, &object)
 }
 
+/// Records the durable canonical per-task planning membership and admitted-note
+/// rows for one admitted `task_sync_import_planning` project-feed entry in the
+/// caller's transaction.
+pub(in crate::storage) fn record_planning_members_on(
+    connection: &Connection,
+    project: &str,
+    position: i64,
+    object: &CanonicalObject,
+) -> Result<(), StoreError> {
+    let planning: TaskSyncImportPlanning = object.decode()?;
+    if planning.project_id.0 != project {
+        return Err(invalid("task folder planning belongs to another project"));
+    }
+    let mut insert_member = connection.prepare_cached(
+        "INSERT INTO work_task_sync_planning_members
+             (project_id, work_id, position, record_id, document_json, include_notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut insert_note = connection.prepare_cached(
+        "INSERT OR IGNORE INTO work_task_sync_admitted_notes
+             (project_id, work_id, note_id, record_id, note_index, note_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut prior_planning_note = connection.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM work_task_sync_shared_identity_members AS identity
+             JOIN work_feed_entries AS entry
+               ON entry.feed_kind = 'project'
+              AND entry.feed_id = ?1
+              AND entry.object_id = identity.record_id
+              AND entry.object_kind = 'task_sync_import_planning'
+             WHERE identity.family = 'note'
+               AND identity.machine = ''
+               AND identity.value = ?2
+               AND identity.work_id = ?3
+               AND identity.record_id != ?4
+         )",
+    )?;
+    let include_notes_flag = i64::from(planning.profile.include_notes);
+    for (&id, change) in &planning.changes {
+        let work_id = id.0.to_string();
+        let document_json = change.as_ref().map(serde_json::to_vec).transpose()?;
+        insert_member.execute(params![
+            project,
+            work_id,
+            position,
+            object.key().as_str(),
+            document_json,
+            include_notes_flag,
+        ])?;
+        if let Some(document) = change {
+            for (note_index, note) in document.notes.iter().enumerate() {
+                let note_index_i64 = i64::try_from(note_index)
+                    .map_err(|_| invalid("shared note index exceeds SQLite range"))?;
+                let note_json = serde_json::to_vec(note)?;
+                let inserted = insert_note.execute(params![
+                    project,
+                    work_id,
+                    note.id.as_str(),
+                    object.key().as_str(),
+                    note_index_i64,
+                    note_json,
+                ])?;
+                if inserted > 0
+                    && prior_planning_note.query_row(
+                        params![project, note.id.as_str(), work_id, object.key().as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(invalid(
+                        "admitted note table is missing an admitted shared note",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Backfills durable `work_task_sync_planning_members` from canonical
+/// `work_feed_entries` and `objects` during explicit migration import from a
+/// pre-fence export that predates the table. Returns the number of rows written.
+pub(in crate::storage) fn backfill_planning_members_on(
+    connection: &Connection,
+) -> Result<u64, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT entry.feed_id, entry.position, entry.object_id, object.canonical_json
+         FROM work_feed_entries entry
+         JOIN objects object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project'
+           AND entry.object_kind = 'task_sync_import_planning'
+         ORDER BY entry.feed_id, entry.position",
+    )?;
+    let mut entries = statement.query([])?;
+    let mut insert = connection.prepare(
+        "INSERT INTO work_task_sync_planning_members
+             (project_id, work_id, position, record_id, document_json, include_notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut written = 0u64;
+    while let Some(entry) = entries.next()? {
+        let project = entry.get::<_, String>(0)?;
+        let position = entry.get::<_, i64>(1)?;
+        let object_id = parse_record(entry.get::<_, String>(2)?)?;
+        let bytes = entry.get::<_, Vec<u8>>(3)?;
+        let planning =
+            CanonicalObject::stored(&object_id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+        if planning.project_id.0 != project {
+            return Err(invalid("task folder planning belongs to another project"));
+        }
+        let include_notes_flag = i64::from(planning.profile.include_notes);
+        for (&id, change) in &planning.changes {
+            let document_json = change.as_ref().map(serde_json::to_vec).transpose()?;
+            written += u64::try_from(insert.execute(params![
+                project.as_str(),
+                id.0.to_string(),
+                position,
+                object_id.as_str(),
+                document_json,
+                include_notes_flag,
+            ])?)
+            .unwrap_or(0);
+        }
+    }
+    Ok(written)
+}
+
+/// Backfills durable `work_task_sync_admitted_notes` from canonical
+/// `work_feed_entries` and `objects` during explicit migration import from a
+/// pre-fence export that predates the table. Returns the number of rows written.
+pub(in crate::storage) fn backfill_admitted_notes_on(
+    connection: &Connection,
+) -> Result<u64, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT entry.feed_id, entry.position, entry.object_id, object.canonical_json
+         FROM work_feed_entries entry
+         JOIN objects object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project'
+           AND entry.object_kind = 'task_sync_import_planning'
+         ORDER BY entry.feed_id, entry.position",
+    )?;
+    let mut entries = statement.query([])?;
+    let mut insert = connection.prepare(
+        "INSERT OR IGNORE INTO work_task_sync_admitted_notes
+             (project_id, work_id, note_id, record_id, note_index, note_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut written = 0u64;
+    while let Some(entry) = entries.next()? {
+        let project = entry.get::<_, String>(0)?;
+        let _position = entry.get::<_, i64>(1)?;
+        let object_id = parse_record(entry.get::<_, String>(2)?)?;
+        let bytes = entry.get::<_, Vec<u8>>(3)?;
+        let planning =
+            CanonicalObject::stored(&object_id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+        if planning.project_id.0 != project {
+            return Err(invalid("task folder planning belongs to another project"));
+        }
+        for (&id, change) in &planning.changes {
+            if let Some(document) = change {
+                let work_id = id.0.to_string();
+                for (note_index, note) in document.notes.iter().enumerate() {
+                    let note_index_i64 = i64::try_from(note_index)
+                        .map_err(|_| invalid("shared note index exceeds SQLite range"))?;
+                    let note_json = serde_json::to_vec(note)?;
+                    written += u64::try_from(insert.execute(params![
+                        project.as_str(),
+                        work_id.as_str(),
+                        note.id.as_str(),
+                        object_id.as_str(),
+                        note_index_i64,
+                        note_json,
+                    ])?)
+                    .unwrap_or(0);
+                }
+            }
+        }
+    }
+    Ok(written)
+}
+
 /// Append a caller's already frozen local baseline identity through the same
 /// feed and projection owner. The feed projector validates the exact current
 /// predecessor and recomputes membership; this grants no planning admission.
@@ -443,12 +689,24 @@ pub(in crate::storage::work) fn rebuild(
     let (derived, findings) = derive(connection)?;
     connection.execute("DELETE FROM work_task_sync_baseline", [])?;
     connection.execute("DELETE FROM work_task_sync_baseline_heads", [])?;
+    connection.execute("DELETE FROM work_task_sync_last_noted", [])?;
+    connection.execute("DELETE FROM work_task_sync_withdrawn_notes", [])?;
+    connection.execute("DELETE FROM work_task_sync_note_first_admissions", [])?;
     let mut view = SqlView(connection);
     for ((project, id), row) in &derived.rows {
         view.put_row(project, *id, row)?;
     }
     for (project, head) in &derived.heads {
         view.put_head(project, head)?;
+    }
+    for ((project, id), (record, bytes)) in &derived.last_noted {
+        view.put_last_noted(project, *id, record, bytes)?;
+    }
+    for ((project, id), withdrawn) in &derived.withdrawn_notes {
+        view.apply_withdrawn_notes_delta(project, *id, withdrawn, &BTreeSet::new())?;
+    }
+    for ((project, id, note_id), row) in &derived.note_first_admissions {
+        view.put_first_note_admission(project, *id, note_id, row)?;
     }
     Ok(findings)
 }
@@ -469,6 +727,7 @@ pub(in crate::storage::work) fn verify(
                 "work_task_sync_baseline:unreadable".into(),
                 &error,
             ));
+            verify_durable_planning_tables(connection, checked, invalid)?;
             return Ok(());
         }
     };
@@ -495,7 +754,254 @@ pub(in crate::storage::work) fn verify(
             invalid.push(format!("work_task_sync_baseline_heads:{project}"));
         }
     }
+    let noted_keys = expected
+        .last_noted
+        .keys()
+        .chain(actual.last_noted.keys())
+        .collect::<BTreeSet<_>>();
+    for key in noted_keys {
+        *checked += 1;
+        if expected.last_noted.get(key) != actual.last_noted.get(key) {
+            invalid.push(format!("work_task_sync_last_noted:{}:{}", key.0, key.1.0));
+        }
+    }
+    let withdrawn_keys = expected
+        .withdrawn_notes
+        .keys()
+        .chain(actual.withdrawn_notes.keys())
+        .collect::<BTreeSet<_>>();
+    for key in withdrawn_keys {
+        *checked += 1;
+        let expected_set = expected.withdrawn_notes.get(key);
+        let actual_set = actual.withdrawn_notes.get(key);
+        let empty = BTreeSet::new();
+        if expected_set.unwrap_or(&empty) != actual_set.unwrap_or(&empty) {
+            invalid.push(format!(
+                "work_task_sync_withdrawn_notes:{}:{}",
+                key.0, key.1.0
+            ));
+        }
+    }
+    let first_admission_keys = expected
+        .note_first_admissions
+        .keys()
+        .chain(actual.note_first_admissions.keys())
+        .collect::<BTreeSet<_>>();
+    for key in first_admission_keys {
+        *checked += 1;
+        if expected.note_first_admissions.get(key) != actual.note_first_admissions.get(key) {
+            invalid.push(format!(
+                "work_task_sync_note_first_admissions:{}:{}:{}",
+                key.0, key.1.0, key.2
+            ));
+        }
+    }
+    verify_durable_planning_tables(connection, checked, invalid)?;
     Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DurableAdmittedNoteRecord {
+    record_id: String,
+    note_index: i64,
+    note: Option<crate::task_sync::notes::SharedNote>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DurablePlanningMemberRecord {
+    record_id: String,
+    include_notes: bool,
+    /// `Ok(Some(doc))` for a member document, `Ok(None)` for a tombstone, or
+    /// `Err(())` when stored `document_json` failed to decode.
+    document: Result<Option<TaskDocument>, ()>,
+}
+
+type DurablePlanningMemberMap = BTreeMap<(String, String, i64), DurablePlanningMemberRecord>;
+type DurableAdmittedNoteMap = BTreeMap<(String, String, String), DurableAdmittedNoteRecord>;
+
+/// Independently derives and verifies durable `work_task_sync_planning_members`
+/// and `work_task_sync_admitted_notes` from every canonical planning feed entry
+/// using exact canonical text keys, unaffected by baseline chain `apply()` errors.
+fn verify_durable_planning_tables(
+    connection: &Connection,
+    checked: &mut usize,
+    invalid: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let mut expected_members: DurablePlanningMemberMap = BTreeMap::new();
+    let mut expected_notes: DurableAdmittedNoteMap = BTreeMap::new();
+    let mut statement = connection.prepare(
+        "SELECT entry.feed_id, entry.position, entry.object_id, object.canonical_json
+         FROM work_feed_entries entry
+         JOIN objects object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project'
+           AND entry.object_kind = 'task_sync_import_planning'
+         ORDER BY entry.feed_id, entry.position",
+    )?;
+    let mut entries = statement.query([])?;
+    while let Some(entry) = entries.next()? {
+        let project = entry.get::<_, String>(0)?;
+        let position = entry.get::<_, i64>(1)?;
+        let object_id = entry.get::<_, String>(2)?;
+        let bytes = entry.get::<_, Vec<u8>>(3)?;
+        let decoded = parse_record(object_id.clone()).and_then(|id| {
+            let planning =
+                CanonicalObject::stored(&id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+            Ok((id, planning))
+        });
+        let (id, planning) = match decoded {
+            Ok(pair) => pair,
+            Err(error) => {
+                *checked += 1;
+                invalid.push(crate::storage::decode_failure_label(
+                    format!("work_task_sync_planning_members:undecodable:{project}:{position}"),
+                    &error,
+                ));
+                continue;
+            }
+        };
+        if planning.project_id.0 != project {
+            *checked += 1;
+            invalid.push(format!(
+                "work_task_sync_planning_members:project_mismatch:{project}:{position}:{object_id}"
+            ));
+            continue;
+        }
+        let record_str = id.as_str().to_owned();
+        let include_notes = planning.profile.include_notes;
+        for (&work_id, change) in &planning.changes {
+            let work_str = work_id.0.to_string();
+            expected_members.insert(
+                (project.clone(), work_str.clone(), position),
+                DurablePlanningMemberRecord {
+                    record_id: record_str.clone(),
+                    include_notes,
+                    document: Ok(change.clone()),
+                },
+            );
+            if let Some(document) = change {
+                for (note_index, note) in document.notes.iter().enumerate() {
+                    let key = (
+                        project.clone(),
+                        work_str.clone(),
+                        note.id.as_str().to_owned(),
+                    );
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        expected_notes.entry(key)
+                    {
+                        let note_index_i64 = i64::try_from(note_index)
+                            .map_err(|_| self::invalid("shared note index exceeds SQLite range"))?;
+                        slot.insert(DurableAdmittedNoteRecord {
+                            record_id: record_str.clone(),
+                            note_index: note_index_i64,
+                            note: Some(note.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let actual_members = stored_planning_members(connection)?;
+    let member_keys = expected_members
+        .keys()
+        .chain(actual_members.keys())
+        .collect::<BTreeSet<_>>();
+    for key in member_keys {
+        *checked += 1;
+        if expected_members.get(key) != actual_members.get(key) {
+            invalid.push(format!(
+                "work_task_sync_planning_members:{}:{}:{}",
+                key.0, key.1, key.2
+            ));
+        }
+    }
+
+    let actual_notes = stored_admitted_notes(connection)?;
+    let note_keys = expected_notes
+        .keys()
+        .chain(actual_notes.keys())
+        .collect::<BTreeSet<_>>();
+    for key in note_keys {
+        *checked += 1;
+        if expected_notes.get(key) != actual_notes.get(key) {
+            invalid.push(format!(
+                "work_task_sync_admitted_notes:{}:{}:{}",
+                key.0, key.1, key.2
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stored_planning_members(
+    connection: &Connection,
+) -> Result<DurablePlanningMemberMap, StoreError> {
+    let mut rows_map = BTreeMap::new();
+    let rows = connection
+        .prepare(
+            "SELECT project_id, work_id, position, record_id, document_json, include_notes
+             FROM work_task_sync_planning_members",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project, work_id, position, record_id, document_json, include_notes) in rows {
+        let document = match document_json {
+            Some(bytes) => serde_json::from_slice::<TaskDocument>(&bytes)
+                .map(Some)
+                .map_err(|_| ()),
+            None => Ok(None),
+        };
+        rows_map.insert(
+            (project, work_id, position),
+            DurablePlanningMemberRecord {
+                record_id,
+                include_notes: include_notes != 0,
+                document,
+            },
+        );
+    }
+    Ok(rows_map)
+}
+
+fn stored_admitted_notes(connection: &Connection) -> Result<DurableAdmittedNoteMap, StoreError> {
+    let mut rows_map = DurableAdmittedNoteMap::new();
+    let rows = connection
+        .prepare(
+            "SELECT project_id, work_id, note_id, record_id, note_index, note_json
+             FROM work_task_sync_admitted_notes",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project, work_id, note_id, record_id, note_index, note_json) in rows {
+        let note = serde_json::from_slice::<crate::task_sync::notes::SharedNote>(&note_json).ok();
+        rows_map.insert(
+            (project, work_id, note_id),
+            DurableAdmittedNoteRecord {
+                record_id,
+                note_index,
+                note,
+            },
+        );
+    }
+    Ok(rows_map)
 }
 
 /// The leaf one member contributes to the membership fingerprint: the
@@ -522,6 +1028,12 @@ struct StoredRow {
     leaf: Option<[u8; 32]>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WITHDRAWN_NOTE_WRITES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Where the replay reads and writes: the stored tables on the hot path, or
 /// memory for repair and the doctor.
 trait View {
@@ -529,6 +1041,40 @@ trait View {
     fn row(&mut self, project: &str, id: WorkId) -> Result<Option<StoredRow>, StoreError>;
     fn put_row(&mut self, project: &str, id: WorkId, row: &StoredRow) -> Result<(), StoreError>;
     fn put_head(&mut self, project: &str, head: &BaselineHead) -> Result<(), StoreError>;
+    fn last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+    ) -> Result<Option<(ObjectId, Vec<u8>)>, StoreError>;
+    fn put_last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        record: &ObjectId,
+        bytes: &[u8],
+    ) -> Result<(), StoreError>;
+    fn apply_withdrawn_notes_delta(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        added: &BTreeSet<ObjectId>,
+        restored: &BTreeSet<ObjectId>,
+    ) -> Result<(), StoreError>;
+    fn put_first_note_admission(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        note_id: &ObjectId,
+        row: &FirstNoteAdmissionRow,
+    ) -> Result<(), StoreError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FirstNoteAdmissionRow {
+    record: ObjectId,
+    position: i64,
+    note_index: usize,
+    note_json: Vec<u8>,
 }
 
 /// Applies one record: its predecessor must be the head, a departure must
@@ -608,6 +1154,55 @@ fn apply(
     }
     for (id, row) in &staged {
         view.put_row(project, *id, row)?;
+        if planning.profile.include_notes
+            && let Some(bytes) = &row.document
+            && let Some(Some(document)) = planning.changes.get(id)
+        {
+            let previous_notes = match view.last_noted(project, *id)? {
+                Some((_, old_bytes)) => {
+                    let old_doc: TaskDocument = serde_json::from_slice(&old_bytes)?;
+                    old_doc
+                        .notes
+                        .into_iter()
+                        .map(|note| note.id)
+                        .collect::<BTreeSet<_>>()
+                }
+                None => BTreeSet::new(),
+            };
+            let current_notes = document
+                .notes
+                .iter()
+                .map(|note| note.id.clone())
+                .collect::<BTreeSet<_>>();
+            let newly_withdrawn = previous_notes
+                .difference(&current_notes)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let newly_present = current_notes
+                .difference(&previous_notes)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            view.apply_withdrawn_notes_delta(project, *id, &newly_withdrawn, &newly_present)?;
+            if !newly_present.is_empty() {
+                for (note_index, note) in document.notes.iter().enumerate() {
+                    if newly_present.contains(&note.id) {
+                        let note_json = serde_json::to_vec(note)?;
+                        view.put_first_note_admission(
+                            project,
+                            *id,
+                            &note.id,
+                            &FirstNoteAdmissionRow {
+                                record: record.clone(),
+                                position,
+                                note_index,
+                                note_json,
+                            },
+                        )?;
+                    }
+                }
+            }
+            view.put_last_noted(project, *id, record, bytes)?;
+        }
     }
     view.put_head(
         project,
@@ -716,12 +1311,110 @@ impl View for SqlView<'_> {
         )?;
         Ok(())
     }
+
+    fn last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+    ) -> Result<Option<(ObjectId, Vec<u8>)>, StoreError> {
+        self.0
+            .query_row(
+                "SELECT record_id, document FROM work_task_sync_last_noted
+                 WHERE project_id = ?1 AND work_id = ?2",
+                params![project, id.0.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+            .map(|(record, bytes)| Ok((parse_record(record)?, bytes)))
+            .transpose()
+    }
+
+    fn put_last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        record: &ObjectId,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.0.execute(
+            "INSERT INTO work_task_sync_last_noted (project_id, work_id, record_id, document)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(project_id, work_id) DO UPDATE SET
+                 record_id = excluded.record_id,
+                 document = excluded.document",
+            params![project, id.0.to_string(), record.as_str(), bytes],
+        )?;
+        Ok(())
+    }
+
+    fn apply_withdrawn_notes_delta(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        added: &BTreeSet<ObjectId>,
+        restored: &BTreeSet<ObjectId>,
+    ) -> Result<(), StoreError> {
+        let work_id = id.0.to_string();
+        if !added.is_empty() {
+            let mut insert = self.0.prepare_cached(
+                "INSERT OR IGNORE INTO work_task_sync_withdrawn_notes (project_id, work_id, note_id)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for note_id in added {
+                #[cfg(test)]
+                WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+                insert.execute(params![project, work_id, note_id.as_str()])?;
+            }
+        }
+        if !restored.is_empty() {
+            let mut delete = self.0.prepare_cached(
+                "DELETE FROM work_task_sync_withdrawn_notes
+                 WHERE project_id = ?1 AND work_id = ?2 AND note_id = ?3",
+            )?;
+            for note_id in restored {
+                #[cfg(test)]
+                WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+                delete.execute(params![project, work_id, note_id.as_str()])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_first_note_admission(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        note_id: &ObjectId,
+        row: &FirstNoteAdmissionRow,
+    ) -> Result<(), StoreError> {
+        let note_index = i64::try_from(row.note_index)
+            .map_err(|_| invalid("shared note index exceeds SQLite range"))?;
+        self.0
+            .prepare_cached(
+                "INSERT OR IGNORE INTO work_task_sync_note_first_admissions
+                     (project_id, work_id, note_id, record_id, position, note_index, note_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
+                project,
+                id.0.to_string(),
+                note_id.as_str(),
+                row.record.as_str(),
+                row.position,
+                note_index,
+                row.note_json,
+            ])?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct MemoryView {
     rows: BTreeMap<(String, WorkId), StoredRow>,
     heads: BTreeMap<String, BaselineHead>,
+    last_noted: BTreeMap<(String, WorkId), (ObjectId, Vec<u8>)>,
+    withdrawn_notes: BTreeMap<(String, WorkId), BTreeSet<ObjectId>>,
+    note_first_admissions: BTreeMap<(String, WorkId, ObjectId), FirstNoteAdmissionRow>,
 }
 
 impl View for MemoryView {
@@ -740,6 +1433,70 @@ impl View for MemoryView {
 
     fn put_head(&mut self, project: &str, head: &BaselineHead) -> Result<(), StoreError> {
         self.heads.insert(project.to_owned(), head.clone());
+        Ok(())
+    }
+
+    fn last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+    ) -> Result<Option<(ObjectId, Vec<u8>)>, StoreError> {
+        Ok(self.last_noted.get(&(project.to_owned(), id)).cloned())
+    }
+
+    fn put_last_noted(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        record: &ObjectId,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.last_noted
+            .insert((project.to_owned(), id), (record.clone(), bytes.to_vec()));
+        Ok(())
+    }
+
+    fn apply_withdrawn_notes_delta(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        added: &BTreeSet<ObjectId>,
+        restored: &BTreeSet<ObjectId>,
+    ) -> Result<(), StoreError> {
+        let key = (project.to_owned(), id);
+        if !added.is_empty() {
+            let entry = self.withdrawn_notes.entry(key.clone()).or_default();
+            for note_id in added {
+                #[cfg(test)]
+                WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+                entry.insert(note_id.clone());
+            }
+        }
+        if !restored.is_empty()
+            && let Some(entry) = self.withdrawn_notes.get_mut(&key)
+        {
+            for note_id in restored {
+                #[cfg(test)]
+                WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+                entry.remove(note_id);
+            }
+            if entry.is_empty() {
+                self.withdrawn_notes.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn put_first_note_admission(
+        &mut self,
+        project: &str,
+        id: WorkId,
+        note_id: &ObjectId,
+        row: &FirstNoteAdmissionRow,
+    ) -> Result<(), StoreError> {
+        self.note_first_admissions
+            .entry((project.to_owned(), id, note_id.clone()))
+            .or_insert_with(|| row.clone());
         Ok(())
     }
 }
@@ -825,6 +1582,69 @@ fn stored(connection: &Connection) -> Result<MemoryView, StoreError> {
         if let Some(head) = SqlView(connection).head(&project)? {
             view.heads.insert(project, head);
         }
+    }
+    let noted_rows = connection
+        .prepare("SELECT project_id, work_id, record_id, document FROM work_task_sync_last_noted")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project, work_id, record, bytes) in noted_rows {
+        view.last_noted.insert(
+            (project, parse_work_id(&work_id)?),
+            (parse_record(record)?, bytes),
+        );
+    }
+    let withdrawn_rows = connection
+        .prepare("SELECT project_id, work_id, note_id FROM work_task_sync_withdrawn_notes")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project, work_id, note_id) in withdrawn_rows {
+        view.withdrawn_notes
+            .entry((project, parse_work_id(&work_id)?))
+            .or_default()
+            .insert(parse_record(note_id)?);
+    }
+    let first_rows = connection
+        .prepare(
+            "SELECT project_id, work_id, note_id, record_id, position, note_index, note_json
+             FROM work_task_sync_note_first_admissions",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project, work_id, note_id, record, position, note_index, note_json) in first_rows {
+        let note_index = usize::try_from(note_index)
+            .map_err(|_| invalid("shared note first-admission index is negative"))?;
+        view.note_first_admissions.insert(
+            (project, parse_work_id(&work_id)?, parse_record(note_id)?),
+            FirstNoteAdmissionRow {
+                record: parse_record(record)?,
+                position,
+                note_index,
+                note_json,
+            },
+        );
     }
     Ok(view)
 }

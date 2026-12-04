@@ -60,12 +60,34 @@ fn validate_omitted_row(
         let value = values
             .remove(column)
             .ok_or_else(|| refused(format!("a row of table {table} lacks column {column}")))?;
-        decode(value).map_err(|error| match error {
+        let decoded = decode(value).map_err(|error| match error {
             MigrationError::Refused(reason) => refused(format!(
                 "column {column} of a row of table {table}: {reason}"
             )),
             other => other,
         })?;
+        if table == "work_schema_metadata" {
+            match column.as_str() {
+                "singleton" if decoded != SqlValue::Integer(1) => {
+                    return Err(refused(
+                        "format marker work_schema_metadata.singleton does not match the current format",
+                    ));
+                }
+                "schema_version"
+                    if decoded != SqlValue::Integer(crate::schema::WORK_SCHEMA_VERSION) =>
+                {
+                    return Err(refused(
+                        "format marker work_schema_metadata.schema_version does not match the current format",
+                    ));
+                }
+                "task_sync_durable_format" if decoded != SqlValue::Integer(1) => {
+                    return Err(refused(
+                        "format marker work_schema_metadata.task_sync_durable_format does not match the current format",
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
     if let Some(extra) = values.keys().next() {
         return Err(refused(format!(
@@ -183,6 +205,11 @@ pub struct ImportReport {
     /// Session rows carrying any part of a pending delivery, each read before
     /// publication the way the next retry reads it.
     pub checked_pending_deliveries: u64,
+    /// Durable table rows materialized by one-time pre-fence format conversion
+    /// (tables absent from the source export header, backfilled from canonical
+    /// `work_feed_entries` and `objects` before doctor verification).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backfilled_tables: BTreeMap<String, u64>,
 }
 
 fn quoted(identifier: &str) -> String {
@@ -871,6 +898,7 @@ pub fn import_json(file: &Path, out: &Path) -> Result<ImportReport, MigrationErr
         );
         tables.push(table.clone());
     }
+    let backfill_durable_planning = classify_task_sync_durable_format(&header.tables)?;
 
     for &(name, table, column) in IMPORT_FOREIGN_KEY_INDEXES {
         transaction.execute_batch(&format!(
@@ -964,6 +992,13 @@ pub fn import_json(file: &Path, out: &Path) -> Result<ImportReport, MigrationErr
             )));
         }
     }
+    if let Some((_, count)) = omitted.get("work_schema_metadata")
+        && *count != 1
+    {
+        return Err(refused(format!(
+            "format marker table work_schema_metadata must contain exactly 1 row, found {count}"
+        )));
+    }
     if !former_planning.is_empty() {
         let count = former_planning.values().sum::<u64>();
         let projects = serde_json::to_string(&former_planning)?;
@@ -975,6 +1010,15 @@ pub fn import_json(file: &Path, out: &Path) -> Result<ImportReport, MigrationErr
         transaction.execute_batch(&format!("DROP INDEX {}", quoted(name)))?;
     }
     restore_sequences(&transaction, &header.sequences, &inserted)?;
+    let mut backfilled_tables = BTreeMap::new();
+    if backfill_durable_planning {
+        let planning_count = super::work::task_sync::backfill_planning_members_on(&transaction)?;
+        backfilled_tables.insert("work_task_sync_planning_members".into(), planning_count);
+        let notes_count = super::work::task_sync::backfill_admitted_notes_on(&transaction)?;
+        backfilled_tables.insert("work_task_sync_admitted_notes".into(), notes_count);
+        let bounds_count = super::work::backfill_completion_episode_bounds_on(&transaction)?;
+        backfilled_tables.insert("work_completion_episode_bounds".into(), bounds_count);
+    }
     transaction.commit()?;
     let damage: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if damage != "ok" {
@@ -1004,7 +1048,105 @@ pub fn import_json(file: &Path, out: &Path) -> Result<ImportReport, MigrationErr
         checked_control_records: report.checked_control_records,
         checked_work_records: report.checked_work_records,
         checked_pending_deliveries: pending,
+        backfilled_tables,
     })
+}
+
+/// Classifies whether an export header matches the exact pre-fence legacy
+/// durable layout (backfill the three new durable task-sync/episode tables) or
+/// the current layout (all three durable tables present alongside
+/// `work_schema_metadata.task_sync_durable_format`). Refuses any mixed or
+/// partial header shape fail-closed.
+fn classify_task_sync_durable_format(tables: &[TableRows]) -> Result<bool, MigrationError> {
+    let work_meta = tables
+        .iter()
+        .find(|table| table.name == "work_schema_metadata");
+    let has_planning_members = tables
+        .iter()
+        .any(|table| table.name == "work_task_sync_planning_members");
+    let has_admitted_notes = tables
+        .iter()
+        .any(|table| table.name == "work_task_sync_admitted_notes");
+    let has_episode_bounds = tables
+        .iter()
+        .any(|table| table.name == "work_completion_episode_bounds");
+    let Some(meta) = work_meta else {
+        if has_planning_members || has_admitted_notes || has_episode_bounds {
+            let mut unexpected = Vec::new();
+            if has_planning_members {
+                unexpected.push("work_task_sync_planning_members");
+            }
+            if has_admitted_notes {
+                unexpected.push("work_task_sync_admitted_notes");
+            }
+            if has_episode_bounds {
+                unexpected.push("work_completion_episode_bounds");
+            }
+            return Err(refused(format!(
+                "export declares durable table(s) ({}) without work_schema_metadata",
+                unexpected.join(", ")
+            )));
+        }
+        if tables.iter().any(|table| table.name == "work_feed_entries") {
+            return Err(refused(
+                "export carries work_feed_entries without work_schema_metadata",
+            ));
+        }
+        return Ok(false);
+    };
+    let mut cols: Vec<&str> = meta.columns.iter().map(String::as_str).collect();
+    cols.sort_unstable();
+    let is_current = match cols.as_slice() {
+        ["schema_version", "singleton", "task_sync_durable_format"] => true,
+        ["schema_version", "singleton"] => false,
+        _ => {
+            return Err(refused(format!(
+                "format marker table work_schema_metadata has unsupported column set: {}",
+                cols.join(", ")
+            )));
+        }
+    };
+    match (
+        is_current,
+        has_planning_members,
+        has_admitted_notes,
+        has_episode_bounds,
+    ) {
+        (true, true, true, true) => Ok(false),
+        (false, false, false, false) => Ok(true),
+        (true, _, _, _) => {
+            let mut missing = Vec::new();
+            if !has_planning_members {
+                missing.push("work_task_sync_planning_members");
+            }
+            if !has_admitted_notes {
+                missing.push("work_task_sync_admitted_notes");
+            }
+            if !has_episode_bounds {
+                missing.push("work_completion_episode_bounds");
+            }
+            Err(refused(format!(
+                "current-format export (work_schema_metadata.task_sync_durable_format) omits required durable table(s): {}",
+                missing.join(", ")
+            )))
+        }
+        (false, _, _, _) => {
+            let mut unexpected = Vec::new();
+            if has_planning_members {
+                unexpected.push("work_task_sync_planning_members");
+            }
+            if has_admitted_notes {
+                unexpected.push("work_task_sync_admitted_notes");
+            }
+            if has_episode_bounds {
+                unexpected.push("work_completion_episode_bounds");
+            }
+            Err(refused(format!(
+                "export declares durable table(s) ({}) without current-format marker work_schema_metadata.task_sync_durable_format",
+                unexpected.join(", ")
+            )))
+        }
+    }
 }
 
 /// Admits a file table into the same table of the new store.

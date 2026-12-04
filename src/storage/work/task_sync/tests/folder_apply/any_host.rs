@@ -522,7 +522,7 @@ fn a_held_task_does_not_consume_its_change_or_block_an_independent_edit() {
             task.title = "Held incoming title".into();
         }),
         fixture.completed,
-        |task| task.title = "Refused terminal edit".into(),
+        |task| task.acceptance.push("Refused terminal criterion".into()),
     );
     let incoming = edited(&incoming, fixture.second, |task| {
         task.title = "Independent edit".into();

@@ -1,9 +1,249 @@
 //! Every row here is derived from immutable local admissions and originals.
 
+use rusqlite::OptionalExtension as _;
+
 use super::{
     ADMISSION_KIND, Admission, Connection, MANIFEST_KIND, Manifest, ObjectId, PersistenceError,
     Result, StoreError, invalid, params, records, store_error, stored_id, witnesses,
 };
+
+/// Collects the canonical set of imported foreign object IDs directly from
+/// immutable `task_sync_evidence_admission` objects, without consulting the
+/// rebuildable `work_task_sync_evidence_imported` projection.
+pub(in crate::storage) fn canonical_imported_object_ids_on(
+    connection: &Connection,
+) -> std::result::Result<std::collections::HashSet<ObjectId>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT object_id, canonical_json FROM objects WHERE object_kind = ?1 ORDER BY object_id",
+    )?;
+    let mut imported = std::collections::HashSet::new();
+    for row in statement.query_map([ADMISSION_KIND], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (raw_id, bytes) = row?;
+        let id = ObjectId::from_stored(raw_id.clone())
+            .ok_or_else(|| StoreError::InvalidStoredKey(raw_id))?;
+        let admission: Admission = crate::CanonicalObject::stored(&id, bytes)?.decode()?;
+        imported.extend(admission.imported_objects);
+    }
+    Ok(imported)
+}
+
+/// Maximum total `imported_objects` entries retained across all cached
+/// `task_sync_evidence_admission` receipts in either an `OriginScope` or a
+/// per-call fallback cache, and maximum pending object IDs buffered per
+/// batched custody flush. Matches `MAX_PACK_RECORDS` so any single valid
+/// admitted pack fits in cache while bounding peak receipt-membership memory
+/// across many wide admissions.
+pub(in crate::storage) const EVIDENCE_ADMISSION_CACHE_MEMBER_CAP: usize =
+    crate::task_sync::evidence::limits::MAX_PACK_RECORDS;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::storage) static EVIDENCE_ADMISSION_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(in crate::storage) static EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(in crate::storage) static EVIDENCE_ADMISSION_CACHE_EVICTIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// FIFO cache of decoded `task_sync_evidence_admission` imported-object sets
+/// bounded by `EVIDENCE_ADMISSION_CACHE_MEMBER_CAP` retained membership entries.
+#[derive(Default)]
+pub(in crate::storage) struct BoundedAdmissionCache {
+    entries: std::collections::HashMap<String, std::rc::Rc<std::collections::HashSet<ObjectId>>>,
+    order: std::collections::VecDeque<String>,
+    retained_members: usize,
+}
+
+impl BoundedAdmissionCache {
+    pub(in crate::storage) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.retained_members = 0;
+    }
+
+    pub(in crate::storage) fn get(
+        &self,
+        admission_id: &str,
+    ) -> Option<std::rc::Rc<std::collections::HashSet<ObjectId>>> {
+        self.entries.get(admission_id).cloned()
+    }
+
+    pub(in crate::storage) fn insert(
+        &mut self,
+        admission_id: String,
+        members: std::rc::Rc<std::collections::HashSet<ObjectId>>,
+    ) {
+        let weight = members.len().max(1);
+        if weight > EVIDENCE_ADMISSION_CACHE_MEMBER_CAP || self.entries.contains_key(&admission_id)
+        {
+            return;
+        }
+        while self.retained_members.saturating_add(weight) > EVIDENCE_ADMISSION_CACHE_MEMBER_CAP {
+            let Some(evict_id) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_id) {
+                self.retained_members = self.retained_members.saturating_sub(old.len().max(1));
+                #[cfg(test)]
+                EVIDENCE_ADMISSION_CACHE_EVICTIONS
+                    .with(|count| count.set(count.get().saturating_add(1)));
+            }
+        }
+        self.entries.insert(admission_id.clone(), members);
+        self.order.push_back(admission_id);
+        self.retained_members = self.retained_members.saturating_add(weight);
+        #[cfg(test)]
+        EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
+            .with(|peak| peak.set(peak.get().max(self.retained_members)));
+    }
+}
+
+/// Checks one `(object_id, admission_id)` against the active `OriginScope` or
+/// fallback cache without decoding from SQLite. Returns `Ok(true)` if the
+/// receipt was cached and contained `object_id`, `Ok(false)` on cache miss, or
+/// `Err` if the cached receipt did not contain `object_id`.
+pub(in crate::storage) fn verify_imported_custody_if_cached(
+    connection: &Connection,
+    object_id: &ObjectId,
+    admission_id: &str,
+    cache: &BoundedAdmissionCache,
+) -> std::result::Result<bool, StoreError> {
+    let cached =
+        match super::super::origin::evidence_admission_lookup_in_scope(connection, admission_id) {
+            super::super::origin::ScopedAdmissionLookup::Hit(members) => Some(members),
+            super::super::origin::ScopedAdmissionLookup::Miss => None,
+            super::super::origin::ScopedAdmissionLookup::NoScope => cache.get(admission_id),
+        };
+    let Some(members) = cached else {
+        return Ok(false);
+    };
+    if members.contains(object_id) {
+        Ok(true)
+    } else {
+        Err(StoreError::InvalidWorkProjection(
+            "imported-evidence custody projection disagrees with canonical admission receipt"
+                .into(),
+        ))
+    }
+}
+
+/// Decodes one canonical `task_sync_evidence_admission` receipt once, verifies
+/// that every requested `object_id` is listed in `imported_objects`, and
+/// returns a cacheable `Rc<HashSet<ObjectId>>` only when its member count fits
+/// within `EVIDENCE_ADMISSION_CACHE_MEMBER_CAP`. Above-cap receipts are
+/// checked in a single linear pass over `imported_objects` against the bounded
+/// requested batch without retaining the receipt set.
+fn verify_batch_and_optionally_cache_admission(
+    connection: &Connection,
+    admission_id: &str,
+    object_ids: &[ObjectId],
+) -> std::result::Result<Option<std::rc::Rc<std::collections::HashSet<ObjectId>>>, StoreError> {
+    #[cfg(test)]
+    EVIDENCE_ADMISSION_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+    let parsed_admission_id = ObjectId::from_stored(admission_id.to_owned())
+        .ok_or_else(|| StoreError::InvalidStoredKey(admission_id.to_owned()))?;
+    let Some(bytes): Option<Vec<u8>> = connection
+        .prepare_cached(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1 AND object_kind = ?2",
+        )?
+        .query_row(params![admission_id, ADMISSION_KIND], |row| row.get(0))
+        .optional()?
+    else {
+        return Err(StoreError::InvalidWorkProjection(
+            "imported-evidence custody projection disagrees with canonical admission receipt"
+                .into(),
+        ));
+    };
+    let admission: Admission =
+        crate::CanonicalObject::stored(&parsed_admission_id, bytes)?.decode()?;
+    if admission.imported_objects.len() > EVIDENCE_ADMISSION_CACHE_MEMBER_CAP {
+        let mut remaining: std::collections::HashSet<&ObjectId> = object_ids.iter().collect();
+        for member in &admission.imported_objects {
+            remaining.remove(member);
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        return if remaining.is_empty() {
+            Ok(None)
+        } else {
+            Err(StoreError::InvalidWorkProjection(
+                "imported-evidence custody projection disagrees with canonical admission receipt"
+                    .into(),
+            ))
+        };
+    }
+    let members: std::collections::HashSet<ObjectId> =
+        admission.imported_objects.into_iter().collect();
+    if object_ids.iter().all(|id| members.contains(id)) {
+        Ok(Some(std::rc::Rc::new(members)))
+    } else {
+        Err(StoreError::InvalidWorkProjection(
+            "imported-evidence custody projection disagrees with canonical admission receipt"
+                .into(),
+        ))
+    }
+}
+
+/// Verifies a batch of objects referencing the same immutable canonical
+/// `task_sync_evidence_admission` receipt in a single decode, reusing the
+/// bounded snapshot-scoped `OriginScope` cache (or bounded per-call fallback
+/// cache outside an `OriginScope`) when the receipt fits within
+/// `EVIDENCE_ADMISSION_CACHE_MEMBER_CAP`.
+pub(in crate::storage) fn verify_imported_custody_admission_batch(
+    connection: &Connection,
+    admission_id: &str,
+    object_ids: &[ObjectId],
+    cache: &mut BoundedAdmissionCache,
+) -> std::result::Result<(), StoreError> {
+    if object_ids.is_empty() {
+        return Ok(());
+    }
+    match super::super::origin::evidence_admission_lookup_in_scope(connection, admission_id) {
+        super::super::origin::ScopedAdmissionLookup::Hit(members) => {
+            return if object_ids.iter().all(|id| members.contains(id)) {
+                Ok(())
+            } else {
+                Err(StoreError::InvalidWorkProjection(
+                    "imported-evidence custody projection disagrees with canonical admission receipt"
+                        .into(),
+                ))
+            };
+        }
+        super::super::origin::ScopedAdmissionLookup::Miss => {
+            if let Some(cacheable) =
+                verify_batch_and_optionally_cache_admission(connection, admission_id, object_ids)?
+            {
+                super::super::origin::evidence_admission_store_in_scope(
+                    connection,
+                    admission_id.to_owned(),
+                    cacheable,
+                );
+            }
+            return Ok(());
+        }
+        super::super::origin::ScopedAdmissionLookup::NoScope => {}
+    }
+    if let Some(members) = cache.get(admission_id) {
+        return if object_ids.iter().all(|id| members.contains(id)) {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidWorkProjection(
+                "imported-evidence custody projection disagrees with canonical admission receipt"
+                    .into(),
+            ))
+        };
+    }
+    if let Some(cacheable) =
+        verify_batch_and_optionally_cache_admission(connection, admission_id, object_ids)?
+    {
+        cache.insert(admission_id.to_owned(), cacheable);
+    }
+    Ok(())
+}
 
 pub(in crate::storage) fn create_schema(
     connection: &Connection,
@@ -29,8 +269,12 @@ pub(in crate::storage) fn create_schema(
              ON work_task_sync_evidence_members(object_id,origin_id);
          CREATE TABLE IF NOT EXISTS work_task_sync_evidence_imported (
              object_id TEXT PRIMARY KEY REFERENCES objects(object_id),
-             admission_id TEXT NOT NULL REFERENCES objects(object_id)
+             admission_id TEXT NOT NULL REFERENCES objects(object_id),
+             lifecycle_work_id TEXT
          ) STRICT;
+         CREATE INDEX IF NOT EXISTS work_task_sync_evidence_imported_lifecycle
+             ON work_task_sync_evidence_imported(lifecycle_work_id, admission_id, object_id)
+             WHERE lifecycle_work_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS work_task_sync_evidence_origins (
              origin_id TEXT PRIMARY KEY REFERENCES objects(object_id),
              project_id TEXT NOT NULL,
@@ -78,7 +322,22 @@ pub(super) fn append_on(
             ));
         }
         connection.execute(
-            "INSERT INTO work_task_sync_evidence_imported(object_id,admission_id) VALUES (?1,?2)",
+            "INSERT INTO work_task_sync_evidence_imported(object_id, admission_id, lifecycle_work_id)
+             VALUES (
+                 ?1,
+                 ?2,
+                 (
+                     SELECT CASE
+                         WHEN object_kind = 'work_event'
+                          AND json_extract(canonical_json, '$.transition.kind')
+                              IN ('completed', 'completion_reported', 'reopened')
+                         THEN json_extract(canonical_json, '$.work_id')
+                         ELSE NULL
+                     END
+                     FROM objects
+                     WHERE object_id = ?1
+                 )
+             )",
             params![original.as_str(), id.as_str()],
         )?;
     }
@@ -315,12 +574,27 @@ fn verify_on(
             if !seen.insert(original) || !pack_member_ids.contains(original) {
                 return Err(invalid("invalid imported original partition"));
             }
-            let owner: String = connection.query_row(
-                "SELECT admission_id FROM work_task_sync_evidence_imported WHERE object_id=?1",
+            let (owner, actual_lifecycle_work_id, expected_lifecycle_work_id): (
+                String,
+                Option<String>,
+                Option<String>,
+            ) = connection.query_row(
+                "SELECT imported.admission_id,
+                        imported.lifecycle_work_id,
+                        CASE
+                            WHEN obj.object_kind = 'work_event'
+                             AND json_extract(obj.canonical_json, '$.transition.kind')
+                                 IN ('completed', 'completion_reported', 'reopened')
+                            THEN json_extract(obj.canonical_json, '$.work_id')
+                            ELSE NULL
+                        END
+                 FROM work_task_sync_evidence_imported AS imported
+                 JOIN objects AS obj ON obj.object_id = imported.object_id
+                 WHERE imported.object_id = ?1",
                 [original.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            if owner != id.as_str() {
+            if owner != id.as_str() || actual_lifecycle_work_id != expected_lifecycle_work_id {
                 return Err(invalid("imported original partition differs"));
             }
             let native_set = match &native_imported {

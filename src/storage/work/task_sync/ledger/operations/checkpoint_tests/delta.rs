@@ -92,6 +92,20 @@ impl Fixture {
         repository: impl FnOnce(&std::path::Path, &crate::task_sync::TaskTree, &mut Binding),
         managed: bool,
     ) -> Self {
+        Self::with_store_changes_selection(tree, changes, setup, repository, managed, None)
+    }
+
+    fn with_store_changes_selection(
+        tree: &crate::task_sync::TaskTree,
+        changes: impl FnOnce(
+            &mut SqliteStore,
+            &crate::task_sync::TaskTree,
+        ) -> BTreeMap<crate::WorkId, Option<crate::task_sync::TaskDocument>>,
+        setup: impl FnOnce(&mut SqliteStore, crate::WorkId),
+        repository: impl FnOnce(&std::path::Path, &crate::task_sync::TaskTree, &mut Binding),
+        managed: bool,
+        source_only: Option<crate::WorkId>,
+    ) -> Self {
         let (home, mut store, mut binding, enrollment) =
             super::super::origin_tests::unenrolled_fixture();
         binding.profile.include_notes = tree.project.notes_included;
@@ -159,7 +173,7 @@ impl Fixture {
             panic!("incoming seed expected")
         };
         let changes = changes(&mut store, tree);
-        let selected = *changes.keys().next().unwrap();
+        let selected = *changes.keys().find(|id| Some(**id) != source_only).unwrap();
         setup(&mut store, selected);
         let mut inventory_root = snapshot.membership.inventory_root;
         for (id, next) in &changes {
@@ -174,12 +188,29 @@ impl Fixture {
             inventory_root,
             profile: binding.profile.clone(),
         };
+        let head =
+            crate::storage::work::task_sync::baseline::head(&store.connection, &binding.project)
+                .unwrap()
+                .unwrap();
+        let mut local_root = InventoryRoot::parse(&head.inventory_root).unwrap();
+        for (id, next) in changes.iter().filter(|(id, _)| Some(**id) != source_only) {
+            if let Some(old) = tree.tasks.iter().find(|task| task.id == *id) {
+                local_root = local_root.excluding(old).unwrap();
+            }
+            if let Some(next) = next {
+                local_root = local_root.including(next).unwrap();
+            }
+        }
+        let local_output = OutputMembership {
+            inventory_root: local_root,
+            profile: binding.profile.clone(),
+        };
         let operation = uuid::Uuid::new_v4();
         let payload = DeltaCandidatePayload {
             format: DELTA_PAYLOAD_FORMAT.into(),
             project_id: binding.project.clone(),
             operation,
-            output: output.clone(),
+            output: local_output.clone(),
             documents: changes.clone(),
         };
         let fingerprint = CanonicalObject::freeze(&operation).unwrap().key().clone();
@@ -190,10 +221,6 @@ impl Fixture {
             retention_ref: format!("refs/engram/task-sync/exchange/{operation}/commit"),
             raw_bytes_fingerprint: fingerprint.clone(),
         };
-        let head =
-            crate::storage::work::task_sync::baseline::head(&store.connection, &binding.project)
-                .unwrap()
-                .unwrap();
         let cut = producing_origin::cut_on(&store.connection, &binding.project).unwrap();
         let intent = DeltaIntent {
             operation,
@@ -240,8 +267,12 @@ impl Fixture {
                     operation,
                 ),
                 content_fingerprint: CanonicalObject::freeze(&payload).unwrap().key().clone(),
-                output,
-                changed: changes.keys().copied().collect(),
+                output: local_output,
+                changed: changes
+                    .keys()
+                    .filter(|id| Some(**id) != source_only)
+                    .copied()
+                    .collect(),
             },
         };
         payload.validate(&id, &binding, &intent).unwrap();

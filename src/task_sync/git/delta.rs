@@ -493,9 +493,8 @@ pub(super) fn read_documents(
         byte_limit,
         super::QueryStderrPolicy::ErrorOnly,
         &|refusal| match refusal {
-            BatchRefusal::Output | BatchRefusal::Total => TaskSyncRefusal::DestinationTreeLimit
-                .invalid("task documents exceed byte bound")
-                .into(),
+            BatchRefusal::Output | BatchRefusal::Total => anyhow::Error::new(super::QueryFailure::OutputLimit)
+                .context(TaskSyncRefusal::DestinationTreeLimit.invalid("task documents exceed byte bound")),
             BatchRefusal::Missing(path) => TaskSyncRefusal::GitQueryFailed
                 .invalid(format!(
                     "local Git cat-file document {path} read failed: its object is not in the local repository"
@@ -960,12 +959,19 @@ fn query_error(args: &[&str], error: &anyhow::Error, document: Option<&str>) -> 
         TaskSyncRefusal::GitQueryFailed
     };
     let target = document.map_or(String::new(), |path| format!(" document {path}"));
-    refusal
-        .invalid(format!(
-            "local Git {}{target} read failed: {error}",
-            args[0]
-        ))
-        .into()
+    let detail = refusal.invalid(format!(
+        "local Git {}{target} read failed: {error}",
+        args[0]
+    ));
+    match error.downcast_ref::<super::QueryFailure>() {
+        Some(super::QueryFailure::OutputLimit) if !args.starts_with(&["cat-file", "blob"]) => {
+            anyhow::Error::new(super::QueryFailure::OutputLimit).context(detail)
+        }
+        Some(super::QueryFailure::Deadline) => {
+            anyhow::Error::new(super::QueryFailure::Deadline).context(detail)
+        }
+        _ => detail.into(),
+    }
 }
 
 fn missing_commit(selection: &str) -> StoreError {

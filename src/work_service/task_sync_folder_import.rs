@@ -22,8 +22,8 @@ use super::{
 use crate::{
     WorkId,
     storage::{
-        FolderDeltaApply, FolderDisk, FolderExportConfirmation, FolderHead, FolderSource,
-        TaskSyncImportResult,
+        FolderDeltaApply, FolderDisk, FolderExportConfirmation, FolderHead, FolderHeadReason,
+        FolderSource, TaskSyncImportResult,
     },
     task_sync::{
         TaskSyncRefusal,
@@ -189,7 +189,6 @@ impl LocalWorkService {
         }
         directory::require_no_capability_staging(data)?;
         let automatic = basis.is_none();
-        let recovery = self.prepare_folder_import(data, basis, rebuild, dry_run, now)?;
         let envelope = data.checkout.join(".engram").join("project.json");
         let incoming_basis = directory::read_folder_basis(&envelope)
             .with_context(|| format!("reading {}", envelope.display()))?;
@@ -198,9 +197,21 @@ impl LocalWorkService {
                 .invalid("memory-capable profile requires explicit --include-memories")
                 .into());
         }
-        let confirmation = recovery.confirmation.as_ref().filter(|proof| {
-            proof.head.profile.include_notes == incoming_basis.profile.include_notes
-        });
+        let import_scope = if memories.is_some() {
+            super::task_sync_folder_export::FolderImportScope::TasksAndMemories
+        } else {
+            super::task_sync_folder_export::FolderImportScope::TasksOnly
+        };
+        let recovery = self.prepare_folder_import(
+            data,
+            basis,
+            incoming_basis.profile.include_notes,
+            import_scope,
+            rebuild,
+            dry_run,
+            now,
+        )?;
+        let confirmation = recovery.confirmation.as_ref();
         let no_memories: (
             BTreeMap<String, KeyHistory>,
             BTreeMap<String, ImportOptions>,
@@ -362,6 +373,27 @@ impl LocalWorkService {
         // The bytes the folder's task files hold, as read, not as re-encoded.
         let task_bytes =
             super::task_sync_folder_export::stored_task_bytes(&data.checkout.join(".engram"))?;
+        let confirmed_comparison = if let (Some(proof), DestinationBasis::Recorded(recorded)) =
+            (confirmation, basis)
+            && let Some(incremental) = &recorded.incremental
+            && proof.head.inventory_root == incremental.inventory_root
+            && proof.head.task_count == incremental.task_count
+            && proof.head.cut == incremental.cut
+        {
+            super::task_sync_folder_export::optional_git_witness(
+                crate::task_sync::git::read_task_snapshot_bounded(
+                    &data.checkout,
+                    &self.project_id,
+                    &proof.commit,
+                    GIT_DEADLINE,
+                )
+                .map(|snapshot| Some(snapshot.tree)),
+            )?
+        } else {
+            None
+        };
+        let first_export =
+            confirmation.is_some_and(|proof| proof.head.reason == FolderHeadReason::Bootstrap);
         let (outcome, head) = self.import_task_sync_folder_with_head(
             &folder,
             basis,
@@ -371,6 +403,11 @@ impl LocalWorkService {
             now,
             Some(CompleteHead {
                 previous: recorded.as_ref().map(|(id, _)| id),
+                confirmation,
+                uncertain_notes: &recovery.uncertain_notes,
+                comparison: confirmed_comparison
+                    .as_ref()
+                    .or(recovery.retained_comparison.as_ref()),
                 commit: committed.clone(),
                 inventory_root: root,
                 task_count,
@@ -382,7 +419,8 @@ impl LocalWorkService {
             || data.check_head(),
         )?;
         report_retirements(memories, &outcome.memories, dry_run);
-        if !recovery.requires_committed_basis
+        let needs_imported_head = recovery.requires_committed_basis || confirmation.is_some();
+        if !needs_imported_head
             || head
                 .and_then(|head| head.import_basis())
                 .is_some_and(|basis| committed.as_deref() == Some(basis.commit.as_str()))
@@ -390,11 +428,11 @@ impl LocalWorkService {
             recovery.finish(data)?;
         }
         Ok(FolderImportReceipt {
-            // `complete` is an explicit basis chosen over a head the
-            // incremental route could have continued from.
+            // Proving the initial export in this import supplies comparison
+            // data, but this is still the host's first enrolment.
             route: if rebuild {
                 "rebuild"
-            } else if rewritten || import_basis.is_some() {
+            } else if !first_export && (rewritten || import_basis.is_some()) {
                 "complete"
             } else {
                 "enrol"
@@ -509,11 +547,23 @@ impl LocalWorkService {
             .into_iter()
             .map(|(id, change)| (id, change.after))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let (discarded, mut written) = match &head.disk {
+        let (discarded, mut written, uncertain_notes) = match &head.disk {
             FolderDisk::Written { from, files } => {
-                discarded_writes(&data.checkout, &from.commit, &incoming, files, &resolutions)?
+                let store = self.read_store_at(now)?;
+                discarded_writes(
+                    &data.checkout,
+                    &from.commit,
+                    &incoming,
+                    files,
+                    &resolutions,
+                    &NotePublicationCheck {
+                        store: &store,
+                        project: &self.project_id,
+                        include_notes: head.profile.include_notes,
+                    },
+                )?
             }
-            _ => (BTreeSet::new(), WrittenDocuments::new()),
+            _ => (BTreeSet::new(), WrittenDocuments::new(), BTreeMap::new()),
         };
         let mut shared = std::collections::BTreeMap::new();
         // A task whose last write no commit holds was written onto `from`,
@@ -692,6 +742,7 @@ impl LocalWorkService {
                 confirmation,
                 &resolutions,
                 comparisons,
+                &uncertain_notes,
                 || data.check_head(),
             )?;
         Ok(FolderImportReceipt {
@@ -762,6 +813,19 @@ impl LocalWorkService {
 /// The documents this host's exports wrote that a commit published, each
 /// with the document written, `None` for a removal.
 type WrittenDocuments = BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>;
+type UncertainNotes = BTreeMap<WorkId, BTreeSet<crate::ObjectId>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISCARDED_WRITE_HISTORICAL_PARSES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+struct NotePublicationCheck<'a> {
+    store: &'a crate::SqliteStore,
+    project: &'a crate::ProjectId,
+    include_notes: bool,
+}
 
 /// The tasks whose files the last export wrote onto `from` that no commit
 /// from there to `incoming` holds, nor `from` itself: discarded before a
@@ -777,12 +841,14 @@ fn discarded_writes(
     incoming: &str,
     files: &std::collections::BTreeMap<WorkId, Option<String>>,
     resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
-) -> Result<(BTreeSet<WorkId>, WrittenDocuments)> {
+    check: &NotePublicationCheck<'_>,
+) -> Result<(BTreeSet<WorkId>, WrittenDocuments, UncertainNotes)> {
     let query = |args: &[&str], missing: bool| {
         crate::task_sync::git::query(repository, args, missing, None, GIT_DEADLINE)
     };
     let mut discarded = BTreeSet::new();
     let mut written_documents = WrittenDocuments::new();
+    let mut uncertain_notes = BTreeMap::new();
     for (&id, written) in files {
         // The selected result does not publish the old write retroactively.
         // Validate its comparison at the parent; the final selected bytes
@@ -804,6 +870,9 @@ fn discarded_writes(
             false,
         )?)?;
         let mut published = false;
+        let mut seen_blobs = BTreeSet::new();
+        let mut local_unadmitted: Option<BTreeSet<crate::ObjectId>> = None;
+        let mut matched_unadmitted = BTreeSet::new();
         for commit in std::iter::once(from).chain(commits.lines().filter(|line| !line.is_empty())) {
             let blob = String::from_utf8(query(
                 &[
@@ -814,7 +883,11 @@ fn discarded_writes(
                 ],
                 true,
             )?)?;
-            let bytes = match blob.trim() {
+            let blob_oid = blob.trim();
+            if !blob_oid.is_empty() && !seen_blobs.insert(blob_oid.to_owned()) {
+                continue;
+            }
+            let bytes = match blob_oid {
                 "" => None,
                 blob => Some(query(&["cat-file", "blob", blob], false)?),
             };
@@ -839,10 +912,60 @@ fn discarded_writes(
                 written_documents.insert(id, document);
                 break;
             }
+            if check.include_notes
+                && let Some(bytes) = bytes.as_deref()
+            {
+                let local = match &local_unadmitted {
+                    Some(set) => set,
+                    None => local_unadmitted.insert(
+                        check
+                            .store
+                            .task_sync_local_unadmitted_native_notes(check.project, id)?,
+                    ),
+                };
+                if !local.is_empty() && matched_unadmitted.len() < local.len() {
+                    #[cfg(test)]
+                    DISCARDED_WRITE_HISTORICAL_PARSES
+                        .with(|count| count.set(count.get().saturating_add(1)));
+                    // A malformed historical file cannot have been admitted as a
+                    // task document. The selected tip is validated separately.
+                    if let Ok(document) =
+                        crate::task_sync::parse::<crate::task_sync::TaskDocument>(bytes)
+                        && document.id == id
+                    {
+                        for note in document.notes {
+                            if local.contains(&note.id) {
+                                matched_unadmitted.insert(note.id);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !published {
+            if !matched_unadmitted.is_empty() {
+                let current = crate::task_sync::git::read_tasks_at(
+                    repository,
+                    check.project,
+                    incoming,
+                    [id],
+                    GIT_DEADLINE,
+                )?;
+                let current = current.get(&id).and_then(Option::as_ref);
+                let current_note_ids: std::collections::HashSet<&crate::ObjectId> = current
+                    .map_or_default(|task| task.notes.iter().map(|present| &present.id).collect());
+                for note in matched_unadmitted {
+                    if !current_note_ids.contains(&note) {
+                        return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!("unconfirmed local note {} appeared in Git for task {}; restore it to the task file and import it before removing it in a later commit", note.as_str(), id.0)).into());
+                    }
+                    uncertain_notes
+                        .entry(id)
+                        .or_insert_with(BTreeSet::new)
+                        .insert(note);
+                }
+            }
             discarded.insert(id);
         }
     }
-    Ok((discarded, written_documents))
+    Ok((discarded, written_documents, uncertain_notes))
 }

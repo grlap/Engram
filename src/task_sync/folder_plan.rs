@@ -443,6 +443,16 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
         incoming.lifecycle,
         crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
     ) && held.lifecycle == crate::WorkLifecycle::Open;
+    let completion_text_changed = held.lifecycle == crate::WorkLifecycle::Completed
+        && incoming.lifecycle == crate::WorkLifecycle::Completed
+        && completion
+            .as_ref()
+            .zip(incoming.completion.as_ref())
+            .is_some_and(|(before, after)| {
+                before.completed_at == after.completed_at
+                    && before.actor == after.actor
+                    && before.summary != after.summary
+            });
     let unsupported = changed_fields![
         external_ref => ExternalRef,
         evaluation_mode => EvaluationMode,
@@ -458,6 +468,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
     .into_iter()
     .filter_map(|(field, changed)| {
         (changed
+            && !(completion_text_changed && field == TaskField::Completion)
             && !(reported_completion
                 && matches!(field, TaskField::Lifecycle | TaskField::Completion))
             && !(reported_disposal
@@ -480,7 +491,8 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
         assigned_to: (*assigned_to != incoming.assigned_to).then(|| incoming.assigned_to.clone()),
     };
     let relations = compare_relations(held, incoming);
-    let shared = *notes != incoming.notes || *activity != incoming.activity;
+    let shared =
+        *notes != incoming.notes || *activity != incoming.activity || completion_text_changed;
     if unsupported.is_empty()
         && scalar.is_empty()
         && relations.is_empty()

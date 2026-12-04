@@ -158,7 +158,7 @@ fn assess_standing(
     let mut executor = None;
     let mut holders = Vec::new();
     let mut superseded = false;
-    let evaluation_position:i64=history.connection.query_row("SELECT position FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4",params![history.project.0,history.request.origin.as_str(),serde_json::to_string(&feed)?,evaluation.as_str()],|row|row.get(0))?;
+    let evaluation_position:i64=history.connection.query_row("SELECT position FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 AND withheld_reason IS NULL",params![history.project.0,history.request.origin.as_str(),serde_json::to_string(&feed)?,evaluation.as_str()],|row|row.get(0))?;
     let mut invalid_event = false;
     let mut budget = crate::task_sync::evidence::limits::StagingBudget::default();
     if !history.walk_current(feed, |position, id, kind| {

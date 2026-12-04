@@ -167,6 +167,10 @@ fn member(position: i64, fact: &RecordEnvelope) -> FeedMember {
         position,
         object_id: fact.object_id().clone(),
         object_kind: fact.kind().as_str().into(),
+        withheld_reason: None,
+        withheld_work_id: None,
+        withheld_parent_id: None,
+        withheld_child_requirement: None,
     }
 }
 
@@ -523,6 +527,352 @@ fn governing_witness_is_bound_to_the_original_evaluation_and_complete_snapshot()
     assert_eq!(
         crate::storage::test_database_shape_snapshot(&store.connection).unwrap(),
         before
+    );
+    healthy(&store);
+}
+
+#[test]
+fn witness_projection_verify_counts_matches_large_segment_linearly() {
+    use crate::task_sync::evidence::witnesses::{FeedMember, OriginFeed, OriginFeedSegment};
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let (id, origin) = origin(None);
+    let entry_count = 40usize;
+    let mut records = vec![enrollment(&id, &origin)];
+    let mut entries = Vec::with_capacity(entry_count);
+    for pos in 1..=entry_count {
+        let ev = evidence(&id, &format!("linear-seg-entry-{pos}"));
+        entries.push(FeedMember {
+            position: i64::try_from(pos).unwrap(),
+            object_kind: ev.kind().as_str().into(),
+            object_id: ev.object_id().clone(),
+            withheld_reason: None,
+            withheld_work_id: None,
+            withheld_parent_id: None,
+            withheld_child_requirement: None,
+        });
+        records.push(ev);
+    }
+    let segment = OriginFeedSegment {
+        source: OriginFeed {
+            origin: id.clone(),
+            project_id: project(),
+            feed: crate::FeedId::Project(project()),
+        },
+        from_exclusive: 0,
+        through: i64::try_from(entry_count).unwrap(),
+        predecessor: None,
+        anchor: None,
+        entries,
+    };
+    records.push(envelope(
+        &id,
+        &ObjectId::mint(),
+        RecordKind::OriginFeedSegment,
+        &segment,
+    ));
+    retain(&mut store, &pack(&id, records));
+
+    super::witnesses::WITNESS_SEGMENT_ENTRY_VISITS.with(|c| c.set(0));
+    healthy(&store);
+    let visits = super::witnesses::WITNESS_SEGMENT_ENTRY_VISITS.with(std::cell::Cell::get);
+    let linear_bound = entry_count * 3;
+    assert!(
+        visits <= linear_bound,
+        "witness verify_counts visited {visits} entries for a {entry_count}-entry segment (bound={linear_bound})"
+    );
+
+    // Verify SQLite streams directly from `work_task_sync_feed_segment_position`
+    // without building a full-table temporary sort B-tree, using the EXACT
+    // production query constant executed by `verify_counts`.
+    let explain_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::witnesses::VERIFY_COUNTS_PROJECTED_MEMBERS_SQL
+    );
+    let plan: Vec<String> = store
+        .connection
+        .prepare(&explain_sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("work_task_sync_feed_segment_position")),
+        "verify_counts must use work_task_sync_feed_segment_position: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+        "verify_counts must not build a temporary sort B-tree: {plan:?}"
+    );
+    let mut prod_stmt = store
+        .connection
+        .prepare(super::witnesses::VERIFY_COUNTS_PROJECTED_MEMBERS_SQL)
+        .unwrap();
+    let streamed_rows = prod_stmt
+        .query_map([], |row| row.get::<_, i64>(4))
+        .unwrap()
+        .count();
+    assert_eq!(streamed_rows, entry_count);
+    assert_eq!(
+        prod_stmt.get_status(rusqlite::StatementStatus::Sort),
+        0,
+        "production verify_counts query must perform zero SQLite sort steps"
+    );
+
+    // Copying a valid projected feed-member row under a different `feed` key
+    // while keeping `segment_id` and member columns must fail verification.
+    let other_feed = serde_json::to_string(&crate::FeedId::RootWork(crate::WorkId::new())).unwrap();
+    let inserted = store
+        .connection
+        .execute(
+            "INSERT INTO work_task_sync_evidence_feed_members
+                (project_id, origin_id, feed, position, object_kind, object_id, segment_id,
+                 work_id, run_id, withheld_reason, withheld_parent_id, withheld_child_requirement)
+             SELECT project_id, origin_id, ?1, position, object_kind, object_id, segment_id,
+                    work_id, run_id, withheld_reason, withheld_parent_id, withheld_child_requirement
+             FROM work_task_sync_evidence_feed_members
+             LIMIT 1",
+            [other_feed],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
+    assert!(
+        !store.verify_all().unwrap().is_healthy(),
+        "verify_counts must reject a projected feed-member row whose source tuple differs from its segment"
+    );
+}
+
+#[test]
+fn witness_verify_counts_streams_large_withheld_projection_without_sort() {
+    use crate::task_sync::evidence::witnesses::{
+        FeedMember, FeedMemberWithheldReason, OriginFeed, OriginFeedSegment,
+    };
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let (id, origin) = origin(None);
+    let withheld_count = 40usize;
+    let work_id = crate::WorkId::new();
+    let mut entries_project = Vec::with_capacity(withheld_count);
+    let mut entries_root = Vec::with_capacity(withheld_count);
+    for pos in 1..=withheld_count {
+        let absent_id = ObjectId::mint();
+        let member = FeedMember {
+            position: i64::try_from(pos).unwrap(),
+            object_kind: RecordKind::WorkEvent.as_str().into(),
+            object_id: absent_id,
+            withheld_reason: Some(FeedMemberWithheldReason::SupersededCompletionText),
+            withheld_work_id: Some(work_id),
+            withheld_parent_id: None,
+            withheld_child_requirement: Some(crate::ChildRequirement::Required),
+        };
+        entries_project.push(member.clone());
+        entries_root.push(member);
+    }
+    let seg_project = OriginFeedSegment {
+        source: OriginFeed {
+            origin: id.clone(),
+            project_id: project(),
+            feed: crate::FeedId::Project(project()),
+        },
+        from_exclusive: 0,
+        through: i64::try_from(withheld_count).unwrap(),
+        predecessor: None,
+        anchor: None,
+        entries: entries_project,
+    };
+    let seg_root = OriginFeedSegment {
+        source: OriginFeed {
+            origin: id.clone(),
+            project_id: project(),
+            feed: crate::FeedId::RootWork(work_id),
+        },
+        from_exclusive: 0,
+        through: i64::try_from(withheld_count).unwrap(),
+        predecessor: None,
+        anchor: None,
+        entries: entries_root,
+    };
+    retain(
+        &mut store,
+        &pack(
+            &id,
+            vec![
+                enrollment(&id, &origin),
+                envelope(
+                    &id,
+                    &ObjectId::mint(),
+                    RecordKind::OriginFeedSegment,
+                    &seg_project,
+                ),
+                envelope(
+                    &id,
+                    &ObjectId::mint(),
+                    RecordKind::OriginFeedSegment,
+                    &seg_root,
+                ),
+            ],
+        ),
+    );
+
+    healthy(&store);
+
+    // Confirm the exact production withheld-tuple streaming query uses the
+    // partial index `work_task_sync_feed_withheld_object` with zero SQLite sort steps.
+    let explain_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::witnesses::VERIFY_COUNTS_WITHHELD_TUPLES_SQL
+    );
+    let plan: Vec<String> = store
+        .connection
+        .prepare(&explain_sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("work_task_sync_feed_withheld_object")),
+        "withheld tuple verification must use work_task_sync_feed_withheld_object: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+        "withheld tuple verification must not build a temp sort B-tree: {plan:?}"
+    );
+    let mut withheld_stmt = store
+        .connection
+        .prepare(super::witnesses::VERIFY_COUNTS_WITHHELD_TUPLES_SQL)
+        .unwrap();
+    let streamed = withheld_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .count();
+    assert_eq!(streamed, withheld_count * 2);
+    assert_eq!(
+        withheld_stmt.get_status(rusqlite::StatementStatus::Sort),
+        0,
+        "withheld tuple verification must perform zero SQLite sort steps"
+    );
+
+    // Mutate one of the duplicate withheld rows' work_id across feeds -> must fail verify_all().
+    let other_work = crate::WorkId::new();
+    let mutated = store
+        .connection
+        .execute(
+            "UPDATE work_task_sync_evidence_feed_members
+             SET work_id = ?1
+             WHERE feed = ?2 AND position = 1",
+            rusqlite::params![
+                other_work.0.to_string(),
+                serde_json::to_string(&crate::FeedId::RootWork(work_id)).unwrap(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(mutated, 1);
+    assert!(
+        !store.verify_all().unwrap().is_healthy(),
+        "streamed withheld consistency check must reject conflicting withheld tuples for the same object_id"
+    );
+}
+
+#[test]
+fn withheld_assertion_from_one_origin_does_not_block_valid_record_from_another_origin() {
+    use crate::task_sync::evidence::witnesses::{
+        FeedMember, FeedMemberWithheldReason, OriginFeed, OriginFeedSegment,
+    };
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let (withheld_origin_id, withheld_origin) = origin(None);
+    let (canonical_origin_id, canonical_origin) = origin(None);
+
+    // Mint a real WorkEvent on a separate scratch store so the second origin has a genuine
+    // canonical record with its exact content-addressed object_id.
+    let mut scratch = SqliteStore::open_in_memory().unwrap();
+    let item = scratch
+        .create_work(
+            &crate::storage::work::test_support::root_request(
+                &project().0,
+                "Canonical origin event",
+                1,
+            ),
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let (event_id_raw, event_bytes): (String, Vec<u8>) = scratch
+        .connection
+        .query_row(
+            "SELECT object_id, canonical_json FROM objects WHERE object_kind = 'work_event' LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let event_id = ObjectId::from_stored(event_id_raw).unwrap();
+
+    // First origin admits a withheld feed member naming `event_id` with an unrelated
+    // work_id (without possessing or admitting the canonical bytes).
+    let unrelated_work_id = crate::WorkId::new();
+    assert_ne!(unrelated_work_id, item.work_id);
+    let seg_withheld = OriginFeedSegment {
+        source: OriginFeed {
+            origin: withheld_origin_id.clone(),
+            project_id: project(),
+            feed: crate::FeedId::Project(project()),
+        },
+        from_exclusive: 0,
+        through: 1,
+        predecessor: None,
+        anchor: None,
+        entries: vec![FeedMember {
+            position: 1,
+            object_kind: "work_event".into(),
+            object_id: event_id.clone(),
+            withheld_reason: Some(FeedMemberWithheldReason::SupersededCompletionText),
+            withheld_work_id: Some(unrelated_work_id),
+            withheld_parent_id: None,
+            withheld_child_requirement: Some(crate::ChildRequirement::Required),
+        }],
+    };
+    retain(
+        &mut store,
+        &pack(
+            &withheld_origin_id,
+            vec![
+                enrollment(&withheld_origin_id, &withheld_origin),
+                envelope(
+                    &withheld_origin_id,
+                    &ObjectId::mint(),
+                    RecordKind::OriginFeedSegment,
+                    &seg_withheld,
+                ),
+            ],
+        ),
+    );
+    healthy(&store);
+
+    // Second origin legitimately admits the real canonical record `event_id`.
+    // The first origin's unverified withheld assertion must NOT block it or break doctor.
+    let event_env = RecordEnvelope::from_canonical(
+        canonical_origin_id.clone(),
+        event_id,
+        RecordKind::WorkEvent.as_str(),
+        event_bytes,
+    )
+    .unwrap();
+    retain(
+        &mut store,
+        &pack(
+            &canonical_origin_id,
+            vec![
+                enrollment(&canonical_origin_id, &canonical_origin),
+                event_env,
+            ],
+        ),
     );
     healthy(&store);
 }

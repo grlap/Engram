@@ -114,6 +114,140 @@ fn a_store_round_trips_row_for_row_and_is_healthy() {
 }
 
 #[test]
+fn pre_fence_store_refuses_open_until_migrated_to_current_format() {
+    let directory = crate::test_support::temp_home().expect("directory");
+    let legacy = directory.path().join("legacy.db");
+    populated(&legacy);
+    // Admit a real task_sync_import_planning record carrying a shared note so
+    // pre-fence migration exercises backfilling BOTH durable tables and
+    // reporting their exact counts in ImportReport.backfilled_tables.
+    {
+        let project = ProjectId("project-json-transfer".into());
+        let profile = crate::task_sync::progress::ExportProfile {
+            include_notes: true,
+            origin_machine: Some("legacy-host".into()),
+        };
+        let mut store = SqliteStore::open_unresolved(&legacy).expect("open store");
+        let base = store
+            .export_task_sync_folder(&project, &profile)
+            .expect("export base");
+        let mut edited = base.tree.clone();
+        edited.tasks[0].title = "Pre-fence migrated title".into();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-17T10:05:00Z")
+            .expect("time")
+            .with_timezone(&Utc);
+        edited.tasks[0]
+            .notes
+            .push(crate::task_sync::notes::SharedNote {
+                id: crate::ObjectId::mint(),
+                kind: crate::task_sync::notes::SharedNoteKind::Generic,
+                body: "Pre-fence admitted shared note".into(),
+                author: crate::task_sync::SharedActor::from_actor(&actor("migrator")),
+                recorded_at: now,
+                origin_machine: "peer-host".into(),
+            });
+        edited.tasks[0].notes.sort_by(|a, b| a.id.cmp(&b.id));
+        store
+            .apply_task_sync_folder(
+                crate::storage::TaskSyncFolderApply {
+                    project: &project,
+                    actor: &actor("migrator"),
+                    tree: &edited,
+                    export_basis: &base.export_basis,
+                    profile: &profile,
+                    complete: true,
+                    now,
+                },
+                "pre-fence-planning",
+            )
+            .expect("apply planning");
+    }
+    let expected_objects = rows(&legacy)["objects"].clone();
+    let expected_planning_members = rows(&legacy)["work_task_sync_planning_members"].clone();
+    let expected_admitted_notes = rows(&legacy)["work_task_sync_admitted_notes"].clone();
+    let expected_episode_bounds = rows(&legacy)["work_completion_episode_bounds"].clone();
+    assert!(
+        !expected_planning_members.is_empty(),
+        "fixture must populate work_task_sync_planning_members before simulating pre-fence DDL"
+    );
+    assert!(
+        !expected_admitted_notes.is_empty(),
+        "fixture must populate work_task_sync_admitted_notes before simulating pre-fence DDL"
+    );
+    // Rewrite work_schema_metadata to the pre-fence durable DDL (no task_sync_durable_format column)
+    // and drop work_task_sync_planning_members, work_task_sync_admitted_notes, and
+    // work_completion_episode_bounds as absent in pre-fence stores.
+    {
+        let connection = Connection::open(&legacy).expect("open legacy");
+        connection
+            .execute_batch(
+                "DROP TABLE work_completion_episode_bounds;
+                 DROP TABLE work_task_sync_admitted_notes;
+                 DROP TABLE work_task_sync_planning_members;
+                 DROP TABLE work_schema_metadata;
+                 CREATE TABLE work_schema_metadata (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                     schema_version INTEGER NOT NULL CHECK(schema_version > 0)
+                 ) STRICT;
+                 INSERT INTO work_schema_metadata (singleton, schema_version) VALUES (1, 1);",
+            )
+            .expect("rewrite legacy metadata");
+    }
+
+    let Err(err) = SqliteStore::open_unresolved(&legacy) else {
+        panic!("pre-fence store must refuse open");
+    };
+    assert!(
+        matches!(err, crate::StoreError::DifferentBuildSchema),
+        "pre-fence store must refuse with DifferentBuildSchema, got: {err:?}"
+    );
+
+    let file = directory.path().join("legacy-export.jsonl");
+    export_json(&legacy, &file).expect("export pre-fence store");
+    let migrated = directory.path().join("migrated.db");
+    let report = import_json(&file, &migrated).expect("import into current schema");
+    assert_eq!(
+        report
+            .backfilled_tables
+            .get("work_task_sync_planning_members")
+            .copied(),
+        Some(u64::try_from(expected_planning_members.len()).unwrap())
+    );
+    assert_eq!(
+        report
+            .backfilled_tables
+            .get("work_task_sync_admitted_notes")
+            .copied(),
+        Some(u64::try_from(expected_admitted_notes.len()).unwrap())
+    );
+    assert_eq!(
+        report
+            .backfilled_tables
+            .get("work_completion_episode_bounds")
+            .copied(),
+        Some(u64::try_from(expected_episode_bounds.len()).unwrap())
+    );
+
+    let store = SqliteStore::open_unresolved(&migrated).expect("migrated store opens");
+    let health = store.verify_all().expect("doctor");
+    assert!(health.is_healthy(), "{health:?}");
+    let migrated_rows = rows(&migrated);
+    assert_eq!(migrated_rows["objects"], expected_objects);
+    assert_eq!(
+        migrated_rows["work_task_sync_planning_members"],
+        expected_planning_members
+    );
+    assert_eq!(
+        migrated_rows["work_task_sync_admitted_notes"],
+        expected_admitted_notes
+    );
+    assert_eq!(
+        migrated_rows["work_completion_episode_bounds"],
+        expected_episode_bounds
+    );
+}
+
+#[test]
 fn every_line_of_the_file_is_plain_json_with_nested_records() {
     let directory = crate::test_support::temp_home().expect("directory");
     let source = directory.path().join("source.db");
@@ -438,4 +572,323 @@ fn an_export_reads_the_source_wal_and_reports_it() {
         )
         .expect("the row that was only in the log");
     assert_eq!(revision, 7);
+}
+
+#[test]
+fn pre_fence_migration_backfill_excludes_retained_foreign_completions_and_restored_records() {
+    use crate::task_sync::{
+        evidence::{EvidencePack, RecordEnvelope, RecordKind},
+        origin::Enrollment,
+    };
+
+    let directory = crate::test_support::temp_home().expect("directory");
+    let legacy = directory.path().join("legacy-foreign.db");
+    let project = ProjectId("project-legacy-foreign".into());
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-17T10:05:00Z")
+        .expect("time")
+        .with_timezone(&Utc);
+
+    let create_and_complete = |store: &mut SqliteStore, title: &str, key_prefix: &str| {
+        let item = store
+            .create_work(
+                &CreateWorkRequest {
+                    acceptance_bindings: Vec::new(),
+                    evaluation_mode: None,
+                    project_id: project.clone(),
+                    parent_id: None,
+                    child_requirement: crate::domain::ChildRequirement::Required,
+                    title: title.into(),
+                    outcome: "Done".into(),
+                    acceptance: vec!["Done".into()],
+                    kind: crate::domain::WorkItemKind::Task,
+                    priority: 1,
+                    labels: Vec::new(),
+                    assigned_to: None,
+                    deferred_until: None,
+                    external_ref: None,
+                    notes: Vec::new(),
+                    origin: crate::domain::WorkOrigin::Local,
+                    source_snapshot_id: None,
+                    actor: actor("author"),
+                    idempotency_key: format!("{key_prefix}-create"),
+                    created_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("create work");
+        let held = store
+            .claim_work(
+                &crate::ClaimWorkRequest {
+                    work_id: item.work_id,
+                    expected_work_revision: item.revision,
+                    expected_run_id: Some(item.active_run_id.expect("active run")),
+                    holder: crate::SessionId(key_prefix.into()),
+                    ttl_seconds: 300,
+                    recovery_reason: Some("test claim".into()),
+                    actor: actor(key_prefix),
+                    idempotency_key: format!("{key_prefix}-claim"),
+                    claimed_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("claim work");
+        let ev = store
+            .record_work_evidence(
+                &crate::RecordWorkEvidenceRequest {
+                    work_id: item.work_id,
+                    run_id: held.run_id,
+                    expected_work_revision: item.revision,
+                    holder: crate::SessionId(key_prefix.into()),
+                    claim_id: held.claim_id,
+                    claim_fence: held.fence,
+                    summary: "verified".into(),
+                    refs: vec!["cargo:test".into()],
+                    actor: actor(key_prefix),
+                    idempotency_key: format!("{key_prefix}-ev"),
+                    recorded_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("record evidence");
+        store
+            .checkpoint_work(
+                &crate::CheckpointWorkRequest {
+                    work_id: item.work_id,
+                    run_id: held.run_id,
+                    expected_work_revision: item.revision,
+                    holder: crate::SessionId(key_prefix.into()),
+                    claim_id: held.claim_id,
+                    claim_fence: held.fence,
+                    summary: "ready to complete".into(),
+                    evidence: Some(vec![ev.clone()]),
+                    actor: actor(key_prefix),
+                    idempotency_key: format!("{key_prefix}-cp"),
+                    checkpointed_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("checkpoint work");
+        store
+            .complete_work(
+                &crate::CompleteWorkRequest {
+                    work_id: item.work_id,
+                    run_id: held.run_id,
+                    holder: crate::SessionId(key_prefix.into()),
+                    expected_work_revision: item.revision,
+                    claim_id: held.claim_id,
+                    claim_fence: held.fence,
+                    evidence: vec![ev.clone()],
+                    acceptance: item
+                        .acceptance
+                        .iter()
+                        .map(|criterion| crate::AcceptanceResult {
+                            criterion: criterion.clone(),
+                            satisfied: true,
+                            evidence: vec![ev.clone()],
+                            assurance: AssuranceLevel::Asserted,
+                            note: "verified".into(),
+                        })
+                        .collect(),
+                    drain: crate::domain::CompletionDrainAttestation {
+                        reconciled_action_outcomes: Vec::new(),
+                        released_resource_leases: Vec::new(),
+                    },
+                    source_fingerprint: None,
+                    source_id: None,
+                    landing: None,
+                    actor: actor(key_prefix),
+                    idempotency_key: format!("{key_prefix}-done"),
+                    completed_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("complete work");
+        item
+    };
+
+    let local_work_id;
+    let foreign_only_work_id;
+    {
+        let mut store = SqliteStore::open_unresolved(&legacy).expect("open store");
+        let local_item = create_and_complete(&mut store, "Local completed task", "local");
+        local_work_id = local_item.work_id;
+
+        // Build canonical foreign evidence records from a peer store:
+        // 1. A retained foreign Completed work_event for the SAME local_work_id.
+        // 2. A retained foreign Completed work_event + RestoredRecord for a
+        //    foreign_only_work_id that does NOT exist in local work_items.
+        let mut peer_store = SqliteStore::open_in_memory().expect("peer store");
+        let peer_foreign =
+            create_and_complete(&mut peer_store, "Foreign-only completed task", "peer");
+        foreign_only_work_id = peer_foreign.work_id;
+
+        let raw_peer_completed_bytes: Vec<u8> = peer_store
+            .connection
+            .query_row(
+                "SELECT canonical_json FROM objects
+                 WHERE object_kind = 'work_event'
+                   AND json_extract(canonical_json, '$.transition.kind') = 'completed'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("peer completed event");
+        let base_completed: crate::WorkEvent =
+            serde_json::from_slice(&raw_peer_completed_bytes).expect("decode peer event");
+
+        let mut same_work_foreign = base_completed.clone();
+        same_work_foreign.work_id = local_work_id;
+        same_work_foreign.root_id = local_work_id;
+        same_work_foreign.work.work_id = local_work_id;
+        same_work_foreign.work.root_id = local_work_id;
+        same_work_foreign.revision = 9;
+        same_work_foreign.work.revision = 9;
+        let same_work_foreign_obj =
+            crate::CanonicalObject::mint(&same_work_foreign).expect("mint same-work foreign");
+
+        let absent_work_foreign_obj =
+            crate::CanonicalObject::mint(&base_completed).expect("mint absent-work foreign");
+
+        // Produce a genuine canonical RestoredRecord for foreign_only_work_id
+        // via snapshot save/load into a scratch store.
+        let snap = peer_store
+            .save_work_graph_snapshot(
+                &project,
+                &actor("peer-saver"),
+                None,
+                crate::WorkGraphSnapshotDestinationKind::Stdout,
+                now,
+                &DevelopmentNoopRedactor,
+            )
+            .expect("save peer snapshot");
+        let mut peer_restored_store = SqliteStore::open_in_memory().expect("peer restored store");
+        peer_restored_store
+            .load_work_graph_snapshot(
+                &project,
+                &actor("peer-loader"),
+                &serde_json::to_vec(&snap.document).expect("encode snap"),
+                false,
+                now,
+                &DevelopmentNoopRedactor,
+            )
+            .expect("load peer snapshot");
+        let (foreign_restored_raw_id, foreign_restored_bytes): (String, Vec<u8>) =
+            peer_restored_store
+                .connection
+                .query_row(
+                    "SELECT object_id, canonical_json FROM objects
+                     WHERE object_kind = 'work_restored_record' LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("peer restored record");
+        let foreign_restored_id =
+            crate::ObjectId::from_stored(foreign_restored_raw_id).expect("restored id");
+
+        let origin_id = crate::ObjectId::mint();
+        let enrollment = Enrollment {
+            project_id: project.clone(),
+            predecessor_origin_id: None,
+            enrollment_operation_id: uuid::Uuid::new_v4(),
+            actor: actor("peer"),
+            enrolled_at: now,
+        };
+        let env = |id: &crate::ObjectId, kind: RecordKind, bytes: Vec<u8>| {
+            RecordEnvelope::from_canonical(origin_id.clone(), id.clone(), kind.as_str(), bytes)
+                .expect("envelope")
+        };
+        let pack = EvidencePack::prepare(
+            crate::ObjectId::mint(),
+            project.clone(),
+            origin_id.clone(),
+            vec![
+                env(
+                    &origin_id,
+                    RecordKind::ProducingOrigin,
+                    serde_json_canonicalizer::to_vec(&enrollment).expect("encode enrollment"),
+                ),
+                env(
+                    same_work_foreign_obj.key(),
+                    RecordKind::WorkEvent,
+                    same_work_foreign_obj.bytes().to_vec(),
+                ),
+                env(
+                    absent_work_foreign_obj.key(),
+                    RecordKind::WorkEvent,
+                    absent_work_foreign_obj.bytes().to_vec(),
+                ),
+                env(
+                    &foreign_restored_id,
+                    RecordKind::WorkRestoredRecord,
+                    foreign_restored_bytes,
+                ),
+            ],
+        )
+        .expect("prepare pack");
+        store
+            .retain_evidence_pack(&project, &pack, &crate::ObjectId::mint())
+            .expect("retain foreign pack");
+        assert!(
+            store
+                .verify_all()
+                .expect("healthy before legacy sim")
+                .is_healthy()
+        );
+    }
+
+    let expected_episode_bounds = rows(&legacy)["work_completion_episode_bounds"].clone();
+    assert_eq!(expected_episode_bounds.len(), 1);
+    {
+        let connection = Connection::open(&legacy).expect("open legacy");
+        connection
+            .execute_batch(
+                "DROP TABLE work_completion_episode_bounds;
+                 DROP TABLE work_task_sync_admitted_notes;
+                 DROP TABLE work_task_sync_planning_members;
+                 DROP TABLE work_schema_metadata;
+                 CREATE TABLE work_schema_metadata (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                     schema_version INTEGER NOT NULL CHECK(schema_version > 0)
+                 ) STRICT;
+                 INSERT INTO work_schema_metadata (singleton, schema_version) VALUES (1, 1);",
+            )
+            .expect("simulate pre-fence legacy DDL");
+    }
+
+    let file = directory.path().join("legacy-foreign-export.jsonl");
+    export_json(&legacy, &file).expect("export legacy store");
+    let migrated = directory.path().join("migrated-foreign.db");
+    let report = import_json(&file, &migrated)
+        .expect("pre-fence import with foreign retained completions must succeed");
+    assert_eq!(
+        report
+            .backfilled_tables
+            .get("work_completion_episode_bounds")
+            .copied(),
+        Some(1),
+        "only the local task must receive a durable bounds row"
+    );
+
+    let store = SqliteStore::open_unresolved(&migrated).expect("open migrated store");
+    let health = store.verify_all().expect("doctor on migrated store");
+    assert!(health.is_healthy(), "{health:?}");
+    let migrated_bounds = rows(&migrated)["work_completion_episode_bounds"].clone();
+    assert_eq!(migrated_bounds, expected_episode_bounds);
+    let local_native_count: i64 = store
+        .connection
+        .query_row(
+            "SELECT native_completed FROM work_completion_episode_bounds WHERE work_id = ?1",
+            [local_work_id.0.to_string()],
+            |row| row.get(0),
+        )
+        .expect("local bounds row");
+    assert_eq!(local_native_count, 1);
+    let foreign_present: bool = store
+        .connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_completion_episode_bounds WHERE work_id = ?1)",
+            [foreign_only_work_id.0.to_string()],
+            |row| row.get(0),
+        )
+        .expect("check foreign absent");
+    assert!(!foreign_present);
 }

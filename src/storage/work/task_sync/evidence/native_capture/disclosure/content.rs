@@ -36,11 +36,13 @@ impl Disclosure<'_> {
         Disclosure::author(&actor.actor_id)?;
         Disclosure::author(&actor.actor_kind)?;
         Disclosure::text(&actor.reason)?;
-        for value in [&actor.source_tool, &actor.source_skill]
-            .into_iter()
-            .flatten()
+        if let Some(tool) = &actor.source_tool
+            && tool != crate::storage::work::task_sync::IMPORT_TOOL
         {
-            Disclosure::text(value)?;
+            Disclosure::text(tool)?;
+        }
+        if let Some(skill) = &actor.source_skill {
+            Disclosure::text(skill)?;
         }
         for link in &actor.provenance_chain {
             // Exact producer-owned markers carry attribution metadata, not paths.
@@ -55,6 +57,12 @@ impl Disclosure<'_> {
                 Disclosure::text(&link.source)?;
             }
             if let Some(reference) = &link.reference {
+                if link.source == crate::storage::work::task_sync::ORIGIN_KIND
+                    && link.relation == d::ProvenanceRelation::DerivedFrom
+                    && crate::ObjectId::from_stored(reference.clone()).is_some()
+                {
+                    continue;
+                }
                 Disclosure::text(reference)?;
             }
         }
@@ -172,7 +180,13 @@ impl Disclosure<'_> {
             Disclosure::text(&event.kind)?;
             Disclosure::actor(&event.actor)?;
             if let Some(reason) = &event.reason {
-                self.note(reason)?;
+                if event.kind == "shared_completion_proof" {
+                    if crate::graph_snapshot::shared_completion_proof_links(reason).is_none() {
+                        return Err(invalid("invalid shared completion proof link"));
+                    }
+                } else {
+                    self.note(reason)?;
+                }
             }
         }
         for notice in &value.history.source_notices {

@@ -13,6 +13,8 @@ use super::{Connection, Result, invalid, object_on, packs, params, stored_id};
 mod context;
 mod disclosure;
 #[cfg(test)]
+pub(in crate::storage::work::task_sync) use disclosure::check_restored_completion;
+#[cfg(test)]
 mod tests;
 
 const CAPTURE_KIND: &str = "task_sync_native_evidence_capture";
@@ -110,6 +112,7 @@ impl SqliteStore {
             &mut self.connection,
             "native evidence write admission",
         )?;
+        let origin_scope = crate::storage::work::task_sync::enter_origin_scope(&tx)?;
         if let Some(old) = load(&tx, &request.capture)? {
             if old.project != *project || old.request != *request || old.actor != *actor {
                 return Err(invalid("native evidence capture retry intent differs"));
@@ -125,6 +128,7 @@ impl SqliteStore {
                 packs.iter().flat_map(EvidencePack::records),
                 &old.disclosure_labels,
             )?;
+            drop(origin_scope);
             return Ok(old.receipt(true));
         }
         validate_request(request)?;
@@ -143,15 +147,20 @@ impl SqliteStore {
             }
             selected.pending.push_back(id.clone());
         }
-        let feed_cuts = context::feeds(&mut selected)?;
+        // Close explicitly requested roots first so required dependencies of
+        // the caller's selection are never silently withheld by feed filtering.
+        selected.close()?;
+        let mut probe_state = disclosure::ClosureProbeState::default();
+        let feed_cuts = context::feeds(&mut selected, &mut probe_state)?;
         selected.close()?;
         let governing = context::governing(&mut selected)?;
         selected.close()?;
-        let disclosure_labels = disclosure::validate(
+        let disclosure_labels = disclosure::validate_with_cache(
             &tx,
             &request.profile,
             selected.records.values(),
             &BTreeMap::new(),
+            &mut probe_state.supersession,
         )?;
         let prepared = prepare_packs(
             project,
@@ -190,6 +199,7 @@ impl SqliteStore {
         )
         .map_err(crate::task_sync::evidence::EvidenceError::from)?;
         Self::insert_object(&tx, CAPTURE_KIND, &object)?;
+        drop(origin_scope);
         tx.commit()?;
         Ok(capture.receipt(false))
     }
@@ -209,6 +219,7 @@ impl SqliteStore {
             return Err(invalid("native evidence page bound is invalid"));
         }
         let tx = self.connection.unchecked_transaction()?;
+        let origin_scope = crate::storage::work::task_sync::enter_origin_scope(&tx)?;
         let capture = load(&tx, &cursor.capture)?
             .ok_or_else(|| invalid("native evidence capture is missing"))?;
         if capture.project != *project || cursor.after > capture.packs.len() {
@@ -239,6 +250,7 @@ impl SqliteStore {
                 .iter()
                 .map(Vec::as_slice),
         )?;
+        drop(origin_scope);
         tx.commit()?;
         Ok(NativeEvidencePage {
             packs: result,

@@ -3,7 +3,9 @@ use crate::domain::{
     ChildRequirement, CompletionSeal, RequiredChildResolution, RequiredChildWaiver, RootExecution,
     WorkEvent, WorkId, WorkLifecycle, WorkRunId, WorkTransition,
 };
-use crate::storage::work::task_sync::evidence::acceptance::{History, Refusal, Result, invalid};
+use crate::storage::work::task_sync::evidence::acceptance::{
+    History, Refusal, Result, RootWorkFeedRow, invalid,
+};
 use crate::{FeedId, ObjectId, WorkItem};
 use std::collections::{BTreeMap, HashSet};
 
@@ -22,7 +24,9 @@ pub(super) fn validate(
     budget: &mut crate::task_sync::evidence::limits::StagingBudget,
     depth: usize,
 ) -> Result<Option<Refusal>> {
-    let (children, waiver_events) = children_at(history, seal, completed_at, budget)?;
+    let Some((children, waiver_events)) = children_at(history, seal, completed_at, budget)? else {
+        return Ok(Some(Refusal::OriginContextUnavailable));
+    };
     let mut accounted = HashSet::new();
     for id in &seal.required_child_seals {
         let child: CompletionSeal = history.load(id, "completion_seal")?;
@@ -108,79 +112,102 @@ fn children_at(
     seal: &CompletionSeal,
     completed_at: i64,
     budget: &mut crate::task_sync::evidence::limits::StagingBudget,
-) -> Result<(Children, Waivers)> {
+) -> Result<Option<(Children, Waivers)>> {
     let feed = FeedId::RootWork(seal.root_id);
     let mut children: Children = BTreeMap::new();
     let mut runs = BTreeMap::new();
     let mut waivers = BTreeMap::new();
-    if !history.walk(&feed, completed_at - 1, |_, id, kind| {
-        if kind != "work_event" {
-            return Ok(());
-        }
-        let event: WorkEvent = history.load(id, kind)?;
-        if event.project_id != *history.project || event.root_id != seal.root_id {
-            return Err(invalid("required-child history crosses its root feed"));
-        }
-        if let Some(run) = event.run {
-            if !runs.contains_key(&event.work_id) {
+    let mut skipped_withheld_works: HashSet<WorkId> = HashSet::new();
+    if !history.walk_work_events_with_withheld(&feed, completed_at - 1, |row| match row {
+        RootWorkFeedRow::Withheld(withheld) => {
+            // Keep fail-closed refusal for any withheld event that belongs to
+            // this seal's item, to any current required direct child, or to a
+            // previously seen required direct child (which it might detach/change).
+            if withheld.work_id == seal.work_id
+                || (withheld.parent_id == Some(seal.work_id)
+                    && withheld.child_requirement == ChildRequirement::Required)
+                || children.contains_key(&withheld.work_id)
+            {
+                return Ok(false);
+            }
+            if !skipped_withheld_works.contains(&withheld.work_id) {
                 budget
-                    .reserve(std::mem::size_of::<(WorkId, WorkRunId, i64)>())
+                    .reserve(std::mem::size_of::<WorkId>())
                     .map_err(crate::task_sync::evidence::EvidenceError::from)?;
+                skipped_withheld_works.insert(withheld.work_id);
             }
-            runs.insert(event.work_id, (run.run_id, run.generation));
+            Ok(true)
         }
-        if event.work.parent_id == Some(seal.work_id)
-            && event.work.child_requirement == ChildRequirement::Required
-        {
-            if !children.contains_key(&event.work_id) {
+        RootWorkFeedRow::Present(_, id, kind) => {
+            if kind != "work_event" {
+                return Ok(true);
+            }
+            let event: WorkEvent = history.load(id, kind)?;
+            if event.project_id != *history.project || event.root_id != seal.root_id {
+                return Err(invalid("required-child history crosses its root feed"));
+            }
+            if let Some(run) = event.run {
+                if !runs.contains_key(&event.work_id) {
+                    budget
+                        .reserve(std::mem::size_of::<(WorkId, WorkRunId, i64)>())
+                        .map_err(crate::task_sync::evidence::EvidenceError::from)?;
+                }
+                runs.insert(event.work_id, (run.run_id, run.generation));
+            }
+            if event.work.parent_id == Some(seal.work_id)
+                && event.work.child_requirement == ChildRequirement::Required
+            {
+                if skipped_withheld_works.contains(&event.work_id) {
+                    return Ok(false);
+                }
+                if !children.contains_key(&event.work_id) {
+                    budget
+                        .reserve(std::mem::size_of::<(WorkId, Child)>())
+                        .map_err(crate::task_sync::evidence::EvidenceError::from)?;
+                }
+                children.insert(
+                    event.work_id,
+                    Child {
+                        revision: event.work.revision,
+                        lifecycle: event.work.lifecycle,
+                        run: runs.get(&event.work_id).copied(),
+                    },
+                );
+            } else {
+                children.remove(&event.work_id);
+            }
+            if event.work_id == seal.work_id
+                && event
+                    .root_execution
+                    .as_ref()
+                    .is_some_and(|root| root.root_execution_id == seal.root_execution_id)
+                && let WorkTransition::RequiredChildWaived {
+                    child_id,
+                    child_revision,
+                    reason,
+                } = event.transition
+            {
+                let waiver = RequiredChildWaiver {
+                    work_id: child_id,
+                    work_revision: child_revision,
+                    waived_by: event.actor.actor_id,
+                    reason,
+                };
                 budget
-                    .reserve(std::mem::size_of::<(WorkId, Child)>())
+                    .reserve(
+                        std::mem::size_of::<(WorkId, RequiredChildWaiver)>()
+                            + waiver.waived_by.len()
+                            + waiver.reason.len(),
+                    )
                     .map_err(crate::task_sync::evidence::EvidenceError::from)?;
+                if waivers.insert(child_id, waiver).is_some() {
+                    return Err(invalid("required-child waiver repeats its origin event"));
+                }
             }
-            children.insert(
-                event.work_id,
-                Child {
-                    revision: event.work.revision,
-                    lifecycle: event.work.lifecycle,
-                    run: runs.get(&event.work_id).copied(),
-                },
-            );
-        } else {
-            children.remove(&event.work_id);
+            Ok(true)
         }
-        if event.work_id == seal.work_id
-            && event
-                .root_execution
-                .as_ref()
-                .is_some_and(|root| root.root_execution_id == seal.root_execution_id)
-            && let WorkTransition::RequiredChildWaived {
-                child_id,
-                child_revision,
-                reason,
-            } = event.transition
-        {
-            let waiver = RequiredChildWaiver {
-                work_id: child_id,
-                work_revision: child_revision,
-                waived_by: event.actor.actor_id,
-                reason,
-            };
-            budget
-                .reserve(
-                    std::mem::size_of::<(WorkId, RequiredChildWaiver)>()
-                        + waiver.waived_by.len()
-                        + waiver.reason.len(),
-                )
-                .map_err(crate::task_sync::evidence::EvidenceError::from)?;
-            if waivers.insert(child_id, waiver).is_some() {
-                return Err(invalid("required-child waiver repeats its origin event"));
-            }
-        }
-        Ok(())
     })? {
-        return Err(invalid(
-            "required-child history has no complete witnessed interval",
-        ));
+        return Ok(None);
     }
-    Ok((children, waivers))
+    Ok(Some((children, waivers)))
 }

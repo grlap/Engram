@@ -9,7 +9,7 @@ use super::{
 use crate::domain::WorkCatalogReadCut;
 use crate::storage::{
     WorkRecordAddress, WorkRecordContent, WorkRecordFamily, WorkRecordIndex, WorkRecordKind,
-    WorkRecordOrder,
+    WorkRecordOrder, WorkRecordReader,
 };
 use std::collections::BTreeMap;
 
@@ -164,11 +164,19 @@ impl LocalWorkService {
                 now,
             )?;
             view.session_focus = Some(self.session_focus(store, now)?);
+            let reader = store.work_record_reader();
             let mut rows = Vec::new();
             let mut bytes = 0;
             for entry in index[..end].iter().rev().take(64) {
-                let mut row =
-                    project_record(store, &self.project_id, item.work_id, entry, kind, false)?;
+                let mut row = project_record(
+                    store,
+                    &reader,
+                    &self.project_id,
+                    item.work_id,
+                    entry,
+                    kind,
+                    false,
+                )?;
                 let size = row.summary.len() + row.refs.iter().map(String::len).sum::<usize>();
                 if size > MAX_AGENT_WORK_RESPONSE_BYTES {
                     row.summary.clear();
@@ -280,8 +288,10 @@ impl LocalWorkService {
                     matches.iter().map(|row| row.locator.clone()).collect(),
                 ));
             }
+            let reader = store.work_record_reader();
             let row = project_record(
                 store,
+                &reader,
                 &self.project_id,
                 item.work_id,
                 matches[0],
@@ -591,6 +601,7 @@ fn assessment_page(
 /// carries the complete member.
 fn project_record(
     store: &SqliteStore,
+    reader: &WorkRecordReader<'_>,
     project: &ProjectId,
     work: WorkId,
     entry: &WorkRecordIndex,
@@ -602,7 +613,7 @@ fn project_record(
     let mut verification = None;
     let mut gate = None;
     let mut complete_member = None;
-    let (label, summary, refs, actor, recorded_at) = match store
+    let (label, summary, refs, actor, recorded_at) = match reader
         .work_record_content(project, work, entry)?
     {
         WorkRecordContent::Note(mut note) => {

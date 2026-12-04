@@ -351,6 +351,10 @@ fn later_evaluation(
         position: prior.through + 1,
         object_kind: "acceptance_evaluation".into(),
         object_id: id.clone(),
+        withheld_reason: None,
+        withheld_work_id: None,
+        withheld_parent_id: None,
+        withheld_child_requirement: None,
     };
     let segment = OriginFeedSegment {
         source: prior.source.clone(),

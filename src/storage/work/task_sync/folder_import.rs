@@ -12,6 +12,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DELTA_IMPORT_RECAPTURES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl crate::SqliteStore {
+    pub(crate) fn reset_delta_import_recaptures() {
+        DELTA_IMPORT_RECAPTURES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn delta_import_recaptures() -> usize {
+        DELTA_IMPORT_RECAPTURES.with(std::cell::Cell::get)
+    }
+}
+
 use chrono::{DateTime, Utc};
 
 use super::{
@@ -124,6 +141,7 @@ impl SqliteStore {
             None,
             &BTreeMap::new(),
             None,
+            &BTreeMap::new(),
             || Ok(()),
         )
     }
@@ -134,6 +152,7 @@ impl SqliteStore {
         proof: Option<&super::folder_head::FolderExportConfirmation>,
         resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
         comparisons: Option<&mut TaskComparisonOutput>,
+        uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
         check_tip: impl FnOnce() -> Result<(), E>,
     ) -> Result<FolderDeltaOutcome, E> {
         super::folder::validate_memory_selection(
@@ -159,6 +178,35 @@ impl SqliteStore {
         let mut outcome = origin::with_origin_scope(&transaction, || {
             apply_on(&transaction, request, resolutions, comparisons)
         })?;
+        let admitted = baseline::entries(
+            &transaction,
+            request.project,
+            uncertain_notes.keys().copied(),
+        )?;
+        let held_tasks: BTreeSet<WorkId> = outcome
+            .result
+            .tasks
+            .iter()
+            .filter(|result| result.status != TaskSyncTaskStatus::Applied)
+            .map(|result| result.task)
+            .collect();
+        for (task, notes) in uncertain_notes {
+            if held_tasks.contains(task)
+                || !admitted
+                    .get(task)
+                    .and_then(|entry| entry.document.as_ref())
+                    .is_some_and(|document| {
+                        let present_ids: std::collections::HashSet<&ObjectId> =
+                            document.notes.iter().map(|present| &present.id).collect();
+                        notes.iter().all(|note| present_ids.contains(note))
+                    })
+            {
+                return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+                    "unconfirmed local note appeared in Git for task {}; the task was held, so retry after its local hold is resolved",
+                    task.0
+                )).into());
+            }
+        }
         // Memories follow the tasks they may depend on, in the same
         // transaction and under the same dry-run rollback.
         (outcome.memories, outcome.memory_partial) = super::folder::import_memories_on(
@@ -189,12 +237,17 @@ impl SqliteStore {
         &mut self,
         request: FolderCompleteApply<'_>,
     ) -> Result<FolderImportApplied, StoreError> {
-        self.apply_task_sync_folder_complete_checked(request, || Ok(()))
+        self.apply_task_sync_folder_complete_checked(request, None, &BTreeMap::new(), false, || {
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_task_sync_folder_complete_checked<E: From<StoreError>>(
         &mut self,
         request: FolderCompleteApply<'_>,
+        confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
+        dry_run: bool,
         check_tip: impl FnOnce() -> Result<(), E>,
     ) -> Result<FolderImportApplied, E> {
         super::folder::validate_memory_selection(
@@ -206,10 +259,24 @@ impl SqliteStore {
         let project = request.apply.project.clone();
         let profile = request.apply.profile.clone();
         let (actor, now) = (request.apply.actor, request.apply.now);
+        // Admission needs the exact published membership to classify
+        // removals and note withdrawals. Keep that proof provisional until
+        // the first import actually enrols the host.
+        let first_confirmation =
+            confirmation.is_some() && baseline::head(&transaction, &project)?.is_none();
+        if first_confirmation {
+            transaction
+                .execute_batch("SAVEPOINT first_folder_import")
+                .map_err(StoreError::from)?;
+        }
+        let confirmed = confirmation
+            .map(|proof| super::incremental::confirm_folder_export_on(&transaction, proof, now))
+            .transpose()?;
+        let previous = confirmed.as_ref().or(request.previous);
         // The head keeps the alias this host last exported under, never the
         // alias of the folder or basis an import read, which may be another
         // host's.
-        let (carried, exported_alias) = match request.previous {
+        let (carried, exported_alias) = match previous {
             Some(id) => {
                 let (current, head) = folder_head::head_on(&transaction, &project, &profile)?
                     .ok_or_else(|| {
@@ -227,11 +294,52 @@ impl SqliteStore {
             None => (BTreeSet::new(), None),
         };
         let incoming = request.apply.tree;
-        let result = super::folder::apply_task_sync_folder_on(
+        let mut result = super::folder::apply_task_sync_folder_on(
             &transaction,
             request.apply,
             request.idempotency_key,
         )?;
+        result.dry_run = dry_run;
+        if first_confirmation {
+            if !result.changed
+                && result
+                    .tasks
+                    .iter()
+                    .any(|task| task.status != TaskSyncTaskStatus::Applied)
+            {
+                transaction
+                    .execute_batch("ROLLBACK TO first_folder_import")
+                    .map_err(StoreError::from)?;
+            } else {
+                result.changed = true;
+            }
+            transaction
+                .execute_batch("RELEASE first_folder_import")
+                .map_err(StoreError::from)?;
+        }
+        let admitted = baseline::entries(&transaction, &project, uncertain_notes.keys().copied())?;
+        let held_tasks: BTreeSet<WorkId> = result
+            .tasks
+            .iter()
+            .filter(|task| task.status != TaskSyncTaskStatus::Applied)
+            .map(|task| task.task)
+            .collect();
+        for (task, notes) in uncertain_notes {
+            if held_tasks.contains(task)
+                || !admitted
+                    .get(task)
+                    .and_then(|entry| entry.document.as_ref())
+                    .is_some_and(|document| {
+                        let present_ids: std::collections::HashSet<&ObjectId> =
+                            document.notes.iter().map(|present| &present.id).collect();
+                        notes.iter().all(|note| present_ids.contains(note))
+                    })
+            {
+                return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+                    "task {} has an unconfirmed published note that was not admitted; resolve its hold and retry the import", task.0
+                )).into());
+            }
+        }
         // Memories follow the tasks they may depend on, in the same
         // transaction.
         let (memories, memory_partial) = super::folder::import_memories_on(
@@ -241,14 +349,16 @@ impl SqliteStore {
             now,
             request.memories,
             request.memory_options,
-            false,
+            dry_run,
         )?;
         // A first import that applied nothing, every change held, records no
         // baseline, and an incremental import admits against one. It records
         // no head either: the next import is the same complete one.
         if super::baseline::head(&transaction, &project)?.is_none() {
             check_tip()?;
-            transaction.commit()?;
+            if !dry_run {
+                transaction.commit()?;
+            }
             return Ok(FolderImportApplied {
                 result,
                 head: None,
@@ -295,7 +405,7 @@ impl SqliteStore {
                 origin_machine: exported_alias,
                 ..profile
             },
-            previous: request.previous.cloned(),
+            previous: previous.cloned(),
             reason: if request.rebuild {
                 FolderHeadReason::Rebuild
             } else {
@@ -324,10 +434,12 @@ impl SqliteStore {
         };
         folder_head::append_on(&transaction, &next)?;
         check_tip()?;
-        transaction.commit()?;
+        if !dry_run {
+            transaction.commit()?;
+        }
         Ok(FolderImportApplied {
             result,
-            head: Some(next),
+            head: (!dry_run).then_some(next),
             memories,
             memory_partial,
         })
@@ -942,8 +1054,59 @@ fn apply_on(
         )?;
         reconciliation::advance_on(transaction, project, advanced, &prior)?;
     }
+    for task in applied.values().filter_map(Option::as_ref) {
+        super::reported::refresh_restored_completion_on(
+            transaction,
+            task,
+            request.actor,
+            request.now,
+        )?;
+    }
     // A removal of a task this host never published left it its own.
     local.extend(unpublished);
+    // Admission can advance a locally owned native activity episode while
+    // applying a peer's older echo, or carry unshared native notes (including
+    // non-gate restored evidence). Gate recapture strictly on local ownership
+    // (`work_claims`) or native note sources (`work_run_evidence`,
+    // `work_observations`, non-gate `work_restored_evidence`) so unchanged peer
+    // activity notices on never-claimed tasks never replay full event history.
+    let mut present = BTreeSet::new();
+    let mut claim_exists =
+        transaction.prepare_cached("SELECT EXISTS(SELECT 1 FROM work_claims WHERE work_id=?1)")?;
+    let mut run_ev_exists = transaction
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM work_run_evidence WHERE work_id=?1)")?;
+    let mut obs_exists = transaction
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM work_observations WHERE work_id=?1)")?;
+    let mut restored_ev_exists = transaction.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM work_restored_evidence WHERE work_id=?1 AND gate_name IS NULL)",
+    )?;
+    for (&id, document) in &applied {
+        if document.is_none() {
+            continue;
+        }
+        let id_str = id.0.to_string();
+        let has_local_activity =
+            claim_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?;
+        let has_native_notes = request.profile.include_notes
+            && (run_ev_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?
+                || obs_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?
+                || restored_ev_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?);
+        if has_local_activity || has_native_notes {
+            present.insert(id);
+        }
+    }
+    if !present.is_empty() {
+        #[cfg(test)]
+        DELTA_IMPORT_RECAPTURES.with(|count| count.set(count.get().saturating_add(present.len())));
+        let outgoing = super::capture::capture_on(transaction, project, request.profile, present)?;
+        for (id, captured) in outgoing.documents {
+            if let crate::task_sync::CapturedTask::Present(document) = captured
+                && applied.get(&id).and_then(Option::as_ref) != Some(document.as_ref())
+            {
+                local.insert(id);
+            }
+        }
+    }
     let after = producing_origin::cut_on(transaction, project)?;
     let next = FolderHead {
         project_id: project.clone(),

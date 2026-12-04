@@ -1169,3 +1169,240 @@ fn a_refused_cell_is_named_by_its_place_and_never_printed() {
         );
     }
 }
+
+#[test]
+fn current_format_export_omitting_durable_task_sync_table_is_refused() {
+    let directory = crate::test_support::temp_home().expect("directory");
+    let source = directory.path().join("source.db");
+    populated(&source);
+    let file = directory.path().join("export.jsonl");
+    export_json(&source, &file).expect("export");
+    let original = fs::read_to_string(&file).expect("file");
+
+    let strip_table = |raw: &str, table_name: &str| -> String {
+        let mut lines = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Json>(line).expect("json"))
+            .collect::<Vec<_>>();
+        let mut removed_rows = 0_u64;
+        if let Some(tables) = lines[0]["engram_export"]["tables"].as_array_mut() {
+            tables.retain(|t| {
+                if t["name"] == table_name {
+                    removed_rows += t["rows"].as_u64().unwrap_or(0);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        lines.retain(|line| line["row"]["table"] != table_name);
+        if let Some(end) = lines.last_mut().and_then(|l| l.get_mut("end"))
+            && let Some(total) = end["rows"].as_u64()
+        {
+            end["rows"] = Json::from(total - removed_rows);
+        }
+        lines
+            .into_iter()
+            .map(|line| serde_json::to_string(&line).expect("serialize"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+
+    for omitted in [
+        "work_task_sync_planning_members",
+        "work_task_sync_admitted_notes",
+        "work_completion_episode_bounds",
+    ] {
+        let tampered = directory.path().join(format!("missing-{omitted}.jsonl"));
+        fs::write(&tampered, strip_table(&original, omitted)).expect("write");
+        let target = directory.path().join(format!("target-{omitted}.db"));
+        let err = import_json(&tampered, &target).expect_err(
+            "current-format export omitting a required durable task-sync table must refuse",
+        );
+        assert!(
+            matches!(err, MigrationError::Refused(_)),
+            "expected Refused for missing {omitted}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(omitted),
+            "refusal must name omitted durable table {omitted}, got: {err}"
+        );
+        assert!(
+            !target.exists(),
+            "refused import for missing {omitted} must not publish target"
+        );
+    }
+
+    // Mixed pre-fence metadata (lacking task_sync_durable_format) paired with one
+    // of the new durable tables must also refuse fail-closed.
+    let mut mixed_lines = original
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).expect("json"))
+        .collect::<Vec<_>>();
+    if let Some(tables) = mixed_lines[0]["engram_export"]["tables"].as_array_mut() {
+        for t in tables.iter_mut() {
+            if t["name"] == "work_schema_metadata"
+                && let Some(cols) = t["columns"].as_array_mut()
+            {
+                cols.retain(|c| c != "task_sync_durable_format");
+            }
+        }
+    }
+    for line in &mut mixed_lines {
+        if line["row"]["table"] == "work_schema_metadata"
+            && let Some(values) = line["row"]["values"].as_object_mut()
+        {
+            values.remove("task_sync_durable_format");
+        }
+    }
+    let mixed_text = mixed_lines
+        .into_iter()
+        .map(|line| serde_json::to_string(&line).expect("serialize"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mixed_file = directory.path().join("mixed-prefence.jsonl");
+    fs::write(&mixed_file, mixed_text).expect("write mixed");
+    let mixed_target = directory.path().join("target-mixed.db");
+    let mixed_err = import_json(&mixed_file, &mixed_target)
+        .expect_err("mixed pre-fence header carrying new durable tables must refuse");
+    assert!(
+        matches!(mixed_err, MigrationError::Refused(_)),
+        "expected Refused for mixed header, got {mixed_err:?}"
+    );
+    assert!(
+        !mixed_target.exists(),
+        "refused mixed-header import must not publish target"
+    );
+}
+
+#[test]
+fn work_schema_metadata_missing_row_or_singleton_or_invalid_markers_refused() {
+    let directory = crate::test_support::temp_home().expect("directory");
+    let source = directory.path().join("source.db");
+    populated(&source);
+    let file = directory.path().join("export.jsonl");
+    export_json(&source, &file).expect("export");
+    let original = fs::read_to_string(&file).expect("file");
+
+    let parse = |raw: &str| -> Vec<Json> {
+        raw.lines()
+            .map(|line| serde_json::from_str::<Json>(line).expect("json"))
+            .collect()
+    };
+    let serialize = |lines: Vec<Json>| -> String {
+        lines
+            .into_iter()
+            .map(|line| serde_json::to_string(&line).expect("serialize"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+
+    // Case 1: work_schema_metadata declared with 0 rows (singleton row stripped, end count adjusted).
+    let mut zero_rows = parse(&original);
+    if let Some(tables) = zero_rows[0]["engram_export"]["tables"].as_array_mut() {
+        for t in tables.iter_mut() {
+            if t["name"] == "work_schema_metadata" {
+                t["rows"] = Json::from(0);
+            }
+        }
+    }
+    zero_rows.retain(|line| line["row"]["table"] != "work_schema_metadata");
+    if let Some(end) = zero_rows.last_mut().and_then(|l| l.get_mut("end"))
+        && let Some(total) = end["rows"].as_u64()
+    {
+        end["rows"] = Json::from(total - 1);
+    }
+    let zero_file = directory.path().join("zero-meta.jsonl");
+    fs::write(&zero_file, serialize(zero_rows)).expect("write zero");
+    let zero_target = directory.path().join("target-zero.db");
+    let zero_err = import_json(&zero_file, &zero_target)
+        .expect_err("work_schema_metadata with 0 rows must refuse");
+    assert!(matches!(zero_err, MigrationError::Refused(_)));
+    assert!(!zero_target.exists());
+
+    // Case 2: legacy work_schema_metadata missing singleton column.
+    let mut no_singleton = parse(&original);
+    let mut removed_durable_rows = 0_u64;
+    if let Some(tables) = no_singleton[0]["engram_export"]["tables"].as_array_mut() {
+        tables.retain(|t| {
+            let name = t["name"].as_str().unwrap_or_default();
+            if matches!(
+                name,
+                "work_task_sync_planning_members"
+                    | "work_task_sync_admitted_notes"
+                    | "work_completion_episode_bounds"
+            ) {
+                removed_durable_rows += t["rows"].as_u64().unwrap_or(0);
+                false
+            } else {
+                true
+            }
+        });
+        for t in tables.iter_mut() {
+            if t["name"] == "work_schema_metadata"
+                && let Some(cols) = t["columns"].as_array_mut()
+            {
+                cols.retain(|c| c == "schema_version");
+            }
+        }
+    }
+    no_singleton.retain(|line| {
+        let name = line["row"]["table"].as_str().unwrap_or_default();
+        !matches!(
+            name,
+            "work_task_sync_planning_members"
+                | "work_task_sync_admitted_notes"
+                | "work_completion_episode_bounds"
+        )
+    });
+    for line in &mut no_singleton {
+        if line["row"]["table"] == "work_schema_metadata"
+            && let Some(values) = line["row"]["values"].as_object_mut()
+        {
+            values.remove("singleton");
+            values.remove("task_sync_durable_format");
+        }
+    }
+    if let Some(end) = no_singleton.last_mut().and_then(|l| l.get_mut("end"))
+        && let Some(total) = end["rows"].as_u64()
+    {
+        end["rows"] = Json::from(total - removed_durable_rows);
+    }
+    let no_singleton_file = directory.path().join("no-singleton.jsonl");
+    fs::write(&no_singleton_file, serialize(no_singleton)).expect("write no singleton");
+    let no_singleton_target = directory.path().join("target-no-singleton.db");
+    let no_singleton_err = import_json(&no_singleton_file, &no_singleton_target)
+        .expect_err("work_schema_metadata lacking singleton column must refuse");
+    assert!(matches!(no_singleton_err, MigrationError::Refused(_)));
+    assert!(!no_singleton_target.exists());
+
+    // Case 3: invalid singleton / schema_version / task_sync_durable_format values.
+    for (col, bad_val) in [
+        ("singleton", 2_i64),
+        ("schema_version", 99_i64),
+        ("task_sync_durable_format", 2_i64),
+    ] {
+        let mut bad_lines = parse(&original);
+        for line in &mut bad_lines {
+            if line["row"]["table"] == "work_schema_metadata"
+                && let Some(values) = line["row"]["values"].as_object_mut()
+            {
+                values.insert(col.into(), Json::from(bad_val));
+            }
+        }
+        let bad_file = directory.path().join(format!("bad-{col}.jsonl"));
+        fs::write(&bad_file, serialize(bad_lines)).expect("write bad");
+        let bad_target = directory.path().join(format!("target-bad-{col}.db"));
+        let err = import_json(&bad_file, &bad_target)
+            .expect_err("invalid work_schema_metadata marker value must refuse");
+        assert!(matches!(err, MigrationError::Refused(_)));
+        assert!(
+            err.to_string().contains(col),
+            "refusal should name {col}, got: {err}"
+        );
+        assert!(!bad_target.exists());
+    }
+}

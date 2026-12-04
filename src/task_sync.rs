@@ -55,7 +55,7 @@ pub struct ProjectDocument {
 }
 
 /// Shared attribution deliberately has no session, run, tool, path or authority.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedActor {
     pub actor_id: String,
@@ -92,8 +92,10 @@ impl SharedActor {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedCompletion {
+    /// Current shared task text. The exchange does not identify its editor.
     pub summary: String,
     pub completed_at: DateTime<Utc>,
+    /// The actor reported to have completed the work, not the text's author.
     pub actor: SharedActor,
 }
 

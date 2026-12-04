@@ -209,7 +209,7 @@ fn shared_updates_relay_three_hosts_keep_note_identity_and_monotonic_activity() 
 }
 
 #[test]
-fn shared_updates_refuse_removal_rollback_and_conflicts_per_task_atomically() {
+fn shared_updates_refuse_activity_removal_rollback_and_conflicts_per_task_atomically() {
     let initial = tree_with_shared();
     let id = initial.tasks[0].id;
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -227,7 +227,6 @@ fn shared_updates_refuse_removal_rollback_and_conflicts_per_task_atomically() {
     entry.event_id = CanonicalObject::mint(&"released").unwrap().key().clone();
     apply(&mut store, &advanced, None, "advance", 3);
     for (number, expected) in [
-        (0, "note_removal"),
         (1, "activity_removal"),
         (2, "activity_rollback"),
         (3, "activity_conflict"),
@@ -236,7 +235,6 @@ fn shared_updates_refuse_removal_rollback_and_conflicts_per_task_atomically() {
         let mut bad = advanced.clone();
         bad.tasks[0].title = "This must not apply with its invalid shared member".into();
         match number {
-            0 => bad.tasks[0].notes.clear(),
             1 => bad.tasks[0].activity.clear(),
             2 => bad.tasks[0].activity = initial.tasks[0].activity.clone(),
             3 => {
@@ -270,6 +268,48 @@ fn shared_updates_refuse_removal_rollback_and_conflicts_per_task_atomically() {
         );
         assert_eq!(capture(&store, None, true).tasks[0], advanced.tasks[0]);
     }
+}
+
+#[test]
+fn resolved_folder_edit_preserves_a_new_unpublished_local_note() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let work = store
+        .create_work(
+            &root_request(PROJECT, "native", 0),
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let initial = capture(&store, Some("local"), true);
+    apply(&mut store, &initial, Some("local"), "enroll-local", 2);
+    let observation = store
+        .record_work_observation(
+            &crate::domain::RecordWorkObservationRequest {
+                status: false,
+                project_id: project(),
+                work_id: work.work_id,
+                expected_work_revision: work.revision,
+                session_id: SessionId("peer".into()),
+                summary: "Unpublished local note".into(),
+                refs: Vec::new(),
+                actor: crate::domain::non_holder_note_actor(actor("peer")),
+                idempotency_key: "unpublished-note".into(),
+                recorded_at: at(3),
+            },
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let mut incoming = initial;
+    incoming.tasks[0].title = "Remote title".into();
+    let result = apply(&mut store, &incoming, Some("local"), "remote-title", 4);
+    assert_applied(&result);
+    let result = capture(&store, Some("local"), true);
+    assert_eq!(result.tasks[0].title, "Remote title");
+    assert!(
+        result.tasks[0]
+            .notes
+            .iter()
+            .any(|note| note.id == observation.evidence)
+    );
 }
 
 #[test]
@@ -660,7 +700,7 @@ fn shared_updates_note_windows_keep_feed_order_detail_and_continuations() {
     let (_, first) = service
         .work_record_window(&work.short_ref, WorkRecordKind::Notes, None, at(4))
         .unwrap();
-    super::super::super::origin::PLANNING_DECODES.with(|count| assert_eq!(count.get(), 1));
+    super::super::super::origin::PLANNING_DECODES.with(|count| assert_eq!(count.get(), 0));
     assert_eq!(first.total, 72);
     assert_eq!(first.rows[0].summary, "Native after import");
     assert_eq!(first.rows.len(), 64);

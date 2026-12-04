@@ -5,7 +5,9 @@ use rusqlite::{OptionalExtension, params};
 
 use super::feeds::load_typed_work_object;
 use super::notes::{NOTE_OBJECTS, WorkNoteRecord, load_note};
-use super::query::{load_work_claim_optional, restored_records_with_id_for_item};
+use super::query::{
+    load_work_claim_optional, restored_records_with_id_for_item, restored_records_with_id_for_view,
+};
 use super::record_windows::{RestoredMember, WorkRecordAddress};
 use crate::domain::{CLAIM_TRANSFER_SOURCE_TOOL, StatusNoteRole, status_note_role};
 use crate::storage::{SqliteStore, StoreError};
@@ -20,12 +22,36 @@ pub(crate) struct SelectedStatusNote {
     pub locator: String,
 }
 
+pub(crate) type AdvisoryStatusNotes = (
+    Option<SelectedStatusNote>,
+    Option<SelectedStatusNote>,
+    Option<StoreError>,
+);
+
 impl SqliteStore {
     pub(crate) fn current_status_notes(
         &self,
         item: &WorkItem,
         now: DateTime<Utc>,
     ) -> Result<(Option<SelectedStatusNote>, Option<SelectedStatusNote>), StoreError> {
+        let (current, peer, _) = self.current_status_notes_inner(item, now, false)?;
+        Ok((current, peer))
+    }
+
+    pub(crate) fn current_status_notes_advisory(
+        &self,
+        item: &WorkItem,
+        now: DateTime<Utc>,
+    ) -> Result<AdvisoryStatusNotes, StoreError> {
+        self.current_status_notes_inner(item, now, true)
+    }
+
+    fn current_status_notes_inner(
+        &self,
+        item: &WorkItem,
+        now: DateTime<Utc>,
+        advisory: bool,
+    ) -> Result<AdvisoryStatusNotes, StoreError> {
         let owner = self.status_owner(item, now)?;
         let mut current = owner
             .as_deref()
@@ -33,14 +59,19 @@ impl SqliteStore {
             .transpose()?
             .flatten();
         let mut peer = self.select_status_note(item, None)?;
+        let mut restored_error = None;
         if (owner.is_some() && current.is_none()) || peer.is_none() {
             // The indexed empty result costs no canonical decode. Both
             // selections share verified history and its source record id.
-            for (record_id, record) in
+            let records = if advisory {
+                let (records, error) =
+                    restored_records_with_id_for_view(&self.connection, item.work_id)?;
+                restored_error = error;
+                records
+            } else {
                 restored_records_with_id_for_item(&self.connection, item.work_id)?
-                    .into_iter()
-                    .rev()
-            {
+            };
+            for (record_id, record) in records.into_iter().rev() {
                 for (index, note) in record.history.notes.iter().enumerate().rev() {
                     if note.evidence_kind != crate::WorkEvidenceKind::Generic {
                         continue;
@@ -77,7 +108,7 @@ impl SqliteStore {
                 }
             }
         }
-        Ok((current, peer))
+        Ok((current, peer, restored_error))
     }
 
     fn status_owner(

@@ -29,15 +29,42 @@ pub(super) use execution_state::{
     active_run_snapshot, verify_retained_root_execution_reference_on,
     verify_root_execution_reference_on,
 };
+pub(in crate::storage) use restored::{
+    DurableEpisodeBounds, RestoredEpisodeStats, RestoredNextFreeEpisode,
+    VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on, durable_episode_bounds,
+    increment_durable_native_completion_bound, latest_restored_projection_head,
+    next_restored_episode_stats, record_durable_latest_lifecycle_event,
+    record_projected_latest_lifecycle_event, upsert_durable_restored_episode_bounds,
+    verify_restored_projection_dense_coverage,
+};
 #[cfg(test)]
-pub(in crate::storage) use restored::latest_restored_record_hash;
+pub(in crate::storage) use restored::{
+    RESTORED_DENSE_COVERAGE_SQL, RESTORED_HEAD_BINDING_SQL, RESTORED_RECORD_DECODES,
+};
+#[cfg(test)]
+pub(in crate::storage) use restored::{
+    latest_restored_episode_stats, latest_restored_next_free_episode, latest_restored_record_hash,
+};
 pub(super) use restored::{
     latest_restored_record, restored_record_before_report, restored_records_for_item,
-    restored_records_with_id_for_item, work_completed_by_restored_record_on,
+    restored_records_for_view, restored_records_with_id_for_item,
+    restored_records_with_id_for_view, work_completed_by_restored_record_on,
 };
 use restored::{restored_record_binds_work, restored_work_evidence_for_item};
 mod references;
-pub(in crate::storage) use activity::canonical_work_event_records_for_item;
+#[cfg(test)]
+pub(in crate::storage) use activity::{
+    CANONICAL_EVENT_HISTORY_READS, COMPLETION_LIFECYCLE_BODY_BYTES_READ,
+    COMPLETION_LIFECYCLE_EVENTS_SQL, COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL,
+    COMPLETION_LIFECYCLE_ROW_READS, LIFECYCLE_RETIRED_CHECK_STEPS,
+};
+pub(in crate::storage) use activity::{
+    LifecycleBoundaryEntry, canonical_work_event_records_for_item,
+    canonical_work_event_records_with_positions_for_item, completion_lifecycle_events_for_item,
+    latest_completion_lifecycle_event_for_item,
+    latest_completion_lifecycle_event_with_position_for_item, validate_lifecycle_boundary_entries,
+    verify_completion_lifecycle_events_against_durable,
+};
 pub(in crate::storage) use references::{resolve_work_id_on, resolve_work_ref_on};
 /// Test builds observe the executed statement, rather than estimating SQL work.
 pub(super) fn query_row_with_cost<T, P, F>(
@@ -141,11 +168,21 @@ impl SqliteStore {
     }
 
     /// Returns inert restored history generations in their dense order.
+    #[cfg(test)]
     pub(crate) fn work_restored_records(
         &self,
         work_id: WorkId,
     ) -> Result<Vec<RestoredRecord>, StoreError> {
         restored_records_for_item(&self.connection, work_id)
+    }
+
+    /// View-only restored history reader that omits unreadable layers and returns
+    /// the first diagnostic error instead of aborting intact history.
+    pub(crate) fn work_restored_records_advisory(
+        &self,
+        work_id: WorkId,
+    ) -> Result<(Vec<RestoredRecord>, Option<StoreError>), StoreError> {
+        restored_records_for_view(&self.connection, work_id)
     }
 
     /// Returns late findings bound to restored completion history.

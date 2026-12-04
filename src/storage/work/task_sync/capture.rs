@@ -108,7 +108,36 @@ pub(in crate::storage::work) fn capture_document_on(
         return Err(TaskSyncRefusal::OriginMismatch
             .invalid("task export refuses inconsistent work origin and source snapshot binding"));
     }
-    let event_records = query::canonical_work_event_records_for_item(connection, id)?;
+    let positioned_events = query::canonical_work_event_records_with_positions_for_item(
+        connection,
+        &item.project_id,
+        id,
+    )?;
+    let lifecycle_events: Vec<(i64, crate::ObjectId, crate::WorkEvent)> = positioned_events
+        .iter()
+        .filter(|(_, _, event)| {
+            matches!(
+                event.transition,
+                crate::WorkTransition::Completed { .. }
+                    | crate::WorkTransition::CompletionReported { .. }
+                    | crate::WorkTransition::Reopened { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    query::verify_completion_lifecycle_events_against_durable(
+        connection,
+        &item.project_id,
+        id,
+        &lifecycle_events,
+    )
+    .map_err(origin::classify_binding)?;
+    let verified_durable_bounds = query::verify_restored_projection_dense_coverage(connection, id)
+        .map_err(origin::classify_binding)?;
+    let event_records: Vec<(crate::ObjectId, crate::WorkEvent)> = positioned_events
+        .into_iter()
+        .map(|(_, object_id, event)| (object_id, event))
+        .collect();
     let shared_activity = activity::capture(
         connection,
         &item,
@@ -122,15 +151,20 @@ pub(in crate::storage::work) fn capture_document_on(
         .into_iter()
         .map(|(_, event)| event)
         .collect::<Vec<_>>();
-    let records = graph_snapshot::restored_records_on(connection, id)?;
     let prerequisites = query::load_prerequisite_projection_ids(connection, id)?;
-    let snapshot = graph_snapshot::snapshot_item(&item, prerequisites.clone(), &events, &records)?;
-    let completion = graph_snapshot::completion_from_events(connection, &item, &events, &records)?
-        .map(|completion| SharedCompletion {
-            summary: completion.summary,
-            completed_at: completion.completed_at,
-            actor: SharedActor::from_actor(&completion.actor),
-        });
+    let disposal_reason =
+        graph_snapshot::current_disposal_reason_indexed(connection, id, item.lifecycle, &events)?;
+    let completion = graph_snapshot::completion_from_events_indexed(
+        connection,
+        &item,
+        &events,
+        &verified_durable_bounds,
+    )?
+    .map(|completion| SharedCompletion {
+        summary: completion.summary,
+        completed_at: completion.completed_at,
+        actor: SharedActor::from_actor(&completion.actor),
+    });
     let mut blockers = query::load_active_blocker_projections(connection, id)?
         .into_iter()
         .map(|blocker| SharedBlocker {
@@ -178,7 +212,7 @@ pub(in crate::storage::work) fn capture_document_on(
             prerequisites,
             blockers,
             superseded_by: item.superseded_by,
-            disposal_reason: snapshot.disposal_reason,
+            disposal_reason,
             completion,
             notes: shared_notes,
             activity: shared_activity,

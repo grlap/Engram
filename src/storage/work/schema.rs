@@ -18,10 +18,13 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_evidence_execution_keys"),
     ("index", "work_task_sync_feed_event_position"),
     ("index", "work_task_sync_feed_run_position"),
+    ("index", "work_task_sync_feed_withheld_object"),
+    ("index", "work_task_sync_feed_segment_position"),
     ("table", "work_task_sync_evidence_feed_members"),
     ("table", "work_task_sync_evidence_witnesses"),
     ("index", "work_task_sync_evidence_members_original"),
     ("table", "work_task_sync_evidence_members"),
+    ("index", "work_task_sync_evidence_imported_lifecycle"),
     ("table", "work_task_sync_evidence_imported"),
     ("table", "work_task_sync_evidence_origins"),
     ("table", "work_task_sync_evidence_packs"),
@@ -61,6 +64,8 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_note_fts"),
     ("index", "objects_work_evidence_gate_name"),
     ("index", "objects_work_event_work_id"),
+    ("index", "objects_work_event_completion_lifecycle"),
+    ("index", "objects_work_restored_record_binding"),
     ("index", "objects_work_actor_session"),
     ("index", "objects_work_named_root_binding_bound"),
     ("index", "objects_work_remote_association_item"),
@@ -90,7 +95,17 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_run_evidence_run"),
     ("index", "work_run_evidence_work"),
     ("index", "work_run_obligations_run"),
+    ("trigger", "work_restored_objects_cov_after_delete"),
+    ("trigger", "work_restored_objects_cov_after_update"),
+    ("trigger", "work_restored_objects_cov_after_insert"),
+    ("trigger", "work_restored_records_cov_delete"),
+    ("trigger", "work_restored_records_cov_update"),
+    ("trigger", "work_restored_records_cov_insert"),
+    ("table", "work_restored_binding_state"),
+    ("table", "work_restored_coverage"),
+    ("index", "work_restored_records_with_notes"),
     ("table", "work_restored_records"),
+    ("table", "work_native_completion_counts"),
     ("table", "work_observations"),
     ("table", "work_restored_evidence"),
     ("index", "work_restored_evidence_work"),
@@ -100,6 +115,7 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_project_feed_tasks"),
     ("index", "work_feed_entries_planning"),
     ("index", "work_project_feed_tasks_task"),
+    ("index", "work_project_feed_tasks_planning"),
     ("table", "work_project_feed_coverage"),
     ("trigger", "work_open_participation_prune_closed"),
     ("index", "work_open_participation_actor"),
@@ -109,6 +125,11 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_baseline"),
     ("index", "work_task_sync_baseline_retired"),
     ("table", "work_task_sync_baseline_heads"),
+    ("table", "work_task_sync_last_noted"),
+    ("table", "work_task_sync_withdrawn_notes"),
+    ("table", "work_task_sync_note_first_admissions"),
+    ("index", "work_task_sync_admitted_notes_by_note"),
+    ("index", "work_task_sync_planning_members_record"),
     ("table", "work_task_sync_graph_edges"),
     ("index", "work_task_sync_graph_edges_target"),
     ("table", "work_task_sync_graph_nodes"),
@@ -263,7 +284,8 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_schema_metadata (
              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-             schema_version INTEGER NOT NULL CHECK(schema_version > 0)
+             schema_version INTEGER NOT NULL CHECK(schema_version > 0),
+             task_sync_durable_format INTEGER NOT NULL DEFAULT 1 CHECK(task_sync_durable_format = 1)
          ) STRICT;
          CREATE TABLE IF NOT EXISTS work_items (
              work_id TEXT PRIMARY KEY,
@@ -358,6 +380,56 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              head_id TEXT NOT NULL REFERENCES objects(object_id),
              PRIMARY KEY(project_id, work_id)
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS work_task_sync_planning_members (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             position INTEGER NOT NULL CHECK(position > 0),
+             record_id TEXT NOT NULL REFERENCES objects(object_id),
+             document_json BLOB,
+             include_notes INTEGER NOT NULL CHECK(include_notes IN (0, 1)),
+             PRIMARY KEY(project_id, work_id, position)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_task_sync_admitted_notes (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             note_id TEXT NOT NULL,
+             record_id TEXT NOT NULL REFERENCES objects(object_id),
+             note_index INTEGER NOT NULL CHECK(note_index >= 0),
+             note_json BLOB NOT NULL,
+             PRIMARY KEY(project_id, work_id, note_id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_completion_episode_bounds (
+             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+             has_restored INTEGER NOT NULL DEFAULT 0 CHECK(has_restored IN (0, 1)),
+             inherited_restored_count INTEGER NOT NULL DEFAULT 0 CHECK(inherited_restored_count >= 0),
+             latest_restored_generation INTEGER,
+             latest_restored_record_id TEXT REFERENCES objects(object_id),
+             max_explicit_episode INTEGER,
+             untagged_episode_slots INTEGER,
+             restored_note_total INTEGER NOT NULL DEFAULT 0 CHECK(restored_note_total >= 0),
+             native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
+             native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0),
+             latest_lifecycle_position INTEGER,
+             latest_lifecycle_event_id TEXT REFERENCES objects(object_id),
+             CHECK(has_restored = 1 OR native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL),
+             CHECK(has_restored = 1 OR (
+                 inherited_restored_count = 0
+                 AND latest_restored_generation IS NULL
+                 AND latest_restored_record_id IS NULL
+                 AND max_explicit_episode IS NULL
+                 AND untagged_episode_slots IS NULL
+                 AND restored_note_total = 0
+             )),
+             CHECK(has_restored = 0 OR (
+                 latest_restored_generation IS NOT NULL
+                 AND latest_restored_generation >= 0
+                 AND latest_restored_record_id IS NOT NULL
+             )),
+             CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0),
+             CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL)
+         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_task_sync_reconciliation_holds (
              run_id TEXT PRIMARY KEY REFERENCES work_runs(run_id),
              hold_id TEXT NOT NULL REFERENCES objects(object_id),
@@ -422,9 +494,39 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
              generation_index INTEGER NOT NULL,
              record_id TEXT NOT NULL UNIQUE REFERENCES objects(object_id),
+             max_explicit_episode INTEGER,
+             untagged_episode_slots INTEGER,
+             note_count INTEGER NOT NULL DEFAULT 0 CHECK(note_count >= 0),
              PRIMARY KEY(work_id, generation_index),
              CHECK(generation_index >= 0)
-         ) STRICT;
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS work_restored_records_with_notes
+             ON work_restored_records(work_id, generation_index, record_id)
+             WHERE note_count > 0;
+         CREATE TABLE IF NOT EXISTS work_restored_coverage (
+             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+             row_count INTEGER NOT NULL CHECK(row_count >= 0),
+             valid_binding_count INTEGER NOT NULL CHECK(valid_binding_count >= 0)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_restored_binding_state (
+             work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
+             generation_index INTEGER NOT NULL CHECK(generation_index >= 0),
+             record_id TEXT NOT NULL UNIQUE,
+             is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
+             PRIMARY KEY(work_id, generation_index)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_native_completion_counts (
+             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+             native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
+             native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0),
+             latest_lifecycle_position INTEGER,
+             latest_lifecycle_event_id TEXT REFERENCES objects(object_id),
+             CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL),
+             CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0),
+             CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL)
+         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_restored_evidence (
              evidence_id TEXT PRIMARY KEY REFERENCES objects(object_id),
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
@@ -531,6 +633,34 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_event_completion_lifecycle
+             ON objects(
+                 json_extract(canonical_json, '$.work_id'),
+                 json_extract(canonical_json, '$.revision') DESC,
+                 object_id DESC
+             )
+             WHERE object_kind = 'work_event'
+               AND json_extract(canonical_json, '$.transition.kind')
+                   IN ('completed', 'completion_reported', 'reopened');
+         CREATE INDEX IF NOT EXISTS objects_work_restored_record_binding
+             ON objects(
+                 object_kind,
+                 object_id,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.project_id') = 'text'
+                      THEN json_extract(canonical_json, '$.project_id') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.work_id') = 'text'
+                      THEN json_extract(canonical_json, '$.work_id') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.generation_index') = 'integer'
+                           AND typeof(json_extract(canonical_json, '$.generation_index')) = 'integer'
+                      THEN json_extract(canonical_json, '$.generation_index') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.item.work_id') = 'text'
+                      THEN json_extract(canonical_json, '$.item.work_id') END
+             )
+             WHERE object_kind = 'work_restored_record';
          CREATE INDEX IF NOT EXISTS objects_work_actor_session
              ON objects(
                  replace(
@@ -652,9 +782,14 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              ON work_items(project_id, assigned_to_key, work_id);
          CREATE INDEX IF NOT EXISTS work_items_catalog_after
              ON work_items(project_id, work_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_admitted_notes_by_note
+             ON work_task_sync_admitted_notes(note_id, project_id, work_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_record
+             ON work_task_sync_planning_members(project_id, work_id, record_id);
          CREATE INDEX IF NOT EXISTS work_session_state_retention
              ON work_session_state(project_id, updated_at_ms, session_id);",
     )?;
+    connection.execute_batch(WORK_RESTORED_COVERAGE_TRIGGERS_SQL)?;
     super::observation::create_schema(connection)?;
     super::task_sync::evidence::create_schema(connection)?;
     super::task_sync::reconciliation::active::create_schema(connection)?;
@@ -733,9 +868,39 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
              generation_index INTEGER NOT NULL,
              record_id TEXT NOT NULL UNIQUE REFERENCES objects(object_id),
+             max_explicit_episode INTEGER,
+             untagged_episode_slots INTEGER,
+             note_count INTEGER NOT NULL DEFAULT 0 CHECK(note_count >= 0),
              PRIMARY KEY(work_id, generation_index),
              CHECK(generation_index >= 0)
-         ) STRICT;
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS work_restored_records_with_notes
+             ON work_restored_records(work_id, generation_index, record_id)
+             WHERE note_count > 0;
+         CREATE TABLE IF NOT EXISTS work_restored_coverage (
+             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+             row_count INTEGER NOT NULL CHECK(row_count >= 0),
+             valid_binding_count INTEGER NOT NULL CHECK(valid_binding_count >= 0)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_restored_binding_state (
+             work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
+             generation_index INTEGER NOT NULL CHECK(generation_index >= 0),
+             record_id TEXT NOT NULL UNIQUE,
+             is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
+             PRIMARY KEY(work_id, generation_index)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_native_completion_counts (
+             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+             native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
+             native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0),
+             latest_lifecycle_position INTEGER,
+             latest_lifecycle_event_id TEXT REFERENCES objects(object_id),
+             CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL),
+             CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0),
+             CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)),
+             CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL)
+         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_restored_evidence (
              evidence_id TEXT PRIMARY KEY REFERENCES objects(object_id),
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
@@ -771,6 +936,34 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS objects_work_event_work_id
              ON objects(json_extract(canonical_json, '$.work_id'))
              WHERE object_kind = 'work_event';
+         CREATE INDEX IF NOT EXISTS objects_work_event_completion_lifecycle
+             ON objects(
+                 json_extract(canonical_json, '$.work_id'),
+                 json_extract(canonical_json, '$.revision') DESC,
+                 object_id DESC
+             )
+             WHERE object_kind = 'work_event'
+               AND json_extract(canonical_json, '$.transition.kind')
+                   IN ('completed', 'completion_reported', 'reopened');
+         CREATE INDEX IF NOT EXISTS objects_work_restored_record_binding
+             ON objects(
+                 object_kind,
+                 object_id,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.project_id') = 'text'
+                      THEN json_extract(canonical_json, '$.project_id') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.work_id') = 'text'
+                      THEN json_extract(canonical_json, '$.work_id') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.generation_index') = 'integer'
+                           AND typeof(json_extract(canonical_json, '$.generation_index')) = 'integer'
+                      THEN json_extract(canonical_json, '$.generation_index') END,
+                 CASE WHEN json_valid(canonical_json) = 1
+                           AND json_type(canonical_json, '$.item.work_id') = 'text'
+                      THEN json_extract(canonical_json, '$.item.work_id') END
+             )
+             WHERE object_kind = 'work_restored_record';
          CREATE INDEX IF NOT EXISTS objects_work_actor_session
              ON objects(
                  replace(
@@ -855,8 +1048,13 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS work_items_assigned
              ON work_items(project_id, assigned_to_key, work_id);
          CREATE INDEX IF NOT EXISTS work_items_catalog_after
-             ON work_items(project_id, work_id);",
+             ON work_items(project_id, work_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_admitted_notes_by_note
+             ON work_task_sync_admitted_notes(note_id, project_id, work_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_record
+             ON work_task_sync_planning_members(project_id, work_id, record_id);",
     )?;
+    connection.execute_batch(WORK_RESTORED_COVERAGE_TRIGGERS_SQL)?;
     super::observation::create_schema(connection)?;
     super::task_sync::evidence::create_schema(connection)?;
     super::task_sync::reconciliation::active::create_schema(connection)?;
@@ -871,6 +1069,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     super::task_sync::closure::graph::create_schema(connection)?;
     super::task_sync::evidence::rebuild(connection)?;
     let mut restored_findings = rebuild_restored_projections_on(connection)?;
+    restored_findings.extend(rebuild_native_completion_counts_on(connection)?);
     restored_findings.extend(super::task_sync::producing_origin::view::rebuild(
         connection,
     )?);
@@ -949,21 +1148,92 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
             |row| row.get::<_, bool>(0),
         )?)
     };
-    let mut statement = connection.prepare(
-        "SELECT object_id, canonical_json FROM objects
-         WHERE object_kind = ?1 AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id) ORDER BY object_id",
-    )?;
-    let restored_records = statement
-        .query_map(["work_restored_record"], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    // Scan compact `(work_id, generation_index, object_id)` metadata first without
+    // buffering canonical JSON bodies or decoded `RestoredRecord`s, sort the compact
+    // keys in `(work_id, generation_index, object_id)` order, and then fetch, decode,
+    // and fold ONE `RestoredRecord` at a time.
+    let mut restored_keys: Vec<(Option<String>, Option<i64>, String)> = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT object_id,
+                    CASE WHEN json_valid(canonical_json) = 1
+                              AND json_type(canonical_json, '$.work_id') = 'text'
+                              AND typeof(json_extract(canonical_json, '$.work_id')) = 'text'
+                         THEN json_extract(canonical_json, '$.work_id')
+                         ELSE NULL
+                    END,
+                    CASE WHEN json_valid(canonical_json) = 1
+                              AND json_type(canonical_json, '$.generation_index') = 'integer'
+                              AND typeof(json_extract(canonical_json, '$.generation_index')) = 'integer'
+                         THEN json_extract(canonical_json, '$.generation_index')
+                         ELSE NULL
+                    END
+             FROM objects
+             WHERE object_kind = ?1
+               AND NOT EXISTS(
+                   SELECT 1 FROM work_task_sync_evidence_imported foreign_record
+                   WHERE foreign_record.object_id = objects.object_id
+               )",
+        )?;
+        let mut rows = statement.query(["work_restored_record"])?;
+        while let Some(row) = rows.next()? {
+            restored_keys.push((
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(0)?,
+            ));
+        }
+    }
+    restored_keys.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut prev_stats =
+        std::collections::HashMap::<String, super::query::RestoredEpisodeStats>::new();
+    let mut expected_generation = std::collections::HashMap::<String, i64>::new();
+    let mut restored_summaries = std::collections::BTreeMap::<
+        String,
+        (i64, i64, String, super::query::RestoredEpisodeStats, i64),
+    >::new();
+    let reported_record_ids: std::collections::BTreeSet<String> = connection
+        .prepare(
+            "SELECT DISTINCT json_extract(object.canonical_json, '$.transition.record')
+             FROM work_feed_entries AS entry
+             JOIN objects AS object ON object.object_id = entry.object_id
+             WHERE entry.feed_kind = 'project'
+               AND entry.object_kind = 'work_event'
+               AND object.object_kind = 'work_event'
+               AND json_valid(object.canonical_json) = 1
+               AND json_extract(object.canonical_json, '$.transition.kind') = 'completion_reported'
+               AND NOT EXISTS(
+                   SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
+                   WHERE foreign_record.object_id = object.object_id
+               )",
+        )?
+        .query_map([], |row| row.get::<_, Option<String>>(0))?
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?;
+    let local_planning_ids: std::collections::BTreeSet<String> = connection
+        .prepare(
+            "SELECT object.object_id
+             FROM objects AS object
+             WHERE object.object_kind = ?1
+               AND NOT EXISTS(
+                   SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
+                   WHERE foreign_record.object_id = object.object_id
+               )",
+        )?
+        .query_map([super::task_sync::folder::IMPORT_PLANNING_KIND], |row| {
+            row.get::<_, String>(0)
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (stored_hash, bytes) in restored_records {
+        .collect::<Result<_, _>>()?;
+    let mut saw_local_restored = std::collections::BTreeSet::<String>::new();
+    let mut fetch_restored_stmt =
+        connection.prepare_cached("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
+    for (meta_work_id, meta_gen, stored_hash) in restored_keys {
         let label = format!("work_restored_record:{stored_hash}");
         let Some(hash) = ObjectId::from_stored(stored_hash) else {
             findings.push(format!("{label}:invalid_id"));
             continue;
         };
+        let bytes: Vec<u8> = fetch_restored_stmt.query_row([hash.as_str()], |row| row.get(0))?;
         let record: RestoredRecord =
             match CanonicalObject::stored(&hash, bytes).and_then(|object| object.decode()) {
                 Ok(record) => record,
@@ -980,25 +1250,159 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
             continue;
         };
         let work_id = record.work_id.0.to_string();
+        if meta_work_id.as_deref() != Some(work_id.as_str()) || meta_gen != Some(generation) {
+            findings.push(format!("{label}:metadata_mismatch"));
+            continue;
+        }
         if !item_exists(&work_id)? {
             findings.push(format!("{label}:missing_item"));
             continue;
         }
+        let expected_gen = expected_generation.entry(work_id.clone()).or_default();
+        let prev = if generation == *expected_gen {
+            prev_stats
+                .get(&work_id)
+                .copied()
+                .unwrap_or_else(super::query::RestoredEpisodeStats::initial)
+        } else {
+            super::query::RestoredEpisodeStats::saturated()
+        };
+        let stats = super::query::next_restored_episode_stats(prev, &record);
+        prev_stats.insert(work_id.clone(), stats);
+        if generation == *expected_gen {
+            *expected_gen += 1;
+        }
+        let is_local_proof = match record.history.events.as_slice() {
+            [marker] if marker.kind == "shared_completion_proof" => marker
+                .reason
+                .as_deref()
+                .and_then(|reason| reason.split_once(' '))
+                .is_some_and(|(_, planning)| local_planning_ids.contains(planning)),
+            _ => false,
+        };
+        let is_local_record = reported_record_ids.contains(hash.as_str()) || is_local_proof;
+        let (prev_inherited, prev_note_total) = restored_summaries
+            .get(&work_id)
+            .map_or((0_i64, 0_i64), |entry| (entry.0, entry.4));
+        let next_inherited = if is_local_record {
+            saw_local_restored.insert(work_id.clone());
+            prev_inherited
+        } else {
+            if saw_local_restored.contains(&work_id) {
+                findings.push(format!("{label}:inherited_after_local"));
+            }
+            prev_inherited.saturating_add(1)
+        };
+        let note_count = i64::try_from(record.history.notes.len()).unwrap_or(i64::MAX);
+        restored_summaries.insert(
+            work_id.clone(),
+            (
+                next_inherited,
+                generation,
+                hash.as_str().to_owned(),
+                stats,
+                prev_note_total.saturating_add(note_count),
+            ),
+        );
         insert_restored_row(
             connection,
-            "INSERT INTO work_restored_records (work_id, generation_index, record_id)
-             VALUES (?1, ?2, ?3)",
-            &[&work_id, &generation, &hash.as_str()],
+            "INSERT INTO work_restored_records
+                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[
+                &work_id,
+                &generation,
+                &hash.as_str(),
+                &stats.max_explicit_episode,
+                &stats.untagged_episode_slots,
+                &note_count,
+            ],
             &label,
             &mut findings,
         )?;
     }
-    let restored_evidence = statement
-        .query_map(["work_restored_evidence"], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (stored_hash, bytes) in restored_evidence {
+    if findings.is_empty() {
+        let mut durable_stmt = connection.prepare(
+            "SELECT work_id, has_restored, inherited_restored_count,
+                    latest_restored_generation, latest_restored_record_id,
+                    max_explicit_episode, untagged_episode_slots, restored_note_total
+             FROM work_completion_episode_bounds
+             ORDER BY work_id",
+        )?;
+        let mut seen_durable = std::collections::BTreeSet::new();
+        for row in durable_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })? {
+            let (
+                work_id,
+                has_restored,
+                inherited_count,
+                latest_gen,
+                latest_record_id,
+                max_explicit,
+                untagged_slots,
+                restored_note_total,
+            ) = row?;
+            let expected = restored_summaries.get(&work_id).map_or(
+                (false, 0_i64, None, None, None, None, 0_i64),
+                |(exp_inherited, gen_idx, record_id, stats, note_total)| {
+                    (
+                        true,
+                        *exp_inherited,
+                        Some(*gen_idx),
+                        Some(record_id.clone()),
+                        stats.max_explicit_episode,
+                        stats.untagged_episode_slots,
+                        *note_total,
+                    )
+                },
+            );
+            if (
+                has_restored,
+                inherited_count,
+                latest_gen,
+                latest_record_id,
+                max_explicit,
+                untagged_slots,
+                restored_note_total,
+            ) != expected
+            {
+                findings.push(format!(
+                    "work_completion_episode_bounds:{work_id}:restored_mismatch"
+                ));
+            }
+            seen_durable.insert(work_id);
+        }
+        for work_id in restored_summaries.keys() {
+            if !seen_durable.contains(work_id) {
+                findings.push(format!(
+                    "work_completion_episode_bounds:{work_id}:missing_durable_bounds"
+                ));
+            }
+        }
+    }
+    let mut evidence_stmt = connection.prepare(
+        "SELECT object_id, canonical_json FROM objects
+         WHERE object_kind = ?1
+           AND NOT EXISTS(
+               SELECT 1 FROM work_task_sync_evidence_imported foreign_record
+               WHERE foreign_record.object_id = objects.object_id
+           )
+         ORDER BY object_id",
+    )?;
+    let mut evidence_rows = evidence_stmt.query(["work_restored_evidence"])?;
+    while let Some(row) = evidence_rows.next()? {
+        let stored_hash: String = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
         let label = format!("work_restored_evidence:{stored_hash}");
         let Some(hash) = ObjectId::from_stored(stored_hash) else {
             findings.push(format!("{label}:invalid_id"));
@@ -1036,6 +1440,756 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
             &label,
             &mut findings,
         )?;
+    }
+    Ok(findings)
+}
+
+const WORK_RESTORED_COVERAGE_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_insert
+    AFTER INSERT ON work_restored_records
+    BEGIN
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
+               ))
+         WHERE work_id = NEW.work_id
+           AND EXISTS (
+               SELECT 1 FROM work_restored_binding_state
+               WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index;
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE record_id = NEW.record_id
+               ))
+         WHERE work_id = (
+             SELECT work_id FROM work_restored_binding_state
+             WHERE record_id = NEW.record_id
+         );
+        DELETE FROM work_restored_coverage
+         WHERE row_count = 0
+           AND work_id = (
+               SELECT work_id FROM work_restored_binding_state
+               WHERE record_id = NEW.record_id
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE record_id = NEW.record_id;
+        INSERT INTO work_restored_binding_state(work_id, generation_index, record_id, is_valid)
+        VALUES (
+            NEW.work_id,
+            NEW.generation_index,
+            NEW.record_id,
+            EXISTS (
+                SELECT 1
+                FROM work_items AS wi
+                JOIN objects AS o INDEXED BY objects_work_restored_record_binding
+                  ON o.object_id = NEW.record_id
+                 AND o.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.work_id') END = NEW.work_id
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(o.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(o.canonical_json, '$.generation_index') END = NEW.generation_index
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.item.work_id') END = NEW.work_id
+                WHERE wi.work_id = NEW.work_id
+            )
+        );
+        INSERT INTO work_restored_coverage(work_id, row_count, valid_binding_count)
+        VALUES (
+            NEW.work_id,
+            1,
+            (SELECT is_valid FROM work_restored_binding_state
+             WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index)
+        )
+        ON CONFLICT(work_id) DO UPDATE SET
+            row_count = row_count + 1,
+            valid_binding_count = valid_binding_count + excluded.valid_binding_count;
+    END;
+CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_delete
+    AFTER DELETE ON work_restored_records
+    BEGIN
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
+               ))
+         WHERE work_id = OLD.work_id
+           AND EXISTS (
+               SELECT 1 FROM work_restored_binding_state
+               WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index;
+        DELETE FROM work_restored_coverage
+         WHERE work_id = OLD.work_id AND row_count = 0;
+    END;
+CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_update
+    AFTER UPDATE OF work_id, generation_index, record_id ON work_restored_records
+    BEGIN
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
+               ))
+         WHERE work_id = OLD.work_id
+           AND EXISTS (
+               SELECT 1 FROM work_restored_binding_state
+               WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index;
+        DELETE FROM work_restored_coverage
+         WHERE work_id = OLD.work_id AND row_count = 0;
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
+               ))
+         WHERE work_id = NEW.work_id
+           AND EXISTS (
+               SELECT 1 FROM work_restored_binding_state
+               WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index;
+        UPDATE work_restored_coverage
+           SET row_count = MAX(0, row_count - 1),
+               valid_binding_count = MAX(0, valid_binding_count - (
+                   SELECT is_valid FROM work_restored_binding_state
+                   WHERE record_id = NEW.record_id
+               ))
+         WHERE work_id = (
+             SELECT work_id FROM work_restored_binding_state
+             WHERE record_id = NEW.record_id
+         );
+        DELETE FROM work_restored_coverage
+         WHERE row_count = 0
+           AND work_id = (
+               SELECT work_id FROM work_restored_binding_state
+               WHERE record_id = NEW.record_id
+           );
+        DELETE FROM work_restored_binding_state
+         WHERE record_id = NEW.record_id;
+        INSERT INTO work_restored_binding_state(work_id, generation_index, record_id, is_valid)
+        VALUES (
+            NEW.work_id,
+            NEW.generation_index,
+            NEW.record_id,
+            EXISTS (
+                SELECT 1
+                FROM work_items AS wi
+                JOIN objects AS o INDEXED BY objects_work_restored_record_binding
+                  ON o.object_id = NEW.record_id
+                 AND o.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.work_id') END = NEW.work_id
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(o.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(o.canonical_json, '$.generation_index') END = NEW.generation_index
+                 AND CASE WHEN json_valid(o.canonical_json) = 1
+                               AND json_type(o.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(o.canonical_json, '$.item.work_id') END = NEW.work_id
+                WHERE wi.work_id = NEW.work_id
+            )
+        );
+        INSERT INTO work_restored_coverage(work_id, row_count, valid_binding_count)
+        VALUES (
+            NEW.work_id,
+            1,
+            (SELECT is_valid FROM work_restored_binding_state
+             WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index)
+        )
+        ON CONFLICT(work_id) DO UPDATE SET
+            row_count = row_count + 1,
+            valid_binding_count = valid_binding_count + excluded.valid_binding_count;
+    END;
+CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_insert
+    AFTER INSERT ON objects
+    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id = NEW.object_id)
+    BEGIN
+        UPDATE work_restored_coverage
+           SET valid_binding_count = valid_binding_count + 1
+         WHERE work_id = (
+             SELECT s.work_id
+             FROM work_restored_binding_state AS s
+             JOIN work_items AS wi ON wi.work_id = s.work_id
+             WHERE s.record_id = NEW.object_id
+               AND s.is_valid = 0
+               AND NEW.object_kind = 'work_restored_record'
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                             AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                        THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
+         );
+        UPDATE work_restored_binding_state
+           SET is_valid = 1
+         WHERE record_id = NEW.object_id
+           AND is_valid = 0
+           AND EXISTS (
+               SELECT 1
+               FROM work_items AS wi
+               WHERE wi.work_id = work_restored_binding_state.work_id
+                 AND NEW.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
+           );
+        UPDATE work_restored_coverage
+           SET valid_binding_count = MAX(0, valid_binding_count - 1)
+         WHERE work_id = (
+             SELECT s.work_id
+             FROM work_restored_binding_state AS s
+             WHERE s.record_id = NEW.object_id
+               AND s.is_valid = 1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM work_items AS wi
+                   WHERE wi.work_id = s.work_id
+                     AND NEW.object_kind = 'work_restored_record'
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                                   AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                              THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
+               )
+         );
+        UPDATE work_restored_binding_state
+           SET is_valid = 0
+         WHERE record_id = NEW.object_id
+           AND is_valid = 1
+           AND NOT EXISTS (
+               SELECT 1
+               FROM work_items AS wi
+               WHERE wi.work_id = work_restored_binding_state.work_id
+                 AND NEW.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
+           );
+    END;
+CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_update
+    AFTER UPDATE OF object_id, object_kind, canonical_json ON objects
+    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id IN (OLD.object_id, NEW.object_id))
+    BEGIN
+        UPDATE work_restored_coverage
+           SET valid_binding_count = MAX(0, valid_binding_count - 1)
+         WHERE OLD.object_id != NEW.object_id
+           AND work_id = (
+               SELECT s.work_id
+               FROM work_restored_binding_state AS s
+               WHERE s.record_id = OLD.object_id AND s.is_valid = 1
+           );
+        UPDATE work_restored_binding_state
+           SET is_valid = 0
+         WHERE OLD.object_id != NEW.object_id
+           AND record_id = OLD.object_id
+           AND is_valid = 1;
+        UPDATE work_restored_coverage
+           SET valid_binding_count = valid_binding_count + 1
+         WHERE work_id = (
+             SELECT s.work_id
+             FROM work_restored_binding_state AS s
+             JOIN work_items AS wi ON wi.work_id = s.work_id
+             WHERE s.record_id = NEW.object_id
+               AND s.is_valid = 0
+               AND NEW.object_kind = 'work_restored_record'
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                             AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                        THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
+               AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                             AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                        THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
+         );
+        UPDATE work_restored_binding_state
+           SET is_valid = 1
+         WHERE record_id = NEW.object_id
+           AND is_valid = 0
+           AND EXISTS (
+               SELECT 1
+               FROM work_items AS wi
+               WHERE wi.work_id = work_restored_binding_state.work_id
+                 AND NEW.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
+           );
+        UPDATE work_restored_coverage
+           SET valid_binding_count = MAX(0, valid_binding_count - 1)
+         WHERE work_id = (
+             SELECT s.work_id
+             FROM work_restored_binding_state AS s
+             WHERE s.record_id = NEW.object_id
+               AND s.is_valid = 1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM work_items AS wi
+                   WHERE wi.work_id = s.work_id
+                     AND NEW.object_kind = 'work_restored_record'
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                                   AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                              THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
+                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                                   AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                              THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
+               )
+         );
+        UPDATE work_restored_binding_state
+           SET is_valid = 0
+         WHERE record_id = NEW.object_id
+           AND is_valid = 1
+           AND NOT EXISTS (
+               SELECT 1
+               FROM work_items AS wi
+               WHERE wi.work_id = work_restored_binding_state.work_id
+                 AND NEW.object_kind = 'work_restored_record'
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
+                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
+                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
+                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
+                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
+                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
+           );
+    END;
+CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_delete
+    AFTER DELETE ON objects
+    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id = OLD.object_id)
+    BEGIN
+        UPDATE work_restored_coverage
+           SET valid_binding_count = MAX(0, valid_binding_count - 1)
+         WHERE work_id = (
+             SELECT s.work_id
+             FROM work_restored_binding_state AS s
+             WHERE s.record_id = OLD.object_id AND s.is_valid = 1
+         );
+        UPDATE work_restored_binding_state
+           SET is_valid = 0
+         WHERE record_id = OLD.object_id AND is_valid = 1;
+    END;";
+
+pub(in crate::storage) const REBUILD_NATIVE_COMPLETION_COUNTS_SQL: &str = "SELECT entry.feed_id,
+            entry.work_id,
+            entry.position,
+            object.object_id,
+            object.canonical_json,
+            EXISTS(
+                SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
+                WHERE foreign_record.object_id = object.object_id
+            ) AS is_imported,
+            EXISTS(
+                SELECT 1 FROM work_items AS item
+                WHERE item.work_id = entry.work_id
+            ) AS item_exists
+     FROM work_feed_entries AS entry
+          INDEXED BY work_feed_entries_work_event_item
+     CROSS JOIN objects AS object
+       ON object.object_id = entry.object_id
+     WHERE entry.feed_kind = 'project'
+       AND entry.object_kind = 'work_event'
+       AND entry.work_id IS NOT NULL
+       AND object.object_kind = 'work_event'
+       AND (
+           json_valid(object.canonical_json) = 0
+           OR json_extract(object.canonical_json, '$.transition.kind')
+               IN ('completed', 'completion_reported', 'reopened')
+       )
+     ORDER BY entry.work_id ASC, entry.position DESC";
+
+fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<String>, StoreError> {
+    connection.execute("DELETE FROM work_native_completion_counts", [])?;
+    let mut findings = Vec::new();
+    let mut flagged_objects = std::collections::BTreeSet::new();
+    let mut rows = std::collections::BTreeMap::<String, (i64, i64, Option<(i64, String)>)>::new();
+
+    // Diagnose malformed NULL work_id feed entries separately so the main per-work
+    // streaming scan can traverse `work_feed_entries_work_event_item` with 0 SQLite sorts.
+    let mut null_work_stmt = connection.prepare(
+        "SELECT entry.object_id,
+                object.canonical_json,
+                EXISTS(
+                    SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
+                    WHERE foreign_record.object_id = object.object_id
+                ) AS is_imported
+         FROM work_feed_entries AS entry
+         JOIN objects AS object ON object.object_id = entry.object_id
+         WHERE entry.feed_kind = 'project'
+           AND entry.object_kind = 'work_event'
+           AND entry.work_id IS NULL
+           AND object.object_kind = 'work_event'
+           AND (
+               json_valid(object.canonical_json) = 0
+               OR json_extract(object.canonical_json, '$.transition.kind')
+                   IN ('completed', 'completion_reported', 'reopened')
+           )
+         ORDER BY entry.object_id",
+    )?;
+    for row in null_work_stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (object_id, bytes, is_imported) = row?;
+        if is_imported {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:imported_custody_conflict"
+            ));
+            flagged_objects.insert(object_id);
+            continue;
+        }
+        let decoded = crate::ObjectId::from_stored(object_id.clone())
+            .ok_or_else(|| StoreError::InvalidStoredKey(object_id.clone()))
+            .and_then(|id| {
+                crate::CanonicalObject::stored(&id, bytes)
+                    .and_then(|object| object.decode::<crate::WorkEvent>())
+            });
+        if decoded.is_err() {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:invalid_event"
+            ));
+        } else {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:binding_mismatch"
+            ));
+        }
+        flagged_objects.insert(object_id);
+    }
+
+    let mut current_group: Option<String> = None;
+    let mut current_work: Option<crate::WorkId> = None;
+    let mut current_work_flagged = false;
+    let mut current_boundaries: Vec<super::query::LifecycleBoundaryEntry> = Vec::new();
+    let flush_work_boundaries = |work_id: Option<crate::WorkId>,
+                                 work_flagged: &mut bool,
+                                 boundaries: &mut Vec<super::query::LifecycleBoundaryEntry>,
+                                 findings: &mut Vec<String>|
+     -> Result<(), StoreError> {
+        let skip = *work_flagged || boundaries.is_empty();
+        *work_flagged = false;
+        let Some(work_id) = work_id else {
+            boundaries.clear();
+            return Ok(());
+        };
+        if skip {
+            boundaries.clear();
+            return Ok(());
+        }
+        // Rows arrive in `position DESC` directly from `work_feed_entries_work_event_item`;
+        // reverse this single work item's tiny boundary list to ascending position order.
+        boundaries.reverse();
+        let durable = super::query::durable_episode_bounds(connection, work_id)?;
+        let res = super::query::validate_lifecycle_boundary_entries(
+            connection,
+            work_id,
+            durable.as_ref(),
+            boundaries,
+        );
+        boundaries.clear();
+        match res {
+            Ok(()) => Ok(()),
+            Err(StoreError::InvalidWorkProjection(detail)) => {
+                findings.push(format!(
+                    "work_native_completion_counts:{}:lifecycle_boundary_invalid:{detail}",
+                    work_id.0
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    };
+    let mut statement = connection.prepare(REBUILD_NATIVE_COMPLETION_COUNTS_SQL)?;
+    for row in statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+            row.get::<_, bool>(5)?,
+            row.get::<_, bool>(6)?,
+        ))
+    })? {
+        let (feed_id, entry_work_id, position, object_id, bytes, is_imported, item_exists) = row?;
+        if current_group.as_deref() != Some(entry_work_id.as_str()) {
+            flush_work_boundaries(
+                current_work.take(),
+                &mut current_work_flagged,
+                &mut current_boundaries,
+                &mut findings,
+            )?;
+            current_group = Some(entry_work_id.clone());
+        }
+        if is_imported {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:imported_custody_conflict"
+            ));
+            flagged_objects.insert(object_id);
+            current_work_flagged = true;
+            continue;
+        }
+        let decoded = crate::ObjectId::from_stored(object_id.clone())
+            .ok_or_else(|| StoreError::InvalidStoredKey(object_id.clone()))
+            .and_then(|id| {
+                crate::CanonicalObject::stored(&id, bytes)
+                    .and_then(|object| object.decode::<crate::WorkEvent>())
+            });
+        let Ok(event) = decoded else {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:invalid_event"
+            ));
+            flagged_objects.insert(object_id);
+            current_work_flagged = true;
+            continue;
+        };
+        let canonical_work_id = event.work_id.0.to_string();
+        if entry_work_id != canonical_work_id || event.project_id.0 != feed_id || !item_exists {
+            findings.push(format!(
+                "work_native_completion_counts:{object_id}:binding_mismatch"
+            ));
+            flagged_objects.insert(object_id);
+            current_work_flagged = true;
+            continue;
+        }
+        let Some(boundary_entry) = super::query::LifecycleBoundaryEntry::from_work_event(&event)
+        else {
+            continue;
+        };
+        let is_completed = matches!(
+            boundary_entry,
+            super::query::LifecycleBoundaryEntry::Completed { .. }
+        );
+        let work_id = event.work_id;
+        if current_work.is_none() {
+            current_work = Some(work_id);
+        }
+        current_boundaries.push(boundary_entry);
+        let entry = rows.entry(canonical_work_id).or_insert((0, 0, None));
+        if is_completed {
+            entry.0 += 1;
+        }
+        entry.1 += 1;
+        let candidate = (position, object_id);
+        if entry.2.as_ref().is_none_or(|prev| {
+            candidate.0 > prev.0 || (candidate.0 == prev.0 && candidate.1 > prev.1)
+        }) {
+            entry.2 = Some(candidate);
+        }
+    }
+    flush_work_boundaries(
+        current_work.take(),
+        &mut current_work_flagged,
+        &mut current_boundaries,
+        &mut findings,
+    )?;
+
+    let mut orphaned_stmt = connection.prepare(
+        "SELECT object.object_id
+         FROM objects AS object
+         WHERE object.object_kind = 'work_event'
+           AND json_valid(object.canonical_json) = 1
+           AND json_extract(object.canonical_json, '$.transition.kind')
+               IN ('completed', 'completion_reported', 'reopened')
+           AND NOT EXISTS(
+               SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
+               WHERE foreign_record.object_id = object.object_id
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM work_feed_entries AS entry
+               WHERE entry.feed_kind = 'project'
+                 AND entry.feed_id = json_extract(object.canonical_json, '$.project_id')
+                 AND entry.object_kind = 'work_event'
+                 AND entry.object_id = object.object_id
+                 AND entry.work_id = json_extract(object.canonical_json, '$.work_id')
+           )
+         ORDER BY object.object_id",
+    )?;
+    for row in orphaned_stmt.query_map([], |row| row.get::<_, String>(0))? {
+        let object_id = row?;
+        if flagged_objects.contains(&object_id) {
+            continue;
+        }
+        findings.push(format!(
+            "work_native_completion_counts:{object_id}:missing_project_feed_entry"
+        ));
+    }
+
+    if findings.is_empty() {
+        let mut durable_stmt = connection.prepare(
+            "SELECT work_id, native_completed, native_lifecycle_count,
+                    latest_lifecycle_position, latest_lifecycle_event_id
+             FROM work_completion_episode_bounds
+             ORDER BY work_id",
+        )?;
+        let mut seen_durable = std::collections::BTreeSet::new();
+        for row in durable_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })? {
+            let (work_id, durable_completed, durable_lifecycle, durable_pos, durable_event_id) =
+                row?;
+            let expected = rows.get(&work_id).map_or(
+                (0_i64, 0_i64, None, None),
+                |(completed_count, lifecycle_count, latest)| {
+                    (
+                        *completed_count,
+                        *lifecycle_count,
+                        latest.as_ref().map(|(pos, _)| *pos),
+                        latest.as_ref().map(|(_, id)| id.clone()),
+                    )
+                },
+            );
+            if (
+                durable_completed,
+                durable_lifecycle,
+                durable_pos,
+                durable_event_id,
+            ) != expected
+            {
+                findings.push(format!(
+                    "work_completion_episode_bounds:{work_id}:lifecycle_mismatch"
+                ));
+            }
+            seen_durable.insert(work_id);
+        }
+        for work_id in rows.keys() {
+            if !seen_durable.contains(work_id) {
+                findings.push(format!(
+                    "work_completion_episode_bounds:{work_id}:missing_durable_bounds"
+                ));
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        let mut completed_runs_stmt = connection.prepare(
+            "SELECT DISTINCT work_id
+             FROM work_runs
+             WHERE state = 'completed' OR completion_seal_id IS NOT NULL
+             ORDER BY work_id",
+        )?;
+        for row in completed_runs_stmt.query_map([], |row| row.get::<_, String>(0))? {
+            let work_id_str = row?;
+            if !rows.contains_key(&work_id_str) {
+                findings.push(format!(
+                    "work_native_completion_counts:{work_id_str}:missing_completed_lifecycle_boundary"
+                ));
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        let mut insert = connection.prepare(
+            "INSERT INTO work_native_completion_counts
+                 (work_id, native_completed, native_lifecycle_count,
+                  latest_lifecycle_position, latest_lifecycle_event_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (work_id, (native_completed, native_lifecycle_count, latest)) in rows {
+            let (pos, event_id) = match latest {
+                Some((pos, id)) => (Some(pos), Some(id)),
+                None => (None, None),
+            };
+            insert.execute(rusqlite::params![
+                work_id,
+                native_completed,
+                native_lifecycle_count,
+                pos,
+                event_id
+            ])?;
+        }
     }
     Ok(findings)
 }

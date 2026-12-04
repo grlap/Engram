@@ -365,6 +365,10 @@ fn with_feed_witnesses(
                 position,
                 object_kind,
                 object_id: ObjectId::from_stored(id).unwrap(),
+                withheld_reason: None,
+                withheld_work_id: None,
+                withheld_parent_id: None,
+                withheld_child_requirement: None,
             }
         })
         .collect::<Vec<_>>();

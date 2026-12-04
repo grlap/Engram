@@ -106,10 +106,11 @@ impl SqliteStore {
         let mut evidence_rows = HashMap::new();
         let mut gate_heads = HashMap::new();
         let mut completion_rows = HashMap::new();
+        let mut latest_lifecycle_rows = HashMap::<String, (i64, i64, ObjectId)>::new();
         let mut waived = Vec::new();
         let mut audit = super::super::root_state::Audit::default();
 
-        seed_restored_projection_expectations(
+        let restored_episode_stats = seed_restored_projection_expectations(
             connection,
             inventory,
             &mut work_items,
@@ -213,6 +214,21 @@ impl SqliteStore {
             {
                 invalid.push(format!("{label}:relation_fingerprint"));
                 continue;
+            }
+            if matches!(
+                event.transition,
+                WorkTransition::Completed { .. }
+                    | WorkTransition::CompletionReported { .. }
+                    | WorkTransition::Reopened { .. }
+            ) {
+                latest_lifecycle_rows
+                    .entry(event.work_id.0.to_string())
+                    .and_modify(|(count, pos, id)| {
+                        *count += 1;
+                        *pos = position;
+                        *id = hash.clone();
+                    })
+                    .or_insert((1, position, hash.clone()));
             }
             match &event.transition {
                 WorkTransition::CompletionReported { .. } => {
@@ -572,6 +588,21 @@ impl SqliteStore {
             &mut checked,
             &mut invalid,
         )?;
+        verify_native_completion_counts(
+            connection,
+            &completion_rows,
+            &latest_lifecycle_rows,
+            &mut checked,
+            &mut invalid,
+        )?;
+        verify_completion_episode_bounds(
+            connection,
+            &restored_episode_stats,
+            &completion_rows,
+            &latest_lifecycle_rows,
+            &mut checked,
+            &mut invalid,
+        )?;
         verify_work_feed_integrity(
             connection,
             &work_items,
@@ -640,6 +671,7 @@ fn report_each_seal_representation_loss_once(invalid: &mut Vec<String>) {
 
 #[allow(
     clippy::too_many_arguments,
+    clippy::type_complexity,
     reason = "integrity reconstruction fills the same projection maps as native event replay"
 )]
 fn seed_restored_projection_expectations(
@@ -652,10 +684,24 @@ fn seed_restored_projection_expectations(
     relation_bases: &mut HashMap<WorkId, WorkRelationBasis>,
     checked: &mut usize,
     invalid: &mut Vec<String>,
-) -> Result<(), StoreError> {
+) -> Result<
+    HashMap<
+        WorkId,
+        (
+            i64,
+            i64,
+            ObjectId,
+            super::super::query::RestoredEpisodeStats,
+            i64,
+        ),
+    >,
+    StoreError,
+> {
     let rows = connection
         .prepare(
             "SELECT record.work_id, record.generation_index, record.record_id,
+                    record.max_explicit_episode, record.untagged_episode_slots,
+                    record.note_count,
                     object.object_kind, object.canonical_json
              FROM work_restored_records record
              LEFT JOIN objects object ON object.object_id = record.record_id
@@ -666,8 +712,13 @@ fn seed_restored_projection_expectations(
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<Vec<u8>>>(4)?,
+                super::super::query::RestoredEpisodeStats {
+                    max_explicit_episode: row.get(3)?,
+                    untagged_episode_slots: row.get(4)?,
+                },
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -696,7 +747,28 @@ fn seed_restored_projection_expectations(
                 .collect::<Result<HashSet<_>, _>>()?
         };
     let mut next_generation = HashMap::<WorkId, i64>::new();
-    for (stored_work_id, generation, stored_hash, object_kind, bytes) in rows {
+    let mut expected_binding_state = HashMap::<(String, i64), String>::new();
+    let mut saw_local = HashSet::<WorkId>::new();
+    let mut prev_episode_stats = HashMap::<
+        WorkId,
+        (
+            i64,
+            i64,
+            ObjectId,
+            super::super::query::RestoredEpisodeStats,
+            i64,
+        ),
+    >::new();
+    for (
+        stored_work_id,
+        generation,
+        stored_hash,
+        stored_stats,
+        stored_note_count,
+        object_kind,
+        bytes,
+    ) in rows
+    {
         *checked += 1;
         let label = format!("work_restored_record:{stored_work_id}:{generation}:{stored_hash}");
         let parsed = parse_work_id(&stored_work_id);
@@ -716,17 +788,38 @@ fn seed_restored_projection_expectations(
             continue;
         };
         let expected_generation = next_generation.entry(work_id).or_default();
+        let (prev_inherited, prev, prev_notes) = prev_episode_stats.get(&work_id).map_or_else(
+            || {
+                (
+                    0i64,
+                    super::super::query::RestoredEpisodeStats::initial(),
+                    0i64,
+                )
+            },
+            |(inherited, _, _, stats, notes)| (*inherited, *stats, *notes),
+        );
+        let expected_stats = super::super::query::next_restored_episode_stats(prev, &record);
         let internally_bound = object_kind.as_deref() == Some("work_restored_record")
             && record.schema_version == crate::WORK_GRAPH_SNAPSHOT_SCHEMA_VERSION
             && record.work_id == work_id
             && record.item.work_id == work_id
             && i64::try_from(record.generation_index).ok() == Some(generation)
-            && generation == *expected_generation;
+            && generation == *expected_generation
+            && stored_stats == expected_stats
+            && i64::try_from(record.history.notes.len()).ok() == Some(stored_note_count);
         if !internally_bound {
             invalid.push(label);
             continue;
         }
+        let Some(total_notes) = prev_notes.checked_add(stored_note_count) else {
+            invalid.push(label);
+            continue;
+        };
         *expected_generation += 1;
+        expected_binding_state.insert(
+            (work_id.0.to_string(), generation),
+            hash.as_str().to_owned(),
+        );
         // Audit every inherited notice, including captures omitted by bounded
         // reads. No native proposal objects are created when history is restored.
         let source_audit = load_work_item(connection, work_id).and_then(|item| {
@@ -735,7 +828,41 @@ fn seed_restored_projection_expectations(
         if let Err(error) = source_audit {
             invalid.push(format!("{label}:source_notice:{error}"));
         }
-        if !reported.contains(hash.as_str()) {
+        let (correction, proof_failed) =
+            match super::super::task_sync::reported::is_linked_correction_proof(connection, &record)
+            {
+                Ok(flag) => (flag, false),
+                Err(
+                    error @ (StoreError::InvalidWorkProjection(_)
+                    | StoreError::InvalidWork(_)
+                    | StoreError::InvalidStoredKey(_)),
+                ) => {
+                    invalid.push(format!("{label}:linked_correction_proof:{error}"));
+                    (false, true)
+                }
+                Err(error) => return Err(error),
+            };
+        let is_local_record = reported.contains(hash.as_str()) || correction || proof_failed;
+        let next_inherited = if is_local_record {
+            saw_local.insert(work_id);
+            prev_inherited
+        } else {
+            if saw_local.contains(&work_id) {
+                invalid.push(format!("{label}:inherited_after_local"));
+            }
+            prev_inherited.saturating_add(1)
+        };
+        prev_episode_stats.insert(
+            work_id,
+            (
+                next_inherited,
+                generation,
+                hash.clone(),
+                expected_stats,
+                total_notes,
+            ),
+        );
+        if !reported.contains(hash.as_str()) && !correction && !proof_failed {
             latest.insert(work_id, (generation, hash, record));
         }
     }
@@ -841,6 +968,335 @@ fn seed_restored_projection_expectations(
             .active_blockers
             .sort_by(|left, right| left.blocker_id.cmp(&right.blocker_id));
         relation_bases.insert(work_id, restored_basis);
+    }
+
+    // Verify incrementally maintained `work_restored_coverage` against canonical counts.
+    let mut expected_coverage = HashMap::<String, i64>::new();
+    for (work_id, &count) in &next_generation {
+        if count > 0 {
+            expected_coverage.insert(work_id.0.to_string(), count);
+        }
+    }
+    let stored_coverage = connection
+        .prepare(
+            "SELECT work_id, row_count, valid_binding_count
+             FROM work_restored_coverage
+             ORDER BY work_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen_coverage = HashSet::with_capacity(stored_coverage.len());
+    for (work_id, row_count, valid_binding_count) in stored_coverage {
+        *checked += 1;
+        seen_coverage.insert(work_id.clone());
+        if expected_coverage.get(&work_id) != Some(&row_count) || valid_binding_count != row_count {
+            invalid.push(format!("work_restored_coverage:{work_id}"));
+        }
+    }
+    let mut missing_coverage: Vec<&String> = expected_coverage
+        .keys()
+        .filter(|work_id| !seen_coverage.contains(*work_id))
+        .collect();
+    missing_coverage.sort();
+    for work_id in missing_coverage {
+        *checked += 1;
+        invalid.push(format!("work_restored_coverage:{work_id}"));
+    }
+
+    // Verify incrementally maintained `work_restored_binding_state` against canonical rows.
+    let stored_binding_state = connection
+        .prepare(
+            "SELECT work_id, generation_index, record_id, is_valid
+             FROM work_restored_binding_state
+             ORDER BY work_id, generation_index",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen_binding_state = HashSet::with_capacity(stored_binding_state.len());
+    for (work_id, generation_index, record_id, is_valid) in stored_binding_state {
+        *checked += 1;
+        let key = (work_id.clone(), generation_index);
+        seen_binding_state.insert(key.clone());
+        if expected_binding_state.get(&key) != Some(&record_id) || is_valid != 1 {
+            invalid.push(format!(
+                "work_restored_binding_state:{work_id}:{generation_index}"
+            ));
+        }
+    }
+    let mut missing_binding_state: Vec<&(String, i64)> = expected_binding_state
+        .keys()
+        .filter(|key| !seen_binding_state.contains(*key))
+        .collect();
+    missing_binding_state.sort();
+    for (work_id, generation_index) in missing_binding_state {
+        *checked += 1;
+        invalid.push(format!(
+            "work_restored_binding_state:{work_id}:{generation_index}"
+        ));
+    }
+    Ok(prev_episode_stats)
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "verifies durable episode bounds against canonical restored, completion, and lifecycle projections"
+)]
+fn verify_completion_episode_bounds(
+    connection: &Connection,
+    restored_episode_stats: &HashMap<
+        WorkId,
+        (
+            i64,
+            i64,
+            ObjectId,
+            super::super::query::RestoredEpisodeStats,
+            i64,
+        ),
+    >,
+    completion_rows: &HashMap<String, (String, String, String, serde_json::Value)>,
+    latest_lifecycle_rows: &HashMap<String, (i64, i64, ObjectId)>,
+    checked: &mut usize,
+    invalid: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let mut expected = HashMap::<String, super::super::query::DurableEpisodeBounds>::new();
+    for (work_id, (inherited_count, generation, record_id, stats, note_total)) in
+        restored_episode_stats
+    {
+        expected.insert(
+            work_id.0.to_string(),
+            super::super::query::DurableEpisodeBounds {
+                has_restored: true,
+                inherited_restored_count: *inherited_count,
+                latest_restored_generation: Some(*generation),
+                latest_restored_record_id: Some(record_id.clone()),
+                restored: Some(*stats),
+                restored_note_total: *note_total,
+                native_completed: 0,
+                native_lifecycle_count: 0,
+                latest_lifecycle_position: None,
+                latest_lifecycle_event_id: None,
+            },
+        );
+    }
+    for (work_id, _, _, _) in completion_rows.values() {
+        expected
+            .entry(work_id.clone())
+            .and_modify(|entry| entry.native_completed += 1)
+            .or_insert(super::super::query::DurableEpisodeBounds {
+                has_restored: false,
+                inherited_restored_count: 0,
+                latest_restored_generation: None,
+                latest_restored_record_id: None,
+                restored: None,
+                restored_note_total: 0,
+                native_completed: 1,
+                native_lifecycle_count: 0,
+                latest_lifecycle_position: None,
+                latest_lifecycle_event_id: None,
+            });
+    }
+    for (work_id, (lifecycle_count, position, event_id)) in latest_lifecycle_rows {
+        expected
+            .entry(work_id.clone())
+            .and_modify(|entry| {
+                entry.native_lifecycle_count = *lifecycle_count;
+                entry.latest_lifecycle_position = Some(*position);
+                entry.latest_lifecycle_event_id = Some(event_id.clone());
+            })
+            .or_insert(super::super::query::DurableEpisodeBounds {
+                has_restored: false,
+                inherited_restored_count: 0,
+                latest_restored_generation: None,
+                latest_restored_record_id: None,
+                restored: None,
+                restored_note_total: 0,
+                native_completed: 0,
+                native_lifecycle_count: *lifecycle_count,
+                latest_lifecycle_position: Some(*position),
+                latest_lifecycle_event_id: Some(event_id.clone()),
+            });
+    }
+    let stored = connection
+        .prepare(
+            "SELECT work_id, has_restored, inherited_restored_count,
+                    latest_restored_generation, latest_restored_record_id,
+                    max_explicit_episode, untagged_episode_slots, restored_note_total,
+                    native_completed, native_lifecycle_count,
+                    latest_lifecycle_position, latest_lifecycle_event_id
+             FROM work_completion_episode_bounds
+             ORDER BY work_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = HashSet::with_capacity(stored.len());
+    for (
+        work_id,
+        has_restored,
+        inherited_restored_count,
+        latest_restored_generation,
+        raw_record_id,
+        max_explicit_episode,
+        untagged_episode_slots,
+        restored_note_total,
+        native_completed,
+        native_lifecycle_count,
+        latest_lifecycle_position,
+        raw_lifecycle_event_id,
+    ) in stored
+    {
+        *checked += 1;
+        seen.insert(work_id.clone());
+        let canonical_id =
+            parse_work_id(&work_id).is_ok_and(|parsed| parsed.0.to_string() == work_id);
+        let parsed_record_id = match raw_record_id {
+            Some(raw) => {
+                if let Some(id) = ObjectId::from_stored(raw) {
+                    Some(id)
+                } else {
+                    invalid.push(format!("work_completion_episode_bounds:{work_id}"));
+                    continue;
+                }
+            }
+            None => None,
+        };
+        let parsed_lifecycle_event_id = match raw_lifecycle_event_id {
+            Some(raw) => {
+                if let Some(id) = ObjectId::from_stored(raw) {
+                    Some(id)
+                } else {
+                    invalid.push(format!("work_completion_episode_bounds:{work_id}"));
+                    continue;
+                }
+            }
+            None => None,
+        };
+        let bounds = super::super::query::DurableEpisodeBounds {
+            has_restored,
+            inherited_restored_count,
+            latest_restored_generation,
+            latest_restored_record_id: parsed_record_id,
+            restored: has_restored.then_some(super::super::query::RestoredEpisodeStats {
+                max_explicit_episode,
+                untagged_episode_slots,
+            }),
+            restored_note_total,
+            native_completed,
+            native_lifecycle_count,
+            latest_lifecycle_position,
+            latest_lifecycle_event_id: parsed_lifecycle_event_id,
+        };
+        if !canonical_id || expected.get(&work_id) != Some(&bounds) {
+            invalid.push(format!("work_completion_episode_bounds:{work_id}"));
+        }
+    }
+    let mut missing: Vec<&String> = expected
+        .keys()
+        .filter(|work_id| !seen.contains(*work_id))
+        .collect();
+    missing.sort();
+    for work_id in missing {
+        *checked += 1;
+        invalid.push(format!("work_completion_episode_bounds:{work_id}"));
+    }
+    Ok(())
+}
+
+fn verify_native_completion_counts(
+    connection: &Connection,
+    completion_rows: &HashMap<String, (String, String, String, serde_json::Value)>,
+    latest_lifecycle_rows: &HashMap<String, (i64, i64, ObjectId)>,
+    checked: &mut usize,
+    invalid: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let mut expected = HashMap::<String, (i64, i64, Option<i64>, Option<ObjectId>)>::new();
+    for (work_id, _, _, _) in completion_rows.values() {
+        expected
+            .entry(work_id.clone())
+            .and_modify(|(count, _, _, _)| *count += 1)
+            .or_insert((1, 0, None, None));
+    }
+    for (work_id, (lifecycle_count, position, event_id)) in latest_lifecycle_rows {
+        expected
+            .entry(work_id.clone())
+            .and_modify(|(_, count, pos, id)| {
+                *count = *lifecycle_count;
+                *pos = Some(*position);
+                *id = Some(event_id.clone());
+            })
+            .or_insert((0, *lifecycle_count, Some(*position), Some(event_id.clone())));
+    }
+    let stored = connection
+        .prepare(
+            "SELECT work_id, native_completed, native_lifecycle_count,
+                    latest_lifecycle_position, latest_lifecycle_event_id
+             FROM work_native_completion_counts
+             ORDER BY work_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = HashSet::with_capacity(stored.len());
+    for (work_id, count, lifecycle_count, position, raw_event_id) in stored {
+        *checked += 1;
+        seen.insert(work_id.clone());
+        let parsed_event_id = match raw_event_id {
+            Some(raw) => {
+                if let Some(id) = ObjectId::from_stored(raw) {
+                    Some(id)
+                } else {
+                    invalid.push(format!("work_native_completion_counts:{work_id}"));
+                    continue;
+                }
+            }
+            None => None,
+        };
+        if expected.get(&work_id) != Some(&(count, lifecycle_count, position, parsed_event_id)) {
+            invalid.push(format!("work_native_completion_counts:{work_id}"));
+        }
+    }
+    let mut missing: Vec<&String> = expected
+        .keys()
+        .filter(|work_id| !seen.contains(*work_id))
+        .collect();
+    missing.sort();
+    for work_id in missing {
+        *checked += 1;
+        invalid.push(format!("work_native_completion_counts:{work_id}"));
     }
     Ok(())
 }

@@ -49,15 +49,36 @@ pub(super) fn classify_binding(error: StoreError) -> StoreError {
     }
 }
 
+type WitnessMemberMap = BTreeMap<crate::WorkId, crate::task_sync::TaskDocument>;
+type CachedWitnessEntry = (crate::ProjectId, std::rc::Rc<WitnessMemberMap>);
+
 struct OriginScope {
     owner: std::rc::Rc<()>,
     connection: usize,
     changes: u64,
     origins: HashMap<ObjectId, ImportOrigin>,
     planning: HashMap<ObjectId, std::rc::Rc<PlanningRecord>>,
+    witness_members: HashMap<ObjectId, CachedWitnessEntry>,
+    withdrawals: HashMap<crate::WorkId, std::collections::BTreeSet<ObjectId>>,
     publications: HashMap<crate::WorkId, Vec<crate::task_sync::TaskDocument>>,
     publication_snapshots: HashMap<(ObjectId, String), std::rc::Rc<PublicationSnapshot>>,
+    evidence_admissions: super::evidence::BoundedAdmissionCache,
     publication_started: std::time::Instant,
+}
+
+impl OriginScope {
+    fn sync_changes(&mut self, connection: &Connection) {
+        let changes = connection.total_changes();
+        if self.changes != changes {
+            self.origins.clear();
+            self.planning.clear();
+            self.witness_members.clear();
+            self.withdrawals.clear();
+            self.publications.clear();
+            self.evidence_admissions.clear();
+            self.changes = changes;
+        }
+    }
 }
 
 pub(super) struct PlanningRecord {
@@ -68,6 +89,34 @@ pub(super) struct PlanningRecord {
 struct PublicationSnapshot {
     commit: crate::task_sync::git::CommitObject,
     documents: BTreeMap<crate::WorkId, crate::task_sync::TaskDocument>,
+}
+
+pub(super) fn withdrawn_notes(
+    connection: &Connection,
+    work: crate::WorkId,
+    load: impl FnOnce() -> Result<std::collections::BTreeSet<ObjectId>, StoreError>,
+) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
+    let cached = ORIGIN_SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        let scope = scopes
+            .last_mut()
+            .ok_or_else(|| invalid("withdrawal read outside snapshot scope"))?;
+        if scope.connection != std::ptr::from_ref(connection) as usize {
+            return Err(invalid("withdrawal read on a different connection"));
+        }
+        scope.sync_changes(connection);
+        Ok(scope.withdrawals.get(&work).cloned())
+    })?;
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let result = load()?;
+    ORIGIN_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.withdrawals.insert(work, result.clone());
+        }
+    });
+    Ok(result)
 }
 
 #[derive(Debug)]
@@ -101,6 +150,9 @@ thread_local! {
     pub(super) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     pub(super) static PLANNING_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static WITNESS_OBJECT_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     #[cfg(test)]
     pub(super) static PUBLICATION_SNAPSHOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -139,8 +191,11 @@ pub(in crate::storage) fn enter_origin_scope(
             changes: connection.total_changes(),
             origins: HashMap::new(),
             planning: HashMap::new(),
+            witness_members: HashMap::new(),
+            withdrawals: HashMap::new(),
             publications: HashMap::new(),
             publication_snapshots: HashMap::new(),
+            evidence_admissions: super::evidence::BoundedAdmissionCache::default(),
             publication_started: std::time::Instant::now(),
         });
     });
@@ -156,13 +211,7 @@ fn lookup(connection: &Connection, id: &ObjectId) -> Result<ImportOrigin, StoreE
         if scope.connection != std::ptr::from_ref(connection) as usize {
             return Err(invalid("task origin read on a different connection"));
         }
-        let changes = connection.total_changes();
-        if scope.changes != changes {
-            scope.origins.clear();
-            scope.planning.clear();
-            scope.publications.clear();
-            scope.changes = changes;
-        }
+        scope.sync_changes(connection);
         if let Some(origin) = scope.origins.get(id) {
             return Ok(origin.clone());
         }
@@ -186,12 +235,7 @@ pub(super) fn planning_record(
         if scope.connection != std::ptr::from_ref(connection) as usize {
             return Err(invalid("planning read on a different connection"));
         }
-        if scope.changes != connection.total_changes() {
-            scope.origins.clear();
-            scope.planning.clear();
-            scope.publications.clear();
-            scope.changes = connection.total_changes();
-        }
+        scope.sync_changes(connection);
         if let Some(cached) = scope.planning.get(id) {
             if cached.record.project_id != *project {
                 return Err(invalid("shared planning belongs to another project"));
@@ -220,6 +264,184 @@ pub(super) fn planning_record(
     })
 }
 
+pub(in crate::storage) enum ScopedAdmissionLookup {
+    NoScope,
+    Miss,
+    Hit(std::rc::Rc<HashSet<ObjectId>>),
+}
+
+/// Looks up a cached canonical `task_sync_evidence_admission` imported-object
+/// set inside an active `OriginScope` for `connection`.
+pub(in crate::storage) fn evidence_admission_lookup_in_scope(
+    connection: &Connection,
+    admission_id: &str,
+) -> ScopedAdmissionLookup {
+    let key = std::ptr::from_ref(connection) as usize;
+    ORIGIN_SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        let Some(scope) = scopes.last_mut().filter(|s| s.connection == key) else {
+            return ScopedAdmissionLookup::NoScope;
+        };
+        scope.sync_changes(connection);
+        match scope.evidence_admissions.get(admission_id) {
+            Some(hit) => ScopedAdmissionLookup::Hit(hit),
+            None => ScopedAdmissionLookup::Miss,
+        }
+    })
+}
+
+/// Inserts a decoded canonical `task_sync_evidence_admission` imported-object
+/// set into the active `OriginScope`'s bounded FIFO cache.
+pub(in crate::storage) fn evidence_admission_store_in_scope(
+    connection: &Connection,
+    admission_id: String,
+    members: std::rc::Rc<HashSet<ObjectId>>,
+) {
+    let key = std::ptr::from_ref(connection) as usize;
+    ORIGIN_SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        if let Some(scope) = scopes.last_mut().filter(|s| s.connection == key) {
+            scope.evidence_admissions.insert(admission_id, members);
+        }
+    });
+}
+
+/// Uses the snapshot-scoped planning cache when `connection` has an active
+/// `OriginScope`, otherwise falls back to direct canonical decoding.
+pub(super) fn planning_record_cached_or_direct(
+    connection: &Connection,
+    id: &ObjectId,
+    project: &crate::ProjectId,
+) -> Result<std::rc::Rc<PlanningRecord>, StoreError> {
+    let has_scope = ORIGIN_SCOPES.with(|scopes| {
+        scopes
+            .borrow()
+            .last()
+            .is_some_and(|scope| scope.connection == std::ptr::from_ref(connection) as usize)
+    });
+    if has_scope {
+        return planning_record(connection, id, project);
+    }
+    #[cfg(test)]
+    PLANNING_DECODES.with(|count| count.set(count.get() + 1));
+    let record = super::folder::retained_planning_on(connection, id, project)?;
+    let notes = record
+        .changes
+        .iter()
+        .filter_map(|(work, task)| task.as_ref().map(|task| (work, task)))
+        .flat_map(|(work, task)| {
+            task.notes
+                .iter()
+                .enumerate()
+                .map(move |(index, note)| ((*work, note.id.clone()), index))
+        })
+        .collect();
+    Ok(std::rc::Rc::new(PlanningRecord { record, notes }))
+}
+
+/// Resolves one canonical task document from an immutable historical witness
+/// record, sharing decoded batch objects across all tasks in the current
+/// `OriginScope` without re-reading or re-validating `objects.canonical_json`.
+pub(super) fn canonical_witness_document(
+    connection: &Connection,
+    record_id: &ObjectId,
+    project: &crate::ProjectId,
+    work_id: crate::WorkId,
+) -> Result<Option<crate::task_sync::TaskDocument>, StoreError> {
+    let has_scope = ORIGIN_SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        let Some(scope) = scopes.last_mut() else {
+            return false;
+        };
+        if scope.connection != std::ptr::from_ref(connection) as usize {
+            return false;
+        }
+        scope.sync_changes(connection);
+        true
+    });
+    if has_scope {
+        let cached = ORIGIN_SCOPES.with(|scopes| {
+            let scopes = scopes.borrow();
+            let scope = scopes.last()?;
+            if let Some(plan) = scope.planning.get(record_id) {
+                return Some(if plan.record.project_id == *project {
+                    Ok(plan
+                        .record
+                        .changes
+                        .get(&work_id)
+                        .and_then(Option::as_ref)
+                        .cloned())
+                } else {
+                    Err(invalid("shared planning belongs to another project"))
+                });
+            }
+            if let Some((cached_project, members)) = scope.witness_members.get(record_id) {
+                return Some(if cached_project == project {
+                    Ok(members.get(&work_id).cloned())
+                } else {
+                    Err(StoreError::InvalidWorkProjection(
+                        "canonical source member belongs to another project".into(),
+                    ))
+                });
+            }
+            None
+        });
+        if let Some(result) = cached {
+            return result;
+        }
+    }
+    #[cfg(test)]
+    WITNESS_OBJECT_READS.with(|count| count.set(count.get().saturating_add(1)));
+    let object_kind: String = rusqlite::OptionalExtension::optional(
+        connection
+            .prepare_cached("SELECT object_kind FROM objects WHERE object_id=?1")?
+            .query_row([record_id.as_str()], |row| row.get(0)),
+    )?
+    .ok_or_else(|| {
+        StoreError::InvalidWorkProjection(
+            "historical witness record is missing from canonical objects".into(),
+        )
+    })?;
+    if object_kind == super::folder::IMPORT_PLANNING_KIND {
+        let plan = planning_record_cached_or_direct(connection, record_id, project)?;
+        return Ok(plan
+            .record
+            .changes
+            .get(&work_id)
+            .and_then(Option::as_ref)
+            .cloned());
+    }
+    let canonical_bytes: Vec<u8> = rusqlite::OptionalExtension::optional(
+        connection
+            .prepare_cached("SELECT canonical_json FROM objects WHERE object_id=?1")?
+            .query_row([record_id.as_str()], |row| row.get(0)),
+    )?
+    .ok_or_else(|| {
+        StoreError::InvalidWorkProjection(
+            "historical witness record is missing from canonical objects".into(),
+        )
+    })?;
+    let canonical = crate::CanonicalObject::stored(record_id, canonical_bytes)?;
+    let members = std::rc::Rc::new(super::closure::documents::canonical_members(
+        &object_kind,
+        &canonical,
+        project,
+    )?);
+    let doc = members.get(&work_id).cloned();
+    if has_scope {
+        ORIGIN_SCOPES.with(|scopes| {
+            if let Some(scope) = scopes.borrow_mut().last_mut()
+                && scope.connection == std::ptr::from_ref(connection) as usize
+            {
+                scope
+                    .witness_members
+                    .insert(record_id.clone(), (project.clone(), members));
+            }
+        });
+    }
+    Ok(doc)
+}
+
 pub(super) fn published_members(
     connection: &Connection,
     item: &WorkItem,
@@ -232,12 +454,7 @@ pub(super) fn published_members(
         if scope.connection != std::ptr::from_ref(connection) as usize {
             return Err(invalid("publication read on a different connection"));
         }
-        if scope.changes != connection.total_changes() {
-            scope.origins.clear();
-            scope.planning.clear();
-            scope.publications.clear();
-            scope.changes = connection.total_changes();
-        }
+        scope.sync_changes(connection);
         Ok(scope.publications.get(&item.work_id).cloned())
     })?;
     if let Some(cached) = cached {
@@ -345,7 +562,22 @@ pub(in crate::storage::work) fn original_acceptance_bindings(
         return Ok(Vec::new());
     };
     if &origin.record_id != record_id {
-        return Err(invalid(RECORD_BINDING_DIFFERS));
+        let record: Option<RestoredRecord> = super::SqliteStore::get_canonical_object_on(
+            connection,
+            record_id,
+            "work_restored_record",
+        )?
+        .map(|object| object.decode())
+        .transpose()?;
+        let valid_correction = match record {
+            Some(record) if record.work_id == item.work_id => {
+                super::reported::is_linked_correction_proof(connection, &record)?
+            }
+            _ => false,
+        };
+        if !valid_correction {
+            return Err(invalid(RECORD_BINDING_DIFFERS));
+        }
     }
     Ok(origin.task.acceptance_bindings)
 }
@@ -361,10 +593,24 @@ pub(in crate::storage::work) fn validate_item_origin(
     }
     let id = super::origin_reference(&item.created_by)?;
     let origin = lookup(connection, &id)?;
-    if &origin.record_id != record_id {
-        return Err(invalid(RECORD_BINDING_DIFFERS));
-    }
     validate_record(connection, &origin)?;
+    if &origin.record_id != record_id {
+        let original = origin.task.completion.as_ref();
+        let current = record.history.completion.as_ref();
+        if record.generation_index == 0
+            || record.project_id != item.project_id
+            || record.work_id != item.work_id
+            || record.relations.prerequisites != origin.task.prerequisites
+            || record.relations.blockers != origin.task.snapshot_blockers()
+            || !record.history.notes.is_empty()
+            || !matches!((original, current), (Some(before), Some(after))
+                if before.completed_at == after.completed_at
+                    && before.actor == crate::task_sync::SharedActor::from_actor(&after.actor))
+            || !super::reported::is_linked_correction_proof(connection, record)?
+        {
+            return Err(invalid(RECORD_BINDING_DIFFERS));
+        }
+    }
     if origin.project_id != item.project_id
         || origin.task.id != item.work_id
         || item.created_by != super::linked_actor(&origin.actor, &id)

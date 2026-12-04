@@ -171,6 +171,18 @@ fn derive_in_snapshot(
         let reopen = document.lifecycle == WorkLifecycle::Open
             && (item.lifecycle == WorkLifecycle::Completed
                 || super::super::super::completion::is_import_retired_on(connection, &item)?);
+        let completion_text_changed = !reopen
+            && item.lifecycle == WorkLifecycle::Completed
+            && document.lifecycle == WorkLifecycle::Completed
+            && current
+                .completion
+                .as_ref()
+                .zip(document.completion.as_ref())
+                .is_some_and(|(before, after)| {
+                    before.completed_at == after.completed_at
+                        && before.actor == after.actor
+                        && before.summary != after.summary
+                });
         if reopen {
             effects.push(Effect::Reopen(work));
             if document.completion.is_some()
@@ -180,7 +192,7 @@ fn derive_in_snapshot(
                 return Err(unsupported("terminal metadata on reopened work"));
             }
         } else if item.lifecycle != document.lifecycle
-            || current.completion != document.completion
+            || (!completion_text_changed && current.completion != document.completion)
             || current.disposal_reason != document.disposal_reason
             || current.superseded_by != document.superseded_by
         {
@@ -210,13 +222,35 @@ fn derive_in_snapshot(
             .collect::<BTreeMap<_, _>>();
         let relations_changed =
             current_edges != desired_edges || current_blockers != desired_blockers;
-        if !reopen
-            && item.lifecycle != WorkLifecycle::Open
-            && (changed_scalars || relations_changed)
-        {
-            return Err(unsupported(
-                "planning changes to terminal work without reopening",
-            ));
+        if !reopen && item.lifecycle != WorkLifecycle::Open {
+            if item.lifecycle == WorkLifecycle::Completed {
+                if relations_changed {
+                    return Err(unsupported(
+                        "planning changes to terminal work without reopening",
+                    ));
+                }
+                if patch.acceptance.is_some() || patch.acceptance_bindings.is_some() {
+                    return Err(unsupported(
+                        "acceptance and acceptance bindings of a completed task",
+                    ));
+                }
+                if patch.kind.is_some()
+                    || patch.external_ref.is_some()
+                    || patch.clear_external
+                    || patch.deferred_until.is_some()
+                    || patch.clear_deferral
+                    || patch.evaluation_mode.is_some()
+                    || patch.clear_evaluation_mode
+                {
+                    return Err(unsupported(
+                        "unsupported planning fields of a completed task",
+                    ));
+                }
+            } else if changed_scalars || relations_changed {
+                return Err(unsupported(
+                    "planning changes to terminal work without reopening",
+                ));
+            }
         }
         if changed_scalars {
             effects.push(Effect::Revise(work, Box::new(patch)));

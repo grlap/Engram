@@ -26,12 +26,9 @@ fn folder_native_completion_survives_unrelated_apply_reopen_and_repair() {
             "old native evidence/object {id}"
         );
     }
-    for case in ["outcome", "reopen", "parent", "remove"] {
+    for case in ["reopen", "parent", "remove"] {
         let safe = edited(&selected, fixture.scalar, |task| task.priority = 3);
         let changed = match case {
-            "outcome" => edited(&safe, fixture.sealed, |task| {
-                task.outcome = "foreign result".into();
-            }),
             "reopen" => edited(&safe, fixture.sealed, |task| {
                 task.lifecycle = WorkLifecycle::Open;
                 task.completion = None;
@@ -47,7 +44,6 @@ fn folder_native_completion_survives_unrelated_apply_reopen_and_repair() {
         let message =
             refusals(&exchange(&mut store, &changed, &format!("sealed-{case}"), 11).unwrap());
         let reason = match case {
-            "outcome" => "restored_completion",
             "remove" => "sealed_completion",
             _ => "unsupported_fields",
         };

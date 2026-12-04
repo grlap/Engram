@@ -241,7 +241,7 @@ fn accounted(history: &History<'_>, id: &ObjectId) -> Result<Option<SourceObserv
 }
 
 pub(super) fn position(history: &History<'_>, feed: &FeedId, id: &ObjectId) -> Result<i64> {
-    Ok(history.connection.query_row("SELECT position FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4", params![history.project.0,history.request.origin.as_str(),serde_json::to_string(feed)?,id.as_str()], |row|row.get(0))?)
+    Ok(history.connection.query_row("SELECT position FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 AND withheld_reason IS NULL", params![history.project.0,history.request.origin.as_str(),serde_json::to_string(feed)?,id.as_str()], |row|row.get(0))?)
 }
 
 pub(super) fn latest_root(

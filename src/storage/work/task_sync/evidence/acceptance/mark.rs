@@ -18,7 +18,8 @@ pub(super) fn author(
     let position: Option<i64> = history.connection.query_row(
         "SELECT MAX(position) FROM work_task_sync_evidence_feed_members
          WHERE project_id=?1 AND origin_id=?2 AND feed=?3
-           AND object_id=?4 AND object_kind='acceptance_evaluation'",
+           AND object_id=?4 AND object_kind='acceptance_evaluation'
+           AND withheld_reason IS NULL",
         params![
             history.project.0,
             history.request.origin.as_str(),
@@ -34,7 +35,7 @@ pub(super) fn author(
     let mut current = Vec::new();
     let mut invalid = false;
     let mut budget = crate::task_sync::evidence::limits::StagingBudget::default();
-    if !history.walk_current(&feed, |at, id, kind| {
+    if !history.walk_current_for_work(&feed, record.work_id, |at, id, kind| {
         if kind != "work_event" {
             return Ok(());
         }

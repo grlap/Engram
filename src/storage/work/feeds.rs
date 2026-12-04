@@ -168,6 +168,12 @@ fn insert_reserved_feed_entry(
             work_id,
         )?;
         if object_kind == super::task_sync::folder::IMPORT_PLANNING_KIND {
+            super::task_sync::baseline::record_planning_members_on(
+                transaction,
+                &project.0,
+                position.position,
+                object,
+            )?;
             super::task_sync::baseline::record_on(
                 transaction,
                 &project.0,
@@ -1233,6 +1239,34 @@ fn append_work_event_on(
             "work event append lost item {:?}",
             event.work_id
         )));
+    }
+    if matches!(
+        event.transition,
+        crate::domain::WorkTransition::Completed { .. }
+            | crate::domain::WorkTransition::CompletionReported { .. }
+            | crate::domain::WorkTransition::Reopened { .. }
+    ) {
+        let project_position = positions
+            .iter()
+            .find(|pos| matches!(pos.feed, FeedId::Project(_)))
+            .map(|pos| pos.position)
+            .ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "completion lifecycle event missing project feed position".into(),
+                )
+            })?;
+        super::query::record_durable_latest_lifecycle_event(
+            transaction,
+            event.work_id,
+            project_position,
+            object.key(),
+        )?;
+        super::query::record_projected_latest_lifecycle_event(
+            transaction,
+            event.work_id,
+            project_position,
+            object.key(),
+        )?;
     }
     Ok((object.key().clone(), positions))
 }

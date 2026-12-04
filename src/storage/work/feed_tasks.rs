@@ -23,10 +23,14 @@ pub(super) fn create_schema(connection: &Connection) -> Result<(), StoreError> {
              project_id TEXT NOT NULL,
              position INTEGER NOT NULL CHECK(position > 0),
              work_id TEXT NOT NULL,
+             is_planning INTEGER NOT NULL DEFAULT 0 CHECK(is_planning IN (0, 1)),
              PRIMARY KEY(project_id, position, work_id)
          ) STRICT;
          CREATE INDEX IF NOT EXISTS work_project_feed_tasks_task
-             ON work_project_feed_tasks(project_id, work_id);
+             ON work_project_feed_tasks(project_id, work_id, position);
+         CREATE INDEX IF NOT EXISTS work_project_feed_tasks_planning
+             ON work_project_feed_tasks(project_id, work_id, position DESC)
+             WHERE is_planning = 1;
          CREATE TABLE IF NOT EXISTS work_project_feed_coverage (
              project_id TEXT NOT NULL,
              position INTEGER NOT NULL CHECK(position > 0),
@@ -50,7 +54,8 @@ pub(super) fn record_on(
     work_id: Option<&str>,
 ) -> Result<(), StoreError> {
     let affected = affected(object_kind, Some(object), work_id)?;
-    insert_rows(connection, project, position, &affected)?;
+    let is_planning = i64::from(object_kind == IMPORT_PLANNING_KIND);
+    insert_rows(connection, project, position, &affected, is_planning)?;
     // Every classified position is covered, also one that changes no task,
     // so a missing row reads as a gap and never as "nothing changed".
     connection.execute(
@@ -68,11 +73,11 @@ pub(super) fn rebuild(connection: &Connection) -> Result<Vec<String>, StoreError
     connection.execute("DELETE FROM work_project_feed_coverage", [])?;
     let (rows, covered, findings) = derive(connection)?;
     let mut insert_task = connection.prepare(
-        "INSERT INTO work_project_feed_tasks (project_id, position, work_id)
-         VALUES (?1, ?2, ?3)",
+        "INSERT INTO work_project_feed_tasks (project_id, position, work_id, is_planning)
+         VALUES (?1, ?2, ?3, ?4)",
     )?;
-    for (project, position, work_id) in rows {
-        insert_task.execute(params![project, position, work_id])?;
+    for (project, position, work_id, is_planning) in rows {
+        insert_task.execute(params![project, position, work_id, is_planning])?;
     }
     let mut insert_coverage = connection
         .prepare("INSERT INTO work_project_feed_coverage (project_id, position) VALUES (?1, ?2)")?;
@@ -91,15 +96,20 @@ pub(super) fn verify(
     let (expected, expected_covered, findings) = derive(connection)?;
     invalid.extend(findings);
     let actual = connection
-        .prepare("SELECT project_id, position, work_id FROM work_project_feed_tasks")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<BTreeSet<(String, i64, String)>, _>>()?;
+        .prepare("SELECT project_id, position, work_id, is_planning FROM work_project_feed_tasks")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<BTreeSet<(String, i64, String, i64)>, _>>()?;
     // One check per row either side holds, as the other projections count.
     *checked += expected.union(&actual).count();
-    for (project, position, work_id) in expected.symmetric_difference(&actual) {
-        invalid.push(format!(
-            "work_project_feed_tasks:{project}:{position}:{work_id}"
-        ));
+    let mut flagged = BTreeSet::new();
+    for (project, position, work_id, _is_planning) in expected.symmetric_difference(&actual) {
+        if flagged.insert((project.as_str(), *position, work_id.as_str())) {
+            invalid.push(format!(
+                "work_project_feed_tasks:{project}:{position}:{work_id}"
+            ));
+        }
     }
     let covered = connection
         .prepare("SELECT project_id, position FROM work_project_feed_coverage")?
@@ -179,12 +189,13 @@ fn insert_rows(
     project: &str,
     position: i64,
     affected: &BTreeSet<String>,
+    is_planning: i64,
 ) -> Result<(), StoreError> {
     for work_id in affected {
         connection.execute(
-            "INSERT INTO work_project_feed_tasks (project_id, position, work_id)
-             VALUES (?1, ?2, ?3)",
-            params![project, position, work_id],
+            "INSERT INTO work_project_feed_tasks (project_id, position, work_id, is_planning)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![project, position, work_id, is_planning],
         )?;
     }
     Ok(())
@@ -228,11 +239,12 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
             .and_then(|object| affected(&kind, object.as_ref(), work_id.as_deref()));
         match classified {
             Ok(affected) => {
+                let is_planning = i64::from(kind == IMPORT_PLANNING_KIND);
                 covered.insert((project.clone(), position));
                 rows.extend(
                     affected
                         .into_iter()
-                        .map(|work_id| (project.clone(), position, work_id)),
+                        .map(|work_id| (project.clone(), position, work_id, is_planning)),
                 );
             }
             Err(StoreError::Sqlite(error)) => return Err(error.into()),
@@ -245,7 +257,7 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
     Ok((rows, covered, findings))
 }
 
-type Rows = BTreeSet<(String, i64, String)>;
+type Rows = BTreeSet<(String, i64, String, i64)>;
 type Covered = BTreeSet<(String, i64)>;
 
 /// The one field a subject-bound record contributes here. Reading only the

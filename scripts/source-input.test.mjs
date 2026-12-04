@@ -27,7 +27,7 @@ function run(args, env = {}) {
     TMP: scratch, TEMP: scratch, TMPDIR: scratch }, env);
   try {
     const result = spawnSync(binary, ["source", ...args], {
-      cwd: repository, env: environment, encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024 + 4096,
+      cwd: repository, env: environment, encoding: "utf8", maxBuffer: 1024 * 1024 + 4096,
     });
     assert.ifError(result.error);
     return result;

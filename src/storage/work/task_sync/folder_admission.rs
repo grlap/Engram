@@ -467,13 +467,31 @@ pub(super) fn apply_on(
                     || change.reported_completion
                     || change.reported_disposal =>
             {
-                reads
-                    .eligibility(transaction, task.id)?
-                    .map(|(reason, detail)| Conflict {
-                        id: task.id,
-                        reason,
-                        detail,
-                    })
+                let item = query::load_work_item(transaction, task.id)?;
+                if item.lifecycle == WorkLifecycle::Completed
+                    && !change.reported_completion
+                    && !change.reported_disposal
+                {
+                    if change.scalar.as_ref().is_some_and(|scalar| {
+                        scalar.acceptance.is_some() || scalar.acceptance_bindings.is_some()
+                    }) {
+                        Some(Conflict {
+                            id: task.id,
+                            reason: "unsupported_fields",
+                            detail: "acceptance and acceptance bindings of a completed task".into(),
+                        })
+                    } else {
+                        reconciliation_conflict(transaction, task.id)?
+                    }
+                } else {
+                    reads
+                        .eligibility(transaction, task.id)?
+                        .map(|(reason, detail)| Conflict {
+                            id: task.id,
+                            reason,
+                            detail,
+                        })
+                }
             }
             TaskDelta::Added => match origins {
                 Some(_) => admit_addition(transaction, prospective, task.id)?,

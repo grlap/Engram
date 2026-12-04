@@ -18,6 +18,7 @@ use crate::{
 
 mod activity;
 pub(in crate::storage::work) mod baseline;
+pub(in crate::storage) use baseline::{backfill_admitted_notes_on, backfill_planning_members_on};
 pub(in crate::storage::work) mod capture;
 pub(in crate::storage::work) mod closure;
 pub(crate) mod evidence;
@@ -46,8 +47,8 @@ pub(in crate::storage) use origin::with_origin_scope;
 #[cfg(test)]
 mod tests;
 
-const ORIGIN_KIND: &str = "task_sync_import_origin";
-const IMPORT_TOOL: &str = "task-sync:import";
+pub(in crate::storage::work::task_sync) const ORIGIN_KIND: &str = "task_sync_import_origin";
+pub(in crate::storage::work::task_sync) const IMPORT_TOOL: &str = "task-sync:import";
 
 fn linked_actor(actor: &ActorContext, origin_id: &ObjectId) -> ActorContext {
     let mut actor = actor.clone();
@@ -123,6 +124,43 @@ pub enum TaskSyncTaskStatus {
     Applied,
     Held,
     Refused,
+}
+
+impl SqliteStore {
+    /// Current shared correction to a completed task's summary, if any.
+    #[cfg(test)]
+    pub(crate) fn task_sync_completion_text_correction(
+        &self,
+        id: WorkId,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        shared::completion_text_correction(&self.connection, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_completion_episodes_calls() {
+        shared::COMPLETION_EPISODES_CALLS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completion_episodes_calls() -> usize {
+        shared::COMPLETION_EPISODES_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Snapshot-consistent completion text correction and supersession sets
+    /// derived from at most one `completion_episodes` pass.
+    pub(crate) fn task_sync_completion_projection_view(
+        &self,
+        id: WorkId,
+        include_correction: bool,
+        include_superseded: bool,
+    ) -> Result<shared::CompletionProjectionView, StoreError> {
+        shared::completion_projection_view(
+            &self.connection,
+            id,
+            include_correction,
+            include_superseded,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -695,8 +733,30 @@ fn insert_constructed_task(
         }
     }
     closure::documents::record_on(connection, ORIGIN_KIND, origin_object)?;
-    connection.execute("INSERT INTO work_restored_records (work_id, generation_index, record_id) VALUES (?1, 0, ?2)",
-        params![task.id.0.to_string(), object.key().as_str()])?;
+    let stats = super::query::next_restored_episode_stats(
+        super::query::RestoredEpisodeStats::initial(),
+        record,
+    );
+    connection.execute(
+        "INSERT INTO work_restored_records (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count) VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+        params![
+            task.id.0.to_string(),
+            object.key().as_str(),
+            stats.max_explicit_episode,
+            stats.untagged_episode_slots,
+            i64::try_from(record.history.notes.len())
+                .map_err(|_| invalid("restored note count exceeds SQLite range"))?,
+        ],
+    )?;
+    super::query::upsert_durable_restored_episode_bounds(
+        connection,
+        task.id,
+        0,
+        object.key(),
+        stats,
+        record.history.notes.len(),
+        1,
+    )?;
     connection.execute(
         "INSERT INTO work_task_sync_import_heads(project_id, work_id, head_id) VALUES (?1,?2,?3)",
         params![
@@ -765,6 +825,8 @@ fn history(
             related_work_id: task.superseded_by,
             related_work_revision: None,
             actor: SharedActor::from_actor(actor).reported(),
+            completion_checkpoint: false,
+            completion_episode: None,
         })
         .into_iter()
         .collect();
@@ -790,6 +852,8 @@ fn history(
                 summary: completion.summary.clone(),
                 completed_at: completion.completed_at,
                 actor: completion.actor.reported(),
+                shared_text_revision: false,
+                completion_episode: None,
             }),
     }
 }

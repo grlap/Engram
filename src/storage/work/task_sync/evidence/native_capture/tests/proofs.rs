@@ -82,7 +82,8 @@ fn retain_historical_capture(f: &mut Fixture) -> super::super::NativeEvidenceCap
     let project = project();
     let mut selected = Selection::new(&f.store.connection, &project, &f.request);
     selected.pending.extend(f.request.roots.clone());
-    let feed_cuts = context::feeds(&mut selected).unwrap();
+    let mut probe_state = super::super::disclosure::ClosureProbeState::default();
+    let feed_cuts = context::feeds(&mut selected, &mut probe_state).unwrap();
     selected.close().unwrap();
     let governing = context::governing(&mut selected).unwrap();
     selected.close().unwrap();

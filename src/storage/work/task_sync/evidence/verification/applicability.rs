@@ -384,10 +384,13 @@ pub(crate) fn candidate_in_context(
         (original, "verification_evidence"),
         (&evidence.producer_observation, ""),
     ] {
-        let position: Option<(i64,String)>=connection.query_row(
-            "SELECT position,object_kind FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 ORDER BY position LIMIT 1",
-            params![project.0,origin.as_str(),feed,id.as_str()],|row|Ok((row.get(0)?,row.get(1)?)),
-        ).optional()?;
+        let position: Option<(i64, String)> = connection
+            .query_row(
+                "SELECT position,object_kind FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 AND withheld_reason IS NULL ORDER BY position LIMIT 1",
+                params![project.0, origin.as_str(), feed, id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         if position.is_none_or(|(position, actual)| {
             position > cut.through || (!kind.is_empty() && actual != kind)
         }) {

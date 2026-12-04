@@ -890,3 +890,118 @@ fn native_successor_mapping_keeps_a_source_only_deletion_out_of_native_effects()
     assert_eq!(f.store.get_work_item(peer).unwrap(), peer_before);
     assert!(f.store.verify_all().unwrap().is_healthy());
 }
+
+#[test]
+fn native_successor_refuses_unsupported_planning_fields_on_completed_restored_task() {
+    // Regression test: on a completed-by-restored-record task, Git-delta
+    // successor derivation must refuse changes to `kind`, `external_ref`,
+    // `deferred_until`, and `evaluation_mode` with a typed refusal instead of
+    // emitting `Effect::Revise` that later trips `InvalidWorkProjection`.
+    let (f, mut retained, mut payload, _old_run) = mapping_fixture(false);
+    // Construct a fresh store where `work` is completed via a restored
+    // completion record (no native seal, no reconciliation hold).
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let project = f.input.binding.project.clone();
+    let profile = payload.output.profile.clone();
+    let base_tree = candidate();
+    let mut completed_doc = base_tree
+        .tasks
+        .iter()
+        .find(|t| t.lifecycle == WorkLifecycle::Open && t.parent_id.is_none())
+        .unwrap()
+        .clone();
+    let work = completed_doc.id;
+    completed_doc.external_ref = None;
+    completed_doc.assigned_to = None;
+    completed_doc.deferred_until = None;
+    completed_doc.prerequisites.clear();
+    completed_doc.blockers.clear();
+    completed_doc.acceptance_bindings.clear();
+    completed_doc.evaluation_mode = None;
+    completed_doc.notes.clear();
+    completed_doc.activity.clear();
+    completed_doc.lifecycle = WorkLifecycle::Completed;
+    completed_doc.completion = Some(crate::task_sync::SharedCompletion {
+        summary: "Restored completion summary".into(),
+        completed_at: at(46),
+        actor: crate::task_sync::SharedActor::from_actor(&actor("remote-completer")),
+    });
+    let mut completed_tree = base_tree;
+    completed_tree.tasks = vec![completed_doc];
+    let basis = store.export_task_sync_folder(&project, &profile).unwrap();
+    store
+        .apply_task_sync_folder(
+            crate::storage::TaskSyncFolderApply {
+                project: &project,
+                actor: &actor("importer"),
+                tree: &completed_tree,
+                export_basis: &basis.export_basis,
+                profile: &profile,
+                complete: true,
+                now: at(47),
+            },
+            "apply-restored-comp-for-successor",
+        )
+        .unwrap();
+    let cur_item = store.get_work_item(work).unwrap();
+    assert_eq!(cur_item.lifecycle, WorkLifecycle::Completed);
+    assert!(
+        crate::storage::work::query::work_completed_by_restored_record_on(
+            &store.connection,
+            &cur_item,
+        )
+        .unwrap()
+    );
+
+    // Capture the completed restored document as our baseline candidate.
+    let captured = store
+        .capture_task_documents(&project, &profile, [work])
+        .unwrap();
+    let crate::task_sync::CapturedTask::Present(base_doc) = &captured.documents[&work] else {
+        panic!("expected present completed restored task");
+    };
+    let base_doc = base_doc.as_ref().clone();
+    retained.request.intent.candidate.changed = [work].into_iter().collect();
+    retained.task_events = [(work, vec![ObjectId::mint()])].into_iter().collect();
+    payload.project_id = project.clone();
+    payload.documents = [(work, Some(base_doc.clone()))].into_iter().collect();
+
+    // Each unsupported field mutation on a completed task must be refused cleanly.
+    for label in ["kind", "external_ref", "deferred_until", "evaluation_mode"] {
+        let mut bad_doc = base_doc.clone();
+        match label {
+            "kind" => {
+                bad_doc.kind = if bad_doc.kind == crate::WorkItemKind::Bug {
+                    crate::WorkItemKind::Task
+                } else {
+                    crate::WorkItemKind::Bug
+                };
+            }
+            "external_ref" => bad_doc.external_ref = Some("EXT-999".into()),
+            "deferred_until" => bad_doc.deferred_until = Some(at(99)),
+            "evaluation_mode" => {
+                bad_doc.evaluation_mode = Some(crate::AcceptanceEvaluationMode::SameSession);
+            }
+            _ => unreachable!(),
+        }
+        let mut bad_payload = payload.clone();
+        bad_payload.documents.insert(work, Some(bad_doc));
+        let mut bad_recipe = retained.clone();
+        let err =
+            select_successor_effects_on(&store.connection, &project, &bad_payload, &mut bad_recipe)
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported planning fields of a completed task"),
+            "{label} change on completed task must be refused with typed unsupported error, got: {err}"
+        );
+    }
+
+    // Supported scalar edit (title) is still accepted cleanly on the completed restored task.
+    let mut good_doc = base_doc;
+    good_doc.title = "Allowed completed title edit".into();
+    let mut good_payload = payload;
+    good_payload.documents.insert(work, Some(good_doc));
+    select_successor_effects_on(&store.connection, &project, &good_payload, &mut retained).unwrap();
+    assert!(store.verify_all().unwrap().is_healthy());
+}

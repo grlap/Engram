@@ -210,6 +210,8 @@ fn build_document_with_ids(
                     related_work_id: None,
                     related_work_revision: None,
                     actor: actor("planner-session"),
+                    completion_checkpoint: false,
+                    completion_episode: None,
                 })
                 .collect();
             if terminal_descendant {
@@ -225,6 +227,8 @@ fn build_document_with_ids(
                     related_work_id: None,
                     related_work_revision: None,
                     actor: actor("planner-session"),
+                    completion_checkpoint: false,
+                    completion_episode: None,
                 });
             }
             *history = WorkGraphSnapshotHistory {
@@ -811,4 +815,345 @@ fn graph_snapshot_nmax_validation_quiet_slot() {
     );
     let blockers = add_blockers(blocker_roots, 4, true);
     validate_one_sample("independent-blockers-Nmax", &blockers, true);
+}
+
+fn assert_deterministic_validation_bound(label: &str, document: &WorkGraphSnapshotDocument) {
+    let counts = structural_counts(document);
+    let bound = counts.total().saturating_mul(20).saturating_add(64);
+    let project = document.body.summary.project_id.clone();
+    let bytes = snapshot_bytes(document);
+
+    GRAPH_VALIDATION_WORK.with(|work| work.set(0));
+    super::super::load::prepare_snapshot_for_scale_test(document.clone(), &project)
+        .expect("planning scale snapshot prepares");
+    let prepare_work = GRAPH_VALIDATION_WORK.with(std::cell::Cell::get);
+    assert!(
+        prepare_work <= bound,
+        "{label}: prepare validation work {prepare_work} exceeded structural bound {bound}"
+    );
+
+    let mut preview_dest = SqliteStore::open_in_memory().expect("preview destination store");
+    GRAPH_VALIDATION_WORK.with(|work| work.set(0));
+    preview_dest
+        .load_work_graph_snapshot(
+            &project,
+            &actor("planning-scale-loader"),
+            &bytes,
+            true,
+            at(900),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("planning scale snapshot previews");
+    let preview_work = GRAPH_VALIDATION_WORK.with(std::cell::Cell::get);
+    assert!(
+        preview_work <= bound,
+        "{label}: preview validation work {preview_work} exceeded structural bound {bound}"
+    );
+
+    let mut commit_dest = SqliteStore::open_in_memory().expect("commit destination store");
+    GRAPH_VALIDATION_WORK.with(|work| work.set(0));
+    commit_dest
+        .load_work_graph_snapshot(
+            &project,
+            &actor("planning-scale-loader"),
+            &bytes,
+            false,
+            at(900),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("planning scale snapshot commits");
+    let commit_work = GRAPH_VALIDATION_WORK.with(std::cell::Cell::get);
+    assert!(
+        commit_work <= bound,
+        "{label}: commit validation work {commit_work} exceeded structural bound {bound}"
+    );
+    assert!(commit_dest.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn single_generation_many_distinctly_tagged_completion_markers_stays_within_validation_bound() {
+    let template = root_template();
+    let mut document = build_document(&template, 1, ForestShape::Independent, 1, 0, false);
+    let WorkGraphSnapshotRecordPayload::Native { history } = &mut document.body.records[0].payload
+    else {
+        panic!("expected native history record");
+    };
+    let marker_count = 500usize;
+    let marker_actor = actor("marker-scale");
+    for i in 0..marker_count {
+        history.events.push(WorkGraphSnapshotEvent {
+            kind: "shared_completion_text".into(),
+            work_revision: 1,
+            occurred_at: at(100),
+            actor: marker_actor.clone(),
+            reason: Some(format!("Distinct episode summary {i}")),
+            lifecycle: None,
+            related_work_id: None,
+            related_work_revision: None,
+            completion_episode: Some(i),
+            completion_checkpoint: false,
+        });
+    }
+    set_section_counts(&mut document);
+    rebind_snapshot_body(&mut document);
+    assert_deterministic_validation_bound("many-tagged-completion-markers", &document);
+}
+
+#[test]
+fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_validation_bound() {
+    let template = root_template();
+    let marker_actor = actor("overlap-scale");
+
+    // 1. Two layers sharing a long repeating-prefix revision group differing at the tail.
+    let mut overlap_doc = build_document(&template, 1, ForestShape::Independent, 2, 0, false);
+    let group_len = 400usize;
+    for (layer_idx, record) in overlap_doc.body.records.iter_mut().enumerate() {
+        let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
+            panic!("expected native history record");
+        };
+        for i in 0..group_len {
+            let summary = if i + 1 == group_len {
+                format!("tail-{layer_idx}")
+            } else if i % 2 == 0 {
+                "repeat-a".into()
+            } else {
+                "repeat-b".into()
+            };
+            history.events.push(WorkGraphSnapshotEvent {
+                kind: "shared_completion_text".into(),
+                work_revision: 1,
+                occurred_at: at(200),
+                actor: marker_actor.clone(),
+                reason: Some(summary),
+                lifecycle: None,
+                related_work_id: None,
+                related_work_revision: None,
+                completion_episode: Some(0),
+                completion_checkpoint: false,
+            });
+        }
+    }
+    set_section_counts(&mut overlap_doc);
+    rebind_snapshot_body(&mut overlap_doc);
+    assert_deterministic_validation_bound("multi-layer-overlapping-revisions", &overlap_doc);
+
+    // 2. Many reopened layers with untagged markers sharing identical (timestamp, actor)
+    //    and unique summaries: keyed by_key_and_last lookup must stay linear.
+    let layer_count = 200usize;
+    let mut reopen_doc = build_document(
+        &template,
+        1,
+        ForestShape::Independent,
+        layer_count,
+        0,
+        false,
+    );
+    for (layer_idx, record) in reopen_doc.body.records.iter_mut().enumerate() {
+        let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
+            panic!("expected native history record");
+        };
+        history.events.push(WorkGraphSnapshotEvent {
+            kind: "reopened".into(),
+            work_revision: 1,
+            occurred_at: at(300),
+            actor: marker_actor.clone(),
+            reason: Some(format!("reopen-{layer_idx}")),
+            lifecycle: None,
+            related_work_id: None,
+            related_work_revision: None,
+            completion_episode: None,
+            completion_checkpoint: false,
+        });
+        history.events.push(WorkGraphSnapshotEvent {
+            kind: "shared_completion_text".into(),
+            work_revision: 1,
+            occurred_at: at(200),
+            actor: marker_actor.clone(),
+            reason: Some(format!("unique-untagged-{layer_idx}")),
+            lifecycle: None,
+            related_work_id: None,
+            related_work_revision: None,
+            completion_episode: None,
+            completion_checkpoint: false,
+        });
+    }
+    set_section_counts(&mut reopen_doc);
+    rebind_snapshot_body(&mut reopen_doc);
+    assert_deterministic_validation_bound("many-same-key-reopened-untagged", &reopen_doc);
+
+    // 3. Untagged alternating repeating-prefix revision groups across two layers:
+    //    untagged overlap matching must reuse KMP once per eligible candidate (linear).
+    let mut untagged_overlap_doc =
+        build_document(&template, 1, ForestShape::Independent, 2, 0, false);
+    for (layer_idx, record) in untagged_overlap_doc.body.records.iter_mut().enumerate() {
+        let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
+            panic!("expected native history record");
+        };
+        let count = if layer_idx == 0 {
+            group_len
+        } else {
+            group_len + 1
+        };
+        for i in 0..count {
+            let summary = if layer_idx == 1 && i == group_len {
+                "untagged-tail".into()
+            } else if i % 2 == 0 {
+                "repeat-a".into()
+            } else {
+                "repeat-b".into()
+            };
+            history.events.push(WorkGraphSnapshotEvent {
+                kind: "shared_completion_text".into(),
+                work_revision: 1,
+                occurred_at: at(200),
+                actor: marker_actor.clone(),
+                reason: Some(summary),
+                lifecycle: None,
+                related_work_id: None,
+                related_work_revision: None,
+                completion_episode: None,
+                completion_checkpoint: false,
+            });
+        }
+    }
+    set_section_counts(&mut untagged_overlap_doc);
+    rebind_snapshot_body(&mut untagged_overlap_doc);
+    assert_deterministic_validation_bound(
+        "untagged-multi-layer-overlapping-revisions",
+        &untagged_overlap_doc,
+    );
+
+    // 4. Many same-key tagged episodes sharing a final summary in layer 0,
+    //    followed by many no-reopen untagged layers repeating that summary
+    //    (both mismatching-prefix and single-marker shapes): untagged matching
+    //    must stay strictly linear and never scan the tagged episodes.
+    let tagged_count = 300usize;
+    let untagged_layers = 150usize;
+    let mut mixed_doc = build_document(
+        &template,
+        1,
+        ForestShape::Independent,
+        1 + untagged_layers,
+        0,
+        false,
+    );
+    {
+        let WorkGraphSnapshotRecordPayload::Native { history } =
+            &mut mixed_doc.body.records[0].payload
+        else {
+            panic!("expected native history record");
+        };
+        for ep in 0..tagged_count {
+            for summary in [format!("tagged-orig-{ep}"), "shared-a".into()] {
+                history.events.push(WorkGraphSnapshotEvent {
+                    kind: "shared_completion_text".into(),
+                    work_revision: 1,
+                    occurred_at: at(200),
+                    actor: marker_actor.clone(),
+                    reason: Some(summary),
+                    lifecycle: None,
+                    related_work_id: None,
+                    related_work_revision: None,
+                    completion_episode: Some(ep),
+                    completion_checkpoint: false,
+                });
+            }
+        }
+    }
+    for (idx, record) in mixed_doc.body.records.iter_mut().enumerate().skip(1) {
+        let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
+            panic!("expected native history record");
+        };
+        if idx % 2 == 1 {
+            history.events.push(WorkGraphSnapshotEvent {
+                kind: "shared_completion_text".into(),
+                work_revision: 1,
+                occurred_at: at(200),
+                actor: marker_actor.clone(),
+                reason: Some(format!("untagged-prefix-{idx}")),
+                lifecycle: None,
+                related_work_id: None,
+                related_work_revision: None,
+                completion_episode: None,
+                completion_checkpoint: false,
+            });
+        }
+        history.events.push(WorkGraphSnapshotEvent {
+            kind: "shared_completion_text".into(),
+            work_revision: 1,
+            occurred_at: at(200),
+            actor: marker_actor.clone(),
+            reason: Some("shared-a".into()),
+            lifecycle: None,
+            related_work_id: None,
+            related_work_revision: None,
+            completion_episode: None,
+            completion_checkpoint: false,
+        });
+    }
+    set_section_counts(&mut mixed_doc);
+    rebind_snapshot_body(&mut mixed_doc);
+    assert_deterministic_validation_bound("many-tagged-then-untagged-layers", &mixed_doc);
+}
+
+#[test]
+fn saving_reloaded_task_with_many_distinctly_tagged_episodes_stays_linear() {
+    let template = root_template();
+    let mut document = build_document(&template, 1, ForestShape::Independent, 1, 0, false);
+    let WorkGraphSnapshotRecordPayload::Native { history } = &mut document.body.records[0].payload
+    else {
+        panic!("expected native history record");
+    };
+    let episode_count = 500usize;
+    let marker_actor = actor("save-scale");
+    for i in 0..episode_count {
+        for suffix in ["orig", "fixed"] {
+            history.events.push(WorkGraphSnapshotEvent {
+                kind: "shared_completion_text".into(),
+                work_revision: 1,
+                occurred_at: at(100),
+                actor: marker_actor.clone(),
+                reason: Some(format!("episode-{i}-{suffix}")),
+                lifecycle: None,
+                related_work_id: None,
+                related_work_revision: None,
+                completion_episode: Some(i),
+                completion_checkpoint: false,
+            });
+        }
+    }
+    set_section_counts(&mut document);
+    rebind_snapshot_body(&mut document);
+    let project = document.body.summary.project_id.clone();
+    let bytes = snapshot_bytes(&document);
+
+    let mut store = SqliteStore::open_in_memory().expect("save scale store");
+    store
+        .load_work_graph_snapshot(
+            &project,
+            &actor("save-scale-loader"),
+            &bytes,
+            false,
+            at(900),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("load many distinctly tagged episodes");
+
+    super::super::GRAPH_SAVE_MARKER_WORK.with(|work| work.set(0));
+    store
+        .save_work_graph_snapshot(
+            &project,
+            &actor("save-scale-saver"),
+            None,
+            crate::WorkGraphSnapshotDestinationKind::Stdout,
+            at(901),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("save reloaded task with many distinctly tagged episodes");
+    let save_work = super::super::GRAPH_SAVE_MARKER_WORK.with(std::cell::Cell::get);
+    let linear_bound = episode_count.saturating_mul(10).saturating_add(64);
+    assert!(
+        save_work <= linear_bound,
+        "graph save marker work {save_work} exceeded linear bound {linear_bound} for {episode_count} episodes"
+    );
 }

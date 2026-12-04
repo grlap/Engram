@@ -348,7 +348,25 @@ fn apply_on(
         selected.iter().all(|(work, document)| {
             match (actual.documents.get(work), document.as_ref()) {
                 (Some(actual), Some(expected)) => {
-                    crate::task_sync::shared::governing_equal(actual, expected)
+                    if crate::task_sync::shared::governing_equal(actual, expected) {
+                        true
+                    } else if actual.lifecycle == crate::WorkLifecycle::Completed
+                        && expected.lifecycle == crate::WorkLifecycle::Completed
+                        && actual
+                            .completion
+                            .as_ref()
+                            .zip(expected.completion.as_ref())
+                            .is_some_and(|(before, after)| {
+                                before.completed_at == after.completed_at
+                                    && before.actor == after.actor
+                            })
+                    {
+                        let mut adjusted = actual.clone();
+                        adjusted.completion.clone_from(&expected.completion);
+                        crate::task_sync::shared::governing_equal(&adjusted, expected)
+                    } else {
+                        false
+                    }
                 }
                 (None, None) => true,
                 _ => false,
@@ -376,6 +394,16 @@ fn apply_on(
         retired_unshared: std::collections::BTreeSet::new(),
     };
     baseline::append_object(tx, &CanonicalObject::identified(&recipe.baseline, &local)?)?;
+    for document in local.changes.values().flatten() {
+        if document.lifecycle == crate::WorkLifecycle::Completed && document.completion.is_some() {
+            super::super::super::super::reported::refresh_restored_completion_on(
+                tx,
+                document,
+                &intent.actor,
+                now,
+            )?;
+        }
+    }
     let original: Event =
         SqliteStore::get_typed_object_on(tx, &recipe.request.original_prepared, EVENT_KIND)?
             .ok_or_else(|| invalid("successor original source is missing"))?;

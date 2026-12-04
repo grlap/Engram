@@ -2,7 +2,7 @@
 //! its basis, and an import against a destination basis the caller selects.
 
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::LocalWorkService;
 use crate::{
@@ -239,6 +239,28 @@ impl LocalWorkService {
                 // changed since it. Its root and fingerprint include held
                 // tasks' incoming bytes, so it is compared with the head, not
                 // with local planning, whichever basis it carries.
+                let independent_only = if let Some(head) = &head
+                    && let Some(comparison) = head.comparison
+                {
+                    let current = self
+                        .read_store_at(now)?
+                        .export_task_sync_folder(&self.project_id, &recorded.profile)?;
+                    let previous = comparison
+                        .tasks
+                        .iter()
+                        .map(|task| (task.id, task))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let same = current.tree.project == comparison.project
+                        && current.tree.tasks.len() == comparison.tasks.len()
+                        && current.tree.tasks.iter().all(|task| {
+                            previous.get(&task.id).is_some_and(|before| {
+                                crate::task_sync::shared::governing_equal(before, task)
+                            })
+                        });
+                    same.then_some(current.export_basis)
+                } else {
+                    None
+                };
                 let unchanged = match &recorded.incremental {
                     // The proof that nothing changed and the fingerprint it
                     // accepts are read on one snapshot, so a revision made
@@ -269,8 +291,11 @@ impl LocalWorkService {
                     })?,
                     None => None,
                 };
-                let export_basis = match (unchanged, &recorded.export_basis, &recorded.incremental)
-                {
+                let export_basis = match (
+                    independent_only.or(unchanged),
+                    &recorded.export_basis,
+                    &recorded.incremental,
+                ) {
                     (Some(current), _, _) => current,
                     (None, Some(export_basis), _) => export_basis.clone(),
                     // An incremental export records its membership root, not
@@ -325,9 +350,14 @@ impl LocalWorkService {
             CanonicalObject::freeze(&request)?.key().as_str()
         );
         let mut store = self.lock_store_at(now)?;
+        let preview_confirmation = head.as_ref().and_then(|head| head.confirmation);
         match head {
             // A dry run rolls everything back, so it records no head either.
-            Some(head) if !dry_run => {
+            // Confirmed complete previews still run through the complete savepoint
+            // path so first-confirmation `changed` parity matches apply before rollback.
+            Some(head)
+                if !dry_run || !head.uncertain_notes.is_empty() || head.confirmation.is_some() =>
+            {
                 let applied = store.apply_task_sync_folder_complete_checked(
                     crate::storage::FolderCompleteApply {
                         apply: request,
@@ -341,6 +371,9 @@ impl LocalWorkService {
                         memories,
                         memory_options: options,
                     },
+                    head.confirmation,
+                    head.uncertain_notes,
+                    dry_run,
                     check_tip,
                 )?;
                 Ok((
@@ -354,7 +387,13 @@ impl LocalWorkService {
             }
             _ => Ok((
                 store.apply_task_sync_folder_with_memories_checked(
-                    request, &key, memories, options, dry_run, check_tip,
+                    request,
+                    &key,
+                    memories,
+                    options,
+                    dry_run,
+                    preview_confirmation,
+                    check_tip,
                 )?,
                 None,
             )),
@@ -365,6 +404,9 @@ impl LocalWorkService {
 /// The folder head a complete import records in its own transaction.
 pub(super) struct CompleteHead<'a> {
     pub previous: Option<&'a crate::ObjectId>,
+    pub confirmation: Option<&'a crate::storage::FolderExportConfirmation>,
+    pub uncertain_notes: &'a BTreeMap<crate::WorkId, BTreeSet<crate::ObjectId>>,
+    pub comparison: Option<&'a TaskTree>,
     pub commit: Option<String>,
     pub inventory_root: crate::task_sync::inventory::InventoryRoot,
     pub task_count: u64,

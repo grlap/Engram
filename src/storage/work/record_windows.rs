@@ -148,13 +148,49 @@ pub(crate) enum WorkRecordContent {
 
 /// Borrow the caller's existing snapshot or maintenance transaction. Both
 /// ordinary detail and projection derivation share these navigation owners.
-pub(super) struct WorkRecordReader<'a> {
+pub(crate) struct WorkRecordReader<'a> {
     connection: &'a rusqlite::Connection,
+    superseded_cache: std::cell::RefCell<
+        std::collections::BTreeMap<WorkId, super::task_sync::shared::SupersededCompletionSets>,
+    >,
+    restored_segment_cache: std::cell::RefCell<std::collections::BTreeMap<ObjectId, Vec<usize>>>,
 }
 
 impl<'a> WorkRecordReader<'a> {
     pub(super) fn new(connection: &'a rusqlite::Connection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            superseded_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            restored_segment_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn event_lifecycle_segment(
+        &self,
+        record_id: &ObjectId,
+        events: &[crate::WorkGraphSnapshotEvent],
+        event_idx: usize,
+    ) -> usize {
+        let mut cache = self.restored_segment_cache.borrow_mut();
+        let segments = cache
+            .entry(record_id.clone())
+            .or_insert_with(|| super::task_sync::shared::restored_event_lifecycle_segments(events));
+        segments.get(event_idx).copied().unwrap_or(0)
+    }
+
+    fn superseded_sets(
+        &self,
+        work_id: WorkId,
+    ) -> Result<std::cell::Ref<'_, super::task_sync::shared::SupersededCompletionSets>, StoreError>
+    {
+        if !self.superseded_cache.borrow().contains_key(&work_id) {
+            let entry =
+                super::task_sync::shared::superseded_completion_sets(self.connection, work_id)?;
+            self.superseded_cache.borrow_mut().insert(work_id, entry);
+        }
+        Ok(std::cell::Ref::map(self.superseded_cache.borrow(), |map| {
+            &map[&work_id]
+        }))
     }
 }
 
@@ -197,7 +233,15 @@ impl WorkRecordReader<'_> {
                 .collect::<Vec<_>>();
             if kind == WorkRecordKind::History {
                 if !carried_disposal {
-                    members.extend((1..=record.history.events.len()).map(RestoredMember::Event));
+                    members.extend(
+                        record
+                            .history
+                            .events
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, event)| event.kind != "shared_completion_proof")
+                            .map(|(idx, _)| RestoredMember::Event(idx + 1)),
+                    );
                 }
                 if record.history.completion.is_some() {
                     members.push(RestoredMember::Completion);
@@ -363,7 +407,147 @@ impl WorkRecordReader<'_> {
             if record.work_id != work_id || record.project_id != *project {
                 return Err(invalid("inherited member belongs to another work item"));
             }
-            return inherited_content(record, member);
+            let mut content = inherited_content(record, member)?;
+            if matches!(member, RestoredMember::Completion)
+                && crate::graph_snapshot::is_shared_completion_revision_layer(record)
+                && let WorkRecordContent::InheritedHistory {
+                    kind,
+                    summary,
+                    actor,
+                    member,
+                    ..
+                } = &mut content
+                && let Some(completion) = &record.history.completion
+            {
+                *kind = "shared_completion_text".into();
+                *summary = format!(
+                    "Shared completion text (editor not recorded): {}",
+                    completion.summary
+                );
+                *actor = crate::task_sync::SharedActor {
+                    actor_id: "unrecorded".into(),
+                    actor_kind: "unrecorded".into(),
+                }
+                .reported();
+                *member = serde_json::json!({ "text": completion.summary, "completion_actor": completion.actor, "completion_time": completion.completed_at, "editor": "not recorded" });
+            }
+            if matches!(member, RestoredMember::Completion) {
+                let is_superseded = self
+                    .superseded_sets(work_id)?
+                    .generations
+                    .contains(&record.generation_index);
+                if is_superseded
+                    && let WorkRecordContent::InheritedHistory {
+                        kind,
+                        summary,
+                        member: value,
+                        ..
+                    } = &mut content
+                {
+                    *kind = "completed_superseded".into();
+                    *summary = "Historical completion text superseded by shared task text".into();
+                    if let Some(object) = value.as_object_mut() {
+                        if object.contains_key("summary") {
+                            object.insert(
+                                "summary".into(),
+                                serde_json::Value::String(summary.clone()),
+                            );
+                        }
+                        if object.contains_key("text") {
+                            object
+                                .insert("text".into(), serde_json::Value::String(summary.clone()));
+                        }
+                    }
+                }
+            }
+            if let RestoredMember::Event(event_index) = member
+                && let Some(idx) = event_index.checked_sub(1)
+                && let Some(event) = record.history.events.get(idx)
+            {
+                if event.completion_checkpoint
+                    && {
+                        let lifecycle_segment = self.event_lifecycle_segment(
+                            &index.address.hash,
+                            &record.history.events,
+                            idx,
+                        );
+                        let sets = self.superseded_sets(work_id)?;
+                        super::task_sync::shared::is_superseded_restored_checkpoint(
+                            event,
+                            record.generation_index,
+                            lifecycle_segment,
+                            &sets,
+                        )
+                    }
+                    && let WorkRecordContent::InheritedHistory {
+                        summary,
+                        member: value,
+                        ..
+                    } = &mut content
+                {
+                    *summary =
+                        "Historical completion checkpoint superseded by shared task text".into();
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("reason".into(), serde_json::Value::String(summary.clone()));
+                    }
+                } else if event.kind == "shared_completion_text" {
+                    let class = self
+                        .superseded_sets(work_id)?
+                        .marker_classifications
+                        .get(&(record.generation_index, idx))
+                        .copied()
+                        .unwrap_or(
+                            super::task_sync::shared::RestoredMarkerClassification::SharedEdit,
+                        );
+                    if let WorkRecordContent::InheritedHistory {
+                        kind,
+                        summary,
+                        actor,
+                        member: value,
+                        ..
+                    } = &mut content
+                    {
+                        match class {
+                            super::task_sync::shared::RestoredMarkerClassification::SupersededOriginal => {
+                                *kind = "completed_superseded".into();
+                                *summary =
+                                    "Historical completion text superseded by shared task text"
+                                        .into();
+                                *actor = event.actor.clone();
+                                *value = serde_json::json!({
+                                    "text": summary.clone(),
+                                    "completion_actor": event.actor,
+                                    "completion_time": event.occurred_at,
+                                });
+                            }
+                            super::task_sync::shared::RestoredMarkerClassification::SupersededEdit => {
+                                *kind = "completed_superseded".into();
+                                *summary =
+                                    "Historical completion text superseded by shared task text"
+                                        .into();
+                                if let Some(object) = value.as_object_mut() {
+                                    object.insert(
+                                        "text".into(),
+                                        serde_json::Value::String(summary.clone()),
+                                    );
+                                }
+                            }
+                            super::task_sync::shared::RestoredMarkerClassification::Original => {
+                                *kind = "original_completion_text".into();
+                                *summary = event.reason.clone().unwrap_or_default();
+                                *actor = event.actor.clone();
+                                *value = serde_json::json!({
+                                    "summary": event.reason,
+                                    "completed_at": event.occurred_at,
+                                    "actor": event.actor,
+                                });
+                            }
+                            super::task_sync::shared::RestoredMarkerClassification::SharedEdit => {}
+                        }
+                    }
+                }
+            }
+            return Ok(content);
         }
         if index.family == "event" {
             let event: WorkEvent =
@@ -440,13 +624,18 @@ impl SqliteStore {
         Ok(indexed)
     }
 
+    pub(crate) fn work_record_reader(&self) -> WorkRecordReader<'_> {
+        WorkRecordReader::new(&self.connection)
+    }
+
     pub(crate) fn work_record_content(
         &self,
         project: &ProjectId,
         work_id: WorkId,
         index: &WorkRecordIndex,
     ) -> Result<WorkRecordContent, StoreError> {
-        WorkRecordReader::new(&self.connection).work_record_content(project, work_id, index)
+        self.work_record_reader()
+            .work_record_content(project, work_id, index)
     }
 
     #[cfg(test)]
@@ -506,6 +695,30 @@ fn inherited_content(
                 )
                 .ok_or_else(|| invalid("missing event member"))?
                 .clone();
+            if event.kind == "shared_completion_proof" {
+                return Err(invalid(
+                    "internal completion proof marker is not a history detail",
+                ));
+            }
+            if event.kind == "shared_completion_text" {
+                let member = serde_json::json!({
+                    "text": event.reason,
+                    "completion_actor": event.actor,
+                    "completion_time": event.occurred_at,
+                    "editor": "not recorded"
+                });
+                return Ok(WorkRecordContent::InheritedHistory {
+                    summary: "Shared completion text; editor not recorded".into(),
+                    kind: "shared_completion_text".into(),
+                    actor: crate::task_sync::SharedActor {
+                        actor_id: "unrecorded".into(),
+                        actor_kind: "unrecorded".into(),
+                    }
+                    .reported(),
+                    recorded_at: event.occurred_at,
+                    member,
+                });
+            }
             let member = serde_json::to_value(&event)?;
             WorkRecordContent::InheritedHistory {
                 summary: event.reason.unwrap_or_else(|| event.kind.clone()),

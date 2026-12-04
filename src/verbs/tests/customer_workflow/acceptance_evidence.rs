@@ -1048,6 +1048,16 @@ fn criterion_disclosure_seal_failure_preserves_replay_and_readable_audit_context
             assert_eq!(readable.value["acceptance"]["error_class"], error_class);
             assert_eq!(readable.value["sealed_source"]["status"], "unavailable");
             assert_eq!(readable.value["sealed_source"]["error_class"], error_class);
+            assert_eq!(
+                readable.value["revised_completion_text_error_class"],
+                error_class
+            );
+            assert!(
+                healthy
+                    .value
+                    .get("revised_completion_text_error_class")
+                    .is_none()
+            );
             assert!(healthy.value["acceptance"].get("error_class").is_none());
             assert!(
                 readable
@@ -1094,6 +1104,7 @@ fn criterion_disclosure_seal_failure_preserves_replay_and_readable_audit_context
                 fields.remove("acceptance_evidence_error_class");
                 fields.remove("landing");
                 fields.remove("sealed_source");
+                fields.remove("revised_completion_text_error_class");
                 value
             };
             assert_eq!(
@@ -1105,6 +1116,73 @@ fn criterion_disclosure_seal_failure_preserves_replay_and_readable_audit_context
             crate::storage::test_database_shape_snapshot(&connection).unwrap(),
             before
         );
+    }
+}
+
+#[test]
+fn corrupt_completion_proof_keeps_work_context_with_an_advisory() {
+    for damage_checkpoint in [true, false] {
+        let (_directory, verbs, path, _) = fixture();
+        let work = claimed(&verbs, vec!["criterion".into()]);
+        let result = verbs
+            .service
+            .work_complete_on(
+                Some(&work),
+                WorkCompleteInput {
+                    source_id: None,
+                    landing: None,
+                    links: Vec::new(),
+                    link_basis: None,
+                    capture: Some(crate::work_service::WorkCompletionCaptureInput {
+                        summary: "delivered".into(),
+                        refs: Vec::new(),
+                    }),
+                    evidence: Vec::new(),
+                    acceptance: None,
+                    note: None,
+                    idempotency_key: "complete-corrupt-checkpoint".into(),
+                },
+                at(2),
+            )
+            .unwrap();
+        let WorkCompleteResult::Completed(completed) = result else {
+            panic!("expected completion")
+        };
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let bytes: Vec<u8> = connection
+            .query_row(
+                "SELECT canonical_json FROM objects WHERE object_id = ?1",
+                [completed.seal.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let seal: crate::CompletionSeal = serde_json::from_slice(&bytes).unwrap();
+        let class = if damage_checkpoint {
+            let checkpoint = seal.checkpoint.unwrap();
+            connection
+                .execute(
+                    "UPDATE objects SET canonical_json = CAST('{}' AS BLOB) WHERE object_id = ?1",
+                    [checkpoint.as_str()],
+                )
+                .unwrap();
+            "stored_json_invalid"
+        } else {
+            connection
+            .execute(
+                "UPDATE objects SET canonical_json = CAST(json_set(canonical_json, '$.completed_at', '2020-01-01T00:00:00Z') AS BLOB) WHERE object_id = ?1",
+                [completed.seal.as_str()],
+            )
+            .unwrap();
+            "work_projection_invalid"
+        };
+
+        let show = verbs.show(&work, at(4)).unwrap();
+        assert_eq!(show.value["acceptance"]["provenance"], "self_asserted");
+        assert_eq!(show.value["revised_completion_text_error_class"], class);
+        assert!(show.text().contains("completion text: unavailable"));
+        let inspect = verbs.service.work_inspect(&work, at(4)).unwrap();
+        let value = serde_json::to_value(inspect).unwrap();
+        assert_eq!(value["revised_completion_text_error_class"], class);
     }
 }
 

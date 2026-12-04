@@ -1071,31 +1071,51 @@ fn validate_and_materialize_records(
         count_newest_record_visit();
         count_graph_validation_work(1);
     }
-    let mut per_item = HashMap::<WorkId, Vec<usize>>::new();
-    for (record, _) in &records {
+    let mut per_item = HashMap::<WorkId, Vec<(usize, usize)>>::new();
+    for (record_index, (record, _)) in records.iter().enumerate() {
         count_graph_validation_work(1);
         per_item
             .entry(record.work_id)
             .or_default()
-            .push(record.generation_index);
+            .push((record.generation_index, record_index));
     }
     for item_id in indexes.items.keys() {
         count_graph_validation_work(1);
         let generations = per_item
             .get_mut(item_id)
             .ok_or_else(|| corrupt("work item has no restored history record"))?;
-        generations.sort_unstable();
+        generations.sort_unstable_by_key(|(generation, _)| *generation);
         if generations
             .iter()
-            .copied()
             .enumerate()
-            .any(|(expected, actual)| expected != actual)
+            .any(|(expected, (actual, _))| expected != *actual)
         {
             return Err(corrupt(
                 "restored record generations are not dense from zero",
             ));
         }
         count_graph_validation_work(generations.len());
+        let has_completion_episode_data = generations.iter().any(|(_, idx)| {
+            let history = &records[*idx].0.history;
+            history.completion.is_some()
+                || history.events.iter().any(|event| {
+                    event.kind == "shared_completion_text"
+                        || event.kind == "shared_completion_proof"
+                        || event.completion_episode.is_some()
+                })
+        });
+        if has_completion_episode_data {
+            let item_records: Vec<(&ObjectId, &RestoredRecord)> = generations
+                .iter()
+                .map(|(_, idx)| (records[*idx].1.key(), &records[*idx].0))
+                .collect();
+            let episode_work =
+                crate::storage::work::task_sync::shared::validate_restored_completion_episodes(
+                    &item_records,
+                )
+                .map_err(|error| corrupt(error.to_string()))?;
+            count_graph_validation_work(episode_work);
+        }
     }
     Ok(records)
 }
@@ -1309,6 +1329,14 @@ fn validate_history(
     if let Some(completion) = &history.completion {
         validate_text(&completion.summary, "completion summary")?;
         validate_actor(&completion.actor)?;
+        if completion
+            .completion_episode
+            .is_some_and(|ep| ep > crate::graph_snapshot::MAX_COMPLETION_EPISODE_ORDINAL)
+        {
+            return Err(corrupt(
+                "completion episode ordinal exceeds supported range",
+            ));
+        }
     }
     Ok(())
 }
@@ -1319,50 +1347,71 @@ fn validate_event_shape(event: &crate::WorkGraphSnapshotEvent) -> Result<(), Sto
             && event.related_work_id.is_none()
             && event.related_work_revision.is_none()
     };
-    let valid = match event.kind.as_str() {
-        "created"
-        | "decomposed"
-        | "revised"
-        | "handoff_expired"
-        | "evidence_added"
-        | "memory_captured"
-        | "typed_evidence_added"
-        | "completed"
-        | "completion_reported" => event.reason.is_none() && no_relation(),
-        "claimed" => no_relation(),
-        "blocked"
-        | "unblocked"
-        | "released"
-        | "checkpointed"
-        | "handoff_offered"
-        | "handoff_cancelled"
-        | "handed_off"
-        | "reopened"
-        | "superseded_by_import"
-        | "reconciliation_hold_abandoned" => event.reason.is_some() && no_relation(),
-        "prerequisite_added" | "prerequisite_removed" => {
-            event.reason.is_none()
-                && event.lifecycle.is_none()
-                && event.related_work_id.is_some()
-                && event.related_work_revision.is_none()
-        }
-        "disposed" => {
-            event.reason.is_some()
-                && event.related_work_revision.is_none()
-                && matches!(
-                    (event.lifecycle, event.related_work_id),
-                    (Some(WorkLifecycle::Cancelled), None)
-                        | (Some(WorkLifecycle::Superseded), Some(_))
-                )
-        }
-        "required_child_waived" => {
-            event.reason.is_some()
-                && event.lifecycle.is_none()
-                && event.related_work_id.is_some()
-                && event.related_work_revision.is_some()
-        }
-        _ => false,
-    };
+    let valid = (!event.completion_checkpoint
+        || matches!(
+            event.kind.as_str(),
+            "checkpointed" | "handoff_offered" | "handed_off"
+        ))
+        && (event.completion_episode.is_none()
+            || ((event.completion_checkpoint
+                || event.kind == "shared_completion_text"
+                || event.kind == "completed")
+                && event
+                    .completion_episode
+                    .is_none_or(|ep| ep <= crate::graph_snapshot::MAX_COMPLETION_EPISODE_ORDINAL)))
+        && match event.kind.as_str() {
+            "created"
+            | "decomposed"
+            | "revised"
+            | "handoff_expired"
+            | "evidence_added"
+            | "memory_captured"
+            | "typed_evidence_added"
+            | "completed"
+            | "completion_reported" => event.reason.is_none() && no_relation(),
+            "claimed" => no_relation(),
+            "blocked"
+            | "unblocked"
+            | "released"
+            | "checkpointed"
+            | "shared_completion_text"
+            | "handoff_offered"
+            | "handoff_cancelled"
+            | "handed_off"
+            | "reopened"
+            | "superseded_by_import"
+            | "reconciliation_hold_abandoned" => event.reason.is_some() && no_relation(),
+            "shared_completion_proof" => {
+                no_relation()
+                    && event
+                        .reason
+                        .as_deref()
+                        .and_then(crate::graph_snapshot::shared_completion_proof_links)
+                        .is_some()
+            }
+            "prerequisite_added" | "prerequisite_removed" => {
+                event.reason.is_none()
+                    && event.lifecycle.is_none()
+                    && event.related_work_id.is_some()
+                    && event.related_work_revision.is_none()
+            }
+            "disposed" => {
+                event.reason.is_some()
+                    && event.related_work_revision.is_none()
+                    && matches!(
+                        (event.lifecycle, event.related_work_id),
+                        (Some(WorkLifecycle::Cancelled), None)
+                            | (Some(WorkLifecycle::Superseded), Some(_))
+                    )
+            }
+            "required_child_waived" => {
+                event.reason.is_some()
+                    && event.lifecycle.is_none()
+                    && event.related_work_id.is_some()
+                    && event.related_work_revision.is_some()
+            }
+            _ => false,
+        };
     if valid {
         Ok(())
     } else {
@@ -1703,20 +1752,62 @@ fn insert_prepared_load_on(
         });
     }
     let mut newest_record = HashMap::<WorkId, ObjectId>::new();
+    let mut prev_episode_stats = HashMap::<
+        WorkId,
+        (
+            usize,
+            ObjectId,
+            super::super::work::RestoredEpisodeStats,
+            usize,
+        ),
+    >::new();
     for (record, object) in &prepared.records {
         SqliteStore::insert_object(transaction, "work_restored_record", object)?;
+        let (prev, prev_notes) = prev_episode_stats.get(&record.work_id).map_or_else(
+            || (super::super::work::RestoredEpisodeStats::initial(), 0usize),
+            |(_, _, stats, notes)| (*stats, *notes),
+        );
+        let stats = super::super::work::next_restored_episode_stats(prev, record);
+        let total_notes = prev_notes
+            .checked_add(record.history.notes.len())
+            .ok_or_else(|| corrupt("record note total exceeds bounds"))?;
+        prev_episode_stats.insert(
+            record.work_id,
+            (
+                record.generation_index,
+                object.key().clone(),
+                stats,
+                total_notes,
+            ),
+        );
         transaction.execute(
-            "INSERT INTO work_restored_records (work_id, generation_index, record_id)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO work_restored_records
+                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 record.work_id.0.to_string(),
                 i64::try_from(record.generation_index)
                     .map_err(|_| corrupt("record generation exceeds SQLite range"))?,
                 object.key().as_str(),
+                stats.max_explicit_episode,
+                stats.untagged_episode_slots,
+                i64::try_from(record.history.notes.len())
+                    .map_err(|_| corrupt("record note count exceeds SQLite range"))?,
             ],
         )?;
         super::super::work::note_index::append_inherited(transaction, object.key(), record)?;
         newest_record.insert(record.work_id, object.key().clone());
+    }
+    for (work_id, (generation_index, record_id, stats, total_notes)) in &prev_episode_stats {
+        super::super::work::upsert_durable_restored_episode_bounds(
+            transaction,
+            *work_id,
+            *generation_index,
+            record_id,
+            *stats,
+            *total_notes,
+            generation_index.saturating_add(1),
+        )?;
     }
     for item in &prepared.document.body.items {
         let anchor = newest_record

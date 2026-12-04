@@ -388,21 +388,38 @@ verification rewrites neither side.
 ## Rebuildable and durable projections
 
 Declared indexes, triggers, full-text search (FTS5) content, project-memory
-state (`project_memory_state`), the observation index `work_observations`, and
-the restored-history projections `work_restored_records` and `work_restored_evidence` are disposable and
+state (`project_memory_state`), the observation index `work_observations`, the
+native completion counter `work_native_completion_counts` (including its
+independently maintained `native_lifecycle_count`, `latest_lifecycle_position`,
+and `latest_lifecycle_event_id` mirror), and the
+restored-history projections `work_restored_records` (including its cumulative
+`max_explicit_episode` and `untagged_episode_slots` bounds),
+`work_restored_coverage` and `work_restored_binding_state` (per-work row and
+valid-binding state maintained by `AFTER` triggers and verified by `engram doctor`), and
+`work_restored_evidence` are disposable and
 rebuilt explicitly from verified durable rows and canonical objects.
-Task-sync projections follow the same rule: `work_project_feed_tasks`,
+Task-sync projections follow the same rule: `work_project_feed_tasks`
+(including `is_planning` and its `work_project_feed_tasks_planning` partial
+index),
 `work_project_feed_coverage` (one row per classified project-feed position, so
 a change capture over a position the index lost refuses with
 `task_sync_feed_projection_gap` instead of reporting fewer changes),
 `work_task_sync_baseline`, `work_task_sync_baseline_heads`,
+`work_task_sync_last_noted`, `work_task_sync_withdrawn_notes`,
+`work_task_sync_note_first_admissions`,
 `work_task_sync_folder_heads` (the ordinary folder route's current head per
 project and note selection),
 `work_task_sync_reconciliation_active`, `work_task_sync_exchange_operations`,
 `work_task_sync_exchange_heads`, `work_task_sync_producing_origin_members`,
 `work_task_sync_producing_origin_heads`, `work_task_sync_document_members`,
 `work_task_sync_shared_identity_members`, `work_task_sync_graph_nodes`,
-`work_task_sync_graph_edges`, and `work_task_sync_graph_heads`. Canonical
+`work_task_sync_graph_edges`, and `work_task_sync_graph_heads`. Durable
+task-sync membership and allocation tables `work_task_sync_planning_members`,
+`work_task_sync_admitted_notes`, and `work_completion_episode_bounds` are recorded atomically with project-feed
+planning, restored-record (including `inherited_restored_count` and cumulative restored note totals), and completion-lifecycle (`completed`, `completion_reported`, `reopened`, including `native_lifecycle_count`) appends, verified by `engram doctor`, never reconstructed by
+`--repair-projections`, and backfilled once during explicit `engram migration
+import` when converting a pre-fence export that predates them (with exact row
+counts reported in `ImportReport.backfilled_tables`). Canonical
 enrollment, import and exchange records retain their IDs and bytes; rebuilding
 these views grants no execution or publication authority.
 Disposable project-memory advertisement bookkeeping (`project_memory_advertisements`)

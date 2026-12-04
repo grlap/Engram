@@ -37,7 +37,27 @@ fn source_refusal(comparison: Option<bool>) -> Option<Refusal> {
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
+/// Structural non-prose metadata recorded for a withheld `work_event` row.
+#[derive(Clone, Copy)]
+struct WithheldWorkEvent {
+    work_id: crate::WorkId,
+    parent_id: Option<crate::WorkId>,
+    child_requirement: crate::ChildRequirement,
+}
+
+enum RootWorkFeedRow<'a> {
+    Present(i64, &'a ObjectId, &'a str),
+    Withheld(WithheldWorkEvent),
+}
+
 /// All originals are resolved in one explicit origin, never by UUID alone.
+#[derive(Clone, Copy)]
+enum WithheldHandling {
+    Refuse,
+    SkipNonSourceObservations,
+    SkipUnrelatedWork(crate::WorkId),
+}
+
 struct History<'a> {
     connection: &'a Connection,
     project: &'a ProjectId,
@@ -126,6 +146,46 @@ impl<'a> History<'a> {
         Ok(serde_json::from_slice(&self.bytes(id, kind)?)?)
     }
 
+    /// Reads an origin-qualified object from `objects` (proving it was
+    /// retained in an evidence pack for `(self.project, self.request.origin)`)
+    /// and validates its canonical JSON and typed body via
+    /// `RecordEnvelope::from_canonical`. Returns `None` if absent, unqualified
+    /// for this origin, if the stored kind disagrees, or if the bytes are
+    /// malformed or noncanonical.
+    fn verified_withheld_bytes(&self, id: &ObjectId, expected_kind: &str) -> Option<Vec<u8>> {
+        let Ok((kind, bytes)) = super::verification::applicability::qualified_bytes(
+            self.connection,
+            self.project,
+            &self.request.origin,
+            id,
+        ) else {
+            return None;
+        };
+        if kind != expected_kind {
+            return None;
+        }
+        let Ok(envelope) = crate::task_sync::evidence::RecordEnvelope::from_canonical(
+            self.request.origin.clone(),
+            id.clone(),
+            expected_kind,
+            bytes,
+        ) else {
+            return None;
+        };
+        Some(envelope.canonical_bytes().to_vec())
+    }
+
+    fn event_matches_feed(&self, feed: &FeedId, event: &crate::WorkEvent) -> bool {
+        if event.project_id != *self.project {
+            return false;
+        }
+        match feed {
+            FeedId::Project(project) => event.project_id == *project,
+            FeedId::RootWork(root) => event.root_id == *root,
+            FeedId::RunExecution(run) => event.run_id == Some(*run),
+        }
+    }
+
     fn cut(&self, feed: &FeedId) -> Option<&OriginFeedCut> {
         self.cuts.iter().find(|cut| &cut.source.feed == feed)
     }
@@ -167,30 +227,35 @@ impl<'a> History<'a> {
         root: &NamedRootBindingEvent,
     ) -> Result<Option<VerificationSourceBasis>> {
         let mut basis = None;
-        let complete = self.walk_rows(feed, through, |_, id, kind| {
-            let observation = match kind {
-                "execution_observation" => Some(SourceObservation::admitted(
-                    id.clone(),
-                    &self.load(id, kind)?,
-                )),
-                "unadmitted_execution_observation" => {
-                    SourceObservation::unadmitted(id.clone(), &self.load(id, kind)?)
+        let complete = self.walk_rows_with(
+            feed,
+            through,
+            WithheldHandling::SkipNonSourceObservations,
+            |_, id, kind| {
+                let observation = match kind {
+                    "execution_observation" => Some(SourceObservation::admitted(
+                        id.clone(),
+                        &self.load(id, kind)?,
+                    )),
+                    "unadmitted_execution_observation" => {
+                        SourceObservation::unadmitted(id.clone(), &self.load(id, kind)?)
+                    }
+                    _ => None,
+                };
+                if let Some(observation) = observation
+                    && observation.project_id == *self.project
+                    && FeedId::RunExecution(observation.binding.run_id) == *feed
+                    && observation.source_basis.as_ref().is_some_and(|source| {
+                        crate::storage::work::acceptance_evaluation::source::within_named_root(
+                            root, source,
+                        )
+                    })
+                {
+                    basis = observation.source_basis;
                 }
-                _ => None,
-            };
-            if let Some(observation) = observation
-                && observation.project_id == *self.project
-                && FeedId::RunExecution(observation.binding.run_id) == *feed
-                && observation.source_basis.as_ref().is_some_and(|source| {
-                    crate::storage::work::acceptance_evaluation::source::within_named_root(
-                        root, source,
-                    )
-                })
-            {
-                basis = observation.source_basis;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         if !complete {
             return Err(invalid("historical source feed contains an interior gap"));
         }
@@ -205,7 +270,7 @@ impl<'a> History<'a> {
             return Ok(false);
         }
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 AND object_kind=?5 AND position<=?6)",
+            "SELECT EXISTS(SELECT 1 FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND object_id=?4 AND object_kind=?5 AND position<=?6 AND withheld_reason IS NULL)",
             params![self.project.0,self.request.origin.as_str(),serde_json::to_string(feed)?,id.as_str(),kind,through], |row|row.get(0))?)
     }
 
@@ -225,6 +290,109 @@ impl<'a> History<'a> {
         self.walk_rows(feed, through, visit)
     }
 
+    /// Stream `work_event` rows on a feed, skipping withheld non-event bodies
+    /// (such as completion checkpoints) and letting the caller decide whether a
+    /// withheld `work_event`'s non-prose structural context can safely be skipped.
+    /// Returning `Ok(false)` from `visit` aborts the walk and reports `Ok(false)`.
+    fn walk_work_events_with_withheld(
+        &self,
+        feed: &FeedId,
+        through: i64,
+        mut visit: impl FnMut(RootWorkFeedRow<'_>) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(cut) = self.cut(feed) else {
+            return Ok(false);
+        };
+        if through < 0 || cut.through < through {
+            return Ok(false);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT position,object_id,object_kind,withheld_reason,work_id,withheld_parent_id,withheld_child_requirement
+             FROM work_task_sync_evidence_feed_members
+             WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND position<=?4
+             ORDER BY position",
+        )?;
+        let rows = statement.query_map(
+            params![
+                self.project.0,
+                self.request.origin.as_str(),
+                serde_json::to_string(feed)?,
+                through
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )?;
+        let mut previous = 0;
+        for row in rows {
+            let (position, id, kind, withheld_reason, row_work_id, row_parent_id, row_child_req) =
+                row?;
+            if position != previous + 1 {
+                return Ok(false);
+            }
+            if withheld_reason.is_some() {
+                let id = super::stored_id(id)?;
+                let Some(bytes) = self.verified_withheld_bytes(&id, &kind) else {
+                    return Ok(false);
+                };
+                if kind == "work_event" {
+                    let Some(work_id) = row_work_id
+                        .as_deref()
+                        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                        .map(crate::WorkId)
+                    else {
+                        return Ok(false);
+                    };
+                    let parent_id = match row_parent_id.as_deref() {
+                        Some(raw) => match uuid::Uuid::parse_str(raw) {
+                            Ok(id) => Some(crate::WorkId(id)),
+                            Err(_) => return Ok(false),
+                        },
+                        None => None,
+                    };
+                    let Some(child_requirement) = row_child_req
+                        .as_deref()
+                        .and_then(|raw| super::witnesses::parse_child_requirement(raw).ok())
+                    else {
+                        return Ok(false);
+                    };
+                    let event: crate::WorkEvent = serde_json::from_slice(&bytes)?;
+                    if !self.event_matches_feed(feed, &event)
+                        || event.work_id != work_id
+                        || event.work.parent_id != parent_id
+                        || event.work.child_requirement != child_requirement
+                    {
+                        return Ok(false);
+                    }
+                    if !visit(RootWorkFeedRow::Withheld(WithheldWorkEvent {
+                        work_id: event.work_id,
+                        parent_id: event.work.parent_id,
+                        child_requirement: event.work.child_requirement,
+                    }))? {
+                        return Ok(false);
+                    }
+                }
+                previous = position;
+                continue;
+            }
+            let id = super::stored_id(id)?;
+            self.bytes(&id, &kind)?;
+            if !visit(RootWorkFeedRow::Present(position, &id, &kind))? {
+                return Ok(false);
+            }
+            previous = position;
+        }
+        Ok(previous == through)
+    }
+
     /// Later admitted facts can invalidate current use; an old requested cut
     /// cannot hide a later evaluator affiliation or a superseding verdict.
     fn walk_current(
@@ -238,13 +406,48 @@ impl<'a> History<'a> {
         self.walk_rows(feed, self.known_head(feed)?, visit)
     }
 
+    /// Stream current `work_event` rows for one task on a shared feed, skipping
+    /// withheld rows that belong to other tasks (or non-event bodies) while
+    /// refusing fail-closed if a withheld `work_event` belongs to `target_work`.
+    fn walk_current_for_work(
+        &self,
+        feed: &FeedId,
+        target_work: crate::WorkId,
+        visit: impl FnMut(i64, &ObjectId, &str) -> Result<()>,
+    ) -> Result<bool> {
+        if self.cut(feed).is_none() {
+            return Ok(false);
+        }
+        self.walk_rows_with(
+            feed,
+            self.known_head(feed)?,
+            WithheldHandling::SkipUnrelatedWork(target_work),
+            visit,
+        )
+    }
+
     fn walk_rows(
         &self,
         feed: &FeedId,
         through: i64,
+        visit: impl FnMut(i64, &ObjectId, &str) -> Result<()>,
+    ) -> Result<bool> {
+        self.walk_rows_with(feed, through, WithheldHandling::Refuse, visit)
+    }
+
+    fn walk_rows_with(
+        &self,
+        feed: &FeedId,
+        through: i64,
+        withheld: WithheldHandling,
         mut visit: impl FnMut(i64, &ObjectId, &str) -> Result<()>,
     ) -> Result<bool> {
-        let mut statement = self.connection.prepare("SELECT position,object_id,object_kind FROM work_task_sync_evidence_feed_members WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND position<=?4 ORDER BY position")?;
+        let mut statement = self.connection.prepare(
+            "SELECT position,object_id,object_kind,withheld_reason,work_id,withheld_parent_id,withheld_child_requirement
+             FROM work_task_sync_evidence_feed_members
+             WHERE project_id=?1 AND origin_id=?2 AND feed=?3 AND position<=?4
+             ORDER BY position",
+        )?;
         let rows = statement.query_map(
             params![
                 self.project.0,
@@ -257,14 +460,71 @@ impl<'a> History<'a> {
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )?;
         let mut previous = 0;
         for row in rows {
-            let (position, id, kind) = row?;
+            let (position, id, kind, withheld_reason, row_work_id, row_parent_id, row_child_req) =
+                row?;
             if position != previous + 1 {
                 return Ok(false);
+            }
+            if withheld_reason.is_some() {
+                let skip = match withheld {
+                    WithheldHandling::Refuse => false,
+                    WithheldHandling::SkipNonSourceObservations => {
+                        let id = super::stored_id(id)?;
+                        kind != "execution_observation"
+                            && kind != "unadmitted_execution_observation"
+                            && self.verified_withheld_bytes(&id, &kind).is_some()
+                    }
+                    WithheldHandling::SkipUnrelatedWork(target) => {
+                        let id = super::stored_id(id)?;
+                        match self.verified_withheld_bytes(&id, &kind) {
+                            None => false,
+                            Some(bytes) if kind == "work_event" => {
+                                let Some(work_id) = row_work_id
+                                    .as_deref()
+                                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                                    .map(crate::WorkId)
+                                else {
+                                    return Ok(false);
+                                };
+                                let parent_id = match row_parent_id.as_deref() {
+                                    Some(raw) => match uuid::Uuid::parse_str(raw) {
+                                        Ok(id) => Some(crate::WorkId(id)),
+                                        Err(_) => return Ok(false),
+                                    },
+                                    None => None,
+                                };
+                                let Some(child_requirement) =
+                                    row_child_req.as_deref().and_then(|raw| {
+                                        super::witnesses::parse_child_requirement(raw).ok()
+                                    })
+                                else {
+                                    return Ok(false);
+                                };
+                                let event: crate::WorkEvent = serde_json::from_slice(&bytes)?;
+                                self.event_matches_feed(feed, &event)
+                                    && event.work_id == work_id
+                                    && event.work.parent_id == parent_id
+                                    && event.work.child_requirement == child_requirement
+                                    && event.work_id != target
+                            }
+                            Some(_) => true,
+                        }
+                    }
+                };
+                if !skip {
+                    return Ok(false);
+                }
+                previous = position;
+                continue;
             }
             let id = super::stored_id(id)?;
             self.bytes(&id, &kind)?;

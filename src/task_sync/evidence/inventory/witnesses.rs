@@ -10,14 +10,18 @@ pub(super) fn collect(links: &mut Links, record: &RecordEnvelope) -> Result<(), 
             links.add(&value.source.origin, Some(K::ProducingOrigin));
             links.optional(value.predecessor.as_ref(), Some(K::OriginFeedSegment));
             for member in value.anchor.iter().chain(&value.entries) {
-                links.add(&member.object_id, Some(K::parse(&member.object_kind)?));
+                if member.withheld_reason.is_none() {
+                    links.add(&member.object_id, Some(K::parse(&member.object_kind)?));
+                }
             }
         }
         K::OriginFeedCut => {
             let value: witnesses::OriginFeedCut = decode(record)?;
             links.add(&value.source.origin, Some(K::ProducingOrigin));
             links.many(&value.segments, Some(K::OriginFeedSegment));
-            if let Some(member) = value.endpoint {
+            if let Some(member) = value.endpoint
+                && member.withheld_reason.is_none()
+            {
                 links.add(&member.object_id, Some(K::parse(&member.object_kind)?));
             }
         }

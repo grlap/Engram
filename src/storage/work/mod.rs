@@ -68,9 +68,14 @@ pub(crate) use planning::{
     normalize_text, validate_decomposition_drafts, validate_revision_patch, validate_root_draft,
 };
 mod query;
-pub(in crate::storage) use query::resolve_work_ref_on;
+#[cfg(test)]
+pub(in crate::storage) use query::RESTORED_RECORD_DECODES;
 pub(crate) use query::{
     CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation, WorkNoteSearchMatch,
+};
+pub(in crate::storage) use query::{
+    RestoredEpisodeStats, VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on,
+    next_restored_episode_stats, resolve_work_ref_on, upsert_durable_restored_episode_bounds,
 };
 mod receipts;
 mod record_windows;

@@ -279,7 +279,7 @@ fn scalar_edits_apply_as_run_free_project_revisions_and_a_second_edit_follows() 
 }
 
 #[test]
-fn a_restored_completion_stays_event_free_and_an_edit_of_it_refuses() {
+fn a_restored_completion_accepts_a_planning_edit_without_reopening() {
     let (mut store, fixture) = enrolled();
     let resolved = edited(&fixture.tree, fixture.parent, |task| {
         task.title = "Renamed parent".into();
@@ -287,16 +287,34 @@ fn a_restored_completion_stays_event_free_and_an_edit_of_it_refuses() {
     exchange(&mut store, &resolved, "edit-1", 6).unwrap();
     assert_eq!(events(&store, fixture.completed), Vec::new());
 
-    let before = state(&store);
     let completed = edited(&resolved, fixture.completed, |task| {
         task.title = "Renamed completion".into();
     });
-    let message = refusals(&exchange(&mut store, &completed, "edit-2", 7).unwrap());
+    let result = exchange(&mut store, &completed, "edit-2", 7).unwrap();
+    assert_eq!(result.tasks[0].status, TaskSyncTaskStatus::Applied);
+    let item = store.get_work_item(fixture.completed).unwrap();
+    assert_eq!(item.title, "Renamed completion");
+    assert_eq!(item.lifecycle, WorkLifecycle::Completed);
     assert!(
-        message.contains(&format!("{}: restored_completion", fixture.completed.0)),
-        "{message}"
+        store
+            .work_completed_by_restored_record(fixture.completed)
+            .unwrap()
     );
-    assert_eq!(state(&store), before);
+    assert_eq!(exported(&store), completed);
+    assert!(store.verify_all().unwrap().is_healthy());
+    store
+        .reopen_work(
+            &crate::ReopenWorkRequest {
+                work_id: fixture.completed,
+                expected_work_revision: item.revision,
+                reason: "Continue after planning edit".into(),
+                actor: actor("planner"),
+                idempotency_key: "reopen-edited-completion".into(),
+                reopened_at: at(8),
+            },
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -1006,6 +1024,9 @@ fn folder_removal_is_one_run_free_disposal_and_preserves_history() {
                 | "work_task_sync_graph_edges"
                 | "work_task_sync_graph_heads"
                 | "work_task_sync_import_heads"
+                | "work_task_sync_planning_members"
+                | "work_task_sync_admitted_notes"
+                | "work_completion_episode_bounds"
         ) || name.starts_with("work_catalog_fts")
         {
             continue;
