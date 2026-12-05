@@ -46,7 +46,7 @@ fn sample(
         .pragma_query_value(None, "foreign_keys", |row| row.get(0))
         .unwrap();
     assert_eq!(enabled, foreign_keys);
-    let bytes = document.container_bytes().unwrap();
+    let bytes = serde_json::to_vec(document).unwrap();
     let (result, timings) = capture_load_item_sql(|| {
         destination.load_work_graph_snapshot(
             &document.body.summary.project_id,
@@ -90,12 +90,16 @@ fn sample(
         })
         .unwrap();
     assert_eq!(violations, 0);
-    let items = document
-        .body
-        .items
-        .iter()
-        .map(|item| destination.get_work_item(item.work_id).unwrap())
-        .collect();
+    let items = destination
+        .work_read_snapshot(|store| {
+            document
+                .body
+                .items
+                .iter()
+                .map(|item| store.get_work_item(item.work_id))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
     (metrics.total, items, destination)
 }
 
@@ -110,7 +114,7 @@ fn graph_snapshot_small_forest_fk_insertion_baseline() {
         ("terminal-fanout", ForestShape::TerminalFanout),
     ] {
         for count in [256, 512] {
-            let document = root_last_document(&template, shape, count);
+            let document = root_last_document(template, shape, count);
             let (enabled, enabled_items, _) = sample(label, &document, true);
             let (disabled, disabled_items, _) = sample(label, &document, false);
             assert_eq!(enabled.statements, disabled.statements);
@@ -123,15 +127,15 @@ fn graph_snapshot_small_forest_fk_insertion_baseline() {
 fn graph_snapshot_small_forest_item_insertion_avoids_quadratic_fk_scans() {
     sqlite::assert_calibrated();
     let template = root_template();
-    let independent = root_last_document(&template, ForestShape::Independent, 512);
+    let independent = root_last_document(template, ForestShape::Independent, 512);
     let (control, _, _) = sample("independent-control", &independent, true);
     assert_eq!(control.fullscan_steps, 0);
     for (label, shape) in [
         ("mixed", ForestShape::Mixed),
         ("terminal-fanout", ForestShape::TerminalFanout),
     ] {
-        let small = root_last_document(&template, shape, 256);
-        let large = root_last_document(&template, shape, 512);
+        let small = root_last_document(template, shape, 256);
+        let large = root_last_document(template, shape, 512);
         let (small_cost, _, _) = sample(label, &small, true);
         let (large_cost, _, _) = sample(label, &large, true);
         assert_eq!(small_cost.fullscan_steps, control.fullscan_steps);
@@ -153,7 +157,7 @@ fn physical_ids(store: &SqliteStore) -> Vec<String> {
 
 #[test]
 fn graph_snapshot_parent_first_insertion_preserves_the_snapshot_and_depth_limit() {
-    let mut document = root_last_document(&root_template(), ForestShape::Independent, 5);
+    let mut document = root_last_document(root_template(), ForestShape::Independent, 5);
     let ids: Vec<_> = document
         .body
         .items
@@ -185,7 +189,7 @@ fn graph_snapshot_parent_first_insertion_preserves_the_snapshot_and_depth_limit(
 
 #[test]
 fn graph_snapshot_supersession_cycle_keeps_the_whole_original_insertion_order() {
-    let mut document = root_last_document(&root_template(), ForestShape::Mixed, 3);
+    let mut document = root_last_document(root_template(), ForestShape::Mixed, 3);
     let child = document
         .body
         .items

@@ -32,15 +32,8 @@ fn restored_rows(store: &SqliteStore) -> RestoredRows {
         .expect("read restored rows")
 }
 
-fn load_into(
-    directory: &std::path::Path,
-    name: &str,
-    project: &ProjectId,
-    bytes: &[u8],
-    loader: &str,
-    second: i64,
-) -> SqliteStore {
-    let mut store = SqliteStore::open(directory.join(name)).expect("fresh store");
+fn load_into(project: &ProjectId, bytes: &[u8], loader: &str, second: i64) -> SqliteStore {
+    let mut store = SqliteStore::open_in_memory().expect("fresh store");
     store
         .load_work_graph_snapshot(
             project,
@@ -97,9 +90,8 @@ fn save(
 //   record, because the two loads use different ones (criterion 2).
 #[test]
 fn one_snapshot_loaded_into_two_fresh_stores_keeps_inherited_ids_and_mints_native_ones() {
-    let directory = crate::test_support::temp_home().expect("tempdir");
     let project = ProjectId("snapshot-restored-identity".into());
-    let mut source = SqliteStore::open(directory.path().join("source.db")).expect("source store");
+    let mut source = SqliteStore::open_in_memory().expect("source store");
     let root = create_root(&mut source, &project, "Identity root", "identity-root");
     let prerequisite = create_root(
         &mut source,
@@ -123,10 +115,8 @@ fn one_snapshot_loaded_into_two_fresh_stores_keeps_inherited_ids_and_mints_nativ
         .expect("add prerequisite edge");
     let first = save(&mut source, &project, 3);
     let mut restored = load_into(
-        directory.path(),
-        "restored.db",
         &project,
-        &serde_json::to_vec_pretty(&first).expect("serialize first snapshot"),
+        &serde_json::to_vec(&first).expect("serialize first snapshot"),
         "load-session",
         4,
     );
@@ -215,23 +205,9 @@ fn one_snapshot_loaded_into_two_fresh_stores_keeps_inherited_ids_and_mints_nativ
 
     // Two independent loads of the same bytes, by different loaders at
     // different times.
-    let bytes = serde_json::to_vec_pretty(&document).expect("serialize snapshot");
-    let first_load = restored_rows(&load_into(
-        directory.path(),
-        "first-load.db",
-        &project,
-        &bytes,
-        "first-loader",
-        20,
-    ));
-    let second_load = restored_rows(&load_into(
-        directory.path(),
-        "second-load.db",
-        &project,
-        &bytes,
-        "second-loader",
-        30,
-    ));
+    let bytes = serde_json::to_vec(&document).expect("serialize snapshot");
+    let first_load = restored_rows(&load_into(&project, &bytes, "first-loader", 20));
+    let second_load = restored_rows(&load_into(&project, &bytes, "second-loader", 30));
 
     let document_keys: Vec<(String, i64)> = {
         let mut keys: Vec<_> = document

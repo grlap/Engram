@@ -10,74 +10,216 @@ fn short_ref_of(work_id: WorkId) -> String {
     format!("w-{}", simple.get(20..).unwrap_or(&simple))
 }
 
-fn open_children(
-    store: &mut SqliteStore,
-    root: &crate::WorkItem,
-    count: usize,
-    prefix: &str,
-    second: i64,
-) -> Vec<crate::WorkItem> {
-    let mut created = Vec::with_capacity(count);
-    let mut batch = 0_usize;
-    while created.len() < count {
-        let parent = store.get_work_item(root.work_id).expect("current parent");
-        let size = (count - created.len()).min(16);
-        let children = (0..size)
-            .map(|index| ChildWorkDraft {
-                acceptance_bindings: Vec::new(),
-                evaluation_mode: None,
-                external_ref: None,
-                notes: Vec::new(),
-                local_key: format!("{prefix}-{batch:03}-{index:02}"),
-                child_requirement: ChildRequirement::Optional,
-                title: format!("{prefix} child {batch:03}-{index:02}"),
-                outcome: "restore validation stays linear".into(),
-                acceptance: Vec::new(),
-                kind: WorkItemKind::Task,
-                priority: 2,
-                labels: Vec::new(),
-                assigned_to: None,
-                deferred_until: None,
-            })
-            .collect();
-        let offset = i64::try_from(batch).expect("batch count fits");
-        let decomposition = store
+struct ShapeTemplate {
+    base: WorkGraphSnapshotDocument,
+    root_item: crate::WorkGraphSnapshotItem,
+    root_record: crate::WorkGraphSnapshotRecord,
+    open_child_item: crate::WorkGraphSnapshotItem,
+    open_child_record: crate::WorkGraphSnapshotRecord,
+    cancelled_child_item: crate::WorkGraphSnapshotItem,
+    cancelled_child_record: crate::WorkGraphSnapshotRecord,
+}
+
+fn shape_template() -> &'static ShapeTemplate {
+    static TEMPLATE: std::sync::OnceLock<ShapeTemplate> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let project = ProjectId("snapshot-hierarchy-template".into());
+        let mut source = SqliteStore::open_in_memory().expect("template store");
+        let plain_root = create_root(&mut source, &project, "Template root", "template-root");
+        let parent = create_root(&mut source, &project, "Template parent", "template-parent");
+        let decomposition = source
             .decompose_work(
                 &DecomposeWorkRequest {
-                    parent_id: root.work_id,
+                    parent_id: parent.work_id,
                     expected_parent_revision: parent.revision,
-                    children,
+                    children: [
+                        ("template-open", "Template open child"),
+                        ("template-closed", "Template closed child"),
+                    ]
+                    .into_iter()
+                    .map(|(local_key, title)| ChildWorkDraft {
+                        acceptance_bindings: Vec::new(),
+                        evaluation_mode: None,
+                        external_ref: None,
+                        notes: Vec::new(),
+                        local_key: local_key.into(),
+                        child_requirement: ChildRequirement::Optional,
+                        title: title.into(),
+                        outcome: "restore validation stays linear".into(),
+                        acceptance: Vec::new(),
+                        kind: WorkItemKind::Task,
+                        priority: 2,
+                        labels: Vec::new(),
+                        assigned_to: None,
+                        deferred_until: None,
+                    })
+                    .collect(),
                     prerequisites: Vec::new(),
                     authority: WorkPlanningAuthority::Project,
                     actor: actor("planner-session"),
-                    idempotency_key: format!("{prefix}-batch-{batch}"),
-                    created_at: at(second + offset),
+                    idempotency_key: "template-children".into(),
+                    created_at: at(2),
                 },
                 &DevelopmentNoopRedactor,
             )
-            .expect("decompose children");
-        created.extend(decomposition.children);
-        batch += 1;
-    }
-    created
+            .expect("decompose template children");
+        let open_child = &decomposition.children[0];
+        let closed_child = &decomposition.children[1];
+        source
+            .dispose_work(
+                &DisposeWorkRequest {
+                    work_id: closed_child.work_id,
+                    expected_work_revision: closed_child.revision,
+                    disposition: WorkDisposition::Cancelled,
+                    replacement_id: None,
+                    reason: "closed history".into(),
+                    actor: actor("planner-session"),
+                    idempotency_key: "cancel-template-closed".into(),
+                    disposed_at: at(30),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("cancel template child");
+        let mut base = save(&mut source, &project, 200);
+        let pick = |work_id: WorkId| {
+            let item = base
+                .body
+                .items
+                .iter()
+                .find(|item| item.work_id == work_id)
+                .expect("template item")
+                .clone();
+            let record = base
+                .body
+                .records
+                .iter()
+                .find(|record| record.work_id == work_id)
+                .expect("template record")
+                .clone();
+            (item, record)
+        };
+        let (root_item, root_record) = pick(plain_root.work_id);
+        let (open_child_item, open_child_record) = pick(open_child.work_id);
+        let (cancelled_child_item, cancelled_child_record) = pick(closed_child.work_id);
+        base.body.items.clear();
+        base.body.records.clear();
+        ShapeTemplate {
+            base,
+            root_item,
+            root_record,
+            open_child_item,
+            open_child_record,
+            cancelled_child_item,
+            cancelled_child_record,
+        }
+    })
 }
 
-fn cancel(store: &mut SqliteStore, child: &crate::WorkItem, second: i64) {
-    store
-        .dispose_work(
-            &DisposeWorkRequest {
-                work_id: child.work_id,
-                expected_work_revision: child.revision,
-                disposition: WorkDisposition::Cancelled,
-                replacement_id: None,
-                reason: "closed history".into(),
-                actor: actor("planner-session"),
-                idempotency_key: format!("cancel-{}", child.short_ref),
-                disposed_at: at(second),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect("cancel child");
+fn fresh_work_id(
+    seen_ids: &mut std::collections::HashSet<WorkId>,
+    seen_refs: &mut std::collections::HashSet<String>,
+) -> (WorkId, String) {
+    loop {
+        let id = WorkId::new();
+        let short_ref = short_ref_of(id);
+        if !seen_ids.contains(&id) && seen_refs.insert(short_ref.clone()) {
+            seen_ids.insert(id);
+            return (id, short_ref);
+        }
+    }
+}
+
+/// Builds a loader-valid synthesized snapshot document for `root_specs`
+/// `(open_children, cancelled_children)` by instantiating the saved `ShapeTemplate`,
+/// keeping restore validation identical without repeating hundreds of source-store
+/// planning transactions.
+fn build_forest_document(
+    project: &ProjectId,
+    name: &str,
+    root_specs: &[(usize, usize)],
+) -> (WorkGraphSnapshotDocument, Vec<WorkId>, Vec<WorkId>) {
+    let template = shape_template();
+    let total_items: usize = root_specs
+        .iter()
+        .map(|(open, cancelled)| 1 + open + cancelled)
+        .sum();
+    let mut seen_ids = std::collections::HashSet::with_capacity(total_items);
+    let mut seen_refs = std::collections::HashSet::with_capacity(total_items);
+    let mut items = Vec::with_capacity(total_items);
+    let mut records = Vec::with_capacity(total_items);
+    let mut root_ids = Vec::with_capacity(root_specs.len());
+    let mut first_root_open_children = Vec::new();
+    let mut ref_by_id = std::collections::HashMap::with_capacity(total_items);
+
+    for (root_index, &(open_count, cancelled_count)) in root_specs.iter().enumerate() {
+        let (root_id, root_ref) = fresh_work_id(&mut seen_ids, &mut seen_refs);
+        root_ids.push(root_id);
+        ref_by_id.insert(root_id, root_ref.clone());
+
+        let mut root_item = template.root_item.clone();
+        root_item.work_id = root_id;
+        root_item.short_ref = root_ref;
+        root_item.root_id = root_id;
+        root_item.title = format!("{name} root {root_index:03}");
+        items.push(root_item);
+
+        let mut root_record = template.root_record.clone();
+        root_record.work_id = root_id;
+        records.push(root_record);
+
+        for child_index in 0..open_count {
+            let (child_id, child_ref) = fresh_work_id(&mut seen_ids, &mut seen_refs);
+            if root_index == 0 {
+                first_root_open_children.push(child_id);
+            }
+            ref_by_id.insert(child_id, child_ref.clone());
+
+            let mut item = template.open_child_item.clone();
+            item.work_id = child_id;
+            item.short_ref = child_ref;
+            item.root_id = root_id;
+            item.parent_id = Some(root_id);
+            item.title = format!("{name} open child {root_index:03}-{child_index:03}");
+            items.push(item);
+
+            let mut record = template.open_child_record.clone();
+            record.work_id = child_id;
+            records.push(record);
+        }
+
+        for child_index in 0..cancelled_count {
+            let (child_id, child_ref) = fresh_work_id(&mut seen_ids, &mut seen_refs);
+            ref_by_id.insert(child_id, child_ref.clone());
+
+            let mut item = template.cancelled_child_item.clone();
+            item.work_id = child_id;
+            item.short_ref = child_ref;
+            item.root_id = root_id;
+            item.parent_id = Some(root_id);
+            item.title = format!("{name} closed child {root_index:03}-{child_index:03}");
+            items.push(item);
+
+            let mut record = template.cancelled_child_record.clone();
+            record.work_id = child_id;
+            records.push(record);
+        }
+    }
+
+    items.sort_by(|left, right| left.short_ref.cmp(&right.short_ref));
+    records.sort_by(|left, right| {
+        ref_by_id[&left.work_id]
+            .cmp(&ref_by_id[&right.work_id])
+            .then(left.generation_index.cmp(&right.generation_index))
+    });
+
+    let mut document = template.base.clone();
+    document.body.summary.project_id = project.clone();
+    document.body.items = items;
+    document.body.records = records;
+    document.body.summary.section_counts.items = document.body.items.len();
+    document.body.summary.section_counts.records = document.body.records.len();
+    rebind_snapshot_body(&mut document);
+    (document, root_ids, first_root_open_children)
 }
 
 fn save(store: &mut SqliteStore, project: &ProjectId, second: i64) -> WorkGraphSnapshotDocument {
@@ -94,6 +236,25 @@ fn save(store: &mut SqliteStore, project: &ProjectId, second: i64) -> WorkGraphS
         .document
 }
 
+fn load_counting_visits_on(
+    destination: &mut SqliteStore,
+    project: &ProjectId,
+    document: &WorkGraphSnapshotDocument,
+) -> (Result<WorkGraphSnapshotLoadResult, StoreError>, usize) {
+    let bytes = serde_json::to_vec(document).expect("serialize snapshot");
+    HIERARCHY_PASS_VISITS.with(|visits| visits.set(0));
+    let result = destination.load_work_graph_snapshot(
+        project,
+        &actor("load-session"),
+        &bytes,
+        false,
+        at(900),
+        &DevelopmentNoopRedactor,
+    );
+    let visits = HIERARCHY_PASS_VISITS.with(std::cell::Cell::get);
+    (result, visits)
+}
+
 /// Loads one document into a fresh store and reports how many snapshot items
 /// the open-descendant pass visited; the counter is reset right before the
 /// load and read right after, so nothing else on this thread is measured.
@@ -106,16 +267,7 @@ fn load_counting_visits(
     SqliteStore,
 ) {
     let mut destination = SqliteStore::open_in_memory().expect("destination");
-    HIERARCHY_PASS_VISITS.with(|visits| visits.set(0));
-    let result = destination.load_work_graph_snapshot(
-        project,
-        &actor("load-session"),
-        &snapshot_bytes(document),
-        false,
-        at(900),
-        &DevelopmentNoopRedactor,
-    );
-    let visits = HIERARCHY_PASS_VISITS.with(std::cell::Cell::get);
+    let (result, visits) = load_counting_visits_on(&mut destination, project, document);
     (result, visits, destination)
 }
 
@@ -169,13 +321,14 @@ fn inject(document: &mut WorkGraphSnapshotDocument, items: Vec<crate::WorkGraphS
     rebind_snapshot_body(document);
 }
 
-fn assert_refused(
+fn assert_refused_on(
+    destination: &mut SqliteStore,
     name: &str,
     project: &ProjectId,
     document: &WorkGraphSnapshotDocument,
     message: &str,
 ) -> usize {
-    let (result, visits, destination) = load_counting_visits(project, document);
+    let (result, visits) = load_counting_visits_on(destination, project, document);
     match result {
         Err(StoreError::InvalidGraphSnapshot(actual)) => {
             assert_eq!(actual, message, "{name}: refusal text");
@@ -183,7 +336,7 @@ fn assert_refused(
         other => panic!("{name}: expected the refusal {message:?}, got {other:?}"),
     }
     assert_eq!(
-        destination_work_count(&destination),
+        destination_work_count(destination),
         0,
         "{name}: a refused load left partial work"
     );
@@ -250,35 +403,11 @@ mod benchmarks {
     ));
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one scenario compares every shape against the same bound"
-)]
 fn assert_restore_visits(shapes: &[Shape]) {
-    let mut source = SqliteStore::open_in_memory().expect("source store");
     for shape in shapes {
         let project = ProjectId(format!("snapshot-shape-{}", shape.name));
-        for root_index in 0..shape.roots {
-            let root = create_root(
-                &mut source,
-                &project,
-                &format!("{} root {root_index:03}", shape.name),
-                &format!("{}-root-{root_index:03}", shape.name),
-            );
-            let prefix = format!("{}-{root_index:03}", shape.name);
-            open_children(&mut source, &root, shape.open_per_root, &prefix, 2);
-            let closed = open_children(
-                &mut source,
-                &root,
-                shape.cancelled_per_root,
-                &format!("{prefix}-closed"),
-                40,
-            );
-            for child in &closed {
-                cancel(&mut source, child, 80);
-            }
-        }
-        let document = save(&mut source, &project, 200);
+        let root_specs = vec![(shape.open_per_root, shape.cancelled_per_root); shape.roots];
+        let (document, _, _) = build_forest_document(&project, shape.name, &root_specs);
         let items = document.body.items.len();
         let expected_items = shape.roots * (1 + shape.open_per_root + shape.cancelled_per_root);
         assert_eq!(items, expected_items, "{}: fixture size", shape.name);
@@ -312,15 +441,8 @@ fn assert_restore_visits(shapes: &[Shape]) {
 #[test]
 fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() {
     let project = ProjectId("snapshot-open-limit".into());
-    let mut source = SqliteStore::open_in_memory().expect("source store");
-    let root = create_root(&mut source, &project, "Full root", "full-root");
-    let closed = open_children(&mut source, &root, 16, "closed", 2);
-    for child in &closed {
-        cancel(&mut source, child, 30);
-    }
-    let live = open_children(&mut source, &root, OPEN_LIMIT, "live", 40);
-    assert_eq!(live.len(), OPEN_LIMIT);
-    let document = save(&mut source, &project, 200);
+    let (document, roots, _) = build_forest_document(&project, "full", &[(OPEN_LIMIT, 16)]);
+    let root_id = roots[0];
     assert_eq!(document.body.items.len(), 1 + 16 + OPEN_LIMIT);
 
     let (result, visits, destination) = load_counting_visits(&project, &document);
@@ -337,7 +459,7 @@ fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() 
     );
     assert_eq!(
         destination
-            .work_children(root.work_id)
+            .work_children(root_id)
             .expect("restored children")
             .len(),
         16 + OPEN_LIMIT
@@ -347,21 +469,28 @@ fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() 
         .body
         .items
         .iter()
-        .find(|item| item.work_id == root.work_id)
+        .find(|item| item.work_id == root_id)
         .expect("root is in the snapshot")
         .clone();
     let template = document
         .body
         .items
         .iter()
-        .find(|item| item.parent_id == Some(root.work_id) && item.lifecycle == WorkLifecycle::Open)
+        .find(|item| item.parent_id == Some(root_id) && item.lifecycle == WorkLifecycle::Open)
         .expect("an open child is in the snapshot")
         .clone();
 
+    let mut refusal_destination = SqliteStore::open_in_memory().expect("refusal destination");
     let mut one_over = document.clone();
     let extra = injected_child(&template, &root_item, "Injected open child over the limit");
     inject(&mut one_over, vec![extra.clone()]);
-    let visits = assert_refused("open-over-limit", &project, &one_over, OPEN_LIMIT_REFUSAL);
+    let visits = assert_refused_on(
+        &mut refusal_destination,
+        "open-over-limit",
+        &project,
+        &one_over,
+        OPEN_LIMIT_REFUSAL,
+    );
     assert_eq!(visits, one_over.body.items.len());
 
     let mut proposed_over = document.clone();
@@ -369,7 +498,8 @@ fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() 
     proposed.lifecycle = WorkLifecycle::Proposed;
     proposed.title = "Injected proposed child over the limit".into();
     inject(&mut proposed_over, vec![proposed]);
-    assert_refused(
+    assert_refused_on(
+        &mut refusal_destination,
         "proposed-over-limit",
         &project,
         &proposed_over,
@@ -385,12 +515,11 @@ fn restore_refuses_a_root_over_the_open_descendant_limit_and_admits_the_limit() 
 #[test]
 fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
     let project = ProjectId("snapshot-defect-order".into());
-    let mut source = SqliteStore::open_in_memory().expect("source store");
-    let root = create_root(&mut source, &project, "Ordered root", "ordered-root");
-    let other = create_root(&mut source, &project, "Other root", "other-root");
-    let live = open_children(&mut source, &root, OPEN_LIMIT, "ordered", 2);
+    let (document, roots, live) =
+        build_forest_document(&project, "ordered", &[(OPEN_LIMIT, 0), (0, 0)]);
+    let root_id = roots[0];
+    let other_id = roots[1];
     assert_eq!(live.len(), OPEN_LIMIT);
-    let document = save(&mut source, &project, 200);
     let item = |work_id: WorkId| {
         document
             .body
@@ -400,10 +529,11 @@ fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
             .expect("item is in the snapshot")
             .clone()
     };
-    let root_item = item(root.work_id);
-    let other_item = item(other.work_id);
-    let first_child = item(live[0].work_id);
+    let root_item = item(root_id);
+    let other_item = item(other_id);
+    let first_child = item(live[0]);
 
+    let mut refusal_destination = SqliteStore::open_in_memory().expect("refusal destination");
     let mut too_deep_and_over = document.clone();
     let mut chain = Vec::new();
     let mut parent = first_child.clone();
@@ -418,7 +548,8 @@ fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
         "The 256th open child",
     ));
     inject(&mut too_deep_and_over, chain);
-    assert_refused(
+    assert_refused_on(
+        &mut refusal_destination,
         "depth-before-count",
         &project,
         &too_deep_and_over,
@@ -429,7 +560,8 @@ fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
     let mut self_rooted = injected_child(&first_child, &root_item, "Self-rooted child");
     self_rooted.root_id = self_rooted.work_id;
     inject(&mut malformed_root, vec![self_rooted]);
-    assert_refused(
+    assert_refused_on(
+        &mut refusal_destination,
         "malformed-root-binding",
         &project,
         &malformed_root,
@@ -440,7 +572,8 @@ fn restore_keeps_the_earlier_refusal_when_a_document_has_several_defects() {
     let mut crossed = injected_child(&first_child, &root_item, "Child bound to another root");
     crossed.root_id = other_item.work_id;
     inject(&mut crossing, vec![crossed]);
-    assert_refused(
+    assert_refused_on(
+        &mut refusal_destination,
         "crossing-root",
         &project,
         &crossing,

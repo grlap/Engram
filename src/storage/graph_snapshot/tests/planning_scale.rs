@@ -68,31 +68,35 @@ fn save_document(
         .document
 }
 
-fn root_template() -> WorkGraphSnapshotDocument {
-    let project = ProjectId("planning-scale-template".into());
-    let mut source = SqliteStore::open_in_memory().expect("source store");
-    create_root(&mut source, &project, "template", "planning-scale-template");
-    let mut document = save_document(&mut source, &project, 10);
-    let item = &mut document.body.items[0];
-    item.title = "x".into();
-    item.outcome = "x".into();
-    item.acceptance.clear();
-    item.labels.clear();
-    item.priority = 0;
-    item.assigned_to = None;
-    let WorkGraphSnapshotRecordPayload::Native { history } = &mut document.body.records[0].payload
-    else {
-        panic!("new item has a native history record");
-    };
-    let history: &mut WorkGraphSnapshotHistory = history.as_mut();
-    *history = WorkGraphSnapshotHistory {
-        source_notices: Vec::new(),
-        notes: Vec::new(),
-        events: Vec::new(),
-        completion: None,
-    };
-    rebind_snapshot_body(&mut document);
-    document
+fn root_template() -> &'static WorkGraphSnapshotDocument {
+    static TEMPLATE: std::sync::OnceLock<WorkGraphSnapshotDocument> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let project = ProjectId("planning-scale-template".into());
+        let mut source = SqliteStore::open_in_memory().expect("source store");
+        create_root(&mut source, &project, "template", "planning-scale-template");
+        let mut document = save_document(&mut source, &project, 10);
+        let item = &mut document.body.items[0];
+        item.title = "x".into();
+        item.outcome = "x".into();
+        item.acceptance.clear();
+        item.labels.clear();
+        item.priority = 0;
+        item.assigned_to = None;
+        let WorkGraphSnapshotRecordPayload::Native { history } =
+            &mut document.body.records[0].payload
+        else {
+            panic!("new item has a native history record");
+        };
+        let history: &mut WorkGraphSnapshotHistory = history.as_mut();
+        *history = WorkGraphSnapshotHistory {
+            source_notices: Vec::new(),
+            notes: Vec::new(),
+            events: Vec::new(),
+            completion: None,
+        };
+        rebind_snapshot_body(&mut document);
+        document
+    })
 }
 
 fn set_section_counts(document: &mut WorkGraphSnapshotDocument) {
@@ -613,14 +617,14 @@ fn validate_one_sample(label: &str, document: &WorkGraphSnapshotDocument, report
 #[test]
 fn compact_mixed_forest_graph_validation_work_is_bounded() {
     let template = root_template();
-    let mixed = build_document(&template, 300, ForestShape::Mixed, 1, 0, true);
+    let mixed = build_document(template, 300, ForestShape::Mixed, 1, 0, true);
     let mixed_with_blockers = add_blockers(mixed, 1, true);
     validate_one_sample("compact-mixed-forest", &mixed_with_blockers, false);
 }
 
 #[test]
 fn load_stage_capture_isolated_after_refusal_and_unwind() {
-    let project = root_template().body.summary.project_id;
+    let project = root_template().body.summary.project_id.clone();
     let mut destination = SqliteStore::open_in_memory().unwrap();
     let (refused, timings) = capture_load_stages(|| {
         destination.load_work_graph_snapshot(
@@ -640,7 +644,7 @@ fn load_stage_capture_isolated_after_refusal_and_unwind() {
         capture_load_stages(|| panic!("load timing unwind fixture"));
     });
     assert!(panicked.is_err());
-    let document = build_document(&root_template(), 6, ForestShape::Independent, 1, 0, true);
+    let document = build_document(root_template(), 6, ForestShape::Independent, 1, 0, true);
     let bytes = document.container_bytes().unwrap();
     let mut dry_run_destination = SqliteStore::open_in_memory().unwrap();
     let (dry_run, timings) = capture_load_stages(|| {
@@ -664,9 +668,9 @@ fn load_stage_capture_isolated_after_refusal_and_unwind() {
 
 fn validate_independent_fraction(label: &str, divisor: usize) {
     let template = root_template();
-    let nmax = largest_item_count(&template, ForestShape::Independent, 1, 0);
+    let nmax = largest_item_count(template, ForestShape::Independent, 1, 0);
     let count = (nmax / divisor).max(1);
-    let document = build_document(&template, count, ForestShape::Independent, 1, 0, true);
+    let document = build_document(template, count, ForestShape::Independent, 1, 0, true);
     validate_one_sample(label, &document, true);
 }
 
@@ -706,10 +710,10 @@ fn graph_snapshot_nmax_validation_quiet_slot() {
     const TERMINAL_CHILDREN_PER_ROOT: usize = 300;
 
     let template = root_template();
-    let nmax = largest_item_count(&template, ForestShape::Independent, 1, 0);
+    let nmax = largest_item_count(template, ForestShape::Independent, 1, 0);
     assert!(nmax > 0, "minimal family fits at least one root");
-    let largest = build_document(&template, nmax, ForestShape::Independent, 1, 0, true);
-    let next = build_document(&template, nmax + 1, ForestShape::Independent, 1, 0, true);
+    let largest = build_document(template, nmax, ForestShape::Independent, 1, 0, true);
+    let next = build_document(template, nmax + 1, ForestShape::Independent, 1, 0, true);
     let largest_bytes = largest.container_bytes().expect("Nmax bytes");
     let largest_bytes_len = largest_bytes.len();
     let next_bytes = next.container_bytes().expect("Nmax+1 bytes");
@@ -729,19 +733,19 @@ fn graph_snapshot_nmax_validation_quiet_slot() {
     let quarter = (nmax / 4).max(1);
     let half = (nmax / 2).max(1);
     for (label, count) in [("independent-quarter", quarter), ("independent-half", half)] {
-        let document = build_document(&template, count, ForestShape::Independent, 1, 0, true);
+        let document = build_document(template, count, ForestShape::Independent, 1, 0, true);
         validate_one_sample(label, &document, true);
     }
     validate_one_sample("independent-Nmax", &largest, true);
 
-    let mixed_count = largest_item_count(&template, ForestShape::Mixed, 1, 0);
-    let mixed = build_document(&template, mixed_count, ForestShape::Mixed, 1, 0, true);
+    let mixed_count = largest_item_count(template, ForestShape::Mixed, 1, 0);
+    let mixed = build_document(template, mixed_count, ForestShape::Mixed, 1, 0, true);
     validate_one_sample("mixed-forest-Nmax", &mixed, true);
 
     // Each complete root group has one root, 300 terminal children, and 255
     // open children. A final partial group is retained only when it still has
     // all 300 terminal children, so every root meets both lifecycle bounds.
-    let fanout_max_count = largest_item_count(&template, ForestShape::TerminalFanout, 1, 0);
+    let fanout_max_count = largest_item_count(template, ForestShape::TerminalFanout, 1, 0);
     let complete_groups = fanout_max_count / TERMINAL_FANOUT_GROUP_SIZE;
     let remainder = fanout_max_count % TERMINAL_FANOUT_GROUP_SIZE;
     let fanout_count = complete_groups * TERMINAL_FANOUT_GROUP_SIZE
@@ -752,7 +756,7 @@ fn graph_snapshot_nmax_validation_quiet_slot() {
         };
     assert!(fanout_count >= TERMINAL_FANOUT_GROUP_SIZE);
     let fanout = build_document(
-        &template,
+        template,
         fanout_count,
         ForestShape::TerminalFanout,
         1,
@@ -800,13 +804,13 @@ fn graph_snapshot_nmax_validation_quiet_slot() {
     );
     validate_one_sample("terminal-fanout-Nmax", &fanout, true);
 
-    let history_count = largest_item_count(&template, ForestShape::Chained, 4, 4);
-    let history = build_document(&template, history_count, ForestShape::Chained, 4, 4, true);
+    let history_count = largest_item_count(template, ForestShape::Chained, 4, 4);
+    let history = build_document(template, history_count, ForestShape::Chained, 4, 4, true);
     validate_one_sample("concentrated-history-relation-Nmax", &history, true);
 
-    let blocker_count = largest_blocker_item_count(&template, 4);
+    let blocker_count = largest_blocker_item_count(template, 4);
     let blocker_roots = build_document(
-        &template,
+        template,
         blocker_count,
         ForestShape::Independent,
         1,
@@ -821,7 +825,7 @@ fn assert_deterministic_validation_bound(label: &str, document: &WorkGraphSnapsh
     let counts = structural_counts(document);
     let bound = counts.total().saturating_mul(20).saturating_add(64);
     let project = document.body.summary.project_id.clone();
-    let bytes = snapshot_bytes(document);
+    let bytes = serde_json::to_vec(document).expect("serialize snapshot");
 
     GRAPH_VALIDATION_WORK.with(|work| work.set(0));
     super::super::load::prepare_snapshot_for_scale_test(document.clone(), &project)
@@ -832,9 +836,9 @@ fn assert_deterministic_validation_bound(label: &str, document: &WorkGraphSnapsh
         "{label}: prepare validation work {prepare_work} exceeded structural bound {bound}"
     );
 
-    let mut preview_dest = SqliteStore::open_in_memory().expect("preview destination store");
+    let mut dest = SqliteStore::open_in_memory().expect("destination store");
     GRAPH_VALIDATION_WORK.with(|work| work.set(0));
-    preview_dest
+    let preview = dest
         .load_work_graph_snapshot(
             &project,
             &actor("planning-scale-loader"),
@@ -844,15 +848,20 @@ fn assert_deterministic_validation_bound(label: &str, document: &WorkGraphSnapsh
             &DevelopmentNoopRedactor,
         )
         .expect("planning scale snapshot previews");
+    assert!(!preview.loaded, "{label}: preview must not commit");
     let preview_work = GRAPH_VALIDATION_WORK.with(std::cell::Cell::get);
     assert!(
         preview_work <= bound,
         "{label}: preview validation work {preview_work} exceeded structural bound {bound}"
     );
+    let preview_items: i64 = dest
+        .connection
+        .query_row("SELECT COUNT(*) FROM work_items", [], |row| row.get(0))
+        .expect("preview item count");
+    assert_eq!(preview_items, 0, "{label}: preview left work rows");
 
-    let mut commit_dest = SqliteStore::open_in_memory().expect("commit destination store");
     GRAPH_VALIDATION_WORK.with(|work| work.set(0));
-    commit_dest
+    let committed = dest
         .load_work_graph_snapshot(
             &project,
             &actor("planning-scale-loader"),
@@ -862,18 +871,19 @@ fn assert_deterministic_validation_bound(label: &str, document: &WorkGraphSnapsh
             &DevelopmentNoopRedactor,
         )
         .expect("planning scale snapshot commits");
+    assert!(committed.loaded, "{label}: commit must load");
     let commit_work = GRAPH_VALIDATION_WORK.with(std::cell::Cell::get);
     assert!(
         commit_work <= bound,
         "{label}: commit validation work {commit_work} exceeded structural bound {bound}"
     );
-    assert!(commit_dest.verify_all().unwrap().is_healthy());
+    assert!(dest.verify_all().unwrap().is_healthy());
 }
 
 #[test]
 fn single_generation_many_distinctly_tagged_completion_markers_stays_within_validation_bound() {
     let template = root_template();
-    let mut document = build_document(&template, 1, ForestShape::Independent, 1, 0, false);
+    let mut document = build_document(template, 1, ForestShape::Independent, 1, 0, false);
     let WorkGraphSnapshotRecordPayload::Native { history } = &mut document.body.records[0].payload
     else {
         panic!("expected native history record");
@@ -900,12 +910,12 @@ fn single_generation_many_distinctly_tagged_completion_markers_stays_within_vali
 }
 
 #[test]
-fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_validation_bound() {
+fn multi_layer_overlapping_revision_groups_stay_within_validation_bound() {
     let template = root_template();
     let marker_actor = actor("overlap-scale");
 
-    // 1. Two layers sharing a long repeating-prefix revision group differing at the tail.
-    let mut overlap_doc = build_document(&template, 1, ForestShape::Independent, 2, 0, false);
+    // Two layers sharing a long repeating-prefix revision group differing at the tail.
+    let mut overlap_doc = build_document(template, 1, ForestShape::Independent, 2, 0, false);
     let group_len = 400usize;
     for (layer_idx, record) in overlap_doc.body.records.iter_mut().enumerate() {
         let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
@@ -936,18 +946,18 @@ fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_vali
     set_section_counts(&mut overlap_doc);
     rebind_snapshot_body(&mut overlap_doc);
     assert_deterministic_validation_bound("multi-layer-overlapping-revisions", &overlap_doc);
+}
 
-    // 2. Many reopened layers with untagged markers sharing identical (timestamp, actor)
-    //    and unique summaries: keyed by_key_and_last lookup must stay linear.
+#[test]
+fn many_same_key_reopened_untagged_layers_stay_within_validation_bound() {
+    let template = root_template();
+    let marker_actor = actor("overlap-scale");
+
+    // Many reopened layers with untagged markers sharing identical (timestamp, actor)
+    // and unique summaries: keyed by_key_and_last lookup must stay linear.
     let layer_count = 200usize;
-    let mut reopen_doc = build_document(
-        &template,
-        1,
-        ForestShape::Independent,
-        layer_count,
-        0,
-        false,
-    );
+    let mut reopen_doc =
+        build_document(template, 1, ForestShape::Independent, layer_count, 0, false);
     for (layer_idx, record) in reopen_doc.body.records.iter_mut().enumerate() {
         let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
             panic!("expected native history record");
@@ -980,11 +990,18 @@ fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_vali
     set_section_counts(&mut reopen_doc);
     rebind_snapshot_body(&mut reopen_doc);
     assert_deterministic_validation_bound("many-same-key-reopened-untagged", &reopen_doc);
+}
 
-    // 3. Untagged alternating repeating-prefix revision groups across two layers:
-    //    untagged overlap matching must reuse KMP once per eligible candidate (linear).
+#[test]
+fn untagged_multi_layer_overlapping_revision_groups_stay_within_validation_bound() {
+    let template = root_template();
+    let marker_actor = actor("overlap-scale");
+    let group_len = 400usize;
+
+    // Untagged alternating repeating-prefix revision groups across two layers:
+    // untagged overlap matching must reuse KMP once per eligible candidate (linear).
     let mut untagged_overlap_doc =
-        build_document(&template, 1, ForestShape::Independent, 2, 0, false);
+        build_document(template, 1, ForestShape::Independent, 2, 0, false);
     for (layer_idx, record) in untagged_overlap_doc.body.records.iter_mut().enumerate() {
         let WorkGraphSnapshotRecordPayload::Native { history } = &mut record.payload else {
             panic!("expected native history record");
@@ -1022,15 +1039,21 @@ fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_vali
         "untagged-multi-layer-overlapping-revisions",
         &untagged_overlap_doc,
     );
+}
 
-    // 4. Many same-key tagged episodes sharing a final summary in layer 0,
-    //    followed by many no-reopen untagged layers repeating that summary
-    //    (both mismatching-prefix and single-marker shapes): untagged matching
-    //    must stay strictly linear and never scan the tagged episodes.
+#[test]
+fn many_tagged_then_untagged_layers_stay_within_validation_bound() {
+    let template = root_template();
+    let marker_actor = actor("overlap-scale");
+
+    // Many same-key tagged episodes sharing a final summary in layer 0,
+    // followed by many no-reopen untagged layers repeating that summary
+    // (both mismatching-prefix and single-marker shapes): untagged matching
+    // must stay strictly linear and never scan the tagged episodes.
     let tagged_count = 300usize;
     let untagged_layers = 150usize;
     let mut mixed_doc = build_document(
-        &template,
+        template,
         1,
         ForestShape::Independent,
         1 + untagged_layers,
@@ -1099,7 +1122,7 @@ fn multi_layer_overlapping_revision_groups_and_same_key_reopens_stay_within_vali
 #[test]
 fn saving_reloaded_task_with_many_distinctly_tagged_episodes_stays_linear() {
     let template = root_template();
-    let mut document = build_document(&template, 1, ForestShape::Independent, 1, 0, false);
+    let mut document = build_document(template, 1, ForestShape::Independent, 1, 0, false);
     let WorkGraphSnapshotRecordPayload::Native { history } = &mut document.body.records[0].payload
     else {
         panic!("expected native history record");
@@ -1125,7 +1148,7 @@ fn saving_reloaded_task_with_many_distinctly_tagged_episodes_stays_linear() {
     set_section_counts(&mut document);
     rebind_snapshot_body(&mut document);
     let project = document.body.summary.project_id.clone();
-    let bytes = snapshot_bytes(&document);
+    let bytes = serde_json::to_vec(&document).expect("serialize snapshot");
 
     let mut store = SqliteStore::open_in_memory().expect("save scale store");
     store

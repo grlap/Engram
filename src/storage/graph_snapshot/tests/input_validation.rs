@@ -2,6 +2,15 @@ use super::*;
 
 fn assert_corrupt_without_writes(project: &ProjectId, bytes: &[u8], message: &str) {
     let mut destination = SqliteStore::open_in_memory().expect("destination");
+    assert_corrupt_without_writes_on(&mut destination, project, bytes, message);
+}
+
+fn assert_corrupt_without_writes_on(
+    destination: &mut SqliteStore,
+    project: &ProjectId,
+    bytes: &[u8],
+    message: &str,
+) {
     let before = [
         "objects",
         "work_items",
@@ -173,6 +182,7 @@ fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
         .expect("save terminal items")
         .document;
     let original_items = document.body.items.clone();
+    let mut refusal_destination = SqliteStore::open_in_memory().expect("refusal destination");
     for generation in 0..2 {
         for work_id in [cancelled.work_id, superseded.work_id] {
             for defect in [
@@ -255,7 +265,12 @@ fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
                     }
                 }
                 rebind_snapshot_body(&mut corrupt);
-                assert_corrupt_without_writes(&project, &snapshot_bytes(&corrupt), "disposal");
+                assert_corrupt_without_writes_on(
+                    &mut refusal_destination,
+                    &project,
+                    &serde_json::to_vec(&corrupt).expect("serialize corrupt snapshot"),
+                    "disposal",
+                );
             }
         }
         let mut destination = SqliteStore::open_in_memory().expect("round-trip store");
@@ -313,7 +328,12 @@ fn terminal_snapshot_layers_bind_their_latest_disposal_event() {
     );
     corrupt.body.summary.section_counts.records += 1;
     rebind_snapshot_body(&mut corrupt);
-    assert_corrupt_without_writes(&project, &snapshot_bytes(&corrupt), "disposal");
+    assert_corrupt_without_writes_on(
+        &mut refusal_destination,
+        &project,
+        &serde_json::to_vec(&corrupt).expect("serialize corrupt snapshot"),
+        "disposal",
+    );
 }
 
 #[test]
@@ -354,6 +374,7 @@ fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
         )
         .expect("save inherited open item")
         .document;
+    let mut refusal_destination = SqliteStore::open_in_memory().expect("refusal destination");
     for original in [document, inherited] {
         for lifecycle in [
             WorkLifecycle::Proposed,
@@ -399,7 +420,12 @@ fn nonterminal_snapshot_layers_refuse_a_latest_disposal_event() {
                     }
                 }
                 rebind_snapshot_body(&mut corrupt);
-                assert_corrupt_without_writes(&project, &snapshot_bytes(&corrupt), "disposal");
+                assert_corrupt_without_writes_on(
+                    &mut refusal_destination,
+                    &project,
+                    &serde_json::to_vec(&corrupt).expect("serialize corrupt snapshot"),
+                    "disposal",
+                );
             }
         }
     }
@@ -904,11 +930,8 @@ fn gate_notes(
         .collect()
 }
 
-fn gated_source(
-    directory: &std::path::Path,
-    project: &ProjectId,
-) -> (SqliteStore, crate::WorkItem) {
-    let mut source = SqliteStore::open(directory.join("source.db")).expect("source");
+fn gated_source(project: &ProjectId) -> (SqliteStore, crate::WorkItem) {
+    let mut source = SqliteStore::open_in_memory().expect("source");
     let root = create_root(&mut source, project, "Gated", "gated-root");
     let claim = source
         .claim_work(
@@ -972,18 +995,16 @@ fn save_graph(
 }
 
 fn load_graph(
-    directory: &std::path::Path,
-    name: &str,
     project: &ProjectId,
     document: &WorkGraphSnapshotDocument,
     second: i64,
 ) -> SqliteStore {
-    let mut store = SqliteStore::open(directory.join(name)).expect("destination");
+    let mut store = SqliteStore::open_in_memory().expect("destination");
     store
         .load_work_graph_snapshot(
             project,
             &actor("load-session"),
-            &snapshot_bytes(document),
+            &serde_json::to_vec(document).expect("serialize snapshot"),
             false,
             at(second),
             &DevelopmentNoopRedactor,
@@ -997,9 +1018,8 @@ fn load_graph(
 // is loaded and saved once more; with a reference and without one.
 #[test]
 fn a_gate_note_round_trips_its_evidence_reference() {
-    let directory = crate::test_support::temp_home().expect("directory");
     let project = ProjectId("snapshot-gate-refs".into());
-    let (mut source, root) = gated_source(directory.path(), &project);
+    let (mut source, root) = gated_source(&project);
     let first = save_graph(&mut source, &project, 5);
     let expected = vec![
         (
@@ -1011,7 +1031,7 @@ fn a_gate_note_round_trips_its_evidence_reference() {
     ];
     assert_eq!(gate_notes(&first, root.work_id), expected);
 
-    let mut second_store = load_graph(directory.path(), "second.db", &project, &first, 6);
+    let mut second_store = load_graph(&project, &first, 6);
     let second = save_graph(&mut second_store, &project, 7);
     assert_eq!(gate_notes(&second, root.work_id), expected);
     assert!(
@@ -1027,7 +1047,7 @@ fn a_gate_note_round_trips_its_evidence_reference() {
         "the second save carries the first layer"
     );
 
-    let mut third_store = load_graph(directory.path(), "third.db", &project, &second, 8);
+    let mut third_store = load_graph(&project, &second, 8);
     let third = save_graph(&mut third_store, &project, 9);
     assert_eq!(gate_notes(&third, root.work_id), expected);
 }
@@ -1037,9 +1057,8 @@ fn a_gate_note_round_trips_its_evidence_reference() {
 // for both a dry run and a load, and nothing is written.
 #[test]
 fn a_gate_note_whose_refs_disagree_with_its_reference_is_refused() {
-    let directory = crate::test_support::temp_home().expect("directory");
     let project = ProjectId("snapshot-gate-ref-refusal".into());
-    let (mut source, root) = gated_source(directory.path(), &project);
+    let (mut source, root) = gated_source(&project);
     let first = save_graph(&mut source, &project, 5);
     let referenced = Some("logs/test.txt".to_owned());
     let cases: [(&str, Option<String>, Vec<&str>); 5] = [
@@ -1057,6 +1076,7 @@ fn a_gate_note_whose_refs_disagree_with_its_reference_is_refused() {
         ("mismatched", referenced, vec!["logs/other.txt"]),
         ("unreferenced", None, vec!["logs/test.txt"]),
     ];
+    let mut refusal_destination = SqliteStore::open_in_memory().expect("refusal destination");
     for (label, reference, refs) in cases {
         let mut changed = first.clone();
         let record = changed
@@ -1081,15 +1101,16 @@ fn a_gate_note_whose_refs_disagree_with_its_reference_is_refused() {
         note.refs = refs.into_iter().map(str::to_owned).collect();
         rebind_snapshot_body(&mut changed);
         println!("case {label}");
-        assert_corrupt_without_writes(
+        assert_corrupt_without_writes_on(
+            &mut refusal_destination,
             &project,
-            &snapshot_bytes(&changed),
+            &serde_json::to_vec(&changed).expect("serialize corrupt gate note"),
             "gate note refs disagree with its evidence reference",
         );
     }
 
     // The same rule holds for a carried layer, which keeps its record id.
-    let mut second_store = load_graph(directory.path(), "second.db", &project, &first, 6);
+    let mut second_store = load_graph(&project, &first, 6);
     let mut carried = save_graph(&mut second_store, &project, 7);
     let record = carried
         .body
@@ -1124,9 +1145,10 @@ fn a_gate_note_whose_refs_disagree_with_its_reference_is_refused() {
     *canonical_json = serde_json::to_value(&restored).expect("carried JSON");
     assert_eq!(*object_id, kept_id, "the carried record keeps its id");
     rebind_snapshot_body(&mut carried);
-    assert_corrupt_without_writes(
+    assert_corrupt_without_writes_on(
+        &mut refusal_destination,
         &project,
-        &snapshot_bytes(&carried),
+        &serde_json::to_vec(&carried).expect("serialize corrupt carried note"),
         "gate note refs disagree with its evidence reference",
     );
 }

@@ -751,7 +751,7 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
     let database = directory.path().join("engram.sqlite3");
     let project = ProjectId("project-protocol-obligations".into());
     let session = SessionId("runner".into());
-    let (work, expected_obligation, binding, run_actor, source_basis) = {
+    let (mut store, work, expected_obligation, binding, run_actor, source_basis) = {
         let mut store = SqliteStore::open(&database).expect("store");
         // A criterion bound to a host test owes it; the stock source-change
         // rule alone would record the change as untested and complete.
@@ -842,7 +842,7 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
             "protocol-completion-evidence",
             4,
         );
-        (work, obligation, binding, run_actor, source_basis)
+        (store, work, obligation, binding, run_actor, source_basis)
     };
     let service = LocalWorkService::new(
         database.clone(),
@@ -939,16 +939,14 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
     // The refusal rolled back the stock rule's waiver with the rest of the
     // completion, so both obligations are still open.
     assert!(
-        SqliteStore::open(&database)
-            .expect("store after refusal")
+        store
             .work_run_obligations(binding.run_id)
             .expect("obligations after refusal")
             .iter()
             .all(|record| record.state == WorkObligationState::Open)
     );
     let run_id = binding.run_id;
-    let head_before_replay = SqliteStore::open(&database)
-        .expect("store before refusal replay")
+    let head_before_replay = store
         .work_feed_head(&FeedId::RunExecution(run_id))
         .expect("run feed before refusal replay");
     let replay = service
@@ -959,8 +957,7 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
         serde_json::to_value(first).expect("first JSON")
     );
     assert_eq!(
-        SqliteStore::open(&database)
-            .expect("store after refusal replay")
+        store
             .work_feed_head(&FeedId::RunExecution(run_id))
             .expect("run feed after refusal replay"),
         head_before_replay,
@@ -968,7 +965,6 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
     );
 
     let foreign_checkpoint_head = {
-        let mut store = SqliteStore::open(&database).expect("foreign checkpoint store");
         let mut evidence = store
             .work_run_evidence(run_id)
             .expect("current run evidence");
@@ -1001,8 +997,7 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
             .expect("completion owns a checkpoint after the independent one"),
         WorkCompleteResult::Refused(_)
     ));
-    let completion_checkpoint_head = SqliteStore::open(&database)
-        .expect("store after completion checkpoint")
+    let completion_checkpoint_head = store
         .work_feed_head(&FeedId::RunExecution(run_id))
         .expect("feed head after completion checkpoint");
     assert!(completion_checkpoint_head > foreign_checkpoint_head);
@@ -1012,15 +1007,14 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
             .expect("unchanged retry reuses its own checkpoint"),
         WorkCompleteResult::Refused(_)
     ));
-    let refused_store = SqliteStore::open(&database).expect("store after stable refusal");
     assert_eq!(
-        refused_store
+        store
             .work_feed_head(&FeedId::RunExecution(run_id))
             .expect("stable refusal feed head"),
         completion_checkpoint_head,
         "a foreign checkpoint is replaced once, then the completion-owned checkpoint converges"
     );
-    let pending_attempts: i64 = refused_store
+    let pending_attempts: i64 = store
         .connection
         .query_row(
             "SELECT COUNT(*) FROM work_protocol_attempts
@@ -1033,10 +1027,8 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
         pending_attempts, 1,
         "refusals retain one pending target and caller-key binding"
     );
-    drop(refused_store);
 
     {
-        let store = SqliteStore::open(&database).expect("verification store");
         let transaction = store
             .connection
             .unchecked_transaction()
@@ -1098,15 +1090,14 @@ fn ambient_completion_recomputes_a_typed_open_obligation_result() {
             .expect("retry after host verification"),
         WorkCompleteResult::Completed(_)
     ));
-    let stored = SqliteStore::open(&database).expect("inspect store");
     assert_eq!(
-        stored
+        store
             .get_work_item(work.work_id)
             .expect("completed work remains readable")
             .lifecycle,
         WorkLifecycle::Completed
     );
-    let report = stored.verify_all().expect("typed refusal integrity report");
+    let report = store.verify_all().expect("typed refusal integrity report");
     assert!(report.is_healthy(), "{report:?}");
 }
 
