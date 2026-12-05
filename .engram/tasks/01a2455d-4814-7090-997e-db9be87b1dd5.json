@@ -1,0 +1,27 @@
+{
+  "id": "01a2455d-4814-7090-997e-db9be87b1dd5",
+  "external_ref": null,
+  "title": "Reuse the verified reftable manifest after unrelated ref drift",
+  "outcome": "Reuse the verified reftable manifest after unrelated ref drift",
+  "acceptance": [
+    "A successful head verification after unrelated status-time ref drift records the manifest that was actually verified, so subsequent revalidation can use it while preserving rejection of a changed head."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
