@@ -7,6 +7,7 @@ mod evidence;
 mod memories;
 mod mixed_planning;
 mod reserved_path;
+mod spawn_count;
 
 #[test]
 fn administration_queries_keep_the_original_operation_deadline() {
@@ -38,6 +39,7 @@ struct Fixture {
 fn run(root: &Path, args: &[&str]) -> Vec<u8> {
     let mut command = git::command(root, args);
     command
+        .env("GIT_DEFAULT_REF_FORMAT", "files")
         .env("GIT_AUTHOR_NAME", "Data fixture")
         .env("GIT_AUTHOR_EMAIL", "data@example.invalid")
         .env("GIT_COMMITTER_NAME", "Data fixture")
