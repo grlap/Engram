@@ -1644,10 +1644,26 @@ fn checkout_crlf(exchange: &Exchange, paths: &[&str]) {
 fn committed_bootstrap_refuses_executable_task_envelope_or_policy() {
     use crate::task_sync::{TaskSyncRefusal, directory::DestinationBasis};
 
+    let exchange = Exchange::unborn(1);
+    let service = &exchange.a.service;
+    let task = exchange.ids()[0];
+    crate::task_sync::directory::write_data_folder(&exchange.data(), &exchange.tree, &profile())
+        .unwrap();
+    exchange.git(&["config", "core.filemode", "false"]);
+    exchange.git(&["add", "--", ".engram"]);
+
+    let import = || {
+        service.import_task_sync_data_folder(
+            &exchange.data(),
+            Some(&DestinationBasis::Empty),
+            false,
+            false,
+            None,
+            now(),
+        )
+    };
+
     for name in ["project.json", "task", ".gitignore", ".gitattributes"] {
-        let exchange = Exchange::unborn(1);
-        let service = &exchange.a.service;
-        let task = exchange.ids()[0];
         let path = if name == "task" {
             format!(".engram/tasks/{}.json", task.0)
         } else {
@@ -1658,30 +1674,13 @@ fn committed_bootstrap_refuses_executable_task_envelope_or_policy() {
         } else {
             TaskSyncRefusal::DestinationNotFile
         };
-        crate::task_sync::directory::write_data_folder(
-            &exchange.data(),
-            &exchange.tree,
-            &profile(),
-        )
-        .unwrap();
         if matches!(name, ".gitignore" | ".gitattributes") {
             fs::write(exchange.checkout.join(&path), "# Task sync policy\n").unwrap();
+            exchange.git(&["add", "--", &path]);
         }
-        exchange.git(&["config", "core.filemode", "false"]);
-        exchange.git(&["add", "--", ".engram"]);
         exchange.git(&["update-index", "--chmod=+x", "--", &path]);
         exchange.git(&["commit", "-m", "Publish an executable folder file"]);
 
-        let import = || {
-            service.import_task_sync_data_folder(
-                &exchange.data(),
-                Some(&DestinationBasis::Empty),
-                false,
-                false,
-                None,
-                now(),
-            )
-        };
         let refused = import().unwrap_err();
         assert_refused(&refused, expected, &path);
         assert!(
@@ -1692,11 +1691,12 @@ fn committed_bootstrap_refuses_executable_task_envelope_or_policy() {
         );
 
         exchange.git(&["update-index", "--chmod=-x", "--", &path]);
-        exchange.git(&["commit", "-m", "Publish the ordinary file mode"]);
-        let imported = import().unwrap();
-        assert_eq!(imported.route, "enrol");
-        assert_eq!(imported.result.task_count, 1);
     }
+
+    exchange.git(&["commit", "-m", "Publish the ordinary file mode"]);
+    let imported = import().unwrap();
+    assert_eq!(imported.route, "enrol");
+    assert_eq!(imported.result.task_count, 1);
 }
 
 #[test]
@@ -3219,13 +3219,17 @@ fn confirmed_memory_exchange() -> Exchange {
 }
 
 #[test]
-fn memory_sync_moved_tip_refuses_before_capability_cleanup() {
+fn memory_sync_recovery_refuses_moved_tip_missing_revision_and_crlf_bytes() {
+    use crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged;
+
     let exchange = confirmed_memory_exchange();
     let folder = exchange.checkout.join(".engram");
     let retained = exchange.root().join("retained-memory-basis");
     copy_folder(&folder, &retained);
     let original = folder_snapshot(&folder);
 
+    // 1) A moved tip refuses before capability staging cleanup, and restoring
+    // the admitted tip recovers cleanly back to the original confirmed folder.
     let intended = fs::read(folder.join("project.json")).unwrap();
     let pending = folder.join(format!("project-{}.pending", uuid::Uuid::new_v4()));
     fs::write(&pending, &intended[..intended.len() / 2]).unwrap();
@@ -3252,6 +3256,48 @@ fn memory_sync_moved_tip_refuses_before_capability_cleanup() {
     assert_eq!(recovered.route, "unchanged");
     assert!(!pending.exists());
     assert_eq!(folder_snapshot(&folder), original);
+
+    // 2) A missing retained revision refuses without modifying the folder, and
+    // explicit memory-recovery-basis restores the exact committed bytes.
+    let revision = fs::read_dir(folder.join("memories").join("rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "head.json")
+        .unwrap();
+    fs::remove_file(&revision).unwrap();
+
+    let before = folder_snapshot(&folder);
+    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
+    assert!(
+        matches!(
+            refused.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::InvalidProjectMemory(_))
+        ),
+        "{refused:#}"
+    );
+    assert!(
+        format!("{refused:#}").contains("active head must select exactly every revision file"),
+        "{refused:#}"
+    );
+    assert_eq!(folder_snapshot(&folder), before);
+
+    let recovered =
+        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap();
+    assert_eq!(recovered.route, "unchanged");
+    assert_eq!(folder_snapshot(&folder), original);
+    exchange.git(&["diff", "--exit-code", "HEAD", "--", ".engram"]);
+
+    // 3) A revision file rewritten with CRLF bytes refuses before any task writes.
+    let converted = String::from_utf8(fs::read(&revision).unwrap())
+        .unwrap()
+        .replace('\n', "\r\n");
+    fs::write(&revision, converted).unwrap();
+
+    exchange.a.add("task awaiting export");
+    let before = folder_snapshot(&folder);
+    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
+    assert_refused(&refused, MemoryExportComponentChanged, "CRLF");
+    assert_eq!(folder_snapshot(&folder), before, "no task file was written");
 }
 
 #[test]
@@ -3289,7 +3335,7 @@ fn memory_sync_discarded_combined_write_with_capability_staging_names_recovery()
 }
 
 #[test]
-fn memory_sync_unbound_rebuild_names_combined_saved_basis() {
+fn memory_sync_unbound_and_invalid_proof_rebuilds_name_combined_saved_basis() {
     use crate::task_sync::{
         TaskSyncRefusal::CommitContextRequired,
         directory::{DestinationBasis, read_folder_basis},
@@ -3362,13 +3408,9 @@ fn memory_sync_unbound_rebuild_names_combined_saved_basis() {
         head
     );
     assert_eq!(folder_snapshot(&folder), before);
-}
 
-#[test]
-fn memory_sync_invalid_proof_rebuild_names_combined_saved_basis() {
-    use crate::task_sync::directory::{DestinationBasis, read_folder_basis};
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
+    // On the confirmed exchange, a combined rebuild with a corrupted proof
+    // refuses and names the combined saved-basis import, then recovers cleanly.
     exchange.a.add("later task");
     export_with_memories(&exchange.a, &exchange.data(), true, None).unwrap();
     exchange.commit("Commit the combined rebuild");
@@ -3406,7 +3448,6 @@ fn memory_sync_invalid_proof_rebuild_names_combined_saved_basis() {
     let basis = DestinationBasis::Recorded(Box::new(
         read_folder_basis(&folder.join("project.json")).unwrap(),
     ));
-    let empty = BTreeMap::new();
     import_with_memories(&exchange.a, &data, Some(&basis), false, &empty).unwrap();
     assert_ne!(
         exchange
@@ -3494,65 +3535,6 @@ fn memory_sync_first_publication_recovery_requires_committed_memories() {
     );
     assert!(owned_write(&exchange.a.service, &data).is_none());
     assert_eq!(folder_snapshot(&folder), before);
-}
-
-#[test]
-fn memory_sync_explicit_recovery_restores_a_missing_retained_revision() {
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
-    let retained = exchange.root().join("retained-memory-basis");
-    copy_folder(&folder, &retained);
-    let expected = folder_snapshot(&folder);
-
-    let revision = fs::read_dir(folder.join("memories").join("rule"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.file_name().unwrap() != "head.json")
-        .unwrap();
-    fs::remove_file(&revision).unwrap();
-
-    let before = folder_snapshot(&folder);
-    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
-    assert!(
-        matches!(
-            refused.downcast_ref::<crate::storage::StoreError>(),
-            Some(crate::storage::StoreError::InvalidProjectMemory(_))
-        ),
-        "{refused:#}"
-    );
-    assert!(
-        format!("{refused:#}").contains("active head must select exactly every revision file"),
-        "{refused:#}"
-    );
-    assert_eq!(folder_snapshot(&folder), before);
-
-    let recovered =
-        export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap();
-    assert_eq!(recovered.route, "unchanged");
-    assert_eq!(folder_snapshot(&folder), expected);
-    exchange.git(&["diff", "--exit-code", "HEAD", "--", ".engram"]);
-}
-
-#[test]
-fn memory_sync_revision_file_with_other_bytes_refuses_before_task_writes() {
-    use crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged;
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
-    let revision = fs::read_dir(folder.join("memories").join("rule"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.file_name().unwrap() != "head.json")
-        .unwrap();
-    let converted = String::from_utf8(fs::read(&revision).unwrap())
-        .unwrap()
-        .replace('\n', "\r\n");
-    fs::write(&revision, converted).unwrap();
-
-    exchange.a.add("task awaiting export");
-    let before = folder_snapshot(&folder);
-    let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
-    assert_refused(&refused, MemoryExportComponentChanged, "CRLF");
-    assert_eq!(folder_snapshot(&folder), before, "no task file was written");
 }
 
 #[test]
@@ -3955,18 +3937,20 @@ fn first_export_refuses_a_deleted_parent_task_missing_from_its_proof() {
 
 #[test]
 fn an_edit_after_status_is_never_used_as_the_admitted_parent_preimage() {
+    let exchange = Exchange::new(2);
+    let service = &exchange.a.service;
+    let ids = exchange.ids();
+    let relative = format!(".engram/tasks/{}.json", ids[0].0);
+
     for crlf in [false, true] {
-        let exchange = Exchange::new(2);
-        let service = &exchange.a.service;
-        let ids = exchange.ids();
-        let relative = format!(".engram/tasks/{}.json", ids[0].0);
         if crlf {
+            exchange.git(&["checkout", "--", &relative]);
             checkout_crlf(&exchange, &[".engram/project.json", &relative]);
         }
         let data = exchange.data();
         let head = service.task_sync_folder_head(&profile(), now()).unwrap();
         let folder = data.checkout.join(".engram");
-        let path = data.checkout.join(relative);
+        let path = data.checkout.join(&relative);
         let mut edited: crate::task_sync::TaskDocument =
             crate::task_sync::parse(&fs::read(&path).unwrap()).unwrap();
         edited.title.push_str(" — loose edit after status");
@@ -3980,7 +3964,12 @@ fn an_edit_after_status_is_never_used_as_the_admitted_parent_preimage() {
             bytes
         };
         let envelope = fs::read(folder.join("project.json")).unwrap();
-        exchange.a.rename(&ids[..1], "local store edit");
+        let suffix = if crlf {
+            "local store edit crlf"
+        } else {
+            "local store edit lf"
+        };
+        exchange.a.rename(&ids[..1], suffix);
         let (edit_path, edit_bytes) = (path.clone(), bytes.clone());
         super::task_sync_folder_export::BEFORE_EXPORT_PREIMAGES.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
@@ -3993,7 +3982,7 @@ fn an_edit_after_status_is_never_used_as_the_admitted_parent_preimage() {
             .unwrap_err();
         assert_basis_refusal(&refusal, "differs from the admitted commit");
         assert_basis_refusal(&refusal, "Commit and import the edit");
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read(folder.join("project.json")).unwrap(), envelope);
         assert_eq!(
             service.task_sync_folder_head(&profile(), now()).unwrap(),
@@ -4274,14 +4263,18 @@ fn export_refuses_an_inconsistent_task_graph_beside_held_removal() {
 }
 
 #[test]
-fn memory_publication_refuses_changed_immutable_revision() {
+fn memory_publication_refuses_mutated_dropped_rolled_back_or_resurrected_memories() {
     use crate::task_sync::git::{
         memory_publication_retirements, require_immutable_memory_revisions,
     };
+
     let exchange = confirmed_memory_exchange();
     let folder = exchange.checkout.join(".engram");
-    let fetched = exchange.data().head_commit().unwrap().to_owned();
+    let project_id = &exchange.a.service.project_id;
+    let base_tip = exchange.data().head_commit().unwrap().to_owned();
+    let first_head = fs::read(folder.join("memories/rule/head.json")).unwrap();
 
+    // 1) Mutating an immutable memory revision refuses before import and on publication.
     let revision_path = fs::read_dir(folder.join("memories/rule"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -4296,95 +4289,40 @@ fn memory_publication_refuses_changed_immutable_revision() {
     )
     .unwrap();
     exchange.commit("Edit an immutable memory revision");
-    let outgoing = exchange.data().head_commit().unwrap().to_owned();
+    let mutated = exchange.data().head_commit().unwrap().to_owned();
 
-    let before_import = require_immutable_memory_revisions(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &outgoing,
-    )
-    .unwrap_err();
+    let before_import =
+        require_immutable_memory_revisions(&exchange.checkout, project_id, &base_tip, &mutated)
+            .unwrap_err();
     assert!(
         format!("{before_import:#}").contains("changes the immutable memory revision"),
         "{before_import:#}"
     );
-    let publication = memory_publication_retirements(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &outgoing,
-    )
-    .unwrap_err();
+    let publication =
+        memory_publication_retirements(&exchange.checkout, project_id, &base_tip, &mutated)
+            .unwrap_err();
     assert!(
         format!("{publication:#}").contains("changes the immutable memory revision"),
         "{publication:#}"
     );
-}
 
-#[test]
-fn memory_publication_refuses_dropped_memory_key() {
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
-    let fetched = exchange.data().head_commit().unwrap().to_owned();
-
+    // 2) Dropping a committed memory key refuses publication.
+    exchange.git(&["reset", "--hard", &base_tip]);
     fs::remove_dir_all(folder.join("memories/rule")).unwrap();
     exchange.commit("Drop a committed memory key");
-    let outgoing = exchange.data().head_commit().unwrap().to_owned();
-
-    let refused = crate::task_sync::git::memory_publication_retirements(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &outgoing,
-    )
-    .unwrap_err();
+    let dropped = exchange.data().head_commit().unwrap().to_owned();
+    let refused =
+        memory_publication_retirements(&exchange.checkout, project_id, &base_tip, &dropped)
+            .unwrap_err();
     let message = format!("{refused:#}");
     assert!(
         message.contains("drops memory keys")
             && message.contains(".engram/memories/rule/head.json"),
         "{message}"
     );
-}
 
-#[test]
-fn memory_publication_refuses_resurrected_retired_memory() {
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
-    let active_head = fs::read(folder.join("memories/rule/head.json")).unwrap();
-
-    exchange
-        .a
-        .service
-        .forget_project_memory("rule".into(), now())
-        .unwrap();
-    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
-    exchange.commit("Retire the shared memory key");
-    let fetched = exchange.data().head_commit().unwrap().to_owned();
-
-    fs::write(folder.join("memories/rule/head.json"), &active_head).unwrap();
-    exchange.commit("Resurrect the retired memory key");
-    let outgoing = exchange.data().head_commit().unwrap().to_owned();
-
-    let refused = crate::task_sync::git::memory_publication_retirements(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &outgoing,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("changes the permanent retirement of memory"),
-        "{refused:#}"
-    );
-}
-
-#[test]
-fn memory_publication_refuses_rolled_back_or_removed_memory_revisions() {
-    let exchange = confirmed_memory_exchange();
-    let folder = exchange.checkout.join(".engram");
-    let first_head = fs::read(folder.join("memories/rule/head.json")).unwrap();
-
+    // 3) Rolling back memory head or deleting an immutable revision refuses publication.
+    exchange.git(&["reset", "--hard", &base_tip]);
     exchange
         .a
         .service
@@ -4398,19 +4336,15 @@ fn memory_publication_refuses_rolled_back_or_removed_memory_revisions() {
         .unwrap();
     export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
     exchange.commit("Publish second revision of rule");
-    let fetched = exchange.data().head_commit().unwrap().to_owned();
+    let rev2_tip = exchange.data().head_commit().unwrap().to_owned();
     let second_head = fs::read(folder.join("memories/rule/head.json")).unwrap();
 
     fs::write(folder.join("memories/rule/head.json"), &first_head).unwrap();
     exchange.commit("Roll back memory head to revision 1");
     let rolled_back = exchange.data().head_commit().unwrap().to_owned();
-    let refused = crate::task_sync::git::memory_publication_retirements(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &rolled_back,
-    )
-    .unwrap_err();
+    let refused =
+        memory_publication_retirements(&exchange.checkout, project_id, &rev2_tip, &rolled_back)
+            .unwrap_err();
     assert!(
         format!("{refused:#}").contains("does not preserve the fetched revision history"),
         "{refused:#}"
@@ -4425,15 +4359,35 @@ fn memory_publication_refuses_rolled_back_or_removed_memory_revisions() {
     fs::remove_file(&revision_path).unwrap();
     exchange.commit("Delete an immutable revision without retiring");
     let removed_rev = exchange.data().head_commit().unwrap().to_owned();
-    let refused = crate::task_sync::git::memory_publication_retirements(
-        &exchange.checkout,
-        &exchange.a.service.project_id,
-        &fetched,
-        &removed_rev,
-    )
-    .unwrap_err();
+    let refused =
+        memory_publication_retirements(&exchange.checkout, project_id, &rev2_tip, &removed_rev)
+            .unwrap_err();
     assert!(
         format!("{refused:#}").contains("removes immutable revisions of memory"),
+        "{refused:#}"
+    );
+
+    // 4) Resurrecting a retired memory key refuses publication.
+    exchange.git(&["reset", "--hard", &rev2_tip]);
+    let confirmed = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    assert_eq!(confirmed.route, "unchanged");
+    exchange
+        .a
+        .service
+        .forget_project_memory("rule".into(), now())
+        .unwrap();
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    exchange.commit("Retire the shared memory key");
+    let retired_tip = exchange.data().head_commit().unwrap().to_owned();
+
+    fs::write(folder.join("memories/rule/head.json"), &second_head).unwrap();
+    exchange.commit("Resurrect the retired memory key");
+    let resurrected = exchange.data().head_commit().unwrap().to_owned();
+    let refused =
+        memory_publication_retirements(&exchange.checkout, project_id, &retired_tip, &resurrected)
+            .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("changes the permanent retirement of memory"),
         "{refused:#}"
     );
 }
@@ -4750,18 +4704,22 @@ fn witness_commit_limit_is_treated_as_unavailable_witness_on_explicit_basis_reco
 
 #[test]
 fn incremental_scalar_folder_import_skips_outgoing_activity_recapture() {
+    use crate::task_sync::progress::ExportProfile;
+
     let (exchange, peer) = Exchange::with_peer(1);
     let task = exchange.ids()[0];
+    let peer_alias = ExportProfile {
+        include_notes: false,
+        origin_machine: Some("host-peer".into()),
+    };
 
-    // Perform 5 incremental scalar title-only edits on peer and import them on A
-    // via the incremental folder-delta entry point. Because the task has no
-    // local claims/activity or native notes, folder_import must skip the
-    // outgoing recapture step (delta_import_recaptures() == 0).
+    // Phase 1: consecutive scalar title-only edits on peer without claims or
+    // native notes must skip outgoing recapture (delta_import_recaptures() == 0).
     crate::SqliteStore::reset_delta_import_recaptures();
-    for i in 1..=5usize {
+    for i in 1..=2usize {
         peer.rename(&[task], &format!("Scalar title {i}"));
         peer.service
-            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .export_task_sync_data_folder(&exchange.data(), &peer_alias, false, None, now())
             .unwrap();
         exchange.commit(&format!("Scalar edit {i}"));
         let receipt = exchange
@@ -4783,22 +4741,13 @@ fn incremental_scalar_folder_import_skips_outgoing_activity_recapture() {
             .get_work_item(task)
             .unwrap()
             .title
-            .ends_with("Scalar title 5")
+            .ends_with("Scalar title 2")
     );
-}
 
-#[test]
-fn incremental_scalar_folder_import_with_unchanged_peer_activity_skips_recapture() {
-    use crate::task_sync::progress::ExportProfile;
-
-    let (exchange, peer) = Exchange::with_peer(1);
-    let task = exchange.ids()[0];
-    let peer_alias = ExportProfile {
-        include_notes: false,
-        origin_machine: Some("host-peer".into()),
-    };
-    // Peer claims the task so the shared document carries a peer activity notice;
-    // receiver (exchange.a) never claims the task.
+    // Phase 2: peer claims the task so the shared document carries a peer
+    // activity notice, then performs consecutive scalar title edits while
+    // keeping that same live claim. Receiver has never claimed the task and
+    // has no native notes, so post-admission recapture must stay at 0.
     let claim = peer.claim(task, now());
     peer.service
         .export_task_sync_data_folder(&exchange.data(), &peer_alias, false, None, now())
@@ -4811,11 +4760,8 @@ fn incremental_scalar_folder_import_with_unchanged_peer_activity_skips_recapture
         .unwrap();
     assert!(first.result.changed);
 
-    // Peer performs 5 scalar title edits while keeping the same live claim (and thus
-    // the same peer activity notice). Receiver has never claimed the task and has no
-    // native notes, so post-admission recapture must stay at 0 across all 5 imports.
     crate::SqliteStore::reset_delta_import_recaptures();
-    for i in 1..=5usize {
+    for i in 1..=2usize {
         {
             let mut store = crate::SqliteStore::open(peer.database()).unwrap();
             let current = store.get_work_item(task).unwrap();

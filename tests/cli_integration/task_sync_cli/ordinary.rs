@@ -138,6 +138,20 @@ fn memory_body(host: &Host, key: &str) -> String {
     receipt.value["body"].as_str().unwrap().to_owned()
 }
 
+fn title_ref(host: &Host, work_ref: &str) -> String {
+    host.verbs()
+        .show_records(
+            work_ref,
+            &engram::verbs::ShowInput::default(),
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .value["status"]["work"]["title"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 fn remote_tip(remote: &Path) -> String {
     let output = data_worktree::git(remote, &["rev-parse", "refs/heads/engram-data"]);
     String::from_utf8(output).unwrap().trim().to_owned()
@@ -154,22 +168,18 @@ fn retained_planning_hosts(
     engram::WorkId,
 ) {
     let (local, peer, remote) = enrolled_hosts(root, &[]);
-    let committed_id = |title: &str| {
-        let snapshot = engram::task_sync::git::read_task_snapshot(
-            &remote,
-            &ProjectId(PROJECT.into()),
-            &remote_tip(&remote),
-        )
-        .unwrap();
-        snapshot
-            .tree
-            .tasks
-            .iter()
+    let folder_id = |host: &Host, title: &str| {
+        fs::read_dir(host.folder().join("tasks"))
+            .unwrap()
+            .map(|entry| {
+                let bytes = fs::read(entry.unwrap().path()).unwrap();
+                serde_json::from_slice::<engram::task_sync::TaskDocument>(&bytes).unwrap()
+            })
             .find(|task| task.title == title)
             .unwrap()
             .id
     };
-    let parent = committed_id("Shared task").0.to_string();
+    let parent = folder_id(&local, "Shared task").0.to_string();
     local.work(&["add", "Held", "--under", &parent]);
     local.work(&["add", "Sibling", "--under", &parent]);
     let flags: &[&str] = if include_memories {
@@ -179,8 +189,8 @@ fn retained_planning_hosts(
     };
     assert_eq!(run_sync(&local, flags)["pushed"], true);
     run_sync(&peer, &[]);
-    let held = committed_id("Held");
-    let sibling = committed_id("Sibling");
+    let held = folder_id(&local, "Held");
+    let sibling = folder_id(&local, "Sibling");
     local.work(&["claim", &held.0.to_string()]);
     // Share the claim's activity before the peer edits the task, so that
     // receiving its edit fast-forwards the data branch to the held commit.
@@ -207,25 +217,79 @@ fn retained_planning_hosts(
     (local, peer, remote, held, sibling)
 }
 
-fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_memories: bool) {
+#[test]
+fn one_command_preserves_retained_planning_while_advancing_with_memories_push_and_no_push() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote, held, sibling) =
-        retained_planning_hosts(fixture.path(), include_memories);
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(fixture.path(), true);
     let held_ref = held.0.to_string();
+    let sibling_ref = sibling.0.to_string();
     let held_file = format!(".engram/tasks/{held_ref}.json");
-    let peer_task = peer.add_ref("Unrelated peer advance");
-    assert_eq!(run_sync(&peer, &[])["pushed"], true);
-    let peer_tip = remote_tip(&remote);
     let held_bytes = fs::read(local.data().join(&held_file)).unwrap();
     assert_eq!(held_bytes, fs::read(peer.data().join(&held_file)).unwrap());
 
-    local.work(&["update", &sibling.0.to_string(), "--title", "Local sibling"]);
-    let independent = local.add_ref("Independent task");
-    if include_memories {
-        local.work(&["remember", "Independent rule", "--key", "independent-rule"]);
-    }
-    let args: &[&str] = if no_push { &["--no-push"] } else { &[] };
-    let output = ordinary_sync_output(&local, args);
+    // Phase 1: ordinary push advances and publishes sibling and memory edits to
+    // the remote while keeping the held task bytes untouched.
+    let peer_task_push = peer.add_ref("Unrelated peer advance");
+    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    let peer_tip_push = remote_tip(&remote);
+
+    local.work(&["update", &sibling_ref, "--title", "Local sibling pushed"]);
+    let independent_push = local.add_ref("Independent pushed task");
+    local.work(&["remember", "Independent rule", "--key", "independent-rule"]);
+    let output = ordinary_sync_output(&local, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Task {held_ref} still held:")),
+        "{stderr}"
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let local_tip = local.head();
+    assert_ne!(local_tip, peer_tip_push);
+    assert_eq!(remote_tip(&remote), local_tip);
+    assert_eq!(receipt["pushed"], true);
+    assert_eq!(receipt["local_head"], local_tip);
+    assert_eq!(receipt["remote_head"], local_tip.as_str());
+    let held_tasks = receipt["held_tasks"].as_array().unwrap();
+    assert_eq!(held_tasks.len(), 1, "{receipt}");
+    assert_eq!(held_tasks[0]["task"], held_ref);
+    assert_eq!(held_tasks[0]["status"], "held");
+    assert_eq!(held_tasks[0]["reason"], "active_run");
+    assert_eq!(fs::read(local.data().join(&held_file)).unwrap(), held_bytes);
+    assert_eq!(local.title(held), "Held");
+    assert_eq!(local.title(sibling), "Local sibling pushed");
+    assert_eq!(title_ref(&local, &peer_task_push), "Unrelated peer advance");
+
+    assert_eq!(run_sync(&peer, &[])["pushed"], false);
+    assert_eq!(peer.title(sibling), "Local sibling pushed");
+    assert_eq!(memory_body(&peer, "independent-rule"), "Independent rule");
+
+    let retry = ordinary_sync_output(&local, &[]);
+    let error = String::from_utf8_lossy(&retry.stderr);
+    assert!(
+        !retry.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(retry.stdout, b"");
+    assert_eq!(local.head(), local_tip);
+    assert_eq!(remote_tip(&remote), local_tip);
+
+    // Phase 2: --no-push advances local planning and memories while retaining
+    // the held task and leaving the remote tip unchanged.
+    let peer_task_no_push = peer.add_ref("Second peer advance");
+    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    let peer_tip = remote_tip(&remote);
+
+    local.work(&["update", &sibling_ref, "--title", "Local sibling no-push"]);
+    let independent_no_push = local.add_ref("Independent no-push task");
+    local.work(&[
+        "remember",
+        "Independent rule no-push",
+        "--key",
+        "independent-rule",
+        "--revise",
+    ]);
+    let output = ordinary_sync_output(&local, &["--no-push"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(3), "{stderr}");
     assert!(
@@ -235,11 +299,10 @@ fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_mem
     let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
     let local_tip = local.head();
     assert_ne!(local_tip, peer_tip);
-    let expected_tip = if no_push { &peer_tip } else { &local_tip };
-    assert_eq!(remote_tip(&remote), *expected_tip);
-    assert_eq!(receipt["pushed"], !no_push);
+    assert_eq!(remote_tip(&remote), peer_tip);
+    assert_eq!(receipt["pushed"], false);
     assert_eq!(receipt["local_head"], local_tip);
-    assert_eq!(receipt["remote_head"], expected_tip.as_str());
+    assert_eq!(receipt["remote_head"], peer_tip.as_str());
     let held_tasks = receipt["held_tasks"].as_array().unwrap();
     assert_eq!(held_tasks.len(), 1, "{receipt}");
     assert_eq!(held_tasks[0]["task"], held_ref);
@@ -247,22 +310,10 @@ fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_mem
     assert_eq!(held_tasks[0]["reason"], "active_run");
     assert_eq!(fs::read(local.data().join(&held_file)).unwrap(), held_bytes);
     assert_eq!(local.title(held), "Held");
-    assert_eq!(local.title(sibling), "Local sibling");
-    let imported = work(&local.home, &local.marker, &["show", &peer_task, "--json"]);
-    let imported: Value = serde_json::from_slice(&imported.stdout).unwrap();
-    assert_eq!(
-        imported["status"]["work"]["title"],
-        "Unrelated peer advance"
-    );
+    assert_eq!(local.title(sibling), "Local sibling no-push");
+    assert_eq!(title_ref(&local, &peer_task_no_push), "Second peer advance");
 
-    if !no_push {
-        assert_eq!(run_sync(&peer, &[])["pushed"], false);
-        assert_eq!(peer.title(sibling), "Local sibling");
-        if include_memories {
-            assert_eq!(memory_body(&peer, "independent-rule"), "Independent rule");
-        }
-    }
-    let retry = ordinary_sync_output(&local, args);
+    let retry = ordinary_sync_output(&local, &["--no-push"]);
     let error = String::from_utf8_lossy(&retry.stderr);
     assert!(
         !retry.status.success() && error.contains("active_run"),
@@ -270,8 +321,11 @@ fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_mem
     );
     assert_eq!(retry.stdout, b"");
     assert_eq!(local.head(), local_tip);
-    assert_eq!(remote_tip(&remote), *expected_tip);
+    assert_eq!(remote_tip(&remote), peer_tip);
 
+    // Phase 3: releasing the held claim directly from the unpublished --no-push
+    // tip applies the peer edit and publishes the retained --no-push sibling,
+    // independent task, and memory revision to the peer.
     local.work(&[
         "update",
         &held_ref,
@@ -282,25 +336,22 @@ fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_mem
     let completed = run_sync(&local, &[]);
     assert!(completed.get("held_tasks").is_none(), "{completed}");
     assert_eq!(local.title(held), "Held on peer");
-    assert_eq!(local.title(sibling), "Local sibling");
+    assert_eq!(local.title(sibling), "Local sibling no-push");
     assert_eq!(fs::read(local.data().join(&held_file)).unwrap(), held_bytes);
     run_sync(&peer, &[]);
-    let shown = work(&peer.home, &peer.marker, &["show", &independent, "--json"]);
-    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(shown["status"]["work"]["title"], "Independent task");
-    if include_memories {
-        assert_eq!(memory_body(&peer, "independent-rule"), "Independent rule");
-    }
-}
-
-#[test]
-fn one_command_preserves_retained_planning_while_advancing_with_memories_push() {
-    assert_retained_planning_preserved_while_advancing(false, true);
-}
-
-#[test]
-fn one_command_preserves_retained_planning_while_advancing_with_memories_no_push() {
-    assert_retained_planning_preserved_while_advancing(true, true);
+    assert_eq!(peer.title(sibling), "Local sibling no-push");
+    assert_eq!(
+        title_ref(&peer, &independent_push),
+        "Independent pushed task"
+    );
+    assert_eq!(
+        title_ref(&peer, &independent_no_push),
+        "Independent no-push task"
+    );
+    assert_eq!(
+        memory_body(&peer, "independent-rule"),
+        "Independent rule no-push"
+    );
 }
 
 #[test]
@@ -364,9 +415,7 @@ fn one_command_retries_a_rejected_partial_push_with_the_same_held_bytes() {
     );
     assert_eq!(local.task_file(held), pending);
     assert_eq!(local.title(held), "Held");
-    let shown = work(&local.home, &local.marker, &["show", &peer_task, "--json"]);
-    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(shown["status"]["work"]["title"], "Peer at first push");
+    assert_eq!(title_ref(&local, &peer_task), "Peer at first push");
 }
 
 #[test]
@@ -419,9 +468,7 @@ fn one_command_opts_in_then_exchanges_memories_without_a_flag() {
     assert_eq!(memory_body(&local, "peer-rule"), "Peer rule");
     assert_eq!(run_sync(&peer, &[])["pushed"], false);
     assert_eq!(memory_body(&peer, "rule"), "Revised rule");
-    let shown = work(&peer.home, &peer.marker, &["show", &task, "--json"]);
-    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(shown["status"]["work"]["title"], "Task with a memory edit");
+    assert_eq!(title_ref(&peer, &task), "Task with a memory edit");
     assert_eq!(peer.head(), local.head());
     assert_eq!(remote_tip(&remote), local.head());
 }

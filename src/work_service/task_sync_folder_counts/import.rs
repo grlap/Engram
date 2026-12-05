@@ -626,21 +626,20 @@ fn ordinary_import_retains_exact_folder_membership_when_a_prior_task_was_held() 
     assert_eq!(host.title(pending.id), pending.title);
 }
 
-#[test]
-fn ordinary_import_git_starts_are_constant_across_total_and_changed_tasks() {
-    let small = Exchange::new(200);
+pub(super) fn assert_ordinary_import_git_starts(
+    small_size: usize,
+    large_size: usize,
+    changes: &[(usize, &str)],
+) {
+    let small = Exchange::new(small_size);
     let unchanged = import_counts(&small, 0);
     publish_changes(&small, 1, "one selected change");
     let expected = import_counts(&small, 1);
 
-    let large = Exchange::new(2_000);
+    let large = Exchange::new(large_size);
     assert_eq!(small.tree.tasks[0], large.tree.tasks[0]);
     assert_eq!(import_counts(&large, 0), unchanged);
-    for (changed, label) in [
-        (1, "one selected change"),
-        (100, "hundred changes"),
-        (2_000, "all changed"),
-    ] {
+    for &(changed, label) in changes {
         publish_changes(&large, changed, label);
         assert_eq!(
             import_counts(&large, changed),
@@ -650,6 +649,22 @@ fn ordinary_import_git_starts_are_constant_across_total_and_changed_tasks() {
         let last = &large.tree.tasks[changed - 1];
         assert_eq!(large.a.title(last.id), format!("{} {label}", last.title));
     }
+}
+
+#[test]
+fn ordinary_import_git_starts_are_constant_across_total_and_changed_tasks() {
+    // 200 task paths (~11 KiB) crosses the 8 KiB argv batch boundary while
+    // keeping 10x total-size growth (N=20 vs N=200). The N=2,000 scale check
+    // lives beside the export scale check in benches/scenarios/task_sync_folder.rs.
+    assert_ordinary_import_git_starts(
+        20,
+        200,
+        &[
+            (1, "one selected change"),
+            (20, "twenty changes"),
+            (200, "all changed"),
+        ],
+    );
 }
 
 // At 55 bytes per task path argument, this selection overflows the old
@@ -700,9 +715,8 @@ fn confirm_own_export_with_held_tasks(exchange: &Exchange) -> BTreeMap<String, u
             .sum::<usize>()
             > 8 * 1024
     );
-    for task in held {
-        exchange.a.claim(task.id, fixture_now());
-    }
+    let held_ids = held.iter().map(|task| task.id).collect::<Vec<_>>();
+    exchange.a.claim_many(&held_ids, fixture_now());
     publish_task_changes(exchange, held, "Peer edits held tasks");
     exchange
         .a
@@ -766,18 +780,30 @@ fn held_import_counts(exchange: &Exchange, changed: usize) -> BTreeMap<String, u
 
 #[test]
 fn import_git_starts_are_constant_after_confirming_own_export_with_held_tasks() {
-    let small = Exchange::new(200);
+    let small = Exchange::new(165);
     let confirmation = confirm_own_export_with_held_tasks(&small);
     publish_changes(&small, 1, "One later peer change");
     let expected = held_import_counts(&small, 1);
 
-    let large = Exchange::new(2_000);
+    // At 56 bytes per task path argument, HELD_TASKS=160 (~9 KiB) already spans
+    // two old 8 KiB argv batches; 300 tasks (~16.8 KiB) spans three so any
+    // regression back to 8 KiB path batching changes the observed Git starts.
+    let large = Exchange::new(300);
+    assert!(
+        large
+            .tree
+            .tasks
+            .iter()
+            .map(|task| task_path(task.id).len() + 1)
+            .sum::<usize>()
+            > 2 * 8 * 1024
+    );
     assert_eq!(small.tree.tasks[0], large.tree.tasks[0]);
     assert_eq!(confirm_own_export_with_held_tasks(&large), confirmation);
     for (changed, label) in [
         (1, "One later peer change"),
-        (100, "Hundred later peer changes"),
-        (2_000, "All later peer changes"),
+        (20, "Twenty later peer changes"),
+        (300, "All later peer changes"),
     ] {
         publish_changes(&large, changed, label);
         assert_eq!(
@@ -824,11 +850,15 @@ fn ordinary_import_refuses_an_unconfirmed_export_with_no_git_history_reads() {
 // Legacy folders can hold a Written head without a retained journal. Publish
 // one exact file in an intervening commit, discard the rest, then revert the
 // published file so only history can distinguish those outcomes.
-fn legacy_written_counts(size: usize, changed: usize) -> BTreeMap<String, usize> {
-    let exchange = Exchange::new(size);
+fn legacy_written_counts(
+    exchange: &Exchange,
+    changed: usize,
+    suffix: &str,
+) -> BTreeMap<String, usize> {
+    let size = exchange.tree.tasks.len();
     let host = &exchange.a;
     let ids = &exchange.ids()[..changed];
-    host.rename(ids, "local Written edit");
+    host.rename(ids, suffix);
     let data = exchange.data();
     let written = host
         .service
@@ -859,7 +889,7 @@ fn legacy_written_counts(size: usize, changed: usize) -> BTreeMap<String, usize>
     .unwrap();
     exchange.commit("Return the published task to its original bytes");
 
-    let observed = observe_import(&exchange);
+    let observed = observe_import(exchange);
     assert_eq!(observed.receipt.route, "incremental");
     assert_eq!(host.title(first.id), first.title);
     let (_, head) = host
@@ -874,7 +904,7 @@ fn legacy_written_counts(size: usize, changed: usize) -> BTreeMap<String, usize>
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(head.unexported, discarded);
     for &id in &discarded {
-        assert!(host.title(id).ends_with("local Written edit"));
+        assert!(host.title(id).ends_with(suffix));
     }
     let selected_paths = ids
         .iter()
@@ -900,27 +930,72 @@ fn legacy_written_counts(size: usize, changed: usize) -> BTreeMap<String, usize>
 
 #[test]
 fn legacy_written_import_git_starts_are_constant_across_total_and_written_tasks() {
-    let expected = legacy_written_counts(200, 1);
-    for changed in [1, 100, 2_000] {
+    // 200 task paths (~11 KiB) crosses the 8 KiB argv batch boundary while
+    // comparing 10x total-size growth (N=20 vs N=200) on one reused fixture.
+    let small = Exchange::new(20);
+    let expected = legacy_written_counts(&small, 1, "local Written edit small");
+    let large = Exchange::new(200);
+    for changed in [1, 20, 200] {
+        let suffix = format!("local Written edit {changed}");
         assert_eq!(
-            legacy_written_counts(2_000, changed),
+            legacy_written_counts(&large, changed, &suffix),
             expected,
             "written set {changed}"
         );
+        // Confirm the discarded local edits from K=20 so K=200 starts from a
+        // clean Committed head with empty unexported set while keeping task 0
+        // at its original baseline bytes.
+        if changed == 20 {
+            large
+                .a
+                .service
+                .export_task_sync_data_folder(&large.data(), &profile(), false, None, fixture_now())
+                .unwrap();
+            large.commit("Confirm intermediate discarded edits");
+            let confirmed = large
+                .a
+                .service
+                .import_task_sync_data_folder(
+                    &large.data(),
+                    None,
+                    false,
+                    false,
+                    None,
+                    fixture_now(),
+                )
+                .unwrap();
+            assert_eq!(confirmed.route, "unchanged");
+        }
     }
 }
 
-fn current_written_refusal_counts(changed: usize) -> BTreeMap<String, usize> {
-    let exchange = Exchange::new(2_000);
+fn current_written_refusal_counts(
+    exchange: &Exchange,
+    changed: usize,
+    suffix: &str,
+    confirm_after: bool,
+) -> BTreeMap<String, usize> {
     let host = &exchange.a;
     let ids = &exchange.ids()[..changed];
-    host.rename(ids, "unconfirmed edit");
+    host.rename(ids, suffix);
     let now = fixture_now();
     let written = host
         .service
         .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now)
         .unwrap();
     assert_eq!(written.written, changed);
+    let saved_files = confirm_after.then(|| {
+        let mut files = vec![(
+            ".engram/project.json".to_owned(),
+            fs::read(exchange.checkout.join(".engram/project.json")).unwrap(),
+        )];
+        for &id in ids {
+            let path = task_path(id);
+            let bytes = fs::read(exchange.checkout.join(&path)).unwrap();
+            files.push((path, bytes));
+        }
+        files
+    });
     exchange.git(&["restore", "--worktree", "--", ".engram"]);
     let (result, queries) = counted_queries(|| {
         host.service
@@ -952,18 +1027,32 @@ fn current_written_refusal_counts(changed: usize) -> BTreeMap<String, usize> {
     )
     .unwrap();
     assert!(after.is_some());
+    if let Some(files) = saved_files {
+        for (path, bytes) in files {
+            fs::write(exchange.checkout.join(path), bytes).unwrap();
+        }
+        exchange.commit("Confirm exported files before next refusal measurement");
+        let confirmed = host
+            .service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now)
+            .unwrap();
+        assert_eq!(confirmed.route, "unchanged");
+    }
     let starts = queries.values().sum::<usize>();
     eprintln!(
-        "unconfirmed owned Written refusal N=2000 K={changed} Git starts: {starts} {queries:?}"
+        "unconfirmed owned Written refusal N={} K={changed} Git starts: {starts} {queries:?}",
+        exchange.tree.tasks.len()
     );
     queries
 }
 
 #[test]
 fn unconfirmed_owned_export_refusal_has_constant_git_starts() {
+    // 200 task paths (~11 KiB) crosses the 8 KiB argv batch boundary on one reused fixture.
+    let exchange = Exchange::new(200);
     assert_eq!(
-        current_written_refusal_counts(1),
-        current_written_refusal_counts(2_000)
+        current_written_refusal_counts(&exchange, 1, "unconfirmed edit 1", true),
+        current_written_refusal_counts(&exchange, 200, "unconfirmed edit 200", false)
     );
 }
 
@@ -1262,10 +1351,13 @@ fn saved_basis_rebuild_recovers_after_own_export_and_separate_baseline_advance()
     assert!(host.title(own).ends_with("Post-rebuild peer edit"));
 }
 
-fn task_resolution_to_base_counts(resolved_count: usize) -> BTreeMap<String, usize> {
+fn task_resolution_to_base_counts(
+    exchange: &Exchange,
+    resolved_count: usize,
+    suffix: &str,
+) -> BTreeMap<String, usize> {
     use crate::task_sync::folder_resolution::{TaskTextOverlap, TaskTextResolution};
 
-    let exchange = Exchange::new(200);
     let host = &exchange.a;
     let resolved_tasks = &exchange.tree.tasks[..resolved_count];
     let resolved_ids = resolved_tasks
@@ -1274,7 +1366,7 @@ fn task_resolution_to_base_counts(resolved_count: usize) -> BTreeMap<String, usi
         .collect::<Vec<_>>();
 
     // Local edits on Host A for the resolved tasks (not exported).
-    host.rename(&resolved_ids, "local edit");
+    host.rename(&resolved_ids, suffix);
     let local_docs = host
         .service
         .export_task_sync_folder(&profile(), fixture_now())
@@ -1378,9 +1470,10 @@ fn task_resolution_to_base_counts(resolved_count: usize) -> BTreeMap<String, usi
 #[test]
 fn incremental_task_resolution_to_base_has_constant_git_starts_across_batch_boundary() {
     // 160 task paths (~9 KiB) crosses the former 8 KiB path-batching boundary.
+    let exchange = Exchange::new(200);
     assert_eq!(
-        task_resolution_to_base_counts(1),
-        task_resolution_to_base_counts(160)
+        task_resolution_to_base_counts(&exchange, 1, "local edit 1"),
+        task_resolution_to_base_counts(&exchange, 160, "local edit 160")
     );
 }
 

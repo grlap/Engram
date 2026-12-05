@@ -187,24 +187,36 @@ impl Host {
         id: WorkId,
         claimed_at: chrono::DateTime<chrono::Utc>,
     ) -> crate::domain::WorkClaim {
+        self.claim_many(&[id], claimed_at).pop().unwrap()
+    }
+
+    pub(super) fn claim_many(
+        &self,
+        ids: &[WorkId],
+        claimed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<crate::domain::WorkClaim> {
         let mut store = SqliteStore::open(&self.database).unwrap();
-        let item = store.get_work_item(id).unwrap();
-        store
-            .claim_work(
-                &crate::ClaimWorkRequest {
-                    work_id: id,
-                    expected_work_revision: item.revision,
-                    expected_run_id: item.active_run_id,
-                    holder: SessionId("planner".into()),
-                    ttl_seconds: 3600,
-                    recovery_reason: None,
-                    actor: actor(),
-                    idempotency_key: format!("claim-{}", id.0),
-                    claimed_at,
-                },
-                &DevelopmentNoopRedactor,
-            )
-            .unwrap()
+        ids.iter()
+            .map(|&id| {
+                let item = store.get_work_item(id).unwrap();
+                store
+                    .claim_work(
+                        &crate::ClaimWorkRequest {
+                            work_id: id,
+                            expected_work_revision: item.revision,
+                            expected_run_id: item.active_run_id,
+                            holder: SessionId("planner".into()),
+                            ttl_seconds: 3600,
+                            recovery_reason: None,
+                            actor: actor(),
+                            idempotency_key: format!("claim-{}", id.0),
+                            claimed_at,
+                        },
+                        &DevelopmentNoopRedactor,
+                    )
+                    .unwrap()
+            })
+            .collect()
     }
 
     pub(super) fn release(
