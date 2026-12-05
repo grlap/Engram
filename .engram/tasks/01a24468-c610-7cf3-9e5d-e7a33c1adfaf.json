@@ -1,0 +1,28 @@
+{
+  "id": "01a24468-c610-7cf3-9e5d-e7a33c1adfaf",
+  "external_ref": null,
+  "title": "Allow valid parent components in absolute linked administration targets",
+  "outcome": "Accept canonical absolute .git/commondir targets containing valid '..' components via checked no-follow component traversal while preserving symlink and canonical-destination enforcement.",
+  "acceptance": [
+    "resolve_linked_admin_target traverses absolute paths component-by-component with symlink_metadata no-follow checks instead of rejecting all '..' components up front, still refusing symlinks, nonexistent intermediate components, and non-matching canonical targets",
+    "Unit test covers both valid absolute '..' administration targets (accepted) and nonexistent/symlinked absolute '..' targets (refused)"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

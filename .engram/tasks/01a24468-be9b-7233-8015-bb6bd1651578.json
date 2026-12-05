@@ -1,0 +1,28 @@
+{
+  "id": "01a24468-be9b-7233-8015-bb6bd1651578",
+  "external_ref": null,
+  "title": "Reconcile retained Import worktree and port patch before cleanup",
+  "outcome": "Preserve any unique or still-needed content from the old Import worktree and port scratch, then retire material whose retention need ended.",
+  "acceptance": [
+    "The owner accounts for the 40 modified and 3 untracked paths in the exact old worktree and the matching port patch against published or otherwise preserved material. Any unique or needed content has a durable locator and an owner.",
+    "Codex records exact cleanup results for both targets after owner disposition, or records the concrete remaining retention need and its release condition."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "cleanup",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
