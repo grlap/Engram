@@ -1,0 +1,29 @@
+{
+  "id": "01a24783-c58b-7661-8e14-dae425fe468c",
+  "external_ref": null,
+  "title": "Audit the next costly Rust library test fixtures on Central",
+  "outcome": "Measure the remaining Windows ordinary Rust library test cost and reduce a bounded set of cases with proven avoidable fixture work while preserving coverage.",
+  "acceptance": [
+    "Use retained Windows FULL data and comparable focused measurements to identify the next costly ordinary Rust library cases outside the completed first audit, the DL560 materialization and storage lane, and the active sync conflict and admission changes. Record each selected case, its cost and the contract it covers.",
+    "For selected cases with demonstrated avoidable work, reduce or consolidate existing fixtures while retaining their behavior, assertions and test limits. Record what is kept when a case protects a distinct contract.",
+    "Record source identities, passing focused results and like-for-like before and after timings, distinguishing test execution, compilation and host process overhead."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

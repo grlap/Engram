@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Audited task_sync_cli::incremental::ordinary, work_service::task_sync_folder_recovery, and work_service::task_sync_folder_counts::import; landed 4a053811 + C2 follow-up bf85b8eb on origin/master preserving all behavior coverage, assertions, and 8 KiB batching limits (with N=200/2,000 ordinary import kept in benches/scenarios/task_sync_folder.rs). Comparable DL560 Track 2 libtest runtime dropped 326.59s -> 109.02s (3.00x, -66.6%, 110/110 PASS, 0 >60s; folder_counts::import 257.67s -> 35.83s, 7.19x, -86.1%); Central Windows FULL dropped from 210 min pre-reboot (~1,066 ms/spawn) to 45m 22s post-reboot (28.57 ms/spawn, test-d37ad21c PASS 10/10 + HTTPS 5/5). Independent acceptance evaluation passed 3/3 on fresh cut 105.",
+    "completed_at": "2026-12-05T18:31:58.004342700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

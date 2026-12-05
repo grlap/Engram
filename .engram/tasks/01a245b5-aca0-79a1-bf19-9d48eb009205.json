@@ -1,0 +1,29 @@
+{
+  "id": "01a245b5-aca0-79a1-bf19-9d48eb009205",
+  "external_ref": null,
+  "title": "Bind task-sync sync stage/commit and divergent merge to exact admitted tree and tip",
+  "outcome": "Bind task-sync sync stage/commit and divergent merge to exact admitted tree and tip",
+  "acceptance": [
+    "stage_folder and commit_folder stage and commit only the exact admitted folder paths/tree against the expected parent without picking up concurrent edits under the same HEAD",
+    "merge_divergent revalidates the local tip after preparation queries and before mutating the index, worktree, or conflict-resolution checkout",
+    "Focused tests cover concurrent edits during staging/commit and tip movement before divergent merge without unintended mutation"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

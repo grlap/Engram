@@ -21,7 +21,18 @@
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
-  "blockers": [],
+  "blockers": [
+    {
+      "blocker_id": "01a24782-9c37-7853-991c-9bf0272aefcf",
+      "kind": "manual",
+      "detail": "Target 2 (C:\\github\\Personal\\Engram\\target\\w45-port) is removed and verified absent (Codex note b5aa52ea66044ea69e397a5b9606452a). Target 1 (C:\\github\\Personal\\Engram\\.worktrees\\w45-import-9dc01f86, all 41 modified + 3 untracked = 44 paths accounted for in owner disposition af0e20a818404d6e8b7a9af353ffc5e8 with zero unique content) failed unforced `git worktree remove` with exit 128 (`contains modified or untracked files, use --force to delete it`). Blocked per engram-workspace/references/cleanup.md pending Greg's recorded authorization for Codex (Engram::Merger-Central) to execute `git worktree remove --force C:\\github\\Personal\\Engram\\.worktrees\\w45-import-9dc01f86` (escalated to Engram::Coordinator session-21331).",
+      "created_by": {
+        "actor_id": "greg/gemini",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-05T18:41:11.708642100Z"
+    }
+  ],
   "superseded_by": null,
   "disposal_reason": null,
   "completion": null
