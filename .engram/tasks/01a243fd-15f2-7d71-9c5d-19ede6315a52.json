@@ -1,0 +1,41 @@
+{
+  "id": "01a243fd-15f2-7d71-9c5d-19ede6315a52",
+  "external_ref": null,
+  "title": "Reduce costly task-sync materialization and storage fixtures on DL560",
+  "outcome": "The expensive task-sync materialization and storage test modules run with smaller or consolidated fixtures while preserving behavior coverage.",
+  "acceptance": [
+    "Use retained timing evidence to identify the expensive cases in task-sync materialization and storage, including folder_apply/any_host/repair2.rs where applicable. Record the observable contract and retained check for each case selected for change.",
+    "Consolidate or shrink measured redundant or oversized cases without weakening behavior assertions, recovery coverage or test deadlines. Keep edits in the materialization and storage test files and fixtures and verify changed tests on the affected platforms.",
+    "Record comparable timings and the exact passing test input and results so the suite cost can be distinguished from host process overhead."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "sync",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [
+    {
+      "blocker_id": "01a243fd-52e3-7170-9445-c997f67a5001",
+      "kind": "manual",
+      "detail": "Greg session-21564/message-2967263: new test-runtime work starts after C4 lands and Greg restarts Central. Engram Coordinator session-21331 clears this blocker and sends the named start after verification.",
+      "created_by": {
+        "actor_id": "greg/codex",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-05T02:16:44.991650500Z"
+    }
+  ],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,40 @@
+{
+  "id": "01a243b4-8faf-7910-849b-5333b3ec1dc4",
+  "external_ref": null,
+  "title": "Ask for new tests only when review identifies a coverage gap",
+  "outcome": "Engram testing reviewers propose the smallest meaningful check for an uncovered behavior and avoid repeating coverage with expensive cases.",
+  "acceptance": [
+    "The testing review lens tells reviewers to name the uncovered behavior and check existing coverage before requesting a new case, and to prefer extending an existing case or using an in-process check when it exercises the same contract.",
+    "The reviewer lens reserves heavier Git or CLI workflows for behavior unavailable to a cheaper check and keeps existing coverage, determinism, and engineering rules in force."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "review",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [
+    {
+      "blocker_id": "01a243fd-42ff-7801-ab23-5d7301f5899f",
+      "kind": "manual",
+      "detail": "Greg session-21564/message-2967263: new test-runtime work starts after C4 lands and Greg restarts Central. Engram Coordinator session-21331 clears this blocker and sends the named start after verification.",
+      "created_by": {
+        "actor_id": "greg/codex",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-05T02:16:40.911215300Z"
+    }
+  ],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

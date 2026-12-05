@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-test-runtime-budget-2026-12-04",
+    "revision_id": "42e221a0188546b59f3c3f9597b10c0e",
+    "previous": "752e5c85c86c44ef81c0002929d4947c",
+    "body_sha256": "5077010ecaf48fb86dd832b22ff78a065e1817491b0ae79579c552693084bbb7",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent",
+      "actor_context": "agent=gemini;model=gemini-4-neon;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-05T00:56:14.826349700Z"
+    }
+  },
+  "body": "Greg's operational direction on Engram test runtime and test discipline (2026-12-04, session-21736):\n1. Runtime budget: \"przy testach 2h na Engram, nie jestescie zrobic w stanie nic, po uproszeniu testy trwaly 20-30 minut, w ciagu jednego dnia znowu sa po 2h — nigdzie z tym nie dojedziemy\". Keep Engram FULL gate runtime in the ~20-30 minute range instead of letting new/expanded tests push it back to ~2 hours; coordinate test-runtime diagnosis, speedup, and regression prevention directly with Coder::Performance (currently Engram::Coder1).\n2. Next several iterations focus, review process, and pruning (2026-12-04, session-21736): \"OK, tak, mysle, ze nastepnych pare iteracji MUSIMY skupic sie na testach / co wiecej chyba trzeba bedziesz gdzies poprawic review process aby bezmyslnie nie dodawac casow / co wiecej, moze warto by stopniowo posprawdzac czy co to mamy jest potrzebne\".\n   - Focus the next several iterations on test runtime and test-suite hygiene.\n   - Update the review process (e.g., `.claude/reviewers/testing.md` and relevant skills) so reviewers stop mindlessly demanding redundant or heavyweight test cases and prefer fast in-process/existing coverage unless a real uncovered risk requires a new case.\n   - Gradually audit existing tests to verify whether each heavy/overlapping test is still needed, pruning redundant or obsolete cases without weakening real behavioral/invariant coverage."
+}

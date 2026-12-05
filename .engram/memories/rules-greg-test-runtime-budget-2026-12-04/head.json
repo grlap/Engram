@@ -1,0 +1,12 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "rules-greg-test-runtime-budget-2026-12-04",
+  "head": {
+    "state": "active",
+    "chain": [
+      "752e5c85c86c44ef81c0002929d4947c",
+      "42e221a0188546b59f3c3f9597b10c0e"
+    ]
+  }
+}

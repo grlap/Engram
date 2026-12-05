@@ -10,7 +10,7 @@
   "acceptance_bindings": [],
   "evaluation_mode": null,
   "kind": "chore",
-  "priority": 2,
+  "priority": 0,
   "labels": [
     "sync",
     "test-infra"
@@ -21,7 +21,18 @@
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
-  "blockers": [],
+  "blockers": [
+    {
+      "blocker_id": "01a243fd-4b3e-7552-98bd-148225140aca",
+      "kind": "manual",
+      "detail": "Greg session-21564/message-2967263: new test-runtime work starts after C4 lands and Greg restarts Central. Engram Coordinator session-21331 clears this blocker and sends the named start after verification.",
+      "created_by": {
+        "actor_id": "greg/codex",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-05T02:16:43.044253500Z"
+    }
+  ],
   "superseded_by": null,
   "disposal_reason": null,
   "completion": null

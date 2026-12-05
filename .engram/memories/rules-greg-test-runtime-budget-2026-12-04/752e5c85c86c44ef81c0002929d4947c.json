@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-test-runtime-budget-2026-12-04",
+    "revision_id": "752e5c85c86c44ef81c0002929d4947c",
+    "previous": null,
+    "body_sha256": "a2a5d37d60049aabc25682af4fa6b83d4f977abbb0f07e0c7cdd10fbe6d32238",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent",
+      "actor_context": "agent=gemini;model=gemini-4-neon;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-05T00:49:13.067117500Z"
+    }
+  },
+  "body": "Greg's operational direction on Engram FULL test runtime (2026-12-04, session-21736): \"przy testach 2h na Engram, nie jestescie zrobic w stanie nic, po uproszeniu testy trwaly 20-30 minut, w ciagu jednego dnia znowu sa po 2h — nigdzie z tym nie dojedziemy\".\n\nKeep Engram FULL gate runtime in the ~20-30 minute range instead of letting new/expanded tests push it back to ~2 hours; coordinate test-runtime diagnosis, speedup, and regression prevention directly with Coder::Performance (currently Engram::Coder1) before letting slow tests pile onto the ordinary FULL suite."
+}
