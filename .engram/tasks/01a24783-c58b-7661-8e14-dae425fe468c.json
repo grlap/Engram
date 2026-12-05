@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Audited ordinary src/lib.rs tests from Windows FULL test-524b653a (872.19s) and reduced avoidable fixture setup across 6 test-only files (cost_matrix, budgets, discovery, git_workflow, mixed_evidence, planning/tests) while preserving all behavior, assertions, and production limits. Landed on origin/master as f91f3e9de3fc2e7a2ca65ad95242e6d51d148dc1 (Windows FULL test-cb8ac176 PASS 10/10 + HTTPS 5/5 in 40m18s, ordinary src/lib.rs 872.19s -> 816.33s, -55.86s; focused 6-module sum 67.88s -> 39.35s, -42.0%; post-landing focused test-ac9575b8 62/62 PASS).",
+    "completed_at": "2026-12-05T21:10:04.911054500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
