@@ -11,13 +11,13 @@
     "complete": true,
     "incremental": {
       "format": "engram-task-sync-folder-incremental-v1",
-      "inventory_root": "f150290e46f062cfa308c332cbfd826746215161ddd8b6087ba5b21f439de3a8",
+      "inventory_root": "11e95daac608a147ca71bd9a70c7099434773d431c6ff6102658e28fe56778c0",
       "task_count": 2601,
       "cut": {
-        "position": 272995,
+        "position": 273086,
         "anchor": {
           "object_kind": "work_observation",
-          "object_id": "68627057f819484893e2640cd48374c9"
+          "object_id": "f66fabe9c0be4a61a3fd9562e6ea88ea"
         }
       }
     }

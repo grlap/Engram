@@ -22,14 +22,21 @@
   ],
   "assigned_to": "greg/codex",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1947d-b015-7fa2-b76c-dd205a1454a3",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Landed constant-Git-start incremental task-sync import (9eb17aa5) and deterministic cross-size C4 fixture follow-up (83476b62), verified on Central Windows FULL test-abadd95b (10/10 + HTTPS 5/5) and independent acceptance evaluation 6d60d42edaaa4467bca7cc51a90d934e (4/4 pass).",
+    "completed_at": "2026-12-05T03:36:05.073202200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "381b584a632c48b1b3249c57340a4096": {
