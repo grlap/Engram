@@ -7,6 +7,14 @@ cross-platform coverage.
 
 - New behavior has a test that fails without it; assertions verify exact state
   or output rather than merely “does not throw.”
+- Before requesting a new test case, name the specific uncovered behavior or
+  failure mode and check existing tests to confirm the contract is not already
+  covered. Prefer extending an existing case or writing a fast in-process check
+  when it exercises the same contract; reserve heavier Git, subprocess, or CLI
+  workflows for behavior that a cheaper check cannot reproduce (for example,
+  CLI wiring, exit codes, process boundaries, or real Git command behavior).
+  Keep the coverage, determinism, and engineering rules in this checklist in
+  force rather than weakening assertions.
 - Report as Medium, for deletion, any test that reads a Markdown file and
   asserts that it contains given phrases, table rows or markers, and any test
   that only pins text or mirrors the implementation without verifying
