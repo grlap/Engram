@@ -11,6 +11,82 @@ pub(super) fn rich_focus(
     String,
 ) {
     let (directory, verbs, path, project) = fixture();
+    let mut store = SqliteStore::open(&path).expect("rich focus store");
+    let mut tasks = Vec::with_capacity(13);
+    tasks.push(crate::domain::WorkPlanTask {
+        key: "root".into(),
+        parent_key: None,
+        title: "Coordinator root".into(),
+        outcome: "Coordinator root".into(),
+        acceptance: vec!["Coordinator root is done".into()],
+        bindings: Vec::new(),
+        requirement: None,
+        kind: None,
+        priority: None,
+        labels: Vec::new(),
+        assigned_to: None,
+        deferred_until: None,
+        external_ref: None,
+        notes: Vec::new(),
+    });
+    for index in 0..12_i64 {
+        let title = format!("Child {index}: {}", "t".repeat(180));
+        tasks.push(crate::domain::WorkPlanTask {
+            key: format!("child-{index}"),
+            parent_key: Some("root".into()),
+            outcome: title.clone(),
+            title,
+            acceptance: (0..6)
+                .map(|criterion| format!("Criterion {criterion}: {}", "a".repeat(180)))
+                .collect(),
+            bindings: Vec::new(),
+            requirement: Some(crate::domain::ChildRequirement::Optional),
+            kind: None,
+            priority: None,
+            labels: Vec::new(),
+            assigned_to: (index < 8).then(|| "agent".into()),
+            deferred_until: None,
+            external_ref: None,
+            notes: Vec::new(),
+        });
+    }
+    let receipt = store
+        .propose_work_plan(
+            &crate::domain::ProposeWorkPlanRequest {
+                project_id: project.clone(),
+                actor: crate::domain::ActorContext {
+                    actor_id: "agent".into(),
+                    actor_kind: "test_agent".into(),
+                    assurance: crate::domain::AssuranceLevel::Asserted,
+                    run_id: None,
+                    session_id: Some(SessionId("agent".into())),
+                    source_tool: Some("rich_focus".into()),
+                    source_skill: None,
+                    provenance_chain: Vec::new(),
+                    reason: "seed rich focus fixture".into(),
+                },
+                created_at: at(0),
+                plan: crate::domain::WorkPlanInput {
+                    tasks,
+                    prerequisites: Vec::new(),
+                    idempotency_key: "rich-focus-seed".into(),
+                },
+            },
+            &crate::memory::DevelopmentNoopRedactor,
+        )
+        .expect("rich focus plan");
+    drop(store);
+    let root = receipt.tasks[0].short_ref.clone();
+    let participating = usize::try_from(participating).expect("non-negative participating count");
+    for (index, child) in receipt.tasks[1..].iter().take(participating).enumerate() {
+        let index_i64 = i64::try_from(index).expect("few children");
+        note(
+            &verbs,
+            &child.short_ref,
+            &coordination_note(index_i64),
+            index_i64 * 2 + 2,
+        );
+    }
     let service = LocalWorkService::new(
         path,
         project,
@@ -18,32 +94,6 @@ pub(super) fn rich_focus(
         SessionId("agent".into()),
         None,
     );
-    let root = add(&verbs, "Coordinator root", None, false, 0);
-    for index in 0..12 {
-        let child = verbs
-            .add(
-                AddInput {
-                    title: format!("Child {index}: {}", "t".repeat(180)),
-                    under: Some(root.clone()),
-                    optional: true,
-                    acceptance: (0..6)
-                        .map(|criterion| format!("Criterion {criterion}: {}", "a".repeat(180)))
-                        .collect(),
-                    assignee: (index < 8).then(|| "agent".into()),
-                    ..AddInput::default()
-                },
-                at(index * 2 + 1),
-            )
-            .expect("child with rich planning metadata");
-        if index < participating {
-            note(
-                &verbs,
-                child.value["work"]["short_ref"].as_str().unwrap(),
-                &coordination_note(index),
-                index * 2 + 2,
-            );
-        }
-    }
     (directory, verbs, service, root)
 }
 
@@ -142,8 +192,38 @@ fn compact_guidance_count_caps_are_not_byte_omissions() {
 #[test]
 fn show_sheds_only_under_final_representation_pressure() {
     let (_directory, verbs, service, root) = rich_focus(8);
+    // Seed enough root revisions to exceed the focus history cap so byte
+    // shedding adds onto a positive baseline count-omission total.
+    for index in 0..3_i64 {
+        verbs
+            .update(
+                UpdateInput {
+                    work_ref: Some(root.clone()),
+                    action: UpdateAction::Revise {
+                        bindings: None,
+                        clear_external: false,
+                        external: None,
+                        title: Some(format!("Coordinator root revision {index}")),
+                        outcome: None,
+                        acceptance: None,
+                        assignee: None,
+                        priority: None,
+                        defer: None,
+                        kind: None,
+                        labels: Vec::new(),
+                        unlabels: Vec::new(),
+                    },
+                },
+                at(50 + index),
+            )
+            .unwrap();
+    }
     let view = service.work_focus_for_agent(&root, at(100)).unwrap();
     let original = verbs.render_show(&view, at(100)).unwrap();
+    assert!(
+        original.value["history"]["omitted"].as_u64().unwrap() > 0,
+        "baseline history must already omit rows above the focus cap"
+    );
     let render = |view: &WorkFocusView| verbs.render_show(view, at(100));
     let original_size = emitted_receipt_bytes(&original);
     // Strict fitting at the exact full-output size must shed something; one

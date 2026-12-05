@@ -34,6 +34,7 @@ fn mixed_snapshots_and_evidence_only_deltas_never_open_pack_blobs() {
     assert_eq!(delta.upserts.get(&changed.id), Some(&changed));
     assert_eq!(task_reads(), [Fixture::relative(changed.id)]);
     let second = pack_path();
+    let mut prior = mixed;
     for action in ["add", "modify", "delete"] {
         match action {
             "add" => write_pack(&f, &second),
@@ -43,7 +44,6 @@ fn mixed_snapshots_and_evidence_only_deltas_never_open_pack_blobs() {
             "delete" => fs::remove_file(f.root.join(&second)).unwrap(),
             _ => unreachable!(),
         }
-        let prior = f.text(&["rev-parse", "HEAD"]);
         let incoming = f.commit();
         let identity = f.identity();
         reads();
@@ -51,11 +51,14 @@ fn mixed_snapshots_and_evidence_only_deltas_never_open_pack_blobs() {
         assert!(delta.upserts.is_empty() && delta.removed.is_empty());
         assert_eq!(task_reads(), [] as [String; 0]);
         assert_eq!(f.identity(), identity);
+        prior = incoming;
     }
 }
 
 #[test]
 fn evidence_carrier_unknown_names_and_unsafe_modes_still_refuse() {
+    let f = Fixture::new(1);
+    let base = f.commit();
     for fault in [
         "origin",
         "prefix",
@@ -66,8 +69,13 @@ fn evidence_carrier_unknown_names_and_unsafe_modes_still_refuse() {
         "executable",
         "link",
     ] {
-        let f = Fixture::new(1);
-        let base = f.commit();
+        f.git(&["reset", "--hard", &base]);
+        for leftover in [".engram/evidence", ".engram/unexpected"] {
+            let path = f.root.join(leftover);
+            if path.exists() {
+                fs::remove_dir_all(path).unwrap();
+            }
+        }
         let valid = pack_path();
         let parts = valid.split('/').collect::<Vec<_>>();
         let path = match fault {

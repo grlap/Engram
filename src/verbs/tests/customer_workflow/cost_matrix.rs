@@ -213,15 +213,19 @@ fn prepare_with_options(case: Case, benchmark: bool) -> Prepared {
     }
     let children = created[..cancelled_count].to_vec();
     for child in &children {
-        verbs
-            .update(
-                UpdateInput {
-                    work_ref: Some(child.short_ref.clone()),
-                    action: UpdateAction::Cancel {
-                        reason: "Fixture disposal".into(),
-                    },
+        store
+            .dispose_work(
+                &DisposeWorkRequest {
+                    work_id: child.work_id,
+                    expected_work_revision: child.revision,
+                    disposition: WorkDisposition::Cancelled,
+                    replacement_id: None,
+                    reason: "Fixture disposal".into(),
+                    actor: actor(),
+                    idempotency_key: format!("fixture-cancel-{}", child.work_id.0),
+                    disposed_at: at(10),
                 },
-                at(10),
+                &DevelopmentNoopRedactor,
             )
             .unwrap();
     }
@@ -407,9 +411,74 @@ fn word(prepared: &Prepared, operation: &str, child_index: usize, second: i64) {
     }
 }
 
-fn measure(case: Case, operation: &str, boundary: &str) -> serde_json::Value {
-    // Each boundary/operation gets an independently built equivalent baseline.
-    let mut prepared = prepare(case);
+struct PreparedTemplate {
+    _directory: crate::test_support::TempHome,
+    db_path: PathBuf,
+    project: ProjectId,
+    parent: String,
+    children: Vec<crate::WorkItem>,
+    work: crate::WorkItem,
+}
+
+impl PreparedTemplate {
+    fn build(case: Case) -> Self {
+        let prepared = prepare(case);
+        let Prepared {
+            store,
+            verbs,
+            _directory: directory,
+            parent,
+            children,
+            work,
+        } = prepared;
+        let db_path = directory.path().join("work.db");
+        let project = work.project_id.clone();
+        // Close both connections so SQLite checkpoints its WAL into `work.db`
+        // before cloning the single file for isolated runs.
+        drop(verbs);
+        drop(store);
+        Self {
+            _directory: directory,
+            db_path,
+            project,
+            parent,
+            children,
+            work,
+        }
+    }
+
+    fn clone_prepared(&self) -> Prepared {
+        let directory = crate::test_support::temp_home().expect("temp");
+        let path = directory.path().join("work.db");
+        std::fs::copy(&self.db_path, &path).expect("copy prepared cost fixture database");
+        let store = SqliteStore::open(&path).unwrap();
+        let verbs = AgentVerbs::new(
+            path,
+            self.project.clone(),
+            "agent".into(),
+            SessionId("agent".into()),
+            None,
+        );
+        // Warm the cached writable SQLite connection before any `work_cost`
+        // window so word-boundary diagnostics match the direct `prepare()` path.
+        verbs.service.held_work(at(13)).unwrap();
+        Prepared {
+            store,
+            verbs,
+            _directory: directory,
+            parent: self.parent.clone(),
+            children: self.children.clone(),
+            work: self.work.clone(),
+        }
+    }
+}
+
+fn measure_prepared(
+    mut prepared: Prepared,
+    case: Case,
+    operation: &str,
+    boundary: &str,
+) -> serde_json::Value {
     let before = prepared
         .store
         .root_cost_fixture_description(prepared.work.work_id);
@@ -445,6 +514,11 @@ fn measure(case: Case, operation: &str, boundary: &str) -> serde_json::Value {
     result
 }
 
+fn measure(case: Case, operation: &str, boundary: &str) -> serde_json::Value {
+    // Each boundary/operation gets an independently built equivalent baseline.
+    measure_prepared(prepare(case), case, operation, boundary)
+}
+
 mod benchmarks {
     use super::*;
     include!(concat!(
@@ -455,20 +529,18 @@ mod benchmarks {
 
 #[test]
 fn work_operation_count_fixture_smoke() {
+    let smoke_case = Case {
+        shape: "mixed",
+        size: 10,
+        history: 0,
+        prior_waivers: 0,
+        evidence_bytes: 32,
+        unresolved: false,
+    };
+    let template = PreparedTemplate::build(smoke_case);
     for operation in ["note", "gate", "decompose", "waive"] {
         for boundary in ["core", "word"] {
-            measure(
-                Case {
-                    shape: "mixed",
-                    size: 10,
-                    history: 0,
-                    prior_waivers: 0,
-                    evidence_bytes: 32,
-                    unresolved: false,
-                },
-                operation,
-                boundary,
-            );
+            measure_prepared(template.clone_prepared(), smoke_case, operation, boundary);
         }
     }
     let prepared = prepare(Case {
@@ -592,16 +664,17 @@ fn work_operation_count_history_fixture() {
 #[test]
 fn work_operation_count_matrix_twenty_distinct_waivers() {
     for unresolved in [false, true] {
+        let case = Case {
+            shape: "mixed",
+            size: 10,
+            history: 0,
+            prior_waivers: 0,
+            evidence_bytes: 32,
+            unresolved,
+        };
+        let template = PreparedTemplate::build(case);
         for boundary in ["core", "word"] {
-            let case = Case {
-                shape: "mixed",
-                size: 10,
-                history: 0,
-                prior_waivers: 0,
-                evidence_bytes: 32,
-                unresolved,
-            };
-            let mut prepared = prepare(case);
+            let mut prepared = template.clone_prepared();
             for index in 1..=20 {
                 let before = prepared
                     .store
