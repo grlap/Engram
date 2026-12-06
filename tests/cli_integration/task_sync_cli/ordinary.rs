@@ -1002,3 +1002,231 @@ fn one_command_resumes_a_committed_export_and_refuses_an_unenrolled_host() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("enroll this host"), "{stderr}");
 }
+
+fn ordinary_sync_git_root_starts(
+    host: &Host,
+    trace_path: &Path,
+    extra: &[&str],
+) -> (Value, Vec<Vec<String>>) {
+    let trace = engram::task_sync::git::plain_path(trace_path).unwrap();
+    let _ = fs::remove_file(&trace);
+    let output = command(&host.home, &host.marker)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .env_remove("GIT_TRACE2_PARENT_SID")
+        .args([
+            "task-sync",
+            "--actor-id",
+            "operator",
+            "--session-id",
+            "sync-operator",
+            "sync",
+            "--json",
+        ])
+        .args(extra)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            host.checkout().join(".gitconfig-absent"),
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "traced sync {extra:?}: {stderr}");
+    let starts: Vec<Vec<String>> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| {
+            record["event"] == "start" && !record["sid"].as_str().unwrap().contains('/')
+        })
+        .map(|record| serde_json::from_value(record["argv"].clone()).unwrap())
+        .collect();
+    assert!(!starts.is_empty(), "Git trace recorded no process start");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        receipt
+            .get("held_tasks")
+            .is_none_or(|held| held.as_array().is_some_and(Vec::is_empty)),
+        "traced sync {extra:?} had held tasks: {receipt}"
+    );
+    (receipt, starts)
+}
+
+#[test]
+fn ordinary_sync_cli_git_process_count_is_bounded_and_independent_of_unrelated_repo_growth() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, _remote) = enrolled_hosts(root, &[]);
+
+    // Enable memories and perform one steady-state sync cycle on both hosts so
+    // `refs/engram/data/engram-data` is established and ahead of the legacy ref
+    // before baseline vs grown-repo counts are compared.
+    local.work(&["remember", "steady rule v1", "--key", "sync-rule"]);
+    local.work(&["add", "Warmup task"]);
+    let sync_args = ["--include-memories"];
+    assert_eq!(run_sync(&local, &sync_args)["pushed"], true);
+    let warmup_tip = sync_head(&local);
+    let warmup_peer = run_sync(&peer, &sync_args);
+    assert_eq!(warmup_peer["pushed"], false);
+    assert_eq!(sync_head(&peer), warmup_tip);
+    assert_eq!(
+        peer.title(sync_task_id(&peer, "Warmup task")),
+        "Warmup task"
+    );
+    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v1");
+
+    for host in [&local, &peer] {
+        let code = host.checkout();
+        let mut gitignore = fs::read_to_string(code.join(".gitignore")).unwrap();
+        gitignore.push_str("!/unrelated/\n!/unrelated/**\n");
+        fs::write(code.join(".gitignore"), gitignore).unwrap();
+        data_worktree::git(code, &["add", "--", ".gitignore"]);
+        data_worktree::git(
+            code,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "Allow unrelated code files",
+            ],
+        );
+    }
+
+    let grow_unrelated = |host: &Host, commits: usize, files_per_commit: usize| {
+        let code = host.checkout();
+        let dir = code.join("unrelated");
+        fs::create_dir_all(&dir).unwrap();
+        for c in 0..commits {
+            for i in 0..files_per_commit {
+                let idx = c * files_per_commit + i;
+                let kind = if idx.is_multiple_of(2) {
+                    "tracked"
+                } else {
+                    "untracked"
+                };
+                fs::write(dir.join(format!("{kind}-{idx}.rs")), "// untouched\n").unwrap();
+            }
+            data_worktree::git(code, &["add", "--", "unrelated/tracked-*.rs"]);
+            data_worktree::git(
+                code,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-m",
+                    &format!("Unrelated code commit {c}"),
+                ],
+            );
+        }
+    };
+
+    // Baseline steady-state ordinary sync counts (before unrelated growth).
+    let (noop_receipt_before, noop_before) =
+        ordinary_sync_git_root_starts(&peer, &root.join("sync-noop-before.trace.json"), &sync_args);
+    assert_eq!(noop_receipt_before["pushed"], false);
+    assert_eq!(sync_head(&peer), warmup_tip);
+
+    local.work(&["add", "Tracked push before"]);
+    local.work(&[
+        "remember",
+        "steady rule v2",
+        "--key",
+        "sync-rule",
+        "--revise",
+    ]);
+    let (push_receipt_before, push_before) = ordinary_sync_git_root_starts(
+        &local,
+        &root.join("sync-push-before.trace.json"),
+        &sync_args,
+    );
+    assert_eq!(push_receipt_before["pushed"], true);
+    let pushed_tip_before = sync_head(&local);
+    assert_ne!(pushed_tip_before, warmup_tip);
+
+    let (ff_receipt_before, ff_before) =
+        ordinary_sync_git_root_starts(&peer, &root.join("sync-ff-before.trace.json"), &sync_args);
+    assert_eq!(ff_receipt_before["pushed"], false);
+    assert_eq!(sync_head(&peer), pushed_tip_before);
+    assert_eq!(
+        peer.title(sync_task_id(&peer, "Tracked push before")),
+        "Tracked push before"
+    );
+    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v2");
+
+    // Grow both code checkouts with 120 unignored tracked/untracked files across 3 commits.
+    grow_unrelated(&local, 3, 40);
+    grow_unrelated(&peer, 3, 40);
+
+    // Repeat identical ordinary sync paths and assert zero growth plus tight ceilings.
+    let (noop_receipt_after, noop_after) =
+        ordinary_sync_git_root_starts(&peer, &root.join("sync-noop-after.trace.json"), &sync_args);
+    assert_eq!(noop_receipt_after["pushed"], false);
+    assert_eq!(sync_head(&peer), pushed_tip_before);
+
+    local.work(&["add", "Tracked push after"]);
+    local.work(&[
+        "remember",
+        "steady rule v3",
+        "--key",
+        "sync-rule",
+        "--revise",
+    ]);
+    let (push_receipt_after, push_after) =
+        ordinary_sync_git_root_starts(&local, &root.join("sync-push-after.trace.json"), &sync_args);
+    assert_eq!(push_receipt_after["pushed"], true);
+    let pushed_tip_after = sync_head(&local);
+    assert_ne!(pushed_tip_after, pushed_tip_before);
+
+    let (ff_receipt_after, ff_after) =
+        ordinary_sync_git_root_starts(&peer, &root.join("sync-ff-after.trace.json"), &sync_args);
+    assert_eq!(ff_receipt_after["pushed"], false);
+    assert_eq!(sync_head(&peer), pushed_tip_after);
+    assert_eq!(
+        peer.title(sync_task_id(&peer, "Tracked push after")),
+        "Tracked push after"
+    );
+    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v3");
+
+    assert_eq!(
+        noop_after.len(),
+        noop_before.len(),
+        "ordinary sync no-op Git starts grew with unrelated repo size: before={noop_before:?} after={noop_after:?}"
+    );
+    assert_eq!(
+        push_after.len(),
+        push_before.len(),
+        "ordinary sync local-edit push Git starts grew with unrelated repo size: before={push_before:?} after={push_after:?}"
+    );
+    assert_eq!(
+        ff_after.len(),
+        ff_before.len(),
+        "ordinary sync fast-forward Git starts grew with unrelated repo size: before={ff_before:?} after={ff_after:?}"
+    );
+
+    let files_refs = !local.checkout().join(".git/reftable").exists();
+    let (max_noop, max_push, max_ff) = if files_refs {
+        (60, 105, 120)
+    } else {
+        (66, 115, 130)
+    };
+    assert!(
+        noop_before.len() <= max_noop,
+        "ordinary sync no-op Git starts regressed: {} > {max_noop}: {noop_before:?}",
+        noop_before.len()
+    );
+    assert!(
+        push_before.len() <= max_push,
+        "ordinary sync local-edit push Git starts regressed: {} > {max_push}: {push_before:?}",
+        push_before.len()
+    );
+    assert!(
+        ff_before.len() <= max_ff,
+        "ordinary sync fast-forward Git starts regressed: {} > {max_ff}: {ff_before:?}",
+        ff_before.len()
+    );
+}

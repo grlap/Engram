@@ -1410,6 +1410,8 @@ fn memory_sync_cli_command_admits_once_on_success_and_refusal_without_unrelated_
         let output = command(store_home, &marker)
             .env("GIT_TRACE2_EVENT", &trace)
             .env_remove("GIT_TRACE2_PARENT_SID")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", owned.path().join(".gitconfig-absent"))
             .args([
                 "task-sync",
                 "--actor-id",
@@ -1552,6 +1554,33 @@ fn memory_sync_cli_command_admits_once_on_success_and_refusal_without_unrelated_
     grow_unrelated(400..600);
     let refused_after = check_refusal("refused-after");
     assert_eq!(refused_after.len(), refused_before.len());
+    // Guard total Git process starts against regressions in addition to
+    // admission-count and growth-invariance checks.
+    let (max_unchanged, max_changed, max_import, max_refused) = if files_refs {
+        (30, 30, 32, 22)
+    } else {
+        (33, 33, 35, 25)
+    };
+    assert!(
+        unchanged_before.len() <= max_unchanged,
+        "unchanged combined export Git starts regressed: {} > {max_unchanged}: {unchanged_before:?}",
+        unchanged_before.len()
+    );
+    assert!(
+        changed_before.len() <= max_changed,
+        "changed combined export Git starts regressed: {} > {max_changed}: {changed_before:?}",
+        changed_before.len()
+    );
+    assert!(
+        import_starts.len() <= max_import,
+        "combined import Git starts regressed: {} > {max_import}: {import_starts:?}",
+        import_starts.len()
+    );
+    assert!(
+        refused_before.len() <= max_refused,
+        "memory refusal export Git starts regressed: {} > {max_refused}: {refused_before:?}",
+        refused_before.len()
+    );
     // Read-only phases reuse the command's single admission without repeating
     // head revalidations, while write/import owners still revalidate before effects.
     assert_eq!(count_head_revalidations(&refused_before), 0);
