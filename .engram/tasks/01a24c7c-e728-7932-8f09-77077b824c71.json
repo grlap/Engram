@@ -1,0 +1,28 @@
+{
+  "id": "01a24c7c-e728-7932-8f09-77077b824c71",
+  "external_ref": null,
+  "title": "Probe ref-lock contention after Open persistence before HeldSyncRefGuard release",
+  "outcome": "Ref-lock contention test directly probes concurrent update-ref refusal after ConflictPhase::Open is saved and before guard release.",
+  "acceptance": [
+    "The ref-lock contention regression test probes concurrent isolated update-ref contention after ConflictPhase::Open is persisted and before HeldSyncRefGuard::release runs (or proves lock retention through Open persistence directly).",
+    "Focused task_sync_sync test passes cleanly on Windows and Unix."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
