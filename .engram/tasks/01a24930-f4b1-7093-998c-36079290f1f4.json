@@ -16,12 +16,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Reconciled the closing sentence (line 33) of .agents/skills/coder-test-execution/SKILL.md so it refers each repository's own instructions and launcher documentation for applicable gates and repository-specific commands without contradicting the Report Clippy findings early Cargo commands, preserving lines 1-32 and all authority rules unchanged (authority_text: none). Landed on origin/master as ca7b095e319e1df5c650d5aa937246aefb57e1ba (clean §6a carry of reviewed 7d119974, committed link gate test-f0b3ece6 PASS, release PASS, installed build 71f80896, landed host-verified doc link check test-1785b820 / 05dee9f6 PASS, independent acceptance evaluation 2/2 PASS).",
+    "completed_at": "2026-12-06T11:39:20.597703700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
