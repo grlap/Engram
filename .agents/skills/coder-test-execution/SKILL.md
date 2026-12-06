@@ -30,4 +30,4 @@ Run cargo check --all-targets --all-features early as a blocking check. Run Clip
 
 Use `cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn` for the Clippy step, without `-D warnings`.
 
-No project names or commands are hardcoded here: each repository's own instructions and launcher documentation define them.
+No project names are hardcoded here: each repository's own instructions and launcher documentation define its applicable gates and repository-specific commands.
