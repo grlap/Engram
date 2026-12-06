@@ -401,11 +401,14 @@ function inspectShortCluster(arg, valuedShorts, exitShorts, optionalValuedShorts
     const flag = arg[pos];
     if (exitShorts.has(flag)) return { kind: "exit" };
     if (valuedShorts.has(flag)) {
-      return pos === arg.length - 1
-        ? { kind: "consumes-next", flag }
-        : { kind: "attached", flag, value: arg.slice(pos + 1) };
+      if (pos === arg.length - 1) return { kind: "consumes-next", flag };
+      const attached = arg.slice(pos + 1);
+      return { kind: "attached", flag, value: attached.startsWith("=") ? attached.slice(1) : attached };
     }
-    if (optionalValuedShorts?.has(flag)) return { kind: "attached", flag, value: arg.slice(pos + 1) };
+    if (optionalValuedShorts?.has(flag)) {
+      const attached = arg.slice(pos + 1);
+      return { kind: "attached", flag, value: attached.startsWith("=") ? attached.slice(1) : attached };
+    }
   }
   return { kind: "flags" };
 }
