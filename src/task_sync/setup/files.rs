@@ -214,32 +214,6 @@ impl Directory {
         Ok(file)
     }
 
-    /// Open (or create) an ordinary non-reparse file strictly in append mode
-    /// (`O_APPEND` / `FILE_APPEND_DATA`) without truncating or following
-    /// symlinks, so appending a line preserves any concurrent external writes.
-    pub fn open_for_append(&self, name: &Path) -> Result<std::fs::File> {
-        one_name(name)?;
-        let mut options = OpenOptions::new();
-        options.append(true).create(true).follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        {
-            use cap_fs_ext::OpenOptionsSyncExt;
-            options.nonblock(true);
-        }
-        let file = self.dir().open_with(name, &options)?.into_std();
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "append target must be an ordinary file");
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            ensure!(
-                meta.file_attributes() & 0x400 == 0,
-                "append target is a reparse point"
-            );
-        }
-        Ok(file)
-    }
-
     pub fn read(&self, name: &Path) -> Result<Option<Vec<u8>>> {
         self.read_bounded(name, MAX_PRIVATE_BYTES)
     }

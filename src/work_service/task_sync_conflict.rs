@@ -12,8 +12,9 @@ use crate::{
             CONFLICT_OPEN_EXPANSION_FACTOR, ConfinedDir, IgnorePolicySource, IsolatedMergeEnv,
             RefTxOp, admit_tree_structure_and_bounds_in, atomic_sync_ref_tx_sync,
             build_tree_from_admitted_paths, cas_update_ref, check_added_paths_not_ignored_in,
-            check_commit_in, commit_exists_in, commit_tree_in, delete_ref_in, is_ancestor_in,
-            pin_ref_sync, resolve_ref_oid, resolve_ref_oid_sync,
+            check_commit_in, check_ref_at, commit_exists_in, commit_tree_in, delete_ref_in,
+            ensure_direct_ref_in, is_ancestor_in, pin_ref_sync, resolve_ref_oid,
+            resolve_ref_oid_sync,
         },
         directory,
         evidence::limits as evidence_limits,
@@ -218,6 +219,14 @@ thread_local! {
     pub(crate) static AFTER_CONFLICT_IMPORT_BEFORE_CLEANUP:
         std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
 
+    /// Fires in `export_sync_ref` after `plan_sync_ref_export` and
+    /// `check_added_paths_not_ignored_in` admit the exact folder paths and
+    /// immediately before `build_tree_from_admitted_paths` stages and commits
+    /// the private tree, allowing tests to simulate concurrent edits under the
+    /// same HEAD during ref-only staging/commit.
+    pub(crate) static BEFORE_EXPORT_STAGE: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
     /// Fires in `export_sync_ref` right before `publish_and_confirm_sync_ref_export_parts`
     /// enters SQLite's `BEGIN IMMEDIATE` transaction, allowing tests to simulate
     /// a concurrent SQLite `FolderHead` advance before CAS.
@@ -236,16 +245,40 @@ thread_local! {
     pub(crate) static BEFORE_REF_IMPORT_SQLITE_LOCK: std::cell::Cell<Option<ConflictTestHook>> =
         const { std::cell::Cell::new(None) };
 
+    /// Fires at the entry of `open_isolated_conflict` after merge preparation
+    /// queries (`merge-tree` and tree bounds admission) and immediately before
+    /// revalidating the live sync ref, pinning, seeding the scratch index, or
+    /// creating a conflict checkout.
+    pub(crate) static BEFORE_CONFLICT_OPEN: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
     /// Fires in `open_isolated_conflict` after the isolated scratch merge and
     /// worktree scan finish and immediately before the final effective-ignore
     /// check, `Opening` persistence, and `.engram-conflicts/<id>/` creation.
     pub(crate) static BEFORE_CONFLICT_MATERIALIZE: std::cell::Cell<Option<ConflictTestHook>> =
         const { std::cell::Cell::new(None) };
 
-    /// Fires in `ensure_conflicts_excluded` after reading `info/exclude` and
-    /// immediately before appending `/.engram-conflicts/`, allowing tests to
-    /// simulate a concurrent external editor saving an unrelated ignore rule.
-    pub(crate) static BEFORE_INFO_EXCLUDE_APPEND: std::cell::Cell<Option<ConflictTestHook>> =
+    /// Fires in `open_isolated_conflict` right before acquiring the Git-side
+    /// expected-ref lock (`HeldSyncRefGuard`) at the durable write boundary
+    /// (`.engram-conflicts/` creation and `Opening` state persistence).
+    pub(crate) static BEFORE_CONFLICT_PERSIST: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `open_isolated_conflict` immediately after `HeldSyncRefGuard`
+    /// has locked and verified `sync_ref` at `local_parent`, allowing tests to
+    /// prove Git rejects a concurrent `update-ref` and that post-guard ignore
+    /// policy edits are still caught during the durable conflict-opening
+    /// transition.
+    pub(crate) static AFTER_CONFLICT_REF_GUARD_ACQUIRED: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Optional pending gate awaited on the production child-wait path of
+    /// `HeldSyncRefGuard::graceful_abort_or_kill` (after closing stdin/stdout
+    /// and borrowing `self.child`) so tests can deterministically assert
+    /// `Poll::Pending`, cancel the wait mid-flight, and verify `guard` still
+    /// owns `self.child` for `Drop` cleanup.
+    pub(crate) static PAUSE_REF_GUARD_CLEANUP:
+        std::cell::Cell<Option<tokio::sync::oneshot::Receiver<()>>> =
         const { std::cell::Cell::new(None) };
 
     /// Fires in `adopt_legacy_descendant_commit` and
@@ -939,66 +972,597 @@ pub(super) fn remove_legacy_journal_marker(
     }
 }
 
-/// Ensure `/.engram-conflicts/` is listed in `<common_git_dir>/info/exclude`
-/// strictly through confined no-follow directory handles under a shared lock
-/// using append mode (`O_APPEND` / `FILE_APPEND_DATA`) so concurrent external
-/// editors saving unrelated ignore rules are never clobbered.
-pub(super) fn ensure_conflicts_excluded(common_git_dir: &Path) -> Result<()> {
-    let (common_dir, admin_dir) = sync_admin_handles(common_git_dir)?;
-    let lock_file = admin_dir.open_lock_file(Path::new("info-exclude.lock"))?;
-    let _held = HeldLock::try_acquire(lock_file).map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => crate::task_sync::TaskSyncRefusal::FolderBusy
-            .invalid("another Engram operation is updating Git info/exclude; retry shortly")
-            .into(),
-        std::fs::TryLockError::Error(io) => {
-            anyhow::Error::from(io).context("locking Git info/exclude update")
-        }
-    })?;
+/// Holds a live, platform-confined Git ref lock on `sync_ref` verified at exact
+/// `expected_oid` via `git update-ref --stdin -z` (`start` / `verify` /
+/// `prepare`), configured with `core.filesRefLockTimeout=0`,
+/// `core.packedRefsTimeout=0`, and `reftable.lockTimeout=0` so this guard's
+/// own lock acquisition fails immediately on both files and reftable backends
+/// instead of hanging. Prevents any external `git update-ref` from advancing
+/// `sync_ref` across the durable conflict-opening transition. Note: on
+/// reftable repositories Git locks the repository ref stack for this short
+/// window (covering ignore probes, root setup, `Opening` state persistence,
+/// and `<conflict_id>/` creation), delaying or refusing concurrent user ref
+/// writes according to the writer's own lock-timeout settings until the guard
+/// releases; Engram performs no ref writes inside the window.
+///
+/// Call `release().await` to verify lock-holder liveness and abort cleanly. If
+/// the guard is dropped on future cancellation or panic without `release()`,
+/// `Drop` closes stdin first (sending EOF so Git aborts the prepared
+/// transaction and unlinks its lock cleanly) and gives Git a short bounded
+/// window (`GRACEFUL_EOF_TIMEOUT`, chosen short because synchronous `Drop`
+/// runs on the dropping thread) before escalating to forced termination.
+pub(super) struct HeldSyncRefGuard {
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    child: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
+    files_lock_hint: String,
+    reftable_lock_hint: String,
+}
 
-    let info_dir = ensure_confined_child(&common_dir, "info")?;
-    let entry = format!("/{CONFLICTS_DIR_NAME}/");
-    let existing = match info_dir.read_bounded_up_to(Path::new("exclude"), MAX_ADMIN_STATE_BYTES)? {
-        Some(bytes) => String::from_utf8(bytes).context("Git info/exclude is not valid UTF-8")?,
-        None => String::new(),
-    };
-    if existing.lines().any(|line| line == entry) {
-        return Ok(());
+impl HeldSyncRefGuard {
+    const GRACEFUL_EOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    const FORCED_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub(super) async fn acquire(
+        code_checkout: &Path,
+        common_git_dir: &Path,
+        sync_ref: &str,
+        expected_oid: &str,
+    ) -> Result<Self> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        const MAX_HANDSHAKE_LINES: usize = 16;
+
+        ensure!(
+            !sync_ref.contains('\0')
+                && !sync_ref.contains('\n')
+                && !expected_oid.contains('\0')
+                && !expected_oid.contains('\n'),
+            "invalid ref name or OID for Git ref lock guard"
+        );
+        let mut files_lock_os = sync_ref
+            .split('/')
+            .fold(common_git_dir.to_path_buf(), |path, segment| {
+                path.join(segment)
+            })
+            .into_os_string();
+        files_lock_os.push(".lock");
+        let files_lock_hint = PathBuf::from(files_lock_os).display().to_string();
+        let reftable_lock_hint = common_git_dir
+            .join("reftable")
+            .join("tables.list.lock")
+            .display()
+            .to_string();
+        let started = std::time::Instant::now();
+        let mut command = git::command(
+            code_checkout,
+            &[
+                "-c",
+                "core.filesRefLockTimeout=0",
+                "-c",
+                "core.packedRefsTimeout=0",
+                "-c",
+                "reftable.lockTimeout=0",
+                "update-ref",
+                "--no-deref",
+                "--stdin",
+                "-z",
+            ],
+        );
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = crate::task_sync::exchange::confined_command(command);
+            command
+                .command_mut()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            use process_wrap::tokio::{CommandWrap, ProcessGroup};
+            let mut command = CommandWrap::from(tokio::process::Command::from(command));
+            command.wrap(ProcessGroup::leader());
+            command
+        };
+        let _warning = crate::operation_time::Warning::start("task-sync Git ref guard");
+        let child = command
+            .spawn()
+            .context("spawning Git expected-ref lock transaction")?;
+        let mut guard = Self {
+            stdin: None,
+            stdout: None,
+            child: Some(child),
+            files_lock_hint,
+            reftable_lock_hint,
+        };
+        let mut stdin = guard
+            .child
+            .as_mut()
+            .expect("guard owns child")
+            .stdin()
+            .take()
+            .context("capturing Git ref-lock transaction stdin")?;
+        let stdout = guard
+            .child
+            .as_mut()
+            .expect("guard owns child")
+            .stdout()
+            .take()
+            .context("capturing Git ref-lock transaction stdout")?;
+
+        let payload = format!("start\0verify {sync_ref}\0{expected_oid}\0prepare\0");
+        let mut reader = BufReader::new(stdout);
+        let handshake = async {
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.flush().await?;
+            let mut line = String::new();
+            for _ in 0..MAX_HANDSHAKE_LINES {
+                line.clear();
+                let n = reader.read_line(&mut line).await?;
+                if n == 0 {
+                    return Ok::<bool, anyhow::Error>(false);
+                }
+                if line.trim_end_matches(['\r', '\n']) == "prepare: ok" {
+                    return Ok(true);
+                }
+            }
+            bail!("Git expected-ref lock transaction produced unexpected handshake output");
+        };
+
+        let remaining = crate::operation_time::MINIMUM.saturating_sub(started.elapsed());
+        let prepared = match tokio::time::timeout(remaining, handshake).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => {
+                drop(stdin);
+                drop(reader);
+                let clean = guard.graceful_abort_or_kill(started).await;
+                let recovery = guard.recovery_suffix(clean);
+                return Err(error).with_context(|| {
+                    format!(
+                        "sync branch moved or is locked by another Git operation before persisting conflict checkout{recovery}"
+                    )
+                });
+            }
+            Err(_) => {
+                drop(stdin);
+                drop(reader);
+                let clean = guard.graceful_abort_or_kill(started).await;
+                let recovery = guard.recovery_suffix(clean);
+                bail!(
+                    "Git expected-ref lock transaction exceeded 60 seconds; inspect the data branch before retrying{recovery}"
+                );
+            }
+        };
+
+        if !prepared {
+            drop(stdin);
+            drop(reader);
+            let status = guard.wait_and_disarm(started).await?;
+            let recovery = guard.recovery_suffix(Self::exited_normally_with_code(status));
+            bail!(
+                "sync branch moved or is locked by another Git operation before persisting conflict checkout (Git ref-lock verify exited with {status}){recovery}"
+            );
+        }
+
+        guard.stdin = Some(stdin);
+        guard.stdout = Some(reader);
+        // Verify directness while holding the `--no-deref` ref lock on
+        // `sync_ref` so a concurrent replacement of `sync_ref` with a symref
+        // pointing to a branch at `expected_oid` is refused before conflict
+        // root creation or `Opening` persistence without locking the referent.
+        if let Err(direct_err) = ensure_direct_ref_in(code_checkout, sync_ref).await {
+            if let Err(release_err) = guard.release().await {
+                return Err(direct_err.context(format!(
+                    "sync reference directness check failed and Git expected-ref lock cleanup also reported: {release_err:#}"
+                )));
+            }
+            return Err(direct_err);
+        }
+        Ok(guard)
     }
-    #[cfg(test)]
-    if let Some(hook) = BEFORE_INFO_EXCLUDE_APPEND.with(std::cell::Cell::take) {
-        hook()?;
+
+    fn exited_normally_with_code(status: std::process::ExitStatus) -> bool {
+        // On Unix, any `Some(_)` code indicates a normal exit/die (where Git's
+        // exit handler removes its lockfiles) rather than a signal kill (`None`).
+        // On Windows, external `TerminateProcess` callers can supply small codes
+        // like `1`, so treat only `0` (clean abort) and `128` (Git `die()`) as
+        // confirmed normal cleanup and surface lock-recovery paths otherwise.
+        #[cfg(unix)]
+        {
+            status.code().is_some()
+        }
+        #[cfg(windows)]
+        {
+            matches!(status.code(), Some(0 | 128))
+        }
     }
-    // Lead with `\n` unconditionally so even if an external editor concurrently
-    // wrote a rule without a trailing newline between our read and append,
-    // `/.engram-conflicts/` always lands on its own line (blank lines are
-    // ignored by Git).
-    let append_bytes = format!("\n{entry}\n");
-    let mut file = info_dir.open_for_append(Path::new("exclude"))?;
-    file.write_all(append_bytes.as_bytes())?;
-    crate::durability::sync_file(&file)?;
-    sync_private_dir(&info_dir)?;
-    sync_private_dir(&common_dir)?;
-    Ok(())
+
+    pub(super) fn is_active(&self) -> bool {
+        self.child.is_some()
+    }
+
+    fn recovery_suffix(&self, clean_exit: bool) -> String {
+        if clean_exit {
+            String::new()
+        } else {
+            format!(
+                "; lock cleanup could not be confirmed—after verifying no Git process is running, check for and remove any stale lock file at {} (files backend) or {} (reftable backend)",
+                crate::terminal_error_command(&self.files_lock_hint),
+                crate::terminal_error_command(&self.reftable_lock_hint),
+            )
+        }
+    }
+
+    fn assert_alive(&mut self) -> Result<()> {
+        let child = self
+            .child
+            .as_mut()
+            .context("Git expected-ref lock guard is no longer active")?;
+        if let Some(status) = child.inner_mut().try_wait()? {
+            self.stdin = None;
+            self.stdout = None;
+            self.child = None;
+            let recovery = self.recovery_suffix(Self::exited_normally_with_code(status));
+            bail!(
+                "Git expected-ref lock transaction exited prematurely before persisting conflict checkout ({status}){recovery}"
+            );
+        }
+        Ok(())
+    }
+
+    async fn release(mut self) -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        const MAX_ABORT_LINES: usize = 8;
+
+        self.assert_alive()?;
+        let started = std::time::Instant::now();
+        let mut stdin = self
+            .stdin
+            .take()
+            .context("Git expected-ref lock guard missing stdin")?;
+        let mut reader = self
+            .stdout
+            .take()
+            .context("Git expected-ref lock guard missing stdout")?;
+        let abort_step = async {
+            stdin.write_all(b"abort\0").await?;
+            stdin.flush().await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+            let mut line = String::new();
+            for _ in 0..MAX_ABORT_LINES {
+                line.clear();
+                let n = reader.read_line(&mut line).await?;
+                if n == 0 {
+                    bail!("Git expected-ref lock transaction closed before acknowledging abort");
+                }
+                if line.trim_end_matches(['\r', '\n']) == "abort: ok" {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+            bail!("Git expected-ref lock transaction produced unexpected abort output");
+        };
+        let remaining = crate::operation_time::MINIMUM.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining, abort_step).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                drop(reader);
+                let clean = self.graceful_abort_or_kill(started).await;
+                let recovery = self.recovery_suffix(clean);
+                return Err(error)
+                    .with_context(|| format!("aborting Git expected-ref lock{recovery}"));
+            }
+            Err(_) => {
+                drop(reader);
+                let clean = self.graceful_abort_or_kill(started).await;
+                let recovery = self.recovery_suffix(clean);
+                bail!("Git expected-ref lock abort exceeded 60 seconds{recovery}");
+            }
+        }
+        drop(reader);
+        let status = self.wait_and_disarm(started).await?;
+        ensure!(
+            status.success(),
+            "Git expected-ref lock transaction abort exited with {status}"
+        );
+        Ok(())
+    }
+
+    async fn wait_and_disarm(
+        &mut self,
+        started: std::time::Instant,
+    ) -> Result<std::process::ExitStatus> {
+        let Some(child) = self.child.as_mut() else {
+            bail!("Git expected-ref lock child already reaped");
+        };
+        let remaining = crate::operation_time::MINIMUM.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining, child.inner_mut().wait()).await {
+            Ok(Ok(status)) => {
+                self.child = None;
+                Ok(status)
+            }
+            Ok(Err(error)) => {
+                let clean = self.graceful_abort_or_kill(started).await;
+                let recovery = self.recovery_suffix(clean);
+                Err(anyhow::Error::from(error)
+                    .context(format!("waiting for Git expected-ref lock exit{recovery}")))
+            }
+            Err(_) => {
+                let clean = self.graceful_abort_or_kill(started).await;
+                let recovery = self.recovery_suffix(clean);
+                bail!("Git expected-ref lock transaction wait exceeded 60 seconds{recovery}");
+            }
+        }
+    }
+
+    /// Close stdin/stdout first and wait for Git to exit on EOF (aborting the
+    /// prepared transaction and unlinking its lock cleanly) before escalating
+    /// to forced termination. Keeps `self.child` owned by `self` across every
+    /// `.await` so cancellation during this helper still runs
+    /// `HeldSyncRefGuard::drop`. Returns `true` only when Git exited normally
+    /// with an ordinary exit code (0..=255, where Git's own exit/die path
+    /// removes its lockfiles); returns `false` on abnormal termination or
+    /// forced kill so callers surface backend lock-recovery guidance.
+    pub(super) async fn graceful_abort_or_kill(&mut self, started: std::time::Instant) -> bool {
+        self.stdin = None;
+        self.stdout = None;
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        let remaining = crate::operation_time::MINIMUM
+            .saturating_sub(started.elapsed())
+            .max(Self::GRACEFUL_EOF_TIMEOUT);
+        #[cfg(test)]
+        let wait_fut = async {
+            if let Some(gate) = PAUSE_REF_GUARD_CLEANUP.with(std::cell::Cell::take) {
+                let _ = gate.await;
+            }
+            child.inner_mut().wait().await
+        };
+        #[cfg(not(test))]
+        let wait_fut = child.inner_mut().wait();
+        if let Ok(Ok(status)) = tokio::time::timeout(remaining, wait_fut).await {
+            self.child = None;
+            return Self::exited_normally_with_code(status);
+        }
+        let _ = child.start_kill();
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Self::FORCED_REAP_TIMEOUT, child.inner_mut().wait()).await
+        {
+            self.child = None;
+        }
+        false
+    }
+}
+
+impl Drop for HeldSyncRefGuard {
+    fn drop(&mut self) {
+        // Close stdin/stdout first so Git receives EOF and aborts its prepared
+        // transaction, unlinking its lock cleanly (typically ~2-5ms) before
+        // any forced kill can strand the lock file. Because synchronous `Drop`
+        // runs on the dropping thread, use a short bounded `GRACEFUL_EOF_TIMEOUT`
+        // here (async cleanup paths use the full `operation_time::MINIMUM` budget).
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() {
+            let deadline = std::time::Instant::now() + Self::GRACEFUL_EOF_TIMEOUT;
+            let mut exited = false;
+            loop {
+                match child.inner_mut().try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+            if !exited {
+                let _ = child.start_kill();
+                let kill_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < kill_deadline {
+                    if matches!(child.inner_mut().try_wait(), Ok(Some(_)) | Err(_)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+    }
+}
+
+struct ScopedExcludeProbe<'a> {
+    parent: &'a ConfinedDir,
+    name: String,
+    path: PathBuf,
+    expected: Vec<u8>,
+    dev: u64,
+    ino: u64,
+    verified_owned: bool,
+    file: Option<cap_std::fs::File>,
+}
+
+impl<'a> ScopedExcludeProbe<'a> {
+    fn create(parent: &'a ConfinedDir) -> Result<Self> {
+        use cap_fs_ext::MetadataExt;
+        parent.verify_identity()?;
+        let name = format!("exclude-probe-{}.tmp", uuid::Uuid::new_v4());
+        let path = git::plain_path(&parent.path.join(&name))
+            .context("confined conflict exclude probe path is unsupported by Git")?;
+        let expected = format!("/{CONFLICTS_DIR_NAME}/\n").into_bytes();
+        let std_file = parent.handle.open_file(Path::new(&name), true, true)?;
+        let cap_file = cap_std::fs::File::from_std(std_file);
+        // Capture `(dev, ino)` BEFORE writing so any write error goes through
+        // `Drop`'s ownership-verified cleanup, and if `metadata()` itself fails
+        // we retain the scratch entry for the next sync sweep rather than
+        // unlinking by name without file identity.
+        let meta = cap_file.metadata()?;
+        let mut probe = Self {
+            parent,
+            name,
+            path,
+            expected: expected.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            verified_owned: true,
+            file: Some(cap_file),
+        };
+        probe
+            .file
+            .as_mut()
+            .expect("probe owns open file")
+            .write_all(&expected)?;
+        probe.verify_unchanged()?;
+        Ok(probe)
+    }
+
+    fn verify_unchanged(&mut self) -> Result<()> {
+        use cap_fs_ext::MetadataExt;
+        use std::io::Read;
+        if let Err(error) = self.parent.verify_identity() {
+            self.verified_owned = false;
+            return Err(error);
+        }
+        let observed = match self
+            .parent
+            .handle
+            .open_file(Path::new(&self.name), false, false)
+        {
+            Ok(file) => cap_std::fs::File::from_std(file),
+            Err(error) => {
+                self.verified_owned = false;
+                return Err(error);
+            }
+        };
+        let meta = match observed.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.verified_owned = false;
+                return Err(error.into());
+            }
+        };
+        if meta.dev() != self.dev || meta.ino() != self.ino {
+            self.verified_owned = false;
+            bail!(
+                "confined conflict exclude probe {} changed file identity during Git check-ignore",
+                self.path.display()
+            );
+        }
+        let mut observed_bytes = Vec::with_capacity(self.expected.len() + 1);
+        observed
+            .take((self.expected.len() + 1) as u64)
+            .read_to_end(&mut observed_bytes)?;
+        ensure!(
+            observed_bytes == self.expected,
+            "confined conflict exclude probe {} changed contents during Git check-ignore",
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ScopedExcludeProbe<'_> {
+    fn drop(&mut self) {
+        use cap_fs_ext::MetadataExt;
+        if !self.verified_owned || self.parent.verify_identity().is_err() {
+            self.file = None;
+            return;
+        }
+        let still_ours = self
+            .parent
+            .handle
+            .open_file(Path::new(&self.name), false, false)
+            .ok()
+            .map(cap_std::fs::File::from_std)
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino);
+        // On Windows the retained handle must close before `remove_file`; on
+        // Unix keeping it open until after unlink preserves the inode against
+        // recycling across the identity check.
+        #[cfg(windows)]
+        {
+            self.file = None;
+        }
+        if still_ours {
+            let _ = self.parent.handle.dir().remove_file(Path::new(&self.name));
+        }
+        self.file = None;
+    }
+}
+
+fn check_ignore_command(
+    code_checkout: &Path,
+    probe_excludes_file: Option<&Path>,
+    args: &[&str],
+) -> std::process::Command {
+    let mut cmd = git::command(code_checkout, &[]);
+    if let Some(probe_path) = probe_excludes_file {
+        let mut opt = std::ffi::OsString::from("core.excludesFile=");
+        opt.push(probe_path.as_os_str());
+        cmd.arg("-c").arg(opt);
+    }
+    cmd.args(args);
+    cmd
+}
+
+/// Probe effective Git ignore policy for `.engram-conflicts/` WITHOUT mutating
+/// `.git/info/exclude`, by supplying `/.engram-conflicts/` through a temporary
+/// confined `core.excludesFile` (lowest Git precedence, overridden by
+/// `.git/info/exclude` and `.gitignore`). The probe's confined file identity
+/// and exact bytes are verified both before and after Git runs.
+async fn verify_conflicts_effectively_ignored_before_exclude(
+    code_checkout: &Path,
+    staging_dir: &ConfinedDir,
+    conflict_id: &str,
+) -> Result<()> {
+    let mut probe = ScopedExcludeProbe::create(staging_dir)?;
+    verify_conflicts_effectively_ignored_with_probe(code_checkout, conflict_id, Some(&mut probe))
+        .await
 }
 
 /// Verify that Git in `code_checkout` effectively ignores both
-/// `.engram-conflicts/` and editable files inside it (so a higher-precedence
-/// `.gitignore` negation or a later negation in `.git/info/exclude` cannot
-/// expose task or memory conflict text to `git add -A`).
+/// `.engram-conflicts/` and editable files inside it under the live ignore
+/// configuration (`.engram-conflicts/.gitignore`, root `.gitignore`,
+/// `.git/info/exclude`, and global Git excludes).
 async fn verify_conflicts_effectively_ignored(
     code_checkout: &Path,
     conflict_id: &str,
 ) -> Result<()> {
+    verify_conflicts_effectively_ignored_with_probe(code_checkout, conflict_id, None).await
+}
+
+async fn verify_conflicts_effectively_ignored_with_probe(
+    code_checkout: &Path,
+    conflict_id: &str,
+    mut probe: Option<&mut ScopedExcludeProbe<'_>>,
+) -> Result<()> {
     let dir_probe = format!("{CONFLICTS_DIR_NAME}/");
     let file_probe = format!("{CONFLICTS_DIR_NAME}/{conflict_id}/.engram/tasks/probe.json");
     let output = ordinary::run(
-        git::command(
+        check_ignore_command(
             code_checkout,
+            probe.as_deref().map(|p| p.path.as_path()),
             &["check-ignore", "--no-index", "--", &dir_probe, &file_probe],
         ),
         "verify isolated conflict directory ignore policy",
     )
     .await?;
+    if let Some(p) = probe.as_deref_mut() {
+        p.verify_unchanged()?;
+    }
     ensure!(
         output.status.success() || output.status.code() == Some(1),
         "Git could not verify ignore policy for {dir_probe} ({})",
@@ -1016,8 +1580,9 @@ async fn verify_conflicts_effectively_ignored(
         return Ok(());
     }
     let verbose = ordinary::run(
-        git::command(
+        check_ignore_command(
             code_checkout,
+            probe.as_deref().map(|p| p.path.as_path()),
             &[
                 "check-ignore",
                 "-v",
@@ -1031,6 +1596,9 @@ async fn verify_conflicts_effectively_ignored(
         "inspect overriding ignore policy for isolated conflict directory",
     )
     .await?;
+    if let Some(p) = probe {
+        p.verify_unchanged()?;
+    }
     let mut overriding_rule = None;
     if verbose.status.success() || verbose.status.code() == Some(1) {
         for line in std::str::from_utf8(&verbose.stdout)
@@ -1058,6 +1626,38 @@ async fn verify_conflicts_effectively_ignored(
         "isolated conflict directory {dir_probe} is not effectively ignored in {}; a negation rule in `.gitignore`, `.git/info/exclude`, or global Git excludes overrides `/{dir_probe}` and would expose conflict files to `git add -A`. Remove the overriding negation rule before retrying sync",
         crate::terminal_error_command(&code_checkout.display().to_string()),
     )
+}
+
+fn validate_conflicts_gitignore_bytes(code_checkout: &Path, bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes).with_context(|| {
+        format!(
+            "{CONFLICTS_DIR_NAME}/.gitignore in {} is not valid UTF-8",
+            crate::terminal_error_command(&code_checkout.display().to_string())
+        )
+    })?;
+    // Require an independently protective catch-all `*` rule with no later
+    // negation (`!...`) so `.engram-conflicts/` remains self-ignoring even if
+    // higher-level `.gitignore` or `info/exclude` is edited concurrently after
+    // preflight. `str::lines()` strips at most one `\r` before `\n` (matching
+    // Git's single-CR-before-LF handling so malformed `*\r\r\n` does not match
+    // `*`, and conservatively rejecting an unterminated bare `*\r` at EOF).
+    let mut protected = false;
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "*" {
+            protected = true;
+        } else if line.starts_with('!') {
+            protected = false;
+        }
+    }
+    ensure!(
+        protected,
+        "existing {CONFLICTS_DIR_NAME}/.gitignore in {} does not independently ignore all conflict files (expected a catch-all `*` rule with no later negation); update or remove it before retrying sync",
+        crate::terminal_error_command(&code_checkout.display().to_string())
+    );
+    Ok(())
 }
 
 /// Open the verified non-symlink/non-junction `.engram-conflicts` directory
@@ -1090,35 +1690,7 @@ fn ensure_confined_conflicts_root(
             write_file_atomic_confined(&dir, &[&code_dir], ".gitignore", b"*\n")?;
         }
         Some(bytes) => {
-            let text = std::str::from_utf8(&bytes).with_context(|| {
-                format!(
-                    "{CONFLICTS_DIR_NAME}/.gitignore in {} is not valid UTF-8",
-                    crate::terminal_error_command(&code_checkout.display().to_string())
-                )
-            })?;
-            // Require an independently protective catch-all `*` rule with no
-            // later negation (`!...`) so `.engram-conflicts/` remains
-            // self-ignoring even if higher-level `.gitignore` or `info/exclude`
-            // is edited concurrently after preflight. `str::lines()` strips at
-            // most one `\r` before `\n` (matching Git's single-CR-before-LF
-            // handling so malformed `*\r\r\n` does not match `*`, and
-            // conservatively rejecting an unterminated bare `*\r` at EOF).
-            let mut protected = false;
-            for line in text.lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if line == "*" {
-                    protected = true;
-                } else if line.starts_with('!') {
-                    protected = false;
-                }
-            }
-            ensure!(
-                protected,
-                "existing {CONFLICTS_DIR_NAME}/.gitignore in {} does not independently ignore all conflict files (expected a catch-all `*` rule with no later negation); update or remove it before retrying sync",
-                crate::terminal_error_command(&code_checkout.display().to_string())
-            );
+            validate_conflicts_gitignore_bytes(code_checkout, &bytes)?;
         }
     }
     Ok((code_dir, dir))
@@ -1666,12 +2238,26 @@ pub(super) async fn open_isolated_conflict(
     expect_textual_conflict: bool,
     shallow_bytes: Option<&[u8]>,
 ) -> Result<OpenedConflict> {
+    // Revalidate the live sync ref after preparation queries and before
+    // pinning, seeding the scratch index, or creating any conflict checkout.
+    // Conflict opening never mutates user-owned `.git/info/exclude`; ignore
+    // safety is checked via a temporary confined `core.excludesFile` probe and
+    // enforced on disk by `.engram-conflicts/.gitignore` (`*`).
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_CONFLICT_OPEN.with(std::cell::Cell::take) {
+        hook()?;
+    }
+    check_ref_at(code_checkout, sync_ref, local_parent)
+        .context("sync branch moved before opening conflict checkout")?;
     let conflict_id = uuid::Uuid::now_v7().to_string();
-    ensure_conflicts_excluded(common_git_dir)?;
-    verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
     let conflict_worktree = code_checkout.join(CONFLICTS_DIR_NAME).join(&conflict_id);
     let pin_ref = conflict_incoming_pin_ref(project, branch, &conflict_id);
     let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
+    // Fail fast on an existing negation rule in `.gitignore` or
+    // `.git/info/exclude` without mutating `info/exclude`, creating a pin, or
+    // running the scratch merge.
+    verify_conflicts_effectively_ignored_before_exclude(code_checkout, &staging_dir, &conflict_id)
+        .await?;
     let mut merge_env = IsolatedMergeEnv::new(
         &staging_dir,
         common_git_dir,
@@ -1762,29 +2348,21 @@ pub(super) async fn open_isolated_conflict(
         if let Some(hook) = BEFORE_CONFLICT_MATERIALIZE.with(std::cell::Cell::take) {
             hook()?;
         }
-        // Re-verify effective Git ignore policy immediately before creating
-        // `.engram-conflicts/` and persisting `Opening`, so a concurrent
-        // `.gitignore` or `info/exclude` edit during scratch merge fails before
-        // creating the conflicts directory.
-        verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
-        let (code_dir, conflicts_root) = ensure_confined_conflicts_root(code_checkout)?;
-        // Re-verify once `.engram-conflicts/.gitignore` is in place so any
-        // pre-existing custom `.engram-conflicts/.gitignore` that unignores
-        // conflict files still fails before persisting `Opening` or exposing
-        // `<conflict_id>`. Because `.engram-conflicts/.gitignore` (`*\n`) has
-        // higher Git precedence than root `.gitignore` and `info/exclude`,
-        // concurrent edits to those higher-level ignore files during `Opening`
-        // persistence or file materialization cannot expose plaintext files.
-        verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
+        // Revalidate the live sync ref again immediately after the scratch
+        // merge so a competing ref advance fails cleanly before any ignore
+        // probe, `.engram-conflicts/` creation, or `Opening` persistence.
+        check_ref_at(code_checkout, sync_ref, local_parent)
+            .context("sync branch moved before materializing conflict checkout")?;
 
-        // Persist a durable `Opening` record BEFORE creating the destination
-        // directory so any crash during materialization leaves a recoverable
-        // conflict record that preserves both the directory and the incoming
-        // pin ref across subsequent sync sweeps. Mark `state_may_be_persisted`
-        // BEFORE attempting the atomic write so an error during post-rename
-        // durability flush never deletes a pin referenced by a landed `Opening`
-        // record (if the rename itself failed, the next sync's sweep removes
-        // any unreferenced pin).
+        // Prepare the durable `Opening` record before acquiring
+        // `HeldSyncRefGuard`. Conflict opening never mutates user-owned
+        // `.git/info/exclude`: ignore safety is enforced by read-only
+        // effective-ignore probing before root creation plus the self-ignoring
+        // `.engram-conflicts/.gitignore` (`*\n`) verified under the live Git
+        // ref lock. Mark `state_may_be_persisted` BEFORE attempting the atomic
+        // write so an error during post-rename durability flush never deletes a
+        // pin referenced by a landed `Opening` record (if the rename itself
+        // failed, the next sync's sweep removes any unreferenced pin).
         let conflicted_path_count = conflicted_paths.len();
         let sampled_paths: Vec<String> = conflicted_paths
             .into_iter()
@@ -1809,11 +2387,70 @@ pub(super) async fn open_isolated_conflict(
             planned_merge_oid: None,
             created_at: Utc::now(),
         };
-        state_may_be_persisted = true;
-        save_conflict_state_atomic(common_git_dir, &state)?;
 
-        let dest_handle = conflicts_root.create_child(Path::new(&conflict_id))?;
-        exposed = true;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_CONFLICT_PERSIST.with(std::cell::Cell::take) {
+            hook()?;
+        }
+        // Acquire Git's own expected-ref lock on `sync_ref` BEFORE creating
+        // `.engram-conflicts/` or persisting `Opening`, so a late ref advance
+        // leaves `.engram-conflicts/` untouched and no external `git update-ref`
+        // can race ignore verification or `Opening` persistence.
+        let mut ref_guard =
+            HeldSyncRefGuard::acquire(code_checkout, common_git_dir, sync_ref, local_parent)
+                .await?;
+        let guarded = async {
+            #[cfg(test)]
+            if let Some(hook) = AFTER_CONFLICT_REF_GUARD_ACQUIRED.with(std::cell::Cell::take) {
+                hook()?;
+            }
+            // Re-verify effective ignore policy without modifying
+            // `.git/info/exclude` BEFORE creating `.engram-conflicts/`, catching
+            // any `.gitignore` or `info/exclude` negation added during scratch
+            // merge or after acquiring the ref lock.
+            verify_conflicts_effectively_ignored_before_exclude(
+                code_checkout,
+                &staging_dir,
+                &conflict_id,
+            )
+            .await?;
+            let (code_dir, conflicts_root) = ensure_confined_conflicts_root(code_checkout)?;
+            // Verify live effective ignore policy with
+            // `.engram-conflicts/.gitignore` (`*\n`) in place before persisting
+            // `Opening` or exposing `<conflict_id>/`. Git satisfies the
+            // trailing-slash `.engram-conflicts/` directory probe directly from
+            // `.engram-conflicts/.gitignore` (`*`) even when `.git/info/exclude`
+            // has no entry for `.engram-conflicts/`.
+            verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
+            ref_guard.assert_alive()?;
+            state_may_be_persisted = true;
+            save_conflict_state_atomic(common_git_dir, &state)?;
+            let dest_handle = conflicts_root.create_child(Path::new(&conflict_id))?;
+            exposed = true;
+            Ok::<_, anyhow::Error>((code_dir, conflicts_root, dest_handle))
+        }
+        .await;
+        let (code_dir, conflicts_root, dest_handle) = match guarded {
+            Ok(roots) => {
+                ref_guard.release().await?;
+                roots
+            }
+            Err(error) => {
+                // Gracefully abort the prepared ref transaction before
+                // returning so Git cleanly removes its `.lock` file; if the
+                // guard was already reaped (e.g. by `assert_alive`), avoid a
+                // redundant inactive-guard error. Otherwise attach any release
+                // failure alongside the underlying error.
+                if ref_guard.is_active()
+                    && let Err(release_err) = ref_guard.release().await
+                {
+                    return Err(error.context(format!(
+                        "conflict opening failed and Git expected-ref lock cleanup also reported: {release_err:#}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         if let Some(hook) = AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(std::cell::Cell::take)
         {

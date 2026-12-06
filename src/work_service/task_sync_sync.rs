@@ -2155,6 +2155,12 @@ impl LocalWorkService {
         )
         .await?;
 
+        #[cfg(test)]
+        if let Some(hook) =
+            super::task_sync_conflict::BEFORE_EXPORT_STAGE.with(std::cell::Cell::take)
+        {
+            hook()?;
+        }
         let tree = build_tree_from_admitted_paths(
             repo,
             &admin_dir,
@@ -3303,9 +3309,10 @@ async fn merge_divergent_ref(
         }
     }
 
-    // Genuine conflict: verify merged tree bounds before staging, then
-    // materialize editable conflict files in an isolated directory pinned to
-    // exact `local`, never writing to any shared checkout.
+    // Genuine conflict: verify merged tree bounds before staging, revalidate
+    // the live sync ref after preparation queries, then materialize editable
+    // conflict files in an isolated directory pinned to exact `local`, never
+    // writing to any shared checkout.
     admit_tree_structure_and_bounds_in(code_checkout, &merged_tree, true)?;
     let conflicted_paths = parse_merge_tree_conflicted_paths(&tree_result.stdout);
     let opened = open_isolated_conflict(
@@ -10350,6 +10357,183 @@ mod tests {
         ));
     }
 
+    fn assert_concurrent_info_exclude_negations_refused(
+        exchange: &Exchange,
+        marker: &Path,
+        code: &Path,
+        common_dir: &Path,
+        project_id: &crate::ProjectId,
+        info_exclude: &Path,
+    ) {
+        // Mid-merge `info/exclude` replacement: `info/exclude` starts with
+        // `/.engram-conflicts/`, then a concurrent edit during scratch merge
+        // replaces that positive rule with `!/.engram-conflicts/` while
+        // `sync_ref` stays fixed -> conflict opening never mutates
+        // `info/exclude`, detects the negation via the read-only probe, and
+        // refuses with `info/exclude` untouched, no `.engram-conflicts/`, no
+        // `Opening` state, and no leaked pin ref!
+        std::fs::write(info_exclude, "/.engram-conflicts/\n").unwrap();
+        let info_exclude_for_hook = info_exclude.to_path_buf();
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_MATERIALIZE.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                std::fs::write(&info_exclude_for_hook, "!/.engram-conflicts/\n")?;
+                Ok(())
+            })));
+        });
+        let replace_exclude_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(marker, &sync_options(), |_| {}),
+            )
+            .unwrap_err();
+        let replace_exclude_text = format!("{replace_exclude_err:#}");
+        assert!(
+            replace_exclude_text.contains(".engram-conflicts/")
+                && replace_exclude_text.contains("not effectively ignored"),
+            "expected refusal when info/exclude replaces positive rule with negation mid-merge, got: {replace_exclude_text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(info_exclude).unwrap(),
+            "!/.engram-conflicts/\n",
+            "conflict opening must leave user-owned info/exclude untouched when an explicit negation is present"
+        );
+        assert!(
+            !code.join(CONFLICTS_DIR_NAME).exists(),
+            ".engram-conflicts must not be created when info/exclude replaced positive rule with negation"
+        );
+        assert!(
+            load_conflict_state(code, common_dir, project_id, "engram-data")
+                .unwrap()
+                .is_none()
+        );
+        let pin_refs = git_text(
+            code,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/engram/conflicts/",
+            ],
+        );
+        assert!(
+            pin_refs.is_empty(),
+            "incoming pin ref must be cleaned up when info/exclude negation override fails, found: {pin_refs}"
+        );
+
+        // Post-guard root `.gitignore` negation: `info/exclude` starts empty
+        // (no `/.engram-conflicts/`), the ref guard is acquired, and a
+        // concurrent root `.gitignore` negation arrives AFTER
+        // `HeldSyncRefGuard` is acquired -> MUST refuse under the guard BEFORE
+        // creating `.engram-conflicts/` or persisting `Opening`, leaving
+        // `info/exclude` untouched and cleaning up the pin!
+        std::fs::write(info_exclude, "").unwrap();
+        let gitignore = code.join(".gitignore");
+        let gitignore_post_guard = gitignore.clone();
+        crate::work_service::task_sync_conflict::AFTER_CONFLICT_REF_GUARD_ACQUIRED.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                std::fs::write(&gitignore_post_guard, "!/.engram-conflicts/\n")?;
+                Ok(())
+            })));
+        });
+        let post_guard_gitignore_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(marker, &sync_options(), |_| {}),
+            )
+            .unwrap_err();
+        let post_guard_gitignore_text = format!("{post_guard_gitignore_err:#}");
+        assert!(
+            post_guard_gitignore_text.contains(".engram-conflicts/")
+                && post_guard_gitignore_text.contains("not effectively ignored"),
+            "expected refusal when root .gitignore negation arrives after ref guard acquisition, got: {post_guard_gitignore_text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(info_exclude).unwrap(),
+            "",
+            "conflict opening must leave user-owned info/exclude untouched"
+        );
+        assert!(
+            !code.join(CONFLICTS_DIR_NAME).exists(),
+            ".engram-conflicts must not be created when post-guard .gitignore negation is detected"
+        );
+        assert!(
+            load_conflict_state(code, common_dir, project_id, "engram-data")
+                .unwrap()
+                .is_none()
+        );
+        let pin_refs = git_text(
+            code,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/engram/conflicts/",
+            ],
+        );
+        assert!(
+            pin_refs.is_empty(),
+            "incoming pin ref must be cleaned up when post-guard .gitignore negation fails, found: {pin_refs}"
+        );
+        std::fs::remove_file(&gitignore).unwrap();
+
+        // Post-guard `info/exclude` negation: `info/exclude` starts empty and
+        // an external editor saves `!/.engram-conflicts/` after
+        // `HeldSyncRefGuard` is acquired -> conflict opening never writes or
+        // rewrites `info/exclude`, detects the negation before creating
+        // `.engram-conflicts/`, and leaves `info/exclude` equal to
+        // `!/.engram-conflicts/\n`!
+        std::fs::write(info_exclude, "").unwrap();
+        let info_exclude_post_guard = info_exclude.to_path_buf();
+        crate::work_service::task_sync_conflict::AFTER_CONFLICT_REF_GUARD_ACQUIRED.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                std::fs::write(&info_exclude_post_guard, "!/.engram-conflicts/\n")?;
+                Ok(())
+            })));
+        });
+        let post_guard_exclude_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(marker, &sync_options(), |_| {}),
+            )
+            .unwrap_err();
+        let post_guard_exclude_text = format!("{post_guard_exclude_err:#}");
+        assert!(
+            post_guard_exclude_text.contains(".engram-conflicts/")
+                && post_guard_exclude_text.contains("not effectively ignored"),
+            "expected refusal when external editor writes info/exclude negation after ref guard acquisition, got: {post_guard_exclude_text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(info_exclude).unwrap(),
+            "!/.engram-conflicts/\n",
+            "post-guard concurrent negation in info/exclude must preserve user rule precedence"
+        );
+        assert!(
+            !code.join(CONFLICTS_DIR_NAME).exists(),
+            ".engram-conflicts must not be created when post-guard info/exclude negation is detected"
+        );
+        assert!(
+            load_conflict_state(code, common_dir, project_id, "engram-data")
+                .unwrap()
+                .is_none()
+        );
+        let pin_refs = git_text(
+            code,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/engram/conflicts/",
+            ],
+        );
+        assert!(
+            pin_refs.is_empty(),
+            "incoming pin ref must be cleaned up when post-guard info/exclude negation fails, found: {pin_refs}"
+        );
+    }
+
     #[test]
     fn sync_conflict_open_refuses_when_conflicts_dir_not_ignored() {
         let (exchange, marker, _) = setup_sync_exchange();
@@ -10508,6 +10692,14 @@ mod tests {
             "incoming pin ref must be cleaned up when pre-materialization ignore check fails, found: {pin_refs}"
         );
         std::fs::remove_file(&gitignore).unwrap();
+        assert_concurrent_info_exclude_negations_refused(
+            &exchange,
+            &marker,
+            &code,
+            &common_dir,
+            &project_id,
+            &info_exclude,
+        );
 
         // Case 2c: A pre-existing `.engram-conflicts/.gitignore` that is empty
         // or permissive (even while `info/exclude` still ignores
@@ -10561,43 +10753,17 @@ mod tests {
         }
         std::fs::remove_dir_all(&conflicts_dir).unwrap();
 
-        // Case 2d: Concurrent external edit to `.git/info/exclude` (without a
-        // trailing newline) right before `ensure_conflicts_excluded` appends
-        // `/.engram-conflicts/` MUST be preserved intact on its own line, AND
-        // a leading-space rule ` /.engram-conflicts/` MUST NOT suppress the
-        // literal `/.engram-conflicts/` append!
-        std::fs::write(&info_exclude, "# initial rule\n /.engram-conflicts/\n").unwrap();
-        let info_exclude_for_hook = info_exclude.clone();
-        crate::work_service::task_sync_conflict::BEFORE_INFO_EXCLUDE_APPEND.with(|slot| {
-            slot.set(Some(Box::new(move || {
-                let mut current = std::fs::read_to_string(&info_exclude_for_hook)?;
-                current.push_str("*.external-editor-rule");
-                std::fs::write(&info_exclude_for_hook, current)?;
-                Ok(())
-            })));
-        });
-        crate::work_service::task_sync_conflict::ensure_conflicts_excluded(&common_dir).unwrap();
-        let exclude_after = std::fs::read_to_string(&info_exclude).unwrap();
-        assert!(
-            exclude_after
-                .lines()
-                .any(|line| line == "*.external-editor-rule"),
-            "external editor rule added concurrently to info/exclude must be preserved, got: {exclude_after:?}"
-        );
-        assert!(
-            exclude_after
-                .lines()
-                .any(|line| line == "/.engram-conflicts/"),
-            "/.engram-conflicts/ must be appended on its own line even when a leading-space line exists, got: {exclude_after:?}"
-        );
-
-        // Case 3: Restore clean `/.engram-conflicts/` in `info/exclude`, AND
-        // simulate a concurrent root `.gitignore` negation right between
-        // `Opening` persistence and plaintext materialization -> because
-        // `ensure_confined_conflicts_root` already installed and fsynced
-        // `.engram-conflicts/.gitignore` (`*\n`), `git status` and `git add -A`
-        // STILL ignore every materialized conflict file!
-        std::fs::write(&info_exclude, "/.engram-conflicts/\n").unwrap();
+        // Case 3: User-owned `.git/info/exclude` has arbitrary custom rules
+        // without `/.engram-conflicts/` (and without a trailing newline), AND
+        // a concurrent root `.gitignore` negation arrives right between
+        // `Opening` persistence and plaintext materialization -> conflict
+        // opening MUST preserve `.git/info/exclude` byte-identically, AND
+        // because `ensure_confined_conflicts_root` already installed and
+        // fsynced `.engram-conflicts/.gitignore` (`*\n`), `git status` and
+        // `git add -A` STILL ignore `.engram-conflicts/` and every materialized
+        // conflict file!
+        let custom_exclude = "# initial rule\n /.engram-conflicts/\n*.external-editor-rule";
+        std::fs::write(&info_exclude, custom_exclude).unwrap();
         let gitignore_post_open = gitignore.clone();
         crate::work_service::task_sync_conflict::AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(
             |slot| {
@@ -10618,6 +10784,11 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(&info_exclude).unwrap(),
+            custom_exclude,
+            "successful conflict opening must permanently preserve user-owned info/exclude bytes"
+        );
         assert!(
             err3.downcast_ref::<FolderGitConflict>().is_some(),
             "expected conflict to open once .engram-conflicts/ is ignored, got: {err3:#}"
@@ -13313,6 +13484,744 @@ mod tests {
             )
             .is_empty(),
             "Store A must unpin its planned export commit after recovery"
+        );
+    }
+
+    #[test]
+    fn sync_ref_export_ignores_concurrent_checkout_and_post_plan_edits_under_same_head() {
+        let (exchange, marker, _) = setup_sync_exchange();
+        let code = exchange.data().code_checkout.clone();
+        let legacy_data = exchange.checkout.clone();
+        let ids = exchange.ids();
+
+        // Seed `refs/engram/data/engram-data` via initial clean sync.
+        let mut push_opts = sync_options();
+        push_opts.no_push = false;
+        let base = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let base_head = base.local_head;
+        let legacy_head_before = git_text(&legacy_data, &["rev-parse", "HEAD"]);
+
+        // 1. Rename task 0 for export. During ref-only staging/commit (after
+        //    `plan_sync_ref_export` admitted the exact paths and immediately
+        //    before `build_tree_from_admitted_paths` / `commit_tree_in`),
+        //    concurrently dirty tracked files AND create a rogue untracked file
+        //    in `MAIN/.engram-data` under the SAME HEAD, AND concurrently edit
+        //    task 1 in SQLite after the admitted cut.
+        exchange.a.rename(&ids[..1], "Admitted task 0 edit");
+        let dirty_task_path = legacy_data.join(format!(".engram/tasks/{}.json", ids[1].0));
+        let rogue_path = legacy_data.join(".engram/tasks/rogue-concurrent-edit.json");
+        let original_task1_bytes = std::fs::read(&dirty_task_path).unwrap();
+        let dirty_task_path_hook = dirty_task_path.clone();
+        let rogue_path_hook = rogue_path.clone();
+        let db_path_hook = exchange.a.database().to_path_buf();
+        let task1_id = ids[1];
+        crate::work_service::task_sync_conflict::BEFORE_EXPORT_STAGE.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                std::fs::write(
+                    &dirty_task_path_hook,
+                    b"{ \"corrupted\": \"checkout edit\" }",
+                )?;
+                std::fs::write(&rogue_path_hook, b"{ \"rogue\": true }")?;
+                // Also apply a concurrent post-plan SQLite edit to task 1.
+                let mut store = crate::SqliteStore::open(&db_path_hook)?;
+                let current = store.get_work_item(task1_id)?;
+                store.revise_work(
+                    &crate::ReviseWorkRequest {
+                        work_id: task1_id,
+                        expected_revision: current.revision,
+                        patch: crate::WorkRevisionPatch {
+                            title: Some("Post-plan concurrent SQLite edit".into()),
+                            ..Default::default()
+                        },
+                        authority: crate::WorkPlanningAuthority::Project,
+                        actor: crate::ActorContext {
+                            actor_id: "concurrent-writer".into(),
+                            actor_kind: "human".into(),
+                            assurance: crate::domain::AssuranceLevel::Asserted,
+                            run_id: None,
+                            session_id: Some(crate::SessionId("concurrent-writer".into())),
+                            source_tool: None,
+                            source_skill: None,
+                            provenance_chain: Vec::new(),
+                            reason: "concurrent post-plan edit during staging".into(),
+                        },
+                        idempotency_key: "concurrent-post-plan-task1".into(),
+                        updated_at: Utc::now(),
+                    },
+                    &crate::DevelopmentNoopRedactor,
+                )?;
+                Ok(())
+            })));
+        });
+
+        let published = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert!(published.pushed);
+        assert_ne!(published.local_head, base_head);
+        // Verify exact parent is `base_head` and ONLY the admitted export paths
+        // (`.engram/project.json` + task 0) changed in the committed tree —
+        // neither the concurrent dirty checkout file, the rogue untracked file,
+        // nor the post-plan SQLite edit leaked!
+        assert_eq!(
+            git_text(&code, &["show", "-s", "--format=%P", &published.local_head]),
+            base_head
+        );
+        let changed_paths = git_text(
+            &code,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                &base_head,
+                &published.local_head,
+            ],
+        );
+        assert_eq!(
+            changed_paths,
+            format!(".engram/project.json\n.engram/tasks/{}.json", ids[0].0)
+        );
+        let committed_tree_paths = git_text(
+            &code,
+            &["ls-tree", "-r", "--name-only", &published.local_head],
+        );
+        assert!(
+            !committed_tree_paths.contains("rogue-concurrent-edit.json"),
+            "untracked checkout file must not enter committed tree: {committed_tree_paths}"
+        );
+        assert!(
+            read_task_doc(&code, &published.local_head, ids[0])
+                .title
+                .contains("Admitted task 0 edit")
+        );
+        assert_ne!(
+            read_task_doc(&code, &published.local_head, ids[1]).title,
+            "Post-plan concurrent SQLite edit"
+        );
+        // Shared legacy checkout stayed completely untouched on its HEAD and
+        // still has the user's concurrent dirty edits intact (exact bytes).
+        assert_eq!(
+            git_text(&legacy_data, &["rev-parse", "HEAD"]),
+            legacy_head_before
+        );
+        assert_eq!(
+            std::fs::read(&dirty_task_path).unwrap(),
+            b"{ \"corrupted\": \"checkout edit\" }"
+        );
+        assert!(rogue_path.exists());
+        std::fs::remove_file(&rogue_path).unwrap();
+        std::fs::write(&dirty_task_path, &original_task1_bytes).unwrap();
+
+        // 2. Concurrent `sync_ref` advance during ref-only staging/commit MUST
+        //    refuse at CAS without overwriting the competing tip or mutating
+        //    the legacy checkout! Make an explicit local edit so Phase 2 does
+        //    not depend on Phase 1's unexported post-plan edit.
+        exchange.a.rename(&ids[..1], "Second admitted task 0 edit");
+        let mut competing_doc = read_task_doc(&code, &published.local_head, ids[0]);
+        competing_doc.title = "Competing external sync_ref advance".into();
+        let mut competing_paths = std::collections::BTreeMap::new();
+        competing_paths.insert(
+            format!("tasks/{}.json", ids[0].0),
+            Some(crate::task_sync::pretty(&competing_doc).unwrap()),
+        );
+        let competing_tree = sync_runtime()
+            .block_on(build_tree_from_admitted_paths(
+                &code,
+                &code.join(".git"),
+                Some(&published.local_head),
+                &competing_paths,
+            ))
+            .unwrap();
+        let competing_tip = sync_runtime()
+            .block_on(commit_tree_in(
+                &code,
+                &competing_tree,
+                &[published.local_head.as_str()],
+                "competing sync_ref tip during export staging",
+            ))
+            .unwrap();
+        let code_hook = code.clone();
+        let competing_tip_hook = competing_tip.clone();
+        crate::work_service::task_sync_conflict::BEFORE_EXPORT_STAGE.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                run(
+                    &code_hook,
+                    &[
+                        "update-ref",
+                        "refs/engram/data/engram-data",
+                        &competing_tip_hook,
+                    ],
+                );
+                Ok(())
+            })));
+        });
+        let cas_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{cas_err:#}").contains("advance the sync branch reference"),
+            "competing sync_ref move during staging must refuse at CAS, got: {cas_err:#}"
+        );
+        assert_eq!(
+            git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+            competing_tip,
+            "competing sync_ref tip must be preserved on CAS refusal"
+        );
+        assert_eq!(
+            git_text(&legacy_data, &["rev-parse", "HEAD"]),
+            legacy_head_before
+        );
+    }
+
+    #[test]
+    fn sync_divergent_merge_revalidates_tip_before_opening_conflict_checkout() {
+        let (exchange, marker, _) = setup_sync_exchange();
+        let code = exchange.data().code_checkout.clone();
+        let legacy_data = exchange.checkout.clone();
+        let common_dir = code.join(".git");
+        let project_id = exchange.tree.project.project_id.clone();
+        let ids = exchange.ids();
+
+        let mut push_opts = sync_options();
+        push_opts.no_push = false;
+        let base = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let base_tip = base.local_head;
+        let legacy_head_before = git_text(&legacy_data, &["rev-parse", "HEAD"]);
+
+        // Create a genuine divergent textual conflict on task 0:
+        // local edits task 0 (`--no-push`) while remote independently edits task 0.
+        exchange.a.rename(&ids[..1], "Local conflicting title");
+        let local = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+            )
+            .unwrap();
+        let local_tip = local.local_head;
+
+        let mut remote_doc = read_task_doc(&code, &base_tip, ids[0]);
+        remote_doc.title = "Remote conflicting title".into();
+        let mut remote_paths = std::collections::BTreeMap::new();
+        remote_paths.insert(
+            format!("tasks/{}.json", ids[0].0),
+            Some(crate::task_sync::pretty(&remote_doc).unwrap()),
+        );
+        let remote_tree = sync_runtime()
+            .block_on(build_tree_from_admitted_paths(
+                &code,
+                &common_dir,
+                Some(&base_tip),
+                &remote_paths,
+            ))
+            .unwrap();
+        let remote_tip = sync_runtime()
+            .block_on(commit_tree_in(
+                &code,
+                &remote_tree,
+                &[base_tip.as_str()],
+                "remote conflicting edit",
+            ))
+            .unwrap();
+        git_push(
+            &code,
+            &[
+                "push",
+                "origin",
+                &format!("{remote_tip}:refs/heads/engram-data"),
+            ],
+        );
+
+        // Prepare a competing local tip on top of `local_tip`.
+        let mut competing_doc = read_task_doc(&code, &local_tip, ids[1]);
+        competing_doc.title = "Competing tip before conflict checkout".into();
+        let mut competing_paths = std::collections::BTreeMap::new();
+        competing_paths.insert(
+            format!("tasks/{}.json", ids[1].0),
+            Some(crate::task_sync::pretty(&competing_doc).unwrap()),
+        );
+        let competing_tree = sync_runtime()
+            .block_on(build_tree_from_admitted_paths(
+                &code,
+                &common_dir,
+                Some(&local_tip),
+                &competing_paths,
+            ))
+            .unwrap();
+        let competing_tip = sync_runtime()
+            .block_on(commit_tree_in(
+                &code,
+                &competing_tree,
+                &[local_tip.as_str()],
+                "competing local tip before conflict checkout",
+            ))
+            .unwrap();
+
+        let conflicts_dir = code.join(CONFLICTS_DIR_NAME);
+        let info_exclude = common_dir.join("info").join("exclude");
+        let info_exclude_before = std::fs::read(&info_exclude).ok();
+        let staging_root = common_dir.join("engram-task-sync").join("s");
+        let assert_no_leftover_staging_dirs = || {
+            if staging_root.exists() {
+                for branch_entry in std::fs::read_dir(&staging_root).unwrap() {
+                    let branch_dir = branch_entry.unwrap().path();
+                    if branch_dir.is_dir() {
+                        let leftover: Vec<_> = std::fs::read_dir(&branch_dir)
+                            .unwrap()
+                            .map(|e| e.unwrap().path())
+                            .collect();
+                        assert!(
+                            leftover.is_empty(),
+                            "scratch staging directory must be removed after refusal, found: {leftover:?}"
+                        );
+                    }
+                }
+            }
+        };
+
+        // Pre-open refusal boundary: `sync_ref` moves AFTER merge preparation
+        // queries (`merge-tree`) and BEFORE `open_isolated_conflict` pins or
+        // seeds the scratch index.
+        let code_a = code.clone();
+        let competing_a = competing_tip.clone();
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_OPEN.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                run(
+                    &code_a,
+                    &["update-ref", "refs/engram/data/engram-data", &competing_a],
+                );
+                Ok(())
+            })));
+        });
+        let assert_clean_refusal = |phase: &str| {
+            assert!(
+                !conflicts_dir.exists(),
+                "no .engram-conflicts directory may be created ({phase})"
+            );
+            assert_eq!(
+                std::fs::read(&info_exclude).ok(),
+                info_exclude_before,
+                "info/exclude bytes must remain unchanged ({phase})"
+            );
+            assert_no_leftover_staging_dirs();
+            assert!(
+                load_conflict_state(&code, &common_dir, &project_id, "engram-data")
+                    .unwrap()
+                    .is_none(),
+                "no conflict state may be persisted ({phase})"
+            );
+            assert!(
+                git_text(
+                    &code,
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)",
+                        "refs/engram/conflicts/"
+                    ]
+                )
+                .is_empty(),
+                "no conflict pin ref may remain ({phase})"
+            );
+            assert_eq!(
+                git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+                competing_tip
+            );
+            assert_eq!(
+                git_text(&legacy_data, &["rev-parse", "HEAD"]),
+                legacy_head_before
+            );
+        };
+        let err_a = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err_a:#}").contains("sync branch moved before opening conflict checkout"),
+            "tip move before conflict open must refuse cleanly, got: {err_a:#}"
+        );
+        assert_clean_refusal("before open");
+
+        // Post-scratch-merge refusal boundary: `sync_ref` moves AFTER scratch
+        // merge/scan and immediately BEFORE read-only ignore probing,
+        // materializing `.engram-conflicts/<id>/`, and persisting `Opening`.
+        run(
+            &code,
+            &["update-ref", "refs/engram/data/engram-data", &local_tip],
+        );
+        let code_b = code.clone();
+        let competing_b = competing_tip.clone();
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_MATERIALIZE.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                run(
+                    &code_b,
+                    &["update-ref", "refs/engram/data/engram-data", &competing_b],
+                );
+                Ok(())
+            })));
+        });
+        let err_b = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err_b:#}")
+                .contains("sync branch moved before materializing conflict checkout"),
+            "tip move before conflict materialization must refuse cleanly, got: {err_b:#}"
+        );
+        assert_clean_refusal("before materialize");
+
+        // Pre-guard refusal boundary: `sync_ref` moves right before
+        // `HeldSyncRefGuard::acquire` creates `.engram-conflicts/` or persists
+        // `Opening` (conflict opening never mutates `info/exclude`).
+        run(
+            &code,
+            &["update-ref", "refs/engram/data/engram-data", &local_tip],
+        );
+        let code_c = code.clone();
+        let competing_c = competing_tip.clone();
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_PERSIST.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                run(
+                    &code_c,
+                    &["update-ref", "refs/engram/data/engram-data", &competing_c],
+                );
+                Ok(())
+            })));
+        });
+        let err_c = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err_c:#}").contains("before persisting conflict checkout"),
+            "tip move at durable write boundary must refuse before creating .engram-conflicts/ or persisting Opening, got: {err_c:#}"
+        );
+        assert_clean_refusal("before persist");
+
+        assert_conflict_ref_guard_blocks_external_update(
+            &exchange,
+            &marker,
+            &push_opts,
+            &code,
+            &common_dir,
+            &legacy_data,
+            &project_id,
+            &local_tip,
+            &competing_tip,
+            &legacy_head_before,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_conflict_ref_guard_blocks_external_update(
+        exchange: &Exchange,
+        marker: &Path,
+        push_opts: &FolderSyncOptions<'_>,
+        code: &Path,
+        common_dir: &Path,
+        legacy_data: &Path,
+        project_id: &crate::ProjectId,
+        local_tip: &str,
+        competing_tip: &str,
+        legacy_head_before: &str,
+    ) {
+        // Post-guard contention boundary: once `HeldSyncRefGuard` has acquired
+        // Git's expected-ref lock, an isolated, locale-fixed CAS
+        // `git update-ref` MUST fail specifically with ref-lock contention on
+        // `refs/engram/data/engram-data`, and the exact same command MUST
+        // succeed once the guard is released (both via `release()` and on
+        // cancellation `Drop`).
+        fn run_isolated_cas_update(
+            repo: &Path,
+            new_tip: &str,
+            old_tip: &str,
+        ) -> std::io::Result<std::process::Output> {
+            let mut cmd = crate::task_sync::git::command(
+                repo,
+                &[
+                    "-c",
+                    "core.filesRefLockTimeout=0",
+                    "-c",
+                    "core.packedRefsTimeout=0",
+                    "-c",
+                    "reftable.lockTimeout=0",
+                    "update-ref",
+                    "refs/engram/data/engram-data",
+                    new_tip,
+                    old_tip,
+                ],
+            );
+            cmd.env("LC_ALL", "C")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stderr(std::process::Stdio::piped());
+            cmd.output()
+        }
+        fn is_git_ref_lock_contention(stderr_lower: &str) -> bool {
+            // Files backend: `cannot lock ref 'refs/engram/data/engram-data'`
+            // Reftable backend: `cannot lock ref 'refs/engram/data/engram-data'`
+            // or repository-wide `cannot lock references` / `unable to create ...tables.list.lock`.
+            (stderr_lower.contains("cannot lock ref")
+                && stderr_lower.contains("refs/engram/data/engram-data"))
+                || stderr_lower.contains("cannot lock references")
+                || stderr_lower.contains("tables.list.lock")
+        }
+        run(
+            code,
+            &["update-ref", "refs/engram/data/engram-data", local_tip],
+        );
+        // Verify cancellation safety both when dropping an acquired guard
+        // directly AND when cancelling mid-flight inside
+        // `graceful_abort_or_kill`: `self.child` stays owned by the guard so
+        // `Drop` still waits for Git's EOF abort and never strands the lock.
+        {
+            let _dropped_guard = sync_runtime()
+                .block_on(
+                    crate::work_service::task_sync_conflict::HeldSyncRefGuard::acquire(
+                        code,
+                        common_dir,
+                        "refs/engram/data/engram-data",
+                        local_tip,
+                    ),
+                )
+                .unwrap();
+            let while_held = run_isolated_cas_update(code, competing_tip, local_tip).unwrap();
+            let while_held_err = String::from_utf8_lossy(&while_held.stderr).to_lowercase();
+            assert!(
+                !while_held.status.success() && is_git_ref_lock_contention(&while_held_err),
+                "expected ref-lock contention while dropped guard is held (status: {}, stderr: {})",
+                while_held.status,
+                while_held_err.trim()
+            );
+        }
+        let after_drop = run_isolated_cas_update(code, competing_tip, local_tip).unwrap();
+        assert!(
+            after_drop.status.success(),
+            "dropping HeldSyncRefGuard must cleanly remove the ref lock via EOF abort, stderr: {}",
+            String::from_utf8_lossy(&after_drop.stderr)
+        );
+        run(
+            code,
+            &["update-ref", "refs/engram/data/engram-data", local_tip],
+        );
+        {
+            let mut guard = sync_runtime()
+                .block_on(
+                    crate::work_service::task_sync_conflict::HeldSyncRefGuard::acquire(
+                        code,
+                        common_dir,
+                        "refs/engram/data/engram-data",
+                        local_tip,
+                    ),
+                )
+                .unwrap();
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            crate::work_service::task_sync_conflict::PAUSE_REF_GUARD_CLEANUP
+                .with(|slot| slot.set(Some(rx)));
+            sync_runtime().block_on(async {
+                use std::future::Future;
+                let mut cleanup =
+                    std::pin::pin!(guard.graceful_abort_or_kill(std::time::Instant::now()));
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                // Deterministically require `Poll::Pending` on the production
+                // cleanup wait path (AFTER `stdin`/`stdout` close and after
+                // `self.child` is borrowed), then cancel `cleanup` mid-wait.
+                assert!(
+                    cleanup.as_mut().poll(&mut cx).is_pending(),
+                    "graceful_abort_or_kill must suspend in Poll::Pending on the production wait path"
+                );
+            });
+            // Cancelling mid-wait MUST leave `self.child` owned by `guard` so
+            // `Drop` still reaps Git and removes the lock (catches any `.take()`
+            // before `.await` regression deterministically).
+            assert!(
+                guard.is_active(),
+                "cancelling graceful_abort_or_kill mid-wait must keep child owned by HeldSyncRefGuard"
+            );
+            drop(guard);
+        }
+        let after_cancel_cleanup = run_isolated_cas_update(code, competing_tip, local_tip).unwrap();
+        assert!(
+            after_cancel_cleanup.status.success(),
+            "cancelling inside graceful_abort_or_kill must still let Drop cleanly remove the ref lock, stderr: {}",
+            String::from_utf8_lossy(&after_cancel_cleanup.stderr)
+        );
+
+        // Symref-replacement boundary: if another process replaces the direct
+        // `sync_ref` with a symbolic reference pointing to a branch at exact
+        // `local_tip` right before `HeldSyncRefGuard::acquire`, the `--no-deref`
+        // guard + directness check MUST refuse without locking the referent,
+        // creating `.engram-conflicts/`, or persisting `Opening`.
+        run(code, &["update-ref", "refs/heads/sym-target", local_tip]);
+        let code_sym = code.to_path_buf();
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_PERSIST.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                run(
+                    &code_sym,
+                    &[
+                        "symbolic-ref",
+                        "refs/engram/data/engram-data",
+                        "refs/heads/sym-target",
+                    ],
+                );
+                Ok(())
+            })));
+        });
+        run(
+            code,
+            &["update-ref", "refs/engram/data/engram-data", local_tip],
+        );
+        let sym_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(marker, push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{sym_err:#}").contains("symbolic reference"),
+            "replacing sync_ref with a symref pointing to local_tip must be refused under --no-deref guard, got: {sym_err:#}"
+        );
+        assert!(
+            !code.join(CONFLICTS_DIR_NAME).exists(),
+            "no .engram-conflicts directory may be created when sync_ref became symbolic"
+        );
+        assert!(
+            load_conflict_state(code, common_dir, project_id, "engram-data")
+                .unwrap()
+                .is_none(),
+            "no conflict state may be persisted when sync_ref became symbolic"
+        );
+        assert!(
+            git_text(
+                code,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/engram/conflicts/"
+                ]
+            )
+            .is_empty(),
+            "no conflict pin ref may remain when sync_ref became symbolic"
+        );
+        run(
+            code,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-d",
+                "refs/engram/data/engram-data",
+            ],
+        );
+        run(code, &["update-ref", "-d", "refs/heads/sym-target"]);
+        run(
+            code,
+            &["update-ref", "refs/engram/data/engram-data", local_tip],
+        );
+
+        let code_d = code.to_path_buf();
+        let competing_d = competing_tip.to_owned();
+        let local_d = local_tip.to_owned();
+        let concurrent_update_blocked =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let concurrent_update_blocked_hook = std::sync::Arc::clone(&concurrent_update_blocked);
+        crate::work_service::task_sync_conflict::AFTER_CONFLICT_REF_GUARD_ACQUIRED.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                let output = run_isolated_cas_update(&code_d, &competing_d, &local_d)?;
+                let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+                ensure!(
+                    !output.status.success() && is_git_ref_lock_contention(&stderr),
+                    "external git update-ref must fail with ref-lock contention while HeldSyncRefGuard holds the lock (status: {}, stderr: {})",
+                    output.status,
+                    stderr.trim()
+                );
+                concurrent_update_blocked_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })));
+        });
+        let conflict_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(marker, push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            conflict_err.downcast_ref::<FolderGitConflict>().is_some(),
+            "with external ref update blocked by Git ref lock, conflict checkout should open cleanly, got: {conflict_err:#}"
+        );
+        assert!(
+            concurrent_update_blocked.load(std::sync::atomic::Ordering::SeqCst),
+            "AFTER_CONFLICT_REF_GUARD_ACQUIRED must have verified Git rejected the concurrent update-ref"
+        );
+        assert_eq!(
+            git_text(code, &["rev-parse", "refs/engram/data/engram-data"]),
+            local_tip,
+            "sync_ref must remain at exact local_tip throughout conflict opening"
+        );
+        assert!(
+            load_conflict_state(code, common_dir, project_id, "engram-data")
+                .unwrap()
+                .is_some(),
+            "conflict state must persist cleanly when external ref move is locked out"
+        );
+        // Once `HeldSyncRefGuard::release` completes, the EXACT same isolated
+        // CAS `update-ref` command succeeds cleanly.
+        let after_release = run_isolated_cas_update(code, competing_tip, local_tip).unwrap();
+        assert!(
+            after_release.status.success(),
+            "update-ref must succeed after HeldSyncRefGuard releases the ref lock: {}",
+            String::from_utf8_lossy(&after_release.stderr)
+        );
+        assert_eq!(
+            git_text(code, &["rev-parse", "refs/engram/data/engram-data"]),
+            competing_tip
+        );
+        assert_eq!(
+            git_text(legacy_data, &["rev-parse", "HEAD"]),
+            legacy_head_before
         );
     }
 }

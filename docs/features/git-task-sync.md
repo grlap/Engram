@@ -58,10 +58,12 @@ worktrees are refused). It publishes and reconciles exclusively on the direct
 detached local reference `refs/engram/data/<branch>` via compare-and-swap while
 pushing to the configured remote `refs/heads/<branch>` unchanged. It never
 mutates tracked code files, the code index, or any attached `MAIN/.engram-data`
-working tree; when a divergent conflict is opened, `sync` adds
-`/.engram-conflicts/` to `<common-git-dir>/info/exclude`, installs a
-self-ignoring `MAIN/.engram-conflicts/.gitignore` (`*`), and writes editable
-conflict files only under `MAIN/.engram-conflicts/<conflict-id>/`. On first run
+working tree; when a divergent conflict is opened, `sync` probes effective
+ignore policy without mutating user ignore files to verify that no negation in
+`.gitignore` or `<common-git-dir>/info/exclude` unignores `.engram-conflicts/`
+(leaving `<common-git-dir>/info/exclude` untouched), installs a self-ignoring
+`MAIN/.engram-conflicts/.gitignore` (`*`), and writes editable conflict files
+only under `MAIN/.engram-conflicts/<conflict-id>/`. On first run
 for an existing legacy checkout, `sync` verifies that `MAIN/.engram-data` has no
 open merge, uncommitted files, or unowned or unconfirmable export journal (a
 pending export from this host is proven against its exact committed postimages,
