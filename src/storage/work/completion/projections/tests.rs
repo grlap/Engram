@@ -380,12 +380,6 @@ fn typed_projection_checks_reject_drift_in_every_work_snapshot_family() {
     ] {
         assert_projection_corruption(&store, table, column, &format!("$.{field}"), &value);
     }
-    assert!(
-        store
-            .verify_all()
-            .expect("healthy after rollback")
-            .is_healthy()
-    );
     assert_eq!(
         canonical_inventory(&store),
         before,
@@ -497,6 +491,12 @@ fn assert_projection_corruption(
         );
     }
     restore_savepoint(store);
+    assert!(
+        store
+            .verify_all()
+            .expect("healthy after rollback")
+            .is_healthy()
+    );
 }
 
 #[test]
@@ -532,12 +532,6 @@ fn typed_projection_checks_reject_unknown_fields() {
             &serde_json::json!("ignored by ordinary serde"),
         );
     }
-    assert!(
-        store
-            .verify_all()
-            .expect("healthy after rollback")
-            .is_healthy()
-    );
     assert_eq!(canonical_inventory(&store), before);
 }
 
@@ -605,13 +599,13 @@ fn typed_projection_checks_reject_duplicate_known_fields() {
             );
         }
         restore_savepoint(&store);
+        assert!(
+            store
+                .verify_all()
+                .expect("healthy after rollback")
+                .is_healthy()
+        );
     }
-    assert!(
-        store
-            .verify_all()
-            .expect("healthy after rollback")
-            .is_healthy()
-    );
     assert_eq!(canonical_inventory(&store), before);
 }
 

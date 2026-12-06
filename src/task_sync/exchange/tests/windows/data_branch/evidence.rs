@@ -706,7 +706,7 @@ pub(super) async fn run(root: &Path) {
         ),
     ] {
         let refused = published.request(vec![(pack, selected)]).await;
-        published.assert_stopped(&refused, expected).await;
+        Box::pin(published.assert_stopped(&refused, expected)).await;
     }
     published.finish(root, native_before);
 }

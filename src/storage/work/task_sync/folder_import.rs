@@ -566,9 +566,8 @@ impl SqliteStore {
                 memory_partial,
             });
         }
-        let (carried, exported_alias) = current
-            .map(|head| (head.unexported, head.profile.origin_machine))
-            .unwrap_or_default();
+        let (carried, exported_alias) =
+            current.map_or_default(|head| (head.unexported, head.profile.origin_machine));
         let pending = super::incremental::planning_fingerprints(
             &transaction,
             &project,

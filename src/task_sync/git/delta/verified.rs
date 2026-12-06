@@ -375,8 +375,7 @@ fn read(
     let retry_held = !held.is_empty();
     let mut resolved_incoming = resolved_parent_selection
         .as_ref()
-        .map(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>())
-        .unwrap_or_default();
+        .map_or_default(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>());
     for (id, _) in &tasks {
         held.remove(id);
         resolved_incoming.remove(id);
@@ -397,8 +396,7 @@ fn read(
     };
     let mut resolved_parent = resolved_parent_selection
         .as_ref()
-        .map(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>())
-        .unwrap_or_default();
+        .map_or_default(|(_, ids)| ids.iter().map(|&id| (id, None)).collect::<HeldTasks>());
     // Validate changed policy files under the same bound as the other
     // selected objects, without a second launch.
     let mut wanted = vec![

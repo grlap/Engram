@@ -151,9 +151,8 @@ pub(crate) fn read_legacy_writes(
         .collect::<Documents>();
     let mut from_docs = selected.iter().map(|id| (*id, None)).collect::<Documents>();
     let mut incoming_docs = from_docs.clone();
-    let mut resolved_parent_docs = resolved
-        .map(|(_, ids)| ids.iter().map(|id| (*id, None)).collect::<Documents>())
-        .unwrap_or_default();
+    let mut resolved_parent_docs =
+        resolved.map_or_default(|(_, ids)| ids.iter().map(|id| (*id, None)).collect::<Documents>());
     let mut historical = BTreeMap::<WorkId, Vec<Vec<u8>>>::new();
     for (((id, oid), _), bytes) in wanted.into_iter().zip(bodies) {
         let at_base = base
