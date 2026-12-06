@@ -13871,6 +13871,43 @@ mod tests {
         );
         assert_clean_refusal("before open");
 
+        // Post-preopen-ignore-probe refusal boundary: `sync_ref` moves AFTER
+        // the awaited pre-open ignore probe and BEFORE creating the scratch
+        // staging environment, pinning `incoming_parent`, or writing the
+        // scratch index and worktree.
+        run(
+            &code,
+            &["update-ref", "refs/engram/data/engram-data", &local_tip],
+        );
+        let code_a2 = code.clone();
+        let competing_a2 = competing_tip.clone();
+        crate::work_service::task_sync_conflict::AFTER_PREOPEN_IGNORE_PROBE_BEFORE_SCRATCH.with(
+            |slot| {
+                slot.set(Some(Box::new(move || {
+                    run(
+                        &code_a2,
+                        &["update-ref", "refs/engram/data/engram-data", &competing_a2],
+                    );
+                    Ok(())
+                })));
+            },
+        );
+        let err_a2 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err_a2:#}").contains(
+                "sync branch moved after pre-open ignore probe before creating scratch staging"
+            ),
+            "tip move after pre-open ignore probe must refuse before scratch staging, got: {err_a2:#}"
+        );
+        assert_clean_refusal("after pre-open ignore probe");
+
         // Post-scratch-merge refusal boundary: `sync_ref` moves AFTER scratch
         // merge/scan and immediately BEFORE read-only ignore probing,
         // materializing `.engram-conflicts/<id>/`, and persisting `Opening`.
@@ -14180,6 +14217,30 @@ mod tests {
                 Ok(())
             })));
         });
+        let code_d2 = code.to_path_buf();
+        let competing_d2 = competing_tip.to_owned();
+        let local_d2 = local_tip.to_owned();
+        let concurrent_update_blocked_before_open =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let concurrent_update_blocked_before_open_hook =
+            std::sync::Arc::clone(&concurrent_update_blocked_before_open);
+        crate::work_service::task_sync_conflict::AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(
+            |slot| {
+                slot.set(Some(Box::new(move || {
+                    let output = run_isolated_cas_update(&code_d2, &competing_d2, &local_d2)?;
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+                    ensure!(
+                        !output.status.success() && is_git_ref_lock_contention(&stderr),
+                        "external git update-ref must STILL fail with ref-lock contention between Opening and Open while conflict files are materialized (status: {}, stderr: {})",
+                        output.status,
+                        stderr.trim()
+                    );
+                    concurrent_update_blocked_before_open_hook
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })));
+            },
+        );
         let conflict_err = sync_runtime()
             .block_on(
                 exchange
@@ -14196,16 +14257,22 @@ mod tests {
             concurrent_update_blocked.load(std::sync::atomic::Ordering::SeqCst),
             "AFTER_CONFLICT_REF_GUARD_ACQUIRED must have verified Git rejected the concurrent update-ref"
         );
+        assert!(
+            concurrent_update_blocked_before_open.load(std::sync::atomic::Ordering::SeqCst),
+            "AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN must have verified Git still rejected the concurrent update-ref before conflict files were materialized and Open was persisted"
+        );
         assert_eq!(
             git_text(code, &["rev-parse", "refs/engram/data/engram-data"]),
             local_tip,
             "sync_ref must remain at exact local_tip throughout conflict opening"
         );
-        assert!(
-            load_conflict_state(code, common_dir, project_id, "engram-data")
-                .unwrap()
-                .is_some(),
-            "conflict state must persist cleanly when external ref move is locked out"
+        let persisted = load_conflict_state(code, common_dir, project_id, "engram-data")
+            .unwrap()
+            .expect("conflict state must persist cleanly when external ref move is locked out");
+        assert_eq!(
+            persisted.phase,
+            ConflictPhase::Open,
+            "conflict state must reach Open while HeldSyncRefGuard holds the lock"
         );
         // Once `HeldSyncRefGuard::release` completes, the EXACT same isolated
         // CAS `update-ref` command succeeds cleanly.

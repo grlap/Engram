@@ -252,6 +252,13 @@ thread_local! {
     pub(crate) static BEFORE_CONFLICT_OPEN: std::cell::Cell<Option<ConflictTestHook>> =
         const { std::cell::Cell::new(None) };
 
+    /// Fires in `open_isolated_conflict` immediately after the awaited pre-open
+    /// ignore probe completes and before revalidating `sync_ref` prior to
+    /// creating `IsolatedMergeEnv`, pinning `incoming_parent`, or writing the
+    /// scratch index and worktree.
+    pub(crate) static AFTER_PREOPEN_IGNORE_PROBE_BEFORE_SCRATCH:
+        std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
+
     /// Fires in `open_isolated_conflict` after the isolated scratch merge and
     /// worktree scan finish and immediately before the final effective-ignore
     /// check, `Opening` persistence, and `.engram-conflicts/<id>/` creation.
@@ -2258,6 +2265,15 @@ pub(super) async fn open_isolated_conflict(
     // running the scratch merge.
     verify_conflicts_effectively_ignored_before_exclude(code_checkout, &staging_dir, &conflict_id)
         .await?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_PREOPEN_IGNORE_PROBE_BEFORE_SCRATCH.with(std::cell::Cell::take) {
+        hook()?;
+    }
+    // Revalidate the live sync ref again immediately after the awaited pre-open
+    // ignore probe and before creating the scratch staging environment, pinning
+    // `incoming_parent`, or writing the scratch index and worktree.
+    check_ref_at(code_checkout, sync_ref, local_parent)
+        .context("sync branch moved after pre-open ignore probe before creating scratch staging")?;
     let mut merge_env = IsolatedMergeEnv::new(
         &staging_dir,
         common_git_dir,
@@ -2393,9 +2409,11 @@ pub(super) async fn open_isolated_conflict(
             hook()?;
         }
         // Acquire Git's own expected-ref lock on `sync_ref` BEFORE creating
-        // `.engram-conflicts/` or persisting `Opening`, so a late ref advance
-        // leaves `.engram-conflicts/` untouched and no external `git update-ref`
-        // can race ignore verification or `Opening` persistence.
+        // `.engram-conflicts/` or persisting `Opening`, and hold it through
+        // editable conflict file materialization and `Open` persistence so a
+        // late ref advance leaves `.engram-conflicts/` untouched and no
+        // external `git update-ref` can race ignore verification, file
+        // materialization, or `Opening` -> `Open` persistence.
         let mut ref_guard =
             HeldSyncRefGuard::acquire(code_checkout, common_git_dir, sync_ref, local_parent)
                 .await?;
@@ -2427,13 +2445,27 @@ pub(super) async fn open_isolated_conflict(
             save_conflict_state_atomic(common_git_dir, &state)?;
             let dest_handle = conflicts_root.create_child(Path::new(&conflict_id))?;
             exposed = true;
-            Ok::<_, anyhow::Error>((code_dir, conflicts_root, dest_handle))
+            #[cfg(test)]
+            if let Some(hook) =
+                AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(std::cell::Cell::take)
+            {
+                hook()?;
+            }
+            materialize_engram_files_confined(&dest_handle, &materialized_files)?;
+            sync_private_dir(&conflicts_root)?;
+            sync_private_dir(&code_dir)?;
+            // Confirm Git's ref lock remained active across editable conflict
+            // file materialization and directory syncs before promoting the
+            // conflict state from `Opening` to `Open`.
+            ref_guard.assert_alive()?;
+            state.phase = ConflictPhase::Open;
+            save_conflict_state_atomic(common_git_dir, &state)?;
+            Ok::<_, anyhow::Error>(())
         }
         .await;
-        let (code_dir, conflicts_root, dest_handle) = match guarded {
-            Ok(roots) => {
+        match guarded {
+            Ok(()) => {
                 ref_guard.release().await?;
-                roots
             }
             Err(error) => {
                 // Gracefully abort the prepared ref transaction before
@@ -2450,18 +2482,7 @@ pub(super) async fn open_isolated_conflict(
                 }
                 return Err(error);
             }
-        };
-        #[cfg(test)]
-        if let Some(hook) = AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(std::cell::Cell::take)
-        {
-            hook()?;
         }
-        materialize_engram_files_confined(&dest_handle, &materialized_files)?;
-        sync_private_dir(&conflicts_root)?;
-        sync_private_dir(&code_dir)?;
-
-        state.phase = ConflictPhase::Open;
-        save_conflict_state_atomic(common_git_dir, &state)?;
         Ok(OpenedConflict { state, tasks })
     })()
     .await;
