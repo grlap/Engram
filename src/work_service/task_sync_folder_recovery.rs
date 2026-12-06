@@ -5821,3 +5821,88 @@ fn saved_basis_rebuild_guards_published_note_withdrawal_after_separate_baseline_
         .unwrap();
     assert_eq!(rebuilt.route, "rebuild");
 }
+
+#[test]
+fn a_competing_data_commit_during_memory_preflight_leaves_no_export_to_replay() {
+    use crate::task_sync::{
+        data_worktree::{CommandRead, ReadSelection},
+        memories,
+    };
+
+    let exchange = Exchange::new(2);
+    let project = &exchange.tree.project.project_id;
+    let marker = exchange.data().code_checkout.join(".engram-project");
+    fs::write(&marker, &project.0).unwrap();
+    let selection = CommandRead::observe_project(&marker, project, "engram-data").unwrap();
+    let data = selection.worktree();
+    let held = memories::directory::publication_lock(data).unwrap();
+    let basis = memories::directory::committed(&selection, project).unwrap();
+    let basis = &basis;
+    let folder_head = || {
+        exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile(), now())
+            .unwrap()
+    };
+    let enrolled = folder_head();
+    let ids = exchange.ids();
+    exchange.a.rename(&ids[..1], "edited on A");
+    let paths = ids
+        .iter()
+        .map(|id| format!("tasks/{}.json", id.0))
+        .chain(["project.json".into()])
+        .collect::<Vec<_>>();
+    let folder = exchange.checkout.join(".engram");
+    let before = preimages(&folder, paths.iter());
+    assert!(owned_write(&exchange.a.service, data).is_none());
+
+    let resolutions = BTreeMap::new();
+    let memory_export = super::FolderMemoryExport {
+        selected: basis,
+        resolutions: &resolutions,
+        recovery_basis_matches: None,
+        admit: Box::new(|captured| {
+            // A native Git commit changes the selected HEAD without changing any files.
+            exchange.git(&["commit", "--allow-empty", "-m", "Competing data commit"]);
+            let mut complete = basis.clone();
+            complete.extend(captured.keys.clone());
+            let bytes = memories::directory::preflight_component(
+                &selection, basis, &complete, false, project, None,
+            )?;
+            let files = memories::directory::publication_changes(data, basis, &complete, false)?;
+            Ok(super::FolderMemoryAdmission {
+                bytes,
+                files,
+                clear_capability_staging: None,
+                publish: Box::new(move |task_bytes| {
+                    memories::directory::write_admitted(
+                        data,
+                        basis,
+                        &complete,
+                        false,
+                        &held,
+                        project,
+                        usize::try_from(task_bytes)?,
+                    )
+                }),
+            })
+        }),
+    };
+    let refusal = exchange
+        .a
+        .service
+        .export_task_sync_data_folder(data, &profile(), true, Some(memory_export), now())
+        .unwrap_err();
+    let message = format!("{refusal:#}");
+    assert!(
+        message.contains("HEAD changed since observation")
+            || message.contains("data worktree changed since observation"),
+        "{message}"
+    );
+    assert_ne!(exchange.data().head_commit(), data.head_commit());
+    assert_eq!(folder_head(), enrolled);
+    assert!(owned_write(&exchange.a.service, data).is_none());
+    assert_eq!(preimages(&folder, paths.iter()), before);
+    assert!(!folder.join("memories").exists());
+}

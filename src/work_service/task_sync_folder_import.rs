@@ -29,7 +29,7 @@ use crate::{
     },
     task_sync::{
         TaskDocument, TaskSyncRefusal,
-        data_worktree::{DataWorktree, saved_basis_import_command},
+        data_worktree::{AdmittedRead, DataWorktree, saved_basis_import_command},
         directory::{self, DestinationBasis},
         folder_resolution::{TaskComparisonOutput, TaskTextOverlap, TaskTextResolution},
         git,
@@ -103,8 +103,10 @@ impl<'a> MemorySelection<'a> {
             self.fence.validate(data)?;
             return Ok((Cow::Borrowed(histories), bytes));
         }
-        let (histories, bytes) =
-            crate::task_sync::memories::directory::read_locked_with_bytes(data, self.fence)?;
+        let (histories, bytes) = crate::task_sync::memories::directory::read_locked_with_bytes(
+            &AdmittedRead(data),
+            self.fence,
+        )?;
         Ok((Cow::Owned(histories), bytes))
     }
 }
@@ -1009,12 +1011,13 @@ impl LocalWorkService {
         let require_matching_checkout =
             recovery.committed_basis == Some(RecoveryBasis::MatchingCheckout);
         let checkout_folder = if committed.is_none() || require_matching_checkout {
-            Some(match memories {
-                Some(memories) => {
-                    directory::read_resolved_data_folder_with_memories_locked(data, memories.fence)?
-                }
-                None => directory::read_resolved_data_folder(data)?,
-            })
+            if let Some(memories) = memories {
+                memories.fence.validate(data)?;
+            }
+            Some(directory::read_resolved_data_folder_profile(
+                &AdmittedRead(data),
+                memories.is_some(),
+            )?)
         } else {
             if let Some(memories) = memories {
                 memories.fence.validate(data)?;
@@ -1032,7 +1035,7 @@ impl LocalWorkService {
             // Catch loose task files hidden by an ignore rule while taking
             // the task documents themselves from the admitted commit.
             let (paths, task_bytes, metadata_bytes) = data.committed_task_files(commit)?;
-            if paths != directory::committed_task_paths(data)? {
+            if paths != directory::committed_task_paths(&AdmittedRead(data))? {
                 return Err(TaskSyncRefusal::CommitContextRequired
                     .invalid(format!(
                         "the data folder's task files differ from its commit {commit}, for example a task file an ignore rule hides from Git: commit or remove it, then import again"

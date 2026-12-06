@@ -8,7 +8,9 @@ use std::{
 };
 
 use crate::task_sync::{
-    ProjectDocument, TaskSyncRefusal, TaskTree, pretty,
+    ProjectDocument, TaskSyncRefusal, TaskTree,
+    data_worktree::{AdmittedRead, ReadSelection},
+    pretty,
     progress::{ExportProfile, documents_fingerprint},
 };
 use anyhow::{Context, Result};
@@ -302,10 +304,9 @@ pub fn matching_memory_task_export(
 
 /// Admit the checkout inventory before reading its committed task documents.
 /// A clean checkout can contain bodies transformed by Git attributes.
-pub(crate) fn committed_task_paths(
-    data: &super::data_worktree::DataWorktree,
-) -> Result<BTreeSet<String>> {
-    let folder = data.select_folder(&data.checkout.join(".engram"))?;
+pub(crate) fn committed_task_paths(selection: &impl ReadSelection) -> Result<BTreeSet<String>> {
+    let data = selection.worktree();
+    let folder = selection.select_read_folder(&data.checkout.join(".engram"))?;
     regular_directory(&folder)?;
     let mut paths = BTreeSet::new();
     for entry in fs::read_dir(folder)? {
@@ -348,10 +349,11 @@ pub(crate) fn committed_task_paths(
 }
 
 pub(crate) fn read_resolved_data_folder_profile(
-    data: &super::data_worktree::DataWorktree,
+    selection: &impl ReadSelection,
     memories: bool,
 ) -> Result<FolderExchange> {
-    data.revalidate()?;
+    selection.check_read()?;
+    let data = selection.worktree();
     let documents = read_documents_with_policy(
         &data.checkout.join(".engram"),
         LIMITS,
@@ -364,6 +366,7 @@ pub(crate) fn read_resolved_data_folder_profile(
         .tree
         .validate_folder()
         .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
+    selection.check_read()?;
     Ok(exchange)
 }
 
@@ -652,14 +655,15 @@ fn read_documents_with_memory_mode(
 }
 
 pub(in crate::task_sync) fn read_resolved_data_folder_for_memory_recovery(
-    data: &super::data_worktree::DataWorktree,
+    selection: &impl ReadSelection,
 ) -> Result<(FolderExchange, usize)> {
-    data.revalidate()?;
+    selection.check_read()?;
+    let data = selection.worktree();
     let file_limit =
         usize::try_from(MAX_FILE_BYTES).context("file byte limit exceeds addressable size")?;
-    let intended = if memory_profile_recovery_pending(data)? {
+    let intended = if memory_profile_recovery_pending(&AdmittedRead(data))? {
         let root = super::setup::PrivateDirectory::open(
-            &data.select_folder(&data.checkout.join(".engram"))?,
+            &data.select_admitted_folder(&data.checkout.join(".engram"))?,
         )?;
         let bytes = root
             .read_bounded(Path::new("project.json"), file_limit)?
@@ -682,6 +686,7 @@ pub(in crate::task_sync) fn read_resolved_data_folder_for_memory_recovery(
     )?;
     let folder = folder_from_documents_profile(documents, intended.is_some(), true)?;
     folder.tree.validate_folder()?;
+    selection.check_read()?;
     Ok((folder, bytes))
 }
 
@@ -694,9 +699,10 @@ fn is_memory_profile_pending(name: &str) -> bool {
 /// Reports only the recognized capability staging namespace, without mutation.
 ///
 /// # Errors
-/// Refuses unsafe directory access or changed worktree selection.
-pub fn memory_profile_recovery_pending(data: &super::data_worktree::DataWorktree) -> Result<bool> {
-    let path = data.select_folder(&data.checkout.join(".engram"))?;
+/// Refuses unsafe directory access. Standalone selections also refuse worktree
+/// drift. Commands leave that check to the write owner.
+pub fn memory_profile_recovery_pending(selection: &impl ReadSelection) -> Result<bool> {
+    let path = selection.select_read_folder(&selection.worktree().checkout.join(".engram"))?;
     capability_staging_at(&path)
 }
 
@@ -787,29 +793,35 @@ pub fn clear_memory_profile_staging_locked(
 ///
 /// # Errors
 /// Refuses an invalid envelope or unrelated staging under the publication fence.
+/// Standalone selections also refuse worktree drift; commands leave that check
+/// to the write owner.
 pub fn validate_memory_profile_staging_locked(
-    data: &super::data_worktree::DataWorktree,
+    selection: &impl ReadSelection,
     retained: &Path,
     held: &super::memories::directory::PublicationLock,
 ) -> Result<()> {
-    capability_staging_for_recovery(data, retained, held)?;
+    if capability_staging_for_recovery(selection, retained, held)?.is_some() {
+        selection.check_read()?;
+    }
     Ok(())
 }
 
 fn capability_staging_for_recovery(
-    data: &super::data_worktree::DataWorktree,
+    selection: &impl ReadSelection,
     retained: &Path,
     held: &super::memories::directory::PublicationLock,
 ) -> Result<Option<(super::setup::PrivateDirectory, Vec<std::ffi::OsString>)>> {
     use crate::task_sync::setup::PrivateDirectory;
+    let data = selection.worktree();
     held.validate(data)?;
-    data.revalidate()?;
-    if !memory_profile_recovery_pending(data)? {
+    selection.check_read()?;
+    if !memory_profile_recovery_pending(&AdmittedRead(data))? {
         return Ok(None);
     }
     let file_limit =
         usize::try_from(MAX_FILE_BYTES).context("file byte limit exceeds addressable size")?;
-    let root = PrivateDirectory::open(&data.select_folder(&data.checkout.join(".engram"))?)?;
+    let root =
+        PrivateDirectory::open(&data.select_admitted_folder(&data.checkout.join(".engram"))?)?;
     let retained = PrivateDirectory::open(retained)?;
     let before = retained
         .read_bounded(Path::new("project.json"), file_limit)?
@@ -871,18 +883,19 @@ fn capability_staging_for_recovery(
 /// # Errors
 /// Refuses unsafe paths, unsupported envelopes or a concurrently changed file.
 pub fn enable_memory_profile(data: &super::data_worktree::DataWorktree) -> Result<()> {
-    data.revalidate()?;
     let file_limit =
         usize::try_from(MAX_FILE_BYTES).context("file byte limit exceeds addressable size")?;
     let root = crate::task_sync::setup::PrivateDirectory::open(
-        &data.select_folder(&data.checkout.join(".engram"))?,
+        &data.select_admitted_folder(&data.checkout.join(".engram"))?,
     )?;
     let before = root
         .read_bounded(Path::new("project.json"), file_limit)?
         .context("project envelope missing")?;
     let Some(bytes) = with_memory_capability(&before)? else {
+        data.revalidate()?;
         return Ok(());
     };
+    data.revalidate()?;
     let pending = format!("project-{}.pending", uuid::Uuid::new_v4());
     let mut file = root.open_file(Path::new(&pending), true, true)?;
     file.write_all(&bytes)?;

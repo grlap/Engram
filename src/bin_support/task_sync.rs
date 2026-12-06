@@ -6,7 +6,11 @@ use engram::{
     LocalWorkService, ProjectId, SessionId,
     storage::{TaskSyncImportResult, TaskSyncTaskStatus},
     task_sync::{
-        directory, folder_resolution::TaskComparisonOutput, memories::ImportOutcome, setup,
+        data_worktree::{CommandRead, ReadSelection},
+        directory,
+        folder_resolution::TaskComparisonOutput,
+        memories::ImportOutcome,
+        setup,
     },
     terminal_error_line,
     work_service::{
@@ -864,18 +868,18 @@ fn run_folder_exchange(
                 if let Some(alias) = profile.origin_machine.as_deref() {
                     engram::task_sync::notes::validate_machine_alias(alias)?;
                 }
-                let data = engram::task_sync::data_worktree::DataWorktree::observe_project(
-                    project_file,
-                    selected_project,
-                    &branch,
-                )?;
-                let path = data.select_admitted_folder(&path)?;
+                let selection =
+                    CommandRead::observe_project(project_file, selected_project, &branch)?;
+                let data = selection.worktree();
+                let path = selection.select_folder(&path)?;
                 let memory_lock = include_memories
-                    .then(|| engram::task_sync::memories::directory::publication_lock(&data))
+                    .then(|| engram::task_sync::memories::directory::publication_lock(data))
                     .transpose()?;
                 let memory_basis = if include_memories {
-                    let committed =
-                        engram::task_sync::memories::directory::committed(&data, selected_project)?;
+                    let committed = engram::task_sync::memories::directory::committed(
+                        &selection,
+                        selected_project,
+                    )?;
                     anyhow::ensure!(
                         path.exists() || committed.is_empty(),
                         engram::task_sync::TaskSyncRefusal::MemoryExportComponentMissing
@@ -904,7 +908,7 @@ fn run_folder_exchange(
                     .as_ref()
                     .map(|held| {
                         engram::work_service::FolderMemoryExport::publication(
-                            &data,
+                            &selection,
                             selected_project,
                             &memory_basis,
                             held,
@@ -915,7 +919,7 @@ fn run_folder_exchange(
                     })
                     .transpose()?;
                 let receipt = service.export_task_sync_data_folder(
-                    &data,
+                    data,
                     &profile,
                     rebuild,
                     memory_export,
@@ -987,14 +991,12 @@ fn run_folder_exchange(
         } => {
             let outcome = (|| -> Result<(TaskSyncImportResult, bool)> {
                 service.require_task_sync_enabled()?;
-                let data = engram::task_sync::data_worktree::DataWorktree::observe_project(
-                    project_file,
-                    selected_project,
-                    &branch,
-                )?;
-                data.select_folder(&path)?;
+                let selection =
+                    CommandRead::observe_project(project_file, selected_project, &branch)?;
+                let data = selection.worktree();
+                selection.select_folder(&path)?;
                 let memory_lock = include_memories
-                    .then(|| engram::task_sync::memories::directory::publication_lock(&data))
+                    .then(|| engram::task_sync::memories::directory::publication_lock(data))
                     .transpose()?;
                 let mut resolutions = match memory_resolution {
                     Some(path) => engram::task_sync::memories::directory::read_options(&path)?,
@@ -1008,12 +1010,11 @@ fn run_folder_exchange(
                     .as_deref()
                     .map(engram::task_sync::folder_resolution::TaskTextResolution::read)
                     .transpose()?;
-                data.revalidate()?;
                 let now = chrono::Utc::now();
                 let receipt = match &memory_lock {
                     Some(fence) => service
                         .import_task_sync_data_folder_with_memory_options_and_resolution(
-                            &data,
+                            data,
                             basis.as_ref(),
                             rebuild,
                             dry_run,
@@ -1024,7 +1025,7 @@ fn run_folder_exchange(
                             now,
                         ),
                     None => service.import_task_sync_data_folder_with_resolution(
-                        &data,
+                        data,
                         basis.as_ref(),
                         rebuild,
                         dry_run,

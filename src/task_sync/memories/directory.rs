@@ -1,7 +1,10 @@
 //! Bounded memory files in the existing admitted task-data checkout.
 
 use super::{FORMAT, Head, KeyHistory, ObjectId, Revision, validate_key};
-use crate::task_sync::{data_worktree::DataWorktree, setup::PrivateDirectory};
+use crate::task_sync::{
+    data_worktree::{AdmittedRead, DataWorktree, ReadSelection},
+    setup::PrivateDirectory,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::Path};
@@ -67,15 +70,14 @@ pub fn read(data: &DataWorktree) -> Result<BTreeMap<String, KeyHistory>> {
 /// Reads under the fence held by an encompassing folder import.
 ///
 /// # Errors
-/// Refuses a different checkout fence or malformed memory selection.
+/// Refuses a different checkout fence or malformed memory selection. Standalone
+/// selections also refuse worktree drift. Commands leave that check to the
+/// write owner.
 pub fn read_locked(
-    data: &DataWorktree,
+    selection: &impl ReadSelection,
     held: &PublicationLock,
 ) -> Result<BTreeMap<String, KeyHistory>> {
-    held.validate(data)?;
-    let selected = data.select_folder(&data.checkout.join(".engram"))?;
-    let root = PrivateDirectory::open(&selected)?;
-    read_root(&root)
+    read_locked_with_bytes(selection, held).map(|(histories, _)| histories)
 }
 
 /// [`read_locked`], with the bytes the memory files hold on disk as read, for
@@ -84,29 +86,37 @@ pub fn read_locked(
 /// # Errors
 /// As [`read_locked`].
 pub fn read_locked_with_bytes(
-    data: &DataWorktree,
+    selection: &impl ReadSelection,
     held: &PublicationLock,
 ) -> Result<(BTreeMap<String, KeyHistory>, u64)> {
+    let data = selection.worktree();
     held.validate(data)?;
-    let selected = data.select_folder(&data.checkout.join(".engram"))?;
+    let selected = selection.select_read_folder(&data.checkout.join(".engram"))?;
     let root = PrivateDirectory::open(&selected)?;
     let (result, bytes) = read_root_with_bytes(&root)?;
+    selection.check_read()?;
     Ok((result, u64::try_from(bytes)?))
 }
 
 /// Captures the data worktree HEAD component, or an unborn bootstrap basis.
+/// A command reads the immutable objects at its admitted HEAD. Its write
+/// owners check the selection again before acting.
 ///
 /// # Errors
-/// Refuses a changed worktree, malformed committed memories or missing history.
+/// Refuses malformed committed memories or missing history. Standalone
+/// selections also refuse worktree drift.
 pub fn committed(
-    data: &DataWorktree,
+    selection: &impl ReadSelection,
     project: &crate::ProjectId,
 ) -> Result<BTreeMap<String, KeyHistory>> {
-    data.revalidate()?;
-    Ok(match &data.head {
+    let data = selection.worktree();
+    selection.check_read()?;
+    let result = match &data.head {
         Some(head) => crate::task_sync::git::read_memory_snapshot(&data.checkout, project, head)?,
         None => BTreeMap::new(),
-    })
+    };
+    selection.check_read()?;
+    Ok(result)
 }
 
 fn ensure_memory_policy(
@@ -177,7 +187,7 @@ fn ensure_memory_policy(
 /// Refuses a changed basis, unsafe policy/content, invalid recovery evidence,
 /// immutable rewrites and combined task/memory size or project mismatches.
 pub fn preflight(
-    data: &DataWorktree,
+    selection: &impl ReadSelection,
     basis: &BTreeMap<String, KeyHistory>,
     selected: &BTreeMap<String, KeyHistory>,
     recovering: bool,
@@ -186,7 +196,7 @@ pub fn preflight(
 ) -> Result<()> {
     let task_bytes = crate::task_sync::directory::memory_export_task_bytes(tasks, profile)?;
     preflight_component(
-        data,
+        selection,
         basis,
         selected,
         recovering,
@@ -309,16 +319,18 @@ pub(crate) fn publication_changes_in_memory(
 /// selected memory component, for the task route's size limit.
 ///
 /// # Errors
-/// As [`preflight`].
+/// As [`preflight`], with worktree drift checked here only for standalone
+/// selections. A command leaves that check to the write owner.
 pub fn preflight_component(
-    data: &DataWorktree,
+    selection: &impl ReadSelection,
     basis: &BTreeMap<String, KeyHistory>,
     selected: &BTreeMap<String, KeyHistory>,
     recovering: bool,
     project: &crate::ProjectId,
     task_bytes: Option<usize>,
 ) -> Result<u64> {
-    data.revalidate()?;
+    let data = selection.worktree();
+    selection.check_read()?;
     let mut total = 0_usize;
     for (key, history) in selected {
         history.validate()?;
@@ -367,7 +379,7 @@ pub fn preflight_component(
             }
         }
     }
-    let path = data.select_folder(&data.checkout.join(".engram"))?;
+    let path = selection.select_read_folder(&data.checkout.join(".engram"))?;
     let root = if path.exists() {
         Some(PrivateDirectory::open(&path)?)
     } else {
@@ -392,6 +404,7 @@ pub fn preflight_component(
             crate::task_sync::TaskSyncRefusal::MemoryExportComponentMissing.invalid("memory_export_component_missing: restore the committed memory component before export")
         ),
     }
+    selection.check_read()?;
     Ok(u64::try_from(total)?)
 }
 
@@ -818,7 +831,9 @@ pub fn write_locked(
     fence.validate(data)?;
     data.revalidate()?;
     let (tasks, task_bytes) =
-        crate::task_sync::directory::read_resolved_data_folder_for_memory_recovery(data)?;
+        crate::task_sync::directory::read_resolved_data_folder_for_memory_recovery(&AdmittedRead(
+            data,
+        ))?;
     write_admitted(
         data,
         basis,
@@ -846,8 +861,19 @@ pub fn write_admitted(
     task_bytes: usize,
 ) -> Result<()> {
     fence.validate(data)?;
-    let root = PrivateDirectory::open(&data.select_folder(&data.checkout.join(".engram"))?)?;
-    preflight_component(data, basis, selected, recovering, project, Some(task_bytes))?;
+    let root =
+        PrivateDirectory::open(&data.select_admitted_folder(&data.checkout.join(".engram"))?)?;
+    if let Err(error) = preflight_component(
+        &AdmittedRead(data),
+        basis,
+        selected,
+        recovering,
+        project,
+        Some(task_bytes),
+    ) {
+        data.check_head()?;
+        return Err(error);
+    }
     for (key, old) in basis {
         old.validate()?;
         let new = selected
@@ -894,12 +920,20 @@ pub fn write_admitted(
         "combined task and memory tree exceeds 128 MiB"
     );
     let cleanup = if recovering {
-        recovery::validate(&root, basis, selected)?
+        match recovery::validate(&root, basis, selected) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                data.check_head()?;
+                return Err(error);
+            }
+        }
     } else {
-        ensure!(
-            read_root(&root)? == *basis,
-            crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged.invalid("memory_export_component_changed: selected memory export basis changed; an interrupted publication requires --memory-recovery-basis")
-        );
+        if read_root(&root)? != *basis {
+            data.check_head()?;
+            return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+                .invalid("memory_export_component_changed: selected memory export basis changed; an interrupted publication requires --memory-recovery-basis")
+                .into());
+        }
         Vec::new()
     };
     let memories = optional_child(&root, Path::new("memories"))?;

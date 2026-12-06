@@ -1336,3 +1336,237 @@ fn memory_sync_cli_divergent_planning_names_combined_confirmation() {
     assert_eq!(combined_folder_head(&home), head);
     assert_eq!(files(&folder), before);
 }
+
+fn git_trace_starts(trace: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| {
+            record["event"] == "start" && !record["sid"].as_str().unwrap().contains('/')
+        })
+        .map(|record| serde_json::from_value(record["argv"].clone()).unwrap())
+        .collect()
+}
+
+fn count_full_admissions(starts: &[Vec<String>]) -> (usize, usize, usize) {
+    let check_ignore = starts
+        .iter()
+        .filter(|argv| {
+            argv.iter().any(|arg| arg == "check-ignore")
+                && argv.iter().any(|arg| arg == ".engram-data")
+        })
+        .count();
+    let status_v2 = starts
+        .iter()
+        .filter(|argv| argv.iter().any(|arg| arg == "--porcelain=v2"))
+        .count();
+    let sparse_and_filter_config = starts
+        .iter()
+        .filter(|argv| {
+            argv.iter().any(|arg| arg == "config")
+                && argv.iter().any(|arg| arg.contains("core\\.sparsecheckout"))
+        })
+        .count();
+    (check_ignore, status_v2, sparse_and_filter_config)
+}
+
+fn count_head_revalidations(starts: &[Vec<String>]) -> usize {
+    starts
+        .iter()
+        .filter(|argv| {
+            argv.iter().any(|arg| arg == "rev-parse")
+                && argv.iter().any(|arg| arg == "--symbolic-full-name")
+                && !argv.iter().any(|arg| arg == "--show-toplevel")
+        })
+        .count()
+}
+
+#[test]
+fn memory_sync_cli_command_admits_once_on_success_and_refusal_without_unrelated_file_growth() {
+    let (owned, marker, home) = setup();
+    let peer_home = owned.path().join("peer-home");
+    task_sync_opt_in::enable(&peer_home, "memory-cli-fixture");
+    success(command(&peer_home, &marker).arg("init").output().unwrap());
+
+    work(&home, &marker, &["add", "initial task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "line one\nline two", "--key", "rule"],
+    );
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Record initial combined state"]);
+    // Confirm the initial bootstrap commit before measuring ordinary commands.
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+
+    let trace_command = |label: &str, store_home: &Path, subcommand: &str, extra: &[&str]| {
+        let trace = owned.path().join(format!("{label}.trace.json"));
+        let trace = engram::task_sync::git::plain_path(&trace).unwrap();
+        let output = command(store_home, &marker)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .env_remove("GIT_TRACE2_PARENT_SID")
+            .args([
+                "task-sync",
+                "--actor-id",
+                "operator",
+                "--session-id",
+                "sync-operator",
+                subcommand,
+            ])
+            .arg(&folder)
+            .args(extra)
+            .output()
+            .unwrap();
+        let starts = git_trace_starts(&trace);
+        assert!(!starts.is_empty(), "{label}: Git produced no start records");
+        // One full data-worktree admission per command: one ignore check, one
+        // porcelain v2 checkout status, and one sparse/filter config query.
+        assert_eq!(
+            count_full_admissions(&starts),
+            (1, 1, 1),
+            "{label}: expected exactly one command admission: {starts:?}"
+        );
+        (output, starts)
+    };
+
+    let code = marker.parent().unwrap();
+    let files_refs = !code.join(".git/reftable").exists();
+    // Unignore `unrelated/` in the code checkout so unrelated file growth adds
+    // real tracked and untracked unignored files, not ignored paths.
+    let mut gitignore = fs::read_to_string(code.join(".gitignore")).unwrap();
+    gitignore.push_str("!/unrelated/\n!/unrelated/**\n");
+    fs::write(code.join(".gitignore"), gitignore).unwrap();
+    git(code, &["add", "--", ".gitignore"]);
+    git(code, &["commit", "-m", "Allow unrelated code files"]);
+
+    let grow_unrelated = |range: std::ops::Range<usize>| {
+        let dir = code.join("unrelated");
+        fs::create_dir_all(&dir).unwrap();
+        for index in range {
+            let kind = if index % 2 == 0 {
+                "tracked"
+            } else {
+                "untracked"
+            };
+            fs::write(dir.join(format!("{kind}-{index}.rs")), "untouched\n").unwrap();
+        }
+        git(code, &["add", "--", "unrelated/tracked-*.rs"]);
+        git(code, &["commit", "-m", "Add unrelated tracked code files"]);
+    };
+
+    // 1. Successful unchanged combined export stays constant across 200
+    // unignored (tracked + untracked) code files.
+    let (out, unchanged_before) = trace_command("unchanged-before", &home, "export", &export_args);
+    let out = success(out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["route"],
+        "unchanged"
+    );
+    grow_unrelated(0..200);
+    let (out, unchanged_after) = trace_command("unchanged-after", &home, "export", &export_args);
+    let out = success(out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["route"],
+        "unchanged"
+    );
+    assert_eq!(unchanged_after.len(), unchanged_before.len());
+
+    // 2. Successful changed combined export admits once and stays constant
+    // across 200 additional unignored code files.
+    work(&home, &marker, &["add", "second task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "revised rule", "--key", "rule", "--revise"],
+    );
+    let (out, changed_before) = trace_command("changed-before", &home, "export", &export_args);
+    let out = success(out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["route"],
+        "incremental"
+    );
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Publish changed combined export"]);
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+
+    grow_unrelated(200..400);
+    work(&home, &marker, &["add", "third task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "third rule", "--key", "rule", "--revise"],
+    );
+    let (out, changed_after) = trace_command("changed-after", &home, "export", &export_args);
+    let out = success(out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["route"],
+        "incremental"
+    );
+    assert_eq!(changed_after.len(), changed_before.len());
+    git(data, &["add", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Publish second changed combined export"],
+    );
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+
+    // 3. Successful combined import into peer store admits once.
+    let (out, import_starts) = trace_command(
+        "combined-import",
+        &peer_home,
+        "import",
+        &["--include-memories", "--empty-basis", "--json"],
+    );
+    let out = success(out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["route"],
+        "enrol"
+    );
+
+    // 4. Refusal on CRLF-converted immutable revision bytes admits once,
+    // leaves `.engram/` untouched, and stays constant across 200 more files.
+    let revision = fs::read_dir(folder.join("memories").join("rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "head.json")
+        .unwrap();
+    let converted = fs::read_to_string(&revision).unwrap().replace('\n', "\r\n");
+    fs::write(&revision, converted).unwrap();
+    work(&home, &marker, &["add", "task blocked by refusal"]);
+    let before = files(&folder);
+    let check_refusal = |label: &str| {
+        let (refused, starts) = trace_command(label, &home, "export", &export_args);
+        assert!(!refused.status.success());
+        let error = refusal_json(&refused);
+        assert_eq!(error["error"]["code"], "memory_export_component_changed");
+        assert!(error.to_string().contains("CRLF"), "{error}");
+        assert_eq!(files(&folder), before, "refusal must not mutate .engram/");
+        starts
+    };
+    let refused_before = check_refusal("refused-before");
+    grow_unrelated(400..600);
+    let refused_after = check_refusal("refused-after");
+    assert_eq!(refused_after.len(), refused_before.len());
+    // Read-only phases reuse the command's single admission without repeating
+    // head revalidations, while write/import owners still revalidate before effects.
+    assert_eq!(count_head_revalidations(&refused_before), 0);
+    assert_eq!(count_head_revalidations(&refused_after), 0);
+    if files_refs {
+        assert_eq!(count_head_revalidations(&unchanged_before), 2);
+        assert_eq!(count_head_revalidations(&unchanged_after), 2);
+        assert_eq!(count_head_revalidations(&changed_before), 3);
+        assert_eq!(count_head_revalidations(&changed_after), 3);
+        assert_eq!(count_head_revalidations(&import_starts), 2);
+    } else {
+        assert!(count_head_revalidations(&unchanged_before) <= 2);
+        assert!(count_head_revalidations(&unchanged_after) <= 2);
+        assert!(count_head_revalidations(&changed_before) <= 3);
+        assert!(count_head_revalidations(&changed_after) <= 3);
+        assert!(count_head_revalidations(&import_starts) <= 2);
+    }
+}

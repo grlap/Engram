@@ -100,6 +100,7 @@ mod commit;
 mod evidence;
 mod initialize;
 mod project;
+mod read;
 #[cfg(test)]
 pub(crate) use commit::BEFORE_SYNC_REF_CAS;
 pub use commit::StagedCommitRequest;
@@ -112,6 +113,8 @@ pub(crate) use commit::{
 };
 pub use evidence::PackFile;
 pub use initialize::{Initialization, initialize};
+pub(crate) use read::AdmittedRead;
+pub use read::{CommandRead, ReadSelection};
 
 /// Persistent project metadata, outside build output and task-retention paths.
 pub const DIRECTORY_NAME: &str = ".engram-data";

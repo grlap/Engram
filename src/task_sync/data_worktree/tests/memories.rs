@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{collections::BTreeMap, fmt::Write as _};
 
+mod command;
+
 fn head_bytes(history: &KeyHistory) -> Vec<u8> {
     #[derive(serde::Serialize)]
     struct HeadFile<'a> {

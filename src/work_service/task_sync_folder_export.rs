@@ -29,7 +29,7 @@ use crate::{
     },
     task_sync::{
         self, TaskDocument, TaskSyncRefusal, TaskTree,
-        data_worktree::DataWorktree,
+        data_worktree::{AdmittedRead, DataWorktree, ReadSelection},
         directory::{self, ExportParent, FolderWrite, INCREMENTAL_FORMAT, IncrementalBasis},
         file_lock::HeldLock,
         git::ExportParentPaths,
@@ -126,7 +126,7 @@ impl<'a> FolderMemoryExport<'a> {
     /// Refuses an unreadable retained recovery basis. The admission callback
     /// also refuses invalid or unsafe memory component changes.
     pub fn publication(
-        data: &'a DataWorktree,
+        selection: &'a impl ReadSelection,
         project: &'a ProjectId,
         basis: &'a BTreeMap<String, KeyHistory>,
         held: &'a PublicationLock,
@@ -134,6 +134,7 @@ impl<'a> FolderMemoryExport<'a> {
         recovery: Option<&'a Path>,
         admitted: &'a mut Option<ExportOutcome>,
     ) -> Result<Self> {
+        let data = selection.worktree();
         let recovery_basis_matches = recovery
             .map(|retained| memory_directory::read_basis(retained).map(|keys| keys == *basis))
             .transpose()?;
@@ -146,12 +147,12 @@ impl<'a> FolderMemoryExport<'a> {
                 complete.extend(captured.keys.clone());
                 let recovering = recovery.is_some();
                 let bytes = memory_directory::preflight_component(
-                    data, basis, &complete, recovering, project, None,
+                    selection, basis, &complete, recovering, project, None,
                 )?;
                 let files =
                     memory_directory::publication_changes(data, basis, &complete, recovering)?;
                 if let Some(retained) = recovery {
-                    directory::validate_memory_profile_staging_locked(data, retained, held)?;
+                    directory::validate_memory_profile_staging_locked(selection, retained, held)?;
                 }
                 Ok(FolderMemoryAdmission {
                     bytes,
@@ -2030,11 +2031,12 @@ fn require_unoccupied(data: &DataWorktree, tree: &TaskTree, memories: bool) -> R
     if !occupied {
         return Ok(());
     }
-    let same = directory::read_resolved_data_folder_profile(data, memories).is_ok_and(|existing| {
-        let mut existing = existing.tree.tasks;
-        existing.sort_by_key(|task| task.id.0);
-        existing == tree.tasks
-    });
+    let same = directory::read_resolved_data_folder_profile(&AdmittedRead(data), memories)
+        .is_ok_and(|existing| {
+            let mut existing = existing.tree.tasks;
+            existing.sort_by_key(|task| task.id.0);
+            existing == tree.tasks
+        });
     if same {
         return Ok(());
     }
