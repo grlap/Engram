@@ -1,0 +1,27 @@
+{
+  "id": "01a24a85-e219-7931-b990-f44dbbf0dd20",
+  "external_ref": null,
+  "title": "Handle Cargo nightly -Z=help as an informational invocation in Clippy advisory detection",
+  "outcome": "Keep informational Cargo help invocations from reserving or recording Clippy advisories.",
+  "acceptance": [
+    "Focused Cargo Clippy detection treats the nightly equals-form Cargo help option `-Z=help` as informational, consistent with the other supported help spellings, without changing ordinary Clippy detection or launch outcomes.",
+    "A focused behavioral check covers the equals-form help invocation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 4,
+  "labels": [
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
