@@ -1240,7 +1240,7 @@ fn add_unborn_data_worktree(code: &Path, data: &Path, branch: &str) {
 }
 
 fn assert_separate_git_dir_ls_files_swap() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_support::temp_home().unwrap();
     let separate_code = root.path().join("separate-code");
     let separate_git = root.path().join("separate-git");
     let separate_data = separate_code.join(DIRECTORY_NAME);
@@ -1307,7 +1307,7 @@ fn assert_separate_git_dir_ls_files_swap() {
 }
 
 fn assert_populated_code_head_mid_flight_races() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_support::temp_home().unwrap();
     let code = root.path().join("code");
     let data = code.join(DIRECTORY_NAME);
     fs::create_dir_all(&code).unwrap();
@@ -2722,8 +2722,54 @@ fn non_utf8_code_head_fallback_handles_ambiguous_unborn_and_non_commit_heads() {
 
         // Direct non-UTF-8 populated branch with stray `refs/tags/HEAD`.
         let mut update = git::command(&fixture.code, &["update-ref"]);
-        update.arg(raw_branch_os).arg(&tip_commit);
-        assert!(update.status().unwrap().success());
+        update
+            .arg(raw_branch_os)
+            .arg(&tip_commit)
+            .stderr(std::process::Stdio::piped());
+        let update_output = update.output().unwrap();
+        if !update_output.status.success() {
+            // Filesystems such as macOS APFS reject invalid UTF-8 filenames
+            // (EILSEQ) for loose refs; verify the filesystem enforces UTF-8
+            // filenames and seed the exact same non-UTF-8 branch in packed-refs.
+            let probe_path = fixture
+                .code
+                .join(".git/refs/heads")
+                .join(OsStr::from_bytes(b".non-utf8-probe-\xff"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_path)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&probe_path);
+                    panic!(
+                        "git update-ref failed on a filesystem allowing non-UTF-8 filenames: {}",
+                        String::from_utf8_lossy(&update_output.stderr)
+                    );
+                }
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) =>
+                {
+                    assert!(
+                        !packed_path.exists(),
+                        "packed-refs should be absent before seeding non-UTF-8 ref"
+                    );
+                    let mut non_utf8_packed =
+                        b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+                    non_utf8_packed.extend_from_slice(tip_commit.as_bytes());
+                    non_utf8_packed.push(b' ');
+                    non_utf8_packed.extend_from_slice(raw_branch);
+                    non_utf8_packed.push(b'\n');
+                    fs::write(&packed_path, &non_utf8_packed).unwrap();
+                }
+                Err(error) => {
+                    panic!(
+                        "git update-ref failed ({}) and non-UTF-8 filename probe failed unexpectedly: {error}",
+                        String::from_utf8_lossy(&update_output.stderr)
+                    );
+                }
+            }
+        }
         let (_, direct_populated) =
             git_code_paths_and_head_within(&fixture.code, Budget::PerQuery).unwrap();
         assert_eq!(direct_populated.as_deref(), Some(tip_commit.as_str()));
