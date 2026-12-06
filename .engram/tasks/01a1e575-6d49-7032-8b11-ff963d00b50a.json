@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Made Clippy advisory in scripts/test-launcher.mjs (early blocking cargo check --all-targets --all-features + early capped JSON cargo clippy -- --cap-lints warn reporting located warnings in advisories.clippy without failing the gate), updated the 4 agreed authority/skill/docs Markdown files under authority-text (a)/(b)/(c) with Greg verbatim widening word be9b55c1, added behavioral launcher tests and verified actual-toolchain deny-lint capping vs uncapped compile/deny blocking. Landed fast-forward as f291a066443a9e49827de16669bb336475366bbc (Windows FULL test-8d6bfea5 PASS 10/10 + preflight 3/3, release test-09798a67 PASS, installed build 2cdda7c2c80b41b4fa69f1c33a4f3deeee313b0045cabfaeecf3818798f3326f). Independent acceptance evaluation bcc3d1fe37684badbd23588c58d19cfc passed 3/3.",
+    "completed_at": "2026-12-06T03:34:50.966953900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
