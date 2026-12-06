@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 const FILE_LIMIT: usize = 1024 * 1024;
 const TREE_LIMIT: usize = 128 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 100_000;
+pub(crate) const MAX_KEYS: usize = ENTRY_LIMIT;
+pub(crate) const MAX_TREE_BYTES: usize = TREE_LIMIT;
 mod recovery;
 
 #[cfg(test)]
@@ -192,6 +194,113 @@ pub fn preflight(
         Some(task_bytes),
     )
     .map(drop)
+}
+
+/// Validate a memory selection against its committed basis in memory without
+/// reading or touching any shared data worktree on disk, returning the total
+/// encoded byte size of the memory component.
+pub(crate) fn preflight_component_in_memory(
+    basis: &BTreeMap<String, KeyHistory>,
+    selected: &BTreeMap<String, KeyHistory>,
+    project: &crate::ProjectId,
+    task_bytes: Option<usize>,
+) -> Result<u64> {
+    ensure!(
+        selected.len() <= MAX_KEYS,
+        "memory key count limit exceeded"
+    );
+    let mut total = 0_usize;
+    for (key, history) in selected {
+        history.validate()?;
+        ensure!(
+            key == &history.key && history.project_id == *project,
+            "memory publication project/key mismatch"
+        );
+        ensure!(
+            history.revisions.len().saturating_add(1) <= ENTRY_LIMIT,
+            "memory key file count limit exceeded"
+        );
+        let head = serde_json::to_vec_pretty(&HeadDocument {
+            format: FORMAT.into(),
+            project_id: history.project_id.clone(),
+            key: key.clone(),
+            head: history.head.clone(),
+        })?;
+        ensure!(head.len() <= FILE_LIMIT, "memory head exceeds 1 MiB");
+        total = total
+            .checked_add(head.len())
+            .context("memory publication byte overflow")?;
+        for revision in history.revisions.values() {
+            let bytes = serde_json::to_vec_pretty(revision)?;
+            ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+            total = total
+                .checked_add(bytes.len())
+                .context("memory publication byte overflow")?;
+        }
+    }
+    ensure!(total <= TREE_LIMIT, "memory component exceeds 128 MiB");
+    if let Some(task_bytes) = task_bytes {
+        ensure!(
+            total
+                .checked_add(task_bytes)
+                .is_some_and(|combined| combined <= TREE_LIMIT),
+            "combined task and memory tree exceeds 128 MiB"
+        );
+    }
+    for (key, old) in basis {
+        old.validate()?;
+        let new = selected
+            .get(key)
+            .context("memory export cannot omit a selected key")?;
+        ensure!(old.project_id == *project, "memory basis project mismatch");
+        if matches!(old.head, Head::Tombstone { .. }) {
+            ensure!(old == new, "permanent tombstone cannot be replaced");
+        }
+        for (id, revision) in &old.revisions {
+            if let Some(value) = new.revisions.get(id) {
+                ensure!(value == revision, "immutable shared revision bytes changed");
+            }
+        }
+    }
+    Ok(u64::try_from(total)?)
+}
+
+/// Compute exact memory file postimages relative to `.engram/` purely from the
+/// committed basis and selected histories without touching any worktree.
+pub(crate) fn publication_changes_in_memory(
+    basis: &BTreeMap<String, KeyHistory>,
+    selected: &BTreeMap<String, KeyHistory>,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut changes = BTreeMap::new();
+    for (key, history) in selected {
+        validate_key(key)?;
+        let previous = basis.get(key);
+        let head = serde_json::to_string_pretty(&HeadDocument {
+            format: FORMAT.into(),
+            project_id: history.project_id.clone(),
+            key: key.clone(),
+            head: history.head.clone(),
+        })?;
+        if previous.is_none_or(|previous| previous.head != history.head) {
+            changes.insert(format!("memories/{key}/head.json"), Some(head));
+        }
+        for (id, revision) in &history.revisions {
+            if previous.is_none_or(|previous| !previous.revisions.contains_key(id)) {
+                changes.insert(
+                    format!("memories/{key}/{id}.json"),
+                    Some(serde_json::to_string_pretty(revision)?),
+                );
+            }
+        }
+        if let Some(previous) = previous {
+            for id in previous.revisions.keys() {
+                if !history.revisions.contains_key(id) {
+                    changes.insert(format!("memories/{key}/{id}.json"), None);
+                }
+            }
+        }
+    }
+    Ok(changes)
 }
 
 /// [`preflight`] for an export whose task files are written and sized by

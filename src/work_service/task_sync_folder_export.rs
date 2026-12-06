@@ -241,8 +241,19 @@ impl LocalWorkService {
     /// plan's snapshot and admits it before any write; its size counts
     /// against the folder's limit, and the envelope advertises it. A
     /// task-only export (`None`) refuses a folder that advertises it.
-    #[allow(clippy::too_many_lines)]
     pub fn export_task_sync_data_folder(
+        &self,
+        data: &DataWorktree,
+        profile: &ExportProfile,
+        rebuild: bool,
+        memories: Option<FolderMemoryExport<'_>>,
+        now: DateTime<Utc>,
+    ) -> Result<FolderExportReceipt> {
+        self.export_task_sync_data_folder_inner(data, profile, rebuild, memories, now)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn export_task_sync_data_folder_inner(
         &self,
         data: &DataWorktree,
         profile: &ExportProfile,
@@ -1066,6 +1077,106 @@ impl LocalWorkService {
             expected: id.clone(),
             head: head.clone(),
             commit: commit.to_owned(),
+            task_bytes,
+            changes: documents,
+        }))
+    }
+
+    /// Prove an owned pending legacy `FolderWrite` journal directly against a
+    /// pinned settled commit on `sync_ref` (without requiring `data.head_commit()`
+    /// to still equal `candidate`, so a clean Git-only successor on the attached
+    /// legacy branch does not block post-CAS SQLite rollback recovery).
+    pub(super) fn prove_settled_legacy_export_commit(
+        &self,
+        repo: &Path,
+        candidate: &str,
+        data: &DataWorktree,
+        include_notes: bool,
+        expected_head_id: &ObjectId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<FolderExportConfirmation>> {
+        let (write, id, head) = match self.owned_export_slot(data, Some(include_notes), now)? {
+            OwnedExportSlot::Current(write) => *write,
+            OwnedExportSlot::Inactive => return Ok(None),
+            OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
+                return Err(error);
+            }
+        };
+        if &id != expected_head_id || !write.published || head.rebuild_needs_complete_import() {
+            return Ok(None);
+        }
+        let (Some(parent), Some(paths)) = (&write.parent, &write.commit_paths) else {
+            return Ok(None);
+        };
+        let parent = match parent {
+            ExportParent::Unborn => None,
+            ExportParent::Commit(commit) => Some(commit.as_str()),
+        };
+        let postimages = write
+            .files
+            .iter()
+            .chain(&write.memory_files)
+            .filter(|(path, _)| paths.contains(*path))
+            .map(|(path, bytes)| (path.as_str(), bytes.as_deref()))
+            .collect::<BTreeMap<_, _>>();
+        if postimages.len() != paths.len() {
+            return Err(changed_folder(
+                "the retained export proof is incomplete; run `engram task-sync export --rebuild`",
+            ));
+        }
+        if !task_sync::git::matches_export_commit(
+            repo,
+            &self.project_id,
+            parent,
+            candidate,
+            &postimages,
+            GIT_DEADLINE,
+        )? {
+            return Ok(None);
+        }
+        data.check_root_tree(candidate)?;
+        let documents = write
+            .files
+            .iter()
+            .filter(|(path, _)| path.as_str() != "project.json")
+            .map(|(path, bytes)| {
+                let id = task_id(path)?;
+                let document = bytes
+                    .as_deref()
+                    .map(|bytes| task_sync::parse::<TaskDocument>(bytes.as_bytes()))
+                    .transpose()?;
+                anyhow::ensure!(
+                    document.as_ref().is_none_or(|document| document.id == id),
+                    "retained task file differs from its id"
+                );
+                Ok((id, document))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let task_bytes = if matches!(
+            head.reason,
+            FolderHeadReason::Bootstrap | FolderHeadReason::Rebuild
+        ) {
+            let (paths, bytes, _) =
+                task_sync::data_worktree::committed_task_files_in(repo, candidate)?;
+            let count = paths
+                .iter()
+                .filter(|path| path.starts_with(".engram/tasks/"))
+                .count();
+            if u64::try_from(count)? != head.task_count {
+                let recovery =
+                    task_sync::data_worktree::saved_basis_import_command(write.writes_memories()?);
+                return Err(changed_folder(&format!(
+                    "the complete export commit differs from the recorded task inventory; preserve the planning you want to keep and run `{recovery}` with your saved envelope"
+                )));
+            }
+            bytes
+        } else {
+            head.task_bytes
+        };
+        Ok(Some(FolderExportConfirmation {
+            expected: id,
+            head,
+            commit: candidate.to_owned(),
             task_bytes,
             changes: documents,
         }))
@@ -2550,6 +2661,500 @@ fn read_on_disk(
             .into());
     }
     Ok(Some((task, u64::try_from(stored)?, fingerprint(&bytes))))
+}
+
+/// Planned ref-only export for `engram task-sync sync`: computed purely from
+/// SQLite and Git objects at the admitted sync tip without reading or writing
+/// any shared data checkout.
+pub(super) struct SyncRefExportPlan {
+    pub(super) withheld: Vec<task_sync::memories::WithheldKey>,
+    pub(super) admitted: Option<PlannedSyncRefCommit>,
+}
+
+/// Exact file postimages and head metadata ready to be committed to a detached
+/// sync ref via compare-and-swap and then confirmed in SQLite.
+pub(super) struct PlannedSyncRefCommit {
+    pub(super) paths: BTreeMap<String, Option<Vec<u8>>>,
+    pub(super) added_paths: Vec<String>,
+    pub(super) next_head: FolderHead,
+    pub(super) task_bytes: u64,
+    pub(super) changes: BTreeMap<WorkId, Option<TaskDocument>>,
+}
+
+impl LocalWorkService {
+    /// Plan an incremental ref-only export for `engram task-sync sync` directly
+    /// against Git objects at `tip` on `sync_ref`, without touching any shared
+    /// data worktree on disk.
+    pub(super) fn plan_sync_ref_export(
+        &self,
+        repo: &Path,
+        sync_ref: &str,
+        tip: &str,
+        profile: &ExportProfile,
+        include_memories: bool,
+        now: DateTime<Utc>,
+    ) -> Result<SyncRefExportPlan> {
+        self.require_task_sync_writer()?;
+        self.require_task_sync_enabled()?;
+        task_sync::data_worktree::check_ref_at(repo, sync_ref, tip)?;
+        let committed_basis = directory::committed_folder_basis_in(repo, tip)?
+            .context("the sync branch commit is missing .engram/project.json")?;
+        if committed_basis.project_id != self.project_id {
+            return Err(TaskSyncRefusal::OriginMismatch
+                .invalid("the sync branch belongs to a different project")
+                .into());
+        }
+        if committed_basis.memory_capable && !include_memories {
+            return Err(TaskSyncRefusal::MemoryProfileRequiresOptIn
+                .invalid("the committed data branch carries the memory component: sync with --include-memories")
+                .into());
+        }
+        let lookup = ExportProfile {
+            include_notes: profile.include_notes,
+            origin_machine: None,
+        };
+        let (previous_id, previous_head) = self
+            .task_sync_folder_head(&lookup, now)?
+            .context("import the committed data folder to enroll this host before syncing")?;
+        if previous_head.rebuild_needs_complete_import() {
+            return Err(unbound_rebuild_basis_required(include_memories));
+        }
+        let source = previous_head.import_basis().filter(|b| b.commit == tip).ok_or_else(|| {
+            changed_folder(
+                "the sync branch tip does not match this host's confirmed folder head; retry sync",
+            )
+        })?;
+
+        let (plan, memory_bytes, memory_files, withheld) = if include_memories {
+            let committed_memories =
+                task_sync::git::read_memory_snapshot(repo, &self.project_id, tip)?;
+            let resolutions = BTreeMap::new();
+            let (plan, mut captured) = self
+                .read_store_at(now)?
+                .plan_task_sync_folder_export_with_memory_confirmation(
+                    &self.project_id,
+                    profile,
+                    false,
+                    &committed_memories,
+                    &resolutions,
+                    None,
+                )?;
+            withhold_targets_held_out_in_commit(
+                &plan,
+                repo,
+                &self.project_id,
+                tip,
+                &committed_memories,
+                &mut captured,
+            )?;
+            let mut complete = committed_memories.clone();
+            complete.extend(captured.keys.clone());
+            let bytes = memory_directory::preflight_component_in_memory(
+                &committed_memories,
+                &complete,
+                &self.project_id,
+                None,
+            )?;
+            let files =
+                memory_directory::publication_changes_in_memory(&committed_memories, &complete)?;
+            (plan, Some(bytes), files, captured.withheld)
+        } else {
+            let plan = self
+                .read_store_at(now)?
+                .plan_task_sync_folder_export_with_confirmation(
+                    &self.project_id,
+                    profile,
+                    false,
+                    None,
+                )?;
+            (plan, None, BTreeMap::new(), Vec::new())
+        };
+
+        anyhow::ensure!(
+            !plan.complete,
+            "sync ref-only export requires an enrolled incremental folder head"
+        );
+
+        let changed_ids = plan.changes.keys().copied().collect::<Vec<_>>();
+        let old_tasks = if changed_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            task_sync::git::read_tasks_with_sizes_at(
+                repo,
+                &self.project_id,
+                tip,
+                changed_ids,
+                GIT_DEADLINE,
+            )?
+        };
+        let mut files: Files = BTreeMap::new();
+        let mut root = previous_head.inventory_root;
+        let mut count = previous_head.task_count;
+        let mut task_bytes = previous_head.task_bytes;
+        for (&id, document) in &plan.changes {
+            let old = old_tasks.get(&id).and_then(|entry| entry.as_ref());
+            if old.map(|(doc, _)| doc) == document.as_ref() {
+                continue;
+            }
+            if let Some((old_doc, old_bytes)) = old {
+                root = root.excluding(old_doc)?;
+                count = count
+                    .checked_sub(1)
+                    .context("folder task count is inconsistent")?;
+                task_bytes = task_bytes.saturating_sub(*old_bytes);
+            }
+            let bytes = document
+                .as_ref()
+                .map(|doc| Ok::<_, anyhow::Error>(String::from_utf8(task_sync::pretty(doc)?)?))
+                .transpose()?;
+            if let Some(doc) = document {
+                root = root.including(doc)?;
+                count += 1;
+            }
+            if let Some(bytes) = &bytes {
+                task_bytes = task_bytes.saturating_add(u64::try_from(bytes.len())?);
+            }
+            files.insert(path(id), bytes);
+        }
+
+        if !files.is_empty() && !previous_head.pending.is_empty() {
+            self.validate_beside_held_in_commit(&previous_head, profile, repo, tip, &files, now)?;
+        }
+
+        let route_unchanged = files.is_empty();
+        let disk = written_disk(source, &files)?;
+        let mut exported = previous_head.exported.clone();
+        for (relative, bytes) in &files {
+            exported.insert(
+                task_id(relative)?,
+                bytes.as_deref().map(|b| fingerprint(b.as_bytes())),
+            );
+        }
+        let next_head = FolderHead {
+            project_id: self.project_id.clone(),
+            profile: profile.clone(),
+            previous: Some(previous_id),
+            reason: FolderHeadReason::Export,
+            inventory_root: root,
+            task_count: count,
+            task_bytes,
+            cut: plan.cut.clone(),
+            source: previous_head.source.clone(),
+            disk,
+            pending: previous_head
+                .pending
+                .iter()
+                .filter(|(id, _)| !plan.conflicted.contains(id))
+                .map(|(id, fp)| (*id, fp.clone()))
+                .collect(),
+            unexported: plan.held_owed.clone(),
+            rewritten: previous_head.rewritten,
+            exported,
+        };
+
+        let basis = IncrementalBasis {
+            format: INCREMENTAL_FORMAT.into(),
+            inventory_root: root,
+            task_count: count,
+            cut: plan.cut.clone(),
+        };
+        let envelope = if route_unchanged {
+            if memory_bytes.is_some() {
+                let raw = task_sync::git::query(
+                    repo,
+                    &["show", &format!("{tip}:.engram/project.json")],
+                    false,
+                    None,
+                    GIT_DEADLINE,
+                )?;
+                directory::memory_capability_bytes_from_slice(&raw)?
+            } else {
+                None
+            }
+        } else {
+            Some(directory::incremental_envelope(
+                &plan.project,
+                profile,
+                basis,
+                memory_bytes.is_some(),
+            )?)
+        };
+        if let Some(envelope) = envelope {
+            files.insert("project.json".into(), Some(String::from_utf8(envelope)?));
+        }
+
+        let policy_bytes = task_sync::data_worktree::policy_bytes_in(repo, tip)?;
+        let (committed_envelope_bytes, committed_memory_sizes) =
+            task_sync::data_worktree::committed_envelope_and_memory_sizes_in(repo, tip)?;
+        let retained_envelope_bytes = if files.contains_key("project.json") {
+            0
+        } else {
+            committed_envelope_bytes
+        };
+        let exact_memory_bytes = if memory_bytes.is_some() {
+            let mut total: u64 = committed_memory_sizes.values().copied().sum();
+            for (rel, body) in &memory_files {
+                if let Some(old_len) = committed_memory_sizes.get(rel).copied() {
+                    total = total.saturating_sub(old_len);
+                }
+                if let Some(new_body) = body {
+                    total = total.saturating_add(u64::try_from(new_body.len())?);
+                }
+            }
+            total
+        } else {
+            0
+        };
+        directory::admit_written(
+            &files,
+            count,
+            task_bytes,
+            policy_bytes
+                .saturating_add(retained_envelope_bytes)
+                .saturating_add(exact_memory_bytes),
+        )?;
+
+        let all_keys = files
+            .keys()
+            .chain(memory_files.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let parent_paths =
+            ExportParentPaths::read(repo, &self.project_id, Some(tip), all_keys, GIT_DEADLINE)?;
+        let mut admitted_paths: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        let mut added_paths: Vec<String> = Vec::new();
+        let mut confirmed_changes: BTreeMap<WorkId, Option<TaskDocument>> = BTreeMap::new();
+        for (relative, bytes) in files.iter().chain(&memory_files) {
+            if !parent_paths.matches(relative, bytes.as_deref().map(str::as_bytes))? {
+                if bytes.is_some() && parent_paths.matches(relative, None)? {
+                    added_paths.push(relative.clone());
+                }
+                admitted_paths.insert(
+                    relative.clone(),
+                    bytes.as_ref().map(|s| s.as_bytes().to_vec()),
+                );
+                if relative.starts_with("tasks/") {
+                    let id = task_id(relative)?;
+                    let doc = bytes
+                        .as_deref()
+                        .map(|text| task_sync::parse::<TaskDocument>(text.as_bytes()))
+                        .transpose()?;
+                    confirmed_changes.insert(id, doc);
+                }
+            }
+        }
+        if admitted_paths.is_empty() {
+            return Ok(SyncRefExportPlan {
+                withheld,
+                admitted: None,
+            });
+        }
+        Ok(SyncRefExportPlan {
+            withheld,
+            admitted: Some(PlannedSyncRefCommit {
+                paths: admitted_paths,
+                added_paths,
+                next_head,
+                task_bytes,
+                changes: confirmed_changes,
+            }),
+        })
+    }
+
+    /// Record the planned ref-only export head in SQLite after its commit has
+    /// been atomically published to `sync_ref` (or recovered from write-ahead
+    /// export intent after a post-CAS crash), returning the confirmation proof
+    /// for the confirming import.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_and_confirm_sync_ref_export_parts(
+        &self,
+        new_commit: &str,
+        next_head: FolderHead,
+        task_bytes: u64,
+        changes: BTreeMap<WorkId, Option<TaskDocument>>,
+        include_memories: bool,
+        now: DateTime<Utc>,
+        publish_ref: impl FnOnce() -> Result<()>,
+    ) -> Result<FolderExportConfirmation> {
+        let mut recorded_head: Option<(ObjectId, FolderHead)> = None;
+        self.lock_store_at(now)?
+            .record_task_sync_folder_publication(
+                Some(next_head),
+                None,
+                include_memories,
+                now,
+                |head| {
+                    let (id, head) = head.context("new sync export head missing")?;
+                    publish_ref()?;
+                    recorded_head = Some((id.clone(), head.clone()));
+                    Ok(())
+                },
+            )?;
+        let (expected, head) = recorded_head.context("recorded sync export head missing")?;
+        Ok(FolderExportConfirmation {
+            expected,
+            head,
+            commit: new_commit.to_owned(),
+            task_bytes,
+            changes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn confirm_sync_ref_export_parts(
+        &self,
+        repo: &Path,
+        sync_ref: &str,
+        new_commit: &str,
+        next_head: FolderHead,
+        task_bytes: u64,
+        changes: BTreeMap<WorkId, Option<TaskDocument>>,
+        include_memories: bool,
+        now: DateTime<Utc>,
+    ) -> Result<FolderExportConfirmation> {
+        self.publish_and_confirm_sync_ref_export_parts(
+            new_commit,
+            next_head,
+            task_bytes,
+            changes,
+            include_memories,
+            now,
+            || {
+                task_sync::data_worktree::check_ref_contains_commit(repo, sync_ref, new_commit)?;
+                Ok(())
+            },
+        )
+    }
+
+    fn validate_beside_held_in_commit(
+        &self,
+        head: &FolderHead,
+        profile: &ExportProfile,
+        repo: &Path,
+        tip: &str,
+        files: &Files,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let held_ids = head.pending.keys().copied().collect::<Vec<_>>();
+        let held_documents =
+            task_sync::git::read_tasks_at(repo, &self.project_id, tip, held_ids, GIT_DEADLINE)?;
+        let mut written = BTreeMap::new();
+        for (relative, bytes) in files {
+            let document = bytes
+                .as_deref()
+                .map(|bytes| task_sync::parse::<TaskDocument>(bytes.as_bytes()))
+                .transpose()?;
+            written.insert(task_id(relative)?, document);
+        }
+        let naming_removed = written
+            .iter()
+            .filter_map(|(id, document)| document.as_ref().map(|document| (*id, document)))
+            .flat_map(|(id, document)| {
+                let removed = |target: &WorkId| matches!(held_documents.get(target), Some(None));
+                let parent = document
+                    .parent_id
+                    .filter(removed)
+                    .map(|target| format!("{} is under {}", id.0, target.0));
+                let prerequisites = document
+                    .prerequisites
+                    .iter()
+                    .filter(move |target| removed(target))
+                    .map(move |target| format!("{} waits on {}", id.0, target.0));
+                let replacement = document
+                    .superseded_by
+                    .filter(removed)
+                    .map(|target| format!("{} is replaced by {}", id.0, target.0));
+                parent.into_iter().chain(prerequisites).chain(replacement)
+            })
+            .collect::<Vec<_>>();
+        self.read_store_at(now)?
+            .check_task_sync_folder_beside_held(&self.project_id, profile, &held_documents, &written)
+            .map_err(|error| {
+                let generic = "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export --rebuild`";
+                let remedy = if naming_removed.is_empty() {
+                    generic.to_owned()
+                } else {
+                    format!(
+                        "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",
+                        naming_removed.join("; ")
+                    )
+                };
+                TaskSyncRefusal::InvalidGraph
+                    .invalid(format!(
+                        "this export, together with the tasks the last import held, would publish an inconsistent task graph ({error}); {remedy}"
+                    ))
+                    .into()
+            })
+    }
+}
+
+fn withhold_targets_held_out_in_commit(
+    plan: &FolderExportPlan,
+    repo: &Path,
+    project: &ProjectId,
+    tip: &str,
+    selected: &BTreeMap<String, task_sync::memories::KeyHistory>,
+    memories: &mut task_sync::memories::ExportOutcome,
+) -> Result<()> {
+    let Some((_, head)) = &plan.head else {
+        return Ok(());
+    };
+    let held_ids = head
+        .pending
+        .keys()
+        .copied()
+        .filter(|id| !plan.conflicted.contains(id))
+        .collect::<Vec<_>>();
+    if held_ids.is_empty() {
+        return Ok(());
+    }
+    let absent = task_sync::git::read_tasks_at(repo, project, tip, held_ids, GIT_DEADLINE)?
+        .into_iter()
+        .filter(|(_, doc)| doc.is_none())
+        .map(|(id, _)| id)
+        .collect::<BTreeSet<_>>();
+    if absent.is_empty() {
+        return Ok(());
+    }
+    let target_held_out = |history: &task_sync::memories::KeyHistory| {
+        history
+            .revisions
+            .values()
+            .find_map(|revision| match &revision.provenance.retiring_target {
+                Some(crate::domain::ProjectMemoryRetiringTarget::Local { work_id, .. })
+                    if absent.contains(work_id) =>
+                {
+                    Some(*work_id)
+                }
+                _ => None,
+            })
+    };
+    if let Some((key, target)) = selected
+        .iter()
+        .find_map(|(key, history)| target_held_out(history).map(|target| (key, target)))
+    {
+        return Err(TaskSyncRefusal::RemovedPlanning
+            .invalid(format!(
+                "memory key {key} is already in the folder and retires with task {}, whose removal by another host the last import held, so the folder would publish the key without its target: decide that held removal first, as the import that held it names, then export memories again",
+                target.0
+            ))
+            .into());
+    }
+    let withheld = memories
+        .keys
+        .iter()
+        .filter(|(_, history)| target_held_out(history).is_some())
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    for key in withheld {
+        memories.keys.remove(&key);
+        memories.withheld.push(task_sync::memories::WithheldKey {
+            key,
+            reason: "historical retirement target is held out of the folder by the last import"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 /// The bytes the folder's task files hold on disk, as stored rather than as

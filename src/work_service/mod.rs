@@ -145,8 +145,10 @@ mod note_admission;
 mod service;
 mod status;
 mod task_sync_audit;
+mod task_sync_conflict;
 mod task_sync_exchange;
 mod task_sync_folder;
+pub use task_sync_conflict::{AbortConflictMode, SyncConflictAction};
 #[cfg(test)]
 mod task_sync_folder_counts;
 mod task_sync_folder_export;

@@ -7,6 +7,7 @@ mod path;
 mod query;
 mod snapshot;
 
+pub(crate) use delta::read_tasks_with_sizes_at;
 #[cfg(test)]
 pub(crate) use delta::take_blob_reads;
 pub use delta::{
@@ -14,9 +15,10 @@ pub use delta::{
     read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use delta::{
-    ExportParentPaths, FolderTaskSelection, GitTaskConflict, matches_export_commit,
+    ExportParentPaths, FolderTaskSelection, GitTaskConflict, divergent_memory_retirements,
+    matches_export_commit, memory_fast_forward_retirements, memory_merge_local_parent_retirements,
     memory_publication_retirements, read_folder_task_delta, read_legacy_writes,
-    read_unmerged_task_text, require_immutable_memory_revisions, require_sole_parent,
+    read_unmerged_task_text_in_env, require_immutable_memory_revisions, require_sole_parent,
 };
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;
@@ -38,11 +40,16 @@ pub(crate) use query::stream_command_until as stream_query_command_until;
 pub(crate) use query::test_clock::PendingQuery;
 #[cfg(test)]
 pub(crate) use query::wait_until_exit;
-pub(crate) use query::{MAX_LISTING_BYTES, ignored_paths, run_listing_observed as query_listing};
+pub(crate) use query::{
+    MAX_LISTING_BYTES, batch_blobs_observed, batch_path_metadata, ignored_paths,
+    run_listing_observed as query_listing,
+};
 pub(crate) use snapshot::observe_commit;
 pub use snapshot::read_memory_snapshot;
 pub use snapshot::{CommitObject, CommitTaskSnapshot, read_task_snapshot};
-pub(crate) use snapshot::{read_folder_snapshot_bounded, read_task_snapshot_bounded};
+pub(crate) use snapshot::{
+    read_folder_snapshot_bounded, read_task_snapshot_bounded, validate_evidence_at,
+};
 
 use std::{
     path::Path,

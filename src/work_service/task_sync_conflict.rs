@@ -1,0 +1,2309 @@
+//! Isolated conflict directory lifecycle and ref-only write-ahead intents with
+//! confined no-follow directory handles, pre-CAS commit admission, and
+//! zero-auto-delete edit preservation.
+
+use super::task_sync_sync::sync_ref_name;
+use crate::{
+    ObjectId, ProjectId, WorkId,
+    storage::FolderHead,
+    task_sync::{
+        TaskSyncRefusal,
+        data_worktree::{
+            CONFLICT_OPEN_EXPANSION_FACTOR, ConfinedDir, IgnorePolicySource, IsolatedMergeEnv,
+            RefTxOp, admit_tree_structure_and_bounds_in, atomic_sync_ref_tx_sync,
+            build_tree_from_admitted_paths, cas_update_ref, check_added_paths_not_ignored_in,
+            check_commit_in, commit_exists_in, commit_tree_in, delete_ref_in, is_ancestor_in,
+            pin_ref_sync, resolve_ref_oid, resolve_ref_oid_sync,
+        },
+        directory,
+        evidence::limits as evidence_limits,
+        file_lock::HeldLock,
+        git::{self, ExportParentPaths, ordinary},
+        setup::PrivateDirectory,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+};
+
+pub(super) const CONFLICTS_DIR_NAME: &str = ".engram-conflicts";
+
+fn needs_terminal_escape(ch: char) -> bool {
+    let mut buf = [0_u8; 4];
+    let text: &str = ch.encode_utf8(&mut buf);
+    ch.is_whitespace() || crate::terminal_error_command(text) != text
+}
+
+/// Render an argument safely for copyable recovery commands:
+/// - Keep terminal control, invisible, format, and whitespace characters (such
+///   as U+200D or U+00A0, which `terminal_error_line` would otherwise rewrite)
+///   out of the rendered text while reconstructing the exact original argument
+///   in the host shell (`('' + [char]0x... + ...)` in PowerShell on Windows, or
+///   POSIX `$(printf '...\OOO...')` on Unix).
+/// - Quote whenever shell metacharacters (such as `$`, leading `@` splatting,
+///   quotes, or globs) are present, doubling PowerShell's full set of
+///   single-quote delimiters (`'`, U+2018..=U+201B) on Windows.
+pub(super) fn format_shell_literal_arg(raw: &str) -> String {
+    if !raw.is_empty()
+        && !raw.starts_with('@')
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
+        })
+    {
+        return raw.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        let quote_segment = |segment: &str| -> String {
+            let mut quoted = String::with_capacity(segment.len() + 2);
+            quoted.push('\'');
+            for ch in segment.chars() {
+                if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    quoted.push(ch);
+                }
+                quoted.push(ch);
+            }
+            quoted.push('\'');
+            quoted
+        };
+        if !raw.chars().any(needs_terminal_escape) {
+            return quote_segment(raw);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut plain = String::new();
+        for ch in raw.chars() {
+            if needs_terminal_escape(ch) {
+                if !plain.is_empty() {
+                    parts.push(quote_segment(&plain));
+                    plain.clear();
+                }
+                let code = ch as u32;
+                if code <= 0xFFFF {
+                    parts.push(format!("[char]0x{code:04X}"));
+                } else {
+                    parts.push(format!("[char]::ConvertFromUtf32(0x{code:X})"));
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        if !plain.is_empty() {
+            parts.push(quote_segment(&plain));
+        }
+        if parts.is_empty() {
+            "''".to_owned()
+        } else {
+            // Seed concatenation with `''` so leading `[char]` expressions
+            // always perform PowerShell string concatenation rather than
+            // numeric addition.
+            format!("('' + {})", parts.join(" + "))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !raw.chars().any(needs_terminal_escape) {
+            return format!("'{}'", raw.replace('\'', "'\\''"));
+        }
+        let mut encoded = String::from("\"$(printf '");
+        let mut utf8 = [0_u8; 4];
+        for ch in raw.chars() {
+            if needs_terminal_escape(ch) || matches!(ch, '\'' | '\\' | '%') {
+                for &byte in ch.encode_utf8(&mut utf8).as_bytes() {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "\\{byte:03o}");
+                }
+            } else {
+                encoded.push(ch);
+            }
+        }
+        encoded.push_str("')\"");
+        encoded
+    }
+}
+
+pub(super) fn format_resolve_conflict_command(
+    conflict_id: &str,
+    remote: &str,
+    branch: &str,
+    no_push: bool,
+) -> String {
+    let mut cmd = format!(
+        "engram task-sync sync --resolve-conflict {}",
+        format_shell_literal_arg(conflict_id)
+    );
+    if remote != "origin" {
+        cmd.push_str(" --remote ");
+        cmd.push_str(&format_shell_literal_arg(remote));
+    }
+    if branch != "engram-data" {
+        cmd.push_str(" --branch ");
+        cmd.push_str(&format_shell_literal_arg(branch));
+    }
+    if no_push {
+        cmd.push_str(" --no-push");
+    }
+    cmd
+}
+
+pub(super) fn format_abort_conflict_command(
+    conflict_id: &str,
+    branch: &str,
+    discard_edits: bool,
+) -> String {
+    let mut cmd = format!(
+        "engram task-sync sync --abort-conflict {}",
+        format_shell_literal_arg(conflict_id)
+    );
+    if branch != "engram-data" {
+        cmd.push_str(" --branch ");
+        cmd.push_str(&format_shell_literal_arg(branch));
+    }
+    if discard_edits {
+        cmd.push_str(" --discard-edits");
+    } else {
+        cmd.push_str(" --keep-files");
+    }
+    cmd
+}
+const CONFLICT_STATE_SCHEMA_VERSION: u32 = 1;
+const EXPORT_INTENT_SCHEMA_VERSION: u32 = 1;
+const MAX_CONFLICT_OPEN_TEXT_BYTES: u64 =
+    directory::MAX_FILE_BYTES * CONFLICT_OPEN_EXPANSION_FACTOR;
+const MAX_CONFLICT_DIR_ENTRIES: usize = crate::task_sync::data_worktree::MAX_DATA_TREE_ENTRIES;
+const MAX_CONFLICT_DIR_DEPTH: usize = 8;
+const MAX_CONFLICT_REMOVE_DEPTH: usize = 16;
+/// Derived from `directory::MAX_TASKS` (100k) so a compact `SyncExportIntent`
+/// carrying full worst-case `FolderDisk::Written.files`, `exported`, `pending`,
+/// `unexported`, `changed_ids`, and `confirming_holds` (~41.5 MiB compact JSON
+/// for 100k task updates plus removal-entry headroom) always fits below the
+/// shared read/write ceiling.
+const MAX_ADMIN_STATE_BYTES: usize = directory::MAX_TASKS * 640 + 2 * 1024 * 1024;
+const MAX_STORED_CONFLICT_PATH_SAMPLES: usize = 64;
+
+#[cfg(test)]
+type ConflictTestHook = Box<dyn FnOnce() -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Fires right after durable `fsync` of `planned_merge_oid` and right after
+    /// CAS `update-ref` succeeds (before import/cleanup), allowing tests to
+    /// inject a simulated crash or post-CAS agent edit deterministically.
+    pub(crate) static AFTER_CONFLICT_CAS_BEFORE_CLEANUP: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires right after ref-only export CAS `update-ref` succeeds and before
+    /// SQLite confirmation, allowing tests to simulate a post-CAS export crash.
+    pub(crate) static AFTER_EXPORT_CAS_BEFORE_CONFIRM: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires right after SQLite records the provisional `FolderDisk::Written`
+    /// export head and before the confirming import commits, allowing tests to
+    /// verify idempotent recovery without `BaselineHeadMoved`.
+    pub(crate) static AFTER_EXPORT_CONFIRM_BEFORE_IMPORT: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires right after `ConflictPhase::Opening` is persisted and the
+    /// isolated conflict directory is created, before advancing to `Open`.
+    pub(crate) static AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN:
+        std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
+
+    /// Fires right after the resolved merge commit has been imported and
+    /// committed into SQLite, before `remove_conflict_state` deletes the
+    /// published conflict record.
+    pub(crate) static AFTER_CONFLICT_IMPORT_BEFORE_CLEANUP:
+        std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
+
+    /// Fires in `export_sync_ref` right before `publish_and_confirm_sync_ref_export_parts`
+    /// enters SQLite's `BEGIN IMMEDIATE` transaction, allowing tests to simulate
+    /// a concurrent SQLite `FolderHead` advance before CAS.
+    pub(crate) static BEFORE_EXPORT_PUBLISH: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `admit_and_publish_merge_commit` right before entering SQLite's
+    /// fenced `BEGIN IMMEDIATE` merge-import + CAS transaction, allowing tests
+    /// to simulate a concurrent local claim or competing `sync_ref` advance.
+    pub(crate) static BEFORE_DIVERGENT_MERGE_ADMIT: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `run_task_sync_commit_from_ref` right after reading the baseline
+    /// `FolderHead` and before acquiring SQLite's `BEGIN IMMEDIATE` write lock,
+    /// allowing tests to simulate a concurrent `BaselineHeadMoved` race.
+    pub(crate) static BEFORE_REF_IMPORT_SQLITE_LOCK: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `open_isolated_conflict` after the isolated scratch merge and
+    /// worktree scan finish and immediately before the final effective-ignore
+    /// check, `Opening` persistence, and `.engram-conflicts/<id>/` creation.
+    pub(crate) static BEFORE_CONFLICT_MATERIALIZE: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `ensure_conflicts_excluded` after reading `info/exclude` and
+    /// immediately before appending `/.engram-conflicts/`, allowing tests to
+    /// simulate a concurrent external editor saving an unrelated ignore rule.
+    pub(crate) static BEFORE_INFO_EXCLUDE_APPEND: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Fires in `adopt_legacy_descendant_commit` and
+    /// `migrate_legacy_branch_to_sync_ref` right after SQLite commits a
+    /// confirmed legacy `FolderWrite` migration/adoption and immediately before
+    /// `recovery.finish` removes the journal, allowing tests to simulate a
+    /// post-CAS crash and verify settled-ref recovery on retry.
+    pub(crate) static AFTER_LEGACY_MIGRATION_COMMIT_BEFORE_JOURNAL_FINISH:
+        std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
+
+    /// Fires inside `before_commit` of `adopt_legacy_descendant_commit` and
+    /// `migrate_legacy_branch_to_sync_ref` immediately after
+    /// `atomic_sync_ref_tx_sync` succeeds and before SQLite commits,
+    /// forcing SQLite to roll back while `sync_ref` has already settled so
+    /// tests can verify post-CAS rollback recovery of a pending `FolderWrite`.
+    pub(crate) static AFTER_LEGACY_MIGRATION_CAS_BEFORE_SQLITE_COMMIT:
+        std::cell::Cell<Option<ConflictTestHook>> = const { std::cell::Cell::new(None) };
+}
+
+/// How `--abort-conflict` handles the isolated conflict directory on disk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AbortConflictMode {
+    /// Refuse to close without an explicit `--keep-files` or `--discard-edits`
+    /// disposition whenever the conflict directory still exists on disk.
+    #[default]
+    RefuseIfEdited,
+    /// Close the conflict record while preserving the directory and all files
+    /// on disk untouched.
+    KeepFiles,
+    /// Explicitly discard the isolated conflict directory through verified
+    /// confined directory handles.
+    DiscardEdits,
+}
+
+/// Optional conflict-management action on `engram task-sync sync`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SyncConflictAction<'a> {
+    #[default]
+    None,
+    Resolve(&'a str),
+    Abort {
+        id: &'a str,
+        mode: AbortConflictMode,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ConflictPhase {
+    Opening,
+    Open,
+    Publishing,
+    PublishedAwaitingImport,
+}
+
+/// Durable conflict resume record stored under
+/// `<common_git_dir>/engram-task-sync/conflicts/`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SyncConflictState {
+    pub(super) schema_version: u32,
+    pub(super) conflict_id: String,
+    pub(super) project_id: ProjectId,
+    pub(super) remote: String,
+    pub(super) branch: String,
+    pub(super) no_push: bool,
+    pub(super) sync_ref: String,
+    pub(super) local_parent: String,
+    pub(super) incoming_parent: String,
+    pub(super) conflict_worktree: PathBuf,
+    pub(super) include_notes: bool,
+    pub(super) memory_capable_required: bool,
+    pub(super) conflicted_paths: Vec<String>,
+    pub(super) conflicted_path_count: usize,
+    pub(super) phase: ConflictPhase,
+    pub(super) planned_merge_oid: Option<String>,
+    pub(super) created_at: DateTime<Utc>,
+}
+
+/// Durable write-ahead intent persisted before ordinary ref-only export CAS so
+/// any crash across CAS or between SQLite publication and confirming import
+/// recovers cleanly without misclassifying this host's own export as a peer
+/// overlap or wedging on `BaselineHeadMoved`. Task bodies live in the pinned
+/// Git commit (`planned_commit_oid`) and are reconstructed on recovery from
+/// `changed_ids` so the intent file stays compact even for large exports.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SyncExportIntent {
+    pub(super) schema_version: u32,
+    pub(super) owner: ObjectId,
+    pub(super) project_id: ProjectId,
+    pub(super) branch: String,
+    pub(super) sync_ref: String,
+    pub(super) parent_oid: String,
+    pub(super) planned_commit_oid: String,
+    pub(super) next_head: FolderHead,
+    pub(super) task_bytes: u64,
+    pub(super) changed_ids: Vec<WorkId>,
+    pub(super) include_memories: bool,
+    pub(super) confirming_holds: BTreeSet<WorkId>,
+}
+
+/// Exclusive per-branch lock for ref-only sync and conflict operations under
+/// `<common_git_dir>/engram-task-sync/`.
+pub(super) struct SyncLock {
+    _lock: HeldLock,
+}
+
+fn ensure_confined_child(parent: &PrivateDirectory, name: &str) -> Result<PrivateDirectory> {
+    let child_name = Path::new(name);
+    match parent.child(child_name) {
+        Ok(dir) => Ok(dir),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            match parent.create_child(child_name) {
+                Ok(dir) => {
+                    sync_private_dir(&dir)?;
+                    sync_private_dir(parent)?;
+                    Ok(dir)
+                }
+                Err(create_err)
+                    if create_err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    parent.child(child_name)
+                }
+                Err(create_err) => Err(create_err),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_admin_handles(common_git_dir: &Path) -> Result<(PrivateDirectory, PrivateDirectory)> {
+    let common_dir = PrivateDirectory::open(common_git_dir)?;
+    let admin_dir = ensure_confined_child(&common_dir, "engram-task-sync")?;
+    Ok((common_dir, admin_dir))
+}
+
+fn exports_dir_handles(
+    common_git_dir: &Path,
+) -> Result<(PrivateDirectory, PrivateDirectory, PrivateDirectory)> {
+    let (common_dir, admin_dir) = sync_admin_handles(common_git_dir)?;
+    let exports_dir = ensure_confined_child(&admin_dir, "exports")?;
+    Ok((common_dir, admin_dir, exports_dir))
+}
+
+fn conflicts_dir_handles(
+    common_git_dir: &Path,
+) -> Result<(PrivateDirectory, PrivateDirectory, PrivateDirectory)> {
+    let (common_dir, admin_dir) = sync_admin_handles(common_git_dir)?;
+    let conflicts_dir = ensure_confined_child(&admin_dir, "conflicts")?;
+    Ok((common_dir, admin_dir, conflicts_dir))
+}
+
+/// Read `<common_git_dir>/shallow` strictly through a confined no-follow
+/// directory handle so isolated merge environments inherit the exact same
+/// pinned shallow boundary as the main repository.
+pub(super) fn read_repo_shallow_bytes(common_git_dir: &Path) -> Result<Option<Vec<u8>>> {
+    let common_dir = PrivateDirectory::open(common_git_dir)?;
+    common_dir.read(Path::new("shallow"))
+}
+
+pub(super) fn sync_admin_dir(common_git_dir: &Path) -> Result<ConfinedDir> {
+    let (_, admin_dir) = sync_admin_handles(common_git_dir)?;
+    ConfinedDir::new(admin_dir, &common_git_dir.join("engram-task-sync"))
+}
+
+fn branch_key(project: &ProjectId, branch: &str) -> String {
+    ObjectId::from_canonical_bytes(format!("{}\0{branch}", project.0).as_bytes()).to_string()
+}
+
+fn conflict_incoming_pin_prefix(project: &ProjectId, branch: &str) -> String {
+    format!("refs/engram/conflicts/{}/", branch_key(project, branch))
+}
+
+fn conflict_incoming_pin_ref(project: &ProjectId, branch: &str, conflict_id: &str) -> String {
+    format!(
+        "{}{conflict_id}/incoming",
+        conflict_incoming_pin_prefix(project, branch)
+    )
+}
+
+fn conflict_planned_pin_ref(project: &ProjectId, branch: &str, conflict_id: &str) -> String {
+    format!(
+        "{}{conflict_id}/planned",
+        conflict_incoming_pin_prefix(project, branch)
+    )
+}
+
+fn short_branch_key(project: &ProjectId, branch: &str) -> String {
+    branch_key(project, branch)[..16].to_owned()
+}
+
+pub(super) fn branch_staging_dir(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<ConfinedDir> {
+    let (_, admin_dir) = sync_admin_handles(common_git_dir)?;
+    let staging_root = ensure_confined_child(&admin_dir, "s")?;
+    let key = short_branch_key(project, branch);
+    let staging_dir = ensure_confined_child(&staging_root, &key)?;
+    ConfinedDir::new(
+        staging_dir,
+        &common_git_dir.join("engram-task-sync").join("s").join(key),
+    )
+}
+
+fn export_planned_pin_ref(project: &ProjectId, branch: &str) -> String {
+    format!(
+        "refs/engram/exports/{}/planned",
+        branch_key(project, branch)
+    )
+}
+
+/// Pin a planned ref-only export commit before writing the export intent so
+/// `git gc` cannot prune the commit if CAS fails ambiguously before recovery.
+pub(super) async fn pin_export_planned_commit(
+    code_checkout: &Path,
+    project: &ProjectId,
+    branch: &str,
+    commit_oid: &str,
+) -> Result<()> {
+    let pin = export_planned_pin_ref(project, branch);
+    ordinary::checked(
+        git::command(
+            code_checkout,
+            &["update-ref", "--no-deref", &pin, commit_oid],
+        ),
+        "pin planned sync export commit",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remove the branch's planned export pin ref once the export intent is done.
+pub(super) async fn unpin_export_planned_commit(
+    code_checkout: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<()> {
+    delete_ref_in(code_checkout, &export_planned_pin_ref(project, branch)).await
+}
+
+/// Under the branch's exclusive `SyncLock`, remove any orphaned private staging
+/// directories under `<common_git_dir>/engram-task-sync/s/<short_branch_key>/`
+/// and any unreferenced conflict/export pin refs not owned by the active
+/// conflict record. Never touches `MAIN/.engram-conflicts/` or any other
+/// branch's state.
+pub(super) async fn sweep_unreferenced_conflict_staging_and_pins(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+    active_conflict_id: Option<&str>,
+    has_export_intent: bool,
+) -> Result<()> {
+    let (_, admin_dir) = sync_admin_handles(common_git_dir)?;
+    if let Ok(staging_root) = admin_dir.child(Path::new("s"))
+        && let Ok(staging_handle) =
+            staging_root.child(Path::new(&short_branch_key(project, branch)))
+    {
+        let _ =
+            staging_handle.remove_dir_contents(MAX_CONFLICT_REMOVE_DEPTH, MAX_CONFLICT_DIR_ENTRIES);
+    }
+
+    if !has_export_intent {
+        let _ = unpin_export_planned_commit(code_checkout, project, branch).await;
+    }
+
+    let prefix = conflict_incoming_pin_prefix(project, branch);
+    let active_incoming_pin =
+        active_conflict_id.map(|id| conflict_incoming_pin_ref(project, branch, id));
+    let active_planned_pin =
+        active_conflict_id.map(|id| conflict_planned_pin_ref(project, branch, id));
+    let out = ordinary::run(
+        git::command(
+            code_checkout,
+            &["for-each-ref", "--format=%(refname)", "--", &prefix],
+        ),
+        "list branch conflict incoming pin refs",
+    )
+    .await?;
+    if out.status.success() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let reference = line.trim();
+            if reference.is_empty()
+                || active_incoming_pin
+                    .as_deref()
+                    .is_some_and(|keep| keep == reference)
+                || active_planned_pin
+                    .as_deref()
+                    .is_some_and(|keep| keep == reference)
+            {
+                continue;
+            }
+            let _ = delete_ref_in(code_checkout, reference).await;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `file_name` strictly through retained no-follow
+/// `PrivateDirectory` handles (shared size ceiling + temp file + `fsync` +
+/// same-directory rename), then durably flush the published entry and its
+/// ancestry:
+/// - On Unix: flushes `dir` and every known admin ancestor bottom-up via
+///   `fsync` on the directory handles.
+/// - On Windows: re-opens the renamed target file through the confined handle
+///   with write access (without truncating) and calls `FlushFileBuffers`
+///   (`sync_file`), flushing the post-rename MFT/directory-index transaction
+///   and any newly created parent directory entries in the NTFS journal.
+fn write_file_atomic_confined(
+    dir: &PrivateDirectory,
+    ancestors: &[&PrivateDirectory],
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    ensure!(
+        bytes.len() <= MAX_ADMIN_STATE_BYTES,
+        "persisted task-sync admin record {file_name} ({} bytes) exceeds the {MAX_ADMIN_STATE_BYTES}-byte limit",
+        bytes.len()
+    );
+    let tmp_name = format!("tmp-{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = Path::new(&tmp_name);
+    let mut file = dir.open_file(tmp_path, true, true)?;
+    if let Err(error) = file
+        .write_all(bytes)
+        .and_then(|()| crate::durability::sync_file(&file))
+    {
+        drop(file);
+        let _ = dir.dir().remove_file(tmp_path);
+        return Err(error).with_context(|| format!("writing temporary file for {file_name}"));
+    }
+    drop(file);
+    if let Err(error) = dir.dir().rename(tmp_path, dir.dir(), Path::new(file_name)) {
+        let _ = dir.dir().remove_file(tmp_path);
+        return Err(error).with_context(|| format!("persisting {file_name}"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = ancestors;
+        if !crate::durability::ephemeral_test_io() {
+            let published = dir.open_for_sync(Path::new(file_name))?;
+            crate::durability::sync_file(&published)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        sync_private_dir(dir)?;
+        for ancestor in ancestors {
+            sync_private_dir(ancestor)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn acquire_sync_lock(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<SyncLock> {
+    let (_, admin_dir) = sync_admin_handles(common_git_dir)?;
+    let lock_name = format!("sync-{}.lock", branch_key(project, branch));
+    let file = admin_dir.open_lock_file(Path::new(&lock_name))?;
+    let lock = HeldLock::try_acquire(file).map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => crate::task_sync::TaskSyncRefusal::FolderBusy
+            .invalid(
+                "another task-sync operation is running for this project and branch; retry when it finishes",
+            )
+            .into(),
+        std::fs::TryLockError::Error(io) => {
+            anyhow::Error::from(io).context("locking the project task-sync admin state")
+        }
+    })?;
+    Ok(SyncLock { _lock: lock })
+}
+
+fn branch_state_file_name(project: &ProjectId, branch: &str) -> String {
+    format!("{}.json", branch_key(project, branch))
+}
+
+pub(super) fn export_intent_path(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<PathBuf> {
+    let _ = exports_dir_handles(common_git_dir)?;
+    Ok(common_git_dir
+        .join("engram-task-sync")
+        .join("exports")
+        .join(branch_state_file_name(project, branch)))
+}
+
+pub(super) fn has_export_intent(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<bool> {
+    let (_, _, exports_dir) = exports_dir_handles(common_git_dir)?;
+    Ok(exports_dir
+        .dir()
+        .try_exists(Path::new(&branch_state_file_name(project, branch)))?)
+}
+
+pub(super) fn save_export_intent_atomic(
+    common_git_dir: &Path,
+    intent: &SyncExportIntent,
+) -> Result<()> {
+    let (common_dir, admin_dir, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(&intent.project_id, &intent.branch);
+    let bytes = serde_json::to_vec(intent)?;
+    write_file_atomic_confined(&exports_dir, &[&admin_dir, &common_dir], &file_name, &bytes)
+}
+
+pub(super) fn load_export_intent(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<Option<SyncExportIntent>> {
+    let (_, _, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(project, branch);
+    let display_path = common_git_dir
+        .join("engram-task-sync")
+        .join("exports")
+        .join(&file_name);
+    let Some(bytes) = exports_dir
+        .read_bounded_up_to(Path::new(&file_name), MAX_ADMIN_STATE_BYTES)
+        .with_context(|| {
+            format!(
+                "reading export intent {} (inspect or remove it if corrupted before retrying)",
+                display_path.display()
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let intent: SyncExportIntent = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing export intent {}", display_path.display()))?;
+    ensure!(
+        intent.schema_version == EXPORT_INTENT_SCHEMA_VERSION,
+        "unsupported export intent schema version {}",
+        intent.schema_version
+    );
+    ensure!(
+        intent.project_id == *project
+            && intent.branch == branch
+            && intent.sync_ref == sync_ref_name(branch),
+        "export intent {} does not match project {} and branch {branch}",
+        display_path.display(),
+        project.0
+    );
+    Ok(Some(intent))
+}
+
+pub(super) fn remove_export_intent(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<()> {
+    let (common_dir, admin_dir, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(project, branch);
+    match exports_dir.dir().remove_file(Path::new(&file_name)) {
+        Ok(()) => {
+            // Best-effort post-unlink directory flushes, matching
+            // `remove_conflict_state`: once the intent file is unlinked,
+            // do not fail a completed sync on a directory fsync error.
+            let _ = sync_private_dir(&exports_dir);
+            let _ = sync_private_dir(&admin_dir);
+            let _ = sync_private_dir(&common_dir);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn load_conflict_state(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<Option<SyncConflictState>> {
+    let (_, _, conflicts_dir) = conflicts_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(project, branch);
+    let display_path = common_git_dir
+        .join("engram-task-sync")
+        .join("conflicts")
+        .join(&file_name);
+    let Some(bytes) = conflicts_dir
+        .read_bounded_up_to(Path::new(&file_name), MAX_ADMIN_STATE_BYTES)
+        .with_context(|| {
+            format!(
+                "reading conflict state {} (inspect or remove it if corrupted before retrying)",
+                display_path.display()
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let state: SyncConflictState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing conflict state {}", display_path.display()))?;
+    ensure!(
+        state.schema_version == CONFLICT_STATE_SCHEMA_VERSION,
+        "unsupported conflict state schema version {}",
+        state.schema_version
+    );
+    ensure!(
+        state.project_id == *project
+            && state.branch == branch
+            && state.sync_ref == sync_ref_name(branch),
+        "conflict state {} does not match project {} and branch {branch}",
+        display_path.display(),
+        project.0
+    );
+    let parsed_id = uuid::Uuid::parse_str(&state.conflict_id)
+        .with_context(|| format!("invalid conflict id in {}", display_path.display()))?;
+    let expected_worktree = code_checkout
+        .join(CONFLICTS_DIR_NAME)
+        .join(parsed_id.to_string());
+    ensure!(
+        state.conflict_worktree == expected_worktree,
+        "conflict state worktree {} does not match expected isolated directory {}",
+        state.conflict_worktree.display(),
+        expected_worktree.display()
+    );
+    Ok(Some(state))
+}
+
+pub(super) fn save_conflict_state_atomic(
+    common_git_dir: &Path,
+    state: &SyncConflictState,
+) -> Result<()> {
+    let (common_dir, admin_dir, conflicts_dir) = conflicts_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(&state.project_id, &state.branch);
+    let bytes = serde_json::to_vec_pretty(state)?;
+    write_file_atomic_confined(
+        &conflicts_dir,
+        &[&admin_dir, &common_dir],
+        &file_name,
+        &bytes,
+    )
+}
+
+pub(super) fn remove_conflict_state(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<()> {
+    let (common_dir, admin_dir, conflicts_dir) = conflicts_dir_handles(common_git_dir)?;
+    let file_name = branch_state_file_name(project, branch);
+    match conflicts_dir.dir().remove_file(Path::new(&file_name)) {
+        Ok(()) => {
+            // Once unlink succeeds, the durable record is removed; flush
+            // parent directories best-effort so a post-unlink flush failure
+            // never reports an error after the binding is already gone.
+            let _ = sync_private_dir(&conflicts_dir);
+            let _ = sync_private_dir(&admin_dir);
+            let _ = sync_private_dir(&common_dir);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Durable recovery marker written before a legacy migration or descendant
+/// adoption that confirms a pending `FolderWrite` journal. Bound to the
+/// original journal's `journal_owner`, `recorded_head_id`, and `journal_parent`
+/// so a replacement manual export in the same slot is preserved for normal
+/// adoption rather than misclassified as the interrupted migration's journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SyncLegacyJournalMarker {
+    pub(super) schema_version: u32,
+    pub(super) project_id: ProjectId,
+    pub(super) branch: String,
+    pub(super) candidate_commit: String,
+    pub(super) include_notes: bool,
+    pub(super) include_memories: bool,
+    pub(super) journal_owner: ObjectId,
+    pub(super) recorded_head_id: ObjectId,
+    pub(super) journal_parent: Option<directory::ExportParent>,
+}
+
+fn legacy_journal_marker_file_name(project: &ProjectId, branch: &str) -> String {
+    format!("legacy-journal-{}.json", branch_key(project, branch))
+}
+
+pub(super) fn legacy_journal_marker_path(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<PathBuf> {
+    let _ = exports_dir_handles(common_git_dir)?;
+    Ok(common_git_dir
+        .join("engram-task-sync")
+        .join("exports")
+        .join(legacy_journal_marker_file_name(project, branch)))
+}
+
+pub(super) fn load_legacy_journal_marker(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<Option<SyncLegacyJournalMarker>> {
+    let (_, _, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let file_name = legacy_journal_marker_file_name(project, branch);
+    let display_path = common_git_dir
+        .join("engram-task-sync")
+        .join("exports")
+        .join(&file_name);
+    let Some(bytes) = exports_dir
+        .read_bounded_up_to(Path::new(&file_name), MAX_ADMIN_STATE_BYTES)
+        .with_context(|| {
+            format!(
+                "reading legacy journal recovery marker {}",
+                display_path.display()
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let marker: SyncLegacyJournalMarker = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "parsing legacy journal recovery marker {}",
+            display_path.display()
+        )
+    })?;
+    ensure!(
+        marker.schema_version == EXPORT_INTENT_SCHEMA_VERSION,
+        "unsupported legacy journal recovery marker schema version {}",
+        marker.schema_version
+    );
+    ensure!(
+        marker.project_id == *project && marker.branch == branch,
+        "legacy journal recovery marker {} does not match project {} and branch {branch}",
+        display_path.display(),
+        project.0
+    );
+    Ok(Some(marker))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_legacy_journal_marker_atomic(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+    candidate_commit: &str,
+    include_notes: bool,
+    include_memories: bool,
+    journal_owner: ObjectId,
+    recorded_head_id: ObjectId,
+    journal_parent: Option<directory::ExportParent>,
+) -> Result<()> {
+    let (common_dir, admin_dir, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let marker = SyncLegacyJournalMarker {
+        schema_version: EXPORT_INTENT_SCHEMA_VERSION,
+        project_id: project.clone(),
+        branch: branch.to_owned(),
+        candidate_commit: candidate_commit.to_owned(),
+        include_notes,
+        include_memories,
+        journal_owner,
+        recorded_head_id,
+        journal_parent,
+    };
+    let file_name = legacy_journal_marker_file_name(project, branch);
+    let bytes = serde_json::to_vec(&marker)?;
+    write_file_atomic_confined(&exports_dir, &[&admin_dir, &common_dir], &file_name, &bytes)
+}
+
+pub(super) fn remove_legacy_journal_marker(
+    common_git_dir: &Path,
+    project: &ProjectId,
+    branch: &str,
+) -> Result<()> {
+    let (common_dir, admin_dir, exports_dir) = exports_dir_handles(common_git_dir)?;
+    let file_name = legacy_journal_marker_file_name(project, branch);
+    match exports_dir.dir().remove_file(Path::new(&file_name)) {
+        Ok(()) => {
+            let _ = sync_private_dir(&exports_dir);
+            let _ = sync_private_dir(&admin_dir);
+            let _ = sync_private_dir(&common_dir);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Ensure `/.engram-conflicts/` is listed in `<common_git_dir>/info/exclude`
+/// strictly through confined no-follow directory handles under a shared lock
+/// using append mode (`O_APPEND` / `FILE_APPEND_DATA`) so concurrent external
+/// editors saving unrelated ignore rules are never clobbered.
+pub(super) fn ensure_conflicts_excluded(common_git_dir: &Path) -> Result<()> {
+    let (common_dir, admin_dir) = sync_admin_handles(common_git_dir)?;
+    let lock_file = admin_dir.open_lock_file(Path::new("info-exclude.lock"))?;
+    let _held = HeldLock::try_acquire(lock_file).map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => crate::task_sync::TaskSyncRefusal::FolderBusy
+            .invalid("another Engram operation is updating Git info/exclude; retry shortly")
+            .into(),
+        std::fs::TryLockError::Error(io) => {
+            anyhow::Error::from(io).context("locking Git info/exclude update")
+        }
+    })?;
+
+    let info_dir = ensure_confined_child(&common_dir, "info")?;
+    let entry = format!("/{CONFLICTS_DIR_NAME}/");
+    let existing = match info_dir.read_bounded_up_to(Path::new("exclude"), MAX_ADMIN_STATE_BYTES)? {
+        Some(bytes) => String::from_utf8(bytes).context("Git info/exclude is not valid UTF-8")?,
+        None => String::new(),
+    };
+    if existing.lines().any(|line| line == entry) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_INFO_EXCLUDE_APPEND.with(std::cell::Cell::take) {
+        hook()?;
+    }
+    // Lead with `\n` unconditionally so even if an external editor concurrently
+    // wrote a rule without a trailing newline between our read and append,
+    // `/.engram-conflicts/` always lands on its own line (blank lines are
+    // ignored by Git).
+    let append_bytes = format!("\n{entry}\n");
+    let mut file = info_dir.open_for_append(Path::new("exclude"))?;
+    file.write_all(append_bytes.as_bytes())?;
+    crate::durability::sync_file(&file)?;
+    sync_private_dir(&info_dir)?;
+    sync_private_dir(&common_dir)?;
+    Ok(())
+}
+
+/// Verify that Git in `code_checkout` effectively ignores both
+/// `.engram-conflicts/` and editable files inside it (so a higher-precedence
+/// `.gitignore` negation or a later negation in `.git/info/exclude` cannot
+/// expose task or memory conflict text to `git add -A`).
+async fn verify_conflicts_effectively_ignored(
+    code_checkout: &Path,
+    conflict_id: &str,
+) -> Result<()> {
+    let dir_probe = format!("{CONFLICTS_DIR_NAME}/");
+    let file_probe = format!("{CONFLICTS_DIR_NAME}/{conflict_id}/.engram/tasks/probe.json");
+    let output = ordinary::run(
+        git::command(
+            code_checkout,
+            &["check-ignore", "--no-index", "--", &dir_probe, &file_probe],
+        ),
+        "verify isolated conflict directory ignore policy",
+    )
+    .await?;
+    ensure!(
+        output.status.success() || output.status.code() == Some(1),
+        "Git could not verify ignore policy for {dir_probe} ({})",
+        output.status
+    );
+    let ignored: BTreeSet<&str> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if output.status.success()
+        && ignored.contains(dir_probe.as_str())
+        && ignored.contains(file_probe.as_str())
+    {
+        return Ok(());
+    }
+    let verbose = ordinary::run(
+        git::command(
+            code_checkout,
+            &[
+                "check-ignore",
+                "-v",
+                "-n",
+                "--no-index",
+                "--",
+                &dir_probe,
+                &file_probe,
+            ],
+        ),
+        "inspect overriding ignore policy for isolated conflict directory",
+    )
+    .await?;
+    let mut overriding_rule = None;
+    if verbose.status.success() || verbose.status.code() == Some(1) {
+        for line in std::str::from_utf8(&verbose.stdout)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+        {
+            if let Some((meta, path)) = line.split_once('\t')
+                && meta != "::"
+                && meta.contains(":!")
+            {
+                overriding_rule = Some(format!("{meta} (matched {path})"));
+                break;
+            }
+        }
+    }
+    if let Some(rule) = overriding_rule {
+        bail!(
+            "isolated conflict directory {dir_probe} is not effectively ignored in {} because ignore rule `{}` overrides `/{dir_probe}`; remove or narrow that negation rule before retrying sync",
+            crate::terminal_error_command(&code_checkout.display().to_string()),
+            crate::terminal_error_command(&rule),
+        );
+    }
+    bail!(
+        "isolated conflict directory {dir_probe} is not effectively ignored in {}; a negation rule in `.gitignore`, `.git/info/exclude`, or global Git excludes overrides `/{dir_probe}` and would expose conflict files to `git add -A`. Remove the overriding negation rule before retrying sync",
+        crate::terminal_error_command(&code_checkout.display().to_string()),
+    )
+}
+
+/// Open the verified non-symlink/non-junction `.engram-conflicts` directory
+/// under `code_checkout`, creating it if absent, installing a self-ignoring
+/// `.engram-conflicts/.gitignore` (`*\n`) if absent (or refusing if an existing
+/// `.engram-conflicts/.gitignore` is not valid UTF-8 or lacks an exact
+/// catch-all `*` rule with no later negation) so concurrent edits to the root
+/// `.gitignore` or `.git/info/exclude` cannot unignore materialized conflict
+/// files, and flushing directory metadata.
+fn ensure_confined_conflicts_root(
+    code_checkout: &Path,
+) -> Result<(PrivateDirectory, PrivateDirectory)> {
+    let code_dir = PrivateDirectory::open(code_checkout)?;
+    let name = Path::new(CONFLICTS_DIR_NAME);
+    let dir = match code_dir.child(name) {
+        Ok(dir) => dir,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let dir = code_dir.create_child(name)?;
+            sync_private_dir(&code_dir)?;
+            dir
+        }
+        Err(error) => return Err(error),
+    };
+    match dir.read_bounded_up_to(Path::new(".gitignore"), MAX_ADMIN_STATE_BYTES)? {
+        None => {
+            write_file_atomic_confined(&dir, &[&code_dir], ".gitignore", b"*\n")?;
+        }
+        Some(bytes) => {
+            let text = std::str::from_utf8(&bytes).with_context(|| {
+                format!(
+                    "{CONFLICTS_DIR_NAME}/.gitignore in {} is not valid UTF-8",
+                    crate::terminal_error_command(&code_checkout.display().to_string())
+                )
+            })?;
+            // Require an independently protective catch-all `*` rule with no
+            // later negation (`!...`) so `.engram-conflicts/` remains
+            // self-ignoring even if higher-level `.gitignore` or `info/exclude`
+            // is edited concurrently after preflight. `str::lines()` strips at
+            // most one `\r` before `\n` (matching Git's single-CR-before-LF
+            // handling so malformed `*\r\r\n` does not match `*`, and
+            // conservatively rejecting an unterminated bare `*\r` at EOF).
+            let mut protected = false;
+            for line in text.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line == "*" {
+                    protected = true;
+                } else if line.starts_with('!') {
+                    protected = false;
+                }
+            }
+            ensure!(
+                protected,
+                "existing {CONFLICTS_DIR_NAME}/.gitignore in {} does not independently ignore all conflict files (expected a catch-all `*` rule with no later negation); update or remove it before retrying sync",
+                crate::terminal_error_command(&code_checkout.display().to_string())
+            );
+        }
+    }
+    Ok((code_dir, dir))
+}
+
+/// Open an existing verified non-symlink/non-junction `.engram-conflicts`
+/// directory under `code_checkout`, returning `Ok(None)` if absent.
+fn open_confined_conflicts_root(code_checkout: &Path) -> Result<Option<PrivateDirectory>> {
+    let code_dir = PrivateDirectory::open(code_checkout)?;
+    match code_dir.child(Path::new(CONFLICTS_DIR_NAME)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanByteBudgets {
+    text_file: u64,
+    evidence_file: u64,
+    text_total: u64,
+    evidence_total: u64,
+}
+
+impl ScanByteBudgets {
+    fn for_opening() -> Self {
+        Self {
+            text_file: MAX_CONFLICT_OPEN_TEXT_BYTES,
+            evidence_file: evidence_limits::MAX_PACK_BYTES as u64,
+            text_total: (directory::MAX_TREE_BYTES as u64)
+                .saturating_mul(CONFLICT_OPEN_EXPANSION_FACTOR),
+            evidence_total: evidence_limits::MAX_COMPONENT_BYTES as u64,
+        }
+    }
+
+    fn for_resolution() -> Self {
+        Self {
+            text_file: directory::MAX_FILE_BYTES,
+            evidence_file: evidence_limits::MAX_PACK_BYTES as u64,
+            text_total: directory::MAX_TREE_BYTES as u64,
+            evidence_total: evidence_limits::MAX_COMPONENT_BYTES as u64,
+        }
+    }
+}
+
+struct ScanAccumulator {
+    seen_entries: usize,
+    text_total_bytes: u64,
+    evidence_total_bytes: u64,
+    engram_files: BTreeMap<String, Vec<u8>>,
+    extras: Vec<String>,
+}
+
+type WorktreeScan = (BTreeMap<String, Vec<u8>>, Vec<String>);
+
+fn scan_confined_worktree_rec(
+    dir: &PrivateDirectory,
+    prefix: &str,
+    depth: usize,
+    budgets: ScanByteBudgets,
+    acc: &mut ScanAccumulator,
+) -> Result<()> {
+    for os_name in dir.names(MAX_CONFLICT_DIR_ENTRIES)? {
+        acc.seen_entries = acc.seen_entries.saturating_add(1);
+        ensure!(
+            acc.seen_entries <= MAX_CONFLICT_DIR_ENTRIES,
+            "conflict directory exceeds entry count bound"
+        );
+        if prefix.is_empty() && os_name == ".git" {
+            continue;
+        }
+        let name_str = os_name
+            .to_str()
+            .context("non-UTF8 path in conflict directory")?;
+        let rel_str = if prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        let child_name = Path::new(name_str);
+        let meta = dir.dir().symlink_metadata(child_name)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "conflict directory contains a symbolic link: {rel_str}"
+        );
+        if meta.is_dir() {
+            ensure!(
+                depth < MAX_CONFLICT_DIR_DEPTH,
+                "conflict directory exceeds maximum nesting depth: {rel_str}"
+            );
+            let child = dir.child(child_name)?;
+            scan_confined_worktree_rec(&child, &rel_str, depth + 1, budgets, acc)?;
+            continue;
+        }
+        ensure!(
+            meta.is_file(),
+            "conflict directory contains irregular entry: {rel_str}"
+        );
+        let Some(inner) = rel_str.strip_prefix(".engram/") else {
+            acc.extras.push(rel_str);
+            continue;
+        };
+        let is_evidence = inner.starts_with("evidence/");
+        let (file_limit, remaining_budget) = if is_evidence {
+            (
+                budgets.evidence_file,
+                budgets
+                    .evidence_total
+                    .saturating_sub(acc.evidence_total_bytes),
+            )
+        } else {
+            (
+                budgets.text_file,
+                budgets.text_total.saturating_sub(acc.text_total_bytes),
+            )
+        };
+        let read_cap = file_limit.min(remaining_budget);
+        let file = dir.open_file(child_name, false, false)?;
+        let mut bytes = Vec::new();
+        file.take(read_cap.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let byte_len = u64::try_from(bytes.len())?;
+        ensure!(
+            byte_len <= file_limit,
+            "conflict file .engram/{inner} exceeds the per-file size limit ({file_limit} bytes)"
+        );
+        ensure!(
+            byte_len <= remaining_budget,
+            "conflict directory exceeds the aggregate size limit before reading .engram/{inner}"
+        );
+        if is_evidence {
+            acc.evidence_total_bytes = acc.evidence_total_bytes.saturating_add(byte_len);
+        } else {
+            acc.text_total_bytes = acc.text_total_bytes.saturating_add(byte_len);
+        }
+        acc.engram_files.insert(inner.to_owned(), bytes);
+    }
+    Ok(())
+}
+
+fn scan_verified_worktree(
+    root: &PrivateDirectory,
+    budgets: ScanByteBudgets,
+) -> Result<WorktreeScan> {
+    let mut acc = ScanAccumulator {
+        seen_entries: 0,
+        text_total_bytes: 0,
+        evidence_total_bytes: 0,
+        engram_files: BTreeMap::new(),
+        extras: Vec::new(),
+    };
+    scan_confined_worktree_rec(root, "", 0, budgets, &mut acc)?;
+    acc.extras.sort();
+    Ok((acc.engram_files, acc.extras))
+}
+
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn sync_private_dir(dir: &PrivateDirectory) -> Result<()> {
+    if crate::durability::ephemeral_test_io() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let dir_handle = dir.dir().open(".")?;
+        crate::durability::sync_file(&dir_handle)?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Write a map of `.engram/<rel>` files strictly through a verified confined
+/// `PrivateDirectory` handle (using `create_child` and `open_file(..., true, true)`
+/// with `FollowSymlinks::No`), flushing every file and directory entry before
+/// returning so `Opening` never advances to `Open` with unpersisted files.
+///
+/// Exploits the lexicographical order of `BTreeMap` to retain only an O(depth)
+/// stack of open directory handles, flushing and releasing each subdirectory
+/// handle as soon as its subtree completes so large memory trees never exhaust
+/// per-process file descriptor limits.
+fn materialize_engram_files_confined(
+    target_root: &PrivateDirectory,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let engram_dir = target_root.create_child(Path::new(".engram"))?;
+    let mut dir_stack: Vec<(String, PrivateDirectory)> = Vec::new();
+    for (relative, bytes) in files {
+        let components: Vec<&str> = relative.split('/').collect();
+        ensure!(
+            !components.is_empty()
+                && components
+                    .iter()
+                    .all(|part| !part.is_empty() && *part != "." && *part != ".."),
+            "unsafe materialized path .engram/{relative}"
+        );
+        let (file_name, dir_parts) = components.split_last().context("empty materialized path")?;
+        ensure!(
+            dir_parts.len() <= MAX_CONFLICT_DIR_DEPTH,
+            "materialized path .engram/{relative} exceeds maximum directory nesting depth"
+        );
+
+        // Unwind any completed subtrees deepest-first, flushing and dropping
+        // their handles before descending into sibling subtrees.
+        let common_prefix = dir_stack
+            .iter()
+            .zip(dir_parts.iter())
+            .take_while(|((existing, _), part)| existing.as_str() == **part)
+            .count();
+        while dir_stack.len() > common_prefix {
+            if let Some((_, finished_dir)) = dir_stack.pop() {
+                sync_private_dir(&finished_dir)?;
+            }
+        }
+
+        // Descend into any new path components, creating missing subdirectories.
+        for &part in &dir_parts[common_prefix..] {
+            let parent = dir_stack.last().map_or(&engram_dir, |(_, dir)| dir);
+            let next_name = Path::new(part);
+            let next = match parent.child(next_name) {
+                Ok(existing) => existing,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    parent.create_child(next_name)?
+                }
+                Err(error) => return Err(error),
+            };
+            dir_stack.push((part.to_owned(), next));
+        }
+
+        let dir = dir_stack.last().map_or(&engram_dir, |(_, dir)| dir);
+        let mut file = dir.open_file(Path::new(file_name), true, true)?;
+        file.write_all(bytes)?;
+        crate::durability::sync_file(&file)?;
+    }
+
+    while let Some((_, finished_dir)) = dir_stack.pop() {
+        sync_private_dir(&finished_dir)?;
+    }
+    sync_private_dir(&engram_dir)?;
+    sync_private_dir(target_root)?;
+    Ok(())
+}
+
+/// Run the importer's full commit-level admission against `commit_oid` before
+/// advancing `sync_ref` via CAS. Validates commit/tree confinement, project
+/// envelope, every task document, full task graph invariants, every memory key
+/// layout/canonical encoding, every inert evidence pack, unknown `.engram`
+/// entries, and aggregate byte/count limits.
+pub(super) fn admit_sync_candidate_commit(
+    code_checkout: &Path,
+    project: &ProjectId,
+    commit_oid: &str,
+    expected_include_notes: bool,
+    memory_capable_required: bool,
+) -> Result<bool> {
+    check_commit_in(code_checkout, commit_oid)?;
+    // Enforce exact per-file and aggregate folder byte bounds across ALL files
+    // under `.engram/` (including `.gitignore` and `.gitattributes`) before
+    // full snapshot admission and CAS.
+    admit_tree_structure_and_bounds_in(code_checkout, commit_oid, false)?;
+    let snapshot = git::read_folder_snapshot_bounded(
+        code_checkout,
+        project,
+        commit_oid,
+        crate::operation_time::MINIMUM,
+    )?;
+    ensure!(
+        snapshot.tasks.envelope.project_id == *project,
+        "candidate sync commit belongs to a different project"
+    );
+    ensure!(
+        snapshot.tasks.envelope.profile.include_notes == expected_include_notes,
+        "candidate sync commit changed notes_included from {expected_include_notes} to {}",
+        snapshot.tasks.envelope.profile.include_notes
+    );
+    let memory_capable = snapshot.tasks.envelope.memory_capable;
+    if memory_capable_required {
+        ensure!(
+            memory_capable,
+            "the data history drops its memory profile. Restore memory_profile in .engram/project.json before publishing"
+        );
+    }
+    // Verify task-to-memory local retirement target closure: every active
+    // memory revision naming a local task must reference a task present in the
+    // candidate commit's task tree so the commit is self-contained and importable.
+    if !snapshot.memories.is_empty() {
+        let task_ids: BTreeSet<WorkId> = snapshot
+            .tasks
+            .tree
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .collect();
+        for (key, history) in &snapshot.memories {
+            if !matches!(
+                history.head,
+                crate::task_sync::memories::Head::Active { .. }
+            ) {
+                continue;
+            }
+            for revision in history.revisions.values() {
+                if let Some(crate::domain::ProjectMemoryRetiringTarget::Local { work_id, .. }) =
+                    &revision.provenance.retiring_target
+                {
+                    ensure!(
+                        task_ids.contains(work_id),
+                        "active project memory `{key}` references local retirement target {}, which is absent from the candidate commit's task tree",
+                        work_id.0
+                    );
+                }
+            }
+        }
+    }
+    Ok(memory_capable)
+}
+
+/// Verify that every local retirement target named by an active memory
+/// revision in `commit_oid` exists in `commit_oid`'s `.engram/tasks/` tree.
+/// Reads only `.engram/memories/` plus the specific referenced task blobs
+/// (O(#memories), never scanning unrelated tasks).
+pub(super) fn admit_memory_retirement_targets_in(
+    code_checkout: &Path,
+    project: &ProjectId,
+    commit_oid: &str,
+) -> Result<()> {
+    let memories = git::read_memory_snapshot(code_checkout, project, commit_oid)?;
+    let mut targets: BTreeMap<WorkId, String> = BTreeMap::new();
+    for (key, history) in &memories {
+        if !matches!(
+            history.head,
+            crate::task_sync::memories::Head::Active { .. }
+        ) {
+            continue;
+        }
+        for revision in history.revisions.values() {
+            if let Some(crate::domain::ProjectMemoryRetiringTarget::Local { work_id, .. }) =
+                &revision.provenance.retiring_target
+            {
+                targets.entry(*work_id).or_insert_with(|| key.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let found = git::read_tasks_with_sizes_at(
+        code_checkout,
+        project,
+        commit_oid,
+        targets.keys().copied(),
+        crate::operation_time::MINIMUM,
+    )?;
+    for (work_id, key) in &targets {
+        ensure!(
+            found.get(work_id).is_some_and(Option::is_some),
+            "active project memory `{key}` references local retirement target {}, which is absent from the candidate commit's task tree",
+            work_id.0
+        );
+    }
+    Ok(())
+}
+
+/// O(1) (+ evidence check only if `.engram/evidence` changed) pre-CAS layout
+/// admission for a remote fast-forward (`previous_tip -> incoming`). Returns
+/// `(memory_capable, memories_changed)` so the paired fenced O(delta) ref
+/// importer skips reading/decoding unchanged memory trees.
+pub(super) fn admit_fast_forward_layout_and_evidence(
+    code_checkout: &Path,
+    project: &ProjectId,
+    previous_tip: &str,
+    incoming: &str,
+    expected_include_notes: bool,
+    memory_capable_required: bool,
+) -> Result<(bool, bool)> {
+    check_commit_in(code_checkout, incoming)?;
+    let envelope = directory::committed_folder_basis_in(code_checkout, incoming)?
+        .context("candidate sync commit is missing .engram/project.json")?;
+    ensure!(
+        envelope.project_id == *project,
+        "candidate sync commit belongs to a different project"
+    );
+    ensure!(
+        envelope.profile.include_notes == expected_include_notes,
+        "candidate sync commit changed notes_included from {expected_include_notes} to {}",
+        envelope.profile.include_notes
+    );
+    let memory_capable = envelope.memory_capable;
+    if memory_capable_required {
+        ensure!(
+            memory_capable,
+            "the data history drops its memory profile. Restore memory_profile in .engram/project.json before publishing"
+        );
+    }
+
+    // O(1): verify direct children of `<incoming>:.engram` (at most 6 entries).
+    let engram_listing = git::query_listing(
+        code_checkout,
+        &["ls-tree", "-z", &format!("{incoming}:.engram")],
+        crate::operation_time::MINIMUM,
+        git::MAX_LISTING_BYTES,
+    )?;
+    let mut incoming_evidence_oid: Option<String> = None;
+    let mut incoming_memories_oid: Option<String> = None;
+    for record in engram_listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let (header, name) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("committed .engram entry is missing its name")?;
+        let mut fields = header.split_ascii_whitespace();
+        let mode = fields.next().context("missing .engram entry mode")?;
+        let kind = fields.next().context("missing .engram entry kind")?;
+        let oid = fields.next().context("missing .engram entry oid")?;
+        match name {
+            "project.json" | ".gitignore" | ".gitattributes" => {
+                ensure!(
+                    mode == "100644" && kind == "blob",
+                    "data tree entry .engram/{name} must be an ordinary 100644 blob"
+                );
+            }
+            "tasks" => {
+                ensure!(
+                    mode == "040000" && kind == "tree",
+                    "data tree entry .engram/tasks must be a tree"
+                );
+            }
+            "memories" => {
+                ensure!(
+                    mode == "040000" && kind == "tree",
+                    "data tree entry .engram/memories must be a tree"
+                );
+                ensure!(
+                    memory_capable,
+                    "memory Git tree requires its advertised project capability"
+                );
+                incoming_memories_oid = Some(oid.to_owned());
+            }
+            "evidence" => {
+                ensure!(
+                    mode == "040000" && kind == "tree",
+                    "data tree entry .engram/evidence must be a tree"
+                );
+                incoming_evidence_oid = Some(oid.to_owned());
+            }
+            _ => {
+                return Err(TaskSyncRefusal::DestinationUnknownEntry
+                    .invalid(format!(
+                        "unexpected .engram/{name} entry in incoming commit"
+                    ))
+                    .into());
+            }
+        }
+    }
+
+    // O(1): inspect `<previous_tip>:.engram`'s `evidence` and `memories` tree
+    // OIDs in one query so unchanged evidence or memory subtrees are never
+    // re-decoded.
+    let mut prev_evidence_oid: Option<String> = None;
+    let mut prev_memories_oid: Option<String> = None;
+    if incoming_evidence_oid.is_some()
+        || incoming_memories_oid.is_some()
+        || memory_capable_required
+        || memory_capable
+    {
+        let prev_listing = git::query_listing(
+            code_checkout,
+            &[
+                "ls-tree",
+                "-z",
+                &format!("{previous_tip}:.engram"),
+                "--",
+                "evidence",
+                "memories",
+            ],
+            crate::operation_time::MINIMUM,
+            git::MAX_LISTING_BYTES,
+        )?;
+        for record in prev_listing
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            if let Ok(line) = std::str::from_utf8(record)
+                && let Some((header, name)) = line.split_once('\t')
+                && let Some(oid) = header.split_ascii_whitespace().nth(2)
+            {
+                match name {
+                    "evidence" => prev_evidence_oid = Some(oid.to_owned()),
+                    "memories" => prev_memories_oid = Some(oid.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(incoming_ev_oid) = incoming_evidence_oid
+        && prev_evidence_oid.as_deref() != Some(incoming_ev_oid.as_str())
+    {
+        git::validate_evidence_at(
+            code_checkout,
+            project,
+            incoming,
+            crate::operation_time::MINIMUM,
+        )?;
+    }
+
+    let memories_changed = prev_memories_oid != incoming_memories_oid;
+    Ok((memory_capable, memories_changed))
+}
+
+pub(super) struct OpenedConflict {
+    pub(super) state: SyncConflictState,
+    pub(super) tasks: Vec<git::GitTaskConflict>,
+}
+
+/// Materialize a genuine divergent merge conflict (or an auto-merged tree that
+/// failed full graph/snapshot admission) by running the hardened Git merge in a
+/// private staging worktree inside `<common_git_dir>/engram-task-sync/staging/`,
+/// then copying the resulting editable `.engram/` files strictly through our
+/// verified confined `PrivateDirectory` handle under
+/// `MAIN/.engram-conflicts/<conflict_id>/`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(super) async fn open_isolated_conflict(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    project: &ProjectId,
+    remote: &str,
+    branch: &str,
+    no_push: bool,
+    sync_ref: &str,
+    local_parent: &str,
+    incoming_parent: &str,
+    include_notes: bool,
+    memory_capable_required: bool,
+    conflicted_paths: Vec<String>,
+    expect_textual_conflict: bool,
+    shallow_bytes: Option<&[u8]>,
+) -> Result<OpenedConflict> {
+    let conflict_id = uuid::Uuid::now_v7().to_string();
+    ensure_conflicts_excluded(common_git_dir)?;
+    verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
+    let conflict_worktree = code_checkout.join(CONFLICTS_DIR_NAME).join(&conflict_id);
+    let pin_ref = conflict_incoming_pin_ref(project, branch, &conflict_id);
+    let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
+    let mut merge_env = IsolatedMergeEnv::new(
+        &staging_dir,
+        common_git_dir,
+        local_parent.len(),
+        shallow_bytes,
+    )?;
+    let mut state_may_be_persisted = false;
+    let mut exposed = false;
+
+    let created = (|| async {
+        // Pin `incoming_parent` while the conflict is open so `git gc` cannot
+        // prune the fetched commit before the agent finishes resolving it.
+        cas_update_ref(code_checkout, &pin_ref, incoming_parent, None).await?;
+
+        let _ = merge_env.create_work_tree()?;
+        ordinary::checked(
+            merge_env.work_tree_command(&["update-ref", "HEAD", local_parent])?,
+            "point isolated staging HEAD at exact local commit",
+        )
+        .await?;
+        ordinary::checked(
+            merge_env.work_tree_command(&["read-tree", "HEAD"])?,
+            "seed isolated staging index at exact local commit",
+        )
+        .await?;
+        ordinary::checked(
+            merge_env.work_tree_command(&["checkout-index", "-a"])?,
+            "materialize local tree in isolated staging directory",
+        )
+        .await?;
+
+        let mut merge_cmd = merge_env.work_tree_command(&[
+            "-c",
+            "user.name=Engram task sync",
+            "-c",
+            "user.email=task-sync@engram.invalid",
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "--no-gpg-sign",
+            "--no-verify-signatures",
+            "--no-overwrite-ignore",
+            "--",
+            incoming_parent,
+        ])?;
+        merge_cmd
+            .env("GIT_AUTHOR_NAME", "Engram task sync")
+            .env("GIT_AUTHOR_EMAIL", "task-sync@engram.invalid")
+            .env("GIT_COMMITTER_NAME", "Engram task sync")
+            .env("GIT_COMMITTER_EMAIL", "task-sync@engram.invalid");
+        let merge_result = ordinary::run(
+            merge_cmd,
+            "materialize conflict in isolated staging directory",
+        )
+        .await?;
+        if expect_textual_conflict {
+            ensure!(
+                merge_result.status.code() == Some(1),
+                "isolated conflict merge did not stop on conflict (status: {})",
+                merge_result.status
+            );
+        } else {
+            ensure!(
+                merge_result.status.success() || merge_result.status.code() == Some(1),
+                "isolated conflict merge failed unexpectedly (status: {})",
+                merge_result.status
+            );
+        }
+
+        // Verify the staging worktree's identity and retain its confined handle
+        // before reading unmerged stages or copying materialized files under
+        // `MAIN/.engram-conflicts/<conflict_id>/`.
+        let stage_handle = merge_env.work_tree_handle()?;
+        let tasks = if merge_result.status.code() == Some(1) {
+            git::read_unmerged_task_text_in_env(&merge_env).await?
+        } else {
+            Vec::new()
+        };
+        let (materialized_files, extras) =
+            scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening())?;
+        ensure!(
+            extras.is_empty(),
+            "isolated conflict merge produced unexpected paths outside .engram/: {}",
+            extras.join(", ")
+        );
+
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_CONFLICT_MATERIALIZE.with(std::cell::Cell::take) {
+            hook()?;
+        }
+        // Re-verify effective Git ignore policy immediately before creating
+        // `.engram-conflicts/` and persisting `Opening`, so a concurrent
+        // `.gitignore` or `info/exclude` edit during scratch merge fails before
+        // creating the conflicts directory.
+        verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
+        let (code_dir, conflicts_root) = ensure_confined_conflicts_root(code_checkout)?;
+        // Re-verify once `.engram-conflicts/.gitignore` is in place so any
+        // pre-existing custom `.engram-conflicts/.gitignore` that unignores
+        // conflict files still fails before persisting `Opening` or exposing
+        // `<conflict_id>`. Because `.engram-conflicts/.gitignore` (`*\n`) has
+        // higher Git precedence than root `.gitignore` and `info/exclude`,
+        // concurrent edits to those higher-level ignore files during `Opening`
+        // persistence or file materialization cannot expose plaintext files.
+        verify_conflicts_effectively_ignored(code_checkout, &conflict_id).await?;
+
+        // Persist a durable `Opening` record BEFORE creating the destination
+        // directory so any crash during materialization leaves a recoverable
+        // conflict record that preserves both the directory and the incoming
+        // pin ref across subsequent sync sweeps. Mark `state_may_be_persisted`
+        // BEFORE attempting the atomic write so an error during post-rename
+        // durability flush never deletes a pin referenced by a landed `Opening`
+        // record (if the rename itself failed, the next sync's sweep removes
+        // any unreferenced pin).
+        let conflicted_path_count = conflicted_paths.len();
+        let sampled_paths: Vec<String> = conflicted_paths
+            .into_iter()
+            .take(MAX_STORED_CONFLICT_PATH_SAMPLES)
+            .collect();
+        let mut state = SyncConflictState {
+            schema_version: CONFLICT_STATE_SCHEMA_VERSION,
+            conflict_id: conflict_id.clone(),
+            project_id: project.clone(),
+            remote: remote.to_owned(),
+            branch: branch.to_owned(),
+            no_push,
+            sync_ref: sync_ref.to_owned(),
+            local_parent: local_parent.to_owned(),
+            incoming_parent: incoming_parent.to_owned(),
+            conflict_worktree: conflict_worktree.clone(),
+            include_notes,
+            memory_capable_required,
+            conflicted_paths: sampled_paths,
+            conflicted_path_count,
+            phase: ConflictPhase::Opening,
+            planned_merge_oid: None,
+            created_at: Utc::now(),
+        };
+        state_may_be_persisted = true;
+        save_conflict_state_atomic(common_git_dir, &state)?;
+
+        let dest_handle = conflicts_root.create_child(Path::new(&conflict_id))?;
+        exposed = true;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.with(std::cell::Cell::take)
+        {
+            hook()?;
+        }
+        materialize_engram_files_confined(&dest_handle, &materialized_files)?;
+        sync_private_dir(&conflicts_root)?;
+        sync_private_dir(&code_dir)?;
+
+        state.phase = ConflictPhase::Open;
+        save_conflict_state_atomic(common_git_dir, &state)?;
+        Ok(OpenedConflict { state, tasks })
+    })()
+    .await;
+
+    // `merge_env` drops here, removing the private scratch Git dir and staging
+    // worktree inside `<common_git_dir>/engram-task-sync/s/<short_branch_key>/`
+    // without ever touching repo-wide `git worktree` state.
+    drop(merge_env);
+
+    if created.is_err() && !state_may_be_persisted && !exposed {
+        let _ = delete_ref_in(code_checkout, &pin_ref).await;
+    }
+    created
+}
+
+/// Validate the agent's text-edited resolution in the isolated directory with
+/// the importer's full commit admission, both-parent memory publication rules,
+/// and the current fetched remote tip's memory immutability and retirement
+/// checks, then fence SQLite admission, pinning, write-ahead intent
+/// (`planned_merge_oid`), and CAS `update-ref` inside one SQLite write
+/// transaction so no concurrent local claim or memory write can slip between
+/// admission and ref publication. Returns `(published_oid, memory_capable,
+/// already_imported_in_tx)`.
+pub(super) async fn publish_conflict_resolution<F, Fut>(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    state: &mut SyncConflictState,
+    validate_merge_memories: impl Fn(&str, &str, &str) -> Result<()>,
+    validate_remote_memories: F,
+    fenced_import_and_publish: impl FnOnce(&str, bool, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<(String, bool, bool)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let admin_dir = sync_admin_dir(common_git_dir)?;
+    let resolve_cmd = format_resolve_conflict_command(
+        &state.conflict_id,
+        &state.remote,
+        &state.branch,
+        state.no_push,
+    );
+    let abort_keep_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, false);
+    let abort_discard_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, true);
+    if state.phase == ConflictPhase::Opening {
+        bail!(
+            "conflict {} did not finish materializing its editable directory at {}; inspect any partial files, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
+            state.conflict_id,
+            crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+        );
+    }
+
+    // If an earlier attempt already persisted `planned_merge_oid` before a
+    // crash and that exact commit is already on `sync_ref`, resume strictly
+    // from Git ancestry without inspecting mutable disk.
+    if matches!(
+        state.phase,
+        ConflictPhase::Publishing | ConflictPhase::PublishedAwaitingImport
+    ) && let Some(planned_oid) = state.planned_merge_oid.clone()
+        && let Some(current_tip) = resolve_ref_oid(code_checkout, &state.sync_ref).await?
+    {
+        let planned_landed = current_tip == planned_oid
+            || (commit_exists_in(code_checkout, &planned_oid).await?
+                && is_ancestor_in(code_checkout, &planned_oid, &current_tip).await?);
+        if planned_landed {
+            state.phase = ConflictPhase::PublishedAwaitingImport;
+            save_conflict_state_atomic(common_git_dir, state)?;
+            let basis = directory::committed_folder_basis_in(code_checkout, &current_tip)?
+                .context("published conflict merge commit is missing .engram/project.json")?;
+            return Ok((current_tip, basis.memory_capable, false));
+        }
+        if current_tip != state.local_parent {
+            bail!(
+                "sync reference {} moved from expected local_parent {} to {} while resolving conflict {}; your edited files are preserved at {} — inspect them, run `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
+                state.sync_ref,
+                state.local_parent,
+                current_tip,
+                state.conflict_id,
+                crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+            );
+        }
+    }
+
+    // Verify the legacy branch contains no commits missing from `local_parent`
+    // for EVERY still-unpublished resolution (both `Open` and unpublished
+    // `Publishing` retries), and pin the observed `legacy_ref` value for the
+    // atomic `sync_ref` CAS transaction below so concurrent legacy commits
+    // cannot slip in between this check and CAS.
+    let legacy_ref = format!("refs/heads/{}", state.branch);
+    let observed_legacy = resolve_ref_oid(code_checkout, &legacy_ref).await?;
+    if let Some(legacy_tip) = observed_legacy.as_deref()
+        && legacy_tip != state.local_parent
+        && !is_ancestor_in(code_checkout, legacy_tip, &state.local_parent).await?
+    {
+        bail!(
+            "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {} ({}) while resolving conflict {}; preserve or reconcile those legacy commits, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), and rerun sync so legacy commits are adopted before re-merging",
+            state.sync_ref,
+            state.local_parent,
+            state.conflict_id,
+        );
+    }
+
+    let conflicts_root = open_confined_conflicts_root(code_checkout)?.with_context(|| {
+        format!(
+            "isolated conflict directory {} is missing; cancel with `{abort_discard_cmd}` and rerun sync",
+            crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+        )
+    })?;
+    let wt_handle = conflicts_root
+        .child(Path::new(&state.conflict_id))
+        .with_context(|| {
+            format!(
+                "isolated conflict directory {} is missing or redirected; cancel with `{abort_discard_cmd}` and rerun sync",
+                crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+            )
+        })?;
+
+    let (files, extras) = scan_verified_worktree(&wt_handle, ScanByteBudgets::for_resolution())?;
+    ensure!(
+        extras.is_empty(),
+        "conflict directory {} has unexpected files outside .engram/: {}; remove them and retry `{resolve_cmd}`",
+        crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+        extras.join(", "),
+    );
+
+    // Check effective Git ignore policy for any path newly introduced by the
+    // resolution (absent from both parents), using the resolved `.engram/.gitignore`
+    // plus repo excludes so newly ignored files cannot bypass policy via plumbing.
+    let all_rel = files.keys().cloned().collect::<BTreeSet<_>>();
+    let local_parents = ExportParentPaths::read(
+        code_checkout,
+        &state.project_id,
+        Some(state.local_parent.as_str()),
+        all_rel.clone(),
+        crate::operation_time::MINIMUM,
+    )?;
+    let incoming_parents = ExportParentPaths::read(
+        code_checkout,
+        &state.project_id,
+        Some(state.incoming_parent.as_str()),
+        all_rel,
+        crate::operation_time::MINIMUM,
+    )?;
+    let mut newly_added = Vec::new();
+    for rel in files.keys() {
+        if local_parents.matches(rel, None)? && incoming_parents.matches(rel, None)? {
+            newly_added.push(rel.clone());
+        }
+    }
+    check_added_paths_not_ignored_in(
+        code_checkout,
+        common_git_dir,
+        &admin_dir,
+        &state.local_parent,
+        &newly_added,
+        IgnorePolicySource::Explicit(files.get(".gitignore").map(Vec::as_slice)),
+    )
+    .await?;
+
+    // Check for leftover Git conflict markers (any valid width >= 7) on every
+    // editable text file (including project.json, policy files, tasks, memories).
+    let envelope_bytes = files
+        .get("project.json")
+        .context("resolved conflict directory is missing .engram/project.json")?;
+    ensure_no_conflict_markers("project.json", envelope_bytes)?;
+    let envelope = directory::folder_basis_from_bytes(envelope_bytes)
+        .context("parsing resolved .engram/project.json")?;
+    ensure!(
+        envelope.project_id == state.project_id,
+        "resolved .engram/project.json belongs to a different project"
+    );
+    ensure!(
+        envelope.profile.include_notes == state.include_notes,
+        "resolved .engram/project.json changed notes_included from {} to {}",
+        state.include_notes,
+        envelope.profile.include_notes
+    );
+    if state.memory_capable_required {
+        ensure!(
+            envelope.memory_capable,
+            "the data history drops its memory profile. Restore memory_profile in .engram/project.json and retry `{resolve_cmd}`"
+        );
+    }
+    let mut has_memory_files = false;
+    for (relative, bytes) in &files {
+        if relative == "project.json" {
+            continue;
+        }
+        if matches!(relative.as_str(), ".gitignore" | ".gitattributes")
+            || relative.starts_with("tasks/")
+        {
+            ensure_no_conflict_markers(relative, bytes)?;
+            continue;
+        }
+        if relative.starts_with("memories/") {
+            ensure_no_conflict_markers(relative, bytes)?;
+            has_memory_files = true;
+        }
+    }
+
+    // Build exact tree and exact 2-parent merge commit [local_parent, incoming_parent].
+    let admitted = files
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect::<BTreeMap<_, _>>();
+    let planned_tree =
+        build_tree_from_admitted_paths(code_checkout, &admin_dir, None, &admitted).await?;
+    let planned_merge = commit_tree_in(
+        code_checkout,
+        &planned_tree,
+        &[&state.local_parent, &state.incoming_parent],
+        "Merge shared project task data",
+    )
+    .await?;
+
+    // Run the importer's FULL commit-level admission (envelope, all tasks,
+    // full TaskTree graph invariants, all memory layouts/canonical bytes, all
+    // evidence packs, unknown entries, and aggregate size limits) BEFORE
+    // persisting intent or advancing `sync_ref` via CAS.
+    let resolved_memory_capable = admit_sync_candidate_commit(
+        code_checkout,
+        &state.project_id,
+        &planned_merge,
+        state.include_notes,
+        state.memory_capable_required,
+    )?;
+
+    // Run full memory history, immutability, and known-retirement admission
+    // against BOTH `incoming_parent` AND `local_parent` (allowing competing
+    // tombstones to reconcile by adopting `incoming_parent`'s exact tombstone),
+    // plus the current fetched remote tip, BEFORE SQLite import or CAS so
+    // selecting one side can never silently drop or alter another parent's or
+    // remote's history.
+    let include_memories = resolved_memory_capable || has_memory_files;
+    if include_memories {
+        validate_merge_memories(&state.local_parent, &state.incoming_parent, &planned_merge)?;
+        validate_remote_memories(planned_merge.clone()).await?;
+    }
+
+    // Fence SQLite task+memory admission, pinning, durable `Publishing`, and
+    // CAS `update-ref` inside ONE SQLite `BEGIN IMMEDIATE` write transaction
+    // so no concurrent local claim or memory edit can race between admission
+    // and ref publication. If admission or CAS fails, SQLite rolls back; if a
+    // crash occurs right after CAS before SQLite commits, durable `Publishing`
+    // + `planned_merge_oid` lets the next sync resume idempotently.
+    let planned_pin =
+        conflict_planned_pin_ref(&state.project_id, &state.branch, &state.conflict_id);
+    let mut publish_on_admitted = || -> Result<()> {
+        pin_ref_sync(code_checkout, &planned_pin, &planned_merge)?;
+        state.phase = ConflictPhase::Publishing;
+        state.planned_merge_oid = Some(planned_merge.clone());
+        save_conflict_state_atomic(common_git_dir, state)?;
+
+        let legacy_verify = match observed_legacy.as_deref() {
+            Some(tip) => RefTxOp::Verify {
+                reference: &legacy_ref,
+                oid: tip,
+            },
+            None => RefTxOp::VerifyMissing {
+                reference: &legacy_ref,
+                oid_len: state.local_parent.len(),
+            },
+        };
+        let tx_ops = [
+            legacy_verify,
+            RefTxOp::Update {
+                reference: &state.sync_ref,
+                new_oid: &planned_merge,
+                old_oid: &state.local_parent,
+            },
+        ];
+        if let Err(error) = atomic_sync_ref_tx_sync(code_checkout, &tx_ops) {
+            let observed_sync = resolve_ref_oid_sync(code_checkout, &state.sync_ref)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "<missing>".to_owned());
+            let current_legacy = resolve_ref_oid_sync(code_checkout, &legacy_ref)
+                .ok()
+                .flatten();
+            if current_legacy != observed_legacy {
+                bail!(
+                    "cannot publish conflict {} because legacy data branch {legacy_ref} changed concurrently ({:?} -> {:?}, {error:#}); your edited files are preserved at {} — inspect any new legacy commits, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
+                    state.conflict_id,
+                    observed_legacy,
+                    current_legacy,
+                    crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+                );
+            }
+            bail!(
+                "cannot publish conflict {} because {} moved from expected local_parent {} to {} ({error:#}); your edited files are preserved at {} — inspect them, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
+                state.conflict_id,
+                state.sync_ref,
+                state.local_parent,
+                observed_sync,
+                crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+            );
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CONFLICT_CAS_BEFORE_CLEANUP.with(std::cell::Cell::take) {
+            hook()?;
+        }
+
+        state.phase = ConflictPhase::PublishedAwaitingImport;
+        save_conflict_state_atomic(common_git_dir, state)?;
+        Ok(())
+    };
+    fenced_import_and_publish(&planned_merge, include_memories, &mut publish_on_admitted)?;
+    Ok((planned_merge, resolved_memory_capable, true))
+}
+
+/// Finalize a published conflict after its commit has been imported. Removes
+/// the conflict record and incoming pin ref while preserving the plain editable
+/// directory on disk for explicit operator disposal, eliminating any
+/// scan-then-delete race against concurrent editors or shells on POSIX/Windows.
+pub(super) async fn finish_published_conflict_cleanup(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    state: &SyncConflictState,
+) -> Result<Option<String>> {
+    // Compute the user-facing preservation notice BEFORE removing the durable
+    // conflict record so an inaccessible or removed editable directory never
+    // fails the command after its `--no-push`/remote binding has been unlinked.
+    let worktree_exists = open_confined_conflicts_root(code_checkout)
+        .ok()
+        .flatten()
+        .is_some_and(|root| {
+            root.dir()
+                .try_exists(Path::new(&state.conflict_id))
+                .unwrap_or(false)
+        });
+    let notice = if worktree_exists {
+        Some(format!(
+            "conflict {} was published; resolved editable files were preserved at {} for inspection or manual removal",
+            state.conflict_id,
+            crate::terminal_error_command(&state.conflict_worktree.display().to_string())
+        ))
+    } else {
+        None
+    };
+    let _ = delete_ref_in(
+        code_checkout,
+        &conflict_incoming_pin_ref(&state.project_id, &state.branch, &state.conflict_id),
+    )
+    .await;
+    let _ = delete_ref_in(
+        code_checkout,
+        &conflict_planned_pin_ref(&state.project_id, &state.branch, &state.conflict_id),
+    )
+    .await;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_CONFLICT_IMPORT_BEFORE_CLEANUP.with(std::cell::Cell::take) {
+        hook()?;
+    }
+    remove_conflict_state(common_git_dir, &state.project_id, &state.branch)?;
+    Ok(notice)
+}
+
+/// Cancel an open conflict without touching any branch reference. Never deletes
+/// user files without explicit `--discard-edits`.
+pub(super) async fn abort_isolated_conflict(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    state: &SyncConflictState,
+    mode: AbortConflictMode,
+) -> Result<Option<String>> {
+    let resolve_cmd = format_resolve_conflict_command(
+        &state.conflict_id,
+        &state.remote,
+        &state.branch,
+        state.no_push,
+    );
+    let abort_keep_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, false);
+    let abort_discard_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, true);
+    // Refuse to abort a conflict whose planned commit was already published.
+    if let Some(planned_oid) = state.planned_merge_oid.as_deref()
+        && let Some(current_tip) = resolve_ref_oid(code_checkout, &state.sync_ref).await?
+        && (current_tip == planned_oid
+            || (commit_exists_in(code_checkout, planned_oid).await?
+                && is_ancestor_in(code_checkout, planned_oid, &current_tip).await?))
+    {
+        bail!(
+            "conflict {} was already published as commit {} on {}; run `{resolve_cmd}` to finish importing and cleanup",
+            state.conflict_id,
+            planned_oid,
+            state.sync_ref,
+        );
+    }
+
+    let mut preserved_notice = None;
+    let wt_name = Path::new(&state.conflict_id);
+    if let Some(conflicts_root) = open_confined_conflicts_root(code_checkout)?
+        && conflicts_root.dir().try_exists(wt_name)?
+    {
+        match mode {
+            AbortConflictMode::RefuseIfEdited => {
+                bail!(
+                    "conflict directory {} exists on disk; rerun with `{abort_keep_cmd}` to close the conflict while preserving your files, or `{abort_discard_cmd}` to delete them",
+                    crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+                );
+            }
+            AbortConflictMode::KeepFiles => {
+                preserved_notice = Some(format!(
+                    "closed conflict {} and preserved edited files at {}",
+                    state.conflict_id,
+                    crate::terminal_error_command(&state.conflict_worktree.display().to_string())
+                ));
+            }
+            AbortConflictMode::DiscardEdits => {
+                conflicts_root.remove_dir_recursive(
+                    wt_name,
+                    MAX_CONFLICT_REMOVE_DEPTH,
+                    MAX_CONFLICT_DIR_ENTRIES,
+                )?;
+            }
+        }
+    }
+    // Retire the open conflict record BEFORE deleting GC pin refs so a crash or
+    // unlink failure never leaves an open conflict pointing at unpinned commits;
+    // any pins left behind after unlink are swept on the next sync.
+    remove_conflict_state(common_git_dir, &state.project_id, &state.branch)?;
+    let _ = delete_ref_in(
+        code_checkout,
+        &conflict_incoming_pin_ref(&state.project_id, &state.branch, &state.conflict_id),
+    )
+    .await;
+    let _ = delete_ref_in(
+        code_checkout,
+        &conflict_planned_pin_ref(&state.project_id, &state.branch, &state.conflict_id),
+    )
+    .await;
+    Ok(preserved_notice)
+}
+
+/// Reject any Git conflict marker line of width >= 7 (`<<<<<<<`, `=======`,
+/// `>>>>>>>`, `|||||||`), covering both default 7-character markers and wider
+/// `conflict-marker-size` settings.
+fn is_conflict_marker_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 7 {
+        return false;
+    }
+    match bytes[0] {
+        b'<' | b'>' | b'|' => {
+            let marker = bytes[0];
+            let count = bytes.iter().take_while(|&&b| b == marker).count();
+            count >= 7 && (count == bytes.len() || bytes[count] == b' ')
+        }
+        b'=' => bytes.iter().all(|&b| b == b'='),
+        _ => false,
+    }
+}
+
+fn ensure_no_conflict_markers(relative: &str, bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes)
+        .with_context(|| format!("resolved file .engram/{relative} is not valid UTF-8"))?;
+    for line in text.lines() {
+        if is_conflict_marker_line(line) {
+            bail!(
+                "resolved file .engram/{relative} still contains Git conflict markers; resolve all markers and retry"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Extract conflicted path list from `git merge-tree --write-tree --name-only -z`
+/// stdout records (everything after the first tree OID up to the empty separator).
+pub(super) fn parse_merge_tree_conflicted_paths(stdout: &[u8]) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    let mut parts = stdout.split(|byte| *byte == 0);
+    let _tree = parts.next();
+    for part in parts {
+        if part.is_empty() {
+            break;
+        }
+        if let Ok(path) = std::str::from_utf8(part) {
+            paths.insert(path.to_owned());
+        }
+    }
+    paths.into_iter().collect()
+}

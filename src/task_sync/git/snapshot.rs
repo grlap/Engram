@@ -202,6 +202,33 @@ pub(crate) fn read_folder_snapshot_bounded(
     read_selected(&reader, project, commit, delta::MAX_DELTA_BYTES)
 }
 
+/// Validate only `.engram/evidence` in `commit` without reading `.engram/tasks`.
+pub(crate) fn validate_evidence_at(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    deadline: std::time::Duration,
+) -> Result<()> {
+    let reader = Reader::bounded(repository, project, deadline)?;
+    let commit = reader.commit_object(commit, "fast-forward evidence validation")?;
+    let roots = reader.entries(&commit.tree, &[".engram"])?;
+    let Some(root) = roots.first() else {
+        return Ok(());
+    };
+    if root.mode != "040000" || root.kind != "tree" {
+        return Err(TaskSyncRefusal::InvalidGraph
+            .invalid("task commit requires an ordinary .engram tree")
+            .into());
+    }
+    let entries = reader.entries(&root.oid, &["evidence"])?;
+    for entry in entries {
+        if entry.name == "evidence" {
+            evidence::validate(&reader, entry)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_selected(
     reader: &Reader<'_>,
     project: &ProjectId,

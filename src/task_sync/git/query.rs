@@ -248,7 +248,7 @@ pub(super) fn evidence_blob_observed(
 /// Many blobs through one `cat-file --batch` process under one deadline: one
 /// object id per input line, each answered by its header, bytes and newline.
 /// With `sizes_only`, `--batch-check` answers each with its header alone.
-pub(super) fn batch_blobs_observed(
+pub(crate) fn batch_blobs_observed(
     root: &Path,
     input: &[u8],
     bound: Duration,
@@ -275,7 +275,7 @@ pub(super) fn batch_blobs_observed(
 
 /// Resolve exact commit paths to object metadata in one query, without
 /// opening blob bodies.
-pub(super) fn batch_path_metadata(
+pub(crate) fn batch_path_metadata(
     root: &Path,
     input: &[u8],
     bound: Duration,

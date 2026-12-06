@@ -100,7 +100,16 @@ mod commit;
 mod evidence;
 mod initialize;
 mod project;
+#[cfg(test)]
+pub(crate) use commit::BEFORE_SYNC_REF_CAS;
 pub use commit::StagedCommitRequest;
+pub(crate) use commit::{
+    ConfinedDir, IgnorePolicySource, IsolatedMergeEnv, RefTxOp, atomic_sync_ref_tx_sync,
+    build_tree_from_admitted_paths, cas_update_ref, check_added_paths_not_ignored_in, check_ref_at,
+    check_ref_contains_commit, commit_exists_in, commit_tree_in, delete_ref_in,
+    ensure_direct_ref_in, is_ancestor_in, is_ancestor_sync, pin_ref_sync, replace_tree_envelope_in,
+    resolve_ref_oid, resolve_ref_oid_sync,
+};
 pub use evidence::PackFile;
 pub use initialize::{Initialization, initialize};
 
@@ -382,78 +391,7 @@ impl DataWorktree {
         &self,
         commit: &str,
     ) -> Result<(std::collections::BTreeSet<String>, u64, u64)> {
-        super::ledger::oid(commit)?;
-        let listing = git::query_listing(
-            &self.checkout,
-            &[
-                "ls-tree",
-                "-z",
-                "-r",
-                "-t",
-                "--long",
-                commit,
-                "--",
-                ".engram/project.json",
-                ".engram/.gitignore",
-                ".engram/.gitattributes",
-                ".engram/tasks/",
-            ],
-            QUERY_BOUND,
-            git::MAX_LISTING_BYTES,
-        )?;
-        let mut paths = std::collections::BTreeSet::new();
-        let mut task_bytes = 0_u64;
-        let mut metadata_bytes = 0_u64;
-        for record in listing
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let (header, path) = std::str::from_utf8(record)?
-                .split_once('\t')
-                .context("committed folder entry is missing its path")?;
-            let mut fields = header.split_ascii_whitespace();
-            let entry_type = (fields.next(), fields.next());
-            if matches!(
-                (path, entry_type),
-                (".engram" | ".engram/tasks", (Some("040000"), Some("tree")))
-            ) {
-                continue;
-            }
-            if entry_type != (Some("100644"), Some("blob")) {
-                return Err(super::TaskSyncRefusal::DestinationNotFile
-                    .invalid(format!(
-                        "committed folder file {path} must be a regular Git blob with mode 100644"
-                    ))
-                    .into());
-            }
-            let size = fields
-                .nth(1)
-                .context("committed folder entry is missing its size")?
-                .parse::<u64>()
-                .context("committed folder entry is missing its blob size")?;
-            let limit = super::directory::MAX_FILE_BYTES;
-            if size > limit {
-                return Err(super::TaskSyncRefusal::DestinationFileLimit
-                    .invalid(format!(
-                        "committed folder file {path} holds {size} bytes, over the {limit}-byte limit"
-                    ))
-                    .into());
-            }
-            if path.starts_with(".engram/tasks/") {
-                task_bytes = task_bytes
-                    .checked_add(size)
-                    .context("committed task byte count overflow")?;
-            } else {
-                metadata_bytes = metadata_bytes
-                    .checked_add(size)
-                    .context("committed folder metadata byte count overflow")?;
-                if matches!(path, ".engram/.gitignore" | ".engram/.gitattributes") {
-                    continue;
-                }
-            }
-            paths.insert(path.to_owned());
-        }
-        Ok((paths, task_bytes, metadata_bytes))
+        committed_task_files_in(&self.checkout, commit)
     }
 
     /// Prevent worktree reads and effects from invoking configured Git filters.
@@ -1088,37 +1026,7 @@ impl DataWorktree {
     }
 
     fn check_root_tree_within(&self, tree: &str, budget: Budget) -> Result<()> {
-        let entries = query_within(
-            &self.checkout,
-            &["ls-tree", "-z", "--full-tree", tree],
-            false,
-            budget,
-        )?;
-        ensure!(
-            entries.is_empty() || entries.last() == Some(&0),
-            "unterminated data tree"
-        );
-        for entry in entries
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-        {
-            let split = entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .context("invalid data tree")?;
-            let header = std::str::from_utf8(&entry[..split])?
-                .split(' ')
-                .collect::<Vec<_>>();
-            ensure!(
-                header.len() == 3
-                    && header[0] == "040000"
-                    && header[1] == "tree"
-                    && &entry[split + 1..] == b".engram",
-                "data commit contains an entry outside the .engram/ directory"
-            );
-            super::ledger::oid(header[2])?;
-        }
-        Ok(())
+        check_root_tree_in_within(&self.checkout, tree, budget).map(|_| ())
     }
 
     /// Refuse a staged, modified, deleted or untracked path outside `.engram/`,
@@ -1601,6 +1509,687 @@ fn check_paths(bytes: &[u8]) -> Result<()> {
 
 fn query(root: &Path, args: &[&str], missing: bool) -> Result<Vec<u8>> {
     query_within(root, args, missing, Budget::PerQuery)
+}
+
+pub(crate) fn committed_task_files_in(
+    repo: &Path,
+    commit: &str,
+) -> Result<(std::collections::BTreeSet<String>, u64, u64)> {
+    super::ledger::oid(commit)?;
+    let listing = git::query_listing(
+        repo,
+        &[
+            "ls-tree",
+            "-z",
+            "-r",
+            "-t",
+            "--long",
+            commit,
+            "--",
+            ".engram/project.json",
+            ".engram/.gitignore",
+            ".engram/.gitattributes",
+            ".engram/tasks/",
+        ],
+        QUERY_BOUND,
+        git::MAX_LISTING_BYTES,
+    )?;
+    let mut paths = std::collections::BTreeSet::new();
+    let mut task_bytes = 0_u64;
+    let mut metadata_bytes = 0_u64;
+    for record in listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let (header, path) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("committed folder entry is missing its path")?;
+        let mut fields = header.split_ascii_whitespace();
+        let entry_type = (fields.next(), fields.next());
+        if matches!(
+            (path, entry_type),
+            (".engram" | ".engram/tasks", (Some("040000"), Some("tree")))
+        ) {
+            continue;
+        }
+        if entry_type != (Some("100644"), Some("blob")) {
+            return Err(super::TaskSyncRefusal::DestinationNotFile
+                .invalid(format!(
+                    "committed folder file {path} must be a regular Git blob with mode 100644"
+                ))
+                .into());
+        }
+        let size = fields
+            .nth(1)
+            .context("committed folder entry is missing its size")?
+            .parse::<u64>()
+            .context("committed folder entry is missing its blob size")?;
+        let limit = super::directory::MAX_FILE_BYTES;
+        if size > limit {
+            return Err(super::TaskSyncRefusal::DestinationFileLimit
+                .invalid(format!(
+                    "committed folder file {path} holds {size} bytes, over the {limit}-byte limit"
+                ))
+                .into());
+        }
+        if path.starts_with(".engram/tasks/") {
+            task_bytes = task_bytes
+                .checked_add(size)
+                .context("committed task byte count overflow")?;
+        } else {
+            metadata_bytes = metadata_bytes
+                .checked_add(size)
+                .context("committed folder metadata byte count overflow")?;
+            if matches!(path, ".engram/.gitignore" | ".engram/.gitattributes") {
+                continue;
+            }
+        }
+        paths.insert(path.to_owned());
+    }
+    Ok((paths, task_bytes, metadata_bytes))
+}
+
+pub(crate) fn policy_bytes_in(repo: &Path, commit: &str) -> Result<u64> {
+    super::ledger::oid(commit)?;
+    let listing = git::query_listing(
+        repo,
+        &[
+            "ls-tree",
+            "-z",
+            "--long",
+            commit,
+            "--",
+            ".engram/.gitignore",
+            ".engram/.gitattributes",
+        ],
+        QUERY_BOUND,
+        git::MAX_LISTING_BYTES,
+    )?;
+    let mut total = 0_u64;
+    for record in listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let (header, _) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("committed policy entry is missing its path")?;
+        let mut fields = header.split_ascii_whitespace();
+        if (fields.next(), fields.next()) == (Some("100644"), Some("blob"))
+            && let Some(size) = fields.nth(1).and_then(|s| s.parse::<u64>().ok())
+        {
+            total = total.saturating_add(size);
+        }
+    }
+    Ok(total)
+}
+
+/// Build hardened `-c` overrides that neutralize configured Git filter drivers,
+/// custom merge drivers, external attributes files, and EOL normalization for
+/// commands that merge, read, or materialize files.
+pub(crate) fn filter_and_merge_overrides_in(repo: &Path) -> Result<Vec<String>> {
+    let mut overrides = vec![
+        "-c".to_owned(),
+        "core.autocrlf=false".to_owned(),
+        "-c".to_owned(),
+        "core.eol=lf".to_owned(),
+        "-c".to_owned(),
+        "core.attributesFile=".to_owned(),
+    ];
+    let configured_filters = query_within(
+        repo,
+        &["config", "--name-only", "--get-regexp", r"^filter\."],
+        true,
+        Budget::PerQuery,
+    )?;
+    overrides.extend(filter_overrides_from_names(
+        String::from_utf8(configured_filters)?.lines(),
+    ));
+    let configured_merge = query_within(
+        repo,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^merge\..*\.driver$",
+        ],
+        true,
+        Budget::PerQuery,
+    )?;
+    let merge_drivers = String::from_utf8(configured_merge)?
+        .lines()
+        .filter_map(|key| {
+            key.strip_prefix("merge.")
+                .and_then(|rest| rest.strip_suffix(".driver"))
+        })
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    for driver in merge_drivers {
+        overrides.push("-c".to_owned());
+        overrides.push(format!("merge.{driver}.driver="));
+    }
+    Ok(overrides)
+}
+
+/// O(1) lookup of `<commit>:.engram`'s `memories` subtree OID, returning
+/// `Ok(None)` when `.engram/memories` is absent.
+pub(crate) fn committed_memories_tree_oid_in(repo: &Path, commit: &str) -> Result<Option<String>> {
+    super::ledger::oid(commit)?;
+    let listing = git::query_listing(
+        repo,
+        &[
+            "ls-tree",
+            "-z",
+            &format!("{commit}:.engram"),
+            "--",
+            "memories",
+        ],
+        QUERY_BOUND,
+        git::MAX_LISTING_BYTES,
+    )?;
+    for record in listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let (header, name) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("committed .engram/memories entry is missing its name")?;
+        if name == "memories" {
+            let mut fields = header.split_ascii_whitespace();
+            let mode = fields.next().context("missing memories entry mode")?;
+            let kind = fields.next().context("missing memories entry kind")?;
+            let oid = fields.next().context("missing memories entry oid")?;
+            ensure!(
+                mode == "040000" && kind == "tree",
+                "data tree entry .engram/memories must be a tree"
+            );
+            super::ledger::oid(oid)?;
+            return Ok(Some(oid.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Shared expansion multiplier for three-way conflict text bounds so
+/// pre-staging tree checks and conflict-opening scans enforce the exact same
+/// per-file and aggregate ceilings.
+pub(crate) const CONFLICT_OPEN_EXPANSION_FACTOR: u64 = 3;
+const MAX_DATA_TREE_DEPTH: usize = 8;
+/// Maximum entries across `.engram/` derived from the admitted component
+/// bounds so no valid legacy folder is ever rejected:
+/// - tasks: `directory::MAX_TASKS` (100k task files)
+/// - memories: up to `memories::directory::MAX_KEYS` (100k key directories +
+///   100k `head.json` files) plus the worst-case revision files fitting within
+///   `memories::directory::MAX_TREE_BYTES` (conservatively >= 128 bytes/file)
+/// - evidence: `evidence::limits::MAX_COMPONENT_OBJECTS * 2`
+/// - root/subdir/policy overhead: `2_048`
+pub(crate) const MAX_DATA_TREE_ENTRIES: usize = super::directory::MAX_TASKS
+    + super::memories::directory::MAX_KEYS * 2
+    + super::memories::directory::MAX_TREE_BYTES / 128
+    + super::evidence::limits::MAX_COMPONENT_OBJECTS * 2
+    + 2_048;
+const MAX_TREE_BATCH_CHUNK: usize = 4_096;
+const MAX_BLOB_METADATA_CHUNK: usize = 500_000;
+
+fn visit_raw_git_tree_entries(
+    tree_bytes: &[u8],
+    oid_byte_len: usize,
+    mut visitor: impl FnMut(&str, &str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut cursor = 0_usize;
+    while cursor < tree_bytes.len() {
+        let space = tree_bytes[cursor..]
+            .iter()
+            .position(|&b| b == b' ')
+            .context("malformed Git tree entry: missing mode separator")?;
+        let mode = std::str::from_utf8(&tree_bytes[cursor..cursor + space])
+            .context("non-UTF8 Git tree entry mode")?;
+        cursor += space + 1;
+        let nul = tree_bytes[cursor..]
+            .iter()
+            .position(|&b| b == 0)
+            .context("malformed Git tree entry: missing NUL separator")?;
+        let name = std::str::from_utf8(&tree_bytes[cursor..cursor + nul])
+            .context("non-UTF8 Git tree entry name")?;
+        ensure!(
+            !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+            "unsafe Git tree entry name: {name}"
+        );
+        cursor += nul + 1;
+        ensure!(
+            cursor + oid_byte_len <= tree_bytes.len(),
+            "truncated Git tree entry OID"
+        );
+        let oid_bytes = &tree_bytes[cursor..cursor + oid_byte_len];
+        cursor += oid_byte_len;
+        visitor(mode, name, oid_bytes)?;
+    }
+    Ok(())
+}
+
+fn encode_oid_hex(oid_bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(oid_bytes.len() * 2);
+    for &byte in oid_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Verify all `.engram/` directories (including empty subtrees), paths, file
+/// modes, nesting depth (`<= 8`), per-file byte limits, and aggregate
+/// tree/evidence budgets in `commit_or_tree` using a bounded level-by-level
+/// `git cat-file --batch` tree walk BEFORE running merge-tree or materializing
+/// any staging checkout. Never invokes an unbounded recursive Git tree walk.
+pub(crate) fn admit_tree_structure_and_bounds_in(
+    repo: &Path,
+    commit_or_tree: &str,
+    allow_conflict_expansion: bool,
+) -> Result<()> {
+    use super::evidence::limits as evidence_limits;
+
+    let max_text_file = if allow_conflict_expansion {
+        super::directory::MAX_FILE_BYTES.saturating_mul(CONFLICT_OPEN_EXPANSION_FACTOR)
+    } else {
+        super::directory::MAX_FILE_BYTES
+    };
+    let max_text_total = if allow_conflict_expansion {
+        (super::directory::MAX_TREE_BYTES as u64).saturating_mul(CONFLICT_OPEN_EXPANSION_FACTOR)
+    } else {
+        super::directory::MAX_TREE_BYTES as u64
+    };
+
+    super::ledger::oid(commit_or_tree)?;
+    let oid_byte_len = commit_or_tree.len() / 2;
+    let Some(engram_tree_oid) = check_root_tree_in_within(repo, commit_or_tree, Budget::PerQuery)?
+    else {
+        return Ok(());
+    };
+
+    // Level-by-level bounded breadth-first tree walk inspecting every tree
+    // (including empty subtrees) before descending.
+    let mut current_level: Vec<(String, String)> = vec![(String::new(), engram_tree_oid)];
+    let mut blobs: Vec<(String, String)> = Vec::new();
+    let mut total_entries = 0_usize;
+    let mut depth = 0_usize;
+    while !current_level.is_empty() {
+        let mut next_level: Vec<(String, String)> = Vec::new();
+        for chunk in current_level.chunks(MAX_TREE_BATCH_CHUNK) {
+            let mut batch_input = String::new();
+            for (_, tree_oid) in chunk {
+                batch_input.push_str(tree_oid);
+                batch_input.push('\n');
+            }
+            let batch_out = git::batch_blobs_observed(
+                repo,
+                batch_input.as_bytes(),
+                QUERY_BOUND,
+                git::MAX_LISTING_BYTES,
+                git::QueryStderrPolicy::RequireEmpty,
+                false,
+            )?;
+            let mut offset = 0_usize;
+            for (prefix, expected_oid) in chunk {
+                let nl = batch_out[offset..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .context("truncated git cat-file --batch tree header")?;
+                let header = std::str::from_utf8(&batch_out[offset..offset + nl])
+                    .context("non-UTF8 git cat-file --batch tree header")?;
+                offset += nl + 1;
+                let mut fields = header.split_ascii_whitespace();
+                let oid = fields.next().context("missing tree oid in batch header")?;
+                let kind = fields.next().context("missing tree kind in batch header")?;
+                let size = fields
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .context("missing tree size in batch header")?;
+                ensure!(
+                    oid == expected_oid && kind == "tree",
+                    "expected tree object {expected_oid}, observed {header}"
+                );
+                ensure!(
+                    offset + size < batch_out.len() && batch_out[offset + size] == b'\n',
+                    "truncated git cat-file --batch tree body for {expected_oid}"
+                );
+                let body = &batch_out[offset..offset + size];
+                offset += size + 1;
+
+                visit_raw_git_tree_entries(body, oid_byte_len, |mode, name, oid_bytes| {
+                    // Charge the entry budget BEFORE allocating path or OID strings.
+                    total_entries = total_entries.saturating_add(1);
+                    ensure!(
+                        total_entries <= MAX_DATA_TREE_ENTRIES,
+                        "data tree exceeds entry count bound"
+                    );
+                    let rel = if prefix.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if mode == "40000" {
+                        if prefix.is_empty() {
+                            ensure!(
+                                matches!(name, "tasks" | "memories" | "evidence"),
+                                "unexpected entry .engram/{rel} in data tree"
+                            );
+                        } else {
+                            ensure!(
+                                !rel.starts_with("tasks/"),
+                                "unexpected subdirectory .engram/{rel} under .engram/tasks/"
+                            );
+                        }
+                        ensure!(
+                            depth + 1 < MAX_DATA_TREE_DEPTH,
+                            "data tree directory .engram/{rel} exceeds maximum directory nesting depth"
+                        );
+                        next_level.push((rel, encode_oid_hex(oid_bytes)));
+                    } else {
+                        ensure!(
+                            mode == "100644",
+                            "data tree entry .engram/{rel} must be an ordinary 100644 blob"
+                        );
+                        ensure!(
+                            rel.split('/').count() <= MAX_DATA_TREE_DEPTH,
+                            "data tree entry .engram/{rel} exceeds maximum directory nesting depth"
+                        );
+                        blobs.push((rel, encode_oid_hex(oid_bytes)));
+                    }
+                    Ok(())
+                })?;
+            }
+            ensure!(
+                offset == batch_out.len(),
+                "unexpected trailing bytes in git cat-file --batch tree output"
+            );
+        }
+        current_level = next_level;
+        depth += 1;
+    }
+
+    if blobs.is_empty() {
+        return Ok(());
+    }
+
+    // Batch-check exact blob sizes in bounded chunks (1 Git invocation for
+    // ordinary folders, safely chunked below `MAX_LISTING_BYTES` for maximum
+    // admitted memory histories).
+    let mut text_total = 0_u64;
+    let mut evidence_total = 0_u64;
+    let mut task_count = 0_usize;
+    let mut evidence_objects = 0_usize;
+    for chunk in blobs.chunks(MAX_BLOB_METADATA_CHUNK) {
+        let mut size_input = String::new();
+        for (_, blob_oid) in chunk {
+            size_input.push_str(blob_oid);
+            size_input.push('\n');
+        }
+        let size_out = git::batch_path_metadata(
+            repo,
+            size_input.as_bytes(),
+            QUERY_BOUND,
+            git::MAX_LISTING_BYTES,
+        )?;
+        let size_text = std::str::from_utf8(&size_out)?;
+        let mut size_lines = size_text.lines();
+
+        for (rel, expected_oid) in chunk {
+            let line = size_lines
+                .next()
+                .context("truncated git cat-file --batch-check output")?;
+            let mut fields = line.split_ascii_whitespace();
+            let oid = fields.next().context("missing blob oid in batch-check")?;
+            let kind = fields.next().context("missing blob kind in batch-check")?;
+            let size = fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .context("missing blob size in batch-check")?;
+            ensure!(
+                oid == expected_oid && kind == "blob",
+                "data tree entry .engram/{rel} is not a valid blob ({line})"
+            );
+            let path = format!(".engram/{rel}");
+            if rel == "project.json" || matches!(rel.as_str(), ".gitignore" | ".gitattributes") {
+                ensure!(
+                    size <= max_text_file,
+                    "data tree file {path} exceeds per-file byte limit"
+                );
+                text_total = text_total
+                    .checked_add(size)
+                    .context("data tree byte overflow")?;
+            } else if let Some(task_file) = rel.strip_prefix("tasks/") {
+                let valid_task = task_file
+                    .strip_suffix(".json")
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                    .is_some_and(|id| task_file == format!("{id}.json"));
+                ensure!(valid_task, "unexpected task entry {path} in data tree");
+                ensure!(
+                    size <= max_text_file,
+                    "task blob {path} exceeds per-file byte limit"
+                );
+                task_count = task_count.saturating_add(1);
+                ensure!(
+                    task_count <= super::directory::MAX_TASKS,
+                    "data tree exceeds maximum task count"
+                );
+                text_total = text_total
+                    .checked_add(size)
+                    .context("data tree byte overflow")?;
+            } else if rel.starts_with("memories/") {
+                ensure!(
+                    size <= max_text_file,
+                    "memory blob {path} exceeds per-file byte limit"
+                );
+                text_total = text_total
+                    .checked_add(size)
+                    .context("data tree byte overflow")?;
+            } else if rel.starts_with("evidence/") {
+                ensure!(
+                    size <= evidence_limits::MAX_PACK_BYTES as u64,
+                    "evidence blob {path} exceeds evidence pack byte limit"
+                );
+                evidence_objects = evidence_objects.saturating_add(1);
+                ensure!(
+                    evidence_objects <= evidence_limits::MAX_COMPONENT_OBJECTS,
+                    "data tree exceeds evidence object limit"
+                );
+                evidence_total = evidence_total
+                    .checked_add(size)
+                    .context("evidence component byte overflow")?;
+                ensure!(
+                    evidence_total <= evidence_limits::MAX_COMPONENT_BYTES as u64,
+                    "data tree exceeds evidence component byte limit"
+                );
+            } else {
+                anyhow::bail!("unexpected entry {path} in data tree");
+            }
+            ensure!(
+                text_total <= max_text_total,
+                "data tree exceeds aggregate byte limit"
+            );
+        }
+        ensure!(
+            size_lines.next().is_none(),
+            "unexpected trailing lines in git cat-file --batch-check output"
+        );
+    }
+    Ok(())
+}
+
+/// Read the exact stored Git blob byte lengths of `.engram/project.json` and
+/// every committed file under `.engram/memories/` at `commit` in one query.
+pub(crate) fn committed_envelope_and_memory_sizes_in(
+    repo: &Path,
+    commit: &str,
+) -> Result<(u64, std::collections::BTreeMap<String, u64>)> {
+    super::ledger::oid(commit)?;
+    let listing = git::query_listing(
+        repo,
+        &[
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            commit,
+            "--",
+            ".engram/project.json",
+            ".engram/memories",
+        ],
+        QUERY_BOUND,
+        git::MAX_LISTING_BYTES,
+    )?;
+    let mut envelope_bytes = 0_u64;
+    let mut memory_sizes = std::collections::BTreeMap::new();
+    for record in listing
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let (header, path) = std::str::from_utf8(record)?
+            .split_once('\t')
+            .context("committed .engram entry is missing its path")?;
+        let mut fields = header.split_ascii_whitespace();
+        if (fields.next(), fields.next()) == (Some("100644"), Some("blob"))
+            && let Some(size) = fields.nth(1).and_then(|s| s.parse::<u64>().ok())
+        {
+            if path == ".engram/project.json" {
+                envelope_bytes = size;
+            } else if let Some(rel) = path.strip_prefix(".engram/") {
+                memory_sizes.insert(rel.to_owned(), size);
+            }
+        }
+    }
+    Ok((envelope_bytes, memory_sizes))
+}
+
+/// Resolve the main code checkout and common Git directory for a project marker
+/// without requiring a clean or attached `.engram-data` worktree.
+pub(crate) fn resolve_sync_repository(
+    marker: &Path,
+    project: &crate::ProjectId,
+) -> Result<(PathBuf, PathBuf)> {
+    let code = project::code_for_project(marker, project)?;
+    let (toplevel, git_dir_raw, common_raw) = {
+        let out = query_within(
+            &code,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            false,
+            Budget::PerQuery,
+        )?;
+        let text = std::str::from_utf8(&out)?;
+        let mut lines = text.lines();
+        let top = lines.next().context("missing Git toplevel")?;
+        let git_dir = lines.next().context("missing Git dir")?;
+        let common = lines.next().context("missing Git common dir")?;
+        (
+            PathBuf::from(top),
+            PathBuf::from(git_dir),
+            PathBuf::from(common),
+        )
+    };
+    let toplevel = std::fs::canonicalize(toplevel)?;
+    ensure!(
+        toplevel == code,
+        "project marker must live at the main code checkout root"
+    );
+    let git_dir = if git_dir_raw.is_absolute() {
+        std::fs::canonicalize(git_dir_raw)?
+    } else {
+        std::fs::canonicalize(code.join(git_dir_raw))?
+    };
+    let common_dir = if common_raw.is_absolute() {
+        std::fs::canonicalize(common_raw)?
+    } else {
+        std::fs::canonicalize(code.join(common_raw))?
+    };
+    ensure!(
+        git_dir == common_dir,
+        "task-sync sync must run from the main code checkout, not a linked Git worktree"
+    );
+    Ok((code, common_dir))
+}
+
+/// Validate a sync branch name and verify `commit` is an orphan data-only
+/// commit separate from `code_checkout`'s code history.
+pub(crate) fn check_commit_in(code_checkout: &Path, commit: &str) -> Result<()> {
+    super::ledger::oid(commit)?;
+    let code_head = git_code_paths_and_head_within(code_checkout, Budget::PerQuery)?
+        .1
+        .context(
+            "code HEAD is absent; commit the code checkout before admitting existing data history",
+        )?;
+    ensure!(
+        query_within(
+            code_checkout,
+            &["merge-base", commit, &code_head],
+            true,
+            Budget::PerQuery,
+        )?
+        .is_empty(),
+        "data branch must have orphan history separate from code"
+    );
+    check_root_tree_in(code_checkout, commit)
+}
+
+/// Validate a Git branch name component for `refs/heads/<branch>` and
+/// `refs/engram/data/<branch>`.
+pub(crate) fn check_sync_branch_name(code_checkout: &Path, branch: &str) -> Result<()> {
+    ensure!(
+        !branch.is_empty() && !branch.starts_with('-'),
+        "invalid data branch name"
+    );
+    let full = format!("refs/heads/{branch}");
+    query_within(
+        code_checkout,
+        &["check-ref-format", &full],
+        false,
+        Budget::PerQuery,
+    )
+    .with_context(|| format!("invalid data branch name {branch}"))?;
+    Ok(())
+}
+
+pub(crate) fn check_root_tree_in(repo: &Path, tree: &str) -> Result<()> {
+    let _ = check_root_tree_in_within(repo, tree, Budget::PerQuery)?;
+    Ok(())
+}
+
+fn check_root_tree_in_within(repo: &Path, tree: &str, budget: Budget) -> Result<Option<String>> {
+    let entries = query_within(repo, &["ls-tree", "-z", "--full-tree", tree], false, budget)?;
+    ensure!(
+        entries.is_empty() || entries.last() == Some(&0),
+        "unterminated data tree"
+    );
+    let mut engram_tree_oid = None;
+    for entry in entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let split = entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .context("invalid data tree")?;
+        let header = std::str::from_utf8(&entry[..split])?
+            .split(' ')
+            .collect::<Vec<_>>();
+        ensure!(
+            header.len() == 3
+                && header[0] == "040000"
+                && header[1] == "tree"
+                && &entry[split + 1..] == b".engram",
+            "data commit contains an entry outside the .engram/ directory"
+        );
+        super::ledger::oid(header[2])?;
+        ensure!(
+            engram_tree_oid.is_none(),
+            "data commit contains duplicate .engram/ tree entries"
+        );
+        engram_tree_oid = Some(header[2].to_owned());
+    }
+    Ok(engram_tree_oid)
 }
 
 fn query_within(root: &Path, args: &[&str], missing: bool, budget: Budget) -> Result<Vec<u8>> {
@@ -2202,6 +2791,14 @@ fn open_loose_ref_exact_case(
         };
     }
     Ok(OpenedLooseRef::Missing)
+}
+
+/// Reject any loose ref whose filesystem entry resolves via a case-folded alias
+/// on case-insensitive filesystems (for example `refs/engram/data/ENGRAM-DATA`
+/// matching `refs/engram/data/engram-data`).
+pub(crate) fn verify_exact_case_loose_ref(common_directory: &Path, reference: &str) -> Result<()> {
+    let _ = check_loose_ref_exact_case(common_directory, reference, Budget::PerQuery)?;
+    Ok(())
 }
 
 /// Check the on-disk loose reference file for `reference` without spawning Git

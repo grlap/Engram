@@ -73,8 +73,18 @@ impl TaskComparisonOutput {
             .context("comparison output directory name missing")?;
         PrivateDirectory::open(parent)?;
         let path = parent.canonicalize()?.join(name);
+        let forbidden = match data_root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let root_abs = std::path::absolute(data_root)?;
+                let root_parent = root_abs.parent().context("data worktree parent missing")?;
+                let root_name = root_abs.file_name().context("data worktree name missing")?;
+                root_parent.canonicalize()?.join(root_name)
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
-            !path.starts_with(data_root.canonicalize()?),
+            !path.starts_with(&forbidden),
             "the comparison output directory must be outside the data worktree"
         );
         match path.symlink_metadata() {

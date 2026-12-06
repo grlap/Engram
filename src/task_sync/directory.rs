@@ -903,6 +903,10 @@ pub(crate) fn memory_capability_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     with_memory_capability(&before)
 }
 
+pub(crate) fn memory_capability_bytes_from_slice(before: &[u8]) -> Result<Option<Vec<u8>>> {
+    with_memory_capability(before)
+}
+
 fn with_memory_capability(before: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut envelope: FolderProjectDocument = crate::task_sync::parse(before)?;
     if let Some(profile) = &envelope.memory_profile {
@@ -1244,8 +1248,12 @@ pub(crate) fn committed_folder_basis(
     data: &super::data_worktree::DataWorktree,
     head: &str,
 ) -> Result<Option<FolderBasis>> {
+    committed_folder_basis_in(&data.checkout, head)
+}
+
+pub(crate) fn committed_folder_basis_in(repo: &Path, head: &str) -> Result<Option<FolderBasis>> {
     let entries = super::git::query(
-        &data.checkout,
+        repo,
         &[
             "ls-tree",
             "-z",
@@ -1282,7 +1290,7 @@ pub(crate) fn committed_folder_basis(
         )
     );
     let bytes = super::git::query(
-        &data.checkout,
+        repo,
         &["show", &format!("{head}:.engram/project.json")],
         false,
         None,

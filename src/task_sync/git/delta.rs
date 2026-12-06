@@ -22,11 +22,12 @@ use sha2::Digest;
 mod verified;
 mod written;
 
+pub(crate) use verified::read_tasks_with_sizes_at;
 pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use verified::{
-    FolderTaskSelection, GitTaskConflict, read_folder_task_delta, read_unmerged_task_text,
+    FolderTaskSelection, GitTaskConflict, read_folder_task_delta, read_unmerged_task_text_in_env,
     require_sole_parent,
 };
 pub(crate) use written::read_legacy_writes;
@@ -83,6 +84,21 @@ fn memory_publication_changes(
     Ok(changes)
 }
 
+#[derive(Clone, Copy)]
+enum TombstoneTransitionPolicy<'a> {
+    /// Strict endpoint check: never allow changing a committed tombstone.
+    Strict,
+    /// Direct two-parent merge check: allow replacing `local_parent`'s
+    /// tombstone with `incoming_parent`'s exact tombstone.
+    DirectMergeParent(&'a str),
+    /// Ancestor-to-descendant fast-forward history check: allow a tombstone
+    /// replacement only when the exact two-parent merge history in
+    /// `older..newer` proves every commit touching that key's `head.json`
+    /// preserved a `Head::Tombstone` adopted from a parent not strictly
+    /// ancestral to `older`.
+    VerifiedMergeHistory,
+}
+
 /// Check the exact fetched and outgoing commits before ordinary publication.
 /// Return the fetched active histories for keys the outgoing commit retires.
 pub(crate) fn memory_publication_retirements(
@@ -90,6 +106,65 @@ pub(crate) fn memory_publication_retirements(
     project: &ProjectId,
     fetched: &str,
     outgoing: &str,
+) -> Result<BTreeMap<String, KeyHistory>> {
+    memory_publication_retirements_with(
+        repository,
+        project,
+        fetched,
+        outgoing,
+        TombstoneTransitionPolicy::Strict,
+    )
+}
+
+/// Check the exact local parent against a 2-parent merge commit while allowing
+/// competing permanent retirements (`Tombstone(local)` vs `Tombstone(incoming)`)
+/// to reconcile by adopting `incoming_parent`'s exact tombstone. Every other
+/// mutation of a local tombstone (resurrection, forged tombstone, or replacing
+/// a local tombstone when `incoming_parent` does not hold that exact tombstone)
+/// is rejected.
+pub(crate) fn memory_merge_local_parent_retirements(
+    repository: &Path,
+    project: &ProjectId,
+    local_parent: &str,
+    incoming_parent: &str,
+    outgoing: &str,
+) -> Result<BTreeMap<String, KeyHistory>> {
+    task_sync::ledger::oid(incoming_parent)?;
+    memory_publication_retirements_with(
+        repository,
+        project,
+        local_parent,
+        outgoing,
+        TombstoneTransitionPolicy::DirectMergeParent(incoming_parent),
+    )
+}
+
+/// Check an ancestor-to-descendant fast-forward (or legacy adoption) transition
+/// from `previous_tip` to `incoming`. Preserves strict tombstone immutability
+/// for unsupported replacements while admitting a competing-tombstone
+/// resolution whose exact two-parent merge transition is verified in
+/// `previous_tip..incoming`.
+pub(crate) fn memory_fast_forward_retirements(
+    repository: &Path,
+    project: &ProjectId,
+    previous_tip: &str,
+    incoming: &str,
+) -> Result<BTreeMap<String, KeyHistory>> {
+    memory_publication_retirements_with(
+        repository,
+        project,
+        previous_tip,
+        incoming,
+        TombstoneTransitionPolicy::VerifiedMergeHistory,
+    )
+}
+
+fn memory_publication_retirements_with(
+    repository: &Path,
+    project: &ProjectId,
+    fetched: &str,
+    outgoing: &str,
+    tombstone_policy: TombstoneTransitionPolicy<'_>,
 ) -> Result<BTreeMap<String, KeyHistory>> {
     let reader = Reader::new(repository, project)?;
     let changes = memory_publication_changes(&reader, fetched, outgoing)?;
@@ -143,12 +218,526 @@ pub(crate) fn memory_publication_retirements(
             }
         },
     )?;
-    admit_memory_publication(project, fetched, &heads, &deleted, bodies)
+    admit_memory_publication(
+        &reader,
+        project,
+        fetched,
+        outgoing,
+        tombstone_policy,
+        &heads,
+        &deleted,
+        bodies,
+    )
 }
 
+fn read_memory_head_at(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    commit: &str,
+    key: &str,
+) -> Result<Option<Head>> {
+    let path = format!(".engram/memories/{key}/head.json");
+    let raw = reader.query(&["ls-tree", "-r", "-z", "--long", commit, "--", &path])?;
+    let entries = parse_entries(&raw)?;
+    let Some(entry) = entries.first().filter(|entry| {
+        entries.len() == 1 && entry.name == path && entry.mode == "100644" && entry.kind == "blob"
+    }) else {
+        return Ok(None);
+    };
+    if entry
+        .size
+        .is_none_or(|size| size > directory::MAX_FILE_BYTES)
+    {
+        return Ok(None);
+    }
+    let bodies = reader.batch(
+        &[(entry.oid.as_str(), path.as_str())],
+        directory::MAX_FILE_BYTES,
+        MAX_DELTA_BYTES,
+        super::QueryStderrPolicy::RequireEmpty,
+        &|refusal| match refusal {
+            BatchRefusal::Output | BatchRefusal::Total => {
+                anyhow::anyhow!("incoming memory head exceeds the byte bound")
+            }
+            BatchRefusal::Missing(path) => {
+                anyhow::anyhow!("the Git object of memory file {path} is unavailable")
+            }
+            BatchRefusal::File(path) => {
+                anyhow::anyhow!("memory file {path} exceeds the per-file limit")
+            }
+        },
+    )?;
+    let Some(bytes) = bodies.first() else {
+        return Ok(None);
+    };
+    let (decoded_project, decoded_head) = memory_directory::decode_head(key, bytes)?;
+    if &decoded_project != project {
+        return Ok(None);
+    }
+    Ok(Some(decoded_head))
+}
+
+const MAX_TOMBSTONE_HISTORY_COMMITS: usize = 256;
+const MAX_TOMBSTONE_VERIFY_DEPTH: usize = 16;
+const MAX_TOMBSTONE_VERIFY_STEPS: usize = 512;
+
+struct TombstoneVerifyState {
+    heads: BTreeMap<String, Option<Head>>,
+    verified_adoptions: BTreeSet<(String, String)>,
+    remaining_steps: usize,
+}
+
+impl TombstoneVerifyState {
+    fn new() -> Self {
+        Self {
+            heads: BTreeMap::new(),
+            verified_adoptions: BTreeSet::new(),
+            remaining_steps: MAX_TOMBSTONE_VERIFY_STEPS,
+        }
+    }
+
+    fn consume_step(&mut self) -> bool {
+        if let Some(left) = self.remaining_steps.checked_sub(1) {
+            self.remaining_steps = left;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// List commits in `exclude..tip` in oldest-first topological order whose
+/// `.engram/memories/<key>/head.json` actually differs from at least one real
+/// commit-object parent (`%P`). Uses `--diff-merges=separate` (immune to
+/// `log.diffMerges=combined` config) with `--raw` so unrelated merges that
+/// preserve the exact same `head.json` blob as all of their parents produce no
+/// output and consume no budget, and reads exact commit-object parents (`%P`)
+/// rather than rewritten rev-list `--parents`.
+fn changed_memory_head_commits(
+    reader: &Reader<'_>,
+    exclude: &str,
+    tip: &str,
+    key: &str,
+    ancestry_path: bool,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let range = format!("{exclude}..{tip}");
+    let path = format!(".engram/memories/{key}/head.json");
+    let mut args = vec![
+        "-c",
+        "log.follow=false",
+        "-c",
+        "log.showRoot=true",
+        "log",
+        "--root",
+        "--full-history",
+    ];
+    if ancestry_path {
+        args.push("--ancestry-path");
+    }
+    args.extend([
+        "--topo-order",
+        "--reverse",
+        "--diff-merges=separate",
+        "--no-renames",
+        "--no-abbrev",
+        "--raw",
+        "--format=COMMIT %H %P",
+        &range,
+        "--",
+        &path,
+    ]);
+    let raw = reader.listing(&args)?;
+    let text = std::str::from_utf8(&raw).context("git log output was not UTF-8")?;
+    let mut commits = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("COMMIT ") {
+            let mut parts = rest.split_ascii_whitespace();
+            let Some(commit) = parts.next() else {
+                current = None;
+                continue;
+            };
+            let parents = parts.map(str::to_owned).collect::<Vec<_>>();
+            current = Some((commit.to_owned(), parents));
+        } else if line.starts_with(':')
+            && let Some((commit, parents)) = current.take()
+            && seen.insert(commit.clone())
+        {
+            commits.push((commit, parents));
+            if commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
+                break;
+            }
+        }
+    }
+    Ok(commits)
+}
+
+fn cached_memory_head(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    key: &str,
+    commit: &str,
+    state: &mut TombstoneVerifyState,
+) -> Result<Option<Head>> {
+    if let Some(cached) = state.heads.get(commit) {
+        return Ok(cached.clone());
+    }
+    let head = read_memory_head_at(reader, project, commit, key)?;
+    state.heads.insert(commit.to_owned(), head.clone());
+    Ok(head)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_tombstone_adoption(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    key: &str,
+    losing_parent: &str,
+    adopted_parent: &str,
+    losing_head: &Head,
+    adopted_head: &Head,
+    state: &mut TombstoneVerifyState,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_TOMBSTONE_VERIFY_DEPTH || losing_head == adopted_head || !state.consume_step() {
+        return Ok(false);
+    }
+    let pair = (losing_parent.to_owned(), adopted_parent.to_owned());
+    if state.verified_adoptions.contains(&pair) {
+        return Ok(true);
+    }
+    if cached_memory_head(reader, project, key, adopted_parent, state)?.as_ref()
+        != Some(adopted_head)
+    {
+        return Ok(false);
+    }
+    let bases = reader.merge_bases(losing_parent, adopted_parent)?;
+    if bases.is_empty() {
+        return Ok(false);
+    }
+    for base in &bases {
+        let base_head = cached_memory_head(reader, project, key, base, state)?;
+        match base_head.as_ref() {
+            None | Some(Head::Active { .. }) => {
+                // Reject replaying an earlier tombstone that already existed on
+                // `losing_parent`'s side since this merge-base (e.g. re-writing
+                // byte-identical T_A off an Active base to roll back T_B -> T_A).
+                let losing_side =
+                    changed_memory_head_commits(reader, base, losing_parent, key, false)?;
+                if losing_side.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
+                    return Ok(false);
+                }
+                for (losing_commit, _) in losing_side {
+                    if !state.consume_step() {
+                        return Ok(false);
+                    }
+                    if cached_memory_head(reader, project, key, &losing_commit, state)?.as_ref()
+                        == Some(adopted_head)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Some(Head::Tombstone { .. }) if base_head.as_ref() == Some(losing_head) => {
+                // `adopted_parent` descended from a base that already held
+                // `losing_head` (e.g. a peer on the losing lineage merging a
+                // previously resolved competing-tombstone merge): require the
+                // exact fast-forward provenance from `base` to `adopted_parent`.
+                if !verify_competing_tombstone_history_inner(
+                    reader,
+                    project,
+                    base,
+                    adopted_parent,
+                    key,
+                    losing_head,
+                    adopted_head,
+                    state,
+                    depth + 1,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Some(Head::Tombstone { .. }) => {
+                // Reject rolling back to a tombstone already held at the
+                // merge-base (or any other tombstoned merge-base).
+                return Ok(false);
+            }
+        }
+    }
+    if !verify_adopted_tombstone_side_commits(
+        reader,
+        project,
+        key,
+        losing_parent,
+        adopted_parent,
+        state,
+        depth,
+    )? {
+        return Ok(false);
+    }
+    state.verified_adoptions.insert(pair);
+    Ok(true)
+}
+
+fn verify_adopted_tombstone_side_commits(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    key: &str,
+    losing_parent: &str,
+    adopted_parent: &str,
+    state: &mut TombstoneVerifyState,
+    depth: usize,
+) -> Result<bool> {
+    let side_commits =
+        changed_memory_head_commits(reader, losing_parent, adopted_parent, key, false)?;
+    if side_commits.is_empty() || side_commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
+        return Ok(false);
+    }
+    for (commit, parents) in side_commits {
+        if !state.consume_step() {
+            return Ok(false);
+        }
+        let commit_head = cached_memory_head(reader, project, key, &commit, state)?;
+        match parents.as_slice() {
+            [only_parent] => {
+                let parent_head = cached_memory_head(reader, project, key, only_parent, state)?;
+                if matches!(parent_head, Some(Head::Tombstone { .. })) && commit_head != parent_head
+                {
+                    return Ok(false);
+                }
+            }
+            [parent0, parent1] => {
+                let head0 = cached_memory_head(reader, project, key, parent0, state)?;
+                let head1 = cached_memory_head(reader, project, key, parent1, state)?;
+                let tomb0 = matches!(head0, Some(Head::Tombstone { .. }));
+                let tomb1 = matches!(head1, Some(Head::Tombstone { .. }));
+                if tomb0 || tomb1 {
+                    let Some(ref merged_tomb) = commit_head else {
+                        return Ok(false);
+                    };
+                    if !matches!(merged_tomb, Head::Tombstone { .. }) {
+                        return Ok(false);
+                    }
+                    if commit_head != head0 && commit_head != head1 {
+                        return Ok(false);
+                    }
+                    if tomb0 && tomb1 && head0 != head1 {
+                        let (side_losing, side_adopted, side_losing_head) =
+                            if head0.as_ref() == Some(merged_tomb) {
+                                (parent1.as_str(), parent0.as_str(), head1.as_ref())
+                            } else {
+                                (parent0.as_str(), parent1.as_str(), head0.as_ref())
+                            };
+                        let Some(side_losing_head) = side_losing_head else {
+                            return Ok(false);
+                        };
+                        if !verify_tombstone_adoption(
+                            reader,
+                            project,
+                            key,
+                            side_losing,
+                            side_adopted,
+                            side_losing_head,
+                            merged_tomb,
+                            state,
+                            depth + 1,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Refuse root commits creating a tombstone or octopus merges
+                // touching `head.json` whenever the commit or any parent holds
+                // a tombstone (preventing octopus-merge resurrections as well).
+                if matches!(commit_head, Some(Head::Tombstone { .. })) {
+                    return Ok(false);
+                }
+                for parent in &parents {
+                    if matches!(
+                        cached_memory_head(reader, project, key, parent, state)?,
+                        Some(Head::Tombstone { .. })
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn verify_competing_tombstone_history(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    older: &str,
+    newer: &str,
+    key: &str,
+    prior: &Head,
+    expected_next: &Head,
+) -> Result<bool> {
+    let mut state = TombstoneVerifyState::new();
+    verify_competing_tombstone_history_inner(
+        reader,
+        project,
+        older,
+        newer,
+        key,
+        prior,
+        expected_next,
+        &mut state,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_competing_tombstone_history_inner(
+    reader: &Reader<'_>,
+    project: &ProjectId,
+    older: &str,
+    newer: &str,
+    key: &str,
+    prior: &Head,
+    expected_next: &Head,
+    state: &mut TombstoneVerifyState,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_TOMBSTONE_VERIFY_DEPTH
+        || older == newer
+        || !state.consume_step()
+        || !reader.is_ancestor(older, newer)?
+    {
+        return Ok(false);
+    }
+    let commits = changed_memory_head_commits(reader, older, newer, key, true)?;
+    if commits.is_empty() || commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
+        return Ok(false);
+    }
+    state.heads.insert(older.to_owned(), Some(prior.clone()));
+    // Record `(commit_oid, tombstone)` for `older` and every `older`-lineage
+    // parent examined along the oldest-first topological walk; rollback checks
+    // match only entries that are actual ancestors of each merge's losing
+    // parent, so successive valid adoptions (A -> B -> C) and parallel merges
+    // never poison earlier merges.
+    let mut older_lineage_heads: Vec<(String, Head)> = vec![(older.to_owned(), prior.clone())];
+    let mut saw_expected_next = false;
+    for (commit, parents) in commits {
+        if !state.consume_step() {
+            return Ok(false);
+        }
+        let Some(commit_head) = cached_memory_head(reader, project, key, &commit, state)? else {
+            return Ok(false);
+        };
+        if !matches!(commit_head, Head::Tombstone { .. }) {
+            return Ok(false);
+        }
+        if &commit_head == expected_next {
+            saw_expected_next = true;
+        }
+        match parents.as_slice() {
+            [only_parent] => {
+                // Allow a formatting-only single-parent edit whose decoded
+                // `Head::Tombstone` is identical to its sole parent's head,
+                // while rejecting any deletion, resurrection, or semantic rewrite.
+                let parent_head = cached_memory_head(reader, project, key, only_parent, state)?;
+                if parent_head.as_ref() != Some(&commit_head) {
+                    return Ok(false);
+                }
+            }
+            [parent0, parent1] => {
+                let head0 = cached_memory_head(reader, project, key, parent0, state)?;
+                let head1 = cached_memory_head(reader, project, key, parent1, state)?;
+                let on_older0 = parent0 == older || reader.is_ancestor(older, parent0)?;
+                let on_older1 = parent1 == older || reader.is_ancestor(older, parent1)?;
+                if !on_older0 && !on_older1 {
+                    return Ok(false);
+                }
+                if on_older0 {
+                    let Some(ref h0) = head0 else {
+                        return Ok(false);
+                    };
+                    if !matches!(h0, Head::Tombstone { .. }) {
+                        return Ok(false);
+                    }
+                    if !older_lineage_heads.iter().any(|(oid, _)| oid == parent0) {
+                        older_lineage_heads.push((parent0.clone(), h0.clone()));
+                    }
+                }
+                if on_older1 {
+                    let Some(ref h1) = head1 else {
+                        return Ok(false);
+                    };
+                    if !matches!(h1, Head::Tombstone { .. }) {
+                        return Ok(false);
+                    }
+                    if !older_lineage_heads.iter().any(|(oid, _)| oid == parent1) {
+                        older_lineage_heads.push((parent1.clone(), h1.clone()));
+                    }
+                }
+                let tomb0 = matches!(head0, Some(Head::Tombstone { .. }));
+                let tomb1 = matches!(head1, Some(Head::Tombstone { .. }));
+                // Whenever two parents carry differing tombstones—even when
+                // BOTH descend from `older`—identify the losing parent and run
+                // the shared adoption provenance proof so an intermediate
+                // rollback between two `older`-lineage branches is rejected.
+                if tomb0 && tomb1 && head0 != head1 {
+                    let (losing_parent, adopted_parent, losing_head) =
+                        if head1.as_ref() == Some(&commit_head) {
+                            (parent0.as_str(), parent1.as_str(), head0.as_ref())
+                        } else if head0.as_ref() == Some(&commit_head) {
+                            (parent1.as_str(), parent0.as_str(), head1.as_ref())
+                        } else {
+                            return Ok(false);
+                        };
+                    let Some(losing_head) = losing_head else {
+                        return Ok(false);
+                    };
+                    for (anc_oid, anc_head) in &older_lineage_heads {
+                        if anc_head == &commit_head
+                            && (anc_oid == losing_parent
+                                || reader.is_ancestor(anc_oid, losing_parent)?)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    if !verify_tombstone_adoption(
+                        reader,
+                        project,
+                        key,
+                        losing_parent,
+                        adopted_parent,
+                        losing_head,
+                        &commit_head,
+                        state,
+                        depth,
+                    )? {
+                        return Ok(false);
+                    }
+                } else {
+                    let preserved_from_older_lineage = (on_older0
+                        && head0.as_ref() == Some(&commit_head))
+                        || (on_older1 && head1.as_ref() == Some(&commit_head));
+                    if !preserved_from_older_lineage {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(saw_expected_next)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn admit_memory_publication(
+    reader: &Reader<'_>,
     project: &ProjectId,
     fetched: &str,
+    outgoing: &str,
+    tombstone_policy: TombstoneTransitionPolicy<'_>,
     heads: &[&str],
     deleted: &[(&str, &str, &Change)],
     mut bodies: Vec<Vec<u8>>,
@@ -169,6 +758,36 @@ fn admit_memory_publication(
             "memory head belongs to another project"
         );
         match (&prior, &next) {
+            (Head::Tombstone { .. }, Head::Tombstone { .. }) if prior != next => {
+                let transition_admitted = match tombstone_policy {
+                    TombstoneTransitionPolicy::Strict => false,
+                    TombstoneTransitionPolicy::DirectMergeParent(incoming_parent) => {
+                        let mut state = TombstoneVerifyState::new();
+                        state.heads.insert(fetched.to_owned(), Some(prior.clone()));
+                        verify_tombstone_adoption(
+                            reader,
+                            project,
+                            key,
+                            fetched,
+                            incoming_parent,
+                            &prior,
+                            &next,
+                            &mut state,
+                            0,
+                        )?
+                    }
+                    TombstoneTransitionPolicy::VerifiedMergeHistory => {
+                        verify_competing_tombstone_history(
+                            reader, project, fetched, outgoing, key, &prior, &next,
+                        )?
+                    }
+                };
+                if !transition_admitted {
+                    bail!(
+                        "the outgoing data commit changes the permanent retirement of memory `{key}` from {fetched}. Restore its committed tombstone before syncing"
+                    );
+                }
+            }
             (Head::Tombstone { .. }, _) if prior != next => bail!(
                 "the outgoing data commit changes the permanent retirement of memory `{key}` from {fetched}. Restore its committed tombstone before syncing"
             ),
@@ -191,6 +810,123 @@ fn admit_memory_publication(
         bail!(
             "the outgoing data commit removes immutable revisions of memory `{key}` from {fetched}. Restore its committed files before syncing"
         );
+    }
+    Ok(retired)
+}
+
+/// Check a divergent candidate against `fetched`: reject modified immutable
+/// revision files and differing competing tombstones for the same key, and
+/// return the complete fetched active histories for any keys that `candidate`
+/// retires (`Active` in `fetched` -> `Tombstone` in `candidate`) so the caller
+/// can verify every fetched revision was seen before admitting the retirement.
+/// Peer-only retirements (`Tombstone` in `fetched` beside `Active` in
+/// `candidate`), identical tombstones, unrelated additions, and active edits
+/// on `fetched` are allowed on divergent tips.
+pub(crate) fn divergent_memory_retirements(
+    repository: &Path,
+    project: &ProjectId,
+    fetched: &str,
+    candidate: &str,
+) -> Result<BTreeMap<String, KeyHistory>> {
+    let reader = Reader::new(repository, project)?;
+    let changes = memory_publication_changes(&reader, fetched, candidate)?;
+    let mut heads = Vec::new();
+    let mut deleted = Vec::new();
+    let mut head_wanted = Vec::new();
+    for change in &changes {
+        let (key, file) = change
+            .path
+            .strip_prefix(".engram/memories/")
+            .and_then(|path| path.split_once('/'))
+            .context("invalid memory file path in Git delta")?;
+        if file == "head.json" {
+            // A key added only on the divergent fetched tip appears as `D`
+            // against `candidate`; unrelated divergent additions are allowed.
+            if change.status == "D" {
+                continue;
+            }
+            heads.push(key);
+            head_wanted.push((change.old_oid.as_str(), change.path.as_str()));
+            head_wanted.push((change.new_oid.as_str(), change.path.as_str()));
+        } else if change.status == "D" {
+            deleted.push((key, file, change));
+        }
+    }
+    if head_wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let batch_error = |refusal: BatchRefusal| match refusal {
+        BatchRefusal::Output | BatchRefusal::Total => {
+            anyhow::anyhow!("changed memory files exceed the byte bound")
+        }
+        BatchRefusal::Missing(path) => {
+            anyhow::anyhow!("the Git object of memory file {path} is unavailable")
+        }
+        BatchRefusal::File(path) => {
+            anyhow::anyhow!("memory file {path} exceeds the per-file limit")
+        }
+    };
+    let head_bodies = reader.batch(
+        &head_wanted,
+        directory::MAX_FILE_BYTES,
+        MAX_DELTA_BYTES * 2,
+        super::QueryStderrPolicy::RequireEmpty,
+        &batch_error,
+    )?;
+    let mut retired_heads: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for (key, [prior_bytes, next_bytes]) in
+        heads.iter().copied().zip(head_bodies.as_chunks::<2>().0)
+    {
+        let (prior_project, prior) = memory_directory::decode_head(key, prior_bytes)?;
+        let (next_project, next) = memory_directory::decode_head(key, next_bytes)?;
+        ensure!(
+            &prior_project == project && &next_project == project,
+            "memory head belongs to another project"
+        );
+        match (&prior, &next) {
+            (Head::Tombstone { .. }, Head::Tombstone { .. }) if prior != next => bail!(
+                "the outgoing data commit has a different permanent retirement of memory `{key}` than {fetched}; adopt the remote tombstone before retrying"
+            ),
+            (Head::Active { .. }, Head::Tombstone { .. }) => {
+                retired_heads.insert(key, prior_bytes.clone());
+            }
+            _ => {}
+        }
+    }
+    if retired_heads.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let retired_deleted: Vec<_> = deleted
+        .into_iter()
+        .filter(|(key, _, _)| retired_heads.contains_key(key))
+        .collect();
+    let rev_wanted: Vec<_> = retired_deleted
+        .iter()
+        .map(|(_, _, change)| (change.old_oid.as_str(), change.path.as_str()))
+        .collect();
+    let rev_bodies = if rev_wanted.is_empty() {
+        Vec::new()
+    } else {
+        reader.batch(
+            &rev_wanted,
+            directory::MAX_FILE_BYTES,
+            MAX_DELTA_BYTES * 2,
+            super::QueryStderrPolicy::RequireEmpty,
+            &batch_error,
+        )?
+    };
+    let mut revisions: BTreeMap<&str, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    for ((key, file, _), bytes) in retired_deleted.into_iter().zip(rev_bodies) {
+        revisions
+            .entry(key)
+            .or_default()
+            .insert(file.to_owned(), bytes);
+    }
+    let mut retired = BTreeMap::new();
+    for (key, prior_bytes) in retired_heads {
+        let mut selected = revisions.remove(key).unwrap_or_default();
+        selected.insert("head.json".to_owned(), prior_bytes);
+        retired.insert(key.to_owned(), memory_directory::decode_key(key, selected)?);
     }
     Ok(retired)
 }
@@ -609,6 +1345,49 @@ impl<'a> Reader<'a> {
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)?;
         super::query::run_observed(self.repository, args, false, None, remaining.min(BOUND))
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let args = ["merge-base", ancestor, descendant];
+        let remaining = self
+            .remaining_budget()
+            .ok_or(super::QueryFailure::Deadline)
+            .map_err(|error| query_error(&args, &anyhow::Error::from(error), None))?;
+        let out =
+            super::query::run_observed(self.repository, &args, true, None, remaining.min(BOUND))
+                .map_err(|error| query_error(&args, &error, None))?;
+        if out.is_empty() {
+            return Ok(false);
+        }
+        let line = std::str::from_utf8(&out)
+            .context("merge-base output was not UTF-8")?
+            .trim_end_matches(['\r', '\n']);
+        Ok(line == ancestor)
+    }
+
+    fn merge_bases(&self, left: &str, right: &str) -> Result<Vec<String>> {
+        let args = ["merge-base", "--all", left, right];
+        let remaining = self
+            .remaining_budget()
+            .ok_or(super::QueryFailure::Deadline)
+            .map_err(|error| query_error(&args, &anyhow::Error::from(error), None))?;
+        let out =
+            super::query::run_observed(self.repository, &args, true, None, remaining.min(BOUND))
+                .map_err(|error| query_error(&args, &error, None))?;
+        if out.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = std::str::from_utf8(&out).context("merge-base --all output was not UTF-8")?;
+        let mut bases = Vec::new();
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            let oid = line.trim_end_matches('\r');
+            task_sync::ledger::oid(oid)?;
+            bases.push(oid.to_owned());
+        }
+        Ok(bases)
     }
 
     fn commit_tree(&self, commit: &str, selection: &str) -> Result<String> {

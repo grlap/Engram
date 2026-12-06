@@ -47,15 +47,18 @@ pub(crate) struct GitTaskConflict {
     incoming: Option<String>,
 }
 
-/// Read the exact task blobs named by the unmerged index stages. The stage
-/// IDs also identify the base when Git synthesized it from multiple ancestors.
-pub(crate) fn read_unmerged_task_text(
-    repository: &Path,
-    project: &ProjectId,
-    deadline: Duration,
+/// Read the exact task blobs named by the unmerged index stages strictly
+/// through `merge_env`'s isolated Git environment without ambient repository
+/// discovery. The stage IDs also identify the base when Git synthesized it from
+/// multiple ancestors.
+pub(crate) async fn read_unmerged_task_text_in_env(
+    merge_env: &crate::task_sync::data_worktree::IsolatedMergeEnv,
 ) -> Result<Vec<GitTaskConflict>> {
-    let reader = Reader::bounded(repository, project, deadline)?;
-    let raw = reader.listing(&["ls-files", "--unmerged", "-z", "--", ".engram/tasks"])?;
+    let raw = super::super::ordinary::checked(
+        merge_env.work_tree_command(&["ls-files", "--unmerged", "-z", "--", ".engram/tasks"])?,
+        "list unmerged task conflict stages",
+    )
+    .await?;
     let mut stages = Vec::new();
     for record in nul_records(&raw)? {
         let (header, path) = record
@@ -75,28 +78,100 @@ pub(crate) fn read_unmerged_task_text(
         task_sync::ledger::oid(fields[1])?;
         stages.push((task_path(path)?, index, fields[1], path));
     }
+    if stages.is_empty() {
+        return Ok(Vec::new());
+    }
     let wanted = stages
         .iter()
         .map(|&(_, _, oid, path)| (oid, path))
         .collect::<Vec<_>>();
-    // The unmerged index can name blobs from all three folder sides.
-    let blobs = reader.batch(
-        &wanted,
-        directory::MAX_FILE_BYTES,
-        3 * directory::MAX_TREE_BYTES,
-        super::super::QueryStderrPolicy::ErrorOnly,
-        &|refusal| match refusal {
-            BatchRefusal::File(path) => {
-                anyhow::anyhow!("Git conflict stage for {path} exceeds the task file limit")
-            }
-            BatchRefusal::Missing(path) => {
-                anyhow::anyhow!("a Git conflict stage blob for {path} is missing")
-            }
-            BatchRefusal::Output | BatchRefusal::Total => anyhow::anyhow!(
-                "Git task conflict stages exceed the combined three-folder byte limit"
-            ),
-        },
-    )?;
+    let input = super::blob_input(&wanted)?;
+    let refuse = |refusal: BatchRefusal<'_>| match refusal {
+        BatchRefusal::File(path) => {
+            anyhow::anyhow!("Git conflict stage for {path} exceeds the task file limit")
+        }
+        BatchRefusal::Missing(path) => {
+            anyhow::anyhow!("a Git conflict stage blob for {path} is missing")
+        }
+        BatchRefusal::Output | BatchRefusal::Total => {
+            anyhow::anyhow!("Git task conflict stages exceed the combined three-folder byte limit")
+        }
+    };
+    let max_total = 3 * directory::MAX_TREE_BYTES;
+    let header_budget = wanted
+        .len()
+        .checked_mul(128)
+        .context("Git conflict stage count overflow")?;
+
+    // Check every stage's object type and size before reading blob bodies.
+    let sizes_output = super::super::ordinary::checked_with_stdin_limit(
+        merge_env.command(&["cat-file", "--batch-check"], false)?,
+        &input,
+        u64::try_from(header_budget)?,
+        "inspect unmerged task conflict stage sizes",
+    )
+    .await?;
+    let mut checked_total = 0_usize;
+    let mut rest = sizes_output.as_slice();
+    for &(oid, path) in &wanted {
+        let end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(|| super::malformed_batch(path))?;
+        let size = super::blob_size(&rest[..end], oid, path, &refuse)?;
+        if size as u64 > directory::MAX_FILE_BYTES {
+            return Err(refuse(BatchRefusal::File(path)));
+        }
+        checked_total = checked_total.saturating_add(size);
+        if checked_total > max_total {
+            return Err(refuse(BatchRefusal::Total));
+        }
+        rest = &rest[end + 1..];
+    }
+    ensure!(
+        rest.is_empty(),
+        "local Git cat-file returned more conflict stage headers than asked"
+    );
+
+    let body_budget = checked_total
+        .checked_add(header_budget)
+        .context("Git conflict stage byte budget overflow")?;
+    let batch_output = super::super::ordinary::checked_with_stdin_limit(
+        merge_env.command(&["cat-file", "--batch"], false)?,
+        &input,
+        u64::try_from(body_budget)?,
+        "read unmerged task conflict stage blobs",
+    )
+    .await?;
+    let mut blobs = Vec::with_capacity(wanted.len());
+    let mut total = 0_usize;
+    let mut rest = batch_output.as_slice();
+    for &(oid, path) in &wanted {
+        let malformed = || super::malformed_batch(path);
+        let end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(malformed)?;
+        let size = super::blob_size(&rest[..end], oid, path, &refuse)?;
+        if size as u64 > directory::MAX_FILE_BYTES {
+            return Err(refuse(BatchRefusal::File(path)));
+        }
+        total = total.saturating_add(size);
+        if total > max_total {
+            return Err(refuse(BatchRefusal::Total));
+        }
+        let body = rest.get(end + 1..end + 1 + size).ok_or_else(malformed)?;
+        if rest.get(end + 1 + size) != Some(&b'\n') {
+            return Err(malformed().into());
+        }
+        blobs.push(body.to_vec());
+        rest = &rest[end + 2 + size..];
+    }
+    ensure!(
+        rest.is_empty(),
+        "local Git cat-file returned more conflict stage blobs than asked"
+    );
+
     let mut tasks = BTreeMap::<WorkId, [Option<String>; 3]>::new();
     for ((task, index, _, _), text) in stages.into_iter().zip(blobs) {
         let slot = &mut tasks.entry(task).or_default()[index];
@@ -671,6 +746,23 @@ pub fn read_tasks_at(
     ids: impl IntoIterator<Item = WorkId>,
     deadline: Duration,
 ) -> Result<BTreeMap<WorkId, Option<TaskDocument>>> {
+    Ok(
+        read_tasks_with_sizes_at(repository, project, commit, ids, deadline)?
+            .into_iter()
+            .map(|(id, entry)| (id, entry.map(|(doc, _)| doc)))
+            .collect(),
+    )
+}
+
+/// Read selected task documents and their exact stored Git blob byte lengths
+/// at `commit` in bounded path batches (`O(ids.len())`).
+pub(crate) fn read_tasks_with_sizes_at(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    ids: impl IntoIterator<Item = WorkId>,
+    deadline: Duration,
+) -> Result<BTreeMap<WorkId, Option<(TaskDocument, u64)>>> {
     let mut selected = ids
         .into_iter()
         .map(|id| (id, None))
@@ -712,7 +804,8 @@ pub fn read_tasks_at(
         .collect::<Vec<_>>();
     let blobs = reader.blobs(&wanted)?;
     for ((id, _), bytes) in listed.iter().zip(blobs) {
-        selected.insert(*id, Some(document(&bytes, *id)?));
+        let size = u64::try_from(bytes.len())?;
+        selected.insert(*id, Some((document(&bytes, *id)?, size)));
     }
     Ok(selected)
 }

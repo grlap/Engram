@@ -57,6 +57,26 @@ mod legacy;
 
 pub(crate) use legacy::LegacyFolderWrites;
 
+const LOCAL_PLANNING_FRESHNESS_PREFIX: &str = "local planning of ";
+const LOCAL_PLANNING_FRESHNESS_MARKER: &str = " changed since the last confirmed export or import;";
+
+/// Returns true when `error` is the transaction-local freshness refusal raised
+/// because another local writer edited a touched task after the recorded cut.
+pub(crate) fn is_local_planning_freshness_refusal(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::TaskSyncRefused {
+            refusal: TaskSyncRefusal::DivergentPlanning,
+            inner,
+        } if matches!(
+            inner.as_ref(),
+            StoreError::InvalidWork(message)
+                if message.starts_with(LOCAL_PLANNING_FRESHNESS_PREFIX)
+                    && message.contains(LOCAL_PLANNING_FRESHNESS_MARKER)
+        )
+    )
+}
+
 /// One complete (enrolment or rebuild) folder import and the folder head it
 /// records in the same transaction.
 pub struct FolderCompleteApply<'a> {
@@ -203,7 +223,7 @@ impl SqliteStore {
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
-            || Ok(()),
+            |_| Ok(()),
         )
     }
 
@@ -220,7 +240,7 @@ impl SqliteStore {
         resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
         comparisons: Option<&mut TaskComparisonOutput>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
-        check_tip: impl FnOnce() -> Result<(), E>,
+        check_tip: impl FnOnce(&FolderDeltaOutcome) -> Result<(), E>,
     ) -> Result<FolderDeltaOutcome, E> {
         super::folder::validate_memory_selection(
             request.project,
@@ -296,7 +316,7 @@ impl SqliteStore {
             request.memory_options,
             request.dry_run,
         )?;
-        check_tip()?;
+        check_tip(&outcome)?;
         if request.dry_run {
             // Dropping the transaction rolls every effect back.
             return Ok(outcome);
@@ -1234,7 +1254,7 @@ fn apply_on(
                 )));
             }
             Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-                "local planning of {names} changed since the last confirmed export or import; export and commit it, then import again. If the data branch already holds another host's commits merged on top, {}{comparison}",
+                "{LOCAL_PLANNING_FRESHNESS_PREFIX}{names}{LOCAL_PLANNING_FRESHNESS_MARKER} export and commit it, then import again. If the data branch already holds another host's commits merged on top, {}{comparison}",
                 crate::task_sync::data_worktree::set_aside_exit(committed, include_memories)
             )))
         },

@@ -9,7 +9,10 @@ use engram::{
         directory, folder_resolution::TaskComparisonOutput, memories::ImportOutcome, setup,
     },
     terminal_error_line,
-    work_service::{FolderGitConflict, FolderSyncOptions, FolderSyncReceipt},
+    work_service::{
+        AbortConflictMode, FolderGitConflict, FolderSyncOptions, FolderSyncReceipt,
+        SyncConflictAction,
+    },
 };
 use std::process::ExitCode;
 use std::{
@@ -63,6 +66,18 @@ enum TaskSyncCommand {
         /// the shared data worktree instead of embedding operands in errors.
         #[arg(long)]
         comparison_dir: Option<PathBuf>,
+        /// Validate and publish a text-resolved isolated conflict by its conflict id.
+        #[arg(long, conflicts_with = "abort_conflict")]
+        resolve_conflict: Option<String>,
+        /// Cancel an open isolated conflict by its conflict id.
+        #[arg(long, conflicts_with = "resolve_conflict")]
+        abort_conflict: Option<String>,
+        /// With --abort-conflict: keep agent-edited files on disk while closing the conflict.
+        #[arg(long, requires = "abort_conflict", conflicts_with = "discard_edits")]
+        keep_files: bool,
+        /// With --abort-conflict: discard agent-edited files and remove the conflict worktree.
+        #[arg(long, requires = "abort_conflict", conflicts_with = "keep_files")]
+        discard_edits: bool,
         #[arg(long)]
         json: bool,
     },
@@ -454,66 +469,37 @@ async fn run_observed(
             include_memories,
             no_push,
             comparison_dir,
+            resolve_conflict,
+            abort_conflict,
+            keep_files,
+            discard_edits,
             json,
         } => {
-            eprintln!("{REDACTOR_NOTICE}");
-            let mut comparisons = comparison_dir.clone().map(TaskComparisonOutput::new);
-            let result = Box::pin(service.sync_task_folder_with_comparisons(
+            let abort_mode = if keep_files {
+                AbortConflictMode::KeepFiles
+            } else if discard_edits {
+                AbortConflictMode::DiscardEdits
+            } else {
+                AbortConflictMode::RefuseIfEdited
+            };
+            return Box::pin(run_sync_command(
+                &service,
                 project_file,
-                &FolderSyncOptions {
-                    remote: &remote,
-                    branch: &branch,
-                    origin_machine: origin_machine.as_deref(),
-                    no_push,
+                &attribution,
+                SyncCommandArgs {
+                    remote,
+                    branch,
+                    origin_machine,
                     include_memories,
+                    no_push,
+                    comparison_dir,
+                    resolve_conflict,
+                    abort_conflict,
+                    abort_mode,
+                    json,
                 },
-                print_memory_retirement,
-                comparisons.as_mut(),
             ))
             .await;
-            if let Some((directory, output)) = comparison_dir.as_ref().zip(comparisons.as_ref()) {
-                match output.write() {
-                    Ok(true) => eprintln!(
-                        "Task comparison files written to {}",
-                        engram::terminal_error_command(&directory.display().to_string())
-                    ),
-                    Ok(false) => {}
-                    Err(error) => eprintln!(
-                        "Could not write task comparison files: {}",
-                        terminal_error_line(&error.to_string())
-                    ),
-                }
-            }
-            let receipt = match result {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    let Some(conflict) = error.downcast_ref::<FolderGitConflict>() else {
-                        return Err(error);
-                    };
-                    let mut output = io::BufWriter::new(io::stderr().lock());
-                    write!(output, "error: {conflict} git_task_conflicts=")?;
-                    conflict.write_json(&mut output)?;
-                    writeln!(output)?;
-                    output.flush()?;
-                    return Ok(ExitCode::FAILURE);
-                }
-            };
-            for withheld in &receipt.withheld_memories {
-                eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
-            }
-            for task in &receipt.held_tasks {
-                eprint!(
-                    "Task {} still held: {}",
-                    task.task.0,
-                    terminal_error_line(task.reason.as_deref().unwrap_or("reason unavailable"))
-                );
-                if !json && let Some(detail) = &task.detail {
-                    eprint!(" {}", engram::terminal_error_command(detail));
-                }
-                eprintln!();
-            }
-            attribution.print_notices();
-            return print_sync_receipt(&receipt, no_push, json);
         }
         TaskSyncCommand::Step { request } => {
             let request = crate::parse_bounded_json_input::<engram::task_sync::driver::StepRequest>(
@@ -690,11 +676,125 @@ async fn run_observed(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_sync_receipt(receipt: &FolderSyncReceipt, no_push: bool, json: bool) -> Result<ExitCode> {
+struct SyncCommandArgs {
+    remote: String,
+    branch: String,
+    origin_machine: Option<String>,
+    include_memories: bool,
+    no_push: bool,
+    comparison_dir: Option<PathBuf>,
+    resolve_conflict: Option<String>,
+    abort_conflict: Option<String>,
+    abort_mode: AbortConflictMode,
+    json: bool,
+}
+
+async fn run_sync_command(
+    service: &LocalWorkService,
+    project_file: &Path,
+    attribution: &ShellWorkAttribution,
+    args: SyncCommandArgs,
+) -> Result<ExitCode> {
+    eprintln!("{REDACTOR_NOTICE}");
+    let conflict_action = if let Some(id) = args.resolve_conflict.as_deref() {
+        SyncConflictAction::Resolve(id)
+    } else if let Some(id) = args.abort_conflict.as_deref() {
+        SyncConflictAction::Abort {
+            id,
+            mode: args.abort_mode,
+        }
+    } else {
+        SyncConflictAction::None
+    };
+    let mut comparisons = args.comparison_dir.clone().map(TaskComparisonOutput::new);
+    let result = Box::pin(service.sync_task_folder_with_comparisons(
+        project_file,
+        &FolderSyncOptions {
+            remote: &args.remote,
+            branch: &args.branch,
+            origin_machine: args.origin_machine.as_deref(),
+            no_push: args.no_push,
+            include_memories: args.include_memories,
+            conflict_action,
+        },
+        print_memory_retirement,
+        comparisons.as_mut(),
+    ))
+    .await;
+    if let Some((directory, output)) = args.comparison_dir.as_ref().zip(comparisons.as_ref()) {
+        match output.write() {
+            Ok(true) => eprintln!(
+                "Task comparison files written to {}",
+                engram::terminal_error_command(&directory.display().to_string())
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "Could not write task comparison files: {}",
+                terminal_error_line(&error.to_string())
+            ),
+        }
+    }
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let Some(conflict) = error.downcast_ref::<FolderGitConflict>() else {
+                return Err(error);
+            };
+            let mut output = io::BufWriter::new(io::stderr().lock());
+            write!(
+                output,
+                "error: {conflict} conflict_id={} conflict_worktree={} local_parent={} incoming_parent={} git_task_conflicts=",
+                conflict.conflict_id(),
+                engram::terminal_error_command(&conflict.conflict_worktree().display().to_string()),
+                conflict.local_parent(),
+                conflict.incoming_parent(),
+            )?;
+            conflict.write_json(&mut output)?;
+            writeln!(output)?;
+            output.flush()?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    if let Some(notice) = &receipt.conflict_notice {
+        eprintln!("{}", terminal_error_line(notice));
+    }
+    for withheld in &receipt.withheld_memories {
+        eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
+    }
+    for task in &receipt.held_tasks {
+        eprint!(
+            "Task {} still held: {}",
+            task.task.0,
+            terminal_error_line(task.reason.as_deref().unwrap_or("reason unavailable"))
+        );
+        if !args.json
+            && let Some(detail) = &task.detail
+        {
+            eprint!(" {}", engram::terminal_error_command(detail));
+        }
+        eprintln!();
+    }
+    attribution.print_notices();
+    print_sync_receipt(
+        &receipt,
+        args.no_push,
+        args.json,
+        args.abort_conflict.as_deref(),
+    )
+}
+
+fn print_sync_receipt(
+    receipt: &FolderSyncReceipt,
+    no_push: bool,
+    json: bool,
+    aborted_conflict: Option<&str>,
+) -> Result<ExitCode> {
     let push_skipped =
         no_push && receipt.remote_head.as_deref() != Some(receipt.local_head.as_str());
     if json {
         println!("{}", serde_json::to_string_pretty(receipt)?);
+    } else if let Some(conflict_id) = aborted_conflict {
+        println!("Aborted sync conflict {conflict_id}");
     } else if !receipt.held_tasks.is_empty() {
         if receipt.pushed {
             println!("Published applicable changes at {}", receipt.local_head);
