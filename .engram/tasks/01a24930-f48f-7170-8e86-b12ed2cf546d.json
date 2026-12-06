@@ -1,0 +1,27 @@
+{
+  "id": "01a24930-f48f-7170-8e86-b12ed2cf546d",
+  "external_ref": null,
+  "title": "Align GitHub Actions CI workflow with advisory Clippy policy",
+  "outcome": "Align GitHub Actions CI workflow with the advisory Clippy policy and all-targets blocking cargo check.",
+  "acceptance": [
+    ".github/workflows/ci.yml runs uncapped cargo check --all-targets --all-features as a blocking compile check and runs Clippy without -D warnings (advisory reporting) aligned with the repository's advisory Clippy policy.",
+    "Workflow YAML is valid and consistent with gates-and-review.md and docs/development.md."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

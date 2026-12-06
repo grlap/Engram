@@ -1,0 +1,27 @@
+{
+  "id": "01a24930-f4b1-7093-998c-36079290f1f4",
+  "external_ref": null,
+  "title": "Reconcile coder-test-execution skill closing line with Clippy guidance",
+  "outcome": "Reconcile coder-test-execution SKILL.md closing sentence with its Clippy command guidance.",
+  "acceptance": [
+    "The closing line of .agents/skills/coder-test-execution/SKILL.md no longer contradicts the Report Clippy findings early section's cargo commands, reconciled with required coordinator wording concurrence if authority text is touched.",
+    "Documentation link check passes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "authority-text"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

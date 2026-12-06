@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Reduced avoidable fixture setup cost across six Rust test files in storage::graph_snapshot and storage::work::completion (hierarchy_limits, input_validation, planning_scale, planning_scale/insertion_cost, restored_identity, and completion/tests/obligations) while keeping all assertions, limits, and distinct coverage cases intact (including restoring projections/tests.rs byte-for-byte to f91f3e9d in R4). Landed on origin/master at 17cc20baaaaa8a30fec20ebf49d0936c5b0f68e9 (Windows FULL test-0adf23af PASS 10/10 + preflight 3/3; release test-f15762c6 PASS; installed build 59fcaaae4e4e216884e0f6a7c4c352921033dc37184550ab14a4cdcf4fb9d044), verified on landed 17cc20ba (19092c0c / test-c92b53ec 216/216 PASS; 5 reduced submodules 10.109s -> 7.921s, full graph_snapshot 22.130s -> 15.828s, -28.5%), and passed 3/3 independent acceptance evaluation b34400360ccb41febce6406e82e4eff1.",
+    "completed_at": "2026-12-06T02:00:37.400746100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

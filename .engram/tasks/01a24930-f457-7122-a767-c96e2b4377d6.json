@@ -1,0 +1,28 @@
+{
+  "id": "01a24930-f457-7122-a767-c96e2b4377d6",
+  "external_ref": null,
+  "title": "Tighten launcher Clippy advisory reservation and focused Cargo command detection",
+  "outcome": "Reserve Clippy advisory space only for Clippy stages and detect focused Cargo clippy options before `--`.",
+  "acceptance": [
+    "reserveCommandResult reserves Clippy advisory space only for identified Clippy stages using the serialized findings bound (diagnosticLimit) rather than for every preflight or non-Clippy stage.",
+    "Focused Cargo Clippy advisory detection inspects Cargo's own subcommand and --message-format=json option before the forwarding separator (--), so commands like cargo run -- clippy --message-format=json do not trigger Clippy advisory parsing.",
+    "Behavioral launcher tests cover both cases and pass."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
