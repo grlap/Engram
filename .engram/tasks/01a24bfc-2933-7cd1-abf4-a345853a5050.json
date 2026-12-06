@@ -1,0 +1,27 @@
+{
+  "id": "01a24bfc-2933-7cd1-abf4-a345853a5050",
+  "external_ref": null,
+  "title": "Make leftover stop-lock heartbeat test in test-launcher deterministic without real-clock window",
+  "outcome": "The leftover-stop-lock heartbeat test in scripts/test-launcher-tests/stop.mjs verifies heartbeat progression deterministically without depending on real wall-clock timer cadence.",
+  "acceptance": [
+    "Replace the real 2.5 s stopLockAcquireMs / 1 s heartbeat wall-clock window in scripts/test-launcher-tests/stop.mjs with a deterministic clock or completion-driven check that proves the heartbeat advances during a stuck stop lock without flaking under host load.",
+    "Preserve the existing terminal-save, provisional-field, warning, and notification assertions in scripts/test-launcher-tests/stop.mjs."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

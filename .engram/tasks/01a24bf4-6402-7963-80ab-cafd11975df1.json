@@ -1,0 +1,29 @@
+{
+  "id": "01a24bf4-6402-7963-80ab-cafd11975df1",
+  "external_ref": null,
+  "title": "Surface backend-specific lock-recovery guidance on HeldSyncRefGuard drop timeout",
+  "outcome": "HeldSyncRefGuard::drop surfaces backend-specific lock recovery guidance and preserves wait-error vs reaped-child distinction when orderly EOF cleanup is not confirmed.",
+  "acceptance": [
+    "When HeldSyncRefGuard::drop cannot confirm orderly EOF cleanup within its grace period, it surfaces backend-specific lock-recovery guidance (files vs reftable) instead of silently discarding termination/reap outcomes.",
+    "Drop preserves the distinction between a wait error and a reaped child process.",
+    "Focused test or unit coverage verifies the Drop diagnostics and wait-error vs reaped-child handling without wall-clock timer assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
