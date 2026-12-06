@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import test, { after, describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sourceIdLimitations } from "../launcher-source-id.mjs";
-import { clippyWarnings, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, inspectFailure, machineRecord, notifyRun, requiredStages, summarize } from "../test-launcher.mjs";
+import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, inspectFailure, isClippyStage, machineRecord, notifyRun, requiredStages, reserveCommandResult, summarize } from "../test-launcher.mjs";
 import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
-  const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, parseRecord } = support;
+  const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord } = support;
 for (const code of [0, 23]) {
   test(`fixture failures report child diagnostics before cleanup (exit ${code})`, async () => {
     const original = new assert.AssertionError({ message: "original fixture assertion", actual: "actual", expected: "expected", operator: "strictEqual" });
@@ -321,6 +321,202 @@ test("Clippy warning reports retain counts beyond bounded samples and disclose i
     assert.equal(incomplete.warningCount, 1);
     assert.equal(incomplete.complete, false);
     assert.equal(incomplete.truncated, true);
+  });
+});
+
+test("Clippy advisory space is reserved only for Clippy stages at the serialized findings bound", async () => {
+  await repository(async (root) => {
+    const sampleRunDir = await createRun({ root, stages: [stage("probe")] }, env);
+    const sample = {
+      runId: basename(sampleRunDir),
+      started: new Date().toISOString(),
+      state: "running",
+      sourceIdBefore: { format: "git", commit: "0".repeat(40), tree: "1".repeat(40), changes: [] },
+      preflight: [],
+      stages: [{ name: "probe", state: "unrun", cwd: root }],
+    };
+    const sampleEntry = { name: "probe", state: "running", cwd: root, started: new Date().toISOString(),
+      command: [process.execPath, "-e", ""], log: join(sampleRunDir, "probe.log") };
+    const preflightReserved = reserveCommandResult(sample, sampleEntry, "preflight", 0, sampleRunDir);
+    const nonClippyReserved = reserveCommandResult(sample, sampleEntry, "stages", 0, sampleRunDir);
+    const clippyReserved = reserveCommandResult(sample, sampleEntry, "stages", 0, sampleRunDir, { clippyAdvisory: true });
+    assert.equal(JSON.parse(preflightReserved).preflight[0].advisories, undefined);
+    assert.equal(JSON.parse(nonClippyReserved).stages[0].advisories, undefined);
+    assert.ok(JSON.parse(clippyReserved).stages[0].advisories?.clippy);
+    const advisoryDelta = Buffer.byteLength(clippyReserved, "utf8") - Buffer.byteLength(nonClippyReserved, "utf8");
+    assert.ok(advisoryDelta > 2400 && advisoryDelta < 3000, `unexpected Clippy reservation delta: ${advisoryDelta}`);
+
+    const limit = 1024 * 1024;
+    const warning = { reason: "compiler-message", message: { level: "warning", code: { code: "clippy::bound" },
+      message: "w".repeat(400), spans: [{ is_primary: true, file_name: "src/lib.rs", line_start: 4, column_start: 1 }] } };
+    const denseWarnings = [...Array.from({ length: 20 }, () => JSON.stringify(warning)),
+      JSON.stringify({ reason: "build-finished", success: true })].join("\n");
+    // Put the padding argument on a trailing stage so it sits in result.plan while
+    // stage 0 and preflight run, then refuses pre-spawn without ever exceeding OS argv limits.
+    const trailingPad = (length) => ({ name: "pad", kind: "other", command: process.execPath, args: ["-e", "", "p".repeat(length)] });
+    const checkMarker = join(root, ".git", "non-clippy-ran");
+    const blockedMarker = join(root, ".git", "clippy-blocked");
+    const checkTarget = { ...stage("check", `require('node:fs').writeFileSync(${JSON.stringify(checkMarker)}, 'ran')`), kind: "build" };
+    const blockedClippyTarget = { ...stage("clippy", `require('node:fs').writeFileSync(${JSON.stringify(blockedMarker)}, 'ran')`), kind: "lint" };
+    const fittingClippyTarget = { ...stage("clippy", `console.log(${JSON.stringify(denseWarnings)})`), kind: "lint" };
+
+    // Measure exact pre-stage non-Clippy reservation bytes on this host so headroom stays deterministic.
+    async function calibrateFirstStagePad(target, headroom) {
+      const refDir = await createRun({ root, stages: [target, trailingPad(0)] }, env);
+      const refResult = await executeRun(refDir, env);
+      assert.equal(refResult.state, "passed");
+      const beforeFirst = { ...refResult, state: "running",
+        stages: [{ name: target.name, state: "unrun", cwd: root }, { name: "pad", state: "unrun", cwd: root }] };
+      delete beforeFirst.ended;
+      delete beforeFirst.sourceIdAfter;
+      delete beforeFirst.exitCode;
+      const runningFirst = { name: target.name, state: "running", cwd: root, started: new Date().toISOString(),
+        command: [target.command, ...target.args], log: join(refDir, `${target.name}.log`) };
+      const baseBytes = Buffer.byteLength(reserveCommandResult(beforeFirst, runningFirst, "stages", 0, refDir), "utf8");
+      return limit - baseBytes - headroom;
+    }
+
+    // 1) Non-Clippy stage fits and runs when headroom is below the Clippy advisory reservation.
+    const nonClippyPad = await calibrateFirstStagePad(checkTarget, 1200);
+    rmSync(checkMarker, { force: true });
+    const nonClippyDir = await createRun({ root, stages: [checkTarget, trailingPad(nonClippyPad)] }, env);
+    const nonClippyResult = await executeRun(nonClippyDir, env);
+    assert.equal(nonClippyResult.stages[0].state, "passed");
+    assert.equal(nonClippyResult.stages[0].code, 0);
+    assert.equal(nonClippyResult.stages[0].advisories, undefined);
+    assert.equal(nonClippyResult.stages[1].state, "unrun");
+    assert.equal(readFileSync(checkMarker, "utf8"), "ran");
+    assert.ok(readFileSync(join(nonClippyDir, "results.json")).length <= limit);
+
+    // 2) Identified Clippy stage refuses pre-spawn at the same tight headroom (< ~2.5 KiB).
+    const tightClippyPad = await calibrateFirstStagePad(blockedClippyTarget, 1200);
+    rmSync(blockedMarker, { force: true });
+    const tightClippyDir = await createRun({ root, stages: [blockedClippyTarget, trailingPad(tightClippyPad)] }, env);
+    const tightClippyResult = await executeRun(tightClippyDir, env);
+    assert.equal(tightClippyResult.state, "failed");
+    assert.equal(tightClippyResult.reason, "input-unverified");
+    assert.match(tightClippyResult.error, /results\.json.*output_limit/u);
+    assert.equal(tightClippyResult.stages[0].state, "unrun");
+    assert.equal(tightClippyResult.stages[1].state, "unrun");
+    assert.equal(existsSync(blockedMarker), false);
+    assert.ok(readFileSync(join(tightClippyDir, "results.json")).length <= limit);
+
+    // 3) Identified Clippy stage fits above the 2,400-byte serialized findings bound (well below the old ~14.5 KiB over-reservation).
+    const fittingClippyPad = await calibrateFirstStagePad(fittingClippyTarget, 4000);
+    const fittingClippyDir = await createRun({ root, stages: [fittingClippyTarget, trailingPad(fittingClippyPad)] }, env);
+    const fittingClippyResult = await executeRun(fittingClippyDir, env);
+    assert.equal(fittingClippyResult.stages[0].state, "passed");
+    assert.equal(fittingClippyResult.stages[0].code, 0);
+    assert.equal(fittingClippyResult.stages[0].advisories.clippy.warningCount, 20);
+    assert.equal(fittingClippyResult.stages[0].advisories.clippy.truncated, true);
+    assert.equal(fittingClippyResult.stages[0].advisories.clippy.complete, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(fittingClippyResult.stages[0].advisories.clippy.findings), "utf8") <= 2400);
+    assert.equal(fittingClippyResult.stages[1].state, "unrun");
+    assert.ok(readFileSync(join(fittingClippyDir, "results.json")).length <= limit);
+
+    // 4) Preflight probe fits when headroom (1200 B < advisoryDelta) is below the Clippy reservation.
+    // createRun already saved sourceIdBefore in results.json before executeRun runs preflight probes.
+    const probeEnv = { ...env, FIXTURE_PROBE: process.execPath };
+    const probeRefDir = await createRun({ root, requiredBinaryEnv: ["FIXTURE_PROBE"], stages: [trailingPad(0)] }, probeEnv);
+    const probeRefResult = await executeRun(probeRefDir, probeEnv);
+    assert.equal(probeRefResult.state, "passed");
+    const beforeProbe = { ...probeRefResult, state: "running", preflight: [],
+      stages: [{ name: "pad", state: "unrun", cwd: root }] };
+    delete beforeProbe.ended;
+    delete beforeProbe.sourceIdAfter;
+    delete beforeProbe.exitCode;
+    const probeEntry = { name: "FIXTURE_PROBE", log: join(probeRefDir, "preflight-FIXTURE_PROBE.log"),
+      started: new Date().toISOString(), command: [process.execPath, "--version"] };
+    const probeBaseBytes = Buffer.byteLength(reserveCommandResult(beforeProbe, probeEntry, "preflight", 0, probeRefDir), "utf8");
+    const preflightPad = limit - probeBaseBytes - 1200;
+    const preflightDir = await createRun({ root, requiredBinaryEnv: ["FIXTURE_PROBE"], stages: [trailingPad(preflightPad)] }, probeEnv);
+    const preflightResult = await executeRun(preflightDir, probeEnv);
+    assert.equal(preflightResult.preflight.length, 1);
+    assert.equal(preflightResult.preflight[0].code, 0);
+    assert.equal(preflightResult.preflight[0].advisories, undefined);
+    assert.equal(preflightResult.stages[0].state, "unrun");
+    assert.ok(readFileSync(join(preflightDir, "results.json")).length <= limit);
+  });
+});
+
+test("focused Cargo Clippy advisory detection inspects Cargo options before --", async () => {
+  for (const [stageSpec, expected] of [
+    [{ name: "clippy", kind: "lint", command: process.execPath, args: [] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--all-targets", "--message-format=json", "--", "--cap-lints", "warn"] }, true],
+    [{ name: "focused", kind: "lint", command: "C:\\toolchain\\bin\\cargo.exe", args: ["+1.99.1", "clippy", "--message-format", "json", "--", "-W", "clippy::all"] }, true],
+    [{ name: "focused", kind: "lint", command: "/usr/bin/cargo", args: ["-C", "subdir", "--color", "never", "clippy", "--message-format=json,json-diagnostic-short"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["+nightly", "-vZ", "unstable-options", "clippy", "--message-format=json"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["-vZunstable-options", "clippy", "--message-format=json"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--bin", "--message-format=json-diagnostic-rendered-ansi"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-pshared", "--message-format=json"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-vpshared", "--message-format=json"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json", "--message-format=json-diagnostic-short"] }, true],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json", "--", "--message-format=human"] }, true],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["run", "--", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["--", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-C", "clippy", "run", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-qC", "clippy", "run", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["--config", "clippy", "run", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["--version", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-vV", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-Z", "help", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-Zhelp", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "other", command: "cargo", args: ["-vZ", "help", "clippy", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--version", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-h", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-Z", "help", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-Zhelp", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--explain", "clippy::needless_return", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--features", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "-vF", "--message-format=json"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--all-targets", "--", "--cap-lints", "warn"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=human"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json-render-diagnostics"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json", "--message-format=json-render-diagnostics"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json,json-render-diagnostics"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format=json", "--message-format=human"] }, false],
+    [{ name: "focused", kind: "lint", command: "cargo", args: ["clippy", "--message-format"] }, false],
+    [{ name: "focused", kind: "other", command: process.execPath, args: ["clippy", "--message-format=json"] }, false],
+  ]) {
+    assert.equal(isClippyStage(stageSpec), expected, `isClippyStage(${JSON.stringify(stageSpec)})`);
+  }
+
+  await repository(async (root, observe) => {
+    const bin = join(root, ".git", "cargo-clippy-fixture");
+    mkdirSync(bin);
+    const binary = join(bin, process.platform === "win32" ? "cargo.exe" : "cargo");
+    nodeFixtureExecutable(binary);
+    for (const name of ["run", "clippy", "+stable"]) {
+      writeFileSync(join(root, name), "process.stdout.write(process.env.FIXTURE_TRANSCRIPT);\n");
+    }
+    const warning = { reason: "compiler-message", message: { level: "warning", code: { code: "clippy::needless_return" },
+      message: "unneeded `return` statement", spans: [{ is_primary: true, file_name: "src/main.rs", line_start: 12, column_start: 5 }] } };
+    const transcript = [JSON.stringify(warning), JSON.stringify({ reason: "build-finished", success: true })].join("\n") + "\n";
+    const runnerEnv = { ...withPrependedPath(env, bin), FIXTURE_TRANSCRIPT: transcript };
+
+    for (const [args, shouldAttach] of [
+      [["run", "--", "clippy", "--message-format=json"], false],
+      [["clippy", "--", "--message-format=json"], false],
+      [["clippy", "--message-format=json", "--", "--cap-lints", "warn"], true],
+      [["+stable", "clippy", "--message-format", "json", "--", "--cap-lints", "warn"], true],
+    ]) {
+      const runDir = await createRun({ root, stages: [{ name: "focused", kind: commandKind("cargo", args), command: "cargo", args }] }, runnerEnv);
+      observe(runDir, binary);
+      const result = await executeRun(runDir, runnerEnv);
+      assert.equal(result.state, "passed");
+      if (shouldAttach) {
+        assert.deepEqual(result.stages[0].advisories.clippy, {
+          warningCount: 1,
+          findings: [{ code: "clippy::needless_return", message: "unneeded `return` statement",
+            locations: [{ file: "src/main.rs", line: 12, column: 5 }] }],
+          truncated: false,
+          complete: true,
+        });
+      } else {
+        assert.equal(result.stages[0].advisories, undefined, `unexpected Clippy advisories for cargo ${args.join(" ")}`);
+      }
+    }
   });
 });
 

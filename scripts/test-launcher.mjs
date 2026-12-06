@@ -255,7 +255,7 @@ function boundedRunError(message, runDir) {
   return message.slice(0, diagnosticLimit - suffix.length) + suffix;
 }
 
-function reserveCommandResult(result, entry, field, index, runDir) {
+export function reserveCommandResult(result, entry, field, index, runDir, { clippyAdvisory = false } = {}) {
   // These are the existing producers' bounds, encoded as their largest
   // representation: control characters require six JSON bytes each.
   const diagnostic = "\0".repeat(diagnosticLimit);
@@ -264,10 +264,14 @@ function reserveCommandResult(result, entry, field, index, runDir) {
   const integer = -Number.MAX_VALUE;
   const cleanup = { method: posixStopProtocol, scope: "process-group", confirmed: true,
     activeProcesses: integer, receipt: join(runDir, `group-${randomUUID()}.json`) };
+  // clippyWarnings bounds JSON.stringify(findings) directly to diagnosticLimit UTF-8 bytes.
+  const advisories = clippyAdvisory
+    ? { clippy: { warningCount: integer, findings: ["a".repeat(diagnosticLimit - 4)], truncated: false, complete: false } }
+    : undefined;
   const completed = { ...entry, state: "failed", ended: new Date().toISOString(), code: integer,
     signal: "SIGRTMAX+2147483647", stopped: true, cleanup, error: diagnostic,
     diagnostics: { text: diagnostic, truncated: true, fallback: "no recognized diagnostic; bounded failure tail" },
-    advisories: { clippy: { warningCount: integer, findings: [diagnostic], truncated: true, complete: false } },
+    ...(advisories ? { advisories } : {}),
     tests: { executed: integer, passed: integer, failed: integer, ignored: integer,
       runners: integer, filteredOut: integer, failures: integer, why: "inconsistent-summary", runner: "cargo-frames" },
     reported: `the runners' summaries count ${integer} failed tests and the command exited 0` };
@@ -282,7 +286,7 @@ function reserveCommandResult(result, entry, field, index, runDir) {
   if (terminal.input?.kind === "commit") {
     terminal.input = { ...terminal.input, eligible: false, unavailableReason: diagnostic };
   }
-  encodeRunRecord(terminal, "results.json");
+  return encodeRunRecord(terminal, "results.json");
 }
 
 // Why a run did not pass, as the record's reason token.
@@ -375,6 +379,106 @@ function nodeRunsTests(args) {
     else if (!plain.has(arg) && !(arg.includes("=") && valued.has(optionName(arg)))) return false;
   }
   return false;
+}
+
+// Cargo global and clippy options that consume a required following argument,
+// plus info-only options that print help/version/explanations and exit.
+const cargoGlobalLongValued = new Set(["--color", "--config"]);
+const cargoGlobalShortValued = new Set(["C", "Z"]);
+const cargoGlobalExitLong = new Set(["--help", "--version", "--list", "--explain"]);
+const cargoClippyLongValued = new Set(["--color", "--config", "--exclude", "--features",
+  "--jobs", "--profile", "--target-dir", "--manifest-path", "--lockfile-path"]);
+const cargoClippyShortValued = new Set(["C", "Z", "F", "j", "m"]);
+const cargoClippyOptionalShortValued = new Set(["p"]);
+const cargoClippyExitLong = new Set(["--help", "--version", "--explain"]);
+const cargoExitShort = new Set(["h", "V"]);
+// Cargo JSON formats that keep rustc compiler-message JSON records.
+// json-render-diagnostics suppresses compiler-message JSON and renders text instead.
+const cargoJsonMessageFormats = new Set(["json", "json-diagnostic-short", "json-diagnostic-rendered-ansi"]);
+
+function inspectShortCluster(arg, valuedShorts, exitShorts, optionalValuedShorts = null) {
+  for (let pos = 1; pos < arg.length; pos += 1) {
+    const flag = arg[pos];
+    if (exitShorts.has(flag)) return { kind: "exit" };
+    if (valuedShorts.has(flag)) {
+      return pos === arg.length - 1
+        ? { kind: "consumes-next", flag }
+        : { kind: "attached", flag, value: arg.slice(pos + 1) };
+    }
+    if (optionalValuedShorts?.has(flag)) return { kind: "attached", flag, value: arg.slice(pos + 1) };
+  }
+  return { kind: "flags" };
+}
+
+function cargoMessageFormatIsJson(value) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  return value.split(",").every((part) => cargoJsonMessageFormats.has(part.toLowerCase()));
+}
+
+function cargoClippyJson(command, args) {
+  if (typeof command !== "string" || !Array.isArray(args) || runnerName(command) !== "cargo") return false;
+  const separator = args.indexOf("--");
+  const own = separator >= 0 ? args.slice(0, separator) : args;
+  let index = own[0]?.startsWith("+") ? 1 : 0;
+  let subcommand = null;
+  for (; index < own.length; index += 1) {
+    const arg = own[index];
+    if (!arg.startsWith("-")) {
+      subcommand = arg;
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("--")) {
+      if (cargoGlobalExitLong.has(optionName(arg))) return false;
+      if (cargoGlobalLongValued.has(arg)) index += 1;
+      continue;
+    }
+    const cluster = inspectShortCluster(arg, cargoGlobalShortValued, cargoExitShort);
+    if (cluster.kind === "exit") return false;
+    if (cluster.kind === "attached" && cluster.flag === "Z" && cluster.value === "help") return false;
+    if (cluster.kind === "consumes-next") {
+      if (cluster.flag === "Z" && own[index + 1] === "help") return false;
+      index += 1;
+    }
+  }
+  if (subcommand !== "clippy") return false;
+  let hasJson = false;
+  let hasNonJson = false;
+  for (; index < own.length; index += 1) {
+    const arg = own[index];
+    if (arg === "--message-format") {
+      const value = own[index + 1];
+      index += 1;
+      if (cargoMessageFormatIsJson(value)) hasJson = true;
+      else hasNonJson = true;
+      continue;
+    }
+    if (arg.startsWith("--message-format=")) {
+      if (cargoMessageFormatIsJson(arg.slice("--message-format=".length))) hasJson = true;
+      else hasNonJson = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      if (cargoClippyExitLong.has(optionName(arg))) return false;
+      if (cargoClippyLongValued.has(arg)) index += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      const cluster = inspectShortCluster(arg, cargoClippyShortValued, cargoExitShort, cargoClippyOptionalShortValued);
+      if (cluster.kind === "exit") return false;
+      if (cluster.kind === "attached" && cluster.flag === "Z" && cluster.value === "help") return false;
+      if (cluster.kind === "consumes-next") {
+        if (cluster.flag === "Z" && own[index + 1] === "help") return false;
+        index += 1;
+      }
+    }
+  }
+  return hasJson && !hasNonJson;
+}
+
+export function isClippyStage(stage) {
+  return Boolean(stage) && ((stage.name === "clippy" && stage.kind === "lint")
+    || cargoClippyJson(stage.command, stage.args));
 }
 
 // A focused command's kind comes from this fixed table. Only a runner the
@@ -1419,7 +1523,8 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
       if (stage.kind === "test") childEnv.ENGRAM_TEST_EPHEMERAL_IO ??= "1";
       const running = { ...entry, state: "running", cwd: request.root, started: new Date().toISOString(),
         command: [stage.command, ...stage.args], log: join(runDir, `${stage.name}.log`) };
-      reserveCommandResult(result, running, "stages", index, runDir);
+      const clippyAdvisory = isClippyStage(stage);
+      reserveCommandResult(result, running, "stages", index, runDir, { clippyAdvisory });
       // Publish the proposed state before changing the in-memory stage. A
       // refused pre-spawn save leaves this stage factually unrun.
       const pending = [...result.stages];
@@ -1452,8 +1557,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
           }
         }
         entry.diagnostics = await diagnostics(entry.log, entry.state === "failed");
-        if ((stage.name === "clippy" && stage.kind === "lint")
-            || (runnerName(stage.command) === "cargo" && stage.args.includes("clippy") && stage.args.includes("--message-format=json"))) {
+        if (clippyAdvisory) {
           entry.advisories = { clippy: await clippyWarnings(entry.log) };
         }
       } finally { processing(); }
