@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Bound task-sync sync stage/commit and divergent merge to exact admitted tree and live sync_ref tip via ref-only CAS publication, isolated conflict checkouts without mutating .git/info/exclude, post-probe tip revalidation, and HeldSyncRefGuard held continuously through ConflictPhase::Open persistence, with focused concurrency/revalidation tests. Landed on origin/master as 95891d96 -> 809f4f21 -> 6471d65ff15d511c579f1a9d81a06b54e436ffe3 and installed on Central.",
+    "completed_at": "2026-12-06T20:25:40.531102700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
