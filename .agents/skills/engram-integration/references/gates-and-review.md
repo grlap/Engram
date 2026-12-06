@@ -11,8 +11,8 @@ Two launcher modes ([launcher usage](../../../../docs/development.md#test-launch
 Full gate sequence (Windows replaces `scripts/test-rust.sh` with `pwsh -NoProfile -File scripts/test-rust.ps1`):
 ```bash
 cargo fmt --check
-cargo check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo check --all-targets --all-features
+cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn
 scripts/test-rust.sh
 node --test scripts/test-launcher.test.mjs
 node --test scripts/mcp-dogfood.test.mjs
@@ -20,6 +20,8 @@ node --test scripts/control-dogfood.test.mjs
 node --test scripts/parity.test.mjs
 node scripts/check-doc-links.mjs
 ```
+
+Run cargo check --all-targets --all-features early as a blocking check. Run Clippy early on each affected platform without promoting warnings to errors. Report its findings with file and line locations, assign their fixes, and fix them next round; Clippy warnings do not block a check-in or landing. Compile errors, nonzero tool failures, builds and tests still block. The Clippy step preserves its actual exit and the run continues after warnings.
 
 ### Required landing validation by changed surface
 

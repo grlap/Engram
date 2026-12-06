@@ -7,7 +7,7 @@ import { basename, delimiter, dirname, join, relative, resolve } from "node:path
 import test, { after, describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sourceIdLimitations } from "../launcher-source-id.mjs";
-import { completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, inspectFailure, machineRecord, notifyRun, requiredStages, summarize } from "../test-launcher.mjs";
+import { clippyWarnings, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, inspectFailure, machineRecord, notifyRun, requiredStages, summarize } from "../test-launcher.mjs";
 import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
@@ -133,8 +133,8 @@ test("required stages preserve all gates with two independent Rust phases", () =
     assert.equal(new Set(stages.map(({ name }) => name)).size, 10);
     assert.deepEqual(stages.slice(0, 3).map(({ command, args }) => [command, ...args]), [
       ["cargo", "fmt", "--check"],
-      ["cargo", "build", "--bin", "engram"],
-      ["cargo", "clippy", "--all-targets", "--all-features", "--", "-D", "warnings"],
+      ["cargo", "check", "--all-targets", "--all-features"],
+      ["cargo", "clippy", "--all-targets", "--all-features", "--message-format=json", "--", "--cap-lints", "warn"],
     ]);
     assert.match([stages[3].command, ...stages[3].args].join(" "), platform === "win32"
       ? /pwsh.*-NoProfile.*-File scripts\/test-rust\.ps1/u
@@ -252,6 +252,98 @@ for (const platform of ["win32", "linux"]) {
       });
     });
 }
+
+test("Clippy warnings retain locations and native zero while later tests pass", async () => {
+  await repository(async (root) => {
+    const warning = { reason: "compiler-message", message: { level: "warning", code: { code: "clippy::needless_borrow" },
+      message: "this expression creates a reference", spans: [{ is_primary: true, file_name: "src/lib.rs", line_start: 7, column_start: 3 }] } };
+    const transcript = [JSON.stringify(warning), JSON.stringify({ reason: "build-finished", success: true })].join("\n");
+    const runDir = await createRun({ root, stages: [
+      { ...stage("check"), kind: "build" },
+      { ...stage("clippy", `console.log(${JSON.stringify(transcript)})`), kind: "lint" },
+      { ...stage("tests", "console.log('running 1 test\\ntest contract ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')"), kind: "test" },
+    ] }, env);
+    const result = await executeRun(runDir, env);
+    assert.equal(result.state, "passed");
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(result.stages.map(({ state, code }) => [state, code]), [["passed", 0], ["passed", 0], ["passed", 0]]);
+    assert.deepEqual(result.stages[1].advisories.clippy, { warningCount: 1, findings: [{ code: "clippy::needless_borrow",
+      message: "this expression creates a reference", locations: [{ file: "src/lib.rs", line: 7, column: 3 }] }], truncated: false, complete: true });
+    assert.equal(json(join(runDir, "results.json")).stages[1].advisories.clippy.warningCount, 1);
+    assert.match(readFileSync(result.stages[1].log, "utf8"), /clippy::needless_borrow/u);
+    assert.equal(result.stages[2].tests.passed, 1);
+    assert.equal(completionMetadata(json(join(runDir, "completion.request.json")), result).verdict, "PASS");
+    assert.equal(parseRecord(machineRecord(result.plan, result)).state, "passed");
+  });
+});
+
+for (const failure of ["compile", "tool", "missing-tool"]) {
+  test(`Clippy advisory policy keeps ${failure} failures blocking`, async () => {
+    await repository(async (root) => {
+      const clippy = { ...stage("clippy", "console.error('error: tool failed'); process.exit(19)"), kind: "lint" };
+      if (failure === "missing-tool") clippy.command = join(root, "absent-clippy");
+      const runDir = await createRun({ root, stages: [
+        { ...stage("check", failure === "compile" ? "console.error('error[E0308]: mismatched types'); process.exit(101)" : ""), kind: "build" },
+        clippy, stage("later", "throw new Error('later stage must stay unrun')"),
+      ] }, env);
+      const result = await executeRun(runDir, env);
+      assert.equal(result.state, "failed");
+      assert.equal(result.stages[2].state, "unrun");
+      assert.notEqual(completionMetadata(json(join(runDir, "completion.request.json")), result).verdict, "PASS");
+      if (failure === "compile") {
+        assert.equal(result.exitCode, 101);
+        assert.deepEqual(result.stages.map(({ state }) => state), ["failed", "unrun", "unrun"]);
+      } else if (failure === "tool") {
+        assert.equal(result.exitCode, 19);
+        assert.equal(result.stages[1].code, 19);
+        assert.equal(result.stages[1].state, "failed");
+      } else assert.equal(result.reason, "preflight-failed");
+    });
+  });
+}
+
+test("Clippy warning reports retain counts beyond bounded samples and disclose incomplete JSON", async () => {
+  await repository(async (root) => {
+    const log = join(root, ".git", "warnings.jsonl");
+    const warning = { reason: "compiler-message", message: { level: "warning", code: { code: "clippy::fixture" },
+      message: "a".repeat(900), spans: [{ is_primary: true, file_name: "src/lib.rs", line_start: 9, column_start: 2 }] } };
+    const lines = Array.from({ length: 40 }, () => JSON.stringify(warning));
+    writeFileSync(log, [...lines, JSON.stringify({ reason: "build-finished", success: true })].join("\n"));
+    const report = await clippyWarnings(log);
+    assert.equal(report.warningCount, 40);
+    assert.equal(report.complete, true);
+    assert.equal(report.truncated, true);
+    assert.ok(report.findings.length > 0 && report.findings.length < 40);
+    assert.ok(Buffer.byteLength(JSON.stringify(report.findings)) <= 2400);
+    assert.equal(readFileSync(log, "utf8").split("\n").length, 41);
+    writeFileSync(log, '{"reason":' + "x".repeat(1_100_000) + "\n" + lines[0] + "\n");
+    const incomplete = await clippyWarnings(log);
+    assert.equal(incomplete.warningCount, 1);
+    assert.equal(incomplete.complete, false);
+    assert.equal(incomplete.truncated, true);
+  });
+});
+
+test("ENGRAM_TEST_BINARY_READY is set only after the rust stage passes, not after check or clippy", async () => {
+  await repository(async (root) => {
+    const cleanEnv = { ...env };
+    delete cleanEnv.ENGRAM_TEST_BINARY_READY;
+    const probe = "console.log('BINARY_READY=' + (process.env.ENGRAM_TEST_BINARY_READY ?? 'unset'))";
+    const clippyLog = JSON.stringify({ reason: "build-finished", success: true });
+    const runDir = await createRun({ root, full: true, stages: [
+      { ...stage("check", probe), kind: "build" },
+      { ...stage("clippy", `${probe}; console.log(${JSON.stringify(clippyLog)})`), kind: "lint" },
+      { ...stage("rust", `${probe}; console.log('running 1 test\\ntest ok_case ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')`), kind: "test" },
+      { ...stage("mcp", `${probe}; console.log('ok 1 - downstream\\n1..1')`), kind: "test" },
+    ] }, cleanEnv);
+    const result = await executeRun(runDir, cleanEnv);
+    assert.equal(result.state, "passed");
+    assert.match(readFileSync(result.stages[0].log, "utf8"), /BINARY_READY=unset/u);
+    assert.match(readFileSync(result.stages[1].log, "utf8"), /BINARY_READY=unset/u);
+    assert.match(readFileSync(result.stages[2].log, "utf8"), /BINARY_READY=unset/u);
+    assert.match(readFileSync(result.stages[3].log, "utf8"), /BINARY_READY=1/u);
+  });
+});
 
 test("clean pass retains logs and summarizes without passing-test lists", async () => {
   await repository(async (root) => {

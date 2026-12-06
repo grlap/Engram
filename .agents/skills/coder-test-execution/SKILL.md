@@ -22,4 +22,12 @@ After landing, align the named source root with the exact `landed_source_id` in 
 
 Every wait names one session to wake, the exact result, and what delivers it directly to the waiter: the host's own completion (a test-run wait or a delegation wait) or a named session; no polling. Independent tests on DL560 and Windows B run concurrently without waiting for a host-wide slot or GO; respond to actual resource contention. A foreground run the turn itself waits on is not a wait on another session. No watcher; a coordinator assigns any unnamed wait immediately. After every review pair, an implementing parent fixes in-scope, undisputed findings at once. Any open Medium or higher that it does not fix, because it is disputed, out of scope or needs a decision, the review parent sends DIRECTLY to the decision owner, with the candidate, the finding and the requested ruling; that ruling back to the review parent is its waker. No watcher and no new gate.
 
+## Report Clippy findings early
+
+For Rust changes, use the affected platforms; shared-only Rust keeps its usual single-platform Clippy, and non-Rust changes get no additional check.
+
+Run cargo check --all-targets --all-features early as a blocking check. Run Clippy early on each affected platform without promoting warnings to errors. Report its findings with file and line locations, assign their fixes, and fix them next round; Clippy warnings do not block a check-in or landing. Compile errors, nonzero tool failures, builds and tests still block. The Clippy step preserves its actual exit and the run continues after warnings.
+
+Use `cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn` for the Clippy step, without `-D warnings`.
+
 No project names or commands are hardcoded here: each repository's own instructions and launcher documentation define them.

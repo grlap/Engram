@@ -148,8 +148,8 @@ Full mode preserves these gates in order:
 
 ```bash
 cargo fmt --check
-cargo check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo check --all-targets --all-features
+cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn
 scripts/test-rust.sh
 node --test scripts/test-launcher.test.mjs
 node --test scripts/mcp-dogfood.test.mjs
@@ -157,6 +157,8 @@ node --test scripts/control-dogfood.test.mjs
 node --test scripts/parity.test.mjs
 node scripts/check-doc-links.mjs
 ```
+
+Run cargo check --all-targets --all-features early as a blocking check. Run Clippy early on each affected platform without promoting warnings to errors. Report its findings with file and line locations, assign their fixes, and fix them next round; Clippy warnings do not block a check-in or landing. Compile errors, nonzero tool failures, builds and tests still block. The Clippy step preserves its actual exit and the run continues after warnings.
 
 The MCP dogfood close check keeps an absolute 60,000 ms hang guard from stdin
 end, not a speed limit. A later clean exit is still a failure. Failure diagnostics distinguish
@@ -499,7 +501,12 @@ compares it with its actual before/after observations; it does not make a second
 content fingerprint. Retain the launch receipt and manifest locator before
 yielding. Source and index must stay unchanged.
 `results.json` records stage exits, timestamps, full log paths and bounded
-diagnostics. Every stage records `cwd`, the absolute request root, from its initial
+diagnostics. The Clippy stage also records its JSON warning count and bounded
+findings with diagnostic codes, messages and file/line/column locations. The full
+JSON output stays in the stage log; an incomplete or truncated warning report is
+explicit. This report never changes the native process exit or the stage's
+pass/fail result.
+Every stage records `cwd`, the absolute request root, from its initial
 `unrun` state through running and completed states; stages left unrun retain it.
 A completed test stage records its parsed counts under `tests`. Known counts for
 a focused direct `node --test` command also carry `tests.runner: "node-test"`.

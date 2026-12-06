@@ -267,6 +267,7 @@ function reserveCommandResult(result, entry, field, index, runDir) {
   const completed = { ...entry, state: "failed", ended: new Date().toISOString(), code: integer,
     signal: "SIGRTMAX+2147483647", stopped: true, cleanup, error: diagnostic,
     diagnostics: { text: diagnostic, truncated: true, fallback: "no recognized diagnostic; bounded failure tail" },
+    advisories: { clippy: { warningCount: integer, findings: [diagnostic], truncated: true, complete: false } },
     tests: { executed: integer, passed: integer, failed: integer, ignored: integer,
       runners: integer, filteredOut: integer, failures: integer, why: "inconsistent-summary", runner: "cargo-frames" },
     reported: `the runners' summaries count ${integer} failed tests and the command exited 0` };
@@ -292,8 +293,8 @@ export function requiredStages(platform = process.platform) {
   const rustArgs = platform === "win32" ? ["-NoProfile", "-File", "scripts/test-rust.ps1"] : ["scripts/test-rust.sh"];
   return [
     ["fmt", "lint", "cargo", ["fmt", "--check"]],
-    ["check", "build", "cargo", ["build", "--bin", "engram"]],
-    ["clippy", "lint", "cargo", ["clippy", "--all-targets", "--all-features", "--", "-D", "warnings"]],
+    ["check", "build", "cargo", ["check", "--all-targets", "--all-features"]],
+    ["clippy", "lint", "cargo", ["clippy", "--all-targets", "--all-features", "--message-format=json", "--", "--cap-lints", "warn"]],
     ["rust", "test", rustCommand, [...rustArgs, "--phase", "ordinary"]],
     ["rust-scale", "test", rustCommand, [...rustArgs, "--phase", "scale"]],
     ["freeze", "test", process.execPath, [
@@ -1135,6 +1136,56 @@ async function readDiagnostics(log, failed) {
     ...(fallback ? { fallback: "no recognized diagnostic; bounded failure tail" } : {}) };
 }
 
+// Read Cargo's JSON diagnostics after close. Count occurrences (including cached
+// or repeated target diagnostics), with bounded samples and the complete raw log.
+// Reporting never changes the process exit or the stage's pass/fail result.
+export async function clippyWarnings(log) {
+  const report = { warningCount: 0, findings: [], truncated: false, complete: true };
+  let pending = "", continuation = false, finished = false;
+  const accept = (line) => {
+    if (!line.trimStart().startsWith("{")) return;
+    let value;
+    try { value = JSON.parse(line); }
+    catch { report.complete = false; return; }
+    if (value.reason === "build-finished") finished = value.success === true;
+    const diagnostic = value.message;
+    if (value.reason !== "compiler-message" || diagnostic?.level !== "warning") return;
+    report.warningCount += 1;
+    const bounded = (text, limit) => {
+      if (typeof text !== "string") return null;
+      if (text.length > limit) report.truncated = true;
+      return text.slice(0, limit);
+    };
+    const spans = Array.isArray(diagnostic.spans) ? diagnostic.spans.filter((span) => span?.is_primary === true) : [];
+    if (spans.length > 4) report.truncated = true;
+    const position = (number) => Number.isSafeInteger(number) && number > 0 ? number : null;
+    const finding = { code: bounded(diagnostic.code?.code, 128), message: bounded(diagnostic.message, 512),
+      locations: spans.slice(0, 4).map((span) => ({ file: bounded(span.file_name, 512),
+        line: position(span.line_start), column: position(span.column_start) })) };
+    if (Buffer.byteLength(JSON.stringify([...report.findings, finding])) <= diagnosticLimit) report.findings.push(finding);
+    else report.truncated = true;
+  };
+  try {
+    for await (const chunk of createReadStream(log, { encoding: "utf8", highWaterMark: 8192 })) {
+      pending += chunk;
+      let end;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        if (!continuation) accept(pending.slice(0, end));
+        continuation = false;
+        pending = pending.slice(end + 1);
+      }
+      // Do not reinterpret the tail of a single enormous JSON record as a new
+      // diagnostic. Explicitly disclose that its count could not be recovered.
+      if (pending.length > 1_048_576) {
+        pending = ""; continuation = true; report.complete = false; report.truncated = true;
+      }
+    }
+    if (pending && !continuation) accept(pending);
+  } catch { report.complete = false; }
+  report.complete &&= finished;
+  return report;
+}
+
 export function commitInputStatusClean(status) {
   return status.status === "clean";
 }
@@ -1377,7 +1428,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
       Object.assign(entry, running);
       const outcome = await runStage(() => commandRun(stage.command, stage.args, entry.log));
       Object.assign(entry, outcome, { ended: new Date().toISOString(), state: outcome.code === 0 && !outcome.error ? "passed" : "failed" });
-      if (request.full && entry.state === "passed" && (stage.name === "check" || stage.name === "rust")) {
+      if (request.full && entry.state === "passed" && stage.name === "rust") {
         childEnv.ENGRAM_TEST_BINARY_READY = "1";
       }
       // Counting and excerpting read the whole log, which a verbose stage
@@ -1401,6 +1452,10 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
           }
         }
         entry.diagnostics = await diagnostics(entry.log, entry.state === "failed");
+        if ((stage.name === "clippy" && stage.kind === "lint")
+            || (runnerName(stage.command) === "cargo" && stage.args.includes("clippy") && stage.args.includes("--message-format=json"))) {
+          entry.advisories = { clippy: await clippyWarnings(entry.log) };
+        }
       } finally { processing(); }
       save(resultPath, result);
       if (entry.state === "failed") break;
