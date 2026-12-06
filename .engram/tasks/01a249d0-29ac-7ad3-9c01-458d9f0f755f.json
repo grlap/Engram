@@ -1,0 +1,29 @@
+{
+  "id": "01a249d0-29ac-7ad3-9c01-458d9f0f755f",
+  "external_ref": "https://github.com/grlap/Engram/actions/runs/47608686162/job/145953112148",
+  "title": "Restore macOS CI for the two task-sync data-worktree admission tests",
+  "outcome": "The macOS Rust gate passes both data-worktree admission cases with the same supported HEAD contracts and checks.",
+  "acceptance": [
+    "On a macOS runner the two named spawn_count tests pass on the corrected exact input, with the original unborn, detached, non-commit and non-UTF-8 HEAD expectations still exercised and no skipped or weakened case.",
+    "Record the exact macOS failure cause and focused before/after evidence including commit, platform, command, and result. Keep the change within fixtures, or show the proven product defect and obtain scope coordination before changing shared admission code."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "gate",
+    "macos",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
