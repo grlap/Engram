@@ -45,6 +45,8 @@ fn unfiltered_tree_reads_every_entry_in_a_large_task_directory() {
     );
     let tree = std::str::from_utf8(&output.stdout).unwrap().trim();
 
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let reader = Reader::new(&fixture.root, &fixture.tree.project.project_id).unwrap();
     let entries = reader.entries(tree, &[]).unwrap();
     assert_eq!(entries.len(), count);
@@ -68,6 +70,8 @@ fn task_and_memory_blob_streams_do_not_split_large_requests() {
     let commit = fixture.commit();
     let path = Fixture::relative(fixture.tree.tasks[0].id);
     let oid = fixture.text(&["rev-parse", &format!("{commit}:{path}")]);
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let wanted = vec![(oid.as_str(), path.as_str()); 30_000];
     let reader = Reader::new(&fixture.root, &fixture.tree.project.project_id).unwrap();
     let starts = Rc::new(Cell::new(0));
@@ -270,6 +274,8 @@ impl Fixture {
         .unwrap();
     }
     fn read(&self, prior: &str, incoming: &str) -> Result<CommitTaskDelta> {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
         read_task_delta(&self.root, &self.tree.project.project_id, prior, incoming)
     }
     fn profile(&self, notes: bool, alias: Option<&str>) {

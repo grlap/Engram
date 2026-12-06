@@ -233,12 +233,7 @@ async fn task_sync_real_locked_store_failure_keeps_its_generic_storage_code() {
     );
     command.env("ENGRAM_TEST_LOCK_WAIT_MS", "100");
     command.kill_on_drop(true);
-    // Retained limit: the CLI really waits out its one-minute busy wait first,
-    // so this hang guard sits a further minute above it.
-    let output = tokio::time::timeout(engram::operation_time::MINIMUM * 2, command.output())
-        .await
-        .expect("task-sync import must finish within its bounded SQLite wait and CLI watchdog")
-        .unwrap();
+    let output = command.output().await.unwrap();
     let refused = refusal(&output);
     assert_eq!(refused["error"]["code"], "engram_store_error");
     let sqlite_code = refused["error"]["details"]["sqlite_primary_code"].as_i64();

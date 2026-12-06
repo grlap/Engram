@@ -47,7 +47,7 @@ fn drained(writer: &Writer, start: DrainStart, result: bool) -> bool {
 
 fn drain(writer: &Writer) -> bool {
     let start = DrainStart::capture(writer);
-    let result = writer.flush(crate::diagnostics::tests::RECORD_DRAIN);
+    let result = writer.flush_unbounded();
     drained(writer, start, result)
 }
 
@@ -121,7 +121,7 @@ fn completed_flush_is_observed_before_wait_without_notification() {
     let guard = shared.notification.0.lock().unwrap();
     // Model acknowledgement arriving before the caller starts to wait. No
     // notification is sent, and no scheduling or remaining budget is needed.
-    assert!(writer.wait_for_flush(1, guard, Instant::now(), Duration::ZERO));
+    assert!(writer.wait_for_flush(1, guard, Instant::now(), Some(Duration::ZERO)));
     assert_eq!(shared.counters.timeout.load(Ordering::Relaxed), 0);
 }
 
@@ -134,7 +134,7 @@ fn pending_flush_with_no_remaining_allowance_counts_timeout() {
     shared.flush_target.store(1, Ordering::Release);
     shared.flush_requested.store(1, Ordering::Release);
     let guard = shared.notification.0.lock().unwrap();
-    assert!(!writer.wait_for_flush(1, guard, Instant::now(), Duration::ZERO));
+    assert!(!writer.wait_for_flush(1, guard, Instant::now(), Some(Duration::ZERO)));
     assert_eq!(shared.flushed.load(Ordering::Acquire), 0);
     assert_eq!(shared.processed.load(Ordering::Acquire), 0);
     assert_eq!(shared.counters.timeout.load(Ordering::Relaxed), 1);
@@ -291,30 +291,33 @@ fn control_startup_and_admission_do_not_wait_for_build_identity() {
                 failure: io::ErrorKind::Other,
             },
             move || {
-                entered.send(std::thread::current().id()).unwrap();
+                let reader = std::thread::current().id();
+                assert_ne!(
+                    reader, caller,
+                    "identity must be read off the startup thread"
+                );
+                entered.send(reader).unwrap();
                 waiting.recv().unwrap();
                 identity
             },
         );
         returned.send((caller, writer)).unwrap();
     });
-    let reader = observed.recv_timeout(Duration::from_secs(60)).unwrap();
-    // This timeout only bounds a broken test: the initializer remains blocked
-    // until the test releases it, independent of scheduling or disk speed.
-    let started = ready.recv_timeout(Duration::from_secs(60));
-    if let Ok((caller, writer)) = &started {
-        assert_ne!(*caller, reader);
-        writer.emit(&event());
-        assert_eq!(writer.shared.accepted.load(Ordering::Acquire), 1);
-        assert_eq!(writer.shared.processed.load(Ordering::Acquire), 0);
-        assert!(!writer.flush(Duration::ZERO));
-        assert_eq!(writer.shared.flush_target.load(Ordering::Acquire), 1);
-        assert_eq!(writer.shared.flushed.load(Ordering::Acquire), 0);
-        assert_eq!(writer.shared.counters.timeout.load(Ordering::Relaxed), 1);
-    }
+    let reader = observed.recv().expect("identity reader entered");
+    // Wrong-thread reads fail inside the callback before it waits. If startup
+    // instead joins this separate reader while its input is withheld, neither
+    // can advance; such a deadlock requires cancellation of the run.
+    let (caller, writer) = ready.recv().expect("startup thread returned its writer");
+    assert_ne!(caller, reader);
+    writer.emit(&event());
+    assert_eq!(writer.shared.accepted.load(Ordering::Acquire), 1);
+    assert_eq!(writer.shared.processed.load(Ordering::Acquire), 0);
+    assert!(!writer.flush(Duration::ZERO));
+    assert_eq!(writer.shared.flush_target.load(Ordering::Acquire), 1);
+    assert_eq!(writer.shared.flushed.load(Ordering::Acquire), 0);
+    assert_eq!(writer.shared.counters.timeout.load(Ordering::Relaxed), 1);
     resume.send(()).unwrap();
     startup.join().unwrap();
-    let (_, writer) = started.expect("control startup waited for the identity reader");
     assert!(drain(&writer), "{writer:#?}");
     let rows = lines.lock().unwrap();
     assert_eq!(rows[0]["event"]["code"], "tool_error");
@@ -443,4 +446,38 @@ fn queue_full_exit_signal_cannot_be_dropped_or_join_a_blocked_writer() {
             .count(),
         super::super::QUEUE_CAPACITY + 1
     );
+}
+
+#[test]
+fn flush_returns_false_after_worker_panics_without_timeout_loss() {
+    struct PanickingSink {
+        entered: mpsc::SyncSender<()>,
+        allow_panic: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Sink for PanickingSink {
+        fn append(&self, _: &[u8]) -> io::Result<()> {
+            self.entered.send(()).unwrap();
+            let _ = self.allow_panic.lock().unwrap().recv();
+            panic!("simulated diagnostic sink failure");
+        }
+    }
+    let (entered, observe_sink) = mpsc::sync_channel(1);
+    let (allow_panic, wait_for_flush) = mpsc::sync_channel(1);
+    let writer = Writer::with_sink(
+        "panic-flush-test",
+        Surface::Mcp,
+        PanickingSink {
+            entered,
+            allow_panic: Mutex::new(wait_for_flush),
+        },
+    );
+    writer.emit(&event());
+    observe_sink.recv().unwrap();
+    // Gate the sink panic on wait_for_flush entering its condvar wait so the
+    // test reliably covers waking an in-flight unbounded flush on worker exit.
+    *writer.shared.on_flush_wait.lock().unwrap() = Some(allow_panic);
+    assert!(!writer.flush_unbounded());
+    assert!(writer.shared.worker_exited.load(Ordering::Acquire));
+    assert!(!writer.flush(Duration::ZERO));
+    assert_eq!(writer.shared.counters.timeout.load(Ordering::Relaxed), 0);
 }

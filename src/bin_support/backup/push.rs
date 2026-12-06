@@ -264,6 +264,52 @@ impl From<TargetError> for Failure {
     }
 }
 
+#[cfg(test)]
+type TransportRecvHook = Box<dyn FnMut(Duration)>;
+
+#[cfg(test)]
+type TransportRecvTimeoutHook = Box<dyn FnMut(Duration) -> Duration>;
+
+#[cfg(test)]
+thread_local! {
+    static TRANSPORT_RECV_HOOK: std::cell::RefCell<Option<TransportRecvHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TRANSPORT_RECV_TIMEOUT_HOOK: std::cell::RefCell<Option<TransportRecvTimeoutHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_transport_recv_timeout_override<T>(
+    hook: impl FnMut(Duration) -> Duration + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<TransportRecvTimeoutHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRANSPORT_RECV_TIMEOUT_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore =
+        Restore(TRANSPORT_RECV_TIMEOUT_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook))));
+    act()
+}
+
+#[cfg(test)]
+pub(super) fn with_transport_recv_hook<T>(
+    hook: impl FnMut(Duration) + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<TransportRecvHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRANSPORT_RECV_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore =
+        Restore(TRANSPORT_RECV_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook))));
+    act()
+}
+
 /// The time every request to the target may take together, spent request by
 /// request on a worker thread.
 pub(super) struct Transport {
@@ -316,7 +362,31 @@ impl Transport {
         let worker = thread::spawn(move || {
             let _ = answer.send(work(left));
         });
-        match receive.recv_timeout(left.saturating_add(grace)) {
+        let wait = left.saturating_add(grace);
+        #[cfg(test)]
+        TRANSPORT_RECV_HOOK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(mut hook) = hook {
+                hook(wait);
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+            }
+        });
+        #[cfg(test)]
+        let wait = TRANSPORT_RECV_TIMEOUT_HOOK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(mut hook) = hook {
+                let overridden = hook(wait);
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+                overridden
+            } else {
+                wait
+            }
+        });
+        match receive.recv_timeout(wait) {
             Ok(value) => {
                 self.used += started.elapsed();
                 let _ = worker.join();

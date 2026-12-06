@@ -14,6 +14,8 @@ fn write_pack(f: &Fixture, path: &str) {
 
 #[test]
 fn mixed_snapshots_and_evidence_only_deltas_never_open_pack_blobs() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let f = Fixture::new(2);
     let base = f.commit();
     let path = pack_path();
@@ -57,6 +59,8 @@ fn mixed_snapshots_and_evidence_only_deltas_never_open_pack_blobs() {
 
 #[test]
 fn evidence_carrier_unknown_names_and_unsafe_modes_still_refuse() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let f = Fixture::new(1);
     let base = f.commit();
     for fault in [
@@ -120,6 +124,8 @@ fn evidence_carrier_unknown_names_and_unsafe_modes_still_refuse() {
 
 #[test]
 fn empty_unknown_evidence_trees_are_visible_to_delta_shape_validation() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let f = Fixture::new(1);
     let base = f.commit();
     let tree = |bytes: &[u8]| {

@@ -81,17 +81,42 @@ fn spawn_failure(error: &std::io::Error) -> GitRun {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LANDING_DEADLINES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn git_timeout() -> Duration {
+    #[cfg(test)]
+    if LANDING_DEADLINES_DISABLED.with(std::cell::Cell::get) {
+        return Duration::MAX;
+    }
+    GIT_TIMEOUT
+}
+
+#[cfg(test)]
+fn without_git_timeout<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LANDING_DEADLINES_DISABLED.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(LANDING_DEADLINES_DISABLED.with(|flag| flag.replace(true)));
+    run()
+}
+
 fn run(mut command: Command) -> GitRun {
     let _warning = engram::operation_time::Warning::start("doctor landing Git check");
     match command.spawn() {
-        Ok(mut child) => wait(&mut child, GIT_TIMEOUT),
+        Ok(mut child) => wait(&mut child, git_timeout()),
         Err(error) => spawn_failure(&error),
     }
 }
 
 /// Like [`run`], and also returns the start of what git printed.
 fn run_reading(command: Command) -> (GitRun, String) {
-    run_reading_within(command, GIT_TIMEOUT)
+    run_reading_within(command, git_timeout())
 }
 
 /// Runs `command` within `bound` and returns how it ended with the start of
@@ -107,14 +132,98 @@ fn run_reading_within(mut command: Command, bound: Duration) -> (GitRun, String)
     let _warning = engram::operation_time::Warning::start("doctor landing Git check");
     command.stdout(Stdio::piped());
     let started = Instant::now();
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return (spawn_failure(&error), String::new()),
     };
+    read_child_output(child, started, bound)
+}
+
+#[cfg(test)]
+type OutputRecvTimeoutHook = Box<dyn FnMut(Duration) -> Duration>;
+#[cfg(test)]
+type WaitElapsedHook = Box<dyn FnMut(Duration) -> Duration>;
+
+#[cfg(test)]
+thread_local! {
+    static OUTPUT_RECV_TIMEOUT_HOOK: std::cell::RefCell<Option<OutputRecvTimeoutHook>> =
+        const { std::cell::RefCell::new(None) };
+    static OUTPUT_READER_PROGRESS_HOOK: std::cell::RefCell<Option<std::sync::mpsc::Sender<Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+    static WAIT_ELAPSED_HOOK: std::cell::RefCell<Option<WaitElapsedHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_output_reader_progress_hook<T>(
+    sender: std::sync::mpsc::Sender<Vec<u8>>,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<std::sync::mpsc::Sender<Vec<u8>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTPUT_READER_PROGRESS_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore =
+        Restore(OUTPUT_READER_PROGRESS_HOOK.with(|slot| slot.borrow_mut().replace(sender)));
+    act()
+}
+
+#[cfg(test)]
+fn with_output_recv_timeout_hook<T>(
+    hook: impl FnMut(Duration) -> Duration + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<OutputRecvTimeoutHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTPUT_RECV_TIMEOUT_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore =
+        Restore(OUTPUT_RECV_TIMEOUT_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook))));
+    act()
+}
+
+#[cfg(test)]
+fn with_wait_elapsed_hook<T>(
+    hook: impl FnMut(Duration) -> Duration + 'static,
+    act: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<WaitElapsedHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAIT_ELAPSED_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore =
+        Restore(WAIT_ELAPSED_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook))));
+    act()
+}
+
+fn read_child_output(mut child: Child, started: Instant, bound: Duration) -> (GitRun, String) {
     let (sender, receiver) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
+        #[cfg(test)]
+        let progress = OUTPUT_READER_PROGRESS_HOOK.with(|slot| slot.borrow_mut().take());
         std::thread::spawn(move || {
             let mut printed = Vec::new();
+            #[cfg(test)]
+            if let Some(progress) = progress {
+                let mut limited = stdout.take(MAX_GIT_OUTPUT);
+                let mut chunk = [0_u8; 256];
+                while let Ok(read) = limited.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    printed.extend_from_slice(&chunk[..read]);
+                    let _ = progress.send(printed.clone());
+                }
+            } else {
+                let _ = stdout.take(MAX_GIT_OUTPUT).read_to_end(&mut printed);
+            }
+            #[cfg(not(test))]
             let _ = stdout.take(MAX_GIT_OUTPUT).read_to_end(&mut printed);
             let _ = sender.send(printed);
         });
@@ -123,12 +232,24 @@ fn run_reading_within(mut command: Command, bound: Duration) -> (GitRun, String)
     if !matches!(ended, GitRun::Exit(_)) {
         return (ended, String::new());
     }
-    let left = bound
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_secs(1));
-    match receiver.recv_timeout(left) {
-        Ok(printed) => (ended, String::from_utf8_lossy(&printed).into_owned()),
-        Err(_) => (
+    let output = if bound == Duration::MAX {
+        receiver.recv().ok()
+    } else {
+        let left = bound
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(1));
+        #[cfg(test)]
+        let wait_for = OUTPUT_RECV_TIMEOUT_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.as_mut().map_or(left, |hook| hook(left))
+        });
+        #[cfg(not(test))]
+        let wait_for = left;
+        receiver.recv_timeout(wait_for).ok()
+    };
+    match output {
+        Some(printed) => (ended, String::from_utf8_lossy(&printed).into_owned()),
+        None => (
             GitRun::Failed("git's output stayed open past the time bound".into()),
             String::new(),
         ),
@@ -149,10 +270,25 @@ fn wait(child: &mut Child, bound: Duration) -> GitRun {
                     GitRun::Exit,
                 );
             }
-            Ok(None) if started.elapsed() >= bound => GitRun::TimedOut,
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+                #[cfg(test)]
+                let injected = WAIT_ELAPSED_HOOK.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    slot.as_mut().map(|hook| hook(bound))
+                });
+                #[cfg(not(test))]
+                let injected: Option<Duration> = None;
+                let elapsed = injected.unwrap_or_else(|| started.elapsed());
+                if elapsed >= bound {
+                    GitRun::TimedOut
+                } else {
+                    if injected.is_some() {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    continue;
+                }
             }
             Err(error) => GitRun::Failed(error.to_string()),
         };
@@ -537,42 +673,98 @@ mod tests {
         );
     }
 
-    /// A process that exits at once while a child it started keeps the
-    /// output pipe open, as the real git started by a Git for Windows
-    /// launcher can. The child outlives the test, so it runs from the drive's
-    /// root: it holds no directory of the worktree, which could delay removing it.
-    fn exits_while_its_child_holds_the_pipe() -> Command {
-        let current = std::env::current_dir().unwrap();
-        let root = current.ancestors().last().unwrap();
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let mut command = Command::new("cmd");
-            command
-                .args(["/d", "/c"])
-                .raw_arg("start /b ping -n 60 127.0.0.1 & exit 0");
-            command.current_dir(root).stderr(Stdio::null());
-            command
+    /// Descendant spawned by `launcher_leaving_stdout_open`: writes a marker
+    /// on inherited stdout to prove ownership, then holds stdout open until
+    /// stdin closes.
+    #[test]
+    #[ignore = "subprocess entry for the held-output-pipe test"]
+    fn child_holding_stdout() {
+        use std::io::Write as _;
+        if std::env::var_os("ENGRAM_TEST_LANDING_CHILD").is_none() {
+            return;
         }
-        #[cfg(not(windows))]
-        {
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 60 & exit 0"]);
-            command.current_dir(root).stderr(Stdio::null());
-            command
-        }
+        let mut stdout = std::io::stdout();
+        stdout
+            .write_all(b"held\n")
+            .expect("signal inherited stdout");
+        stdout.flush().expect("flush marker");
+        let mut sink = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut sink);
     }
 
-    // The child holds the pipe for a minute, and only a read that gave up while
-    // it was still held gives this reason, so the call ended before the child
-    // did. Retained limit: the shell must start and exit inside the 15 s bound, or
-    // the call reports a timeout instead. Not covered: a read that overruns its
-    // bound by less than the rest of that minute.
+    /// Models a Git launcher whose child inherits stdout and keeps reading stdin.
+    #[test]
+    #[ignore = "subprocess entry for the held-output-pipe test"]
+    fn launcher_leaving_stdout_open() {
+        if std::env::var_os("ENGRAM_TEST_LANDING_PIPE").is_none() {
+            return;
+        }
+        // The parent test owns the write end of stdin. Its return, or parent
+        // termination, closes that pipe so the orphan exits without a timer.
+        #[allow(
+            clippy::zombie_processes,
+            reason = "model a launcher exiting before its worker"
+        )]
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "bin_support::doctor::landings::tests::child_holding_stdout",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ENGRAM_TEST_LANDING_CHILD", "1")
+            .spawn()
+            .expect("start the child holding stdout");
+    }
+
     #[test]
     fn output_a_child_holds_open_ends_the_call_within_its_bound() {
-        let (ran, printed) = run_reading_within(
-            exits_while_its_child_holds_the_pipe(),
-            Duration::from_secs(15),
+        let current = std::env::current_dir().unwrap();
+        let mut launcher = Command::new(std::env::current_exe().unwrap());
+        launcher
+            .args([
+                "--exact",
+                "bin_support::doctor::landings::tests::launcher_leaving_stdout_open",
+                "--ignored",
+            ])
+            .env("ENGRAM_TEST_LANDING_PIPE", "1")
+            .current_dir(current.ancestors().last().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = launcher.spawn().unwrap();
+        // Keep the worker's stdin open across wait and inspection of the output.
+        // Start checking its pipe only after the launcher has actually exited.
+        let input = child.stdin.take().unwrap();
+        assert!(child.wait().unwrap().success());
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let observed_budget = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = std::sync::Arc::clone(&observed_budget);
+        let (ran, printed) = with_output_reader_progress_hook(progress_tx, || {
+            with_output_recv_timeout_hook(
+                move |left| {
+                    // Wait until the reader thread has read the descendant's
+                    // "held\n" marker on stdout, proving the descendant
+                    // inherited stdout and is parked holding it open before
+                    // passing a zero wait to the real receiver.recv_timeout.
+                    loop {
+                        let bytes = progress_rx
+                            .recv()
+                            .expect("descendant wrote marker on inherited stdout");
+                        if bytes.windows(5).any(|w| w == b"held\n") {
+                            break;
+                        }
+                    }
+                    *seen.lock().unwrap() = Some(left);
+                    Duration::ZERO
+                },
+                || read_child_output(child, Instant::now(), Duration::ZERO),
+            )
+        });
+        drop(input);
+        assert_eq!(
+            *observed_budget.lock().unwrap(),
+            Some(Duration::from_secs(1))
         );
         assert!(
             matches!(&ran, GitRun::Failed(reason)
@@ -582,27 +774,38 @@ mod tests {
         assert!(printed.is_empty(), "{printed:?}");
     }
 
-    // The command would run for two minutes, so returning within half of that
-    // means it was stopped, not waited for. The half is a margin for a loaded
-    // host, not a speed limit. Not covered: a stop that overruns its 1 s bound by
-    // less than that minute.
     #[test]
     fn a_call_past_its_bound_is_stopped_without_waiting_for_output() {
-        let mut command = Command::new(if cfg!(windows) { "ping" } else { "sleep" });
-        if cfg!(windows) {
-            command.args(["-n", "120", "127.0.0.1"]);
-        } else {
-            command.arg("120");
-        }
-        let started = Instant::now();
-        let (ran, printed) = run_reading_within(command, Duration::from_secs(1));
+        // Keep the stdin write end outside the Child so Child::wait() cannot
+        // release `git stripspace` via stdin EOF; only forced termination ends it.
+        let (stdin_reader, stdin_writer) = std::io::pipe().unwrap();
+        let mut command = Command::new("git");
+        command
+            .args(["stripspace"])
+            .stdin(Stdio::from(stdin_reader));
+        let expected_bound = Duration::from_secs(1);
+        let observed_bounds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&observed_bounds);
+        let mut ticks = 0usize;
+        let (ran, printed) = with_wait_elapsed_hook(
+            move |bound| {
+                seen.lock().unwrap().push(bound);
+                ticks += 1;
+                if ticks == 1 {
+                    bound.saturating_sub(Duration::from_millis(1))
+                } else {
+                    bound
+                }
+            },
+            || run_reading_within(command, expected_bound),
+        );
+        drop(stdin_writer);
+        assert_eq!(
+            *observed_bounds.lock().unwrap(),
+            vec![expected_bound, expected_bound]
+        );
         assert_eq!(ran, GitRun::TimedOut);
         assert!(printed.is_empty(), "{printed:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -999,7 +1202,7 @@ mod tests {
         let later = git(&repository, &["rev-parse", "HEAD"]);
 
         let status = |commit: &str, remote: &str, branch: &str| {
-            check_landing(&repository, &recorded(commit, remote, branch))
+            without_git_timeout(|| check_landing(&repository, &recorded(commit, remote, branch)))
         };
         assert_eq!(status(&landed, "origin", "master"), LandingStatus::Verified);
         assert_eq!(
@@ -1043,7 +1246,7 @@ mod tests {
             LandingStatus::Malformed(reason) if reason.contains("landing branch")
         ));
         assert_eq!(
-            open_repository(&repository),
+            without_git_timeout(|| open_repository(&repository)),
             Ok(
                 plain_path(&std::fs::canonicalize(&repository).expect("resolved repository"))
                     .expect("a plain form")
@@ -1106,7 +1309,8 @@ mod tests {
         let plain = home.path().join("plain");
         std::fs::create_dir_all(plain.join("sub")).expect("plain directory");
         let refused = |path: &Path, reason: &str| {
-            let problem = open_repository(path).expect_err("the directory is refused");
+            let problem = without_git_timeout(|| open_repository(path))
+                .expect_err("the directory is refused");
             assert!(problem.contains(reason), "{}: {problem}", path.display());
         };
         refused(&plain, "as a repository (git exited with 128)");
@@ -1131,7 +1335,7 @@ mod tests {
         // Asked about a directory that is no repository, git fails, and a
         // failure is no answer about the commit.
         assert!(matches!(
-            check_landing(&plain, &recorded(&landed, "origin", "master")),
+            without_git_timeout(|| check_landing(&plain, &recorded(&landed, "origin", "master"))),
             LandingStatus::Unverifiable(reason) if reason == "git exited with 128"
         ));
     }
@@ -1152,7 +1356,11 @@ mod tests {
             &["update-ref", "refs/remotes/origin/master", &landed],
         );
         git(&repository, &["pack-refs", "--all"]);
-        let check = || check_landing(&repository, &recorded(&landed, "origin", "master"));
+        let check = || {
+            without_git_timeout(|| {
+                check_landing(&repository, &recorded(&landed, "origin", "master"))
+            })
+        };
         assert_eq!(check(), LandingStatus::Verified);
         let packed = repository.join(".git").join("packed-refs");
         let mut refs = std::fs::read_to_string(&packed).expect("packed refs");
@@ -1190,8 +1398,11 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "off the branch"],
         );
         let off = git(&repository, &["rev-parse", "HEAD"]);
-        let status =
-            |commit: &str| check_landing(&repository, &recorded(commit, "origin", "master"));
+        let status = |commit: &str| {
+            without_git_timeout(|| {
+                check_landing(&repository, &recorded(commit, "origin", "master"))
+            })
+        };
         assert_eq!(status(landed), LandingStatus::Verified);
         // A shallow boundary at the middle commit hides its parent, the landed
         // commit, which is still present: git answers "not an ancestor".
@@ -1258,8 +1469,11 @@ mod tests {
             &repository,
             &["update-ref", "refs/remotes/origin/master", &landed],
         );
-        let status =
-            |commit: &str| check_landing(&repository, &recorded(commit, "origin", "master"));
+        let status = |commit: &str| {
+            without_git_timeout(|| {
+                check_landing(&repository, &recorded(commit, "origin", "master"))
+            })
+        };
         assert_eq!(status(&landed), LandingStatus::Verified);
         // Git resolves a unique prefix, but 40 characters are not this
         // repository's id of the commit.

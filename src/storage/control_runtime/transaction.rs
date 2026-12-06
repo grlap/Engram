@@ -27,8 +27,22 @@ fn budgeted_transaction<T>(
     let budget = request_budget::current();
     check_budget(budget)?;
     let policy = BusyPolicy::cap(connection, budget)?;
+    #[cfg(test)]
+    let clock_wait = if crate::storage::operation_deadline::test_clock_active()
+        && let Some(allowance) = policy.test_allowance
+        && let Some(end) = crate::storage::operation_deadline::now().checked_add(allowance)
+    {
+        Some(crate::storage::open_schema::wait_for_lock_until(
+            connection, end,
+        )?)
+    } else {
+        None
+    };
     let result = apply_transaction(connection, apply, budget, policy.diagnostic_budget);
-    policy.finish(result)
+    let result = policy.finish(result);
+    #[cfg(test)]
+    drop(clock_wait);
+    result
 }
 
 fn check_budget(budget: Option<ControlRequestBudget>) -> Result<(), StoreError> {
@@ -103,6 +117,8 @@ fn rollback_observed(
 /// Native sleeps and filesystem calls remain cooperative, not preemptible.
 struct BusyPolicy<'a> {
     connection: &'a Connection,
+    #[cfg(test)]
+    test_allowance: Option<Duration>,
     previous: Option<Duration>,
     diagnostic_budget: crate::diagnostics::transaction::Budget,
 }
@@ -114,6 +130,8 @@ impl<'a> BusyPolicy<'a> {
     ) -> Result<Self, StoreError> {
         let mut guard = Self {
             connection,
+            #[cfg(test)]
+            test_allowance: None,
             previous: None,
             diagnostic_budget: crate::diagnostics::transaction::Budget::default(),
         };
@@ -128,7 +146,18 @@ impl<'a> BusyPolicy<'a> {
                 allowance_ms: Some(u64::try_from(allowance.as_millis()).unwrap_or(u64::MAX)),
                 ..Default::default()
             };
-            connection.busy_timeout(allowance)?;
+            #[cfg(test)]
+            let use_test_clock = crate::storage::operation_deadline::test_clock_active();
+            #[cfg(not(test))]
+            let use_test_clock = false;
+            if use_test_clock {
+                #[cfg(test)]
+                {
+                    guard.test_allowance = Some(allowance);
+                }
+            } else {
+                connection.busy_timeout(allowance)?;
+            }
         }
         Ok(guard)
     }

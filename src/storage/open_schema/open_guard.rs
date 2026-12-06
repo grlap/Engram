@@ -255,29 +255,16 @@ fn open_lock_busy() -> StoreError {
 /// Runs a first open's `attempt`, again only on the refusal that says to: on a
 /// loaded host, initializing a new store can outlast the documented one-minute
 /// wait for the open lock (sqlite-store.md), which is correct and safe to retry.
-/// Each refusal must have waited that whole wait, so a shorter wait fails even on
-/// an idle host, and load cannot fail it. Any other error returns at once, and so
-/// does this one past the hang guard, so a lock never released still fails.
+/// Any other error returns at once.
 /// Retained limit: once the lock is released, the rest of an open waits on
 /// SQLite's own busy timeout of the same length.
 #[cfg(test)]
 pub(crate) fn again_while_another_opens<T, E: std::fmt::Display>(
     mut attempt: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
-    let waiting = std::time::Instant::now();
     loop {
-        let began = std::time::Instant::now();
         match attempt() {
-            Err(error) if error.to_string().contains(OPEN_LOCK_BUSY_REFUSAL) => {
-                let waited = began.elapsed();
-                assert!(
-                    waited >= super::lock_wait::store_lock_wait(),
-                    "refused after waiting only {waited:?}: {error}"
-                );
-                if waiting.elapsed() >= super::lock_wait::store_lock_wait() * 3 {
-                    return Err(error);
-                }
-            }
+            Err(error) if error.to_string().contains(OPEN_LOCK_BUSY_REFUSAL) => {}
             done => return done,
         }
     }

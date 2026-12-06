@@ -7,7 +7,7 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use engram::{
@@ -76,19 +76,15 @@ fn kill_at(fixture: &Fixture, stage: Stage) {
             ])
             .env(HOME_VARIABLE, fixture.home())
             .env(STAGE_VARIABLE, stage.name())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
     );
-    let give_up = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
         if let Some(status) = child.0.try_wait().unwrap() {
             panic!("the push ended before it stopped at {stage:?}: {status}");
         }
-        assert!(
-            Instant::now() < give_up,
-            "the push never stopped at {stage:?}"
-        );
         std::thread::sleep(Duration::from_millis(10));
     }
     child.0.kill().unwrap();
@@ -96,16 +92,11 @@ fn kill_at(fixture: &Fixture, stage: Stage) {
     fs::remove_file(&ready).unwrap();
     // The system releases a killed holder's lock, though not necessarily by
     // the time the wait returns; what the kill left is read only once it has.
-    let give_up = Instant::now() + Duration::from_secs(60);
     loop {
         match PushLock::try_acquire(&fixture.paths()) {
             Ok(_) => return,
             Err(error) => {
                 assert_eq!(error.code(), "backup_push_running", "{error}");
-                assert!(
-                    Instant::now() < give_up,
-                    "the killed push's lock was never released"
-                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

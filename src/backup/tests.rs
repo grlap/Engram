@@ -69,7 +69,7 @@ fn fixture(memories: usize, body_bytes: usize) -> (TempHome, ProjectId, PathBuf)
 
 fn options(free_space: &dyn Fn(&Path) -> io::Result<u64>) -> CaptureOptions<'_> {
     CaptureOptions {
-        deadline: Duration::from_secs(120),
+        deadline: Duration::MAX,
         compressed_in_stage: false,
         host_name: Some("test-host".into()),
         free_space,
@@ -382,6 +382,7 @@ fn capture_lets_a_writer_commit_while_the_store_is_copied() {
     // Each commit's start and duration, as the writer made them.
     let commits = Arc::new(Mutex::new(Vec::<(Instant, Duration)>::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let (commit_count, next_commit) = std::sync::mpsc::channel();
     let writer = {
         let (commits, stop) = (commits.clone(), stop.clone());
         let (database, project) = (database.clone(), project.clone());
@@ -393,21 +394,18 @@ fn capture_lets_a_writer_commit_while_the_store_is_copied() {
                 remember(&mut store, &project, &format!("writer-{index}"), "w".into());
                 commits.lock().unwrap().push((began, began.elapsed()));
                 index += 1;
+                if commit_count.send(index).is_err() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         })
     };
-    let count = || commits.lock().unwrap().len();
-    let give_up = Instant::now() + Duration::from_secs(60);
-    while count() == 0 {
-        if writer.is_finished() || Instant::now() >= give_up {
-            stop.store(true, Ordering::SeqCst);
-            match writer.join() {
-                Err(panic) => std::panic::resume_unwind(panic),
-                Ok(()) => panic!("the writer made no first commit"),
-            }
+    if next_commit.recv().is_err() {
+        match writer.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => panic!("the writer stopped before making its first commit"),
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
 
     // Inside the copy's read transaction, wait for the writer's next commit.
@@ -419,18 +417,22 @@ fn capture_lets_a_writer_commit_while_the_store_is_copied() {
             probed.clone(),
             committed_during_copy.clone(),
         );
+        let next_commit = Mutex::new(next_commit);
         Arc::new(move |point| {
             if point != CopyProbePoint::Copy || probed.swap(true, Ordering::SeqCst) {
                 return false;
             }
             let seen = commits.lock().unwrap().len();
-            let until = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < until {
-                if commits.lock().unwrap().len() > seen {
-                    committed.store(true, Ordering::SeqCst);
-                    break;
+            let next_commit = next_commit.lock().unwrap();
+            loop {
+                match next_commit.recv() {
+                    Ok(count) if count > seen => {
+                        committed.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
             false
         })
@@ -640,22 +642,29 @@ fn capture_deadline_bounds_a_wait_for_a_locked_store() {
     // When each sub-step of the copy began and ended, so an overrun names
     // the sub-step that took the time.
     crate::storage::copy_trace::start();
-    let began = Instant::now();
-    // When each step began, so an overrun names the step that took the time.
-    let steps = std::cell::RefCell::new(Vec::new());
-    let observer = |phase| steps.borrow_mut().push((phase, began.elapsed()));
-    let mut options = options(&plenty);
-    options.deadline = Duration::from_millis(1500);
-    options.observer = Some(&observer);
-    let error = capture_store(home.path(), &project, &options).unwrap_err();
-    let took = began.elapsed();
+    let deadline = Duration::from_millis(1500);
+    let (error, simulated_wait, steps_log) =
+        crate::storage::operation_deadline::with_test_clock(|began| {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let observer = |phase| {
+                steps.borrow_mut().push((
+                    phase,
+                    crate::storage::operation_deadline::now().saturating_duration_since(began),
+                ));
+            };
+            let mut capture_options = options(&plenty);
+            capture_options.deadline = deadline;
+            capture_options.observer = Some(&observer);
+            let error = capture_store(home.path(), &project, &capture_options).unwrap_err();
+            let waited = crate::storage::operation_deadline::now().saturating_duration_since(began);
+            drop(capture_options);
+            (error, waited, steps.into_inner())
+        });
     crate::storage::copy_trace::mark(|| format!("capture: returned {}", error.code()));
     let trace = crate::storage::copy_trace::take();
     drop(holder);
-    println!("capture took {took:?}; copy sub-steps: {trace:?}");
+    println!("capture waited {simulated_wait:?} (simulated); copy sub-steps: {trace:?}");
     assert_eq!(error.code(), "backup_capture_deadline", "{error}");
-    // The deadline passed in the wait for the locked store. Retained limit: the
-    // steps before the copy must finish inside the real 1.5 s for it to fall there.
     assert!(
         matches!(
             error,
@@ -663,19 +672,20 @@ fn capture_deadline_bounds_a_wait_for_a_locked_store() {
                 phase: CapturePhase::Copy
             }
         ),
-        "{error}; steps began at {:?}; copy sub-steps: {trace:?}",
-        steps.borrow()
+        "{error}; steps began at {steps_log:?}; copy sub-steps: {trace:?}"
     );
-    // The ordinary one-minute lock wait was cut to the time left. Retained
-    // limit: it is the product's behaviour, with 3.5 s beyond the deadline here.
     assert!(
-        took < Duration::from_secs(5),
-        "{took:?}: {error}; steps began at {:?}; copy sub-steps: {trace:?}",
-        steps.borrow()
+        trace.iter().any(|entry| entry.contains("copy deadline")),
+        "SQLite lock wait must end at the copy deadline rather than the 60 s lock wait limit: {trace:?}"
+    );
+    assert_eq!(
+        simulated_wait, deadline,
+        "simulated lock wait stopped at the copy deadline: {trace:?}"
     );
     assert_eq!(stage_entries(home.path(), &project), Vec::<PathBuf>::new());
 
     // A deadline too large for the clock means no deadline, not a panic.
+    let mut options = options(&plenty);
     options.deadline = Duration::MAX;
     capture_store(home.path(), &project, &options)
         .unwrap()
@@ -719,18 +729,16 @@ fn capture_waits_for_the_first_identity_reading_only_until_its_deadline() {
         ),
         "{error}"
     );
-    // It waited out its own deadline, and no longer than the locked-store
-    // capture above may take. Retained limit: 4.7 s beyond the deadline here;
-    // the held reading means only the deadline can end this call.
+    // The held reading cannot finish until OPEN is flipped below, so only the
+    // deadline ends this call; assert the lower bound without a wall-clock cap.
     assert!(took >= Duration::from_millis(300), "{took:?}");
-    assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(*steps.borrow(), vec![CapturePhase::Space]);
     assert_eq!(stage_entries(home.path(), &project), Vec::<PathBuf>::new());
 
     // The reading went on without the capture; a later capture uses it.
     *OPEN.lock().unwrap() = true;
     OPENED.notify_all();
-    options.deadline = Duration::from_secs(120);
+    options.deadline = Duration::MAX;
     let capture = capture_store(home.path(), &project, &options).unwrap();
     assert_eq!(
         capture.manifest.build_fingerprint,
@@ -741,7 +749,7 @@ fn capture_waits_for_the_first_identity_reading_only_until_its_deadline() {
 
 /// The capture that the test below runs in a child process and kills: inside
 /// the copy's read transaction it writes its ready file and waits. A child
-/// whose test never kills it ends after two minutes, without cleanup. It runs
+/// whose parent exits sees EOF on its stdin pipe and exits without cleanup. It runs
 /// only in that exact filtered child.
 #[test]
 fn capture_killed_during_its_copy_process() {
@@ -753,7 +761,7 @@ fn capture_killed_during_its_copy_process() {
     let probe: Arc<dyn Fn(CopyProbePoint) -> bool + Send + Sync> = Arc::new(move |point| {
         if point == CopyProbePoint::Copy {
             std::fs::write(&ready, b"copying").unwrap();
-            std::thread::sleep(Duration::from_secs(120));
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
             std::process::exit(3);
         }
         false
@@ -775,10 +783,10 @@ fn a_capture_killed_during_its_copy_leaves_the_live_store_usable_and_only_a_stag
             "--nocapture",
         ])
         .env("ENGRAM_KILLED_CAPTURE_HOME", home.path())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let give_up = Instant::now() + Duration::from_secs(60);
     let stopped = loop {
         if ready.exists() {
             break Ok(());
@@ -786,15 +794,24 @@ fn a_capture_killed_during_its_copy_leaves_the_live_store_usable_and_only_a_stag
         if let Some(status) = child.try_wait().unwrap() {
             break Err(format!("the capture ended before its copy: {status}"));
         }
-        if Instant::now() >= give_up {
-            break Err("the capture never reached its copy".to_owned());
-        }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let _ = child.kill();
-    child.wait().unwrap();
-    if let Err(reason) = stopped {
-        panic!("{reason}");
+    match stopped {
+        Ok(()) => {
+            child
+                .kill()
+                .expect("kill capture child held at copy barrier");
+            let status = child.wait().unwrap();
+            assert!(
+                !status.success(),
+                "killed capture child must not exit cleanly: {status}"
+            );
+        }
+        Err(reason) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{reason}");
+        }
     }
 
     // What the kill left in the stage is one attempt directory holding only

@@ -9,7 +9,6 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import nodeTest, { after, describe } from "node:test";
-import { CLOSE_BUDGET_MS, HostLoadSamples, McpCloseObservation } from "./mcp-close.mjs";
 
 const tempBefore = tempSnapshot();
 after(() => assertTempClean(tempBefore));

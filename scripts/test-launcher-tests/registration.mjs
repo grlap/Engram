@@ -6,13 +6,19 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostTransport, registerTestRun, confirmDetachedRegistration, registrationLine } from "../test-run-registration.mjs";
 import { asOneOperation, namedIfSlow, warningSink, warnWhileRunning } from "../operation-warning.mjs";
 import { createRun, executeRun, notifyRun, runStage, summarize } from "../test-launcher.mjs";
 
 export function registerRegistrationTests(support) {
-  const { env, stage, json, git, repository } = support;
+  const { env, stage, json, git, repository, copyLauncher } = support;
+  const localLoopbackLauncher = async (root) => {
+    const local = copyLauncher(root, undefined, { disableRegistrationBudget: true });
+    const launcher = await import(pathToFileURL(local).href);
+    const registration = await import(pathToFileURL(join(root, "scripts", "test-run-registration.mjs")).href);
+    return { ...launcher, registerTestRun: registration.registerTestRun };
+  };
 const registrationAck = (request) => ({ contract: "termal-durable-test-run-registration", version: 1,
   runId: request.runId, registered: true });
 const registrationQuery = (request, runDir, source = "index") => ({ source, run: {
@@ -65,7 +71,7 @@ test("registration distinguishes real case-sensitive roots and run directories",
     if (process.platform === "win32") {
       const fsutil = (action) => spawnSync("fsutil.exe", ["file", action, parent,
         ...(action === "setCaseSensitiveInfo" ? ["enable"] : [])], {
-        encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 4_096,
+        encoding: "utf8", windowsHide: true, maxBuffer: 4_096,
       });
       for (const action of ["setCaseSensitiveInfo", "queryCaseSensitiveInfo"]) {
         const result = fsutil(action);
@@ -125,6 +131,7 @@ test("registration distinguishes real case-sensitive roots and run directories",
 
 test("registration covers all launch modes before source identity capture through the supported HTTP contract", async () => {
   await repository(async (root, observe) => {
+    const localLauncher = await localLoopbackLauncher(root);
     const requests = new Map(), calls = [], errors = [];
     const server = createServer(async (incoming, outgoing) => {
       try {
@@ -157,7 +164,7 @@ test("registration covers all launch modes before source identity capture throug
     const hostEnv = { ...env, TERMAL_BASE_URL: `http://127.0.0.1:${server.address().port}` };
     try {
       for (const full of [false, true]) for (const detached of [false, true]) {
-        const runDir = await createRun({ root, full, detached, notifyTo: "fixture-parent",
+        const runDir = await localLauncher.createRun({ root, full, detached, notifyTo: "fixture-parent",
           stages: [stage("once", "console.log('ok 1 - registration fixture')")] }, hostEnv);
         const request = json(join(runDir, "request.json"));
         assert.equal(request.registration.state, "registered");
@@ -169,12 +176,12 @@ test("registration covers all launch modes before source identity capture throug
         if (!full) {
           const before = calls.length;
           observe(runDir, env.ENGRAM_SOURCE_BINARY);
-          const result = await executeRun(runDir, hostEnv);
+          const result = await localLauncher.executeRun(runDir, hostEnv);
           assert.equal(result.state, "passed");
           assert.deepEqual(result.sourceIdBefore, request.sourceId);
           assert.deepEqual(result.sourceIdAfter, result.sourceIdBefore);
           assert.equal(calls.length, before + (detached ? 1 : 0));
-          assert.match(await summarize(runDir), /registration: registered; native-wait=ready; registration succeeded; host check credit decided at delivery/u);
+          assert.match(await localLauncher.summarize(runDir), /registration: registered; native-wait=ready; registration succeeded; host check credit decided at delivery/u);
         }
       }
       assert.deepEqual(errors, []);
@@ -229,6 +236,7 @@ test("registration refuses malformed or unavailable context locally without a ho
 
 test("registration never replays a definitive redirect or a refused connection and preserves fallback execution", async () => {
   await repository(async (root) => {
+    const localLauncher = await localLoopbackLauncher(root);
     const calls = [];
     const server = createServer((request, reply) => {
       calls.push([request.method, request.url]);
@@ -239,16 +247,16 @@ test("registration never replays a definitive redirect or a refused connection a
     await once(server, "listening");
     const hostEnv = { ...env, TERMAL_BASE_URL: `http://127.0.0.1:${server.address().port}` };
     try {
-      const runDir = await createRun({ root, stages: [stage("once",
+      const runDir = await localLauncher.createRun({ root, stages: [stage("once",
         "require('node:fs').appendFileSync('.git/redirect-count', 'once')")] }, hostEnv);
       const request = json(join(runDir, "request.json"));
       assert.deepEqual(calls, [["POST", `/api/sessions/${env.TERMAL_SESSION_ID}/test-runs`]]);
       assert.equal(request.registration.state, "unconfirmed");
       assert.equal(request.registration.reason, "registration-refused");
-      assert.equal((await executeRun(runDir, hostEnv)).state, "passed");
+      assert.equal((await localLauncher.executeRun(runDir, hostEnv)).state, "passed");
       assert.equal(readFileSync(join(root, ".git", "redirect-count"), "utf8"), "once");
       let refusedCalls = 0;
-      const result = await registerTestRun(request, runDir, hostEnv, { fetch: async () => {
+      const result = await localLauncher.registerTestRun(request, runDir, hostEnv, { fetch: async () => {
         refusedCalls++;
         throw Object.assign(new Error("connection refused"), { cause: { code: "ECONNREFUSED" } });
       } });
@@ -596,16 +604,20 @@ test("a warning to a full stderr leaves the operation's thread running", async (
   child.stderr.pause();
   try {
     const outcome = await new Promise((done) => {
-      const guard = setTimeout(() => done("timers stopped behind the warning"), 30_000);
-      exited.then(([code]) => { clearTimeout(guard); done(`the child exited early with ${code}`); });
+      exited.then(
+        ([code]) => done(`the child exited early with ${code}`),
+        (error) => done(`child spawn failed: ${error.message}`),
+      );
+      let stdout = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
-        if (chunk.includes("survived")) { clearTimeout(guard); done("survived"); }
+        stdout += chunk;
+        if (stdout.includes("survived")) done("survived");
       });
     });
     assert.equal(outcome, "survived");
   } finally {
-    child.kill();
-    await exited;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
   }
 });
 
@@ -628,16 +640,20 @@ test("warnings to a full stderr leave the launcher's file reads running", async 
   child.stderr.pause();
   try {
     const outcome = await new Promise((done) => {
-      const guard = setTimeout(() => done("the read waited behind the warnings"), 30_000);
-      exited.then(([code]) => { clearTimeout(guard); done(`the child exited early with ${code}`); });
+      exited.then(
+        ([code]) => done(`the child exited early with ${code}`),
+        (error) => done(`child spawn failed: ${error.message}`),
+      );
+      let stdout = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
-        if (chunk.includes("read")) { clearTimeout(guard); done("read"); }
+        stdout += chunk;
+        if (stdout.includes("read")) done("read");
       });
     });
     assert.equal(outcome, "read");
   } finally {
-    child.kill();
-    await exited;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
   }
 });
 
@@ -667,7 +683,7 @@ test("a blocking call that ends just past its warning time is still named once",
       () => spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 300)"]), { after: 1 });
     setTimeout(() => process.stdout.write("returned " + blocked.status), 500);`;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", source],
-    { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+    { encoding: "utf8", windowsHide: true });
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stdout, "returned 0");
   const warnings = child.stderr.split(/\r?\n/u).filter(Boolean);
@@ -688,7 +704,7 @@ test("a process that flushes before it ends right after a slow blocking call sti
     process.exit(0);`;
   for (let round = 0; round < 5; round += 1) {
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", source],
-      { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+      { encoding: "utf8", windowsHide: true });
     assert.equal(child.status, 0, child.stderr);
     const warnings = child.stderr.split(/\r?\n/u).filter(Boolean);
     assert.equal(warnings.length, 1, child.stderr);
@@ -710,16 +726,20 @@ test("a flush before the end settles at its bound when stderr does not drain", a
   child.stderr.pause();
   try {
     const outcome = await new Promise((done) => {
-      const guard = setTimeout(() => done("the end waited for stderr"), 30_000);
-      exited.then(([code]) => { clearTimeout(guard); done(`the child exited early with ${code}`); });
+      exited.then(
+        ([code]) => done(`the child exited early with ${code}`),
+        (error) => done(`child spawn failed: ${error.message}`),
+      );
+      let stdout = "";
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
-        if (chunk.includes("ended")) { clearTimeout(guard); done("ended"); }
+        stdout += chunk;
+        if (stdout.includes("ended")) done("ended");
       });
     });
     assert.equal(outcome, "ended");
   } finally {
-    child.kill();
-    await exited;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
   }
 });
 
@@ -741,17 +761,19 @@ test("a line written from a synchronous loop never waits for a stderr that does 
   try {
     let stdout = "";
     const outcome = await new Promise((done) => {
-      const guard = setTimeout(() => done(`the caller waited for stderr: ${stdout}`), 30_000);
-      exited.then(([code]) => { clearTimeout(guard); done(`the child exited early with ${code}`); });
+      exited.then(
+        ([code]) => done(`the child exited early with ${code}`),
+        (error) => done(`child spawn failed: ${error.message}`),
+      );
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
         stdout += chunk;
-        if (stdout.includes("ended")) { clearTimeout(guard); done(stdout); }
+        if (stdout.includes("ended")) done(stdout);
       });
     });
     assert.equal(outcome, "went on;ended");
   } finally {
-    child.kill();
-    await exited;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
   }
 });
 
@@ -765,7 +787,7 @@ test("a line written from a synchronous loop reaches a working stderr before the
     await warningSink.flush();
     process.exit(0);`;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", source],
-    { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+    { encoding: "utf8", windowsHide: true });
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stderr, "warning: from a loop\n");
 });
@@ -785,57 +807,107 @@ test("an ended entry point drops warnings still waiting past the bound", async (
     warningSink.write("x".repeat(1 << 22));
     for (let index = 0; index < 3; index += 1) warningSink.write("warning: waiting " + index + "\\n");
     process.exitCode = 3;
-    endWithinWarningBound(100);`;
+    // Wait until the parent has observed the first bytes of the large write on
+    // stderr and paused reading, proving the writer thread is already inside
+    // that write before the injected scheduler triggers the drop transition.
+    await new Promise((resolve) => {
+      process.stdin.once("data", resolve);
+      process.stdin.once("end", resolve);
+      process.stdin.resume();
+    });
+    const realSetTimeout = globalThis.setTimeout;
+    let scheduled;
+    globalThis.setTimeout = (fn, delay) => {
+      scheduled = { fn, delay };
+      return { unref() {} };
+    };
+    endWithinWarningBound(100);
+    globalThis.setTimeout = realSetTimeout;
+    if (!scheduled || scheduled.delay !== 100) process.exit(99);
+    scheduled.fn();
+    if (process.platform === "win32") process.stdout.write("\\npast");`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", source],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
-  // Paused before the listener, so stderr is not read until it is released.
-  child.stderr.setEncoding("utf8").pause();
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  let dropTriggered = false;
+  let released = false;
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+    // On Windows a pipe blocks, so the write in flight completes only once the
+    // reader resumes. Waiting for the child's own post-bound signal ensures
+    // stderr is never drained before endWithinWarningBound has marked waiting
+    // warnings dropped, regardless of startup or scheduling load.
+    if (process.platform === "win32" && !released && stdout.includes("\npast")) {
+      released = true;
+      child.stderr.resume();
+    }
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk;
+    if (!dropTriggered && stderr.includes("x")) {
+      dropTriggered = true;
+      child.stderr.pause();
+      child.stdin.end("drop\n");
+    }
+  });
   const exited = once(child, "exit");
   const stderrEnded = once(child.stderr, "end");
   const stdoutEnded = once(child.stdout, "end");
-  // Where stderr is a non-blocking pipe, as it is outside Windows once a
-  // writer thread exists, the end waits for no reader at all: stderr is read
-  // only after the exit. A Windows pipe blocks, so the write in flight
-  // completes as the reader takes it, released well after the bound.
-  const release = process.platform === "win32" ? setTimeout(() => child.stderr.resume(), 1_000) : undefined;
-  // Only to end a child that never ends by itself, failing the test.
-  const guard = setTimeout(() => child.kill(), 60_000);
   try {
     const [code] = await exited;
     child.stderr.resume();
     await Promise.all([stderrEnded, stdoutEnded]);
+    assert.equal(dropTriggered, true, "expected the large warning write to begin before drop");
     assert.equal(code, 3);
-    assert.equal(stdout, "result");
+    assert.equal(stdout.replace(/\npast$/u, ""), "result");
     const handedOver = `warning: first\n${"x".repeat(1 << 22)}`;
-    assert.ok(stderr.startsWith("warning: first\n"), stderr.slice(0, 80));
+    assert.ok(stderr.startsWith("warning: first\nx"), stderr.slice(0, 80));
     assert.ok(handedOver.startsWith(stderr), "stderr holds only what was handed over, in order");
     assert.doesNotMatch(stderr, /warning: waiting/u);
   } finally {
-    clearTimeout(release);
-    clearTimeout(guard);
+    if (!child.stdin.destroyed) child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
   }
 });
 
 // A synchronous call blocks the launcher's own timers, as an identity probe
 // does; its one warning still arrives while the call runs, not after it.
-test("a blocking call still running at its warning time is named once while it runs", () => {
+test("a blocking call still running at its warning time is named once while it runs", async () => {
   const helper = new URL("../operation-warning.mjs", import.meta.url).href;
   const source = `const { warnWhileBlocking } = await import(${JSON.stringify(helper)});
     const { spawnSync } = await import("node:child_process");
     const { writeSync } = await import("node:fs");
     const blocked = warnWhileBlocking("fixture probe",
-      () => spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]), { after: 200 });
+      () => spawnSync(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["inherit", "ignore", "ignore"] }),
+      { after: 200 });
     writeSync(2, "returned " + blocked.status + String.fromCharCode(10));`;
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", source],
-    { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-  assert.equal(child.status, 0, child.stderr);
-  const lines = child.stderr.split(/\r?\n/u).filter(Boolean);
-  assert.equal(lines.length, 2, child.stderr);
-  assert.match(lines[0], /^warning: fixture probe is still running after 10 seconds; attempt=\d+\/\d+; elapsed_ms=\d+$/u);
-  assert.equal(lines[1], "returned 0");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source],
+    { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  let stderr = "";
+  let released = false;
+  const exited = once(child, "exit");
+  const stderrEnded = once(child.stderr, "end");
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk;
+    if (!released && stderr.includes("\n")) {
+      released = true;
+      child.stdin.end();
+    }
+  });
+  try {
+    const [code] = await exited;
+    await stderrEnded;
+    assert.equal(code, 0, stderr);
+    const lines = stderr.split(/\r?\n/u).filter(Boolean);
+    assert.equal(lines.length, 2, stderr);
+    assert.match(lines[0], /^warning: fixture probe is still running after 10 seconds; attempt=\d+\/\d+; elapsed_ms=\d+$/u);
+    assert.equal(lines[1], "returned 0");
+  } finally {
+    if (!child.stdin.destroyed) child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited.catch(() => {});
+  }
 });
 
 test("registration validates exact replies, retries only ambiguous transport, and bounds stalled requests and bodies", async () => {

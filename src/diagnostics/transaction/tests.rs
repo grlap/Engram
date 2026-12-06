@@ -304,12 +304,12 @@ fn concurrent_ring_writer_loss_is_counted_when_an_acquisition_cannot_be_retained
     )
     .unwrap();
     observation.acquired();
-    assert!(!context.sink.flush(crate::diagnostics::tests::RECORD_DRAIN));
+    assert!(!context.sink.flush_unbounded());
     drop(competing_writer);
     lock.unlock().unwrap();
     observation.finish(Disposition::Committed, Some(true));
     // Prior loss remains sticky even after later records drain successfully.
-    assert!(!context.sink.flush(crate::diagnostics::tests::RECORD_DRAIN));
+    assert!(!context.sink.flush_unbounded());
     let rows = transactions(home.path());
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["event"]["stage"], "settled");

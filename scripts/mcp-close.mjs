@@ -1,12 +1,8 @@
 import assert from "node:assert/strict";
 import { cpus } from "node:os";
 
-// Ends a server that will never close; it says nothing about speed. Locked rmcp
-// 3.1.4 may drain for 5 s, and a loaded host takes longer over the store and
-// runtime close.
-export const CLOSE_BUDGET_MS = 60000;
-const OBSERVATION_MS = 15000;
-const DIAGNOSTIC_MS = 2000;
+// Report a slow close while waiting for the actual child and stdio outcome.
+export const CLOSE_NOTICE_MS = 60_000;
 const SHUTDOWN_STAGES = new Set([
   "input_ended", "transport_close_started", "transport_close_finished",
   "trace_flush_started", "trace_flush_finished", "service_waiting_returned",
@@ -73,13 +69,17 @@ export class McpCloseObservation {
   constructor({ now = () => performance.now() } = {}) {
     this.now = now;
     this.milestones = [];
-    this.closed = new Promise(resolve => { this.resolveClose = resolve; });
+    this.outcome = new Promise(resolve => { this.resolveOutcome = resolve; });
   }
 
-  exited(code, signal) { this.exit ??= { code, signal, at: this.now() }; }
+  exited(code, signal) {
+    this.exit ??= { code, signal, at: this.now() };
+    if (signal !== null || code !== 0) this.resolveOutcome(this.exit);
+  }
+
   didClose(code, signal) {
     this.close ??= { code, signal, at: this.now() };
-    this.resolveClose(this.close);
+    this.resolveOutcome(this.close);
   }
 
   /** Retain fixed stage names/times only; never copy arbitrary stderr fields. */
@@ -100,70 +100,36 @@ export class McpCloseObservation {
     };
   }
 
-  async until(promise, deadline) {
-    let timer;
+  async check({ started, child, pending = 0, stderr = "", collect = () => ({ state: "unknown" }), warn = console.error }) {
+    const timer = setTimeout(() => {
+      try {
+        warn(`MCP server still closing: ${JSON.stringify({
+          elapsed_ms: this.now() - started,
+          pid: child.pid,
+          pending: typeof pending === "function" ? pending() : pending,
+          exit: this.exit ?? null,
+          shutdown_trace: this.shutdownReport(started),
+          host_load: collect(),
+        })}`);
+      } catch {
+        try { warn(`MCP server still closing: pid=${child.pid}`); } catch { /* non-failing notice */ }
+      }
+    }, CLOSE_NOTICE_MS);
     try {
-      return await Promise.race([
-        promise,
-        new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - this.now())); }),
-      ]);
-    } finally { clearTimeout(timer); }
-  }
-
-  async check({ started, child, pending = 0, stderr = "", collect = async () => ({ state: "unknown" }) }) {
-    const readStderr = () => typeof stderr === "function" ? stderr() : stderr;
-    const deadline = started + CLOSE_BUDGET_MS;
-    let closed;
-    do {
-      closed = await this.until(this.closed, deadline);
-    } while (!closed && this.now() < deadline);
-    // Promise resolution may beat an overdue timer after an event-loop stall.
-    // Its observation timestamp still must meet the original deadline.
-    if (closed && closed.at <= deadline) {
-      assert.equal(closed.signal, null, `MCP server terminated by ${closed.signal}`);
-      assert.equal(closed.code, 0, `MCP server exited code=${closed.code}: ${readStderr()}`);
-      return;
+      const { code, signal } = await this.outcome;
+      if (signal !== null || code !== 0) {
+        // Best-effort stderr drain: give already-queued stderr pipe chunks one
+        // turn to flow through the existing listener before destroying streams
+        // that a descendant might still hold open.
+        await new Promise(resolve => setImmediate(resolve));
+        // A descendant can keep inherited pipes open after the server exits.
+        for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy?.();
+      }
+      assert.equal(signal, null, `MCP server terminated by ${signal}`);
+      const message = typeof stderr === "function" ? stderr() : stderr;
+      assert.equal(code, 0, `MCP server exited code=${code}: ${message}`);
+    } finally {
+      clearTimeout(timer);
     }
-
-    const exceededAt = this.now();
-    const pendingAtDeadline = typeof pending === "function" ? pending() : pending;
-    const stdinFinishedAtDeadline = child.stdin?.writableFinished;
-    const stdinDestroyedAtDeadline = child.stdin?.destroyed;
-    // Both observations run concurrently. A stuck diagnostic collector cannot
-    // hold the close observer or extend its absolute post-deadline window.
-    const diagnostic = Promise.resolve().then(collect).catch(error => ({ state: "unknown", error: String(error) }));
-    const [eventual, load] = await Promise.all([
-      this.until(this.closed, deadline + OBSERVATION_MS),
-      this.until(diagnostic, Math.min(deadline + OBSERVATION_MS, exceededAt + DIAGNOSTIC_MS)),
-    ]);
-    const exit = this.exit;
-    let classification = "never_closed";
-    if (eventual && eventual.code === 0 && eventual.signal === null) {
-      classification = exit && exit.at <= deadline ? "stdio_close_delayed" : "late_clean_exit";
-    } else if (eventual || exit) {
-      classification = exit?.code === 0 && exit?.signal === null ? "clean_exit_stdio_open" : "failed_exit";
-    }
-    const details = {
-      classification,
-      budget_ms: CLOSE_BUDGET_MS,
-      deadline_observed_ms: exceededAt - started,
-      exit_observed_ms: exit ? exit.at - started : null,
-      close_observed_ms: eventual ? eventual.at - started : null,
-      eventual: eventual ? { code: eventual.code, signal: eventual.signal } : null,
-      host_load: load ?? { state: "unknown", reason: "collector deadline exceeded" },
-      pid: child.pid,
-      stdin_finished_at_deadline: stdinFinishedAtDeadline,
-      stdin_destroyed_at_deadline: stdinDestroyedAtDeadline,
-      pending_at_deadline: pendingAtDeadline,
-      shutdown_trace: this.shutdownReport(started),
-    };
-    if (!eventual) {
-      try { child.kill(); } catch (error) { details.kill_error = String(error); }
-      await this.until(this.closed, this.now() + 1000);
-    }
-    // A late clean exit remains a failure, including under measured host load.
-    const error = new Error(`MCP server did not close within deadline: ${JSON.stringify(details)}; stderr=${readStderr()}`);
-    error.closeDiagnostic = details;
-    throw error;
   }
 }

@@ -109,6 +109,10 @@ pub(crate) use writer_admission::classify_begin_immediate_error;
 #[cfg(test)]
 pub(crate) use writer_admission::last_writer_admission_allowance;
 #[cfg(test)]
+pub(crate) use writer_admission::last_writer_admission_native_busy_timeout;
+#[cfg(test)]
+pub(crate) use writer_admission::with_frozen_writer_admission_policy;
+#[cfg(test)]
 pub(crate) use writer_admission::with_writer_admission_test_policy;
 #[cfg(test)]
 pub(crate) use writer_admission::with_writer_commit_hook;

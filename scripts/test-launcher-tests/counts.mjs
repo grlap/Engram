@@ -260,7 +260,7 @@ test("Cargo frames refuse incomplete or ambiguous ownership and retain readable 
   });
 });
 
-test("Cargo phase execution preserves native exits, failure masking and count records", { timeout: 120_000 }, async () => {
+test("Cargo phase execution preserves native exits, failure masking and count records", async () => {
   await repository(async (root, observe) => {
     const fixture = rustWrapperFixture(root, process.platform === "win32" ? "win32" : "linux");
     // These transcripts exercise native execution and count parsing, not Git.

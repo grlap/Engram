@@ -154,15 +154,18 @@ fn refusal(message: String) -> StoreError {
 
 #[cfg(test)]
 thread_local! {
-    static INJECTED: std::cell::Cell<Option<(OpenPhase, usize)>> =
+    static INJECTED: std::cell::Cell<Option<(OpenPhase, usize, std::time::Duration)>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 fn take_injected(phase: OpenPhase) -> bool {
     INJECTED.with(|slot| match slot.get() {
-        Some((at, remaining)) if at == phase && remaining > 0 => {
-            slot.set(Some((at, remaining - 1)));
+        Some((at, remaining, step)) if at == phase && remaining > 0 => {
+            slot.set(Some((at, remaining - 1, step)));
+            if !step.is_zero() {
+                crate::storage::operation_deadline::advance_test_clock(step);
+            }
             true
         }
         _ => false,
@@ -173,7 +176,18 @@ fn take_injected(phase: OpenPhase) -> bool {
 /// entering `phase`, the next `times` times, until the returned guard drops.
 #[cfg(test)]
 pub(crate) fn inject_locking_protocol(phase: OpenPhase, times: usize) -> InjectedProtocol {
-    INJECTED.with(|slot| slot.set(Some((phase, times))));
+    inject_locking_protocol_advancing(phase, times, std::time::Duration::ZERO)
+}
+
+/// Like [`inject_locking_protocol`], advancing the active test clock by `step`
+/// on each injected refusal so retry-limit tests need not sleep on wall time.
+#[cfg(test)]
+pub(crate) fn inject_locking_protocol_advancing(
+    phase: OpenPhase,
+    times: usize,
+    step: std::time::Duration,
+) -> InjectedProtocol {
+    INJECTED.with(|slot| slot.set(Some((phase, times, step))));
     InjectedProtocol
 }
 
@@ -189,7 +203,7 @@ impl InjectedProtocol {
         reason = "the count lives with this thread's injection, which the guard scopes"
     )]
     pub(crate) fn remaining(&self) -> usize {
-        INJECTED.with(|slot| slot.get().map_or(0, |(_, remaining)| remaining))
+        INJECTED.with(|slot| slot.get().map_or(0, |(_, remaining, _)| remaining))
     }
 }
 

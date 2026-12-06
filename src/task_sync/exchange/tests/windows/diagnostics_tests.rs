@@ -68,7 +68,7 @@ async fn task_exchange_deadline_diagnostics_production_error_never_discloses_cap
         RunLimits::default(),
         &Cancellation::default(),
         false,
-        Some(&captured_readiness),
+        TestDeadline::Fixture(Some(&captured_readiness)),
     )
     .await
     .unwrap_err();
@@ -138,6 +138,8 @@ async fn diagnostic_fixture() {
         std::env::var_os("ENGRAM_EXCHANGE_FIXTURE_ROOT").unwrap(),
     ));
     let _trace = diagnostics::begin();
+    let _no_wall_clock_deadlines =
+        super::super::super::test_support::DisableWallClockDeadlines::enter();
     let cancel = Cancellation::default();
     if std::env::var("ENGRAM_EXCHANGE_DIAGNOSTIC_MODE").as_deref() == Ok("spawn-failure") {
         assert_eq!(
@@ -159,8 +161,7 @@ async fn diagnostic_fixture() {
     super::super::super::execute(product, RunLimits::default(), &cancel)
         .await
         .unwrap();
-    let blocking =
-        super::super::super::execute(fixture.command("block"), RunLimits::default(), &cancel);
+    let blocking = run_fixture(fixture.command("block"), RunLimits::default(), &cancel);
     tokio::pin!(blocking);
     readiness::while_running(&fixture.0, blocking.as_mut())
         .await

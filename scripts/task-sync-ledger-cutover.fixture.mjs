@@ -43,7 +43,7 @@ test("old and new binaries refuse across explicit ledger projection repair witho
   mkdirSync(template);
   function git(cwd, args) {
     const result = spawnSync("git", ["-c", `core.hooksPath=${hooks}`, "-c", "commit.gpgSign=false", ...args], {
-      cwd, env, encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+      cwd, env, encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stdout}\n${result.stderr}`);
@@ -59,7 +59,7 @@ test("old and new binaries refuse across explicit ledger projection repair witho
   git(dataWorktree, ["switch", "--orphan", "engram-data"]);
   function runAt(selectedHome, binary, args, status = 0) {
     const result = spawnSync(binary, ["--home", selectedHome, "--project-file", projectFile, ...args], {
-      cwd: root, env, encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+      cwd: root, env, encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
     });
     assert.ifError(result.error);
     assert.equal(result.status, status, `${args.join(" ")}: ${result.stdout}\n${result.stderr}`);

@@ -35,7 +35,7 @@ pub(super) async fn execute(
         cancel,
         allow_missing_config,
         #[cfg(test)]
-        None,
+        TestDeadline::Request,
     )
     .await
 }
@@ -45,7 +45,7 @@ pub(super) async fn execute_sanitized(
     limits: RunLimits,
     cancel: &Cancellation,
     allow_missing_config: bool,
-    #[cfg(test)] deadline_hook: DeadlineHook<'_>,
+    #[cfg(test)] deadline: TestDeadline<'_>,
 ) -> Result<RunOutput, RunError> {
     let mut capture = Capture::default();
     execute_into(
@@ -55,7 +55,7 @@ pub(super) async fn execute_sanitized(
         allow_missing_config,
         &mut capture,
         #[cfg(test)]
-        deadline_hook,
+        deadline,
     )
     .await?;
     Ok(RunOutput {
@@ -82,7 +82,7 @@ pub(super) async fn execute_push(
         false,
         &mut capture,
         #[cfg(test)]
-        None,
+        TestDeadline::Request,
     )
     .await
     .map_err(|error| {
@@ -114,6 +114,13 @@ pub(super) struct DiagnosticOutput {
 pub(super) type DeadlineHook<'a> = Option<&'a (dyn Fn(&[u8], &[u8]) -> bool + Sync)>;
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum TestDeadline<'a> {
+    Request,
+    Fixture(DeadlineHook<'a>),
+}
+
+#[cfg(test)]
 pub(super) async fn execute_diagnostic(
     command: Command,
     limits: RunLimits,
@@ -121,10 +128,22 @@ pub(super) async fn execute_diagnostic(
     deadline_hook: DeadlineHook<'_>,
 ) -> DiagnosticOutput {
     let mut capture = Capture::default();
+    // A fixture ends on child exit, cancellation, or the injected event.
+    // Time spent waiting for the host is diagnostic only.
     let result = match limits.validate() {
         Err(error) => Err(error),
         Ok(()) if cancel.is_cancelled() => Err(RunError::Cancelled),
-        Ok(()) => execute_into(command, limits, cancel, false, &mut capture, deadline_hook).await,
+        Ok(()) => {
+            execute_into(
+                command,
+                limits,
+                cancel,
+                false,
+                &mut capture,
+                TestDeadline::Fixture(deadline_hook),
+            )
+            .await
+        }
     };
     DiagnosticOutput {
         result,
@@ -139,7 +158,7 @@ async fn execute_into(
     cancel: &Cancellation,
     allow_missing_config: bool,
     capture: &mut Capture,
-    #[cfg(test)] deadline_hook: DeadlineHook<'_>,
+    #[cfg(test)] deadline: TestDeadline<'_>,
 ) -> Result<(), RunError> {
     let started = Instant::now();
     #[cfg(test)]
@@ -175,20 +194,22 @@ async fn execute_into(
         #[cfg(test)]
         let observed_out = std::sync::Mutex::new(Vec::new());
         #[cfg(test)]
+        let observes_output = matches!(deadline, TestDeadline::Fixture(Some(_)));
+        #[cfg(test)]
         let observed_err = std::sync::Mutex::new(Vec::new());
         let stdout = bounded_read(
             stdout,
             limits.stdout_bytes,
             &mut capture.stdout,
             #[cfg(test)]
-            deadline_hook.map(|_| &observed_out),
+            observes_output.then_some(&observed_out),
         );
         let stderr = bounded_read(
             stderr,
             limits.stderr_bytes,
             &mut capture.stderr,
             #[cfg(test)]
-            deadline_hook.map(|_| &observed_err),
+            observes_output.then_some(&observed_err),
         );
         tokio::pin!(stdout, stderr);
         let mut out_done = false;
@@ -198,13 +219,18 @@ async fn execute_into(
             if cancel.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
-            if started.elapsed() >= limits.deadline {
-                return Err(RunError::Deadline);
-            }
+            let expired = started.elapsed() >= limits.deadline;
             #[cfg(test)]
-            if deadline_hook.is_some_and(|hook| {
-                hook(&observed_out.lock().unwrap(), &observed_err.lock().unwrap())
-            }) {
+            let expired = match deadline {
+                TestDeadline::Request if super::test_support::wall_clock_deadlines_disabled() => {
+                    false
+                }
+                TestDeadline::Request => expired,
+                TestDeadline::Fixture(hook) => hook.is_some_and(|hook| {
+                    hook(&observed_out.lock().unwrap(), &observed_err.lock().unwrap())
+                }),
+            };
+            if expired {
                 return Err(RunError::Deadline);
             }
             if status.is_none() {
@@ -312,7 +338,7 @@ async fn bounded_read(
         append_bounded(output, &buffer[..count], limit)?;
         #[cfg(test)]
         if let Some(observed) = observed {
-            observed.lock().unwrap().clone_from(output);
+            observed.lock().unwrap().extend_from_slice(&buffer[..count]);
         }
     }
 }

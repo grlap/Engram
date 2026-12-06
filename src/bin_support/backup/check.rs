@@ -43,15 +43,10 @@ pub(crate) struct CheckSettings {
     /// hold a worker that never reached it past the deadline.
     #[cfg(test)]
     pub before_reach: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Runs on the worker once it has reached the target, so a test can hold
-    /// the read past its deadline.
+    /// Runs after the worker checked target reachability, so a test can hold
+    /// its read past the deadline regardless of the probe result.
     #[cfg(test)]
-    pub after_reach: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Runs when the deadline has passed with the worker still running, just
-    /// before the check tells whether it reached the target, so a test can
-    /// wait for a milestone the worker reaches late.
-    #[cfg(test)]
-    pub before_classify: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub after_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs after the target answered and before the result is recorded, so
     /// a test can let a push record a newer receipt in between.
     #[cfg(test)]
@@ -66,9 +61,7 @@ impl CheckSettings {
             #[cfg(test)]
             before_reach: None,
             #[cfg(test)]
-            after_reach: None,
-            #[cfg(test)]
-            before_classify: None,
+            after_probe: None,
             #[cfg(test)]
             before_record: None,
         }
@@ -185,7 +178,7 @@ fn check_kind(
     #[cfg(test)]
     let before_reach = settings.before_reach.clone();
     #[cfg(test)]
-    let after_reach = settings.after_reach.clone();
+    let after_probe = settings.after_probe.clone();
     let manifest = receipt.manifest.clone();
     let mut transport = Transport {
         budget: settings.deadline,
@@ -201,10 +194,10 @@ fn check_kind(
         // never answered, when the deadline passes before the read is done.
         if fs::metadata(&target.root).is_ok_and(|metadata| metadata.is_dir()) {
             worker_reached.store(true, Ordering::SeqCst);
-            #[cfg(test)]
-            if let Some(hook) = after_reach {
-                hook();
-            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = after_probe {
+            hook();
         }
         target.adapter(left).confirm(&target.project, &manifest)
     });
@@ -225,10 +218,6 @@ fn check_kind(
             return (report, None);
         }
         Err(Some(worker)) => {
-            #[cfg(test)]
-            if let Some(hook) = &settings.before_classify {
-                hook();
-            }
             let worker = Some(worker);
             let reason = format!("the check passed its deadline of {:?}", settings.deadline);
             let confirmation = if reached.load(Ordering::SeqCst) {

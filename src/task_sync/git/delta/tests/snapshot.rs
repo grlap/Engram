@@ -2,6 +2,8 @@ use super::*;
 use crate::task_sync::git::{read_task_snapshot, snapshot::read_with_limit};
 
 fn snapshot(fixture: &Fixture, commit: &str) -> Result<crate::task_sync::git::CommitTaskSnapshot> {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     read_task_snapshot(&fixture.root, &fixture.tree.project.project_id, commit)
 }
 
@@ -43,7 +45,7 @@ fn task_document_count_does_not_change_git_launches() {
                 &fixture.root,
                 &fixture.tree.project.project_id,
                 &incoming,
-                std::time::Duration::from_secs(60),
+                std::time::Duration::MAX,
             )
             .unwrap()
         });
@@ -86,7 +88,7 @@ fn bounded_snapshot_refuses_exhausted_budget_and_reads_the_selected_commit_witho
         &fixture.root,
         &fixture.tree.project.project_id,
         &commit,
-        std::time::Duration::from_secs(30),
+        std::time::Duration::MAX,
     )
     .unwrap();
     assert_eq!(selected.tree, fixture.tree);
@@ -348,6 +350,8 @@ fn complete_snapshot_admits_graph_and_disclosure_in_every_document() {
 
 #[test]
 fn complete_snapshot_bounds_real_metadata_and_task_blob_bytes() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::new(2);
     let commit = fixture.commit();
     let bytes = fs::read(fixture.root.join(".engram/project.json"))

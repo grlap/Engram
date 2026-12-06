@@ -157,12 +157,11 @@ async fn task_exchange_windows_policy_groups_have_bounded_launch_workloads() {
             "task_sync::exchange::tests::windows::policy::policy_configuration_fixture",
         );
         command.env("ENGRAM_EXCHANGE_POLICY_GROUP", group.name);
-        // Every product request retains its ordinary deadline; deterministic
-        // launch ceilings bound the workload, so the supervisor is a hang guard.
+        // Deterministic launch ceilings bound the workload; per-request
+        // wall-clock expiry is disabled inside the policy fixture.
         let supervisor_before =
             super::super::super::test_support::LAUNCHES.with(std::cell::Cell::get);
-        let result =
-            diagnostics::supervise(command, supervisor_limits(), &Cancellation::default()).await;
+        let result = diagnostics::supervise(command).await;
         if let Err(report) = &result {
             panic!(
                 "{} policy fixture failed at {}:\n{report}",
@@ -199,6 +198,8 @@ async fn policy_configuration_fixture() {
         .into_iter()
         .find(|group| group.name == name)
         .expect("unknown owned fixture group");
+    let _no_wall_clock_deadlines =
+        super::super::super::test_support::DisableWallClockDeadlines::enter();
     workload::begin(group);
     let _trace = diagnostics::begin();
     let fixture = Fixture(PathBuf::from(

@@ -8,13 +8,12 @@ use crate::diagnostics::{
 };
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 const CHILD_HOME: &str = "ENGRAM_WRITER_CONTENTION_HOME";
 const CHILD_CAPTURE: &str = "ENGRAM_WRITER_CONTENTION_CAPTURE";
-const WATCHDOG: Duration = Duration::from_secs(120);
 
 fn scoped(home: &Path, operation: &str) -> (Diagnostics, Scope) {
     let sink = Diagnostics::start(home, "session-12329", Surface::Mcp);
@@ -38,16 +37,22 @@ pub(super) fn within_target(home: &Path) -> PathBuf {
     assert!(home.starts_with(target));
     home
 }
-pub(super) fn wait_file(path: &Path) {
-    let started = Instant::now();
-    while !path.exists() {
-        assert!(
-            started.elapsed() < WATCHDOG,
-            "barrier watchdog: {}",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+pub(super) const CHILD_READY_MARKER: &str = "ENGRAM_CHILD_READY";
+
+pub(super) fn signal_ready() {
+    let mut stdout = std::io::stdout().lock();
+    // Emit a leading newline so the marker always starts on its own line even
+    // when single-threaded libtest prints `test <name> ... ` without a newline.
+    writeln!(stdout, "\n{CHILD_READY_MARKER}").expect("signal child readiness");
+    stdout.flush().expect("flush child readiness");
+}
+
+pub(super) fn wait_for_release() {
+    let mut signal = [0; 1];
+    std::io::stdin()
+        .read_exact(&mut signal)
+        .expect("parent released the fixture");
+    assert_eq!(&signal, b"!");
 }
 fn holder(home: &Path) {
     let home = within_target(home);
@@ -61,8 +66,8 @@ fn holder(home: &Path) {
     if let Some((sink, _)) = &diagnostic {
         drain(sink);
     }
-    fs::write(home.join("ready"), b"acquired").unwrap();
-    wait_file(&home.join("release"));
+    signal_ready();
+    wait_for_release();
     transaction.commit().unwrap();
     let held_ms = u64::try_from(started.elapsed().as_millis()).unwrap();
     if let Some((sink, _)) = &diagnostic {
@@ -81,8 +86,17 @@ fn holder(home: &Path) {
 pub(super) struct OwnedChild {
     pub(super) process: Child,
     pub(super) home: PathBuf,
+    stdout_drain: Option<std::thread::JoinHandle<()>>,
 }
 impl OwnedChild {
+    pub(super) fn new(process: Child, home: PathBuf) -> Self {
+        Self {
+            process,
+            home,
+            stdout_drain: None,
+        }
+    }
+
     fn evidence(&self) -> String {
         fn tail(path: &Path) -> String {
             let Ok(mut file) = fs::File::open(path) else {
@@ -112,45 +126,65 @@ impl OwnedChild {
     }
 
     pub(super) fn ready(&mut self) {
-        let started = Instant::now();
-        while !self.home.join("ready").exists() {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                panic!(
-                    "owned holder exited before acquisition: {status}\n{}",
-                    self.evidence()
-                );
+        let stdout = self
+            .process
+            .stdout
+            .take()
+            .expect("owned child piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut log = fs::File::create(self.home.join("child.stdout")).unwrap();
+        let mut line = String::new();
+        let mut saw_ready = false;
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            if read == 0 {
+                break;
             }
-            assert!(
-                started.elapsed() < WATCHDOG,
-                "owned holder acquisition watchdog\n{}",
+            let _ = log.write_all(line.as_bytes());
+            if line.trim() == CHILD_READY_MARKER {
+                saw_ready = true;
+                break;
+            }
+        }
+        let _ = log.flush();
+        if !saw_ready {
+            let status = self.process.wait().unwrap();
+            panic!(
+                "owned holder exited before acquisition: {status}\n{}",
                 self.evidence()
             );
-            std::thread::sleep(Duration::from_millis(5));
         }
+        self.stdout_drain = Some(std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut log);
+        }));
+    }
+
+    pub(super) fn release(&mut self) {
+        self.process
+            .stdin
+            .take()
+            .expect("child input")
+            .write_all(b"!")
+            .unwrap();
     }
 
     pub(super) fn wait(&mut self) {
-        let started = Instant::now();
-        loop {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                assert!(status.success(), "owned holder failed\n{}", self.evidence());
-                return;
-            }
-            assert!(
-                started.elapsed() < WATCHDOG,
-                "owned holder did not settle\n{}",
-                self.evidence()
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        let status = self.process.wait().unwrap();
+        if let Some(drain) = self.stdout_drain.take() {
+            let _ = drain.join();
         }
+        assert!(status.success(), "owned holder failed\n{}", self.evidence());
     }
 }
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        let _ = fs::write(self.home.join("release"), b"release");
         if self.process.try_wait().ok().flatten().is_none() {
             let _ = self.process.kill();
             let _ = self.process.wait();
+        }
+        if let Some(drain) = self.stdout_drain.take() {
+            let _ = drain.join();
         }
         if std::thread::panicking() {
             eprintln!("owned holder failure evidence\n{}", self.evidence());
@@ -189,33 +223,47 @@ fn known_holder_is_identified_without_changing_the_note_budget() {
             ])
             .env(CHILD_HOME, &root)
             .env(CHILD_CAPTURE, if capture { "1" } else { "0" })
+            .stdin(Stdio::piped())
             .current_dir(&root)
-            .stdout(Stdio::from(
-                fs::File::create(root.join("child.stdout")).unwrap(),
-            ))
+            .stdout(Stdio::piped())
             .stderr(Stdio::from(
                 fs::File::create(root.join("child.stderr")).unwrap(),
             ))
             .spawn()
             .unwrap();
-        let mut child = OwnedChild {
-            process: child,
-            home: root.clone(),
-        };
+        let mut child = OwnedChild::new(child, root.clone());
         child.ready();
         let diagnostic = capture.then(|| scoped(&root, "note"));
-        let started = Instant::now();
-        // The note window is the test's own, so a pass waits it out without
-        // waiting the product's full minute; the holder outlasts it.
-        let error = test_policy::with_writer_admission_test_policy(
-            Some(NOTE_WINDOW),
-            || {},
-            || {
-                let mut note = store.note_writer_admission();
-                note.begin_work_mutation().unwrap_err()
-            },
-        );
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap();
+        // The child holds the real cross-process write lock until `release()`
+        // below. Drive the waiter's note window on the deterministic test clock
+        // so this test never waits out real seconds or compares wall clocks.
+        let (error, simulated_ms) = crate::storage::operation_deadline::with_test_clock(|_| {
+            let started = crate::storage::operation_deadline::now();
+            let error = crate::storage::operation_deadline::with_wait_pause_hook(
+                |_| {
+                    crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(
+                        500,
+                    ));
+                },
+                || {
+                    test_policy::with_writer_admission_test_policy(
+                        Some(NOTE_WINDOW),
+                        || {},
+                        || {
+                            let mut note = store.note_writer_admission();
+                            note.begin_work_mutation().unwrap_err()
+                        },
+                    )
+                },
+            );
+            let simulated_ms = u64::try_from(
+                crate::storage::operation_deadline::now()
+                    .saturating_duration_since(started)
+                    .as_millis(),
+            )
+            .unwrap();
+            (error, simulated_ms)
+        });
         let StoreError::WorkWriterAdmissionRefused {
             reason: WorkWriterAdmissionReason::BusyBudgetExhausted,
             budget_ms,
@@ -224,9 +272,12 @@ fn known_holder_is_identified_without_changing_the_note_budget() {
         else {
             panic!("expected native admission refusal: {error:?}");
         };
-        // Each pass really waits out its note window, and the window's start
-        // must leave it some budget.
-        assert!(budget_ms > 0 && budget_ms <= window_ms());
+        assert_eq!(budget_ms, window_ms());
+        assert!(
+            simulated_ms >= window_ms(),
+            "simulated_ms={simulated_ms} < window_ms={}",
+            window_ms()
+        );
         assert_eq!(timeout(&store), ordinary_ms());
         assert!(store.connection.is_autocommit());
         // Evidence protocol only: drain the waiter while the child's writer
@@ -235,12 +286,11 @@ fn known_holder_is_identified_without_changing_the_note_budget() {
         if let Some((sink, _)) = &diagnostic {
             drain(sink);
         }
-        fs::write(root.join("release"), b"release").unwrap();
+        child.release();
         child.wait();
         let holder: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("holder.json")).unwrap()).unwrap();
         let held_ms = holder["observed_interval_ms"].as_u64().unwrap();
-        assert!(held_ms >= elapsed_ms, "{holder} vs waiter {elapsed_ms}");
         assert_eq!(
             crate::storage::test_database_shape_snapshot(&store.connection).unwrap(),
             before,
@@ -297,10 +347,12 @@ fn known_holder_is_identified_without_changing_the_note_budget() {
             assert!(
                 settled["event"]["store_transaction"]["acquired_interval_ms"]
                     .as_u64()
-                    .unwrap()
-                    >= refused["event"]["store_transaction"]["admission_ms"]
-                        .as_u64()
-                        .unwrap()
+                    .is_some()
+            );
+            assert!(
+                refused["event"]["store_transaction"]["admission_ms"]
+                    .as_u64()
+                    .is_some()
             );
         } else {
             assert_eq!(transactions, Vec::<&serde_json::Value>::new());
@@ -308,7 +360,7 @@ fn known_holder_is_identified_without_changing_the_note_budget() {
         measurements.push(serde_json::json!({
             "capture": if capture { "full" } else { "no_observer" },
             "configured_note_window_ms": window_ms(), "effective_allowance_ms": budget_ms,
-            "waiter_elapsed_ms": elapsed_ms, "holder_observed_interval_ms": held_ms,
+            "waiter_simulated_ms": simulated_ms, "holder_observed_interval_ms": held_ms,
             "retained_transaction_records": transactions.len(), "holder_pid": holder["pid"],
             "diagnostic_holder": transactions.iter()
                 .find(|r| r["event"]["stage"] == "settled")

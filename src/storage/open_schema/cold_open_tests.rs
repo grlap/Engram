@@ -2,11 +2,9 @@
 //! lock in turn, exactly one initializes it, and the others open it as
 //! initialized.
 
-use std::sync::Arc;
-
 use crate::storage::{
-    ColdOpenGate, FAIL_COLD_SCHEMA_BEFORE_COMMIT, SqliteStore, StoreError,
-    again_while_another_opens, before_cold_lock, between_work_schema_probes, hold_cold_open_at,
+    FAIL_COLD_SCHEMA_BEFORE_COMMIT, SqliteStore, StoreError, again_while_another_opens,
+    before_cold_lock, between_work_schema_probes, hold_cold_open_at,
 };
 use rusqlite::Connection;
 
@@ -19,21 +17,31 @@ fn count(connection: &Connection, sql: &str) -> i64 {
 /// Opens `database` from `openers` threads, every one held just before it
 /// takes the store's open lock, so all of them race for it at once.
 fn open_together(database: &std::path::Path, openers: usize) -> Vec<Result<(), StoreError>> {
-    let gate = ColdOpenGate::new(openers);
     std::thread::scope(|scope| {
+        // Keep the receiver inside the scope so an early panic drops queued
+        // release senders before scope joins already-spawned opener threads.
+        let (arrival, arrived) = std::sync::mpsc::channel();
         let handles = (0..openers)
             .map(|_| {
-                let gate = Arc::clone(&gate);
+                let arrival = arrival.clone();
                 scope.spawn(move || {
-                    hold_cold_open_at(gate);
+                    hold_cold_open_at(arrival);
                     again_while_another_opens(|| SqliteStore::open(database).map(drop))
                 })
             })
             .collect::<Vec<_>>();
-        handles
+        drop(arrival);
+        let signals: Vec<_> = arrived.iter().collect();
+        let reached = signals.len();
+        for release in signals {
+            let _ = release.send(());
+        }
+        let results = handles
             .into_iter()
             .map(|handle| handle.join().expect("opener thread"))
-            .collect()
+            .collect();
+        assert_eq!(reached, openers, "not every opener reached the lock");
+        results
     })
 }
 

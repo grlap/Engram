@@ -72,7 +72,7 @@ mod tests;
 
 // Single-thread Tokio tests observe the actual spawn boundary, inject an
 // earlier service start, or disable real wall-clock deadline expiry in
-// isolated functional HTTPS workflows without sleeps or a production clock API.
+// functional tests without sleeps or a production clock API.
 #[cfg(test)]
 pub(crate) mod test_support {
     std::thread_local! {
@@ -85,10 +85,10 @@ pub(crate) mod test_support {
         WALL_CLOCK_DEADLINES_DISABLED.with(std::cell::Cell::get)
     }
 
-    /// Thread-local guard disabling cumulative wall-clock budget expiry on the
-    /// isolated functional HTTPS workflow thread while keeping every individual
-    /// spawned Git process bounded by its own per-command deadline, and keeping
-    /// limit validation, cancellation, and explicit deadline-expiry tests unchanged.
+    /// Thread-local guard disabling cumulative and per-command relative
+    /// wall-clock expiry on the guarded thread while keeping absolute
+    /// deadlines, limit validation, cancellation, Windows job ownership, and
+    /// explicit finite-deadline tests unchanged.
     pub(crate) struct DisableWallClockDeadlines(bool);
 
     impl DisableWallClockDeadlines {

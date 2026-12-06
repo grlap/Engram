@@ -3,13 +3,6 @@ use crate::{McpServer, ProjectId, SessionId};
 use rmcp::ServiceExt as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-/// Ends a stuck test; it says nothing about speed.
-const HANG_GUARD: Duration = Duration::from_secs(60);
-
-async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(HANG_GUARD, future).await.unwrap()
-}
-
 async fn line(writer: &mut (impl tokio::io::AsyncWrite + Unpin), value: &serde_json::Value) {
     writer
         .write_all(format!("{value}\n").as_bytes())
@@ -37,11 +30,7 @@ async fn routed(server: McpServer, observer: Arc<Observer>) -> Vec<String> {
     let (reader, mut writer) = tokio::io::split(client);
     let mut reader = tokio::io::BufReader::new(reader).lines();
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"diagnostics-test","version":"0"}}})).await;
-    let _initialized = tokio::time::timeout(HANG_GUARD, reader.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let _initialized = reader.next_line().await.unwrap().unwrap();
     line(
         &mut writer,
         &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -59,19 +48,10 @@ async fn routed(server: McpServer, observer: Arc<Observer>) -> Vec<String> {
         (5, "note", serde_json::json!({"text":" \t "})),
     ] {
         line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await;
-        replies.push(
-            tokio::time::timeout(HANG_GUARD, reader.next_line())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-        );
+        replies.push(reader.next_line().await.unwrap().unwrap());
     }
     writer.shutdown().await.unwrap();
-    tokio::time::timeout(HANG_GUARD, serving)
-        .await
-        .unwrap()
-        .unwrap();
+    serving.await.unwrap();
     observer.finished();
     replies
 }
@@ -133,8 +113,8 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
     #[derive(Clone)]
     struct Cancellable {
         observer: Arc<Observer>,
-        started: tokio::sync::mpsc::UnboundedSender<()>,
-        settled: tokio::sync::mpsc::UnboundedSender<()>,
+        started: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        settled: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     }
     impl ServerHandler for Cancellable {
         async fn call_tool(
@@ -142,14 +122,25 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
             request: CallToolRequestParams,
             context: RequestContext<RoleServer>,
         ) -> Result<CallToolResponse, ErrorData> {
+            // Take ownership of both oneshots before tracing/awaiting so an
+            // early panic or future drop disconnects the test instead of hanging.
+            let is_note = request.name.as_ref() == "note";
+            let started = is_note
+                .then(|| self.started.lock().unwrap().take())
+                .flatten();
+            let settled = is_note
+                .then(|| self.settled.lock().unwrap().take())
+                .flatten();
             let ticket = self.observer.started(&context, &request.name);
-            if request.name.as_ref() == "note" {
-                self.started.send(()).unwrap();
+            if is_note {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
                 context.ct.cancelled().await;
             }
             self.observer.settled(ticket, Some(Fault::tool_error()));
-            if request.name.as_ref() == "note" {
-                self.settled.send(()).unwrap();
+            if let Some(settled) = settled {
+                let _ = settled.send(());
             }
             Err(ErrorData::invalid_request("test response", None))
         }
@@ -157,12 +148,12 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
     let home = crate::test_support::temp_home().unwrap();
     let sink = Diagnostics::start(home.path(), "session-1", Surface::Mcp);
     let observer = Observer::new(sink.clone());
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (settled, mut settles) = tokio::sync::mpsc::unbounded_channel();
+    let started_slot = Arc::new(std::sync::Mutex::new(None));
+    let settled_slot = Arc::new(std::sync::Mutex::new(None));
     let server = Cancellable {
         observer: Arc::clone(&observer),
-        started,
-        settled,
+        started: Arc::clone(&started_slot),
+        settled: Arc::clone(&settled_slot),
     };
     let (client, server_io) = tokio::io::duplex(1 << 16);
     let transport = rmcp::transport::IntoTransport::<
@@ -183,17 +174,25 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
     let (reader, mut writer) = tokio::io::split(client);
     let mut reader = tokio::io::BufReader::new(reader).lines();
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})).await;
-    bounded(reader.next_line()).await.unwrap().unwrap();
+    reader.next_line().await.unwrap().unwrap();
     line(
         &mut writer,
         &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .await;
     for id in 2..=(2 + crate::diagnostics::QUEUE_CAPACITY) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        *started_slot.lock().unwrap() = Some(started_tx);
+        *settled_slot.lock().unwrap() = Some(settled_tx);
         line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"note","arguments":{}}})).await;
-        bounded(starts.recv()).await.unwrap();
+        started_rx
+            .await
+            .expect("note handler started before exiting");
         line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})).await;
-        bounded(settles.recv()).await.unwrap();
+        settled_rx
+            .await
+            .expect("note handler settled after cancellation");
         assert_eq!(
             observer
                 .state
@@ -212,7 +211,7 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
     // Quarantine overflow sacrifices precision, never capacity or fault capture.
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"show","arguments":{}}})).await;
     let reply: serde_json::Value =
-        serde_json::from_str(&bounded(reader.next_line()).await.unwrap().unwrap()).unwrap();
+        serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(reply["id"], 2);
     assert_eq!(
         observer
@@ -226,7 +225,7 @@ async fn actual_rmcp_cancellation_releases_slots_and_quarantine_overflow_fails_c
         0
     );
     writer.shutdown().await.unwrap();
-    bounded(serving).await.unwrap();
+    serving.await.unwrap();
     observer.finished();
     drain(&sink);
     let rows = records(home.path());
@@ -272,14 +271,17 @@ async fn ambiguous_order(cancel_old: bool) {
         model::{CallToolRequestParams, CallToolResponse, ErrorData},
         service::RequestContext,
     };
+    type OneshotSlot<T> = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<T>>>>;
     #[derive(Clone)]
     struct Delayed {
         observer: Arc<Observer>,
-        arrivals: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        old_received: OneshotSlot<()>,
+        old_settled: OneshotSlot<(bool, Option<u64>)>,
+        new_received: OneshotSlot<()>,
+        new_settled: OneshotSlot<Option<u64>>,
         old: Arc<tokio::sync::Semaphore>,
         old_return: Arc<tokio::sync::Semaphore>,
         new: Arc<tokio::sync::Semaphore>,
-        cancel_old: bool,
     }
     impl ServerHandler for Delayed {
         async fn call_tool(
@@ -288,21 +290,35 @@ async fn ambiguous_order(cancel_old: bool) {
             context: RequestContext<RoleServer>,
         ) -> Result<CallToolResponse, ErrorData> {
             if request.name.as_ref() == "note" {
-                self.arrivals.send("old_received").unwrap();
-                bounded(self.old.acquire()).await.unwrap().forget();
-                assert_eq!(context.ct.is_cancelled(), self.cancel_old);
+                let settled = self.old_settled.lock().unwrap().take().unwrap();
+                self.old_received
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                self.old.acquire().await.unwrap().forget();
+                let cancelled = context.ct.is_cancelled();
                 let ticket = self.observer.started(&context, &request.name);
-                assert_eq!(ticket.0, None);
+                let seq = ticket.0;
                 self.observer.settled(ticket, Some(Fault::tool_error()));
-                self.arrivals.send("old_settled").unwrap();
-                bounded(self.old_return.acquire()).await.unwrap().forget();
+                settled.send((cancelled, seq)).unwrap();
+                self.old_return.acquire().await.unwrap().forget();
             } else {
-                self.arrivals.send("new_received").unwrap();
-                bounded(self.new.acquire()).await.unwrap().forget();
+                let settled = self.new_settled.lock().unwrap().take().unwrap();
+                self.new_received
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                self.new.acquire().await.unwrap().forget();
                 let ticket = self.observer.started(&context, &request.name);
-                assert_eq!(ticket.0, None);
+                let seq = ticket.0;
                 self.observer.settled(ticket, Some(Fault::tool_error()));
-                self.arrivals.send("new_settled").unwrap();
+                settled.send(seq).unwrap();
             }
             Err(ErrorData::invalid_request(request.name, None))
         }
@@ -310,17 +326,22 @@ async fn ambiguous_order(cancel_old: bool) {
     let home = crate::test_support::temp_home().unwrap();
     let sink = Diagnostics::start(home.path(), "session-1", Surface::Mcp);
     let observer = Observer::new(sink.clone());
-    let (arrivals, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (old_received_tx, old_received_rx) = tokio::sync::oneshot::channel();
+    let (old_settled_tx, old_settled_rx) = tokio::sync::oneshot::channel();
+    let (new_received_tx, new_received_rx) = tokio::sync::oneshot::channel();
+    let (new_settled_tx, new_settled_rx) = tokio::sync::oneshot::channel();
     let old = Arc::new(tokio::sync::Semaphore::new(0));
     let old_return = Arc::new(tokio::sync::Semaphore::new(0));
     let new = Arc::new(tokio::sync::Semaphore::new(0));
     let server = Delayed {
         observer: Arc::clone(&observer),
-        arrivals,
+        old_received: Arc::new(std::sync::Mutex::new(Some(old_received_tx))),
+        old_settled: Arc::new(std::sync::Mutex::new(Some(old_settled_tx))),
+        new_received: Arc::new(std::sync::Mutex::new(Some(new_received_tx))),
+        new_settled: Arc::new(std::sync::Mutex::new(Some(new_settled_tx))),
         old: Arc::clone(&old),
         old_return: Arc::clone(&old_return),
         new: Arc::clone(&new),
-        cancel_old,
     };
     let (client, server_io) = tokio::io::duplex(1 << 16);
     let transport = rmcp::transport::IntoTransport::<
@@ -341,33 +362,38 @@ async fn ambiguous_order(cancel_old: bool) {
     let (reader, mut writer) = tokio::io::split(client);
     let mut reader = tokio::io::BufReader::new(reader).lines();
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})).await;
-    bounded(reader.next_line()).await.unwrap().unwrap();
+    reader.next_line().await.unwrap().unwrap();
     line(
         &mut writer,
         &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .await;
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"note","arguments":{}}})).await;
-    assert_eq!(bounded(received.recv()).await, Some("old_received"));
+    old_received_rx.await.unwrap();
     if cancel_old {
         line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})).await;
     }
     line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"show","arguments":{}}})).await;
-    assert_eq!(bounded(received.recv()).await, Some("new_received"));
+    new_received_rx.await.unwrap();
     assert_eq!(observer.state.lock().unwrap().active, 0);
+    let mut old_settled_rx = Some(old_settled_rx);
+    let mut new_settled_rx = Some(new_settled_rx);
     if cancel_old {
         // A returns while B is still blocked. rmcp forwards A under their
         // shared ID and cancels B's token; diagnostics must not attribute it to B.
         old.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("old_settled"));
+        assert_eq!(
+            old_settled_rx.take().unwrap().await.unwrap(),
+            (cancel_old, None)
+        );
         old_return.add_permits(1);
     } else {
         // B starts first despite A having been received first.
         new.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("new_settled"));
+        assert_eq!(new_settled_rx.take().unwrap().await.unwrap(), None);
     }
     let reply: serde_json::Value =
-        serde_json::from_str(&bounded(reader.next_line()).await.unwrap().unwrap()).unwrap();
+        serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(reply["id"], 7);
     assert_eq!(
         reply["error"]["message"],
@@ -375,14 +401,17 @@ async fn ambiguous_order(cancel_old: bool) {
     );
     if cancel_old {
         new.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("new_settled"));
+        assert_eq!(new_settled_rx.take().unwrap().await.unwrap(), None);
     } else {
         old.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("old_settled"));
+        assert_eq!(
+            old_settled_rx.take().unwrap().await.unwrap(),
+            (cancel_old, None)
+        );
         old_return.add_permits(1);
     }
-    bounded(writer.shutdown()).await.unwrap();
-    bounded(serving).await.unwrap();
+    writer.shutdown().await.unwrap();
+    serving.await.unwrap();
     observer.finished();
     drain(&sink);
     let rows = records(home.path());

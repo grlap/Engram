@@ -12,7 +12,7 @@ use engram::{
 
 use super::*;
 use crate::{
-    bin_support::backup::push::{PushSettings, push},
+    bin_support::backup::push::{PushSettings, push, with_transport_recv_timeout_override},
     test_support::{TempHome, temp_home},
 };
 
@@ -40,7 +40,7 @@ impl Fixture {
             self.home(),
             &self.project,
             CopyKind::Store,
-            &PushSettings::new(Duration::from_secs(120), Duration::from_secs(120)),
+            &PushSettings::new(Duration::MAX, Duration::MAX),
         );
         assert_eq!(
             run.report.outcome,
@@ -129,7 +129,7 @@ fn fixture() -> Fixture {
 }
 
 fn settings() -> CheckSettings {
-    CheckSettings::new(Duration::from_secs(120))
+    CheckSettings::new(Duration::MAX)
 }
 
 #[test]
@@ -173,26 +173,23 @@ fn a_check_that_reached_the_target_and_passed_its_deadline_times_out_without_cha
     let before = fixture.state_bytes();
     let (reached, reached_seen) = mpsc::channel::<()>();
     let reached = Mutex::new(reached);
-    let reached_seen = Mutex::new(reached_seen);
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    let mut hurried = CheckSettings::new(Duration::from_millis(300));
-    // The worker says it reached the target, then holds its read.
-    hurried.after_reach = Some(Arc::new(move || {
+    let mut hurried = CheckSettings::new(DEFAULT_CHECK_DEADLINE);
+    // Signal the end of the worker probe, then hold the worker while the
+    // transport receive deterministically expires.
+    hurried.after_probe = Some(Arc::new(move || {
         let _ = reached.lock().unwrap().send(());
         let _ = held.lock().unwrap().recv();
     }));
-    // However late the worker is scheduled, the check tells whether it
-    // reached the target only once it has.
-    hurried.before_classify = Some(Arc::new(move || {
-        reached_seen
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the worker reached the target");
-    }));
 
-    let run = fixture.check(&hurried, Utc::now());
+    let run = with_transport_recv_timeout_override(
+        move |_| {
+            reached_seen.recv().expect("the worker finished its probe");
+            Duration::ZERO
+        },
+        || fixture.check(&hurried, Utc::now()),
+    );
     let report = run.reports[0].clone();
     let during = fixture.state_bytes();
     // The worker is let go and joined before anything is asserted.
@@ -211,15 +208,24 @@ fn a_check_that_reached_the_target_and_passed_its_deadline_times_out_without_cha
 fn a_check_whose_worker_never_reached_the_target_before_its_deadline_reads_unreachable() {
     let fixture = fixture();
     let before = fixture.state_bytes();
+    let (parked, parked_seen) = mpsc::channel::<()>();
+    let parked = Mutex::new(parked);
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    let mut hurried = CheckSettings::new(Duration::from_millis(300));
-    // The worker is held before it even looks at the target.
+    let mut hurried = CheckSettings::new(DEFAULT_CHECK_DEADLINE);
+    // The worker signals entry and is held before it looks at the target.
     hurried.before_reach = Some(Arc::new(move || {
+        let _ = parked.lock().unwrap().send(());
         let _ = held.lock().unwrap().recv();
     }));
 
-    let run = fixture.check(&hurried, Utc::now());
+    let run = with_transport_recv_timeout_override(
+        move |_| {
+            parked_seen.recv().expect("the worker entered before_reach");
+            Duration::ZERO
+        },
+        || fixture.check(&hurried, Utc::now()),
+    );
     let report = run.reports[0].clone();
     let during = fixture.state_bytes();
     release.send(()).unwrap();

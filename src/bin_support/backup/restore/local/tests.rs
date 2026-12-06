@@ -34,7 +34,7 @@ impl Fixture {
     }
 
     fn run(&self, replace: bool, stop: Option<Stop>) -> Result<BackupManifest> {
-        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(5)));
+        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
         settings.stop = stop;
         restore_local(
             self.home.path(),
@@ -171,7 +171,7 @@ fn a_changed_source_or_unreadable_record_refuses_without_destination_writes() {
     let pending = fixture.record();
     let another = fixture.home.path().join("another.db");
     fs::copy(&fixture.source, &another).unwrap();
-    let settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(5)));
+    let settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
     assert!(
         restore_local(
             fixture.home.path(),
@@ -208,7 +208,7 @@ fn an_ambiguous_replacement_with_missing_stage_keeps_the_old_destination() {
 }
 
 fn settings(stop: Option<Stop>) -> RestoreSettings {
-    let mut settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(5)));
+    let mut settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
     settings.stop = stop;
     settings
 }

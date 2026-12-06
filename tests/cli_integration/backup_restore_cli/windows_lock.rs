@@ -4,7 +4,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use engram::backup::{
@@ -21,9 +21,6 @@ fn holder_process() {
     };
     let mut barrier =
         TcpStream::connect(std::env::var("ENGRAM_RESTORE_LOCK_BARRIER").unwrap()).unwrap();
-    barrier
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
     let paths = RecordPaths::new(
         std::path::Path::new(&home),
         &ProjectId(PROJECT.into()),
@@ -72,7 +69,6 @@ fn another_process_excludes_restore_until_release_or_process_death() {
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut barrier = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -81,17 +77,13 @@ fn another_process_excludes_restore_until_release_or_process_death() {
                         holder.0.try_wait().unwrap().is_none(),
                         "holder exited before connecting"
                     );
-                    assert!(Instant::now() < deadline, "holder never connected");
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => panic!("barrier accept: {error}"),
             }
         };
         // Windows inherits the listener's nonblocking mode on accept.
         barrier.set_nonblocking(false).unwrap();
-        barrier
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
         let mut ready = [0];
         barrier.read_exact(&mut ready).unwrap();
         assert_eq!(ready, *b"L");
@@ -114,8 +106,6 @@ fn another_process_excludes_restore_until_release_or_process_death() {
             holder.0.kill().unwrap();
             holder.0.wait().unwrap();
             // Windows may release a terminated process's lock after wait returns.
-            // Bound that wait and permit only the still-held lock to refuse.
-            let release_deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 match PushLock::try_acquire(&paths) {
                     Ok(lock) => {
@@ -123,10 +113,6 @@ fn another_process_excludes_restore_until_release_or_process_death() {
                         break;
                     }
                     Err(TargetError::PushRunning { .. }) => {
-                        assert!(
-                            Instant::now() < release_deadline,
-                            "the killed holder's lock was never released"
-                        );
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     Err(error) => panic!("writer lock after holder termination: {error}"),

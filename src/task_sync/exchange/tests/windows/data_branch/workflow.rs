@@ -93,7 +93,7 @@ pub(super) async fn incoming(root: &Path) {
     let before_left = Repositories::code_snapshot(&repos.left);
     let before_right = Repositories::code_snapshot(&repos.right);
     let receiver = super::incoming::prepare(&repos).await;
-    // Incoming admission has its own real carrier and hang guard. Outgoing
+    // Incoming admission has its own real carrier. Outgoing
     // rejection/retry assertions run independently in the strict workflow.
     let (before, after) = Box::pin(super::outgoing::incoming_carrier(&repos)).await;
     let phase = super::timing::phase("incoming-workflow");
@@ -143,7 +143,7 @@ pub(super) async fn run(root: &Path) {
             &right.checkout,
             &tree.project.project_id,
             &received.oid,
-            Duration::from_secs(30),
+            Duration::MAX,
         )
         .unwrap()
         .tree,

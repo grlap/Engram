@@ -1,7 +1,7 @@
 //! Explicit measured workload, excluded from ordinary gates. Seven owned test
 //! processes run real words against either one store or seven separate stores.
 //! This never discovers a home or opens an operational database.
-use super::contention::{OwnedChild, wait_file, within_target};
+use super::contention::{OwnedChild, signal_ready, wait_for_release, within_target};
 use crate::{
     diagnostics::{
         Correlation, Diagnostics, Fingerprint, Surface,
@@ -54,8 +54,8 @@ fn child(home: &Path) {
         .show(work_ref, Utc::now())
         .expect("synthetic lane preflight");
     let sink = capture.then(|| Diagnostics::start(&home, "synthetic-lane", Surface::Mcp));
-    fs::write(home.join("ready"), b"ready").unwrap();
-    wait_file(&home.parent().unwrap().join("go"));
+    signal_ready();
+    wait_for_release();
     let began = Utc::now();
     let started = Instant::now();
     let mut calls = Vec::new();
@@ -333,18 +333,14 @@ fn seven_lane_real_words_preserve_admission_budgets() {
                         ])
                         .env(CHILD, lane_home)
                         .current_dir(&root)
-                        .stdout(Stdio::from(
-                            fs::File::create(lane_home.join("child.stdout")).unwrap(),
-                        ))
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
                         .stderr(Stdio::from(
                             fs::File::create(lane_home.join("child.stderr")).unwrap(),
                         ))
                         .spawn()
                         .unwrap();
-                    let mut child = OwnedChild {
-                        process,
-                        home: lane_home.clone(),
-                    };
+                    let mut child = OwnedChild::new(process, lane_home.clone());
                     // Startup is not the measured workload. Admit each opener
                     // before starting the next; all seven then wait for go.
                     child.ready();
@@ -352,7 +348,9 @@ fn seven_lane_real_words_preserve_admission_budgets() {
                 })
                 .collect();
             let case_began = Utc::now();
-            fs::write(case.join("go"), b"go").unwrap();
+            for child in &mut children {
+                child.release();
+            }
             for child in &mut children {
                 child.wait();
             }

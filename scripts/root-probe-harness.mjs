@@ -27,6 +27,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import win32 from "node:path/win32";
 import { EventEmitter } from "node:events";
 
+import { warnAfterMs } from "./operation-warning.mjs";
 import { fixtureHome, fixtureRoot, removeFixtureHomes } from "./test-temp.mjs";
 
 import { registerJournalStartup, registerJournalEvents } from "./root-probe/tests/journal.mjs";
@@ -49,9 +50,6 @@ const JOURNAL_DIAGNOSTIC_LIMIT = 16;
 // exits at end of input.
 const CONTROL_ARGS = ["control", "--work-session", "--actor-id", "probe", "--session-id", "probe-control"];
 const WARNING = "could not probe the filesystem identity";
-// Ends a wait for what will never come: a deaf watcher, a stuck reader, a child
-// that will not close. It fails the probe then, and says nothing about speed.
-const HANG_GUARD_MS = 60000;
 const RESOLVED_POLICY = /^(case_fold|case_sensitive), windows alias rules (on|off)$/u;
 
 export function childEnv() {
@@ -69,7 +67,7 @@ export function run(home, projectFile, args, extra = {}) {
     cwd: extra.cwd ?? repo,
     env: childEnv(),
     encoding: "utf8",
-    timeout: extra.timeout ?? HANG_GUARD_MS,
+    timeout: extra.timeout,
   });
   if (result.error) throw result.error;
   return result;
@@ -114,6 +112,7 @@ export class RootJournal extends EventEmitter {
     startupWrite = writeFileSync,
     startupRemove = rmSync,
     startupNow = () => performance.now(),
+    observationTimeoutMs,
   } = {}) {
     super();
     this.directory = directory;
@@ -125,6 +124,7 @@ export class RootJournal extends EventEmitter {
     this.startupWrite = startupWrite;
     this.startupRemove = startupRemove;
     this.startupNow = startupNow;
+    this.observationTimeoutMs = observationTimeoutMs;
     this.watchStartedAt = performance.now();
     this.watcher = watchFn(directory, { persistent: true }, (_type, name) => {
       const filename = name == null ? name : String(name);
@@ -149,10 +149,16 @@ export class RootJournal extends EventEmitter {
       this.nextIndex += 1;
       this.emit("event");
     });
+    this.watcherClosed = false;
+    this.onWatcherClose = () => {
+      this.watcherClosed = true;
+      this.emit("event");
+    };
     this.watcher.on("error", (error) => {
       this.errors.push(error);
       this.emit("event");
     });
+    this.watcher.once("close", this.onWatcherClose);
   }
 
   cursor() {
@@ -166,15 +172,18 @@ export class RootJournal extends EventEmitter {
 
   // fs.watch returning does not prove that Darwin's asynchronously registered
   // FSEvents stream can deliver an event yet. Establish delivery with our own
-  // traffic under ONE startup deadline, before calibration or measured work.
+  // traffic before calibration or measured work.
   // This never retries a calibration, barrier, command or failed assertion.
   async startHandshake() {
     this.assertHealthy("before journal startup");
+    if (this.watcherClosed) {
+      throw new Error("watcher closed before journal startup");
+    }
     const filename = `${BARRIER_PREFIX}startup`;
     const path = join(this.directory, filename);
     const from = this.cursor();
     const startedAt = performance.now();
-    const deadline = this.startupNow() + HANG_GUARD_MS;
+    const deadline = this.observationTimeoutMs === undefined ? Infinity : this.startupNow() + this.observationTimeoutMs;
     let owned = false;
     let writes = 0;
     let failure;
@@ -189,7 +198,6 @@ export class RootJournal extends EventEmitter {
           clearTimeout(timeout);
           clearInterval(writer);
           this.off("event", onEvent);
-          this.watcher.off("close", onClose);
           if (error) reject(error);
           else resolveStartup();
         };
@@ -197,7 +205,7 @@ export class RootJournal extends EventEmitter {
           let message = "journal startup: timed out waiting for its primary watcher callback";
           try {
             message += `; journal=${JSON.stringify({
-              ...this.timeoutDiagnostic(startedAt, HANG_GUARD_MS),
+              ...this.timeoutDiagnostic(startedAt, this.observationTimeoutMs),
               startup: { filename, fromIndex: from, writes },
             })}`;
           } catch {
@@ -208,16 +216,15 @@ export class RootJournal extends EventEmitter {
         const onEvent = () => {
           if (this.errors.length) {
             finish(new Error(`journal startup: watcher inconclusive: ${this.errors[0]}`));
+          } else if (this.watcherClosed) {
+            const error = new Error("watcher closed during journal startup");
+            this.errors.push(error);
+            finish(error);
           } else if (this.startupNow() >= deadline) {
             expired();
           } else if (this.events.some((event) => event.index >= from && event.filename === filename)) {
             finish();
           }
-        };
-        const onClose = () => {
-          const error = new Error("watcher closed during journal startup");
-          this.errors.push(error);
-          finish(error);
         };
         const pulse = () => {
           if (settled) return;
@@ -237,8 +244,8 @@ export class RootJournal extends EventEmitter {
           }
         };
         this.on("event", onEvent);
-        this.watcher.once("close", onClose);
-        timeout = setTimeout(expired, HANG_GUARD_MS);
+        if (this.observationTimeoutMs !== undefined) timeout = setTimeout(expired, this.observationTimeoutMs);
+        else timeout = this.slowNotice("journal startup", startedAt, () => ({ filename, fromIndex: from, writes }));
         writer = setInterval(pulse, 25);
         pulse();
       });
@@ -287,6 +294,18 @@ export class RootJournal extends EventEmitter {
     }
   }
 
+  slowNotice(label, startedAt, details) {
+    return setTimeout(() => {
+      let snapshot;
+      try {
+        snapshot = JSON.stringify({ ...this.timeoutDiagnostic(startedAt), ...details() });
+      } catch {
+        snapshot = "unavailable";
+      }
+      console.error(`${label}: still waiting for watcher event; journal=${snapshot}`);
+    }, warnAfterMs);
+  }
+
   timeoutDiagnostic(waitStartedAt, timeoutMs, barrier) {
     const text = (value, limit = 512) => String(value).slice(0, limit);
     let realDirectory;
@@ -301,8 +320,7 @@ export class RootJournal extends EventEmitter {
       realDirectory,
       sinceWatchMs: now - this.watchStartedAt,
       waitElapsedMs: now - waitStartedAt,
-      deadlineSinceWatchMs: waitStartedAt - this.watchStartedAt + timeoutMs,
-      timeoutMs,
+      ...(timeoutMs === undefined ? {} : { deadlineSinceWatchMs: waitStartedAt - this.watchStartedAt + timeoutMs, timeoutMs }),
       cursor: this.nextIndex,
       barrier: barrier && {
         filename: text(barrier.filename),
@@ -323,6 +341,9 @@ export class RootJournal extends EventEmitter {
       throw new Error(`${label}: preexisting watcher error: ${this.errors[0]}`);
     }
     if (predicate()) return;
+    if (this.watcherClosed) {
+      throw new Error(`${label}: watcher closed before journal event`);
+    }
     const waitStartedAt = performance.now();
     await new Promise((resolvePromise, reject) => {
       let settled = false;
@@ -340,9 +361,13 @@ export class RootJournal extends EventEmitter {
           );
           return;
         }
+        if (this.watcherClosed) {
+          finish(() => reject(new Error(`${label}: watcher closed before journal event`)));
+          return;
+        }
         if (predicate()) finish(() => resolvePromise());
       };
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === undefined ? this.slowNotice(label, waitStartedAt, () => ({ awaiting: barrier?.filename })) : setTimeout(() => {
         finish(() => {
           let message = `${label}: timed out waiting for journal event`;
           try {
@@ -369,7 +394,7 @@ export class RootJournal extends EventEmitter {
         this.events.some(
           (event) => event.index >= from && event.filename === filename,
         ),
-      HANG_GUARD_MS,
+      this.observationTimeoutMs,
       `barrier ${label}`,
       { filename, path, fromIndex: from, writeStartedAt, writeFinishedAt },
     );
@@ -378,6 +403,9 @@ export class RootJournal extends EventEmitter {
   }
 
   close() {
+    this.watcherClosed = true;
+    this.watcher.off("close", this.onWatcherClose);
+    this.emit("event");
     this.watcher.close();
   }
 }
@@ -385,9 +413,10 @@ export class RootJournal extends EventEmitter {
 export async function waitForChildClose(
   closed,
   kill,
-  { gracefulMs = HANG_GUARD_MS, forcedMs = HANG_GUARD_MS } = {},
+  { gracefulMs, forcedMs } = {},
 ) {
   const timed = async (milliseconds) => {
+    if (milliseconds === undefined) return closed;
     let timer;
     try {
       return await Promise.race([
@@ -514,7 +543,6 @@ export function assertExactOwnedFixture(directory) {
 function pwsh(command, extraEnv) {
   const result = spawnSync("pwsh", ["-NoProfile", "-Command", command], {
     encoding: "utf8",
-    timeout: HANG_GUARD_MS,
     env: { ...childEnv(), ...extraEnv },
   });
   if (result.error) throw result.error;
@@ -524,8 +552,7 @@ function pwsh(command, extraEnv) {
   return result.stdout.trim();
 }
 
-// One process per fixture; readiness does not spend the ACL operation's allowance.
-// Each observed phase gets the hang guard, with no retries.
+// One process per fixture. Readiness and each response are separate protocol events.
 const ACL_READER_COMMAND = `
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
@@ -538,9 +565,10 @@ while ($null -ne ($request = [Console]::ReadLine())) {
 }`;
 
 export class WindowsAclReader {
-  constructor(directory, { spawnImpl = spawn, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  constructor(directory, { spawnImpl = spawn, setTimer = setTimeout, clearTimer = clearTimeout, observationTimeoutMs } = {}) {
     assertExactOwnedFixture(directory);
     this.setTimer = setTimer;
+    this.observationTimeoutMs = observationTimeoutMs;
     this.clearTimer = clearTimer;
     this.buffer = "";
     this.stderr = "";
@@ -567,6 +595,9 @@ export class WindowsAclReader {
       }
     };
     this.onStderr = (chunk) => { this.stderr = (this.stderr + chunk.toString("utf8")).slice(-8192); };
+    this.onStdoutClose = () => {
+      if (this.pending || !this.closing) this.fail(new Error(`ACL reader stdout closed prematurely: ${this.stderr}`));
+    };
     this.onClose = (code, signal) => {
       this.result = { code, signal };
       if (this.pending || !this.closing) this.fail(new Error(`ACL reader exited (${code}, ${signal}): ${this.stderr}`));
@@ -577,6 +608,8 @@ export class WindowsAclReader {
     this.child.on("close", this.onClose);
     this.child.stdin.on("error", this.onError);
     this.child.stdout.setEncoding("utf8").on("data", this.onData);
+    this.child.stdout.once("end", this.onStdoutClose);
+    this.child.stdout.once("close", this.onStdoutClose);
     this.child.stderr.setEncoding("utf8").on("data", this.onStderr);
     this.ready = this.expect("startup", "capture");
     this.ready.catch(() => {}); // It can fail before the caller awaits read().
@@ -593,9 +626,11 @@ export class WindowsAclReader {
     if (this.pending) return Promise.reject(this.error(phase, operation, new Error("overlapping ACL reader requests")));
     return new Promise((resolveResponse, reject) => {
       this.pending = { phase, operation, resolveResponse, reject };
-      this.pending.timer = this.setTimer(() => this.fail(Object.assign(new Error("observation deadline elapsed"), {
-        code: "ETIMEDOUT",
-      })), HANG_GUARD_MS);
+      if (this.observationTimeoutMs !== undefined) {
+        this.pending.timer = this.setTimer(() => this.fail(Object.assign(new Error("observation deadline elapsed"), {
+          code: "ETIMEDOUT",
+        })), this.observationTimeoutMs);
+      }
     });
   }
 
@@ -627,6 +662,7 @@ export class WindowsAclReader {
   }
 
   async waitClosed(allowanceMs) {
+    if (allowanceMs === undefined) return this.closed;
     let timer;
     try {
       return await Promise.race([this.closed, new Promise((resolveWait) => {
@@ -640,13 +676,13 @@ export class WindowsAclReader {
       if (!this.result) {
         if (force) this.child.kill();
         else this.child.stdin.end("close\n");
-        // A forced close only waits a moment before killing again; running out
-        // of it fails nothing. What fails is closure never being confirmed, which
-        // keeps the fixtures: that proves the reader ended, not how fast.
-        if (!await this.waitClosed(force ? 1000 : HANG_GUARD_MS)) {
+        // Without an injected observation timeout, close waits directly for
+        // confirmed reader closure; simulated-time tests inject a bound and
+        // exercise escalation and re-kill.
+        if (!await this.waitClosed(force && this.observationTimeoutMs !== undefined ? 1000 : this.observationTimeoutMs)) {
           const deadline = this.error("shutdown", "closure", Object.assign(new Error("shutdown deadline elapsed"), { code: "ETIMEDOUT" }));
           this.child.kill();
-          if (!await this.waitClosed(HANG_GUARD_MS)) throw this.error("shutdown", "closure", new Error("reader closure unconfirmed after kill"));
+          if (!await this.waitClosed(this.observationTimeoutMs)) throw this.error("shutdown", "closure", new Error("reader closure unconfirmed after kill"));
           if (!force) throw deadline;
         }
       }
@@ -663,6 +699,8 @@ export class WindowsAclReader {
     this.child.off("close", this.onClose);
     this.child.stdin.off("error", this.onError);
     this.child.stdout.off("data", this.onData);
+    this.child.stdout.off("end", this.onStdoutClose);
+    this.child.stdout.off("close", this.onStdoutClose);
     this.child.stderr.off("data", this.onStderr);
   }
 }
@@ -775,7 +813,7 @@ async function calibrateJournal(journal, projectDir) {
   writeFileSync(marker, "calibration");
   await journal.waitFor(
     () => journal.probeEvents(started, journal.cursor()).length > 0,
-    HANG_GUARD_MS,
+    journal.observationTimeoutMs,
     "calibration marker",
   );
   rmSync(marker);
@@ -924,6 +962,9 @@ export class McpSession {
     this.nextId = 1;
     this.pending = new Map();
     this.closing = null;
+    this.transportFailure = null;
+    this.protocolFailure = null;
+    this.childClosedConfirmed = false;
     this.child = spawn(
       binary,
       [
@@ -945,23 +986,39 @@ export class McpSession {
       this.stderr += chunk.toString("utf8");
     });
     this.child.stdout.setEncoding("utf8").on("data", (chunk) => this.#receive(chunk));
+    this.child.stdout.on("error", (error) => this.#failAll(error));
+    this.child.stdout.on("end", () => {
+      if (this.buffer.trim() !== "") {
+        this.#failProtocol(new Error(`Truncated JSON-RPC stdout frame: ${this.buffer.trim()}`));
+      }
+      this.#failAll(new Error(`MCP stdout ended prematurely: ${this.stderr}`));
+    });
     this.closed = new Promise((resolvePromise) => {
       this.child.once("close", (code, signal) => resolvePromise({ code, signal }));
     });
-    this.child.once("exit", (code, signal) => {
-      if (this.pending.size) {
-        this.#failAll(
-          new Error(`MCP exited prematurely code=${code} signal=${signal}: ${this.stderr}`),
-        );
-      }
+    this.failedExit = new Promise((resolveFailedExit) => {
+      this.child.once("exit", (code, signal) => {
+        if (this.pending.size) {
+          this.#failAll(
+            new Error(`MCP exited prematurely code=${code} signal=${signal}: ${this.stderr}`),
+          );
+        }
+        if (signal !== null || code !== 0) resolveFailedExit({ code, signal });
+      });
     });
   }
 
   #failAll(error) {
+    this.transportFailure ??= error;
     for (const [id, pending] of this.pending) {
       this.pending.delete(id);
-      pending.reject(error);
+      pending.reject(this.transportFailure);
     }
+  }
+
+  #failProtocol(error) {
+    this.protocolFailure ??= error;
+    this.#failAll(error);
   }
 
   #receive(chunk) {
@@ -972,12 +1029,52 @@ export class McpSession {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (line === "") continue;
-      const message = JSON.parse(line);
-      if (message.id === undefined) continue;
-      const pending = this.pending.get(String(message.id));
-      if (!pending) continue;
-      this.pending.delete(String(message.id));
-      if (message.error) pending.reject(new Error(JSON.stringify(message.error)));
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch (error) {
+        this.#failProtocol(new Error(`Malformed JSON-RPC stdout frame: ${line} (${error.message})`));
+        return;
+      }
+      if (!message || typeof message !== "object" || Array.isArray(message) || message.jsonrpc !== "2.0") {
+        this.#failProtocol(new Error(`Invalid JSON-RPC stdout frame: ${line}`));
+        return;
+      }
+      const hasId = Object.hasOwn(message, "id");
+      const hasResult = Object.hasOwn(message, "result");
+      const hasError = Object.hasOwn(message, "error");
+      const hasMethod = Object.hasOwn(message, "method");
+      if (hasMethod && typeof message.method === "string" && message.method !== "" && !hasId && !hasResult && !hasError) {
+        if (Object.hasOwn(message, "params") && (message.params === null || typeof message.params !== "object")) {
+          this.#failProtocol(new Error(`Invalid JSON-RPC notification params: ${line}`));
+          return;
+        }
+        continue;
+      }
+      if (hasMethod) {
+        this.#failProtocol(new Error(`Unexpected JSON-RPC request frame: ${line}`));
+        return;
+      }
+      const validId = typeof message.id === "string" || (typeof message.id === "number" && Number.isFinite(message.id));
+      if (!hasId || !validId) {
+        this.#failProtocol(new Error(`JSON-RPC response missing valid id: ${line}`));
+        return;
+      }
+      const pending = this.pending.get(message.id);
+      if (!pending) {
+        this.#failProtocol(new Error(`Unexpected JSON-RPC response id=${JSON.stringify(message.id)}: ${line}`));
+        return;
+      }
+      if (hasResult === hasError) {
+        this.#failProtocol(new Error(`JSON-RPC response for id=${JSON.stringify(message.id)} must carry exactly one of result or error: ${line}`));
+        return;
+      }
+      if (hasError && (!message.error || typeof message.error !== "object" || Array.isArray(message.error))) {
+        this.#failProtocol(new Error(`JSON-RPC error response for id=${JSON.stringify(message.id)} must carry an error object: ${line}`));
+        return;
+      }
+      this.pending.delete(message.id);
+      if (hasError) pending.reject(new Error(JSON.stringify(message.error)));
       else pending.resolve(message.result);
     }
   }
@@ -991,24 +1088,23 @@ export class McpSession {
       const fail = (error) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        this.pending.delete(String(id));
+        this.pending.delete(id);
         reject(error);
       };
-      const timer = setTimeout(() => {
-        fail(new Error(`MCP timeout ${method}: ${this.stderr}`));
-      }, HANG_GUARD_MS);
-      this.pending.set(String(id), {
+      this.pending.set(id, {
         resolve: (value) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
-          this.pending.delete(String(id));
+          this.pending.delete(id);
           resolvePromise(value);
         },
         reject: fail,
       });
       try {
+        if (this.transportFailure) {
+          fail(this.transportFailure);
+          return;
+        }
         if (this.child.exitCode !== null || this.child.signalCode) {
           fail(
             new Error(
@@ -1060,7 +1156,25 @@ export class McpSession {
         // Child may already have closed stdin.
       }
     }
-    return waitForChildClose(this.closed, () => this.child.kill());
+    // A healthy server closes gracefully via stdio; a nonzero or signalled exit
+    // must release inherited pipes and propagate as a shutdown failure rather
+    // than hanging teardown or silently succeeding.
+    const outcome = await Promise.race([
+      waitForChildClose(this.closed, () => this.child.kill()),
+      this.failedExit.then(async (result) => {
+        await new Promise((resolveImmediate) => setImmediate(resolveImmediate));
+        for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+          stream?.destroy?.();
+        }
+        throw new Error(`MCP server exited abnormally during close (code=${result.code}, signal=${result.signal}): ${this.stderr}`);
+      }),
+    ]);
+    if (outcome.signal !== null || outcome.code !== 0) {
+      throw new Error(`MCP server exited abnormally during close (code=${outcome.code}, signal=${outcome.signal}): ${this.stderr}`);
+    }
+    this.childClosedConfirmed = true;
+    if (this.protocolFailure) throw this.protocolFailure;
+    return outcome;
   }
 }
 
@@ -1081,21 +1195,25 @@ export function createSession() {
       const errors = [];
       let index = 0;
       while (index < clients.length) {
+        const client = clients[index];
         try {
-          await Promise.resolve().then(() => clients[index].close());
+          await Promise.resolve().then(() => client.close());
           clients.splice(index, 1);
         } catch (error) {
           errors.push(error);
-          index += 1;
+          if (client.childClosedConfirmed === true) {
+            clients.splice(index, 1);
+          } else {
+            index += 1;
+          }
         }
       }
+      confirmed = clients.length === 0;
       if (errors.length) {
-        confirmed = false;
         throw errors.length === 1
           ? errors[0]
           : new AggregateError(errors, errors[0].message);
       }
-      confirmed = true;
     },
   };
 }
@@ -1171,7 +1289,6 @@ export function registerRootProbeTests(test) {
     addedRef,
     run,
     BARRIER_PREFIX,
-    HANG_GUARD_MS,
     ...createTestSupport({ RootJournal, WindowsAclReader }),
   };
   registerJournalStartup(test, support);

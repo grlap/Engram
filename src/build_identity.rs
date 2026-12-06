@@ -129,10 +129,11 @@ pub(crate) struct Latch<T: 'static> {
     reading: Mutex<Reading>,
     /// Told when the value latches or the reading thread ends.
     changed: Condvar,
-    /// How many times a bounded call has begun to wait, counted under the
-    /// reading lock just before the wait releases it.
+    /// Optional test hook: either signals immediately before the real
+    /// `Condvar::wait_timeout` while the reading lock is held, or drives
+    /// explicit deadline clock steps without sleeping.
     #[cfg(test)]
-    waits: std::sync::atomic::AtomicUsize,
+    wait_probe: OnceLock<tests::WaitProbe>,
 }
 
 /// Where the reading thread of a [`Latch`] is.
@@ -161,7 +162,7 @@ impl<T: 'static> Latch<T> {
             reading: Mutex::new(Reading::NotStarted),
             changed: Condvar::new(),
             #[cfg(test)]
-            waits: std::sync::atomic::AtomicUsize::new(0),
+            wait_probe: OnceLock::new(),
         }
     }
 
@@ -223,12 +224,29 @@ impl<T: Send + Sync + 'static> Latch<T> {
                     return None;
                 }
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let now = {
+                #[cfg(test)]
+                {
+                    self.wait_probe
+                        .get()
+                        .and_then(tests::WaitProbe::now)
+                        .unwrap_or_else(Instant::now)
+                }
+                #[cfg(not(test))]
+                {
+                    Instant::now()
+                }
+            };
+            let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 return None;
             }
             #[cfg(test)]
-            self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(probe) = self.wait_probe.get()
+                && probe.step_wait(left)
+            {
+                continue;
+            }
             reading = self
                 .changed
                 .wait_timeout(reading, left)
@@ -342,22 +360,48 @@ mod tests {
         opened.notify_all();
     }
 
-    /// Ends a stuck test. It says nothing about speed.
-    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-    /// A deadline no test here reaches: a bounded call that returns has not
-    /// been ended by it.
     const FAR_OFF: std::time::Duration = std::time::Duration::from_hours(24);
 
-    /// Runs a bounded call to its end, failing if it has not returned by the
-    /// hang guard, which is far shorter than a [`FAR_OFF`] deadline.
-    fn returned<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
-        let (sender, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(call());
-        });
-        answer
-            .recv_timeout(HANG_GUARD)
-            .expect("the bounded call is still waiting")
+    /// Test hook for [`Latch::get_by`]: either observes entry to the real
+    /// `Condvar::wait_timeout` while the latch mutex is held, or steps a
+    /// controlled deadline clock without real-time sleeping.
+    pub(super) enum WaitProbe {
+        BeforeWait(std::sync::mpsc::Sender<()>),
+        ControlledDeadline {
+            clock: Mutex<Instant>,
+            observed: Mutex<Vec<std::time::Duration>>,
+            steps: Mutex<std::collections::VecDeque<std::time::Duration>>,
+        },
+    }
+
+    impl WaitProbe {
+        pub(super) fn now(&self) -> Option<Instant> {
+            match self {
+                Self::BeforeWait(_) => None,
+                Self::ControlledDeadline { clock, .. } => Some(*clock.lock().unwrap()),
+            }
+        }
+
+        pub(super) fn step_wait(&self, left: std::time::Duration) -> bool {
+            match self {
+                Self::BeforeWait(waiting) => {
+                    let _ = waiting.send(());
+                    false
+                }
+                Self::ControlledDeadline {
+                    clock,
+                    observed,
+                    steps,
+                } => {
+                    let Some(step) = steps.lock().unwrap().pop_front() else {
+                        return false;
+                    };
+                    observed.lock().unwrap().push(left);
+                    *clock.lock().unwrap() += step;
+                    true
+                }
+            }
+        }
     }
 
     #[test]
@@ -375,29 +419,91 @@ mod tests {
             wait_open(&OPEN, &OPENED);
             READINGS.fetch_add(1, Ordering::SeqCst) + 1
         }
+        struct ReleaseFiller {
+            filler: Option<std::thread::JoinHandle<usize>>,
+        }
+        impl Drop for ReleaseFiller {
+            fn drop(&mut self) {
+                release(&OPEN, &OPENED);
+                if let Some(handle) = self.filler.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        #[derive(Debug)]
+        enum WaiterOutcome {
+            Panicked,
+            Returned(Option<usize>),
+        }
+        struct NotifyWaiterExit {
+            done: Option<std::sync::mpsc::Sender<WaiterOutcome>>,
+            waiting: std::sync::mpsc::Sender<()>,
+            outcome: WaiterOutcome,
+        }
+        impl Drop for NotifyWaiterExit {
+            fn drop(&mut self) {
+                if let Some(done) = self.done.take() {
+                    let report = std::mem::replace(&mut self.outcome, WaiterOutcome::Panicked);
+                    let _ = done.send(report);
+                }
+                let _ = self.waiting.send(());
+            }
+        }
 
         // An unbounded caller runs the reading in its own thread.
-        let filler = std::thread::spawn(|| *LATCH.get_by(None, read_once_opened).unwrap());
+        let mut filler_guard = ReleaseFiller {
+            filler: Some(std::thread::spawn(|| {
+                *LATCH.get_by(None, read_once_opened).unwrap()
+            })),
+        };
         while !STARTED.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        let (sender, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let value = LATCH.get_by(Some(Instant::now() + FAR_OFF), read_once_opened);
-            let _ = sender.send(value.copied());
+        let (waiting, entered) = std::sync::mpsc::channel();
+        assert!(
+            LATCH
+                .wait_probe
+                .set(WaitProbe::BeforeWait(waiting.clone()))
+                .is_ok()
+        );
+        let (waiter_done_tx, waiter_done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut guard = NotifyWaiterExit {
+                done: Some(waiter_done_tx),
+                waiting,
+                outcome: WaiterOutcome::Panicked,
+            };
+            let result = LATCH
+                .get_by(Some(Instant::now() + FAR_OFF), read_once_opened)
+                .copied();
+            guard.outcome = WaiterOutcome::Returned(result);
+            result
         });
         // Release the reading only once the bounded call is waiting, so the
-        // fill must wake it rather than find the value already latched.
-        while LATCH.waits.load(Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
+        // fill must wake it rather than find the value already latched. If the
+        // waiter returned or panicked before reaching the probe, release the
+        // filler before failing so no background thread stays parked.
+        entered.recv().unwrap();
+        if let Ok(early) = waiter_done_rx.try_recv() {
+            drop(filler_guard);
+            let _ = waiter.join();
+            match early {
+                WaiterOutcome::Panicked => {
+                    panic!("bounded waiter panicked before reaching WaitProbe");
+                }
+                WaiterOutcome::Returned(value) => {
+                    panic!("bounded waiter returned {value:?} before reaching WaitProbe");
+                }
+            }
         }
         release(&OPEN, &OPENED);
-        // The fill woke it: its deadline is far beyond this guard.
-        let value = answer
-            .recv_timeout(HANG_GUARD)
-            .expect("the fill did not wake the bounded call");
-        assert_eq!(value, Some(1));
-        assert_eq!(filler.join().unwrap(), 1);
+        let filler_result = filler_guard.filler.take().unwrap().join();
+        if filler_result.is_err() {
+            LATCH.changed.notify_all();
+        }
+        let waiter_result = waiter.join();
+        assert_eq!(filler_result.unwrap(), 1);
+        assert_eq!(waiter_result.unwrap(), Some(1));
         assert_eq!(READINGS.load(Ordering::SeqCst), 1);
     }
 
@@ -411,51 +517,88 @@ mod tests {
         static OPEN: Mutex<bool> = Mutex::new(false);
         static OPENED: Condvar = Condvar::new();
         static READINGS: AtomicUsize = AtomicUsize::new(0);
+        static CALLER_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
         static LATCH: Latch<usize> = Latch::new();
+        struct ReleaseOpen;
+        impl Drop for ReleaseOpen {
+            fn drop(&mut self) {
+                release(&OPEN, &OPENED);
+            }
+        }
         /// The first reading panics; a later one takes until the test lets
         /// it finish.
         fn panic_first() -> usize {
             let reading = READINGS.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(reading > 1, "the first reading fails");
+            assert_ne!(
+                Some(&std::thread::current().id()),
+                CALLER_THREAD.get(),
+                "bounded get_by must not retry the initializer inline on the calling thread"
+            );
             wait_open(&OPEN, &OPENED);
             reading
         }
 
+        CALLER_THREAD
+            .set(std::thread::current().id())
+            .expect("record calling thread");
+
         // The reading this call started panicked: it gives up at once rather
-        // than read in its own thread, which no deadline bounds. Its deadline
-        // is far beyond this guard, so that did not end the call.
-        let value = returned(|| LATCH.get_by(Some(Instant::now() + FAR_OFF), panic_first));
+        // than read in its own thread.
+        let value = LATCH.get_by(Some(Instant::now() + FAR_OFF), panic_first);
         assert_eq!(value, None);
         assert_eq!(READINGS.load(Ordering::SeqCst), 1);
 
-        // A later call starts a new reading and waits for it only until its
-        // own deadline: that reading stays blocked, so only the deadline can
-        // end the call.
-        let (value, took) = returned(|| {
-            let began = Instant::now();
-            let value = LATCH.get_by(Some(began + Duration::from_millis(300)), panic_first);
-            (value, began.elapsed())
-        });
+        // A later call starts a new reading and waits for it until its own
+        // deadline: drive the wait loop across two explicit clock steps so the
+        // test proves get_by stays in its wait until the deadline expires
+        // without sleeping on wall time. Always open the gate on unwind so the
+        // retry thread cannot stay parked if an assertion fails.
+        let _release_on_unwind = ReleaseOpen;
+        let deadline_start = Instant::now();
+        let deadline = deadline_start + Duration::from_millis(300);
+        assert!(
+            LATCH
+                .wait_probe
+                .set(WaitProbe::ControlledDeadline {
+                    clock: Mutex::new(deadline_start),
+                    observed: Mutex::new(Vec::new()),
+                    steps: Mutex::new(std::collections::VecDeque::from([
+                        Duration::from_millis(150),
+                        Duration::from_millis(150),
+                    ])),
+                })
+                .is_ok()
+        );
+        let value = LATCH.get_by(Some(deadline), panic_first);
         assert_eq!(value, None);
-        assert!(took >= Duration::from_millis(300), "{took:?}");
+        let observed = match LATCH.wait_probe.get().expect("controlled probe") {
+            WaitProbe::ControlledDeadline { observed, .. } => observed.lock().unwrap().clone(),
+            WaitProbe::BeforeWait(_) => unreachable!(),
+        };
+        assert_eq!(
+            observed,
+            vec![Duration::from_millis(300), Duration::from_millis(150)]
+        );
         // That call's reading runs in a thread it spawned, which need not have
-        // begun yet; wait until it has, as no deadline above depends on it.
-        let waiting = Instant::now();
+        // begun yet; wait until it has, failing fast if the reading stopped
+        // without incrementing READINGS (e.g. thread spawn failed).
         while READINGS.load(Ordering::SeqCst) < 2 {
             assert!(
-                waiting.elapsed() < HANG_GUARD,
-                "the new reading never began"
+                *LATCH.lock() == Reading::Running,
+                "retry reading stopped before running"
             );
             std::thread::yield_now();
         }
         assert_eq!(READINGS.load(Ordering::SeqCst), 2);
         // A deadline already passed gives up at once and starts no other.
-        assert_eq!(LATCH.get_by(Some(Instant::now()), panic_first), None);
+        assert_eq!(LATCH.get_by(Some(deadline), panic_first), None);
         assert_eq!(READINGS.load(Ordering::SeqCst), 2);
 
-        // Released, that reading latches for every caller.
+        // Released, that reading latches for every caller (steps are exhausted,
+        // so get_by enters the real Condvar wait until the retry thread fills).
         release(&OPEN, &OPENED);
-        let value = returned(|| LATCH.get_by(Some(Instant::now() + FAR_OFF), panic_first));
+        let value = LATCH.get_by(Some(deadline + FAR_OFF), panic_first);
         assert_eq!(value, Some(&2));
         assert_eq!(READINGS.load(Ordering::SeqCst), 2);
     }

@@ -2,10 +2,6 @@ use super::super::*;
 use rmcp::ServiceExt as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(HANG_GUARD, future).await.unwrap()
-}
-
 #[tokio::test]
 async fn actual_rmcp_old_cancelled_response_first_cannot_claim_replacement() {
     ambiguous_order(true).await;
@@ -22,14 +18,17 @@ async fn ambiguous_order(cancel_old: bool) {
         model::{CallToolRequestParams, CallToolResponse, ErrorData},
         service::RequestContext,
     };
+    type OneshotSlot<T> = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<T>>>>;
     #[derive(Clone)]
     struct Delayed {
         trace: Arc<PhaseTrace>,
-        arrivals: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        old_received: OneshotSlot<()>,
+        old_settled: OneshotSlot<(bool, bool)>,
+        new_received: OneshotSlot<()>,
+        new_settled: OneshotSlot<bool>,
         old: Arc<tokio::sync::Semaphore>,
         old_return: Arc<tokio::sync::Semaphore>,
         new: Arc<tokio::sync::Semaphore>,
-        cancel_old: bool,
     }
     impl ServerHandler for Delayed {
         async fn call_tool(
@@ -38,52 +37,71 @@ async fn ambiguous_order(cancel_old: bool) {
             context: RequestContext<RoleServer>,
         ) -> Result<CallToolResponse, ErrorData> {
             if request.name.as_ref() == "note" {
-                self.arrivals.send("old_received").unwrap();
-                bounded(self.old.acquire()).await.unwrap().forget();
-                assert_eq!(context.ct.is_cancelled(), self.cancel_old);
+                let settled = self.old_settled.lock().unwrap().take().unwrap();
+                self.old_received
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                self.old.acquire().await.unwrap().forget();
+                let cancelled = context.ct.is_cancelled();
                 let ticket = self
                     .trace
                     .handler_started(&context.id, &request.name, || context.ct.is_cancelled());
-                assert!(ticket.sequence.is_none());
+                let uncorrelated = ticket.sequence.is_none();
                 self.trace.handler_settled(
                     ticket,
                     &request.name,
                     Duration::ZERO,
                     &Phases::default(),
                 );
-                self.arrivals.send("old_settled").unwrap();
-                bounded(self.old_return.acquire()).await.unwrap().forget();
+                settled.send((cancelled, uncorrelated)).unwrap();
+                self.old_return.acquire().await.unwrap().forget();
             } else {
-                self.arrivals.send("new_received").unwrap();
-                bounded(self.new.acquire()).await.unwrap().forget();
+                let settled = self.new_settled.lock().unwrap().take().unwrap();
+                self.new_received
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                self.new.acquire().await.unwrap().forget();
                 let ticket = self
                     .trace
                     .handler_started(&context.id, &request.name, || context.ct.is_cancelled());
-                assert!(ticket.sequence.is_none());
+                let uncorrelated = ticket.sequence.is_none();
                 self.trace.handler_settled(
                     ticket,
                     &request.name,
                     Duration::ZERO,
                     &Phases::default(),
                 );
-                self.arrivals.send("new_settled").unwrap();
+                settled.send(uncorrelated).unwrap();
             }
             Err(ErrorData::invalid_request(request.name, None))
         }
     }
     let (trace, captured) = captured_trace();
     let trace = Arc::new(trace);
-    let (arrivals, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (old_received_tx, old_received_rx) = tokio::sync::oneshot::channel();
+    let (old_settled_tx, old_settled_rx) = tokio::sync::oneshot::channel();
+    let (new_received_tx, new_received_rx) = tokio::sync::oneshot::channel();
+    let (new_settled_tx, new_settled_rx) = tokio::sync::oneshot::channel();
     let old = Arc::new(tokio::sync::Semaphore::new(0));
     let old_return = Arc::new(tokio::sync::Semaphore::new(0));
     let new = Arc::new(tokio::sync::Semaphore::new(0));
     let server = Delayed {
         trace: Arc::clone(&trace),
-        arrivals,
+        old_received: Arc::new(std::sync::Mutex::new(Some(old_received_tx))),
+        old_settled: Arc::new(std::sync::Mutex::new(Some(old_settled_tx))),
+        new_received: Arc::new(std::sync::Mutex::new(Some(new_received_tx))),
+        new_settled: Arc::new(std::sync::Mutex::new(Some(new_settled_tx))),
         old: Arc::clone(&old),
         old_return: Arc::clone(&old_return),
         new: Arc::clone(&new),
-        cancel_old,
     };
     let (client, server_io) = tokio::io::duplex(1 << 16);
     let transport = rmcp::transport::IntoTransport::<
@@ -104,33 +122,38 @@ async fn ambiguous_order(cancel_old: bool) {
     let (reader, mut writer) = tokio::io::split(client);
     let mut reader = tokio::io::BufReader::new(reader).lines();
     write_line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})).await;
-    bounded(reader.next_line()).await.unwrap().unwrap();
+    reader.next_line().await.unwrap().unwrap();
     write_line(
         &mut writer,
         &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .await;
     write_line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"note","arguments":{}}})).await;
-    assert_eq!(bounded(received.recv()).await, Some("old_received"));
+    old_received_rx.await.unwrap();
     if cancel_old {
         write_line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})).await;
     }
     write_line(&mut writer, &serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"show","arguments":{}}})).await;
-    assert_eq!(bounded(received.recv()).await, Some("new_received"));
+    new_received_rx.await.unwrap();
     assert_eq!(trace.pending_len(), 0);
+    let mut old_settled_rx = Some(old_settled_rx);
+    let mut new_settled_rx = Some(new_settled_rx);
     if cancel_old {
         // A returns while B is still blocked. rmcp forwards A under their
         // shared ID and cancels B's token; diagnostics must not attribute it to B.
         old.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("old_settled"));
+        assert_eq!(
+            old_settled_rx.take().unwrap().await.unwrap(),
+            (cancel_old, true)
+        );
         old_return.add_permits(1);
     } else {
         // B starts first despite A having been received first.
         new.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("new_settled"));
+        assert!(new_settled_rx.take().unwrap().await.unwrap());
     }
     let reply: serde_json::Value =
-        serde_json::from_str(&bounded(reader.next_line()).await.unwrap().unwrap()).unwrap();
+        serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(reply["id"], 7);
     assert_eq!(
         reply["error"]["message"],
@@ -138,14 +161,17 @@ async fn ambiguous_order(cancel_old: bool) {
     );
     if cancel_old {
         new.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("new_settled"));
+        assert!(new_settled_rx.take().unwrap().await.unwrap());
     } else {
         old.add_permits(1);
-        assert_eq!(bounded(received.recv()).await, Some("old_settled"));
+        assert_eq!(
+            old_settled_rx.take().unwrap().await.unwrap(),
+            (cancel_old, true)
+        );
         old_return.add_permits(1);
     }
-    bounded(writer.shutdown()).await.unwrap();
-    bounded(serving).await.unwrap();
+    writer.shutdown().await.unwrap();
+    serving.await.unwrap();
     let rows = written(&trace, &captured);
     assert_eq!(
         rows.len(),

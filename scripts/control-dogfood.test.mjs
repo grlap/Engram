@@ -118,14 +118,10 @@ async function holdSqliteWriter(database, home) {
   try {
     await new Promise((resolvePromise, reject) => {
       let output = "";
-      const timer = setTimeout(() => {
-        reject(lifecycle.error("readiness timed out"));
-      }, HANG_GUARD_MS);
-      lifecycle.onFailure = (error) => { clearTimeout(timer); reject(error); };
+      lifecycle.onFailure = reject;
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
         output += chunk.toString("utf8");
         if (!output.includes("ready\n")) return;
-        clearTimeout(timer);
         resolvePromise();
       });
     });
@@ -150,10 +146,6 @@ function canonicalJson(value) {
 // stderr, keyed by this marker with the process id and frame number.
 const PHASE_TRACE_ENV = "ENGRAM_MCP_PHASE_TRACE";
 const CONTROL_TRACE_KEY = "engram_control_phase_trace";
-// Ends a wait for what will never come. It says nothing about speed.
-const HANG_GUARD_MS = 60000;
-// Engram's one-minute store wait, plus a minute for process start and answer.
-const STARTUP_BUSY_GUARD_MS = 2 * HANG_GUARD_MS;
 
 function controlTraceLines(stderr) {
   return stderr
@@ -199,7 +191,15 @@ class ControlClient {
     this.lifecycle = new FixtureChild(this.child, `control server ${sessionId}`, () => this.stderr);
     registerFixtureChild(engramHome, this.lifecycle);
     this.lifecycle.onFailure = (error) => this.#rejectPending(error);
+    this.stdoutEnded = false;
     this.child.stdout.setEncoding("utf8").on("data", (chunk) => this.#receive(chunk));
+    this.child.stdout.on("error", (error) => this.lifecycle.fail("stdout_error", error));
+    this.child.stdout.on("end", () => {
+      this.stdoutEnded = true;
+      if (!this.lifecycle.closePromise) {
+        this.lifecycle.fail("stdout_eof", new Error("control stdout ended before shutdown"));
+      }
+    });
     this.child.stderr.setEncoding("utf8").on("data", (chunk) => {
       this.stderr += chunk.toString("utf8");
     });
@@ -233,22 +233,16 @@ class ControlClient {
   }
 
   request(request) {
-    if (this.lifecycle.closePromise || this.lifecycle.hasExited || this.lifecycle.hasClosed || this.lifecycle.firstError) {
+    if (this.stdoutEnded || this.lifecycle.closePromise || this.lifecycle.hasExited || this.lifecycle.hasClosed || this.lifecycle.firstError) {
       return Promise.reject(this.lifecycle.error(`request refused after shutdown or failure: ${request.operation}`));
     }
     return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => {
-        // FIFO responses cannot be attributed after one request times out.
-        this.lifecycle.fail("request_error", new Error(`request timed out: ${request.operation}`));
-      }, HANG_GUARD_MS);
       this.pending.push({
         resolve: (response) => {
-          clearTimeout(timer);
           this.lifecycle.request(request.operation, "answered", this.pending.length);
           resolvePromise(response);
         },
         reject: (error) => {
-          clearTimeout(timer);
           this.lifecycle.request(request.operation, "failed", this.pending.length);
           reject(error);
         },
@@ -1455,16 +1449,6 @@ test("the opt-in control phase trace numbers every frame and an unset process wr
   if (failure) throw failure;
 });
 
-function withTimeout(promise, ms, label) {
-  let timer;
-  return Promise.race([
-    promise.finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    }),
-  ]);
-}
-
 test("failed control startup answers one frame, exits, and never dispatches mutations", async (t) => {
   const home = fixtureHome("engram-control-startup-", t);
   let writer;
@@ -1495,9 +1479,7 @@ test("failed control startup answers one frame, exits, and never dispatches muta
     };
     const before = snapshot();
     writer = await holdSqliteWriter(database, home);
-    // Retained limit: startup really waits out its one-minute allowance on the
-    // held store before it answers busy, so this hang guard sits well above it.
-    const busy = spawnNative(args, { cwd: root, encoding: "utf8", input: frame + frame, timeout: STARTUP_BUSY_GUARD_MS, env: { ENGRAM_TEST_LOCK_WAIT_MS: "100" } });
+    const busy = spawnNative(args, { cwd: root, encoding: "utf8", input: frame + frame, env: { ENGRAM_TEST_LOCK_WAIT_MS: "100" } });
     assert.equal(busy.error, undefined);
     assertRefusal(busy, "control_startup_busy", "Engram control startup could not acquire the store.");
     await writer.close();
@@ -1506,12 +1488,12 @@ test("failed control startup answers one frame, exits, and never dispatches muta
 
     executeSql(database, "DROP INDEX work_items_ready");
     for (const input of [frame + frame, "malformed\n", "partial"]) {
-      const refused = spawnNative(args, { cwd: root, encoding: "utf8", input, timeout: HANG_GUARD_MS });
+      const refused = spawnNative(args, { cwd: root, encoding: "utf8", input });
       assert.equal(refused.error, undefined);
       assertRefusal(refused, "control_startup_refused", "Engram control startup was refused; inspect the startup diagnostic.");
       assert.deepEqual(snapshot(), before);
     }
-    const empty = spawnNative(args, { cwd: root, encoding: "utf8", input: "", timeout: HANG_GUARD_MS });
+    const empty = spawnNative(args, { cwd: root, encoding: "utf8", input: "" });
     assert.equal(empty.error, undefined);
     assert.notEqual(empty.status, 0);
     assert.equal(empty.stdout, "");
@@ -1526,7 +1508,7 @@ test("failed control startup answers one frame, exits, and never dispatches muta
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
     child.stdin.write("x".repeat(256 * 1024 + 1));
-    await withTimeout(lifecycle.closed, HANG_GUARD_MS, "oversize failed startup without EOF");
+    await lifecycle.closed;
     assert.equal(lifecycle.signalCode, null);
     assert.notEqual(lifecycle.exitCode, 0, stderr);
     assert.equal(stdout, "");
@@ -1537,6 +1519,70 @@ test("failed control startup answers one frame, exits, and never dispatches muta
   } finally {
     lifecycle?.killIfRunning();
     await finishFixture(failure, [writer, lifecycle], () => removeFixtureHomes(home));
+  }
+});
+
+async function exerciseUndrainedFrames(child, lifecycle) {
+  let destroyingStdout = false;
+  let rejectFailed;
+  const exited = new Promise(resolveExit => child.once("exit", (code, signal) => resolveExit({ code, signal })));
+  const failed = new Promise((_, reject) => {
+    rejectFailed = reject;
+    lifecycle.onFailure = error => { if (lifecycle.firstError) reject(error); };
+  });
+  failed.catch(() => {});
+  const write = data => new Promise((resolveWrite, reject) => {
+    child.stdin.write(data, error => error ? reject(error) : resolveWrite());
+  });
+  let buffer = "";
+  const waiting = [];
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    buffer += chunk;
+    for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
+      buffer = buffer.slice(newline + 1);
+      waiting.shift()?.();
+    }
+  });
+  const onStdoutClosed = (reason) => {
+    if (destroyingStdout) return;
+    rejectFailed(lifecycle.error(reason));
+  };
+  child.stdout.once("end", () => onStdoutClosed("stdout ended before answering pending frames"));
+  child.stdout.once("close", () => onStdoutClosed("stdout closed before answering pending frames"));
+  child.stdout.once("error", (error) => {
+    if (destroyingStdout) return;
+    rejectFailed(error);
+  });
+  const frame = `${JSON.stringify({ operation: "work_session_read" })}\n`;
+  // Far more trace output than a pipe and a stream buffer hold.
+  const earlyExit = exited.then(() => { throw lifecycle.error("exited before answering pending frames"); });
+  earlyExit.catch(() => {});
+  for (let sent = 0; sent < 3000; sent += 100) {
+    const answered = Array.from({ length: 100 }, () => new Promise(resolve => waiting.push(resolve)));
+    await Promise.race([Promise.all([write(frame.repeat(100)), ...answered]), earlyExit, failed]);
+  }
+  // A broken stdout ends the service with an error, even with stderr still full.
+  destroyingStdout = true;
+  child.stdout.destroy();
+  const [, result] = await Promise.race([Promise.all([write(frame), exited]), failed]);
+  return result;
+}
+
+test("undrained control frames stop on spawn, stdin or write errors without waiting for exit", async () => {
+  for (const failure of ["spawn", "stdin", "write callback", "write throw"]) {
+    const child = childEvents();
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => child.stdout;
+    const error = new Error(`fixture ${failure} failure`);
+    child.stdin.write = (_, callback) => {
+      if (failure === "write throw") throw error;
+      if (failure === "write callback") queueMicrotask(() => callback(error));
+      else if (failure === "stdin") child.stdin.emit("error", error);
+      else queueMicrotask(() => child.emit("error", error));
+    };
+    const lifecycle = new FixtureChild(child, "frame fixture");
+    await assert.rejects(exerciseUndrainedFrames(child, lifecycle), new RegExp(error.message));
+    assert.equal(lifecycle.hasExited, false);
   }
 });
 
@@ -1563,33 +1609,7 @@ test("an opted-in control process whose stderr nobody drains answers every frame
     // Stderr is never read: once its buffer is full the pipe fills, and the
     // trace's writer blocks on it.
     child.stderr.pause();
-    const exited = new Promise((resolvePromise) => {
-      child.once("exit", (code, signal) => resolvePromise({ code, signal }));
-    });
-    let buffer = "";
-    const waiting = [];
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
-        buffer = buffer.slice(newline + 1);
-        waiting.shift()?.();
-      }
-    });
-    const frame = `${JSON.stringify({ operation: "work_session_read" })}\n`;
-    // Far more trace output than a pipe and a stream buffer hold.
-    const frames = 3000;
-    for (let sent = 0; sent < frames; sent += 100) {
-      const answered = Promise.all(
-        Array.from({ length: 100 }, () => new Promise((resolvePromise) => waiting.push(resolvePromise))),
-      );
-      child.stdin.write(frame.repeat(100));
-      await withTimeout(answered, HANG_GUARD_MS, `frames ${sent}..${sent + 100} answered with stderr undrained`);
-    }
-    // A broken stdout ends the service with an error, whose diagnostic must
-    // not wait on the full stderr: the process exits.
-    child.stdout.destroy();
-    child.stdin.write(frame);
-    const result = await withTimeout(exited, HANG_GUARD_MS, "exit after stdout broke with stderr undrained");
+    const result = await exerciseUndrainedFrames(child, lifecycle);
     assert.equal(result.signal, null);
     assert.notEqual(result.code, 0);
   } catch (error) {

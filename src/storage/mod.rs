@@ -93,10 +93,14 @@ pub(crate) use work::begin_immediate;
 pub(crate) use work::is_transient_busy_error;
 #[cfg(test)]
 pub(crate) use work::last_writer_admission_allowance;
+#[cfg(test)]
+pub(crate) use work::last_writer_admission_native_busy_timeout;
 pub(crate) use work::search_budget;
 #[cfg(test)]
 pub(crate) use work::take_work_catalog_fts_delete_statements;
 pub(crate) use work::validate_work_import_input;
+#[cfg(test)]
+pub(crate) use work::with_frozen_writer_admission_policy;
 #[cfg(test)]
 pub(crate) use work::with_writer_admission_test_policy;
 #[cfg(test)]
@@ -1850,55 +1854,19 @@ pub(crate) fn before_cold_lock(action: impl FnOnce() + 'static) {
     BEFORE_COLD_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
 }
 
-/// A point where several writable openers of a new store wait for each
-/// other just before each takes the store's open lock, so they all race for
-/// it at once. Waiting is bounded, so an opener that fails before arriving
-/// turns into a failed test rather than a hung one.
+/// Stage a race between cold openers. Each thread owns one arrival sender and
+/// waits for the parent to release it. A thread exiting before its hook runs
+/// drops its sender, so the parent can also finish collecting failed openers.
 #[cfg(test)]
-pub(crate) struct ColdOpenGate {
-    arrived: std::sync::Mutex<usize>,
-    all_arrived: std::sync::Condvar,
-    expected: usize,
-}
-
-#[cfg(test)]
-impl ColdOpenGate {
-    pub(crate) fn new(expected: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            arrived: std::sync::Mutex::new(0),
-            all_arrived: std::sync::Condvar::new(),
-            expected,
-        })
-    }
-
-    fn arrive(&self) {
-        let mut arrived = self.arrived.lock().expect("cold-open gate");
-        *arrived += 1;
-        self.all_arrived.notify_all();
-        let (arrived, waited) = self
-            .all_arrived
-            .wait_timeout_while(arrived, std::time::Duration::from_secs(60), |arrived| {
-                *arrived < self.expected
-            })
-            .expect("cold-open gate");
-        let reached = *arrived;
-        drop(arrived);
-        // An opener that never arrived means the race was not staged; the
-        // test must fail rather than pass without it.
-        assert!(
-            !waited.timed_out(),
-            "not every opener reached the cold-open gate: {reached} of {}",
-            self.expected
-        );
-    }
-}
-
-/// Makes this thread's next writable open wait at `gate` just before it
-/// takes the store's open lock, so tests can release several openers into
-/// that lock together.
-#[cfg(test)]
-pub(crate) fn hold_cold_open_at(gate: std::sync::Arc<ColdOpenGate>) {
-    BEFORE_OPEN_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(move || gate.arrive())));
+pub(crate) fn hold_cold_open_at(arrival: std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>) {
+    BEFORE_OPEN_LOCK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let (release, signal) = std::sync::mpsc::channel();
+            arrival.send(release).expect("cold-open coordinator");
+            drop(arrival);
+            signal.recv().expect("cold-open release");
+        }));
+    });
 }
 
 /// Runs this thread's held action, if any, where a writable open is about

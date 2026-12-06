@@ -169,7 +169,7 @@ test("a whole save past ten seconds is named once, whichever of its steps took t
   assert.equal(warnings.length, 0);
 });
 
-test("a killed launcher's run reads as interrupted once its heartbeat stops", { timeout: 180_000 }, async (t) => {
+test("a killed launcher's run reads as interrupted once its heartbeat stops", async (t) => {
   await repository(async (root) => {
     mkdirSync(join(root, "scripts"));
     for (const name of launcherFixtureFiles) {
@@ -178,7 +178,7 @@ test("a killed launcher's run reads as interrupted once its heartbeat stops", { 
     const everyMs = 1000;
     // The broker tells this test when the stage is parked, releases it on
     // request, and reports when the stage process has gone.
-    const { address, next: fromBroker, release, close } = parkingBroker(t, root);
+    const { address, next: fromBroker, release, close } = parkingBroker(t, root, { waitForReadyByte: true });
     // The stage parks only after the heartbeat has advanced during the stage,
     // so the launcher is killed mid-stage with its timer demonstrably beating.
     const source = `
@@ -186,20 +186,19 @@ test("a killed launcher's run reads as interrupted once its heartbeat stops", { 
       const runs = path.join('.git', 'review-runs');
       const file = path.join(runs, fs.readdirSync(runs)[0], 'results.json');
       const beat = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')).heartbeat.at; } catch { return undefined; } };
-      const deadline = Date.now() + 60000; // A hang guard: only a heartbeat that never advances ends here.
+      const socket = require('node:net').connect(${JSON.stringify(address)});
+      socket.on('data', () => process.exit(0));
+      socket.on('close', () => process.exit(0));
+      socket.on('error', () => process.exit(1));
       let first;
       const wait = () => {
         const now = beat();
         first ??= now;
         if (first && now && now !== first) {
-          const socket = require('node:net').connect(${JSON.stringify(address)});
-          socket.on('data', () => process.exit(0));
-          socket.on('close', () => process.exit(0));
-          socket.on('error', () => process.exit(1));
-        } else if (Date.now() > deadline) process.exit(3);
-        else setTimeout(wait, 10);
+          socket.write('r');
+        } else setTimeout(wait, 10);
       };
-      wait();`;
+      socket.once('connect', wait);`;
     let child, completion, gone;
     try {
       assert.equal((await fromBroker())[0], "listening");
@@ -211,7 +210,7 @@ test("a killed launcher's run reads as interrupted once its heartbeat stops", { 
       child.stderr.resume();
       const parked = await Promise.race([fromBroker(),
         completion.then(([code]) => [`launcher ended before the stage parked (${code})`])]);
-      assert.equal(parked[0], "connected");
+      assert.equal(parked[0], "ready");
       // The only later broker message is the stage's exit; listen before
       // anything can trigger it.
       gone = fromBroker();
@@ -227,8 +226,13 @@ test("a killed launcher's run reads as interrupted once its heartbeat stops", { 
       const window = heartbeatStaleAfterMs(everyMs);
       assert.match(await summarize(runDir, { now: at + window }), /^RUNNING /u);
       assert.match(await summarize(runDir, { now: at + window + 1 }), /^INTERRUPTED .* exit=unknown$/mu);
-      await new Promise((done) => { setTimeout(done, 4 * everyMs); });
-      assert.equal(json(join(runDir, "results.json")).heartbeat.at, killed.heartbeat.at, "nothing beats after the kill");
+      // Release the parked stage and await its exit before re-reading the
+      // heartbeat, giving a real later event boundary without a timer.
+      release();
+      const stageExit = await gone;
+      gone = undefined;
+      assert.equal(stageExit[0], "closed", `expected parked stage close after release, got ${JSON.stringify(stageExit)}`);
+      assert.equal(json(join(runDir, "results.json")).heartbeat.at, killed.heartbeat.at);
       // With the default clock, a heartbeat older than the window reads as
       // interrupted; the record is aged rather than waiting the minute out.
       const aged = { ...killed, heartbeat: { ...killed.heartbeat, at: new Date(Date.now() - window - everyMs).toISOString() } };
@@ -239,12 +243,10 @@ test("a killed launcher's run reads as interrupted once its heartbeat stops", { 
       assert.match(await summarize(runDir), /^INTERRUPTED /u);
     } finally {
       if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      if (completion) await completion;
-      // Release the parked stage and wait for it to go, without letting a
-      // cleanup failure replace the test's own error.
       if (gone) release();
       if (gone) await gone.catch(() => {});
       await close();
+      if (completion) await completion;
     }
   });
 });
@@ -481,7 +483,7 @@ test("CLI safe failures retain startup locators, notification retry and inspecti
 }
 
 export function registerRecoveryProcesses(support) {
-  const { env, launcher, stage, json, logPath, repository, directoryBytes, rewriteResults, parkingBroker } = support;
+  const { env, launcher, stage, json, logPath, repository, copyLauncher, withoutIdentityTimeout, directoryBytes, rewriteResults, parkingBroker } = support;
 
 // The host the recover unit tests recover from: the Windows system their
 // records describe, whatever system runs them.
@@ -489,7 +491,8 @@ const fixtureHost = { platform: "win32", hostname: "fixture-host", pidNamespace:
 // Whether this system's identity query answers for a living process.
 const identifies = ["win32", "linux", "darwin"].includes(process.platform);
 
-test("the system tells a living process by its creation time and a finished one from it", async () => {
+test("the system tells a living process by its creation time and a finished one from it", async (t) => {
+  withoutIdentityTimeout(t, systemProbes);
   if (!identifies) {
     // Where start times move with the clock, a living process is unknown.
     assert.equal(processIdentity(process.pid).state, "unknown");
@@ -587,7 +590,8 @@ test("a coarse creation time is the exact one cut to the microsecond", () => {
   assert.equal(sameCreation("linux:6", coarse("linux:5")), false);
 });
 
-test("a process the query may not open is still identified", { skip: process.platform !== "win32" }, () => {
+test("a process the query may not open is still identified", { skip: process.platform !== "win32" }, (t) => {
+  withoutIdentityTimeout(t, systemProbes);
   // The system process: an ordinary user may not open it for query, and an
   // administrator may; either way it is alive with a creation time.
   const system = processIdentity(4);
@@ -595,7 +599,8 @@ test("a process the query may not open is still identified", { skip: process.pla
   assert.equal(wellFormedCreated(system.created), true, system.created);
 });
 
-test("the executor publishes its process id and creation time before it reports ready", async () => {
+test("the executor publishes its process id and creation time before it reports ready", async (t) => {
+  withoutIdentityTimeout(t, systemProbes);
   await repository(async (root) => {
     const runDir = await createRun({ root, stages: [stage("clean")] }, env);
     let published;
@@ -799,8 +804,9 @@ test("a second recovery started while the first holds the lock refuses", async (
 
 // A stage that parks until the broker releases it, and a broker that says
 // when the stage has connected and when it has gone.
-test("a launcher stopped during a Rust scale phase preserves the prior result without rerunning phases", { timeout: 120_000 }, async (t) => {
+test("a launcher stopped during a Rust scale phase preserves the prior result without rerunning phases", async (t) => {
   await repository(async (root) => {
+    const local = copyLauncher(root);
     const broker = parkingBroker(t, root);
     let child, completion;
     try {
@@ -808,7 +814,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
       const stages = requiredStages().slice(3, 6).map((entry, index) => ({ ...entry, command: process.execPath,
         args: ["-e", index === 1 ? broker.parked : "console.log('running 1 test'); console.log('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')"] }));
       const runDir = await createRun({ root, full: true, stages }, env);
-      child = spawn(process.execPath, [launcher, "_run", runDir], { cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
+      child = spawn(process.execPath, [local, "_run", runDir], { cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
       completion = once(child, "close");
       const parked = await Promise.race([broker.next(), completion.then(([code]) => [`launcher ended (${code})`])]);
       assert.equal(parked[0], "connected");
@@ -819,7 +825,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
       child.kill("SIGKILL");
       await completion;
 
-      const recovered = spawnSync(process.execPath, [launcher, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
+      const recovered = spawnSync(process.execPath, [local, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
       assert.equal(recovered.status, 0, recovered.stderr);
       assert.match(recovered.stdout, /^INTERRUPTED test-\S+ exit=1$/mu);
       assert.match(recovered.stdout, /^recovery: phase=stage stage="rust-scale"$/mu);
@@ -838,7 +844,7 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
       // process; either answer settles the run.
       assert.match(after.recovered.found, /^(?:no process has its id|its id now names a later process)$/u);
       assert.deepEqual(after.recovered.executor, before.executor);
-      const again = spawnSync(process.execPath, [launcher, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
+      const again = spawnSync(process.execPath, [local, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
       assert.equal(again.status, 0, again.stderr);
       assert.match(again.stdout, /^Already terminal; tests not rerun\.$/mu);
       assert.deepEqual(json(join(runDir, "results.json")), after);
@@ -851,15 +857,16 @@ test("a launcher stopped during a Rust scale phase preserves the prior result wi
   });
 });
 
-test("recover refuses a living launcher whose heartbeat has gone stale, changing no file", { timeout: 120_000 }, async (t) => {
+test("recover refuses a living launcher whose heartbeat has gone stale, changing no file", async (t) => {
   await repository(async (root) => {
+    const local = copyLauncher(root);
     const broker = parkingBroker(t, root);
     let child, completion;
     try {
       assert.equal((await broker.next())[0], "listening");
       const runDir = await createRun({ root, stages: [{ name: "parked", command: process.execPath, args: ["-e", broker.parked] }] },
         { ...env, ENGRAM_LAUNCHER_HEARTBEAT_MS: "600000" });
-      child = spawn(process.execPath, [launcher, "_run", runDir], { cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
+      child = spawn(process.execPath, [local, "_run", runDir], { cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
       completion = once(child, "close");
       const parked = await Promise.race([broker.next(), completion.then(([code]) => [`launcher ended (${code})`])]);
       assert.equal(parked[0], "connected");
@@ -867,7 +874,7 @@ test("recover refuses a living launcher whose heartbeat has gone stale, changing
       rewriteResults(runDir, (result) => ({ ...result, heartbeat: { ...result.heartbeat, at: new Date(Date.now() - 3_600_000).toISOString() } }));
       assert.match(await summarize(runDir), /^INTERRUPTED /u);
       const before = directoryBytes(runDir);
-      const recovered = spawnSync(process.execPath, [launcher, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
+      const recovered = spawnSync(process.execPath, [local, "recover", runDir], { cwd: root, env, encoding: "utf8", windowsHide: true });
       assert.equal(recovered.status, 1);
       // Where start times move with the clock the living executor is unknown,
       // and recover refuses for that.

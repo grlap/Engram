@@ -95,7 +95,7 @@ impl CopyInterrupt {
     #[must_use]
     pub fn after(limit: Duration) -> Self {
         Self {
-            deadline: Instant::now().checked_add(limit),
+            deadline: crate::storage::operation_deadline::now().checked_add(limit),
             fired: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             probe: None,
@@ -122,7 +122,7 @@ impl CopyInterrupt {
         }
         if self
             .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| crate::storage::operation_deadline::now() >= deadline)
         {
             self.fired.store(true, Ordering::SeqCst);
             return true;

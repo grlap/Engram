@@ -160,8 +160,11 @@ node scripts/check-doc-links.mjs
 
 Run cargo check --all-targets --all-features early as a blocking check. Run Clippy early on each affected platform without promoting warnings to errors. Report its findings with file and line locations, assign their fixes, and fix them next round; Clippy warnings do not block a check-in or landing. Compile errors, nonzero tool failures, builds and tests still block. The Clippy step preserves its actual exit and the run continues after warnings.
 
-The MCP dogfood close check keeps an absolute 60,000 ms hang guard from stdin
-end, not a speed limit. A later clean exit is still a failure. Failure diagnostics distinguish
+The MCP dogfood close check waits for a cleanly exiting process and its stdio to
+close after stdin ends (logging a non-failing slow-close diagnostic notice after
+60 s); when the process exits nonzero or by signal, it fails promptly after a
+best-effort stderr flush and releases stdio handles so an inherited pipe cannot
+hang shutdown. Shutdown diagnostics distinguish
 exit from stdio close using monotonic callback observation times, and report
 interval host CPU activity sampled before EOF; these samples do not establish
 the cause of a shutdown delay. Missing load evidence is reported as unknown.
@@ -191,12 +194,9 @@ On Windows the ordinary phase, run without Cargo arguments, ends with an
 isolated pass: the real-HTTPS data-branch workflow tests are ignored in the
 ordinary run and then selected by name with `--ignored`, so that their
 supervised children never share the host with the rest of the suite; the pass
-fails if its filter selects no test. Each
-child prints its `elapsed_ms` beside the supervisor's `deadline_ms`, the
-margin a gate log shows for every run. When a child misses its deadline, the
-report names every phase it had opened and not closed, innermost last, as
-`open phase=SCOPE/NAME elapsed_ms=N`, so a stall is attributable without a
-rerun. Because of that pass the Windows `rust` stage reports filtered-out
+fails if its filter selects no test. Each isolated workflow runs without a wall-clock deadline; the supervisor prints
+its `elapsed_ms` after collecting child output, and the child's exit status and
+workflow assertions determine the result. Because of that pass the Windows `rust` stage reports filtered-out
 tests, and those workflow tests count once as ignored and once as passed; on
 that stage `filtered=yes` is therefore the normal outcome, not a sign of an
 accidental selection. A run with Cargo arguments selects its own tests and

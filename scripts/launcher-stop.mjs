@@ -241,7 +241,7 @@ export async function waitForPosixGroupExit(pgid, { probe = (pid) => process.kil
   }
 }
 
-export async function runPosixCommand(command, args, { cwd, env, log, runDir, control }) {
+export async function runPosixCommand(command, args, { cwd, env, log, runDir, control, groupExitTimeoutMs, helperCloseTimeoutMs }) {
   if (!["darwin", "linux"].includes(process.platform)) throw refused("POSIX process groups are unavailable on this platform");
   control.check();
   const receipt = join(runDir, `group-${randomUUID()}.json`);
@@ -271,12 +271,15 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
         // The shared minute for the helper's own cleanup, plus its one-second
         // TERM-to-KILL step.
         closing = owned ? () => false : warnWhileRunning("POSIX helper closure after stop");
-        deadline = setTimeout(() => {
-          closing();
-          child.unref();
-          if (child.connected) child.disconnect();
-          reject(Object.assign(new Error("POSIX helper closure is unconfirmed"), { cleanupUnconfirmed: true }));
-        }, operationMinimumMs + 1_000);
+        const closeTimeoutMs = helperCloseTimeoutMs ?? (operationMinimumMs + 1_000);
+        if (Number.isFinite(closeTimeoutMs)) {
+          deadline = setTimeout(() => {
+            closing();
+            child.unref();
+            if (child.connected) child.disconnect();
+            reject(Object.assign(new Error("POSIX helper closure is unconfirmed"), { cleanupUnconfirmed: true }));
+          }, closeTimeoutMs);
+        }
       });
       child.once("message", (message) => {
         starting();
@@ -298,7 +301,7 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
     });
     // Closure/reaping precedes every group probe. Signal zero only observes;
     // EPERM must eventually become ESRCH, never merely be treated as success.
-    await waitForPosixGroupExit(child.pid);
+    await waitForPosixGroupExit(child.pid, groupExitTimeoutMs === undefined ? undefined : { timeoutMs: groupExitTimeoutMs });
     const proof = read(receipt);
     if (proof.protocol !== posixStopProtocol || proof.pid !== child.pid || proof.cleanupStarted !== true
       || (proof.terminationError && proof.terminationError !== "EPERM")

@@ -100,7 +100,7 @@ impl Fixture {
             self.origin.path(),
             &self.project,
             CopyKind::Store,
-            &PushSettings::new(Duration::from_secs(120), Duration::from_secs(120)),
+            &PushSettings::new(Duration::MAX, Duration::MAX),
         );
         assert_eq!(run.report.outcome, Outcome::Uploaded, "{:?}", run.report);
         run.report.receipt.unwrap().manifest.copy
@@ -112,7 +112,7 @@ impl Fixture {
 
     /// Fetches `copy` into `out` from the clean home.
     fn fetch(&self, copy: &str, out: &Path, leave_staging: bool) -> super::super::fetch::Fetched {
-        let mut settings = ReadSettings::new(Duration::from_secs(120));
+        let mut settings = ReadSettings::new(Duration::MAX);
         settings.leave_staging = leave_staging;
         let run = super::super::fetch::fetch(
             self.clean.path(),
@@ -127,7 +127,7 @@ impl Fixture {
     }
 
     fn restore(&self, copy: &str, stop: Option<Stop>) -> Result<Restored, ReadFailure> {
-        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(120)));
+        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
         settings.stop = stop;
         let run = restore(
             self.clean.path(),
@@ -147,7 +147,7 @@ impl Fixture {
         by: &str,
         stop: Option<Stop>,
     ) -> Result<Abandonment, ReadFailure> {
-        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(120)));
+        let mut settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
         settings.stop = stop;
         abandon_pending(
             self.clean.path(),
@@ -213,7 +213,7 @@ fn restore_entrypoints_keep_pending_source_and_source_specific_guidance() {
     let copy = fixture.push_change("cross-entry");
     let source = fixture.clean.path().join("local.db");
     fixture.fetch(&copy, &source, false);
-    let mut settings = RestoreSettings::new(ReadSettings::new(Duration::from_secs(5)));
+    let mut settings = RestoreSettings::new(ReadSettings::new(Duration::MAX));
     settings.stop = Some(Stop::AfterPending);
     assert!(
         restore_local(

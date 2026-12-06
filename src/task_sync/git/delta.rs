@@ -1047,6 +1047,8 @@ impl ExportParentPaths {
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(&args, &error.into(), None))?;
+        #[cfg(test)]
+        let _unbounded = reader.query_scope();
         let output = super::query::batch_path_metadata(
             reader.repository,
             input.as_bytes(),
@@ -1287,7 +1289,7 @@ impl<'a> Reader<'a> {
         }
         Ok(Self {
             repository,
-            started: Instant::now(),
+            started: crate::storage::operation_deadline::now(),
             total_bound: BOUND,
         })
     }
@@ -1320,8 +1322,16 @@ impl<'a> Reader<'a> {
             return Some(self.total_bound);
         }
         self.total_bound
-            .checked_sub(self.started.elapsed())
+            .checked_sub(
+                crate::storage::operation_deadline::now().saturating_duration_since(self.started),
+            )
             .filter(|left| !left.is_zero())
+    }
+
+    #[cfg(test)]
+    fn query_scope(&self) -> Option<task_sync::exchange::test_support::DisableWallClockDeadlines> {
+        (self.total_bound == Duration::MAX)
+            .then(task_sync::exchange::test_support::DisableWallClockDeadlines::enter)
     }
 
     /// A path listing that can grow with the size of the folder, bounded
@@ -1331,6 +1341,8 @@ impl<'a> Reader<'a> {
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(args, &anyhow::Error::from(error), None))?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         super::query::run_listing_observed(
             self.repository,
             args,
@@ -1344,6 +1356,8 @@ impl<'a> Reader<'a> {
         let remaining = self
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         super::query::run_observed(self.repository, args, false, None, remaining.min(BOUND))
     }
 
@@ -1356,6 +1370,8 @@ impl<'a> Reader<'a> {
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(&args, &anyhow::Error::from(error), None))?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         let out =
             super::query::run_observed(self.repository, &args, true, None, remaining.min(BOUND))
                 .map_err(|error| query_error(&args, &error, None))?;
@@ -1374,6 +1390,8 @@ impl<'a> Reader<'a> {
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)
             .map_err(|error| query_error(&args, &anyhow::Error::from(error), None))?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         let out =
             super::query::run_observed(self.repository, &args, true, None, remaining.min(BOUND))
                 .map_err(|error| query_error(&args, &error, None))?;
@@ -1671,6 +1689,8 @@ impl<'a> Reader<'a> {
         let input = blob_input(wanted)?;
         let args = ["cat-file", "--batch-check"];
         let remaining = self.batch_time(&args)?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         let output = super::query::batch_blobs_observed(
             self.repository,
             &input,
@@ -1729,6 +1749,8 @@ impl<'a> Reader<'a> {
         let remaining = self.batch_time(&args)?;
         // The remaining byte budget and a header per object.
         let limit = u64::try_from(total_limit + wanted.len() * 128)?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         let output = match super::query::batch_blobs_observed(
             self.repository,
             &input,
@@ -1802,6 +1824,8 @@ impl<'a> Reader<'a> {
         let remaining = self
             .remaining_budget()
             .ok_or(super::QueryFailure::Deadline)?;
+        #[cfg(test)]
+        let _unbounded = self.query_scope();
         super::query::evidence_blob_observed(self.repository, oid, remaining.min(BOUND), limit)
     }
 }

@@ -79,35 +79,39 @@ fn the_busy_handler_refuses_without_a_scope() {
 
 #[test]
 fn the_busy_handler_waits_inside_a_scope_until_the_deadline() {
-    let scope = CopyWaitScope::enter(Instant::now().checked_add(Duration::from_secs(60)));
-    assert!(copy_busy(0), "a fresh wait inside the deadline goes on");
-    assert!(copy_busy(1));
-    drop(scope);
+    crate::storage::operation_deadline::with_test_clock(|start| {
+        let scope = CopyWaitScope::enter(Some(start + Duration::from_secs(10)));
+        assert!(copy_busy(0), "a fresh wait inside the deadline goes on");
+        assert!(copy_busy(1));
+        drop(scope);
 
-    let expired = CopyWaitScope::enter(Instant::now().checked_sub(Duration::from_nanos(1)));
-    assert!(!copy_busy(0), "a copy past its deadline waits for no lock");
-    assert!(!copy_busy(3));
-    drop(expired);
+        let expired = CopyWaitScope::enter(start.checked_sub(Duration::from_nanos(1)));
+        assert!(!copy_busy(0), "a copy past its deadline waits for no lock");
+        assert!(!copy_busy(3));
+        drop(expired);
+    });
 }
 
 #[test]
 fn the_first_call_for_a_lock_starts_a_new_wait() {
-    let _scope = CopyWaitScope::enter(None);
-    let long_ago = Instant::now()
-        .checked_sub(LOCK_WAIT + Duration::from_secs(1))
-        .expect("an instant past one lock wait ago");
-    replace(Some(CopyWait {
-        deadline: None,
-        episode_start: long_ago,
-    }));
-    assert!(
-        !copy_busy(3),
-        "a wait that began more than one lock wait ago has run out"
-    );
-    assert!(copy_busy(0), "a new lock starts a new wait");
-    let wait = current().expect("the scope");
-    assert!(wait.episode_start > long_ago);
-    assert!(copy_busy(1), "the new wait goes on");
+    crate::storage::operation_deadline::with_test_clock(|start| {
+        let _scope = CopyWaitScope::enter(None);
+        let long_ago = start
+            .checked_sub(LOCK_WAIT + Duration::from_secs(1))
+            .expect("an instant past one lock wait ago");
+        replace(Some(CopyWait {
+            deadline: None,
+            episode_start: long_ago,
+        }));
+        assert!(
+            !copy_busy(3),
+            "a wait that began more than one lock wait ago has run out"
+        );
+        assert!(copy_busy(0), "a new lock starts a new wait");
+        let wait = current().expect("the scope");
+        assert!(wait.episode_start > long_ago);
+        assert!(copy_busy(1), "the new wait goes on");
+    });
 }
 
 #[test]

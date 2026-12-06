@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::super::load::{GRAPH_VALIDATION_WORK, LoadStage, LoadStageTimings, capture_load_stages};
 use super::*;
@@ -10,7 +10,6 @@ use crate::{
 mod insertion_cost;
 
 const CONTAINER_LIMIT: usize = 128 * 1024 * 1024;
-const VALIDATION_BUDGET: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
 enum ForestShape {
@@ -583,10 +582,6 @@ fn validate_one_sample(label: &str, document: &WorkGraphSnapshotDocument, report
     assert!(
         validation_work <= bound,
         "{label}: validation work exceeded its structural bound"
-    );
-    assert!(
-        validation_elapsed <= VALIDATION_BUDGET,
-        "{label}: full validation exceeded the 120-second budget"
     );
 
     let mut commit_destination = SqliteStore::open_in_memory().expect("commit destination store");

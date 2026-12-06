@@ -38,21 +38,24 @@ struct Shared {
     append: Mutex<()>,
     #[cfg(test)]
     append_hooks: Mutex<Option<Arc<AppendHooks>>>,
+    #[cfg(test)]
+    on_flush_wait: Mutex<Option<mpsc::SyncSender<()>>>,
     publication: Mutex<()>,
     accepted: AtomicU64,
     processed: AtomicU64,
     flush_requested: AtomicU64,
     flush_target: AtomicU64,
     flushed: AtomicU64,
+    worker_exited: std::sync::atomic::AtomicBool,
     notification: (Mutex<()>, Condvar),
 }
 
 #[cfg(test)]
 #[derive(Debug)]
 struct AppendHooks {
-    held: mpsc::SyncSender<()>,
+    held: Mutex<Option<mpsc::SyncSender<()>>>,
     release: Mutex<mpsc::Receiver<()>>,
-    contended: mpsc::SyncSender<()>,
+    contended: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -70,7 +73,13 @@ impl Shared {
             Err(TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 if let Some(hooks) = self.append_hooks() {
-                    hooks.contended.send(()).unwrap();
+                    let _guard = self
+                        .notification
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    hooks.contended.store(true, Ordering::Release);
+                    self.notification.1.notify_all();
                 }
                 self.append
                     .lock()
@@ -136,10 +145,42 @@ impl Writer {
         let started = std::thread::Builder::new()
             .name("engram-diagnostics".into())
             .spawn(move || {
+                struct WorkerExitGuard<'a> {
+                    shared: &'a Shared,
+                    receiver: Option<mpsc::Receiver<Option<Event>>>,
+                }
+                impl Drop for WorkerExitGuard<'_> {
+                    fn drop(&mut self) {
+                        // Publish receiver disconnection and worker_exited
+                        // atomically under the same notification lock flush()
+                        // holds around try_send(None).
+                        let _guard = self
+                            .shared
+                            .notification
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(self.receiver.take());
+                        self.shared.worker_exited.store(true, Ordering::Release);
+                        self.shared.notification.1.notify_all();
+                    }
+                }
+                let exit_guard = WorkerExitGuard {
+                    shared: &worker_shared,
+                    receiver: Some(receiver),
+                };
                 // The first identity lookup may read the executable. Keep it
                 // off the startup caller just like all diagnostic disk work.
                 producer.build_fingerprint = identity();
-                run(&receiver, &worker_shared, &ring, &producer);
+                run(
+                    exit_guard
+                        .receiver
+                        .as_ref()
+                        .expect("receiver lives for worker run"),
+                    &worker_shared,
+                    &ring,
+                    &producer,
+                );
             });
         Self::from_spawn(sender, shared, started.is_ok())
     }
@@ -193,17 +234,17 @@ impl Writer {
     }
 
     pub(super) fn append_control_exit(&self, home: &Path, line: &[u8]) -> io::Result<()> {
-        self.append_control_exit_by(home, line, Instant::now() + super::EXIT_FLUSH)
+        self.append_control_exit_by(home, line, Some(Instant::now() + super::EXIT_FLUSH))
     }
 
     fn append_control_exit_by(
         &self,
         home: &Path,
         line: &[u8],
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> io::Result<()> {
         let _append = loop {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 return Err(append_deadline());
             }
             match self.shared.append.try_lock() {
@@ -214,19 +255,21 @@ impl Writer {
         };
         let ring = Ring::new(home);
         loop {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 return Err(append_deadline());
             }
             let result = ring.append_durable(line, || {
                 #[cfg(test)]
                 if let Some(hooks) = self.shared.append_hooks() {
-                    hooks.held.send(()).unwrap();
-                    hooks
-                        .release
+                    if let Some(held) = hooks
+                        .held
                         .lock()
-                        .unwrap()
-                        .recv_timeout(super::tests::RECORD_DRAIN)
-                        .unwrap();
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        held.send(()).unwrap();
+                    }
+                    hooks.release.lock().unwrap().recv().unwrap();
                 }
             });
             match result {
@@ -246,7 +289,20 @@ impl Writer {
         increment(&self.shared.counters.quarantine_overflow);
     }
 
+    /// Waits for all records accepted before this call to flush within
+    /// `allowance`, stopping early if the worker has exited.
     pub(super) fn flush(&self, allowance: Duration) -> bool {
+        self.flush_with_limit(Some(allowance))
+    }
+
+    /// Test-only unbounded drain without a wall-clock verdict, stopping early
+    /// if the worker exits.
+    #[cfg(test)]
+    pub(super) fn flush_unbounded(&self) -> bool {
+        self.flush_with_limit(None)
+    }
+
+    fn flush_with_limit(&self, allowance: Option<Duration>) -> bool {
         let Some(sender) = &self.sender else {
             return false;
         };
@@ -282,9 +338,29 @@ impl Writer {
         generation: u64,
         mut guard: std::sync::MutexGuard<'_, ()>,
         started: Instant,
-        allowance: Duration,
+        allowance: Option<Duration>,
     ) -> bool {
         while self.shared.flushed.load(Ordering::Acquire) < generation {
+            if self.shared.worker_exited.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self
+                .shared
+                .on_flush_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = hook.send(());
+            }
+            let Some(allowance) = allowance else {
+                let Ok(next) = self.shared.notification.1.wait(guard) else {
+                    return false;
+                };
+                guard = next;
+                continue;
+            };
             let remaining = allowance.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 increment(&self.shared.counters.timeout);
@@ -308,12 +384,18 @@ fn append_deadline() -> io::Error {
     )
 }
 
-fn wait_for_append(deadline: Instant) -> io::Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(append_deadline());
-    }
-    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+fn wait_for_append(deadline: Option<Instant>) -> io::Result<()> {
+    let sleep = match deadline {
+        Some(limit) => {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(append_deadline());
+            }
+            remaining.min(Duration::from_millis(5))
+        }
+        None => Duration::from_millis(5),
+    };
+    std::thread::sleep(sleep);
     Ok(())
 }
 

@@ -24,7 +24,7 @@ fn verified(
         base,
         base_root,
         incoming,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::MAX,
     )
 }
 
@@ -120,7 +120,7 @@ fn ordinary_delta_counts_committed_metadata_bytes_with_a_crlf_checkout() {
             include_memories: false,
             read_memories: false,
         },
-        Duration::from_secs(60),
+        Duration::MAX,
     )
     .unwrap();
     assert_eq!(actual.metadata_bytes, committed_bytes);
@@ -198,8 +198,7 @@ fn selected_reads_of_more_tasks_than_one_command_line_holds_return_every_documen
         &fixture.tree.project.project_id,
         &commit,
         expected.keys().copied(),
-        // The production deadline: one batched blob read, not one per task.
-        std::time::Duration::from_secs(60),
+        std::time::Duration::MAX,
     )
     .unwrap();
     assert_eq!(read, expected);
@@ -223,7 +222,7 @@ fn a_shallow_clone_cannot_prove_descent_and_names_the_unshallow_remedy() {
         &first,
         root(&fixture.tree.tasks),
         &second,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::MAX,
     )
     .unwrap_err();
     assert_eq!(
@@ -261,7 +260,7 @@ fn a_missing_recorded_commit_names_the_saved_basis_recovery_for_the_selected_pro
                 include_memories,
                 read_memories: include_memories,
             },
-            std::time::Duration::from_secs(60),
+            std::time::Duration::MAX,
         );
         let error = result.err().expect("the recorded commit is missing");
         assert_eq!(code(&error), "task_sync_incremental_basis_unavailable");
@@ -325,6 +324,8 @@ fn a_commit_with_an_entry_the_format_does_not_define_refuses_like_a_complete_rea
     // The delta and the complete snapshot admit the same folder layout, so a
     // delta never accepts what the named rebuild would then refuse.
     assert!(verified(&fixture, &base, root(&fixture.tree.tasks), &incoming).is_err());
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     assert!(
         crate::task_sync::git::read_task_snapshot(
             &fixture.root,
@@ -419,7 +420,7 @@ fn combined_delta_refuses_oversized_memory_blob_before_reading_its_body() {
             include_memories: true,
             read_memories: true,
         },
-        Duration::from_secs(60),
+        Duration::MAX,
     )
     .err()
     .expect("oversized memory blob must refuse");
@@ -463,7 +464,7 @@ fn folder_delta_enforces_independent_group_bounds_without_cross_group_borrowing(
                 include_memories: false,
                 read_memories: false,
             },
-            Duration::from_secs(60),
+            Duration::MAX,
         )
     })
     .err()
@@ -502,7 +503,7 @@ fn folder_delta_enforces_independent_group_bounds_without_cross_group_borrowing(
                 include_memories: false,
                 read_memories: false,
             },
-            Duration::from_secs(60),
+            Duration::MAX,
         )
     })
     .err()

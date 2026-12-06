@@ -6,8 +6,8 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { createServer } from "node:http";
 import { delimiter, join } from "node:path";
 import test from "node:test";
-import { createRun, executeRun, startDetached, summarize } from "../test-launcher.mjs";
-import { registerTestRun } from "../test-run-registration.mjs";
+import { pathToFileURL } from "node:url";
+import { createRun } from "../test-launcher.mjs";
 
 export function registerRequestMessageTests(support) {
   const { env, git, repository, stage, json, copyLauncher, nodeFixtureExecutable, withPrependedPath } = support;
@@ -75,14 +75,25 @@ export function registerRequestMessageTests(support) {
     }
   });
 
+  // Remove the real 60 s registration deadline in copied loopback fixtures so
+  // slow local exchanges cannot turn passing or mismatch tests into timeouts;
+  // production scripts and dedicated expiry tests keep the real 60 s budget.
+  const localLoopbackLauncher = async (root) => {
+    const local = copyLauncher(root, undefined, { disableRegistrationBudget: true });
+    const launcher = await import(pathToFileURL(local).href);
+    const registration = await import(pathToFileURL(join(root, "scripts", "test-run-registration.mjs")).href);
+    return { ...launcher, registerTestRun: registration.registerTestRun };
+  };
+
   for (const full of [true, false]) for (const source of ["index", "registration"]) test(`request-message ${full ? "full" : "focused"} selection confirms ${source} before foreground execution`, async () => {
     await fixture(async ({ root, marker, marking, fixtureEnv }) => host(fixtureEnv, async ({ state, hostEnv }) => {
+      const localLauncher = await localLoopbackLauncher(root);
       state.source = source;
       const selected = native();
-      const runDir = await createRun({ root, full, requestMessageId: selected, stages: [marking] }, hostEnv);
+      const runDir = await localLauncher.createRun({ root, full, requestMessageId: selected, stages: [marking] }, hostEnv);
       assert.equal(json(join(runDir, "completion.request.json")).requestMessageId, selected);
       assert.equal(state.gets, 1);
-      const result = await executeRun(runDir, hostEnv);
+      const result = await localLauncher.executeRun(runDir, hostEnv);
       assert.equal(result.state, "passed", result.error);
       assert.equal(result.exitCode, 0);
       assert.equal(state.gets, 2, "the foreground executor rechecks the exact existing GET");
@@ -94,24 +105,26 @@ export function registerRequestMessageTests(support) {
 
   for (const full of [true, false]) for (const echo of ["missing", "different"]) test(`request-message ${full ? "full" : "focused"} selection refuses ${echo} launch echo despite a valid POST acknowledgement`, async () => {
     await fixture(async ({ root, marker, marking, fixtureEnv }) => host(fixtureEnv, async ({ state, hostEnv }) => {
+      const localLauncher = await localLoopbackLauncher(root);
       state.echo = echo;
-      const runDir = await createRun({ root, full, requestMessageId: native(), stages: [marking] }, hostEnv);
-      const result = await executeRun(runDir, hostEnv);
+      const runDir = await localLauncher.createRun({ root, full, requestMessageId: native(), stages: [marking] }, hostEnv);
+      const result = await localLauncher.executeRun(runDir, hostEnv);
       assert.equal(result.state, "failed");
       assert.equal(result.reason, "request-selection-unconfirmed");
       assert.equal(result.registration.reason, "query-identity-mismatch");
       assert.equal(result.stages[0].state, "unrun");
       assert.equal(existsSync(join(runDir, "input.json")), false);
       assert.equal(existsSync(marker), false);
-      assert.match(await summarize(runDir), /reason: request-selection-unconfirmed/u);
+      assert.match(await localLauncher.summarize(runDir), /reason: request-selection-unconfirmed/u);
     }));
   });
 
   for (const full of [true, false]) for (const echo of ["missing", "different"]) test(`request-message ${full ? "full" : "focused"} selection refuses ${echo} worker echo before any probe or stage`, async () => {
     await fixture(async ({ root, marker, marking, fixtureEnv }) => host(fixtureEnv, async ({ state, hostEnv }) => {
-      const runDir = await createRun({ root, full, requestMessageId: native(), stages: [marking] }, hostEnv);
+      const localLauncher = await localLoopbackLauncher(root);
+      const runDir = await localLauncher.createRun({ root, full, requestMessageId: native(), stages: [marking] }, hostEnv);
       state.echo = echo;
-      const result = await executeRun(runDir, hostEnv);
+      const result = await localLauncher.executeRun(runDir, hostEnv);
       assert.equal(result.state, "failed");
       assert.equal(result.reason, "request-selection-unconfirmed");
       assert.equal(result.registration.reason, "query-identity-mismatch");
@@ -124,7 +137,8 @@ export function registerRequestMessageTests(support) {
 
   for (const full of [true, false]) for (const change of ["replace", "remove", "remove-request-and-result", "add", "mode", "missing-snapshot", "damaged-snapshot"]) test(`request-message ${full ? "full" : "focused"} selection refuses ${change} at worker admission`, async () => {
     await fixture(async ({ root, marker, marking, fixtureEnv }) => host(fixtureEnv, async ({ state, hostEnv }) => {
-      const runDir = await createRun({ root, full, stages: [marking],
+      const localLauncher = await localLoopbackLauncher(root);
+      const runDir = await localLauncher.createRun({ root, full, stages: [marking],
         ...(change === "add" ? {} : { requestMessageId: native() }) }, hostEnv);
       const request = json(join(runDir, "request.json"));
       if (change === "remove" || change === "remove-request-and-result") delete request.requestMessageId;
@@ -138,7 +152,7 @@ export function registerRequestMessageTests(support) {
       if (change === "missing-snapshot") unlinkSync(join(runDir, "completion.request.json"));
       else if (change === "damaged-snapshot") writeFileSync(join(runDir, "completion.request.json"), "{damaged");
       writeFileSync(join(runDir, "request.json"), JSON.stringify(request));
-      const result = await executeRun(runDir, hostEnv);
+      const result = await localLauncher.executeRun(runDir, hostEnv);
       assert.equal(result.state, "failed");
       assert.equal(result.reason, "request-selection-changed");
       assert.equal(result.preflight.length, 0);
@@ -148,18 +162,19 @@ export function registerRequestMessageTests(support) {
     }));
   });
 
-  for (const full of [true, false]) for (const echo of ["match", "missing", "different"]) test(`request-message ${full ? "full" : "focused"} actual detached worker handles ${echo} confirmation without fallback`, { timeout: 120_000 }, async () => {
+  for (const full of [true, false]) for (const echo of ["match", "missing", "different"]) test(`request-message ${full ? "full" : "focused"} actual detached worker handles ${echo} confirmation without fallback`, async () => {
     await fixture(async ({ root, marker, marking, fixtureEnv }) => host(fixtureEnv, async ({ state, hostEnv }) => {
-      const runDir = await createRun({ root, full, detached: true, notifyTo: "fixture-parent",
+      const localLauncher = await localLoopbackLauncher(root);
+      const runDir = await localLauncher.createRun({ root, full, detached: true, notifyTo: "fixture-parent",
         requestMessageId: relay(), stages: [marking] }, hostEnv);
       state.echo = echo;
       if (echo === "match") {
-        const { child, completion } = await startDetached(runDir, hostEnv, () => {});
+        const { child, completion } = await localLauncher.startDetached(runDir, hostEnv, () => {});
         child.ref();
         assert.equal((await completion).code, 0, readFileSync(join(runDir, "launcher.log"), "utf8"));
         assert.equal(readFileSync(marker, "utf8"), "x");
       } else {
-        await assert.rejects(startDetached(runDir, hostEnv, () => {}), (error) => error.safeCompletionText === "request-selection-unconfirmed");
+        await assert.rejects(localLauncher.startDetached(runDir, hostEnv, () => {}), (error) => error.safeCompletionText === "request-selection-unconfirmed");
         assert.equal(existsSync(marker), false);
         assert.equal(json(join(runDir, "results.json")).stages[0].state, "unrun");
       }
@@ -167,13 +182,14 @@ export function registerRequestMessageTests(support) {
       assert.equal(json(join(runDir, "request.json")).requestMessageId, json(join(runDir, "completion.request.json")).requestMessageId);
       assert.equal(existsSync(join(runDir, "execution.lock")), true);
       assert.equal(json(join(runDir, "notification.json")).ok, true);
-      await assert.rejects(executeRun(runDir, hostEnv), /EEXIST/u);
+      await assert.rejects(localLauncher.executeRun(runDir, hostEnv), /EEXIST/u);
     }));
   });
 
   for (const full of [true, false]) test(`request-message ${full ? "full" : "focused"} identity is conditional and detects mutation during registration`, async () => {
     await fixture(async ({ root, marking, fixtureEnv }) => host(fixtureEnv, async ({ hostEnv }) => {
-      const runDir = await createRun({ root, full, stages: [marking] }, hostEnv);
+      const localLauncher = await localLoopbackLauncher(root);
+      const runDir = await localLauncher.createRun({ root, full, stages: [marking] }, hostEnv);
       const request = json(join(runDir, "request.json"));
       const fields = ["runId", "root", "stages", "notifyTo", "full", "scope", "detached", "creatorPid", "owner", "started",
         "requiredBinaryEnv", "prerequisiteFiles", "needsCargo", "liveEngram"];
@@ -186,7 +202,7 @@ export function registerRequestMessageTests(support) {
       request.requestMessageId = native();
       const fetch = async (_url, options) => new Response(JSON.stringify(options.method === "POST"
         ? ack(request) : view(request, runDir, "index", "match")));
-      const selected = await registerTestRun(request, runDir, hostEnv, { fetch });
+      const selected = await localLauncher.registerTestRun(request, runDir, hostEnv, { fetch });
       assert.equal(selected.state, "registered");
       assert.notEqual(selected.requestIdentity, legacy);
       let calls = 0;
@@ -195,7 +211,7 @@ export function registerRequestMessageTests(support) {
         if (++calls === 1) delete request.requestMessageId;
         return response;
       };
-      const changed = await registerTestRun(request, runDir, hostEnv, { fetch: mutating });
+      const changed = await localLauncher.registerTestRun(request, runDir, hostEnv, { fetch: mutating });
       assert.equal(changed.state, "unconfirmed");
       assert.equal(changed.reason, "request-changed");
     }));

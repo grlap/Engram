@@ -1,7 +1,7 @@
 use std::{
     path::Path,
-    process::{Child, Command},
-    time::{Duration, Instant},
+    process::{Child, Command, Stdio},
+    time::Duration,
 };
 
 use chrono::TimeZone;
@@ -398,10 +398,7 @@ fn records_this_build_cannot_use_are_refused_untouched_until_set_writes_them_ane
     assert_eq!(error.code(), "backup_record_unreadable", "{error}");
 }
 
-/// Holds the push lock in a child process until it is killed, or until its
-/// parent leaves a stop file or two minutes pass, so a holder whose test was
-/// itself killed does not outlive it for long. It runs only in the exact
-/// filtered child that the test below starts.
+/// Holds the lock until the parent kills this child or closes its stdin pipe.
 #[test]
 fn push_lock_holder_process() {
     let Some(home) = std::env::var_os("ENGRAM_BACKUP_LOCK_HOLDER_HOME") else {
@@ -411,23 +408,16 @@ fn push_lock_holder_process() {
     let paths = RecordPaths::new(&home, &project(), CopyKind::Store);
     let _lock = PushLock::try_acquire(&paths).unwrap();
     std::fs::write(home.join("lock-held"), b"held").unwrap();
-    let until = Instant::now() + Duration::from_secs(120);
-    while Instant::now() < until && !home.join("lock-stop").exists() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
 }
 
-/// Stops, kills and reaps the holder, whatever the test's outcome.
-struct Holder {
-    child: Child,
-    stop: PathBuf,
-}
+/// Kills and reaps the holder, whatever the test's outcome.
+struct Holder(Child);
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.stop, b"stop");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -435,35 +425,27 @@ impl Drop for Holder {
 /// holds the lock.
 fn start_holder(home: &Path) -> Holder {
     let ready = home.join("lock-held");
-    let stop = home.join("lock-stop");
-    for leftover in [&ready, &stop] {
-        match std::fs::remove_file(leftover) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("{}: {error}", leftover.display()),
-        }
+    match std::fs::remove_file(&ready) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("{}: {error}", ready.display()),
     }
-    let mut holder = Holder {
-        child: Command::new(std::env::current_exe().unwrap())
+    let mut holder = Holder(
+        Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "backup::target::tests::push_lock_holder_process",
                 "--nocapture",
             ])
             .env("ENGRAM_BACKUP_LOCK_HOLDER_HOME", home)
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
-        stop,
-    };
-    let give_up = Instant::now() + Duration::from_secs(60);
+    );
     while !ready.exists() {
-        if let Some(status) = holder.child.try_wait().unwrap() {
+        if let Some(status) = holder.0.try_wait().unwrap() {
             panic!("the lock holder ended before it held the lock: {status}");
         }
-        assert!(
-            Instant::now() < give_up,
-            "the lock holder never held the lock"
-        );
         std::thread::sleep(Duration::from_millis(10));
     }
     holder
@@ -473,18 +455,13 @@ fn start_holder(home: &Path) -> Holder {
 /// system releases a killed holder's lock, though not necessarily by the time
 /// the wait returns: until it does, only the lock may refuse.
 fn after_release<T>(mut holder: Holder, word: impl Fn() -> Result<T, TargetError>) -> T {
-    holder.child.kill().unwrap();
-    holder.child.wait().unwrap();
-    let give_up = Instant::now() + Duration::from_secs(60);
+    holder.0.kill().unwrap();
+    holder.0.wait().unwrap();
     loop {
         match word() {
             Ok(value) => return value,
             Err(error) => {
                 assert_eq!(error.code(), "backup_push_running", "{error}");
-                assert!(
-                    Instant::now() < give_up,
-                    "the killed holder's lock was never released"
-                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

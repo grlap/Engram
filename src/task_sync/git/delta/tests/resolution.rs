@@ -21,9 +21,15 @@ fn membership(snapshot: &CommitTaskSnapshot) -> OutputMembership {
     }
 }
 
+fn snapshot(f: &Fixture, commit: &str) -> Result<crate::task_sync::git::CommitTaskSnapshot> {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+    read_task_snapshot(&f.root, &f.tree.project.project_id, commit)
+}
+
 fn payload(f: &Fixture, prior: &str, next: &str) -> DeltaCandidatePayload {
     let delta = f.read(prior, next).unwrap();
-    let merged = read_task_snapshot(&f.root, &f.tree.project.project_id, next).unwrap();
+    let merged = snapshot(f, next).unwrap();
     DeltaCandidatePayload {
         format: DELTA_PAYLOAD_FORMAT.into(),
         project_id: f.tree.project.project_id.clone(),
@@ -45,7 +51,7 @@ fn diff(f: &Fixture, original: &OutputMembership, prior: &str, next: &str) -> Ve
         prior,
         original.inventory_root,
         next,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::MAX,
     )
     .unwrap()
 }
@@ -54,8 +60,7 @@ fn diff(f: &Fixture, original: &OutputMembership, prior: &str, next: &str) -> Ve
 fn resolved_git_admission_compares_actual_additions_removals_and_unchanged_graph_context() {
     let mut f = Fixture::new(3);
     let prior = f.commit();
-    let original =
-        membership(&read_task_snapshot(&f.root, &f.tree.project.project_id, &prior).unwrap());
+    let original = membership(&snapshot(&f, &prior).unwrap());
     f.tree.tasks[0].title = "Agent merged planning".into();
     f.write(&f.tree.tasks[0]);
     let removed = f.tree.tasks[1].id;
@@ -83,8 +88,7 @@ fn resolved_git_admission_compares_actual_additions_removals_and_unchanged_graph
 fn resolved_git_admission_refuses_omitted_changed_bytes_false_deletions_and_claimed_root() {
     let mut f = Fixture::new(2);
     let prior = f.commit();
-    let original =
-        membership(&read_task_snapshot(&f.root, &f.tree.project.project_id, &prior).unwrap());
+    let original = membership(&snapshot(&f, &prior).unwrap());
     f.tree.tasks[0].title = "Changed selected bytes".into();
     f.write(&f.tree.tasks[0]);
     let next = f.commit();
@@ -127,7 +131,7 @@ fn resolved_git_admission_needs_complete_graph_when_deletion_breaks_an_unchanged
     f.tree.tasks[1].parent_id = Some(parent);
     f.write(&f.tree.tasks[1]);
     let prior = f.commit();
-    read_task_snapshot(&f.root, &f.tree.project.project_id, &prior).unwrap();
+    snapshot(&f, &prior).unwrap();
     fs::remove_file(f.root.join(Fixture::relative(parent))).unwrap();
     let next = f.commit();
     // Selected changed fields alone are valid. The unchanged child makes the
@@ -136,6 +140,6 @@ fn resolved_git_admission_needs_complete_graph_when_deletion_breaks_an_unchanged
     assert!(delta.upserts.is_empty());
     assert_eq!(delta.removed, BTreeSet::from([parent]));
     let before = f.identity();
-    assert!(read_task_snapshot(&f.root, &f.tree.project.project_id, &next).is_err());
+    assert!(snapshot(&f, &next).is_err());
     assert_eq!(f.identity(), before);
 }

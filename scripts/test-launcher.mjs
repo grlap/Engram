@@ -890,14 +890,15 @@ const identityScratchKey = `identity-${randomUUID()}`;
 
 // The system calls processIdentity makes; tests replace them.
 export const systemProbes = {
-  powershell(script, env = process.env, { root = repository, key = identityScratchKey } = {}) {
+  powershell(script, env = process.env, { root = repository, key = identityScratchKey, timeout } = {}) {
     const executable = systemPowerShell(env);
     if (!executable) return { error: new Error("SystemRoot names no Windows directory") };
     let childEnv;
     try { childEnv = powerShellEnvironment(root, key, env); }
     catch (error) { return { error }; }
+    const effectiveTimeout = timeout === null ? undefined : (timeout ?? identityQueryMs);
     return spawnSync(executable, ["-NoProfile", "-NonInteractive", "-Command", script],
-      { encoding: "utf8", windowsHide: true, timeout: identityQueryMs, env: childEnv });
+      { encoding: "utf8", windowsHide: true, ...(effectiveTimeout !== undefined ? { timeout: effectiveTimeout } : {}), env: childEnv });
   },
   // Signal 0 only asks whether the process exists; nothing is sent to it.
   exists(pid) {
@@ -907,10 +908,11 @@ export const systemProbes = {
   procStat: (pid) => readFileSync(`/proc/${pid}/stat`, "utf8"),
   // The system's own ps, never one found on PATH, in one clock and one
   // language, so that every query gives a process the same start text.
-  ps(pid) {
+  ps(pid, { timeout } = {}) {
+    const effectiveTimeout = timeout === null ? undefined : (timeout ?? identityQueryMs);
     return existsSync(systemPs)
       ? spawnSync(systemPs, ["-o", "lstart=", "-p", String(pid)],
-        { encoding: "utf8", timeout: identityQueryMs, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
+        { encoding: "utf8", ...(effectiveTimeout !== undefined ? { timeout: effectiveTimeout } : {}), env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
       : { error: new Error(`${systemPs} is not present`) };
   },
 };
@@ -1325,7 +1327,7 @@ export async function runStage(run, options) {
   finally { settled(); }
 }
 
-export async function executeRun(runDir, env = process.env, ready = () => {}, { stopLockAcquireMs } = {}) {
+export async function executeRun(runDir, env = process.env, ready = () => {}, { stopLockAcquireMs, posixGroupExitTimeoutMs, posixHelperCloseTimeoutMs } = {}) {
   // Exclusive admission: an interrupted run is not a retryable test command.
   // A losing invocation must not overwrite the admitted owner's results.
   try { namedIfSlow("execution lock", () => closeSync(openSync(join(runDir, "execution.lock"), "wx", 0o600))); }
@@ -1341,7 +1343,15 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     let outcome;
     try {
       if (control && request.stopProtocol === posixStopProtocol) {
-        outcome = await runPosixCommand(binary, args, { cwd: request.root, env: childEnv, log, runDir, control });
+        outcome = await runPosixCommand(binary, args, {
+          cwd: request.root,
+          env: childEnv,
+          log,
+          runDir,
+          control,
+          ...(posixGroupExitTimeoutMs !== undefined ? { groupExitTimeoutMs: posixGroupExitTimeoutMs } : {}),
+          ...(posixHelperCloseTimeoutMs !== undefined ? { helperCloseTimeoutMs: posixHelperCloseTimeoutMs } : {}),
+        });
       } else {
         outcome = control
           ? await runJobCommand(binary, args, { cwd: request.root, env: childEnv, log, runDir, control,

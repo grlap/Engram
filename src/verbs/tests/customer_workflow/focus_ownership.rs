@@ -53,9 +53,7 @@ impl std::fmt::Display for FirstAdd {
 /// Runs the first three words on a store nothing has opened at once through
 /// one shared session, as an MCP server runs them, each held just before it
 /// takes the store's open lock so all three race for it. Every opener's
-/// outcome comes back, whichever failed first: a gate that times out says
-/// only that someone did not arrive, and the one that did not is the one
-/// that explains why.
+/// outcome comes back, including failures before lock acquisition.
 fn concurrent_first_adds(database: &std::path::Path) -> Vec<FirstAdd> {
     let session = SessionId("agent".into());
     let service = Arc::new(LocalWorkService::new(
@@ -65,7 +63,7 @@ fn concurrent_first_adds(database: &std::path::Path) -> Vec<FirstAdd> {
         session.clone(),
         None,
     ));
-    let gate = crate::storage::ColdOpenGate::new(3);
+    let (arrival, arrived) = std::sync::mpsc::channel();
     let handles = ["One", "Two", "Three"]
         .into_iter()
         .map(|title| {
@@ -74,10 +72,10 @@ fn concurrent_first_adds(database: &std::path::Path) -> Vec<FirstAdd> {
                 "agent".into(),
                 session.clone(),
             );
-            let gate = Arc::clone(&gate);
+            let arrival = arrival.clone();
             std::thread::spawn(move || {
                 crate::storage::copy_trace::start();
-                crate::storage::hold_cold_open_at(gate);
+                crate::storage::hold_cold_open_at(arrival);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     crate::storage::again_while_another_opens(|| {
                         words.add(
@@ -100,10 +98,27 @@ fn concurrent_first_adds(database: &std::path::Path) -> Vec<FirstAdd> {
             })
         })
         .collect::<Vec<_>>();
-    handles
+    drop(arrival);
+    let signals: Vec<_> = arrived.iter().collect();
+    let count = signals.len();
+    for release in signals {
+        release.send(()).expect("waiting opener");
+    }
+    let results: Vec<_> = handles
         .into_iter()
         .map(|handle| handle.join().expect("an add thread returns its outcome"))
-        .collect()
+        .collect();
+    assert_eq!(
+        count,
+        3,
+        "missing opener: {}",
+        results
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    results
 }
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {

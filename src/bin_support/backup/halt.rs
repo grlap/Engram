@@ -2,7 +2,7 @@
 //! own. The test then kills that process, which leaves on disk exactly what a
 //! kill at that point leaves, and checks what the next push makes of it.
 
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use std::{path::PathBuf, sync::OnceLock};
 
 /// A point in a push at which a test may stop it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,14 +65,13 @@ pub(crate) fn arm(stage: Stage, ready: PathBuf) {
 }
 
 /// Stops here when this process was armed for `stage`, until it is killed.
-/// A process whose test was itself killed and never kills it ends after two
-/// minutes, at once and without any cleanup, as a kill would end it.
+/// If the parent exits first, EOF on its pipe ends this process without cleanup.
 pub(crate) fn at(stage: Stage) {
     if let Some((armed, ready)) = ARMED.get()
         && *armed == stage
     {
         std::fs::write(ready, b"stopped").expect("write the ready file");
-        std::thread::sleep(Duration::from_secs(120));
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
         std::process::exit(3);
     }
 }

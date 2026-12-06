@@ -45,8 +45,7 @@ It includes physical EOF and dependency-swallowed read or protocol-reply failure
 the observer cannot distinguish those causes. If
 shutdown is still open at that threshold, one `shutdown_overrun` record names
 its last observed milestone. This observer does not impose a close deadline,
-cancel work, or change the close result. The MCP dogfood's close check and its
-per-call request wait are each a 60,000-millisecond hang guard, not a speed limit.
+cancel work, or change the close result. The MCP dogfood tests wait for the server response or process exit.
 A late timer is checked again at service completion before closing the clock.
 A host that terminates the process at ten seconds or earlier may pre-empt the
 record; forced termination does not guarantee retention.

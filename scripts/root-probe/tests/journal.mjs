@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { warnAfterMs } from "../../operation-warning.mjs";
 import { fixtureHome } from "../../test-temp.mjs";
 
 export function registerJournalStartup(test, support) {
@@ -57,6 +58,8 @@ export function registerJournalStartup(test, support) {
     t.mock.timers.tick(10000);
     assert.equal(fixture.writes.length, count);
     assert.equal(fixture.journal.listenerCount("event"), 0);
+    assert.equal(fixture.watcher.listenerCount("close"), 1);
+    fixture.journal.close();
     assert.equal(fixture.watcher.listenerCount("close"), 0);
     assert.equal(fixture.removals.length, 1);
   });
@@ -106,6 +109,8 @@ export function registerJournalStartup(test, support) {
       await refused;
       assert.equal(fixture.removals.length, 1);
       assert.equal(fixture.journal.listenerCount("event"), 0);
+      assert.equal(fixture.watcher.listenerCount("close"), event === "close" ? 0 : 1);
+      fixture.journal.close();
       assert.equal(fixture.watcher.listenerCount("close"), 0);
       t.mock.timers.tick(10000);
       assert.equal(fixture.writes.length, 1);
@@ -146,7 +151,19 @@ export function registerJournalStartup(test, support) {
     assert.equal(readFileSync(path, "utf8"), "not owned by startup");
     assert.deepEqual(fixture.removals, []);
     assert.equal(fixture.journal.listenerCount("event"), 0);
+    assert.equal(fixture.watcher.listenerCount("close"), 1);
+    fixture.journal.close();
     assert.equal(fixture.watcher.listenerCount("close"), 0);
+  });
+
+  test("a watcher close between barriers fails the next wait without stalling", async (t) => {
+    const fixture = fakeJournalStartup(t);
+    t.after(() => fixture.journal.close());
+    fixture.watcher.emit("close");
+    await assert.rejects(
+      fixture.journal.waitFor(() => false, undefined, "after-close"),
+      /after-close: watcher closed before journal event/u,
+    );
   });
 
   test("startup cleanup failure prevents the body even after the primary callback", async (t) => {
@@ -177,14 +194,44 @@ export function registerJournalEvents(test, support) {
     silentWatch,
     HANG_GUARD_MS,
   } = support;
+  test("root journal warns once while a live watcher is silent and accepts its eventual callback", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const warning = t.mock.method(console, "error", () => {});
+    const directory = fixtureHome("rpj-delayed-", t);
+    let report;
+    const journal = new RootJournal(directory, { watchFn: (_, __, listener) => {
+      report = listener;
+      return silentWatch();
+    } });
+    t.after(() => journal.close());
+    const startup = journal.start();
+    t.mock.timers.tick(warnAfterMs * 2);
+    assert.equal(warning.mock.callCount(), 1);
+    assert.match(warning.mock.calls[0].arguments[0], /journal startup: still waiting/u);
+    report("change", ".watch-barrier-startup");
+    await startup;
+    const barrier = journal.barrier("delayed");
+    t.mock.timers.tick(warnAfterMs * 2);
+    assert.equal(warning.mock.callCount(), 2);
+    assert.match(warning.mock.calls[1].arguments[0], /barrier delayed: still waiting/u);
+    report("change", ".watch-barrier-delayed");
+    await barrier;
+    t.mock.timers.tick(warnAfterMs);
+    assert.equal(warning.mock.callCount(), 2);
+  });
+
   test("root journal waitFor times out and cleans listeners", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const dir = fixtureHome("rpj-timeout-", t);
     const journal = new RootJournal(dir, { watchFn: () => silentWatch() });
     t.after(() => journal.close());
-    await assert.rejects(
-      () => journal.waitFor(() => false, 40, "never"),
+    const waiting = journal.waitFor(() => false, 40, "never");
+    const refused = assert.rejects(
+      waiting,
       /timed out waiting for journal event/u,
     );
+    t.mock.timers.tick(40);
+    await refused;
     assert.equal(journal.listenerCount("event"), 0);
   });
 
@@ -193,6 +240,7 @@ export function registerJournalEvents(test, support) {
     const dir = fixtureHome("rpj-diagnostic-", t);
     let report;
     const journal = new RootJournal(dir, {
+      observationTimeoutMs: HANG_GUARD_MS,
       watchFn: (_directory, _options, callback) => {
         report = callback;
         return silentWatch();

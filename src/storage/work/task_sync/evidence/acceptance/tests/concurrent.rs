@@ -1,9 +1,9 @@
 use super::*;
 use std::sync::mpsc;
-use std::time::Duration;
 
 thread_local! {
-    static RELEASE_WRITER: std::cell::RefCell<Option<mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    static RELEASE_WRITER: std::cell::RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[test]
@@ -23,13 +23,12 @@ fn concurrent_acceptance_qualification_replays_after_the_first_writer_commits() 
     let actor = fixture.local_actor();
     let (pending, inserted) = mpsc::channel();
     let (release, continue_commit) = mpsc::channel();
+    let (committed, first_committed) = mpsc::channel();
     first
         .connection
         .commit_hook(Some(move || {
             pending.send(()).unwrap();
-            continue_commit
-                .recv_timeout(Duration::from_secs(30))
-                .is_err()
+            continue_commit.recv().is_err()
         }))
         .unwrap();
     let original_request = request.clone();
@@ -44,26 +43,28 @@ fn concurrent_acceptance_qualification_replays_after_the_first_writer_commits() 
                 at(22),
             )
             .unwrap();
+        let _ = committed.send(());
         let bytes = object_on(&first.connection, &id).unwrap().unwrap();
         (id, bytes)
     });
-    inserted.recv_timeout(Duration::from_secs(30)).unwrap();
+    inserted.recv().unwrap();
     let retry_request = request.clone();
     let retry_actor = actor.clone();
     let second = std::thread::spawn(move || {
-        RELEASE_WRITER.with(|slot| *slot.borrow_mut() = Some(release));
+        RELEASE_WRITER.with(|slot| *slot.borrow_mut() = Some((release, first_committed)));
         second
             .connection
-            .busy_handler(Some(|attempt| {
+            .busy_handler(Some(|_| {
                 // The fast lookup has missed the uncommitted first decision. Only
-                // reaching the writer lock permits that first decision to commit.
+                // reaching the writer lock permits that first decision to commit,
+                // and waiting for its completion avoids any polling sleep or cap.
                 RELEASE_WRITER.with(|slot| {
-                    if let Some(release) = slot.borrow_mut().take() {
+                    if let Some((release, first_committed)) = slot.borrow_mut().take() {
                         release.send(()).unwrap();
+                        let _ = first_committed.recv();
                     }
                 });
-                std::thread::sleep(Duration::from_millis(1));
-                attempt < 30_000
+                true
             }))
             .unwrap();
         second.associate_imported_acceptance(

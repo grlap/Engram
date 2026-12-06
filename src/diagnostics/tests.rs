@@ -9,14 +9,12 @@ use std::{
     time::Duration,
 };
 
-// Record assertions need completion, not the best-effort production exit
-// budget. This finite watchdog bounds a broken test under host or disk load.
-pub(crate) const RECORD_DRAIN: Duration = Duration::from_secs(30);
-
+// Record assertions wait for the worker to drain without a wall-clock verdict;
+// production exit paths keep their own bounded `EXIT_FLUSH` budget.
 pub(crate) fn drain(sink: &Diagnostics) {
     assert!(
-        sink.flush(RECORD_DRAIN),
-        "diagnostic drain or sink failed within the {RECORD_DRAIN:?} allowance: {sink:#?}"
+        sink.flush_unbounded(),
+        "diagnostic drain or sink failed: {sink:#?}"
     );
 }
 

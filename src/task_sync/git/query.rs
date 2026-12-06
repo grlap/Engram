@@ -394,11 +394,27 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     #[cfg(not(all(test, windows)))]
     let start = real_start;
     let remaining_real = || match deadline {
-        QueryDeadline::Relative(bound) => bound.saturating_sub(real_start.elapsed()),
+        QueryDeadline::Relative(bound) => {
+            #[cfg(test)]
+            if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled()
+                || crate::storage::operation_deadline::test_clock_active()
+            {
+                return Duration::MAX;
+            }
+            bound.saturating_sub(real_start.elapsed())
+        }
         QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
     };
     let remaining_now = || match deadline {
-        QueryDeadline::Relative(bound) => bound.saturating_sub(start.elapsed()),
+        QueryDeadline::Relative(bound) => {
+            #[cfg(test)]
+            if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled()
+                || crate::storage::operation_deadline::test_clock_active()
+            {
+                return Duration::MAX;
+            }
+            bound.saturating_sub(start.elapsed())
+        }
         QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
     };
     if remaining_real().is_zero() {

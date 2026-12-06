@@ -8,11 +8,11 @@ import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 import { removeWithRetry, requestStop, runJobCommand, stopController, stopProtocol, withStopLock } from "../launcher-stop.mjs";
 import { warningSink } from "../operation-warning.mjs";
-import { createRun, executable, executeRun, machineRecord, notifyRun, processIdentity, recoverRun, sameCreation, summarize } from "../test-launcher.mjs";
+import { createRun, executable, executeRun, machineRecord, notifyRun, processIdentity, recoverRun, sameCreation, summarize, systemProbes } from "../test-launcher.mjs";
 import { fixtureHome, removeFixtureHomes } from "../test-temp.mjs";
 
 export function registerStopTests(support) {
-  const { env, launcher, stage, json, logPath, git, repository, copyLauncher, directoryBytes, rewriteResults, parkingBroker } = support;
+  const { env, launcher, stage, json, logPath, git, repository, copyLauncher, withoutIdentityTimeout, directoryBytes, rewriteResults, parkingBroker } = support;
 test("stop addresses this worktree's run id, refuses unsupported runs, and retains the first intent", async () => {
   await repository(async (root) => {
     const ask = (runId, actor = "operator-a", reason = "superseded input") => requestStop(runId, { root, actor, reason });
@@ -313,9 +313,7 @@ for (const code of ["EPERM", "EACCES", "EBUSY"]) test(`stop lock retries ${code}
   });
 });
 
-// Retained limit: this waits out the launcher's real one-minute stop lock, which is
-// product behaviour. The test timeout is only a hang guard well above it.
-test("a leftover stop lock cannot discard a terminal result or its notification", { timeout: 180_000 }, async () => {
+test("a leftover stop lock cannot discard a terminal result or its notification", async () => {
   await repository(async (root) => {
     const runDir = await createRun({ root, full: true, detached: true, stages: [stage("never")], notifyTo: "fixture-parent" },
       { ...env, ENGRAM_LAUNCHER_HEARTBEAT_MS: "1000" });
@@ -390,10 +388,13 @@ test("stopped completion keeps the interrupted wire vocabulary and notification 
 // The supported capability is Windows job containment. Other platforms still
 // exercise all intent/terminal/notification rules above; their stop is refused.
 if (process.platform === "win32") for (const active of ["cargo-check", "rust", "rust-scale"]) {
-  test(`stop during ${active} reaps a detached grandchild before completion and notification`, { timeout: 180_000 }, async (t) => {
+  test(`stop during ${active} reaps a detached grandchild before completion and notification`, async (t) => {
+    withoutIdentityTimeout(t, systemProbes);
     await repository(async (root) => {
-      // Hermetic stages, not real compilation. Only cargo-version preflights
-      // are replaced; admission, containment, stop and finish remain the real path.
+      // Hermetic stages, not real compilation. Only cargo-version preflights,
+      // the 60 s cleanup budget, and the identity-query timeout are adjusted
+      // in the copied fixture and in-process probe; admission, containment,
+      // stop and finish remain the real path.
       const local = copyLauncher(root, (source) => source.replace("if (request.full) {", "if (false) {"));
       const broker = parkingBroker(t, root);
       let child, completion;
@@ -461,8 +462,10 @@ if (process.platform === "win32") for (const active of ["cargo-check", "rust", "
   });
 }
 
-if (process.platform === "win32") test("a job cleans a detached descendant after its stage parent exits normally", { timeout: 90_000 }, async (t) => {
+if (process.platform === "win32") test("a job cleans a detached descendant after its stage parent exits normally", async (t) => {
   await repository(async (root) => {
+    copyLauncher(root);
+    const localStop = await import(pathToFileURL(join(root, "scripts", "launcher-stop.mjs")).href);
     const broker = parkingBroker(t, root);
     let pending, control;
     try {
@@ -474,7 +477,7 @@ if (process.platform === "win32") test("a job cleans a detached descendant after
         child.on('message', () => process.exit(0));`;
       const runDir = await createRun({ root, full: true, detached: true, stages: [stage("parent-exit")] }, env);
       control = stopController(runDir, json(join(runDir, "request.json")));
-      pending = runJobCommand(process.execPath, ["-e", parentSource], { cwd: root, env, runDir, control,
+      pending = localStop.runJobCommand(process.execPath, ["-e", parentSource], { cwd: root, env, runDir, control,
         log: join(runDir, "parent-exit.log"),
         powerShell: join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") });
       const result = await pending;
@@ -484,7 +487,7 @@ if (process.platform === "win32") test("a job cleans a detached descendant after
     } finally {
       control?.close();
       await broker.close();
-      if (pending) await pending;
+      if (pending) await pending.catch(() => {});
     }
   });
 });
@@ -584,9 +587,9 @@ if (process.platform === "win32") test("helper compilation failure is definite s
   });
 });
 
-if (process.platform === "win32") test("native cleanup confirmation returns an unconfirmed receipt when membership never settles", { timeout: 120_000 }, async () => {
+if (process.platform === "win32") test("native cleanup confirmation returns an unconfirmed receipt when membership never settles", async () => {
   await repository(async (root) => {
-    const local = copyLauncher(root);
+    const local = copyLauncher(root, undefined, { disableCleanupBudget: false });
     const path = join(root, "scripts", "launcher-process-job.cs");
     const source = readFileSync(path, "utf8");
     // The real job is empty; inject only the observed membership count and a
@@ -729,8 +732,7 @@ if (process.platform === "win32") for (const ancestor of ["target", "target/tmp"
   });
 }
 
-// Retained limit: the same real one-minute stop lock, under the same hang guard.
-if (process.platform === "win32") test("a leftover stop lock after a clean stage preserves the passing terminal save", { timeout: 180_000 }, async () => {
+if (process.platform === "win32") test("a leftover stop lock after a clean stage preserves the passing terminal save", async () => {
   await repository(async (root) => {
     const { module, runDir } = await containedFixture(root, (source) => source,
       "require('node:fs').writeFileSync(process.env.FIXTURE_STOP_LOCK, 'stale');");

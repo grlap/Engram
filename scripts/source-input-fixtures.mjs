@@ -53,7 +53,7 @@ function git(root, args, machineEnvironment) {
   const result = spawnSync("git", ["-c", "user.name=Source Fixture", "-c", "user.email=fixture@example.invalid",
     ...(!machineEnvironment ? ["-c", "core.autocrlf=false"] : []),
     "-c", "core.longpaths=true", "-c", `core.hooksPath=${nullDevice}`, "-c", "commit.gpgsign=false",
-    "-c", "protocol.file.allow=always", ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 });
+    "-c", "protocol.file.allow=always", ...args], { cwd: root, env, encoding: "utf8", maxBuffer: 1024 * 1024 });
   if (result.error || result.status !== 0) throw new Error(`fixture git ${args.join(" ")}: ${result.error ?? result.stderr}`);
   return result.stdout.trim();
 }

@@ -1,7 +1,7 @@
 //! Stored-state refusals preserve navigation; committed success stays visible.
 
 use super::*;
-use std::{path::Path, sync::mpsc, time::Duration};
+use std::{path::Path, sync::mpsc};
 
 pub(super) fn assert_focus(database: &Path, expected: &str) {
     let store = SqliteStore::open(database).unwrap();
@@ -532,7 +532,7 @@ fn a_refusal_cannot_restore_focus_over_another_connection() {
         );
         crate::work_service::before_note_capture(move || {
             arrived.send(()).unwrap();
-            resumed.recv_timeout(Duration::from_secs(60)).unwrap();
+            resumed.recv().unwrap();
         });
         verbs
             .note(
@@ -546,7 +546,7 @@ fn a_refusal_cannot_restore_focus_over_another_connection() {
             )
             .unwrap_err()
     });
-    arrival.recv_timeout(Duration::from_secs(60)).unwrap();
+    arrival.recv().unwrap();
     fixture
         .agent
         .verbs

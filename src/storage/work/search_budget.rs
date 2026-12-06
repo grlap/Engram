@@ -218,6 +218,7 @@ impl Request {
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct TestPause {
+    serving_thread: std::thread::ThreadId,
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) release: tokio::sync::Notify,
 }
@@ -228,6 +229,7 @@ impl TestPause {
         let (entered, receiver) = tokio::sync::oneshot::channel();
         (
             Arc::new(Self {
+                serving_thread: std::thread::current().id(),
                 entered: std::sync::Mutex::new(Some(entered)),
                 release: tokio::sync::Notify::new(),
             }),
@@ -279,6 +281,11 @@ pub(crate) fn pause(connection: &Connection) -> Result<(), StoreError> {
         && let Some(pause) = &state.request.pause
         && let Some(entered) = pause.entered.lock().unwrap().take()
     {
+        assert_ne!(
+            std::thread::current().id(),
+            pause.serving_thread,
+            "paused search ran on the single-thread MCP executor"
+        );
         let _ = entered.send(());
         tokio::runtime::Handle::current().block_on(async {
             tokio::select! {

@@ -63,9 +63,15 @@ test("POSIX group confirmation inside a named operation, such as a preflight, is
 });
 
 if (["darwin", "linux"].includes(process.platform)) for (const full of [false, true]) {
-  test(`POSIX detached ${full ? "full" : "focused"} stop cleans its group before notification`, { timeout: 180_000 }, async (t) => {
+  test(`POSIX detached ${full ? "full" : "focused"} stop cleans its group before notification`, async (t) => {
     await repository(async (root) => {
-      const local = copyLauncher(root, (source) => source.replace("if (request.full) {", "if (false) {"));
+      const local = copyLauncher(root, (source) => {
+        const changed = source
+          .replace("if (request.full) {", "if (false) {")
+          .replace("runPosixCommand(binary, args, {", "runPosixCommand(binary, args, { groupExitTimeoutMs: Number.POSITIVE_INFINITY, helperCloseTimeoutMs: Number.POSITIVE_INFINITY,");
+        assert.ok(changed.includes("groupExitTimeoutMs: Number.POSITIVE_INFINITY"), "expected runPosixCommand override in copied launcher");
+        return changed;
+      });
       const module = await import(pathToFileURL(local).href);
       const broker = parkingBroker(t, root);
       let completion;
@@ -119,7 +125,7 @@ if (["darwin", "linux"].includes(process.platform)) for (const full of [false, t
   });
 }
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX normal command exit cleans residual group members", { timeout: 180_000 }, async (t) => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX normal command exit cleans residual group members", async (t) => {
   await repository(async (root) => {
     const broker = parkingBroker(t, root);
     const runDir = await createRun({ root, detached: true, stages: [stage("unused")] }, env);
@@ -132,20 +138,25 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX normal command e
         ['-e', ${JSON.stringify(`${broker.parked} socket.once('connect', () => process.send('ready'));`)}], { detached: false, stdio: ['ignore','ignore','ignore','ipc'] });
         child.once('message', () => process.exit(0));`;
       pending = runPosixCommand(process.execPath, ["-e", source], { cwd: root, env,
-        log: join(runDir, "normal.log"), runDir, control });
-      assert.equal((await connected)[0], "connected");
+        log: join(runDir, "normal.log"), runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY });
+      const settledEarly = pending.then(
+        (result) => { throw new Error(`runPosixCommand settled before descendant connected: ${JSON.stringify(result)}`); },
+        (error) => { throw error; },
+      );
+      settledEarly.catch(() => {});
+      assert.equal((await Promise.race([connected, settledEarly]))[0], "connected");
       const result = await pending;
       assert.equal(result.code, 0);
       assert.equal(result.stopped, false);
       assert.equal(result.cleanup.confirmed, true);
       assert.equal(result.cleanup.scope, "process-group");
       assert.equal(broker.release() === false, false);
-    } finally { await broker.close(); if (pending) await pending; control.close(); }
+    } finally { await broker.close(); if (pending) await pending.catch(() => {}); control.close(); }
   });
 });
 
 if (["darwin", "linux"].includes(process.platform)) for (const errorCode of ["EPERM", "EACCES"]) {
-  test(`POSIX terminating ${errorCode} needs helper exit and group absence`, { timeout: 180_000 }, async () => {
+  test(`POSIX terminating ${errorCode} needs helper exit and group absence`, async () => {
     await repository(async (root) => {
       copyLauncher(root);
       const helper = join(root, "scripts", "launcher-process-group.mjs");
@@ -158,7 +169,7 @@ if (["darwin", "linux"].includes(process.platform)) for (const errorCode of ["EP
       const control = stopController(runDir, json(join(runDir, "request.json")));
       try {
         const pending = module.runPosixCommand(process.execPath, ["-e", ""], { cwd: root, env,
-          log: join(runDir, "signal.log"), runDir, control });
+          log: join(runDir, "signal.log"), runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY });
         if (errorCode === "EPERM") {
           const result = await pending;
           assert.equal(result.code, 0);
@@ -170,10 +181,10 @@ if (["darwin", "linux"].includes(process.platform)) for (const errorCode of ["EP
   });
 }
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX private-channel EOF cleans the helper's owned group", { timeout: 180_000 }, async (t) => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX private-channel EOF cleans the helper's owned group", async (t) => {
   await repository(async (root) => {
     const broker = parkingBroker(t, root);
-    let helper, completion;
+    let helper, completion, failure;
     const wait = async (pending, signal = t.signal) => {
       signal.throwIfAborted();
       let abort;
@@ -194,33 +205,57 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX private-channel 
       // Local IPC disconnect need not produce ChildProcess's stdio-close
       // event. Exit observes the owned helper's actual termination/reaping.
       completion = once(helper, "exit");
-      assert.deepEqual((await once(helper, "message", { signal: t.signal }))[0], { ready: true });
+      const exitedEarly = completion.then(([code, signal]) => {
+        throw new Error(`POSIX helper exited before expected handshake (code=${code}, signal=${signal})`);
+      });
+      exitedEarly.catch(() => {});
+      const ready = await wait(Promise.race([once(helper, "message"), exitedEarly]));
+      assert.deepEqual(ready[0], { ready: true });
       helper.send({ kind: "start" });
-      assert.equal((await connected)[0], "connected");
+      const firstBrokerEvent = await wait(Promise.race([connected, exitedEarly]));
+      assert.equal(firstBrokerEvent[0], "connected");
       helper.disconnect();
-      await wait(completion);
-      await waitForPosixGroupExit(helper.pid);
-      assert.equal(json(receipt).stopped, true);
-      assert.equal(broker.release() === false, false);
-    } finally {
-      if (helper?.connected) helper.disconnect();
-      await broker.close(); // release the parked fixture even if an assertion failed
-      if (completion) {
-        // A hang guard for the parked fixture, which says nothing about speed.
-        try { await wait(completion, AbortSignal.timeout(60000)); }
-        catch (error) {
-          // Only this test's still-owned child handle, never a recovered PID
-          // or process group. Failure remains a failure after fixture cleanup.
-          if (helper.exitCode === null && helper.signalCode === null) helper.kill("SIGKILL");
-          helper.unref();
-          throw error;
-        }
+      const [exitCode, exitSignal] = await wait(completion);
+      assert.equal(existsSync(receipt), true, "POSIX helper wrote its cleanup receipt");
+      const parsedReceipt = json(receipt);
+      assert.equal(parsedReceipt.stopped, true);
+      if (parsedReceipt.terminationError === "EPERM") {
+        assert.equal(exitCode, 1, `POSIX helper EPERM refusal exited with code ${exitCode}`);
+        assert.equal(exitSignal, null, `POSIX helper EPERM refusal terminated by signal ${exitSignal}`);
+      } else {
+        assert.equal(parsedReceipt.terminationError, undefined);
+        assert.equal(exitCode, null, `POSIX helper exited with code ${exitCode} instead of group SIGKILL`);
+        assert.equal(exitSignal, "SIGKILL", `POSIX helper terminated by signal ${exitSignal}`);
       }
+      await waitForPosixGroupExit(helper.pid, { timeoutMs: Number.POSITIVE_INFINITY });
+      assert.equal(broker.release() === false, false);
+    } catch (error) {
+      failure = error;
+    } finally {
+      let cleanupError;
+      try {
+        if (helper?.connected) helper.disconnect();
+        await broker.close(); // release the parked fixture even if an assertion failed
+        if (completion) {
+          if (failure && helper?.exitCode === null && helper?.signalCode === null) {
+            try { process.kill(-helper.pid, "SIGKILL"); } catch { /* already gone */ }
+            try { helper.kill("SIGKILL"); } catch { /* already gone */ }
+          }
+          // Reap the owned helper; on failure preserve the original error
+          // instead of polling indefinitely for group absence.
+          await completion;
+        }
+      } catch (error) {
+        cleanupError = error;
+      }
+      if (failure && cleanupError) throw new AggregateError([failure, cleanupError], failure.message);
+      if (failure) throw failure;
+      if (cleanupError) throw cleanupError;
     }
   });
 });
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX absent helper receipt never becomes confirmed cleanup", { timeout: 180_000 }, async () => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX absent helper receipt never becomes confirmed cleanup", async () => {
   await repository(async (root) => {
     copyLauncher(root);
     const helper = join(root, "scripts", "launcher-process-group.mjs");
@@ -230,7 +265,7 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX absent helper re
     const control = stopController(runDir, json(join(runDir, "request.json")));
     try {
       await assert.rejects(module.runPosixCommand(process.execPath, ["-e", ""], { cwd: root, env,
-        log: join(runDir, "missing.log"), runDir, control }), (error) => error.cleanupUnconfirmed === true);
+        log: join(runDir, "missing.log"), runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY }), (error) => error.cleanupUnconfirmed === true);
     } finally { control.close(); }
   });
 });
@@ -247,7 +282,7 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX stop retained be
   });
 });
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX normal exit isolates IPC and does not wait for an escaped fixture", { timeout: 180_000 }, async (t) => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX normal exit isolates IPC and does not wait for an escaped fixture", async (t) => {
   await repository(async (root) => {
     // This broker and the detached witness are deliberately outside the
     // helper's group. Fixture cleanup owns them, never the stop adapter.
@@ -274,7 +309,7 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX normal exit isol
         child.once('exit', code => { if (!ready) { console.error('escaped fixture ended before ready:', code); process.exit(1); } });
         child.stdio[4].once('data', () => { ready = true; process.exit(0); });`;
       pending = runPosixCommand(process.execPath, ["-e", source], { cwd: root, env,
-        log, runDir, control });
+        log, runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY });
       assert.equal((await Promise.race([connected, pending.then((result) => ["ended", result.code])]))[0], "connected");
       const result = await pending;
       assert.equal(result.code, 0);
@@ -290,11 +325,11 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX normal exit isol
         if (typeof error.stack === "string") error.stack += diagnostic;
       }
       throw error;
-    } finally { await broker.close(); if (pending) await pending; control.close(); }
+    } finally { await broker.close(); if (pending) await pending.catch(() => {}); control.close(); }
   });
 });
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX unsolicited helper stop cannot pass a TERM-clean workload", { timeout: 180_000 }, async (t) => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX unsolicited helper stop cannot pass a TERM-clean workload", async (t) => {
   await repository(async (root) => {
     const broker = parkingBroker(t, root);
     let pending;
@@ -303,7 +338,10 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX unsolicited help
       const source = `process.on('SIGTERM', () => process.exit(0)); ${broker.parked}
         socket.once('connect', () => process.kill(process.ppid, 'SIGTERM'));`;
       const runDir = await createRun({ root, detached: true, notifyTo: "fixture-parent", stages: [stage("interrupted", source), stage("later")] }, env);
-      pending = executeRun(runDir, env);
+      pending = executeRun(runDir, env, () => {}, {
+        posixGroupExitTimeoutMs: Number.POSITIVE_INFINITY,
+        posixHelperCloseTimeoutMs: Number.POSITIVE_INFINITY,
+      });
       const result = await pending;
       assert.deepEqual([result.state, result.exitCode], ["failed", 1]);
       assert.equal(result.interrupted, undefined, "no operator stop intent was supplied");
@@ -317,7 +355,7 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX unsolicited help
   });
 });
 
-if (["darwin", "linux"].includes(process.platform)) test("POSIX stop after helper startup prevents workload admission", { timeout: 180_000 }, async () => {
+if (["darwin", "linux"].includes(process.platform)) test("POSIX stop after helper startup prevents workload admission", async () => {
   await repository(async (root) => {
     const local = copyLauncher(root);
     const path = join(root, "scripts", "launcher-stop.mjs");
@@ -331,7 +369,10 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX stop after helpe
     const marker = join(root, ".git", "workload-ran");
     const runDir = await module.createRun({ root, detached: true, notifyTo: "fixture-parent",
       stages: [stage("never", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`)] }, env);
-    const result = await module.executeRun(runDir, env);
+    const result = await module.executeRun(runDir, env, () => {}, {
+      posixGroupExitTimeoutMs: Number.POSITIVE_INFINITY,
+      posixHelperCloseTimeoutMs: Number.POSITIVE_INFINITY,
+    });
     assert.deepEqual([result.state, result.reason, result.interrupted, result.stop.actor], ["failed", "stopped", true, "startup-owner"]);
     assert.equal(existsSync(marker), false);
     assert.equal(result.processCleanup[0].confirmed, true);

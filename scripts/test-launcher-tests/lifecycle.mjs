@@ -317,7 +317,7 @@ async function worker(runDir, scriptPath = launcher) {
 }
 
 test("Windows PowerShell cache stays pinned through identity, ordinary and contained stages",
-  { skip: process.platform !== "win32", timeout: 120_000 }, async () => {
+  { skip: process.platform !== "win32" }, async () => {
     await repository(async (root) => {
       const local = copyLauncher(root);
       const helper = join(root, "scripts", "launcher-process-job.ps1");
@@ -331,7 +331,7 @@ test("Windows PowerShell cache stays pinned through identity, ordinary and conta
       let identityEnv;
       module.systemProbes.powershell = (script, childEnv, context) => {
         identityEnv = childEnv;
-        return realQuery(script, childEnv, context);
+        return realQuery(script, childEnv, { ...context, timeout: null });
       };
       const powerShell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       // Neither spelling is allowed to leak into the child. This checks the

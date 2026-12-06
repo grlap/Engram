@@ -374,12 +374,36 @@ pub(super) fn open_phases(stdout: &[u8], now_us: u128) -> String {
     text
 }
 
-pub(super) async fn supervise(
-    command: Command,
-    limits: RunLimits,
-    cancel: &Cancellation,
-) -> Result<RunOutput, String> {
-    let output = process::execute_diagnostic(command, limits, cancel, None).await;
+pub(super) async fn supervise(command: Command) -> Result<RunOutput, String> {
+    let started = Instant::now();
+    let last_notice = std::sync::Mutex::new(started);
+    let observe = |stdout: &[u8], _: &[u8]| {
+        let mut last = last_notice.lock().unwrap();
+        if last.elapsed() >= std::time::Duration::from_secs(60) {
+            *last = Instant::now();
+            let phases = open_phases(stdout, unix_micros());
+            // Bypass libtest capture so the diagnostic is visible while the
+            // child is still running, including when no phase marker arrived.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "owned fixture still running elapsed_ms={}\n{}",
+                started.elapsed().as_millis(),
+                if phases.is_empty() {
+                    "no phase marker captured"
+                } else {
+                    phases.trim_end()
+                }
+            );
+        }
+        false
+    };
+    let output = process::execute_diagnostic(
+        command,
+        RunLimits::default(),
+        &Cancellation::default(),
+        Some(&observe),
+    )
+    .await;
     if output.result.is_err() {
         return Err(report(&output));
     }

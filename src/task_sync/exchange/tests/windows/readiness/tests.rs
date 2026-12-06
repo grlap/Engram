@@ -1,6 +1,21 @@
 use super::*;
 
 #[tokio::test]
+async fn blocked_root_reports_grandchild_startup_failure() {
+    let fixture = Fixture::new();
+    // The grandchild cannot acquire its readiness file. Its exit must reach
+    // the supervisor even though the root would normally await cancellation.
+    fs::create_dir(fixture.0.join("grandchild.lock")).unwrap();
+    let result = run_fixture(
+        fixture.command("block"),
+        RunLimits::default(),
+        &Cancellation::default(),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), RunError::Git);
+}
+
+#[tokio::test]
 async fn task_exchange_windows_readiness_reports_early_execution_errors() {
     for (mode, expected) in [("missing", "Err(Spawn)"), ("fail-before-ready", "Err(Git)")] {
         let fixture = Fixture::new();
@@ -10,11 +25,8 @@ async fn task_exchange_windows_readiness_reports_early_execution_errors() {
             fixture.command(mode)
         };
         let cancel = Cancellation::default();
-        let limits = RunLimits {
-            deadline: HANG_GUARD,
-            ..RunLimits::default()
-        };
-        let run = crate::task_sync::exchange::execute(command, limits, &cancel);
+        let limits = RunLimits::default();
+        let run = run_fixture(command, limits, &cancel);
         tokio::pin!(run);
         let error = while_running(&fixture.0, run.as_mut()).await.unwrap_err();
         assert!(

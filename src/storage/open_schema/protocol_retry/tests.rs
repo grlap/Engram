@@ -109,32 +109,45 @@ fn a_refusal_met_again_and_again_within_the_wait_is_recovered() {
 /// store, and a later open initializes it whole.
 #[test]
 fn a_refusal_that_keeps_coming_ends_the_open_only_once_its_wait_has_ended() {
-    let directory = crate::test_support::temp_home().expect("temp home");
-    let database = directory.path().join("work.sqlite3");
-    let wait = std::time::Duration::from_millis(200);
-    let injected = inject_locking_protocol(OpenPhase::ColdInitialization, usize::MAX);
-    let started = std::time::Instant::now();
-    let refusal = super::super::lock_wait::with_store_lock_wait(wait, || {
-        SqliteStore::open(&database).map(drop)
-    })
-    .expect_err("refused once the wait has ended");
-    assert!(started.elapsed() >= wait, "refused before its wait ended");
-    let started_again = injected.remaining() < usize::MAX - 1;
-    drop(injected);
-    assert_refusal(
-        &refusal,
-        OpenPhase::ColdInitialization,
-        started_again.then_some(OpenPhase::ColdInitialization),
-    );
-    let raw = Connection::open(&database).expect("inspect rolled-back store");
-    for table in ["objects", "control_policy_versions", "work_schema_metadata"] {
-        assert!(
-            !SqliteStore::sqlite_table_exists(&raw, table).expect("inspect table"),
-            "{table} was rolled back"
+    crate::storage::operation_deadline::with_test_clock(|start| {
+        let directory = crate::test_support::temp_home().expect("temp home");
+        let database = directory.path().join("work.sqlite3");
+        let wait = std::time::Duration::from_millis(200);
+        let step = std::time::Duration::from_millis(50);
+        let injected = super::inject_locking_protocol_advancing(
+            OpenPhase::ColdInitialization,
+            usize::MAX,
+            step,
         );
-    }
-    drop(raw);
-    drop(SqliteStore::open(&database).expect("a later open"));
+        let refusal = super::super::lock_wait::with_store_lock_wait(wait, || {
+            SqliteStore::open(&database).map(drop)
+        })
+        .expect_err("refused once the wait has ended");
+        assert!(
+            crate::storage::operation_deadline::now().saturating_duration_since(start) >= wait,
+            "refused before its wait ended"
+        );
+        let attempts = usize::MAX - injected.remaining();
+        assert_eq!(
+            attempts, 4,
+            "retried until the 200 ms test-clock wait ended"
+        );
+        drop(injected);
+        assert_refusal(
+            &refusal,
+            OpenPhase::ColdInitialization,
+            Some(OpenPhase::ColdInitialization),
+        );
+        let raw = Connection::open(&database).expect("inspect rolled-back store");
+        for table in ["objects", "control_policy_versions", "work_schema_metadata"] {
+            assert!(
+                !SqliteStore::sqlite_table_exists(&raw, table).expect("inspect table"),
+                "{table} was rolled back"
+            );
+        }
+        drop(raw);
+        drop(SqliteStore::open(&database).expect("a later open"));
+    });
 }
 
 /// A control host's open, inside its call's allowance, starts again after the
@@ -157,18 +170,20 @@ fn a_control_host_open_starts_again_while_its_time_lasts() {
 /// deadline.
 #[test]
 fn a_store_copy_starts_again_while_its_deadline_lasts() {
-    let directory = crate::test_support::temp_home().expect("temp home");
-    let database = directory.path().join("work.sqlite3");
-    drop(SqliteStore::open(&database).expect("initialize"));
-    let target = directory.path().join("copy.sqlite3");
-    let injected = inject_locking_protocol(OpenPhase::ProbeSnapshot, 2);
-    SqliteStore::copy_existing_read_only(
-        &database,
-        &target,
-        &CopyInterrupt::after(std::time::Duration::from_secs(60)),
-    )
-    .expect("copied after starting again");
-    assert_eq!(injected.remaining(), 0, "both refusals were met");
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let directory = crate::test_support::temp_home().expect("temp home");
+        let database = directory.path().join("work.sqlite3");
+        drop(SqliteStore::open(&database).expect("initialize"));
+        let target = directory.path().join("copy.sqlite3");
+        let injected = inject_locking_protocol(OpenPhase::ProbeSnapshot, 2);
+        SqliteStore::copy_existing_read_only(
+            &database,
+            &target,
+            &CopyInterrupt::after(std::time::Duration::from_secs(60)),
+        )
+        .expect("copied after starting again");
+        assert_eq!(injected.remaining(), 0, "both refusals were met");
+    });
 }
 
 #[test]

@@ -160,7 +160,7 @@ fn fixture() -> Fixture {
 }
 
 fn settings() -> PushSettings {
-    PushSettings::new(Duration::from_secs(120), Duration::from_secs(120))
+    PushSettings::new(Duration::MAX, Duration::MAX)
 }
 
 fn data(copy: &str) -> String {

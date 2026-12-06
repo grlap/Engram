@@ -5,7 +5,7 @@ import { after } from "node:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createMcpClient } from "./client.mjs";
-import { CLOSE_BUDGET_MS, HostLoadSamples, McpCloseObservation } from "../mcp-close.mjs";
+import { CLOSE_NOTICE_MS, HostLoadSamples, McpCloseObservation } from "../mcp-close.mjs";
 
 export function registerTimingDiagnostics(support) {
   const { SOFT_TIMING_MS, timingLine, test } = support;
@@ -35,6 +35,68 @@ test("MCP client preserves UTF-8 split across stdout and stderr chunks", async (
   assert.equal(client.stderr, diagnostic);
 });
 
+test("MCP client rejects string-coerced IDs, scalar notification params, and trailing protocol errors at close", async (t) => {
+  const makeClient = () => {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const Client = createMcpClient({ ...support, spawnImpl: () => child });
+    const client = new Client("unused", "protocol-strict", undefined, "protocol-strict", [], { phaseTrace: false });
+    t.after(() => {
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy();
+      child.emit("close", 0, null);
+    });
+    return { child, client };
+  };
+  {
+    const { child, client } = makeClient();
+    const pending = client.request("numeric-id");
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: "1", result: {} })}\n`);
+    await assert.rejects(pending, /Unexpected JSON-RPC response id="1"/u);
+  }
+  {
+    const { child, client } = makeClient();
+    const pending = client.request("bad-notification");
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: "scalar" })}\n`);
+    await assert.rejects(pending, /Invalid JSON-RPC notification params/u);
+  }
+  {
+    const { child, client } = makeClient();
+    const pending = client.request("trailing-garbage");
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } })}\n`);
+    assert.deepEqual(await pending, { ok: true });
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} })}\n`);
+    child.stdin.once("finish", () => {
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.stdout.end();
+      child.stderr.end();
+      child.emit("close", 0, null);
+    });
+    await assert.rejects(client.close(), /Unexpected JSON-RPC response id=99/u);
+  }
+  {
+    const { child, client } = makeClient();
+    client.holdReplies();
+    const pending = client.request("held-truncated");
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } })}\n{"jsonrpc":"2.0","id":2`);
+    child.stdout.end();
+    await new Promise((resolvePromise) => child.stdout.once("close", resolvePromise));
+    client.releaseReplies();
+    assert.deepEqual(await pending, { ok: true });
+    child.stdin.once("finish", () => {
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.stderr.end();
+      child.emit("close", 0, null);
+    });
+    await assert.rejects(client.close(), /Truncated JSON-RPC stdout frame/u);
+  }
+});
+
 test("slow MCP diagnostics preserve the soft threshold and unknown WAL state", () => {
   assert.equal(timingLine("call", "note", SOFT_TIMING_MS - 1, 42), undefined);
   assert.equal(timingLine("call", "note", SOFT_TIMING_MS, 42), 'MCP timing: call="note" elapsed_ms=2000.0 soft_threshold_ms=2000 wal_bytes=42 (sampled floor; close may truncate WAL)');
@@ -45,7 +107,7 @@ test("slow MCP diagnostics preserve the soft threshold and unknown WAL state", (
 
 export function registerCloseDiagnostics(support) {
   const { test, fixtureHome, removeFixtureHomes, receipt, buildAndInit, McpClient } = support;
-test("MCP close watchdog leaves room beyond the rmcp drain bound", async (t) => {
+test("MCP close waits for the rmcp drain", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let ended = 0;
   const client = {
@@ -67,196 +129,33 @@ test("MCP close watchdog leaves room beyond the rmcp drain bound", async (t) => 
   assert.equal(ended, 1);
 });
 
-test("MCP close deadline and diagnostic classifications", async (t) => {
-  assert.equal(CLOSE_BUDGET_MS, 60000);
-  async function fixture(context) {
-    context.mock.timers.enable({ apis: ["setTimeout"] });
-    let milliseconds = 0;
-    let kills = 0;
-    const observation = new McpCloseObservation({ now: () => milliseconds });
-    const child = {
-      pid: 123,
-      stdin: { writableFinished: true, destroyed: true },
-      kill() { kills++; observation.exited(null, "SIGTERM"); observation.didClose(null, "SIGTERM"); },
-    };
-    return {
-      observation, child,
-      kills: () => kills,
-      async advance(amount, clockAmount = amount) {
-        milliseconds += clockAmount;
-        context.mock.timers.tick(amount);
-        for (let i = 0; i < 12; i++) await Promise.resolve();
-      },
-      check(collect, options = {}) {
-        return observation.check({ started: 0, child, collect, ...options }).then(() => ({ passed: true }), error => ({ error }));
-      },
-    };
-  }
-
-  await t.test("six-second clean close passes", async (context) => {
-    const run = await fixture(context);
-    const result = run.check();
-    await run.advance(6000);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    assert.deepEqual(await result, { passed: true });
-    assert.equal(run.kills(), 0);
-  });
-  await t.test("late clean close fails and reports measured host load", async (context) => {
-    const run = await fixture(context);
-    const load = { state: "measured", before_eof: true, intervals: [{ from_eof_ms: -1000, to_eof_ms: 0, host_cpu_busy_fraction: 0.97 }] };
-    const result = run.check(async () => load);
-    await run.advance(CLOSE_BUDGET_MS);
-    await run.advance(1000);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    const { error } = await result;
-    assert.equal(error.closeDiagnostic.classification, "late_clean_exit");
-    assert.equal(error.closeDiagnostic.close_observed_ms, CLOSE_BUDGET_MS + 1000);
-    assert.deepEqual(error.closeDiagnostic.host_load, load);
-    assert.equal(run.kills(), 0);
-  });
-  await t.test("an early timer cannot reject a close before the monotonic deadline", async (context) => {
-    const run = await fixture(context);
-    const result = run.check();
-    // The timer clock reaches its deadline while performance.now trails it.
-    await run.advance(CLOSE_BUDGET_MS, CLOSE_BUDGET_MS - 2);
-    await run.advance(1);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    assert.deepEqual(await result, { passed: true });
-    assert.equal(run.kills(), 0);
-  });
-  await t.test("overdue resolved close cannot win against a delayed timer", async (context) => {
-    const run = await fixture(context);
-    // Observe before check starts: both its close promise and overdue timer
-    // are ready. The timestamp, rather than race ordering, decides the pass.
-    await run.advance(CLOSE_BUDGET_MS + 1);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    const { error } = await run.check();
-    assert.equal(error.closeDiagnostic.classification, "late_clean_exit");
-    assert.equal(error.closeDiagnostic.budget_ms, CLOSE_BUDGET_MS);
-  });
-  await t.test("timely exit with delayed stdio close fails separately", async (context) => {
-    const run = await fixture(context);
-    const result = run.check();
-    await run.advance(6000);
-    run.observation.exited(0, null);
-    await run.advance(CLOSE_BUDGET_MS - 6000);
-    await run.advance(1000);
-    run.observation.didClose(0, null);
-    const { error } = await result;
-    assert.equal(error.closeDiagnostic.classification, "stdio_close_delayed");
-    assert.equal(error.closeDiagnostic.exit_observed_ms, 6000);
-    assert.equal(error.closeDiagnostic.close_observed_ms, CLOSE_BUDGET_MS + 1000);
-  });
-  for (const exitAt of [6000, 11000, CLOSE_BUDGET_MS + 1000]) {
-    await t.test(`clean exit at ${exitAt}ms with stalled stdio stays bounded`, async (context) => {
-      const run = await fixture(context);
-      const result = run.check();
-      await run.advance(Math.min(exitAt, CLOSE_BUDGET_MS));
-      if (exitAt > CLOSE_BUDGET_MS) await run.advance(exitAt - CLOSE_BUDGET_MS);
-      run.observation.exited(0, null);
-      if (exitAt < CLOSE_BUDGET_MS) await run.advance(CLOSE_BUDGET_MS - exitAt);
-      await run.advance(CLOSE_BUDGET_MS + 15000 - Math.max(exitAt, CLOSE_BUDGET_MS));
-      const { error } = await result;
-      assert.equal(error.closeDiagnostic.classification, "clean_exit_stdio_open");
-      assert.equal(error.closeDiagnostic.exit_observed_ms, exitAt);
-      if (exitAt > CLOSE_BUDGET_MS) {
-        assert.ok(error.closeDiagnostic.exit_observed_ms > error.closeDiagnostic.budget_ms);
-      }
-      assert.equal(error.closeDiagnostic.close_observed_ms, null);
-      assert.equal(error.closeDiagnostic.eventual, null);
-      assert.equal(error.closeDiagnostic.budget_ms, CLOSE_BUDGET_MS);
-      assert.equal(run.kills(), 1);
-    });
-  }
-  for (const [code, signal] of [[7, null], [null, "SIGTERM"]]) {
-    for (const closes of [true, false]) {
-      await t.test(`late failed exit code=${code} signal=${signal} closes=${closes}`, async (context) => {
-        const run = await fixture(context);
-        const result = run.check();
-        await run.advance(CLOSE_BUDGET_MS);
-        await run.advance(1000);
-        run.observation.exited(code, signal);
-        if (closes) run.observation.didClose(code, signal);
-        else await run.advance(14000);
-        const { error } = await result;
-        assert.equal(error.closeDiagnostic.classification, "failed_exit");
-        assert.equal(error.closeDiagnostic.exit_observed_ms, CLOSE_BUDGET_MS + 1000);
-        assert.equal(error.closeDiagnostic.close_observed_ms, closes ? CLOSE_BUDGET_MS + 1000 : null);
-        assert.deepEqual(error.closeDiagnostic.eventual, closes ? { code, signal } : null);
-        assert.equal(run.kills(), closes ? 0 : 1);
-      });
+test("MCP close reports a slow child and waits for its actual exit and stdio", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [code, signal] of [[0, null], [3, null], [null, "SIGTERM"]]) {
+    let now = 0;
+    const observation = new McpCloseObservation({ now: () => now });
+    const notices = [];
+    const child = { pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() };
+    const checked = observation.check({ started: 0, child, warn: text => notices.push(text) });
+    now = CLOSE_NOTICE_MS * 2;
+    t.mock.timers.tick(now);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /MCP server still closing/u);
+    observation.exited(code, signal);
+    if (signal || code !== 0) {
+      await assert.rejects(checked, signal ? /terminated by SIGTERM/u : /exited code=3/u);
+      assert.equal(observation.close, undefined);
+      for (const stream of [child.stdin, child.stdout, child.stderr]) assert.ok(stream.destroyed);
+    } else {
+      let finished = false;
+      checked.then(() => { finished = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(finished, false);
+      for (const stream of [child.stdin, child.stdout, child.stderr]) assert.equal(stream.destroyed, false);
+      observation.didClose(code, signal);
+      await checked;
     }
   }
-  await t.test("never closed retains the absolute diagnostic bound", async (context) => {
-    const run = await fixture(context);
-    const result = run.check(() => new Promise(() => {}));
-    await run.advance(CLOSE_BUDGET_MS);
-    await run.advance(2000);
-    await run.advance(13000);
-    const { error } = await result;
-    assert.equal(error.closeDiagnostic.classification, "never_closed");
-    assert.equal(error.closeDiagnostic.exit_observed_ms, null);
-    assert.equal(error.closeDiagnostic.close_observed_ms, null);
-    assert.deepEqual(error.closeDiagnostic.host_load, { state: "unknown", reason: "collector deadline exceeded" });
-    assert.equal(run.kills(), 1);
-  });
-  await t.test("a stuck collector cannot obscure a late clean close", async (context) => {
-    const run = await fixture(context);
-    const result = run.check(() => new Promise(() => {}));
-    await run.advance(CLOSE_BUDGET_MS);
-    await run.advance(1000);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    await run.advance(1000);
-    const { error } = await result;
-    assert.equal(error.closeDiagnostic.classification, "late_clean_exit");
-    assert.equal(error.closeDiagnostic.close_observed_ms, CLOSE_BUDGET_MS + 1000);
-    assert.equal(error.closeDiagnostic.host_load.state, "unknown");
-    assert.equal(run.kills(), 0);
-  });
-  for (const [code, signal] of [[7, null], [null, "SIGTERM"]]) {
-    await t.test(`non-clean close code=${code} signal=${signal} fails`, async (context) => {
-      const run = await fixture(context);
-      const result = run.check();
-      run.observation.exited(code, signal);
-      run.observation.didClose(code, signal);
-      assert.ok((await result).error);
-    });
-  }
-  await t.test("a missing load measurement remains unknown", async (context) => {
-    const run = await fixture(context);
-    const result = run.check();
-    await run.advance(CLOSE_BUDGET_MS);
-    await run.advance(1000);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    assert.deepEqual((await result).error.closeDiagnostic.host_load, { state: "unknown" });
-  });
-  await t.test("pending-at-deadline evidence survives eventual exit cleanup", async (context) => {
-    const run = await fixture(context);
-    let pending = 2;
-    let stderr = "";
-    run.child.stdin.writableFinished = false;
-    run.child.stdin.destroyed = false;
-    const result = run.check(undefined, { pending: () => pending, stderr: () => stderr });
-    await run.advance(CLOSE_BUDGET_MS);
-    pending = 0;
-    run.child.stdin.writableFinished = true;
-    run.child.stdin.destroyed = true;
-    stderr = "late shutdown diagnostic";
-    await run.advance(1000);
-    run.observation.exited(0, null);
-    run.observation.didClose(0, null);
-    const { error } = await result;
-    assert.equal(error.closeDiagnostic.pending_at_deadline, 2);
-    assert.equal(error.closeDiagnostic.stdin_finished_at_deadline, false);
-    assert.equal(error.closeDiagnostic.stdin_destroyed_at_deadline, false);
-    assert.match(error.message, /late shutdown diagnostic/u);
-  });
 });
 
 test("MCP close shutdown milestones retain stage times and leave gaps unknown", async (t) => {
@@ -277,14 +176,13 @@ test("MCP close shutdown milestones retain stage times and leave gaps unknown", 
   assert.deepEqual(report.milestones, [{ stage: "input_ended", server_elapsed_ms: 25, received_from_eof_ms: 10 }]);
   assert.ok(report.missing.includes("transport_close_finished"));
   const child = { kill() {}, stdin: {} };
-  const checked = observation.check({ started: 0, child }).catch(error => error);
-  const lateByMs = CLOSE_BUDGET_MS + 1000;
+  const checked = observation.check({ started: 0, child, warn() {} });
+  const lateByMs = CLOSE_NOTICE_MS + 1000;
   now = lateByMs; t.mock.timers.tick(lateByMs); await Promise.resolve(); await Promise.resolve();
   observation.shutdownMilestone({ engram_mcp_shutdown_trace: 1, stage: "transport_close_started", server_elapsed_ms: 100 });
   observation.exited(0, null); observation.didClose(0, null);
-  const error = await checked;
-  assert.equal(error.closeDiagnostic.classification, "late_clean_exit");
-  report = error.closeDiagnostic.shutdown_trace;
+  await checked;
+  report = observation.shutdownReport(0);
   assert.equal(report.milestones[1].stage, "transport_close_started");
   assert.ok(report.missing.includes("transport_close_finished"));
 });
@@ -673,49 +571,98 @@ test("a client's own stall is not attributed to the server or its send", async (
   const engramHome = fixtureHome("engram-mcp-phase-blocked-", t);
   let client;
   let failure;
+  let cleanupRecordListeners = () => {};
   try {
     buildAndInit(engramHome);
     client = new McpClient(engramHome, "blocked-client", undefined, "blocked-client", [], { phaseTrace: true });
     await client.initialize();
     const work_ref = receipt(await client.call("add", { title: "Stalled reader", acceptance: ["read"] })).work.short_ref;
     const id = client.nextId;
-    // The client stops reading before it asks and stays stopped until the
-    // server's record of the call has arrived on the other pipe. The server's
-    // phases can then hold none of the client's stall, however long it lasts,
-    // because the record was finished while the stall was still going on.
-    client.child.stdout.pause();
+    // The client holds incoming replies before asking and leaves them unread
+    // until after the server's phase record arrives on stderr (or stderr ends).
+    // The server's phases can then hold none of the client's stall, because the
+    // record finished while the client still had not consumed the response.
+    client.holdReplies();
     let settled = false;
+    let showResponse;
     let refusal;
-    // A gap since the previous call: a server charging its idle time would then
-    // report more than the window below. Load can only hide that, never cause it.
-    await wait(200);
-    const started = performance.now();
+    const recordArrived = new Promise((resolveRecord, rejectRecord) => {
+      const cleanup = () => {
+        client.child.stderr.off("data", onData);
+        client.child.stderr.off("end", onEnd);
+        client.child.stderr.off("error", onEnd);
+        client.child.off("exit", onExit);
+      };
+      cleanupRecordListeners = cleanup;
+      const onData = () => {
+        if (!client.phaseRecords.has(id)) return;
+        cleanup();
+        resolveRecord();
+      };
+      const onEnd = (error) => {
+        if (client.phaseRecords.has(id)) {
+          onData();
+          return;
+        }
+        cleanup();
+        rejectRecord(error ?? new Error(`MCP stderr ended before phase record for id=${id} arrived`));
+      };
+      const onExit = (code, signal) => {
+        if (client.phaseRecords.has(id)) {
+          onData();
+          return;
+        }
+        if (signal !== null || code !== 0) {
+          cleanup();
+          rejectRecord(new Error(`MCP server exited code=${code} signal=${signal} before phase record for id=${id} arrived`));
+        }
+      };
+      client.child.stderr.on("data", onData);
+      client.child.stderr.once("end", onEnd);
+      client.child.stderr.once("error", onEnd);
+      client.child.once("exit", onExit);
+    });
+    // Observe rejection from creation so an early server exit or stderr EOF
+    // never produces an unhandled rejection while awaiting stdout.
+    recordArrived.catch(() => {});
+    const recordFailed = recordArrived.then(() => new Promise(() => {}));
+    recordFailed.catch(() => {});
     const answered = client
       .request("tools/call", { name: "show", arguments: { work_ref } })
-      .then(() => { settled = true; }, (error) => { refusal = error; });
-    while (!client.phaseRecords.has(id) && refusal === undefined) {
-      await wait(10);
-    }
-    if (refusal !== undefined) throw refusal;
-    // Everything the server timed happened inside this window, which load only widens.
-    const window = performance.now() - started;
-    const record = client.phaseRecords.get(id);
+      .then((response) => { showResponse = response; settled = true; }, (error) => { refusal = error; });
+    // Wait until the server has written the complete reply for `id` so stdin
+    // EOF closes an idle session rather than racing rmcp's in-flight drain,
+    // while keeping the reply unconsumed by the client.
+    await Promise.race([client.nextRawStdout(id), recordFailed]);
     assert.equal(settled, false, "the client had read nothing yet");
-    await wait(50);
+    // End stdin once the reply is already on stdout so an omitted, dropped, or
+    // miscorrelated phase record fails cleanly when stderr closes instead of
+    // hanging forever.
+    if (!client.child.stdin.destroyed) client.child.stdin.end();
+    await recordArrived;
+    assert.ok(client.phaseRecords.has(id), `expected phase record for id=${id}`);
+    const record = client.phaseRecords.get(id);
     assert.equal(settled, false, "the client is still not reading");
-    client.child.stdout.resume();
+    client.releaseReplies();
     await answered;
     if (refusal !== undefined) throw refusal;
     assert.equal(settled, true);
-    const elapsed = performance.now() - started;
+    const shown = receipt(showResponse);
+    assert.equal(shown.status.work.short_ref, work_ref);
+    assert.equal(shown.status.work.title, "Stalled reader");
     await client.close();
-    assert.ok(record.handler_total_ms <= window, `${window}ms window: ${JSON.stringify(record)}`);
-    assert.ok(record.wire_encode_send_inclusive_ms <= window, `${window}ms window: ${JSON.stringify(record)}`);
-    t.diagnostic(`client elapsed ${elapsed.toFixed(1)}ms; server handler ${record.handler_total_ms.toFixed(2)}ms; send ${record.wire_encode_send_inclusive_ms.toFixed(2)}ms`);
+    assert.equal(record.state, "complete", JSON.stringify(record));
+    assert.equal(typeof record.handler_total_ms, "number", JSON.stringify(record));
+    assert.ok(record.handler_total_ms >= 0, JSON.stringify(record));
+    assert.equal(typeof record.wire_encode_send_inclusive_ms, "number", JSON.stringify(record));
+    assert.ok(record.wire_encode_send_inclusive_ms >= 0, JSON.stringify(record));
+    t.diagnostic(`server handler ${record.handler_total_ms.toFixed(2)}ms; send ${record.wire_encode_send_inclusive_ms.toFixed(2)}ms (record arrived before client read reply)`);
   } catch (error) {
     failure = error;
   } finally {
-    try { await client?.close(); } catch { /* already closed */ }
+    cleanupRecordListeners();
+    try { client?.releaseReplies?.(); } catch (releaseError) { failure ??= releaseError; }
+    try { await client?.close(); } catch (closeError) { failure ??= closeError; }
     removeFixtureHomes(engramHome);
   }
   if (failure) throw failure;

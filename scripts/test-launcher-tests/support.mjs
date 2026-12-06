@@ -167,13 +167,43 @@ function rustWrapperFixture(root, platform) {
 }
 
 
-function copyLauncher(root, transform = (source) => source) {
+function copyLauncher(root, transform = (source) => source, { disableCleanupBudget = true, disableIdentityTimeout = true, disableRegistrationBudget = false } = {}) {
   const scripts = join(root, "scripts");
   mkdirSync(scripts, { recursive: true });
   const local = join(scripts, "test-launcher.mjs");
-  writeFileSync(local, transform(readFileSync(launcher, "utf8")));
+  let launcherSource = readFileSync(launcher, "utf8");
+  if (disableIdentityTimeout) {
+    const updated = launcherSource.replace(/\bconst identityQueryMs = [^;]+;/u, "const identityQueryMs = undefined;");
+    assert.notEqual(updated, launcherSource, "expected identityQueryMs constant in test-launcher.mjs");
+    launcherSource = updated;
+  }
+  writeFileSync(local, transform(launcherSource));
   for (const name of launcherSupportFiles) copyFileSync(join(dirname(launcher), name), join(scripts, name));
+  if (disableCleanupBudget) {
+    const jobSourcePath = join(scripts, "launcher-process-job.cs");
+    const jobSource = readFileSync(jobSourcePath, "utf8");
+    const updated = jobSource.replace(/\bconst int CleanupBudgetMs = [^;]+;/u, "const int CleanupBudgetMs = Int32.MaxValue;");
+    assert.notEqual(updated, jobSource, "expected CleanupBudgetMs constant in launcher-process-job.cs");
+    writeFileSync(jobSourcePath, updated);
+  }
+  if (disableRegistrationBudget) {
+    const regPath = join(scripts, "test-run-registration.mjs");
+    const regSource = readFileSync(regPath, "utf8");
+    const regUpdated = regSource
+      .replace(/\btimer = setTimeout\([^\n]*registration-timeout[^\n]*\);/u, "timer = undefined;")
+      .replace(/\bremainingMs:\s*Math\.max\([^\n]+\),/u, "remainingMs: budgetMs,");
+    assert.notEqual(regUpdated, regSource, "expected registration timeout and remainingMs in copied test-run-registration.mjs");
+    assert.ok(regUpdated.includes("timer = undefined;") && regUpdated.includes("remainingMs: budgetMs,"));
+    writeFileSync(regPath, regUpdated);
+  }
   return local;
+}
+
+function withoutIdentityTimeout(t, probes) {
+  const realPowerShell = probes.powershell;
+  const realPs = probes.ps;
+  t.mock.method(probes, "powershell", (script, probeEnv, context) => realPowerShell(script, probeEnv, { ...context, timeout: null }));
+  t.mock.method(probes, "ps", (pid, context) => realPs(pid, { ...context, timeout: null }));
 }
 
 
@@ -221,16 +251,17 @@ const rewriteResults = (runDir, change) => {
 };
 
 
-function parkingBroker(t, root) {
+function parkingBroker(t, root, { waitForReadyByte = false } = {}) {
   // Both processes resolve this short socket path from the same fixture cwd.
   const address = process.platform === "win32" ? `\\\\.\\pipe\\engram-${randomUUID()}` : ".git/stage.sock";
   const broker = spawn(process.execPath, ["-e", `
     const sockets = new Set();
     const server = require('node:net').createServer(socket => {
       sockets.add(socket);
-      socket.on('close', () => { sockets.delete(socket); process.send('closed'); });
+      socket.on('close', () => { sockets.delete(socket); if (process.connected) process.send('closed'); });
       socket.on('error', () => socket.destroy());
-      process.send('connected');
+      if (${waitForReadyByte}) socket.once('data', () => process.send('ready'));
+      else process.send('connected');
     });
     process.on('message', message => { if (message === 'release') for (const socket of sockets) socket.write('x'); });
     process.on('disconnect', () => { for (const socket of sockets) socket.destroy(); server.close(); });
@@ -252,5 +283,5 @@ function parkingBroker(t, root) {
 }
 
 
-  return { env, entryUrl, launcher, launcherSupportFiles, launcherFixtureFiles, stage, json, logPath, withPrependedPath, git, fixtureFailureSnapshot, repository, rustPhaseArgs, rustIsolatedArgs, rustPhaseCalls, rustWrapperFixture, copyLauncher, nodeFixtureExecutable, parseRecord, directoryBytes, rewriteResults, parkingBroker };
+  return { env, entryUrl, launcher, launcherSupportFiles, launcherFixtureFiles, stage, json, logPath, withPrependedPath, git, fixtureFailureSnapshot, repository, rustPhaseArgs, rustIsolatedArgs, rustPhaseCalls, rustWrapperFixture, copyLauncher, withoutIdentityTimeout, nodeFixtureExecutable, parseRecord, directoryBytes, rewriteResults, parkingBroker };
 }

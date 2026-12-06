@@ -220,7 +220,10 @@ impl WriterAdmissionWindow {
 
     fn remaining(&self) -> Duration {
         #[cfg(test)]
-        if let Some(now) = test_policy::now() {
+        if let Some(now) = test_policy::now().or_else(|| {
+            crate::storage::operation_deadline::test_clock_active()
+                .then(crate::storage::operation_deadline::now)
+        }) {
             let started = *self.started.get_or_init(|| now);
             return self
                 .budget
@@ -363,6 +366,15 @@ impl SqliteStore {
         } else {
             if bounded {
                 self.connection.busy_timeout(allowance)?;
+                #[cfg(test)]
+                if test_policy::is_installed() {
+                    let installed = Duration::from_millis(u64::from(self.connection.query_row(
+                        "PRAGMA busy_timeout",
+                        [],
+                        |row| row.get::<_, u32>(0),
+                    )?));
+                    test_policy::observe_native_busy_timeout(installed);
+                }
             }
             None
         };
@@ -631,6 +643,10 @@ mod tests;
 pub(crate) use test_policy::advance_writer_admission_window;
 #[cfg(test)]
 pub(crate) use test_policy::last_writer_admission_allowance;
+#[cfg(test)]
+pub(crate) use test_policy::last_writer_admission_native_busy_timeout;
+#[cfg(test)]
+pub(crate) use test_policy::with_frozen_writer_admission_policy;
 #[cfg(test)]
 pub(crate) use test_policy::with_writer_admission_test_policy;
 #[cfg(test)]

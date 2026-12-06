@@ -219,3 +219,32 @@ fn a_store_in_a_missing_directory_takes_no_lock() {
     assert!(!lock_path(&database).exists());
     assert!(!database.parent().expect("parent").exists());
 }
+
+#[test]
+fn acquire_waits_until_its_timeout_limit_before_refusing_busy() {
+    let directory = crate::test_support::temp_home().expect("temp home");
+    let database = directory.path().join("work.sqlite3");
+    let mut held = OpenGuard::acquire(&database, short_wait()).expect("first opener");
+    let limit = Duration::from_secs(1);
+    let target = database.clone();
+    let (result, waited) = std::thread::spawn(move || {
+        crate::storage::operation_deadline::with_test_clock(|start| {
+            let result = OpenGuard::acquire(&target, LockWait::Timeout(limit)).map(drop);
+            let waited = crate::storage::operation_deadline::now().saturating_duration_since(start);
+            (result, waited)
+        })
+    })
+    .join()
+    .expect("other opener");
+    let error = result.expect_err("the lock remained held for the whole limit");
+    assert!(
+        error.to_string().contains(OPEN_LOCK_BUSY_REFUSAL),
+        "{error}"
+    );
+    assert_eq!(store_open_refusal_kind(&error), StoreOpenRefusalKind::Busy);
+    assert!(
+        waited >= limit,
+        "acquire refused after {waited:?} before reaching its {limit:?} timeout"
+    );
+    held.release();
+}

@@ -60,6 +60,11 @@ impl Diagnostics {
         self.writer.flush(allowance)
     }
 
+    #[cfg(test)]
+    pub(crate) fn flush_unbounded(&self) -> bool {
+        self.writer.flush_unbounded()
+    }
+
     pub fn tracking_lost(&self) {
         self.writer.tracking_lost();
     }

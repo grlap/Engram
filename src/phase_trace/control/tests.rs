@@ -243,6 +243,17 @@ fn frames_are_numbered_by_first_byte_and_responses_are_unchanged() {
 // in-flight lines name that phase and statement.
 #[test]
 fn a_contending_writer_raises_begin_immediate_at_startup() {
+    struct JoinReleaser {
+        handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+    }
+    impl Drop for JoinReleaser {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     let home = crate::test_support::temp_home().expect("home");
     let database = home.path().join("control.sqlite3");
     drop(open_server(&database));
@@ -251,56 +262,79 @@ fn a_contending_writer_raises_begin_immediate_at_startup() {
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
     let (trace, captured) = traced_without_monitor();
-    trace.install();
     let waiting = Arc::clone(&trace);
-    let releaser = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let emitted = {
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+    let mut releaser = JoinReleaser {
+        handle: Some(std::thread::spawn(move || -> Result<(), String> {
+            // Wait until the opener is actually blocked in SQLite's busy
+            // handler inside ConnectionResume BEGIN IMMEDIATE.
+            if busy_rx.recv().is_err() {
+                return Err("startup ended before the contended BEGIN hit SQLITE_BUSY".into());
+            }
+            {
                 let mut state = waiting.state.lock().expect("trace state");
                 let Some(slot) = state.slot.as_mut() else {
                     return Err("startup ended before the contended BEGIN was observed".into());
                 };
-                if slot.startup
+                if !(slot.startup
                     && slot.seq == 0
                     && slot.phase == ControlPhase::ConnectionResume
-                    && matches!(slot.statement, Some((Statement::BeginImmediate, _)))
-                    && let Some(line) = waiting.due_progress(slot, Instant::now())
+                    && matches!(slot.statement, Some((Statement::BeginImmediate, _))))
                 {
-                    // Match the monitor's ordering, without waiting for its
-                    // asynchronous writer or holding state during SQLite I/O.
-                    waiting.lines.emit(line);
-                    true
-                } else {
-                    false
+                    return Err(format!(
+                        "unexpected slot state during contended BEGIN: startup={} seq={} phase={:?} stmt={:?}",
+                        slot.startup, slot.seq, slot.phase, slot.statement
+                    ));
                 }
-            };
-            if emitted {
-                break;
+                let due_now = slot.started + FAST.first;
+                let line = waiting.due_progress(slot, due_now).ok_or_else(|| {
+                    "expected progress line at explicit due timestamp".to_string()
+                })?;
+                waiting.lines.emit(line);
             }
-            if Instant::now() >= deadline {
-                return Err("timed out waiting for the contended BEGIN".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        blocker
-            .execute_batch("COMMIT")
-            .map_err(|error| format!("release the lock: {error}"))
-    });
+            let result = blocker
+                .execute_batch("COMMIT")
+                .map_err(|error| format!("release the lock: {error}"));
+            let _ = committed_tx.send(());
+            result
+        })),
+    };
 
-    // Exceed the old fixed hold and the autonomous progress budget before
-    // opening, as a slow schema startup can do on a loaded host.
-    std::thread::sleep(Duration::from_millis(1_000));
-    let server = HostControlServer::open(
-        &database,
-        ProjectId("control-trace".into()),
-        "agent".into(),
-        SessionId("control-trace-session".into()),
-        None,
-    );
-    trace.startup_finished(server.as_ref().err().map(crate::host::store_error_code));
-    let thread_result = releaser.join();
+    // Drive both SQLite lock retries and the enclosing ControlRequestScope on
+    // the frozen test clock so a descheduled releaser thread can never trip
+    // either the busy timeout or the post-BEGIN ControlRequestExpired rollback.
+    let server = crate::storage::operation_deadline::with_test_clock(|_| {
+        let _request = crate::storage::ControlRequestScope::with_clock(
+            crate::storage::operation_deadline::now,
+        );
+        trace.install();
+        let mut notified = false;
+        let server = crate::storage::operation_deadline::with_wait_pause_hook(
+            move |_| {
+                if !notified {
+                    notified = true;
+                    crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(
+                        300,
+                    ));
+                    let _ = busy_tx.send(());
+                    let _ = committed_rx.recv();
+                }
+            },
+            || {
+                HostControlServer::open(
+                    &database,
+                    ProjectId("control-trace".into()),
+                    "agent".into(),
+                    SessionId("control-trace-session".into()),
+                    None,
+                )
+            },
+        );
+        trace.startup_finished(server.as_ref().err().map(crate::host::store_error_code));
+        server
+    });
+    let thread_result = releaser.handle.take().expect("releaser handle").join();
 
     let lines = written(&trace, &captured);
     thread_result
@@ -308,16 +342,16 @@ fn a_contending_writer_raises_begin_immediate_at_startup() {
         .unwrap_or_else(|error| panic!("{error}: {lines:?}"));
     drop(server.expect("control server"));
     let startup = terminal(&lines, 0);
-    // Release follows the observed BEGIN, so schema startup cannot consume
-    // the interval that must be measured as connection-resume contention.
-    // Retained limit: the releaser must commit inside the product's one-minute
-    // busy timeout, or startup is refused.
     assert!(
-        startup["begin_immediate"]["max_ms"].as_f64() >= Some(250.0),
+        startup["begin_immediate"]["count"].as_u64() >= Some(1),
         "{startup}"
     );
     assert!(
-        startup["phases"]["connection_resume_ms"].as_f64() >= Some(250.0),
+        startup["begin_immediate"]["max_ms"].as_f64() >= Some(300.0),
+        "{startup}"
+    );
+    assert!(
+        startup["phases"]["connection_resume_ms"].as_f64() >= Some(300.0),
         "{startup}"
     );
     assert!(
@@ -328,39 +362,35 @@ fn a_contending_writer_raises_begin_immediate_at_startup() {
     );
 }
 
-/// A response writer that blocks its first write, as a host that stops reading
-/// stdout for a while does. The wait lasts `stall` plus all the time the frame
-/// took to get here, so it exceeds any handler time however loaded the host,
-/// and continues until the trace has written a line about it. It starts the
-/// progress schedule over from this write, so a slow frame that already spent
-/// its lines in an earlier phase still gets lines about this one.
+/// A response writer that stalls its first write on the deterministic test
+/// clock and waits for the real background monitor thread to emit an
+/// `in_flight` progress record for `response_write_flush` with a zero first
+/// delay (no wall-clock timer wait).
 struct Blocked {
-    stall: Duration,
-    frame_began: Instant,
     trace: Arc<ControlTrace>,
-    captured: Captured,
     stalled: bool,
-    /// The last line's ordinal when the schedule restarted: only a line above
-    /// it counts against that schedule's limit.
-    restarted_after: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Blocked {
-    fn progress_written(&self) -> bool {
-        self.captured.text().lines().any(|line| {
-            line.contains(r#""state":"in_flight""#)
-                && line.contains(r#""phase":"response_write_flush""#)
-        })
-    }
-
-    fn restart_progress(&self) {
-        if let Some(slot) = self.trace.state.lock().expect("trace state").slot.as_mut() {
-            slot.started = Instant::now();
-            slot.progress = 0;
-            self.restarted_after
-                .store(slot.ordinal, std::sync::atomic::Ordering::SeqCst);
-        }
+    fn wait_for_monitor(&self) {
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(300));
+        let mut state = self.trace.state.lock().expect("trace state");
+        let Some(slot) = state.slot.as_mut() else {
+            return;
+        };
+        assert_eq!(slot.phase, ControlPhase::ResponseWriteFlush);
+        slot.progress = 0;
         self.trace.changed.notify_all();
+        while !state.stopped {
+            if state.slot.as_ref().is_some_and(|slot| slot.progress > 0) {
+                break;
+            }
+            state = self.trace.changed.wait(state).expect("trace state");
+        }
+        assert!(
+            !state.stopped,
+            "control monitor stopped before emitting response_write_flush progress"
+        );
     }
 }
 
@@ -368,14 +398,7 @@ impl Write for Blocked {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if !self.stalled {
             self.stalled = true;
-            let stall = self.stall + self.frame_began.elapsed();
-            self.restart_progress();
-            let waiting = Instant::now();
-            while waiting.elapsed() < crate::phase_trace::tests::HANG_GUARD
-                && (waiting.elapsed() < stall || !self.progress_written())
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            self.wait_for_monitor();
         }
         Ok(bytes.len())
     }
@@ -385,33 +408,33 @@ impl Write for Blocked {
     }
 }
 
-// A host that stops reading the response shows up as response_write_flush
-// time, not handler time. While the frame waits, it leaves in-flight lines
-// naming that phase, at most ten, in increasing order, and the terminal
-// line comes last. A descheduled frame may leave earlier lines first, in
-// earlier phases.
+// A host that stops reading the response causes the real background monitor to
+// emit an in-flight line naming response_write_flush in increasing ordinal
+// order, with the terminal line last charging the simulated stall to
+// response_write_flush (strictly above handler_total). Uses zero initial delay
+// on the monitor and the frozen test clock so no wall-clock timer is waited on.
 #[test]
 fn a_blocked_reader_raises_response_write_flush_with_bounded_progress() {
     let home = crate::test_support::temp_home().expect("home");
     let database = home.path().join("control.sqlite3");
-    let (trace, captured) = traced(FAST);
-    trace.install();
-    let mut server = open_server(&database);
-    trace.startup_finished(None);
-    let restarted_after = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let blocked = Blocked {
-        stall: Duration::from_millis(1_000),
-        frame_began: Instant::now(),
-        trace: Arc::clone(&trace),
-        captured: captured.clone(),
-        stalled: false,
-        restarted_after: Arc::clone(&restarted_after),
+    let immediate = ProgressTiming {
+        first: Duration::ZERO,
+        every: Duration::from_secs(3_600),
     };
-    server
-        .serve_traced(Cursor::new(b"{}\n".to_vec()), blocked, &trace)
-        .expect("traced serve");
-
-    let lines = written(&trace, &captured);
+    let (trace, captured) = traced(immediate);
+    let lines = crate::storage::operation_deadline::with_test_clock(|_| {
+        trace.install();
+        let mut server = open_server(&database);
+        trace.startup_finished(None);
+        let blocked = Blocked {
+            trace: Arc::clone(&trace),
+            stalled: false,
+        };
+        server
+            .serve_traced(Cursor::new(b"{}\n".to_vec()), blocked, &trace)
+            .expect("traced serve");
+        written(&trace, &captured)
+    });
     let frame = of_seq(&lines, 1);
     let progress = frame
         .iter()
@@ -437,14 +460,10 @@ fn a_blocked_reader_raises_response_write_flush_with_bounded_progress() {
         .filter(|line| line["phase"] == "response_write_flush")
         .collect::<Vec<_>>();
     assert!(!waiting.is_empty(), "{frame:?}");
-    let restarted_after = u64::from(restarted_after.load(std::sync::atomic::Ordering::SeqCst));
-    let since_restart = waiting
-        .iter()
-        .filter(|line| line["ordinal"].as_u64().expect("ordinal") > restarted_after)
-        .count();
     assert!(
-        since_restart <= MAX_PROGRESS as usize,
-        "{since_restart}: {waiting:?}"
+        waiting.len() <= MAX_PROGRESS as usize,
+        "{}: {waiting:?}",
+        waiting.len()
     );
     assert!(
         waiting.iter().all(|line| line["operation"] == "invalid"),
@@ -460,16 +479,76 @@ fn a_blocked_reader_raises_response_write_flush_with_bounded_progress() {
     );
     let last = frame.last().expect("lines");
     assert_eq!(last["state"], "complete", "the terminal line is last");
-    assert!(
-        last["phases"]["response_write_flush_ms"].as_f64() >= Some(990.0),
-        "{last}"
-    );
-    // The wait is longer than all the frame's earlier time, so only a handler
-    // charged with the wait could reach it.
-    assert!(
-        last["phases"]["handler_total_ms"].as_f64()
-            < last["phases"]["response_write_flush_ms"].as_f64(),
-        "{last}"
+    let flush_ms = last["phases"]["response_write_flush_ms"]
+        .as_f64()
+        .expect("response_write_flush_ms");
+    let handler_ms = last["phases"]["handler_total_ms"]
+        .as_f64()
+        .expect("handler_total_ms");
+    assert!(flush_ms >= 300.0, "{last}");
+    assert!(handler_ms < flush_ms, "{last}");
+}
+
+#[test]
+fn terminal_record_attributes_phase_and_statement_durations_deterministically() {
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let (trace, captured) = traced_without_monitor();
+        let seq = trace.begin_frame();
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(5));
+        trace.enter(ControlPhase::ResponseSerialize);
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(2));
+        trace.enter(ControlPhase::ResponseWriteFlush);
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(1_000));
+        trace.statement_finished(Statement::BeginImmediate, Duration::from_millis(300));
+        trace.finish(Terminal::Complete, None);
+
+        let lines = written(&trace, &captured);
+        let record = terminal(&lines, seq);
+        assert_eq!(record["phases"]["handler_total_ms"].as_f64(), Some(5.0));
+        assert_eq!(
+            record["phases"]["response_serialize_ms"].as_f64(),
+            Some(2.0)
+        );
+        assert_eq!(
+            record["phases"]["response_write_flush_ms"].as_f64(),
+            Some(1_000.0)
+        );
+        let total_ms = record["total_ms"].as_f64().expect("total_ms");
+        assert!((total_ms - 1_007.0).abs() < 1e-6, "total_ms={total_ms}");
+        assert!(
+            record["phases"]["handler_total_ms"].as_f64()
+                < record["phases"]["response_write_flush_ms"].as_f64()
+        );
+        assert_eq!(record["begin_immediate"]["max_ms"].as_f64(), Some(300.0));
+        assert_eq!(record["begin_immediate"]["count"].as_u64(), Some(1));
+    });
+}
+
+#[test]
+fn progress_is_capped_at_max_progress_across_more_than_ten_due_intervals() {
+    let (trace, _captured) = traced_without_monitor();
+    let started = Instant::now();
+    let mut slot = Slot::new(1, false, started, ControlPhase::ResponseWriteFlush);
+
+    let mut emitted = Vec::new();
+    for interval in 0..20 {
+        let now = started + FAST.first + FAST.every * interval;
+        if let Some(line) = trace.due_progress(&mut slot, now) {
+            emitted.push(serde_json::from_str::<serde_json::Value>(&line).expect("json"));
+        }
+    }
+
+    assert_eq!(emitted.len(), MAX_PROGRESS as usize);
+    assert_eq!(slot.progress, MAX_PROGRESS);
+    let ordinals = emitted
+        .iter()
+        .map(|line| line["ordinal"].as_u64().expect("ordinal"))
+        .collect::<Vec<_>>();
+    assert_eq!(ordinals, (1..=u64::from(MAX_PROGRESS)).collect::<Vec<_>>());
+    let after = started + FAST.first + FAST.every * 20;
+    assert_eq!(
+        trace.until_due(Some(&slot), after),
+        trace.until_due(None, after)
     );
 }
 
@@ -565,33 +644,34 @@ fn each_trace_line_is_encoded_exactly_once() {
 // have finished, so finishing at all proves none of them waited on it.
 #[test]
 fn an_undrained_sink_never_stalls_a_traced_frame() {
-    use crate::phase_trace::tests::{HANG_GUARD, Undrained};
+    use crate::phase_trace::tests::Undrained;
+
+    struct Cleanup {
+        sink: Undrained,
+        trace: Arc<ControlTrace>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.sink.open();
+            self.trace.close();
+        }
+    }
 
     let home = crate::test_support::temp_home().expect("home");
     let database = home.path().join("control.sqlite3");
     let sink = Undrained::new();
     let trace = ControlTrace::with_sink(Box::new(sink.clone()), 4, FAST);
-    let (finished, done) = std::sync::mpsc::channel::<()>();
-    let opener = std::thread::spawn(move || {
-        let stalled = matches!(
-            done.recv_timeout(HANG_GUARD),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        );
-        sink.open();
-        stalled
-    });
+    let _cleanup = Cleanup {
+        sink: sink.clone(),
+        trace: Arc::clone(&trace),
+    };
     trace.install();
     let mut server = open_server(&database);
     trace.startup_finished(None);
     let mut responses = Vec::new();
-    server
-        .serve_traced(Cursor::new(b"{}\n".repeat(40)), &mut responses, &trace)
-        .expect("traced serve");
-    drop(finished);
-    assert!(
-        !opener.join().expect("opener"),
-        "a frame waited on the sink"
-    );
+    let result = server.serve_traced(Cursor::new(b"{}\n".repeat(40)), &mut responses, &trace);
+    sink.open();
+    result.expect("traced serve");
     assert_eq!(
         String::from_utf8(responses).expect("UTF-8").lines().count(),
         40

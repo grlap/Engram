@@ -99,9 +99,7 @@ fn snapshot(root: &Path) -> String {
     text
 }
 
-// The caller polls the same owned execution while waiting, so its existing
-// watchdog bounds startup as well as cancellation. Native spawn, probe and
-// diagnostic filesystem calls remain synchronous, with no preemption claim.
+// Poll the owned execution so an early exit surfaces while awaiting readiness.
 pub(super) async fn while_running(
     root: &Path,
     run: Pin<&mut impl Future<Output = Result<RunOutput, RunError>>>,
@@ -248,40 +246,40 @@ pub(super) fn process_fixture() {
         trace.stage("exclusive-lock-held");
         if mode == "child" {
             trace.stage("before-grandchild-spawn");
-            Fixture(root.clone())
+            let mut grandchild = Fixture(root.clone())
                 .command("grandchild")
                 .stdin(Stdio::null())
                 .spawn()
                 .unwrap();
             trace.stage("after-grandchild-spawn");
+            panic!(
+                "grandchild exited unexpectedly: {}",
+                grandchild.wait().unwrap()
+            );
         }
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
     trace.stage("before-child-spawn");
-    Fixture(root.clone())
+    let mut child = Fixture(root.clone())
         .command("child")
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
     trace.stage("after-child-spawn");
+    // Cancellation and future-drop tests observe the grandchild's actual
+    // held handle in the supervisor.
     if mode == "block" {
-        // Cancellation and future-drop tests observe the grandchild's actual
-        // held handle in the supervisor. Its existing execution budget is the
-        // only startup bound; the root has no competing readiness timer.
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        let status = child.wait().unwrap();
+        panic!("child exited unexpectedly: {status}");
     }
-    let start = Instant::now();
     let mut state = lock_state_or_panic(&root, "grandchild");
     trace.stage(state.stage());
     while state != LockState::Held {
-        // Inside the supervisor's guard, so this report of the state still arrives.
         assert!(
-            start.elapsed() < HANG_GUARD / 2,
-            "root readiness expired ({state:?}): {}",
+            child.try_wait().unwrap().is_none(),
+            "child exited before grandchild readiness ({state:?}): {}",
             snapshot(&root)
         );
         std::thread::sleep(Duration::from_millis(5));

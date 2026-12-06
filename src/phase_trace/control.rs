@@ -255,7 +255,7 @@ impl Slot {
 
     /// Closes the phase in progress, adding its time, and opens `phase`.
     fn enter(&mut self, phase: ControlPhase) {
-        let now = Instant::now();
+        let now = trace_now();
         let spent = now.saturating_duration_since(self.phase_started);
         let slot = &mut self.completed[self.phase.index()];
         *slot = Some(slot.unwrap_or_default().saturating_add(spent));
@@ -263,6 +263,8 @@ impl Slot {
         self.phase_started = now;
     }
 }
+
+use super::trace_now;
 
 struct State {
     slot: Option<Slot>,
@@ -331,18 +333,42 @@ impl ControlTrace {
             encoded: EncodeCount::default(),
         });
         // Without a monitor there are no progress lines; terminal lines
-        // still come.
+        // still come, and stopped is marked so waiters never block on a
+        // missing monitor.
         let monitor = Arc::downgrade(&trace);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("engram-control-trace-monitor".into())
-            .spawn(move || monitor_loop(&monitor));
+            .spawn(move || monitor_loop(&monitor))
+            .is_err()
+        {
+            let mut state = trace
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.stopped = true;
+            trace.changed.notify_all();
+        }
         trace
     }
 
     /// Makes this the calling thread's control trace and opens the startup
     /// record, measured from `main` when its instant was taken.
     pub fn install(self: &Arc<Self>) {
-        self.install_from(PROCESS_START.get().copied().unwrap_or_else(Instant::now));
+        let started = {
+            #[cfg(test)]
+            {
+                if crate::storage::operation_deadline::test_clock_active() {
+                    crate::storage::operation_deadline::now()
+                } else {
+                    PROCESS_START.get().copied().unwrap_or_else(Instant::now)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                PROCESS_START.get().copied().unwrap_or_else(Instant::now)
+            }
+        };
+        self.install_from(started);
     }
 
     /// [`Self::install`], with startup measured from `started`.
@@ -386,7 +412,7 @@ impl ControlTrace {
             Ok(mut state) => {
                 let seq = state.next_seq;
                 state.next_seq += 1;
-                state.slot = Some(Slot::new(seq, false, Instant::now(), ControlPhase::Handler));
+                state.slot = Some(Slot::new(seq, false, trace_now(), ControlPhase::Handler));
                 seq
             }
             Err(_) => 0,
@@ -452,7 +478,7 @@ impl ControlTrace {
         if let Ok(mut state) = self.state.lock()
             && let Some(slot) = state.slot.as_mut()
         {
-            slot.statement = Some((statement, Instant::now()));
+            slot.statement = Some((statement, trace_now()));
         }
     }
 
@@ -544,7 +570,7 @@ impl ControlTrace {
         }
         line.insert(
             "total_ms".into(),
-            millis(Instant::now().saturating_duration_since(slot.started)).into(),
+            millis(trace_now().saturating_duration_since(slot.started)).into(),
         );
         // Phases reached, each with its time; a phase not reached is left
         // out, never shown as zero. Phases nest, so they are not summed.
@@ -626,6 +652,21 @@ fn millis(duration: Duration) -> f64 {
 /// [`ControlTrace::close`] stops it; the monitor holds the trace while it
 /// waits, so a trace that is never closed keeps its monitor.
 fn monitor_loop(trace: &std::sync::Weak<ControlTrace>) {
+    struct MarkStopped<'a>(&'a std::sync::Weak<ControlTrace>);
+    impl Drop for MarkStopped<'_> {
+        fn drop(&mut self) {
+            if let Some(trace) = self.0.upgrade() {
+                let mut state = trace
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.stopped = true;
+                trace.changed.notify_all();
+            }
+        }
+    }
+
+    let _mark_stopped = MarkStopped(trace);
     loop {
         let Some(trace) = trace.upgrade() else {
             return;
@@ -648,10 +689,16 @@ fn monitor_loop(trace: &std::sync::Weak<ControlTrace>) {
             && let Some(line) = trace.due_progress(slot, now)
         {
             trace.lines.emit(line);
+            trace.changed.notify_all();
         }
         drop(state);
         drop(trace);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BEGIN_START: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
 /// The SQLite trace callback of a traced control connection: it notes when
@@ -663,11 +710,34 @@ pub(crate) fn sql_event(event: rusqlite::trace::TraceEvent<'_>) {
     match event {
         rusqlite::trace::TraceEvent::Stmt(_, sql) => {
             if let Some(statement) = Statement::classify(sql) {
+                #[cfg(test)]
+                if statement == Statement::BeginImmediate
+                    && crate::storage::operation_deadline::test_clock_active()
+                {
+                    TEST_BEGIN_START.with_borrow_mut(|slot| {
+                        *slot = Some(crate::storage::operation_deadline::now());
+                    });
+                }
                 with_active(|trace| trace.statement_started(statement));
             }
         }
         rusqlite::trace::TraceEvent::Profile(statement, elapsed) => {
             if let Some(kind) = Statement::classify(&statement.sql()) {
+                #[cfg(test)]
+                let elapsed = if kind == Statement::BeginImmediate
+                    && crate::storage::operation_deadline::test_clock_active()
+                {
+                    TEST_BEGIN_START
+                        .with_borrow_mut(Option::take)
+                        .map_or(elapsed, |started| {
+                            elapsed.saturating_add(
+                                crate::storage::operation_deadline::now()
+                                    .saturating_duration_since(started),
+                            )
+                        })
+                } else {
+                    elapsed
+                };
                 with_active(|trace| trace.statement_finished(kind, elapsed));
             }
         }

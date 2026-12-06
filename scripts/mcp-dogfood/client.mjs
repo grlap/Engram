@@ -2,13 +2,46 @@ import { resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { HostLoadSamples, McpCloseObservation } from "../mcp-close.mjs";
 
-// Ends a request that will never be answered. It says nothing about speed: a
-// slow call gets a timing line. The replay of growing history that once took a
-// call 14 s is counted in Rust, at any host speed, by
-// advisory_child_guidance_stays_bounded_as_root_history_grows and
-// gate_heavy_evidence_membership_has_constant_decode_cost. A slow path those do
-// not cover has no failing check here, only that line and its phase record.
-const REQUEST_HANG_GUARD_MS = 60000;
+function failPending(pending, error) {
+  for (const { reject } of pending.values()) reject(error);
+  pending.clear();
+}
+
+function parseJsonRpcFrame(line, context = "") {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch (error) {
+    return { error: new Error(`Malformed JSON-RPC stdout frame${context}: ${line} (${error.message})`) };
+  }
+  if (!message || typeof message !== "object" || Array.isArray(message) || message.jsonrpc !== "2.0") {
+    return { error: new Error(`Invalid JSON-RPC stdout frame${context}: ${line}`) };
+  }
+  const hasId = Object.hasOwn(message, "id");
+  const hasResult = Object.hasOwn(message, "result");
+  const hasError = Object.hasOwn(message, "error");
+  const hasMethod = Object.hasOwn(message, "method");
+  if (hasMethod && typeof message.method === "string" && message.method !== "" && !hasId && !hasResult && !hasError) {
+    if (Object.hasOwn(message, "params") && (message.params === null || typeof message.params !== "object")) {
+      return { error: new Error(`Invalid JSON-RPC notification params${context}: ${line}`) };
+    }
+    return { kind: "notification", message };
+  }
+  if (hasMethod) {
+    return { error: new Error(`Unexpected JSON-RPC request frame${context}: ${line}`) };
+  }
+  const validId = typeof message.id === "string" || (typeof message.id === "number" && Number.isFinite(message.id));
+  if (!hasId || !validId) {
+    return { error: new Error(`JSON-RPC response missing valid id${context}: ${line}`) };
+  }
+  if (hasResult === hasError) {
+    return { error: new Error(`JSON-RPC response for id=${JSON.stringify(message.id)} must carry exactly one of result or error${context}: ${line}`) };
+  }
+  if (hasError && (!message.error || typeof message.error !== "object" || Array.isArray(message.error))) {
+    return { error: new Error(`JSON-RPC error response for id=${JSON.stringify(message.id)} must carry an error object${context}: ${line}`) };
+  }
+  return { kind: "response", message, hasError };
+}
 
 // Bind the one client class to the entry point's shared support closures.
 export function createMcpClient({ root, binary, SOFT_TIMING_MS, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, timingLine, recordWalSample, phaseNotice, phaseTraceLine, assertProseNamesFields, spawnImpl = spawn }) {
@@ -56,17 +89,55 @@ class McpClient {
     });
     this.closeObservation = new McpCloseObservation();
     this.hostLoad = new HostLoadSamples();
+    this.transportFailure = null;
+    this.protocolFailure = null;
+    this.heldStdout = null;
+    this.heldBuffer = "";
+    this.rawStdoutWaiters = [];
+    this.stdoutClosed = false;
     this.child.stderr.setEncoding("utf8").on("data", (chunk) => this.receiveStderr(chunk));
-    this.child.stdout.setEncoding("utf8").on("data", (chunk) => this.#receive(chunk));
+    this.child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      if (this.heldStdout !== null) {
+        this.heldStdout.push(chunk);
+        this.heldBuffer += chunk.toString("utf8");
+        this.#resolveHeldWaiters();
+        return;
+      }
+      this.#receive(chunk);
+    });
+    this.child.stdout.on("error", (error) => this.failTransport(error));
+    this.child.stdout.on("close", () => {
+      this.stdoutClosed = true;
+      this.#resolveHeldWaiters();
+      if (this.rawStdoutWaiters.length > 0) {
+        const error = new Error(`MCP stdout closed before expected held reply arrived: ${this.stderr}${this.stderrBuffer}`);
+        for (const { reject } of this.rawStdoutWaiters.splice(0)) reject(error);
+      }
+      if (this.heldStdout !== null && this.heldStdout.length > 0) return;
+      if (this.buffer.trim() !== "") {
+        this.failProtocol(new Error(`Truncated JSON-RPC stdout frame: ${this.buffer.trim()}`));
+      }
+      this.failTransport(new Error(`MCP stdout closed before answering pending requests: ${this.stderr}${this.stderrBuffer}`));
+    });
     this.closed = new Promise((resolvePromise) => {
       this.child.once("close", (code, signal) => {
         this.closeObservation.didClose(code, signal);
         this.hostLoad.stop();
         this.flushStderr();
+        this.#resolveHeldWaiters();
+        if (this.rawStdoutWaiters.length > 0) {
+          const error = new Error(`MCP server closed code=${code} signal=${signal} before expected held reply arrived: ${this.stderr}`);
+          for (const { reject } of this.rawStdoutWaiters.splice(0)) reject(error);
+        }
+        if (this.heldStdout === null || this.heldStdout.length === 0 || signal !== null || code !== 0) {
+          this.failTransport(new Error(`MCP server closed code=${code} signal=${signal}: ${this.stderr}`));
+        }
         resolvePromise({ code, signal });
       });
     });
     this.child.on("exit", (code, signal) => this.serverExited(code, signal));
+    this.child.on("error", (error) => this.failTransport(error));
+    this.child.stdin.on("error", (error) => this.failTransport(error));
   }
 
   // The phase line beside a slow call's soft-threshold line. The record
@@ -84,16 +155,99 @@ class McpClient {
     }
   }
 
+  failTransport(error) {
+    this.transportFailure ??= error;
+    for (const { reject } of this.rawStdoutWaiters.splice(0)) reject(this.transportFailure);
+    failPending(this.pending, this.transportFailure);
+  }
+
+  failProtocol(error) {
+    this.protocolFailure ??= error;
+    this.failTransport(error);
+  }
+
+  // Buffer raw stdout chunks without delivering them to pending JSON-RPC
+  // callers, simulating a client that has not consumed the server's reply yet.
+  holdReplies() {
+    this.heldStdout ??= [];
+    this.heldBuffer ??= "";
+  }
+
+  #inspectHeldResponses(expectedId) {
+    if (this.heldStdout === null || this.heldStdout.length === 0) return { matched: false };
+    if (expectedId === undefined) return { matched: true };
+    const lines = this.heldBuffer.split("\n");
+    lines.pop(); // Ignore any trailing incomplete line without a newline terminator.
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (trimmed === "") continue;
+      const parsed = parseJsonRpcFrame(trimmed, " while holding replies");
+      if (parsed.error) return { matched: false, error: parsed.error };
+      if (parsed.kind === "notification") continue;
+      if (parsed.message.id !== expectedId) {
+        return { matched: false, error: new Error(`Unexpected JSON-RPC response id while holding replies (wanted ${JSON.stringify(expectedId)}): ${trimmed}`) };
+      }
+      return { matched: true };
+    }
+    return { matched: false };
+  }
+
+  #resolveHeldWaiters() {
+    if (this.rawStdoutWaiters.length === 0) return;
+    const remaining = [];
+    for (const waiter of this.rawStdoutWaiters) {
+      const inspected = this.#inspectHeldResponses(waiter.expectedId);
+      if (inspected.error) waiter.reject(inspected.error);
+      else if (inspected.matched) waiter.resolve();
+      else remaining.push(waiter);
+    }
+    this.rawStdoutWaiters = remaining;
+  }
+
+  // Resolves once a complete newline-delimited response matching expectedId
+  // (or any raw chunk when expectedId is omitted) has been buffered while
+  // replies are held, or rejects if a complete frame is malformed or the
+  // server exits or closes stdout first.
+  nextRawStdout(expectedId) {
+    const inspected = this.#inspectHeldResponses(expectedId);
+    if (inspected.error) return Promise.reject(inspected.error);
+    if (inspected.matched) return Promise.resolve();
+    if (this.transportFailure) return Promise.reject(this.transportFailure);
+    if (this.stdoutClosed || this.child.exitCode !== null || this.child.signalCode !== null) {
+      return Promise.reject(new Error(`MCP stdout or server already closed before expected held reply id=${expectedId} arrived: ${this.stderr}${this.stderrBuffer}`));
+    }
+    return new Promise((resolve, reject) => {
+      this.rawStdoutWaiters.push({ expectedId, resolve, reject });
+    });
+  }
+
+  releaseReplies() {
+    if (this.heldStdout === null) return;
+    const chunks = this.heldStdout;
+    this.heldStdout = null;
+    this.heldBuffer = "";
+    for (const chunk of chunks) this.#receive(chunk);
+    if (this.stdoutClosed) {
+      if (this.buffer.trim() !== "") {
+        this.failProtocol(new Error(`Truncated JSON-RPC stdout frame: ${this.buffer.trim()}`));
+      }
+      if (this.pending.size > 0) {
+        this.failTransport(new Error(`MCP stdout closed before answering pending requests: ${this.stderr}${this.stderrBuffer}`));
+      }
+    }
+  }
+
   // Stderr may still be draining at exit, so a partial line stays buffered
   // until close; the message only shows it. Called through the prototype by
   // the stderr test, as the methods below are.
   serverExited(code, signal) {
     this.closeObservation?.exited(code, signal);
-    const error = new Error(
-      `MCP server exited code=${code} signal=${signal}: ${this.stderr}${this.stderrBuffer}`,
-    );
-    for (const { reject } of this.pending.values()) reject(error);
-    this.pending.clear();
+    if (signal !== null || code !== 0) {
+      const error = new Error(
+        `MCP server exited code=${code} signal=${signal}: ${this.stderr}${this.stderrBuffer}`,
+      );
+      this.failTransport(error);
+    }
   }
 
   // A last stderr fragment with no newline, such as a partial message at
@@ -173,12 +327,20 @@ class McpClient {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (line === "") continue;
-      const message = JSON.parse(line);
-      if (message.id === undefined) continue;
-      const pending = this.pending.get(String(message.id));
-      if (!pending) continue;
-      this.pending.delete(String(message.id));
-      if (message.error) pending.reject(new Error(JSON.stringify(message.error)));
+      const parsed = parseJsonRpcFrame(line);
+      if (parsed.error) {
+        this.failProtocol(parsed.error);
+        return;
+      }
+      if (parsed.kind === "notification") continue;
+      const { message, hasError } = parsed;
+      const pending = this.pending.get(message.id);
+      if (!pending) {
+        this.failProtocol(new Error(`Unexpected JSON-RPC response id=${JSON.stringify(message.id)}: ${line}`));
+        return;
+      }
+      this.pending.delete(message.id);
+      if (hasError) pending.reject(new Error(JSON.stringify(message.error)));
       else pending.resolve(message.result);
     }
   }
@@ -188,21 +350,22 @@ class McpClient {
     const message = { jsonrpc: "2.0", id, method };
     if (params !== undefined) message.params = params;
     return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(String(id));
-        reject(new Error(`MCP request timed out: ${method}; stderr=${this.stderr}`));
-      }, REQUEST_HANG_GUARD_MS);
-      this.pending.set(String(id), {
-        resolve: (value) => {
-          clearTimeout(timer);
-          resolvePromise(value);
-        },
-        reject: (error) => {
-          clearTimeout(timer);
-          reject(error);
-        },
-      });
-      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+      if (this.transportFailure) {
+        reject(this.transportFailure);
+        return;
+      }
+      if (this.child.exitCode != null || this.child.signalCode != null) {
+        reject(new Error(`MCP server exited before ${method}: ${this.stderr}${this.stderrBuffer}`));
+        return;
+      }
+      this.pending.set(id, { resolve: resolvePromise, reject });
+      try {
+        this.child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+          if (error) this.failTransport(error);
+        });
+      } catch (error) {
+        this.failTransport(error);
+      }
     });
   }
 
@@ -266,8 +429,8 @@ class McpClient {
         started,
         child: this.child,
         pending: () => this.pending.size,
-        stderr: () => this.stderr,
-        collect: async () => this.hostLoad?.report(started) ?? { state: "unknown" },
+        stderr: () => `${this.stderr}${this.stderrBuffer ?? ""}`,
+        collect: () => this.hostLoad?.report(started) ?? { state: "unknown" },
       });
     } finally {
       this.hostLoad?.stop();
@@ -278,6 +441,7 @@ class McpClient {
       }
       this.awaitingPhase.clear();
     }
+    if (this.protocolFailure) throw this.protocolFailure;
   }
 
 }

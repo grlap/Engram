@@ -211,16 +211,27 @@ pub(crate) fn merge(mut joined: Phases) {
     });
 }
 
+pub(crate) fn trace_now() -> Instant {
+    #[cfg(test)]
+    {
+        crate::storage::operation_deadline::now()
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
 /// The start of a timed phase, or `None` when no traced call is running, in
 /// which case no timestamp is taken.
 pub(crate) fn start() -> Option<Instant> {
-    active().then(Instant::now)
+    active().then(trace_now)
 }
 
 /// Records the phase begun at `started`, when there was one.
 pub(crate) fn finish(phase: Phase, started: Option<Instant>) {
     if let Some(started) = started {
-        record(phase, started.elapsed());
+        record(phase, trace_now().saturating_duration_since(started));
     }
 }
 
@@ -265,6 +276,10 @@ pub(crate) fn sql_profile(event: rusqlite::trace::TraceEvent<'_>) {
     if !active() {
         return;
     }
+    #[cfg(test)]
+    let elapsed = elapsed.saturating_add(tests::take_begin_immediate_test_clock_elapsed(
+        &statement.sql(),
+    ));
     record(Phase::SqliteStatement, elapsed);
     let sql = statement.sql();
     let words: Vec<&str> = sql.split_ascii_whitespace().take(2).collect();
@@ -490,7 +505,7 @@ impl PhaseTrace {
         Self {
             pending: Mutex::new(call::Pending::default()),
             lines: LineWriter::new(sink, capacity, "engram-phase-trace"),
-            started: Instant::now(),
+            started: trace_now(),
             instance: uuid::Uuid::new_v4(),
             diagnostics: Mutex::new(None),
         }
@@ -506,7 +521,7 @@ impl PhaseTrace {
                     "engram_mcp_trace_instance": 1,
                     "trace_instance": trace.instance,
                     "pid": std::process::id(),
-                    "server_elapsed_ms": millis(trace.started.elapsed()),
+                    "server_elapsed_ms": millis(trace_now().saturating_duration_since(trace.started)),
                 })
                 .to_string(),
             );
@@ -527,7 +542,7 @@ impl PhaseTrace {
             serde_json::json!({
                 "engram_mcp_shutdown_trace": 1,
                 "stage": stage.label(),
-                "server_elapsed_ms": millis(self.started.elapsed()),
+                "server_elapsed_ms": millis(trace_now().saturating_duration_since(self.started)),
                 "dropped_lines": self.lines.dropped(),
             })
             .to_string(),

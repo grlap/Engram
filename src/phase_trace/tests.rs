@@ -6,10 +6,6 @@ use std::collections::VecDeque;
 
 mod call_timeline;
 
-/// Ends a stuck test. It says nothing about speed: on a loaded host every wait
-/// here may take far longer than it does alone.
-pub(super) const HANG_GUARD: Duration = Duration::from_secs(60);
-
 fn at(second: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_opt(1_790_000_000 + second, 0)
         .single()
@@ -163,14 +159,35 @@ thread_local! {
     /// Told when a profiled BEGIN IMMEDIATE on this thread starts running.
     static ON_BEGIN_IMMEDIATE: RefCell<Option<std::sync::mpsc::Sender<()>>> =
         const { RefCell::new(None) };
+    /// Test-clock start timestamp for a profiled BEGIN IMMEDIATE statement.
+    static TEST_BEGIN_START: RefCell<Option<Instant>> = const { RefCell::new(None) };
+}
+
+fn is_begin_immediate(sql: &str) -> bool {
+    let mut words = sql.split_ascii_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let Some(second) = words.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("BEGIN")
+        && second
+            .trim_end_matches(';')
+            .eq_ignore_ascii_case("IMMEDIATE")
 }
 
 /// SQLite's statement event comes after the profile clock starts and before
 /// the statement's first lock attempt.
 pub(super) fn observe_begin_immediate_start(event: &rusqlite::trace::TraceEvent<'_>) {
     if let rusqlite::trace::TraceEvent::Stmt(statement, _) = event
-        && statement.sql().trim_start().starts_with("BEGIN IMMEDIATE")
+        && is_begin_immediate(&statement.sql())
     {
+        if crate::storage::operation_deadline::test_clock_active() {
+            TEST_BEGIN_START.with_borrow_mut(|slot| {
+                *slot = Some(crate::storage::operation_deadline::now());
+            });
+        }
         ON_BEGIN_IMMEDIATE.with_borrow(|observer| {
             if let Some(observer) = observer {
                 let _ = observer.send(());
@@ -179,13 +196,37 @@ pub(super) fn observe_begin_immediate_start(event: &rusqlite::trace::TraceEvent<
     }
 }
 
+/// Adds test-clock time advanced during a contended `BEGIN IMMEDIATE` onto
+/// SQLite's real `TraceEvent::Profile` duration when a test clock is active.
+pub(super) fn take_begin_immediate_test_clock_elapsed(sql: &str) -> Duration {
+    if !is_begin_immediate(sql) || !crate::storage::operation_deadline::test_clock_active() {
+        return Duration::ZERO;
+    }
+    TEST_BEGIN_START
+        .with_borrow_mut(Option::take)
+        .map_or(Duration::ZERO, |started| {
+            crate::storage::operation_deadline::now().saturating_duration_since(started)
+        })
+}
+
 // A writer holding the lock shows up in begin_immediate, not elsewhere: the
-// call waits in BEGIN IMMEDIATE until the other writer commits. The hold is
-// counted from that statement's start, so a host too busy to reach it soon
-// cannot shorten the wait it measures. Retained limit: the releaser must commit
-// inside the product's one-minute busy timeout, or the write is refused.
+// call waits in BEGIN IMMEDIATE until the other writer commits. Lock waiting
+// runs on the frozen test clock so a descheduled releaser thread can never
+// trip SQLite's one-minute busy timeout.
 #[test]
 fn a_contending_writer_raises_begin_immediate() {
+    struct CleanupReleaser {
+        handle: Option<std::thread::JoinHandle<(bool, bool)>>,
+    }
+    impl Drop for CleanupReleaser {
+        fn drop(&mut self) {
+            ON_BEGIN_IMMEDIATE.with_borrow_mut(|observer| *observer = None);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     let agent = agent("phase-trace-contention");
     block_on(scoped(async {
         add(&agent, "Opens the traced store", 1);
@@ -194,27 +235,68 @@ fn a_contending_writer_raises_begin_immediate() {
     blocker
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
-    let held = Duration::from_millis(400);
     let (started, waiting) = std::sync::mpsc::channel();
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let (committed_tx, committed_rx) = std::sync::mpsc::channel();
     ON_BEGIN_IMMEDIATE.with_borrow_mut(|observer| *observer = Some(started));
-    let releaser = std::thread::spawn(move || {
-        let observed = waiting.recv_timeout(HANG_GUARD).is_ok();
-        std::thread::sleep(held);
-        blocker
-            .execute_batch("COMMIT")
-            .expect("release the write lock");
-        observed
+    let mut releaser = CleanupReleaser {
+        handle: Some(std::thread::spawn(move || {
+            // Receive the busy signal first so a missing Stmt trace event
+            // never deadlocks the opener; Stmt fires before the lock attempt,
+            // so its signal must already be queued once SQLITE_BUSY arrives.
+            let hit_busy = busy_rx.recv().is_ok();
+            let saw_start = hit_busy && waiting.try_recv().is_ok();
+            if hit_busy {
+                blocker
+                    .execute_batch("COMMIT")
+                    .expect("release the write lock");
+            }
+            let _ = committed_tx.send(());
+            (hit_busy, saw_start)
+        })),
+    };
+    let ((), phases) = crate::storage::operation_deadline::with_test_clock(|_| {
+        let mut notified = false;
+        crate::storage::operation_deadline::with_wait_pause_hook(
+            move |_| {
+                if !notified {
+                    notified = true;
+                    crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(
+                        300,
+                    ));
+                    let _ = busy_tx.send(());
+                    let _ = committed_rx.recv();
+                }
+            },
+            || {
+                block_on(scoped(async {
+                    add(&agent, "Waits for the lock", 2);
+                }))
+            },
+        )
     });
-    let ((), phases) = block_on(scoped(async {
-        add(&agent, "Waits for the lock", 2);
-    }));
     ON_BEGIN_IMMEDIATE.with_borrow_mut(|observer| *observer = None);
+    let (hit_busy, saw_start) = releaser
+        .handle
+        .take()
+        .expect("releaser handle")
+        .join()
+        .expect("releaser");
     assert!(
-        releaser.join().expect("releaser"),
-        "the BEGIN IMMEDIATE never started: {phases:?}"
+        hit_busy,
+        "the BEGIN IMMEDIATE never hit SQLITE_BUSY: {phases:?}"
     );
     assert!(
-        phases.begin_immediate.max >= Duration::from_millis(250),
+        saw_start,
+        "BEGIN IMMEDIATE hit SQLITE_BUSY without emitting a Stmt trace event: {phases:?}"
+    );
+    assert!(phases.begin_immediate.count >= 1, "{phases:?}");
+    assert!(
+        phases.begin_immediate.max >= Duration::from_millis(300),
+        "{phases:?}"
+    );
+    assert!(
+        phases.sqlite_statement.max >= Duration::from_millis(300),
         "{phases:?}"
     );
     assert!(phases.commit.count >= 1, "{phases:?}");
@@ -260,54 +342,25 @@ fn captured_trace() -> (PhaseTrace, Captured) {
 #[derive(Debug, PartialEq, Eq)]
 enum FlushFailure {
     NoWriter,
-    QueueTimeout,
     QueueDisconnected,
-    AckTimeout,
     AckDisconnected,
 }
 
 // Acknowledgement proves the writer processed the marker after earlier lines;
 // it does not turn the production writer's best-effort sink I/O into a guarantee.
-fn acknowledged_flush(writer: &LineWriter, budget: Duration) -> Result<(), FlushFailure> {
-    acknowledged_flush_with_backoff(writer, budget, std::thread::park_timeout)
-}
-
-fn acknowledged_flush_with_backoff(
-    writer: &LineWriter,
-    budget: Duration,
-    mut backoff: impl FnMut(Duration),
-) -> Result<(), FlushFailure> {
-    use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
-
-    let started = Instant::now();
+fn acknowledged_flush(writer: &LineWriter) -> Result<(), FlushFailure> {
     let sender = writer.sender.as_ref().ok_or(FlushFailure::NoWriter)?;
-    let (written, done) = sync_channel(1);
-    let mut marker = Message::Flush(written);
-    loop {
-        match sender.try_send(marker) {
-            Ok(()) => break,
-            Err(TrySendError::Disconnected(_)) => return Err(FlushFailure::QueueDisconnected),
-            Err(TrySendError::Full(returned)) => {
-                marker = returned;
-                let remaining = budget.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(FlushFailure::QueueTimeout);
-                }
-                backoff(remaining.min(Duration::from_millis(1)));
-            }
-        }
-    }
-    done.recv_timeout(budget.saturating_sub(started.elapsed()))
-        .map_err(|error| match error {
-            RecvTimeoutError::Timeout => FlushFailure::AckTimeout,
-            RecvTimeoutError::Disconnected => FlushFailure::AckDisconnected,
-        })
+    let (written, done) = std::sync::mpsc::sync_channel(1);
+    sender
+        .send(Message::Flush(written))
+        .map_err(|_| FlushFailure::QueueDisconnected)?;
+    done.recv().map_err(|_| FlushFailure::AckDisconnected)
 }
 
 #[track_caller]
 pub(super) fn assert_flushed(writer: &LineWriter) {
-    if let Err(failure) = acknowledged_flush(writer, HANG_GUARD) {
-        panic!("phase-trace flush failed: {failure:?} (hang guard {HANG_GUARD:?})");
+    if let Err(failure) = acknowledged_flush(writer) {
+        panic!("phase-trace flush failed: {failure:?}");
     }
 }
 
@@ -321,84 +374,23 @@ fn writer_with_sender(sender: Option<std::sync::mpsc::SyncSender<Message>>) -> L
 #[test]
 fn acknowledged_flush_reports_an_absent_writer() {
     let writer = writer_with_sender(None);
-    assert_eq!(
-        acknowledged_flush(&writer, Duration::ZERO),
-        Err(FlushFailure::NoWriter)
-    );
+    assert_eq!(acknowledged_flush(&writer), Err(FlushFailure::NoWriter));
 }
 
 #[test]
-fn acknowledged_flush_reports_a_full_queue_without_replacing_its_line() {
+fn acknowledged_flush_preserves_the_queued_line_and_observes_acknowledgement() {
     let (sender, queue) = std::sync::mpsc::sync_channel(1);
     assert!(sender.try_send(Message::Line("queued".into())).is_ok());
     let writer = writer_with_sender(Some(sender));
-    assert_eq!(
-        acknowledged_flush(&writer, Duration::ZERO),
-        Err(FlushFailure::QueueTimeout)
-    );
-    assert!(matches!(queue.try_recv(), Ok(Message::Line(line)) if line == "queued"));
-    assert!(matches!(
-        queue.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    ));
-    assert_eq!(writer.dropped(), 0);
-}
-
-#[test]
-fn acknowledged_flush_retries_a_full_queue_then_observes_acknowledgement() {
-    use std::sync::mpsc::{TryRecvError, sync_channel};
-
-    let (sender, queue) = sync_channel(1);
-    assert!(sender.try_send(Message::Line("queued".into())).is_ok());
-    let writer = writer_with_sender(Some(sender));
-    let (retry, observe_retry) = sync_channel(1);
-    let (drained, observe_drained) = sync_channel(1);
     let receiver = std::thread::spawn(move || {
-        observe_retry
-            .recv_timeout(HANG_GUARD)
-            .expect("helper observed the full queue");
-        assert!(matches!(queue.try_recv(), Ok(Message::Line(line)) if line == "queued"));
-        drained.send(()).expect("queue drained");
-        let Message::Flush(written) = queue
-            .recv_timeout(HANG_GUARD)
-            .expect("retried flush marker")
-        else {
+        assert!(matches!(queue.recv(), Ok(Message::Line(line)) if line == "queued"));
+        let Message::Flush(written) = queue.recv().expect("queued flush marker") else {
             panic!("expected the flush marker");
         };
         written.send(()).expect("flush acknowledgement");
-        assert!(matches!(queue.try_recv(), Err(TryRecvError::Empty)));
     });
-    let mut retries = 0;
-    let result = acknowledged_flush_with_backoff(&writer, HANG_GUARD, |delay| {
-        retries += 1;
-        // The consumer stays blocked until this helper has actually seen Full.
-        retry.try_send(()).expect("notify the waiting consumer");
-        observe_drained
-            .recv_timeout(HANG_GUARD)
-            .expect("consumer drained the line");
-        std::thread::park_timeout(delay);
-    });
-    receiver.join().expect("flush receiver");
-    assert_eq!(result, Ok(()));
-    assert_eq!(retries, 1);
-    assert_eq!(writer.dropped(), 0);
-}
-
-#[test]
-fn acknowledged_flush_times_out_when_a_full_queue_is_never_drained() {
-    let (sender, queue) = std::sync::mpsc::sync_channel(1);
-    assert!(sender.try_send(Message::Line("queued".into())).is_ok());
-    let writer = writer_with_sender(Some(sender));
-    assert_eq!(
-        acknowledged_flush(&writer, Duration::from_millis(2)),
-        Err(FlushFailure::QueueTimeout)
-    );
-    assert!(matches!(queue.try_recv(), Ok(Message::Line(line)) if line == "queued"));
-    assert!(matches!(
-        queue.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    ));
-    assert_eq!(writer.dropped(), 0);
+    assert_eq!(acknowledged_flush(&writer), Ok(()));
+    receiver.join().expect("acknowledgement receiver");
 }
 
 #[test]
@@ -407,27 +399,9 @@ fn acknowledged_flush_reports_a_disconnected_queue() {
     drop(queue);
     let writer = writer_with_sender(Some(sender));
     assert_eq!(
-        acknowledged_flush(&writer, Duration::ZERO),
+        acknowledged_flush(&writer),
         Err(FlushFailure::QueueDisconnected)
     );
-}
-
-#[test]
-fn acknowledged_flush_reports_missing_acknowledgement_and_rejects_a_late_one() {
-    let (sender, queue) = std::sync::mpsc::sync_channel(1);
-    let writer = writer_with_sender(Some(sender));
-    assert_eq!(
-        acknowledged_flush(&writer, Duration::ZERO),
-        Err(FlushFailure::AckTimeout)
-    );
-    let Message::Flush(written) = queue.try_recv().expect("one queued flush marker") else {
-        panic!("expected the flush marker");
-    };
-    assert!(written.send(()).is_err(), "timed-out waiter must be gone");
-    assert!(matches!(
-        queue.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    ));
 }
 
 #[test]
@@ -435,15 +409,12 @@ fn acknowledged_flush_reports_a_dropped_acknowledgement() {
     let (sender, queue) = std::sync::mpsc::sync_channel(1);
     let writer = writer_with_sender(Some(sender));
     let receiver = std::thread::spawn(move || {
-        let Message::Flush(written) = queue
-            .recv_timeout(Duration::from_secs(60))
-            .expect("flush marker")
-        else {
+        let Message::Flush(written) = queue.recv().expect("flush marker") else {
             panic!("expected the flush marker");
         };
         drop(written);
     });
-    let result = acknowledged_flush(&writer, Duration::from_secs(60));
+    let result = acknowledged_flush(&writer);
     receiver.join().expect("acknowledgement receiver");
     assert_eq!(result, Err(FlushFailure::AckDisconnected));
 }
@@ -458,10 +429,7 @@ fn a_failed_flush_stops_before_captured_output_is_inspected() {
     }))
     .expect_err("missing writer must stop capture assertions");
     let diagnostic = failure.downcast_ref::<String>().expect("flush diagnostic");
-    assert_eq!(
-        diagnostic,
-        &format!("phase-trace flush failed: NoWriter (hang guard {HANG_GUARD:?})")
-    );
+    assert_eq!(diagnostic, "phase-trace flush failed: NoWriter");
     assert!(!inspected);
 }
 
@@ -674,15 +642,21 @@ fn a_reused_id_never_completes_the_newest_record_by_guessing() {
 /// A sink that blocks every write until it is opened, as a stderr nobody
 /// drains does.
 #[derive(Clone)]
-pub(super) struct Undrained(Arc<(Mutex<bool>, std::sync::Condvar)>);
+pub(super) struct Undrained {
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    emitter: std::thread::ThreadId,
+}
 
 impl Undrained {
     pub(super) fn new() -> Self {
-        Self(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+        Self {
+            gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            emitter: std::thread::current().id(),
+        }
     }
 
     pub(super) fn open(&self) {
-        let (open, changed) = &*self.0;
+        let (open, changed) = &*self.gate;
         *open.lock().expect("gate") = true;
         changed.notify_all();
     }
@@ -690,7 +664,14 @@ impl Undrained {
 
 impl std::io::Write for Undrained {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let (open, changed) = &*self.0;
+        assert_ne!(
+            std::thread::current().id(),
+            self.emitter,
+            "emitter wrote to the sink inline"
+        );
+        // A blocking queue send on the emitter can still wedge before the sink
+        // sees the record; cancelling the run is the escape for that regression.
+        let (open, changed) = &*self.gate;
         let mut open = open.lock().expect("gate");
         while !*open {
             open = changed.wait(open).expect("gate");
@@ -708,28 +689,25 @@ impl std::io::Write for Undrained {
 // the calls have finished, so finishing at all proves none of them waited on it.
 #[test]
 fn an_undrained_sink_drops_and_counts_lines_without_blocking() {
-    let sink = Undrained::new();
-    let trace = PhaseTrace::new(Box::new(sink.clone()), 4);
-    let (finished, done) = std::sync::mpsc::channel();
-    let finished_with_sink_shut = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for id in 0..40 {
-                settle(&trace, id, "note");
-                send(&trace, id, true);
-            }
-            finished.send(()).expect("the test is waiting");
-        });
-        let outcome = done.recv_timeout(HANG_GUARD);
-        if outcome.is_err() {
-            // Let a blocked call return, so this scope can join and report it.
-            sink.open();
+    struct OpenOnDrop(Undrained);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
         }
-        outcome.is_ok()
-    });
-    assert!(finished_with_sink_shut, "a call waited on the shut sink");
-    // One line may be held by the blocked writer and four queued.
-    assert!(trace.dropped() >= 35, "{}", trace.dropped());
+    }
+
+    let sink = Undrained::new();
+    let _open_on_drop = OpenOnDrop(sink.clone());
+    let trace = PhaseTrace::new(Box::new(sink.clone()), 4);
+    for id in 0..40 {
+        settle(&trace, id, "note");
+        send(&trace, id, true);
+    }
+    // One line may be held by the blocked writer and four queued. Open the sink
+    // before asserting so a failing assertion never parks the trace writer.
+    let dropped = trace.dropped();
     sink.open();
+    assert!(dropped >= 35, "{dropped}");
     assert_flushed(&trace.lines);
 }
 
@@ -789,7 +767,9 @@ impl Transport<RoleServer> for SlowTransport {
         let delay = self.delay;
         let fail = self.fail;
         async move {
-            std::thread::sleep(delay);
+            if !delay.is_zero() {
+                crate::storage::operation_deadline::advance_test_clock(delay);
+            }
             if fail {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
@@ -897,8 +877,6 @@ fn shutdown_milestones_distinguish_input_end_and_a_pending_transport_close() {
 
 #[test]
 fn retained_store_owner_is_released_only_after_the_service_join() {
-    const COORDINATION_HANG_GUARD: Duration = Duration::from_secs(60);
-
     struct HeldOwner {
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
@@ -934,7 +912,7 @@ fn retained_store_owner_is_released_only_after_the_service_join() {
     });
 
     entered
-        .recv_timeout(COORDINATION_HANG_GUARD)
+        .recv()
         .expect("service join reached the retained owner drop");
     assert!(
         finished.try_recv().is_err(),
@@ -942,7 +920,7 @@ fn retained_store_owner_is_released_only_after_the_service_join() {
     );
     release.send(()).expect("release retained owner");
     finished
-        .recv_timeout(COORDINATION_HANG_GUARD)
+        .recv()
         .expect("shutdown completed after retained owner release");
     runner.join().expect("shutdown runner");
 
@@ -967,48 +945,52 @@ fn retained_store_owner_is_released_only_after_the_service_join() {
 // unchanged and is recorded as failed; close flushes what was never sent.
 #[test]
 fn the_transport_times_the_send_and_flushes_on_close() {
-    let (trace, captured) = captured_trace();
-    let trace = Arc::new(trace);
-    let mut transport = TracingTransport::new(
-        SlowTransport {
-            delay: Duration::from_millis(30),
-            fail: false,
-            closed: false,
-            incoming: VecDeque::new(),
-        },
-        Arc::clone(&trace),
-    );
-    settle(&trace, 5, "note");
-    settle(&trace, 6, "gate");
-    settle(&trace, 7, "done");
-    block_on(transport.send(response(5))).expect("send");
-    assert_eq!(
-        trace.pending_len(),
-        2,
-        "the answered call's record was written"
-    );
-    transport.inner.fail = true;
-    let error = block_on(transport.send(response(7))).expect_err("the send fails");
-    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-    assert_eq!(error.to_string(), "pipe closed");
-    block_on(transport.close()).expect("close");
-    assert!(transport.inner.closed);
-    assert_eq!(trace.pending_len(), 0, "close flushed the unsent record");
-    let lines = written(&trace, &captured);
-    assert_eq!(
-        states(&lines),
-        vec![
-            (serde_json::json!(5), serde_json::json!("complete")),
-            (serde_json::json!(7), serde_json::json!("send_failed")),
-            (serde_json::json!(6), serde_json::json!("incomplete")),
-        ]
-    );
-    assert!(
-        lines[0]["wire_encode_send_inclusive_ms"]
-            .as_f64()
-            .expect("send time")
-            >= 25.0
-    );
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let (trace, captured) = captured_trace();
+        let trace = Arc::new(trace);
+        let mut transport = TracingTransport::new(
+            SlowTransport {
+                delay: Duration::from_millis(30),
+                fail: false,
+                closed: false,
+                incoming: VecDeque::new(),
+            },
+            Arc::clone(&trace),
+        );
+        settle(&trace, 5, "note");
+        settle(&trace, 6, "gate");
+        settle(&trace, 7, "done");
+        block_on(transport.send(response(5))).expect("send");
+        assert_eq!(
+            trace.pending_len(),
+            2,
+            "the answered call's record was written"
+        );
+        transport.inner.fail = true;
+        let error = block_on(transport.send(response(7))).expect_err("the send fails");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "pipe closed");
+        block_on(transport.close()).expect("close");
+        assert!(transport.inner.closed);
+        assert_eq!(trace.pending_len(), 0, "close flushed the unsent record");
+        let lines = written(&trace, &captured);
+        assert_eq!(
+            states(&lines),
+            vec![
+                (serde_json::json!(5), serde_json::json!("complete")),
+                (serde_json::json!(7), serde_json::json!("send_failed")),
+                (serde_json::json!(6), serde_json::json!("incomplete")),
+            ]
+        );
+        assert!(
+            lines[0]["wire_encode_send_inclusive_ms"]
+                .as_f64()
+                .expect("send time")
+                >= 30.0,
+            "{}",
+            lines[0]
+        );
+    });
 }
 
 fn client_message(value: serde_json::Value) -> RxJsonRpcMessage<RoleServer> {
@@ -1152,8 +1134,8 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndSignal<T> {
 /// server's traced call does.
 struct HeldUntilEnd {
     trace: Arc<PhaseTrace>,
-    started: Arc<tokio::sync::Notify>,
-    cancel_seen: Arc<tokio::sync::Notify>,
+    started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    cancel_seen: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     ended: Arc<tokio::sync::Notify>,
 }
 
@@ -1171,12 +1153,20 @@ impl rmcp::ServerHandler for HeldUntilEnd {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        // Take ownership of both oneshots before tracing/awaiting so an early
+        // panic or future drop disconnects the test instead of hanging it.
+        let started = self.started.lock().expect("started slot").take();
+        let cancel_seen = self.cancel_seen.lock().expect("cancel slot").take();
         let ticket = self
             .trace
             .handler_started(&context.id, &request.name, || context.ct.is_cancelled());
-        self.started.notify_one();
+        if let Some(started) = started {
+            let _ = started.send(());
+        }
         context.ct.cancelled().await;
-        self.cancel_seen.notify_one();
+        if let Some(cancel_seen) = cancel_seen {
+            let _ = cancel_seen.send(());
+        }
         self.ended.notified().await;
         self.trace.handler_settled(
             ticket,
@@ -1211,12 +1201,12 @@ fn a_cancelled_call_drained_after_input_ends_keeps_response_and_loses_correlatio
     let (trace, captured) = captured_trace();
     let trace = Arc::new(trace);
     let ended = Arc::new(tokio::sync::Notify::new());
-    let started = Arc::new(tokio::sync::Notify::new());
-    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (cancel_seen_tx, cancel_seen_rx) = tokio::sync::oneshot::channel();
     let handler = HeldUntilEnd {
         trace: Arc::clone(&trace),
-        started: Arc::clone(&started),
-        cancel_seen: Arc::clone(&cancel_seen),
+        started: Arc::new(Mutex::new(Some(started_tx))),
+        cancel_seen: Arc::new(Mutex::new(Some(cancel_seen_tx))),
         ended: Arc::clone(&ended),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1245,7 +1235,6 @@ fn a_cancelled_call_drained_after_input_ends_keeps_response_and_loses_correlatio
         });
         let (reader, mut writer) = tokio::io::split(client);
         let mut lines = tokio::io::BufReader::new(reader).lines();
-        let bound = HANG_GUARD;
         write_line(
             &mut writer,
             &serde_json::json!({
@@ -1260,9 +1249,9 @@ fn a_cancelled_call_drained_after_input_ends_keeps_response_and_loses_correlatio
             }),
         )
         .await;
-        let initialized = tokio::time::timeout(bound, lines.next_line())
+        let initialized = lines
+            .next_line()
             .await
-            .expect("initialize answered in time")
             .expect("read")
             .expect("an initialize response");
         assert!(initialized.contains("\"id\":1"), "{initialized}");
@@ -1281,9 +1270,9 @@ fn a_cancelled_call_drained_after_input_ends_keeps_response_and_loses_correlatio
             }),
         )
         .await;
-        tokio::time::timeout(bound, started.notified())
+        started_rx
             .await
-            .expect("the handler owns its generation before client cancellation");
+            .expect("handler exited before reporting start");
         write_line(
             &mut writer,
             &serde_json::json!({
@@ -1293,23 +1282,16 @@ fn a_cancelled_call_drained_after_input_ends_keeps_response_and_loses_correlatio
             }),
         )
         .await;
-        tokio::time::timeout(bound, cancel_seen.notified())
+        cancel_seen_rx
             .await
-            .expect("rmcp handled the cancel in time");
+            .expect("handler exited or dropped before observing cancellation");
         // The input ends; the handler finishes only once the serve loop saw it.
         writer.shutdown().await.expect("end the input");
         let mut output = Vec::new();
-        while let Some(line) = tokio::time::timeout(bound, lines.next_line())
-            .await
-            .expect("the server finished in time")
-            .expect("read")
-        {
+        while let Some(line) = lines.next_line().await.expect("read") {
             output.push(line);
         }
-        tokio::time::timeout(bound, serving)
-            .await
-            .expect("the serve loop ended in time")
-            .expect("serve task");
+        serving.await.expect("serve task");
         output
     });
     assert!(
@@ -1362,16 +1344,15 @@ fn try_add(
     )
 }
 
-// The trace changes no timeout. A traced and an untraced write, run together
-// against a writer that holds the lock past the store's busy timeout, wait
-// the same bound and are refused the same way. The traced store is opened
-// inside a traced call, as the MCP server's first call opens it, so its
+// The trace changes no configured timeout. A traced and an untraced write,
+// driven under the test clock's clock-read busy handler against a writer that
+// holds the lock past the store's configured `PRAGMA busy_timeout`, observe
+// the same configured bound and are refused the same way. The traced store is
+// opened inside a traced call, as the MCP server's first call opens it, so its
 // connection carries the profile; SQLite profiles a statement that ends in
-// SQLITE_BUSY too, so the timed-out BEGIN IMMEDIATE shows its wait.
+// SQLITE_BUSY too, so the timed-out BEGIN IMMEDIATE records its simulated wait.
 #[test]
 fn a_busy_timeout_is_unchanged_by_the_trace() {
-    // The stores wait a short busy timeout, so both writers wait it out on the
-    // real clock in seconds rather than the product's minute.
     crate::storage::with_store_lock_wait(BUSY_WAIT, busy_timeout_is_unchanged_by_the_trace);
 }
 
@@ -1398,23 +1379,46 @@ fn busy_timeout_is_unchanged_by_the_trace() {
     let ((traced, phases, traced_elapsed), (untraced, untraced_elapsed, untraced_begins)) =
         std::thread::scope(|scope| {
             let traced = scope.spawn(|| {
-                let started = Instant::now();
-                let (result, phases) = block_on(scoped(async {
-                    try_add(&traced_verbs, "Times out traced", 3)
-                }));
-                (result, phases, started.elapsed())
+                crate::storage::operation_deadline::with_test_clock(|_| {
+                    let started = crate::storage::operation_deadline::now();
+                    let (result, phases) = crate::storage::operation_deadline::with_wait_pause_hook(
+                        |_| {
+                            crate::storage::operation_deadline::advance_test_clock(
+                                Duration::from_secs(1),
+                            );
+                        },
+                        || {
+                            block_on(scoped(async {
+                                try_add(&traced_verbs, "Times out traced", 3)
+                            }))
+                        },
+                    );
+                    let elapsed = crate::storage::operation_deadline::now()
+                        .saturating_duration_since(started);
+                    (result, phases, elapsed)
+                })
             });
             let untraced = scope.spawn(|| {
-                let cost = crate::storage::work_cost::sqlite::start();
-                let started = Instant::now();
-                let result = try_add(&untraced_verbs, "Times out untraced", 4);
-                let elapsed = started.elapsed();
-                let begins = cost
-                    .finish()
-                    .by_kind
-                    .get("begin")
-                    .map_or(0, |counters| counters.statements);
-                (result, elapsed, begins)
+                crate::storage::operation_deadline::with_test_clock(|_| {
+                    let cost = crate::storage::work_cost::sqlite::start();
+                    let started = crate::storage::operation_deadline::now();
+                    let result = crate::storage::operation_deadline::with_wait_pause_hook(
+                        |_| {
+                            crate::storage::operation_deadline::advance_test_clock(
+                                Duration::from_secs(1),
+                            );
+                        },
+                        || try_add(&untraced_verbs, "Times out untraced", 4),
+                    );
+                    let elapsed = crate::storage::operation_deadline::now()
+                        .saturating_duration_since(started);
+                    let begins = cost
+                        .finish()
+                        .by_kind
+                        .get("begin")
+                        .map_or(0, |counters| counters.statements);
+                    (result, elapsed, begins)
+                })
             });
             (
                 traced.join().expect("traced writer"),
@@ -1432,7 +1436,7 @@ fn busy_timeout_is_unchanged_by_the_trace() {
         format!("{:?}", untraced.guidance())
     );
     // Both were refused on the same configured timeout, read from their own
-    // connections, and both really waited it out.
+    // connections, and both waited out the exact simulated timeout.
     let configured = |error: &crate::storage::StoreError| match error {
         crate::storage::StoreError::WorkWriterAdmissionRefused { budget_ms, .. } => *budget_ms,
         other => panic!("not a writer admission refusal: {other:?}"),
@@ -1440,9 +1444,9 @@ fn busy_timeout_is_unchanged_by_the_trace() {
     let busy_ms = u64::try_from(BUSY_WAIT.as_millis()).unwrap();
     assert_eq!(configured(&traced.error), busy_ms);
     assert_eq!(configured(&untraced.error), busy_ms);
-    let bound = BUSY_WAIT.saturating_sub(Duration::from_secs(1));
-    assert!(traced_elapsed >= bound, "{traced_elapsed:?}");
-    assert!(untraced_elapsed >= bound, "{untraced_elapsed:?}");
+    assert_eq!(traced_elapsed, untraced_elapsed);
+    assert!(traced_elapsed >= BUSY_WAIT, "{traced_elapsed:?}");
+    assert!(untraced_elapsed >= BUSY_WAIT, "{untraced_elapsed:?}");
     assert_eq!(
         phases.store_open.count, 0,
         "the cached connection: {phases:?}"
@@ -1452,7 +1456,7 @@ fn busy_timeout_is_unchanged_by_the_trace() {
     // sink and this statement, such as slow work around it, is not covered here.
     assert_eq!(phases.begin_immediate.count, 1, "{phases:?}");
     assert_eq!(untraced_begins, 1);
-    assert!(phases.begin_immediate.max >= bound, "{phases:?}");
+    assert!(phases.begin_immediate.max >= BUSY_WAIT, "{phases:?}");
     // Every connection closes before the home goes: locals drop in reverse
     // order, the blocker and both stores first, the home last.
 }

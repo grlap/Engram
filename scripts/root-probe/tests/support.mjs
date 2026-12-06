@@ -5,6 +5,7 @@ import { writeFileSync, rmSync } from "node:fs";
 import { fixtureHome } from "../../test-temp.mjs";
 
 export function createTestSupport({ RootJournal, WindowsAclReader }) {
+const HANG_GUARD_MS = 60_000; // Simulated by the timer tests.
 function silentWatch() {
   const watcher = new EventEmitter();
   watcher.close = () => {};
@@ -19,6 +20,7 @@ function fakeJournalStartup(t, { onWrite, onRemove } = {}) {
   const writes = [];
   const removals = [];
   const journal = new RootJournal(directory, {
+    observationTimeoutMs: HANG_GUARD_MS,
     watchFn: (_directory, _options, report) => {
       callback = report;
       return watcher;
@@ -60,6 +62,7 @@ function fakeAclReader(t, { killCloses = true, endCloses = true } = {}) {
     return killCloses;
   };
   const reader = new WindowsAclReader(directory, {
+    observationTimeoutMs: HANG_GUARD_MS,
     spawnImpl(program, args, options) {
       spawns += 1;
       assert.equal(program, "pwsh");
@@ -73,5 +76,5 @@ function fakeAclReader(t, { killCloses = true, endCloses = true } = {}) {
 }
 
 const drainAclEvents = () => new Promise((resolveDrain) => setImmediate(resolveDrain));
-  return { silentWatch, fakeJournalStartup, fakeAclReader, drainAclEvents };
+  return { HANG_GUARD_MS, silentWatch, fakeJournalStartup, fakeAclReader, drainAclEvents };
 }

@@ -4,19 +4,8 @@ use crate::storage::search_budget::TestPause;
 use crate::{ProjectId, SessionId};
 use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-
-/// Hang guards only. They end a stuck test and say nothing about speed; a
-/// loaded host took more than 12 s over these calls without anything being wrong.
-const WATCHDOG: Duration = Duration::from_secs(120);
-const RESCUE_AFTER: Duration = Duration::from_secs(240);
-
-async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(WATCHDOG, future)
-        .await
-        .expect("test watchdog")
-}
 
 fn fixture() -> (crate::test_support::TempHome, McpServer, String) {
     let home = crate::test_support::temp_home().unwrap();
@@ -43,43 +32,12 @@ fn fixture() -> (crate::test_support::TempHome, McpServer, String) {
     (home, server, work)
 }
 
-/// Independent rescue only: assertions use message/scan ordering, never sleeps.
-/// Dropping it always releases the pause, so a failing assertion cannot leave
-/// the worker parked while the runtime waits to join it.
-struct Rescue {
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    fired: Arc<std::sync::atomic::AtomicBool>,
-    pause: Arc<TestPause>,
-}
-impl Rescue {
-    fn new(pause: Arc<TestPause>) -> Self {
-        let (stop, recv) = std::sync::mpsc::channel();
-        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = Arc::clone(&fired);
-        let timed = Arc::clone(&pause);
-        let thread = std::thread::spawn(move || {
-            if recv.recv_timeout(RESCUE_AFTER).is_err() {
-                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                timed.release.notify_one();
-            }
-        });
-        Self {
-            stop: Some(stop),
-            thread: Some(thread),
-            fired,
-            pause,
-        }
-    }
-    fn assert_not_used(&self) {
-        assert!(!self.fired.load(std::sync::atomic::Ordering::SeqCst));
-    }
-}
-impl Drop for Rescue {
+/// Release the worker during unwinding if a protocol assertion fails.
+struct ReleaseOnDrop(Arc<TestPause>);
+
+impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        let _ = self.stop.take().unwrap().send(());
-        self.thread.take().unwrap().join().unwrap();
-        self.pause.release.notify_one();
+        self.0.release.notify_one();
     }
 }
 
@@ -92,8 +50,7 @@ async fn send(writer: &mut Writer, value: Value) {
         .unwrap();
 }
 async fn reply(reader: &mut Reader, id: u64) -> Value {
-    let value: Value =
-        serde_json::from_str(&bounded(reader.next_line()).await.unwrap().unwrap()).unwrap();
+    let value: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(value["id"], id, "{value}");
     value
 }
@@ -124,11 +81,17 @@ async fn connect(server: McpServer) -> (Reader, Writer, tokio::task::JoinHandle<
 async fn search_does_not_block_other_verbs_on_the_same_mcp_connection() {
     let (_home, server, work) = fixture();
     let (pause, entered) = TestPause::new();
-    let rescue = Rescue::new(Arc::clone(&pause));
+    let _release = ReleaseOnDrop(Arc::clone(&pause));
     *server.searches.pause.lock().unwrap() = Some(Arc::clone(&pause));
     let (mut reader, mut writer, serving) = connect(server).await;
     call(&mut writer, 2, "search", json!({"query":"[needle]"})).await;
-    bounded(entered).await.unwrap();
+    tokio::select! {
+        result = entered => result.unwrap(),
+        line = reader.next_line() => panic!("search returned before reaching pause hook: {line:?}"),
+    }
+    // The pause rejects a scan on this executor before blocking. A transport
+    // that serializes dispatch behind the paused worker can still deadlock
+    // without any further protocol event; that requires run cancellation.
     for (id, name, args) in [
         (3, "show", json!({"work_ref":work})),
         (4, "ls", json!({})),
@@ -150,13 +113,13 @@ async fn search_does_not_block_other_verbs_on_the_same_mcp_connection() {
         busy["result"]["structuredContent"]["error"]["code"],
         "search_busy"
     );
-    rescue.assert_not_used();
+
     pause.release.notify_one();
     let found = reply(&mut reader, 2).await;
     assert_ne!(found["result"]["isError"], true, "{found}");
     assert!(found.to_string().contains(&work));
     writer.shutdown().await.unwrap();
-    bounded(serving).await.unwrap();
+    serving.await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -164,23 +127,25 @@ async fn mcp_search_cancellation_and_eof_join_the_worker() {
     for cancel in [true, false] {
         let (_home, server, _) = fixture();
         let (pause, entered) = TestPause::new();
-        let rescue = Rescue::new(Arc::clone(&pause));
+        let _release = ReleaseOnDrop(Arc::clone(&pause));
         *server.searches.pause.lock().unwrap() = Some(pause);
         let owner = server.clone();
         let (mut reader, mut writer, serving) = connect(server).await;
         call(&mut writer, 2, "search", json!({"query":"needle"})).await;
-        bounded(entered).await.unwrap();
+        tokio::select! {
+            result = entered => result.unwrap(),
+            line = reader.next_line() => panic!("search returned before reaching pause hook: {line:?}"),
+        }
         if cancel {
             send(&mut writer, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}})).await;
             call(&mut writer, 3, "show", json!({"work_ref":"w-000000000000"})).await;
             reply(&mut reader, 3).await;
             // Acquiring the slot waits for the original handler's join.
-            assert!(bounded(owner.searches.job.lock()).await.is_none());
+            assert!(owner.searches.job.lock().await.is_none());
         }
         writer.shutdown().await.unwrap();
-        bounded(serving).await.unwrap();
+        serving.await.unwrap();
         assert!(owner.searches.job.lock().await.is_none());
-        rescue.assert_not_used();
     }
 }
 
@@ -188,23 +153,25 @@ async fn mcp_search_cancellation_and_eof_join_the_worker() {
 async fn dropped_search_request_keeps_its_handle_for_shutdown() {
     let (_home, server, _) = fixture();
     let (pause, entered) = TestPause::new();
-    let rescue = Rescue::new(Arc::clone(&pause));
+    let _release = ReleaseOnDrop(Arc::clone(&pause));
     *server.searches.pause.lock().unwrap() = Some(pause);
     let caller = server.clone();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         caller
             .blocking_search(CancellationToken::new(), |verbs| {
                 verbs.search("needle", None, chrono::Utc::now())
             })
             .await
     });
-    bounded(entered).await.unwrap();
+    tokio::select! {
+        result = entered => result.unwrap(),
+        completed = &mut task => panic!("blocking_search returned before reaching pause hook: {completed:?}"),
+    }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(server.searches.job.lock().await.is_some());
-    bounded(server.shutdown_searches()).await;
+    server.shutdown_searches().await;
     assert!(server.searches.job.lock().await.is_none());
-    rescue.assert_not_used();
 }
 
 #[tokio::test]

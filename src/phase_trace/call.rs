@@ -204,7 +204,7 @@ pub(super) fn metadata_received(trace: &PhaseTrace, id: &NumberOrString) {
 }
 
 fn received_kind(trace: &PhaseTrace, id: &NumberOrString, tool: &str, tool_call: bool) {
-    let now = trace.started.elapsed();
+    let now = super::trace_now().saturating_duration_since(trace.started);
     let ticket = {
         let Ok(mut pending) = trace.pending.lock() else {
             return;
@@ -258,7 +258,7 @@ pub(super) fn started(
     tool: &str,
     cancelled: impl FnOnce() -> bool,
 ) -> Ticket {
-    let now = trace.started.elapsed();
+    let now = super::trace_now().saturating_duration_since(trace.started);
     let ticket = {
         let Ok(mut pending) = trace.pending.lock() else {
             return Ticket::unknown(id, now, "tracking_unavailable");
@@ -323,7 +323,7 @@ pub(super) fn settled(
     handler: Duration,
     phases: &Phases,
 ) {
-    let now = trace.started.elapsed();
+    let now = super::trace_now().saturating_duration_since(trace.started);
     let line = {
         let Ok(mut pending) = trace.pending.lock() else {
             return;
@@ -378,7 +378,7 @@ pub(super) fn settled(
 }
 
 pub(super) fn cancelled(trace: &PhaseTrace, id: &NumberOrString) {
-    let now = trace.started.elapsed();
+    let now = super::trace_now().saturating_duration_since(trace.started);
     let ticket = {
         let Ok(mut pending) = trace.pending.lock() else {
             return;
@@ -417,7 +417,7 @@ pub(super) struct Dispatched {
 }
 
 pub(super) fn dispatching(trace: &PhaseTrace, id: &NumberOrString) -> Dispatched {
-    let dispatch = Instant::now();
+    let dispatch = super::trace_now();
     let now = dispatch.saturating_duration_since(trace.started);
     let (data, retired_line) = {
         let mut ticket = Ticket::unknown(id, now, "tracking_unavailable");
@@ -503,7 +503,7 @@ pub(super) fn ended(
     polled: Option<Instant>,
     delivered: Option<bool>,
 ) {
-    let now = Instant::now();
+    let now = super::trace_now();
     stage_result(
         trace,
         data.ticket,
@@ -556,7 +556,7 @@ impl Sending {
     }
 
     pub(super) fn polled(&mut self) {
-        self.polled = Some(Instant::now());
+        self.polled = Some(super::trace_now());
     }
 
     pub(super) fn finished(mut self, delivered: bool) {

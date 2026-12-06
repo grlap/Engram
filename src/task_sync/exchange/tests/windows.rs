@@ -9,21 +9,24 @@ mod data_branch;
 mod diagnostics_tests;
 mod policy;
 pub(in crate::task_sync::exchange) mod readiness;
-use super::super::fixture_diagnostics as diagnostics;
+use super::super::{fixture_diagnostics as diagnostics, process::TestDeadline};
 use readiness::descendant_holds_lock;
 
-/// Ends a stuck fixture. It says nothing about speed: these spawn real processes,
-/// and a loaded host can take far longer over that than an idle one.
-const HANG_GUARD: Duration = Duration::from_secs(60);
-
-/// The supervisor of a whole owned group, whose launch counts bound its work. It
-/// is a hang guard at the highest deadline `RunLimits` accepts, not a limit on
-/// that work; the group's own product requests keep their ordinary deadline.
-fn supervisor_limits() -> RunLimits {
-    RunLimits {
-        deadline: Duration::from_secs(120),
-        ..RunLimits::default()
-    }
+/// Exercise the owned job and its real output/cancellation behavior. The
+/// fixture clock advances only in tests that explicitly inject a deadline.
+async fn run_fixture(
+    command: Command,
+    limits: RunLimits,
+    cancel: &Cancellation,
+) -> Result<RunOutput, RunError> {
+    super::super::process::execute_sanitized(
+        command,
+        limits,
+        cancel,
+        false,
+        TestDeadline::Fixture(None),
+    )
+    .await
 }
 
 struct Fixture(PathBuf);
@@ -57,21 +60,7 @@ impl Fixture {
         for name in ["child", "grandchild"] {
             let path = self.0.join(format!("{name}.lock"));
             assert!(path.exists(), "fixture descendant never started: {name}");
-            let start = Instant::now();
-            loop {
-                if fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&path)
-                    .is_ok()
-                {
-                    break;
-                }
-                assert!(
-                    start.elapsed() < HANG_GUARD,
-                    "descendant survived job close: {name}"
-                );
+            while descendant_holds_lock(&self.0, name) {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -150,14 +139,10 @@ fn process_fixture() {
 async fn task_exchange_windows_cancellation_kills_descendants_and_inherited_pipes() {
     let fixture = Fixture::new();
     let cancel = Cancellation::default();
-    let limits = RunLimits {
-        deadline: HANG_GUARD,
-        ..RunLimits::default()
-    };
+    let limits = RunLimits::default();
     let command = fixture.command("block");
-    let run = super::super::execute(command, limits, &cancel);
+    let run = run_fixture(command, limits, &cancel);
     tokio::pin!(run);
-    // The execution watchdog bounds startup and cancellation.
     readiness::while_running(&fixture.0, run.as_mut())
         .await
         .unwrap();
@@ -173,12 +158,12 @@ async fn task_exchange_windows_root_exit_and_output_failure_reap_helpers() {
     for mode in ["root-exits", "flood", "stderr-flood", "secret-error"] {
         let fixture = Fixture::new();
         let limits = RunLimits {
-            deadline: HANG_GUARD,
             stdout_bytes: 4096,
             stderr_bytes: 4096,
+            ..RunLimits::default()
         };
         let cancel = Cancellation::default();
-        let result = super::super::execute(fixture.command(mode), limits, &cancel).await;
+        let result = run_fixture(fixture.command(mode), limits, &cancel).await;
         readiness::finished(&fixture.0, &result);
         match mode {
             "root-exits" => {
@@ -199,10 +184,7 @@ async fn task_exchange_windows_root_exit_and_output_failure_reap_helpers() {
 async fn task_exchange_windows_deadline_and_dropped_future_close_the_job() {
     let fixture = Fixture::new();
     let cancel = Cancellation::default();
-    let limits = RunLimits {
-        deadline: HANG_GUARD,
-        ..RunLimits::default()
-    };
+    let limits = RunLimits::default();
     // The deadline falls once both descendants exist, whatever the host's speed.
     let both_held = |_: &[u8], _: &[u8]| readiness::descendant_holds_lock(&fixture.0, "grandchild");
     let output = super::super::process::execute_diagnostic(
@@ -225,7 +207,7 @@ async fn task_exchange_windows_deadline_and_dropped_future_close_the_job() {
     let fixture = Fixture::new();
     let command = fixture.command("block");
     {
-        let run = super::super::execute(command, limits, &cancel);
+        let run = run_fixture(command, limits, &cancel);
         tokio::pin!(run);
         readiness::while_running(&fixture.0, run.as_mut())
             .await

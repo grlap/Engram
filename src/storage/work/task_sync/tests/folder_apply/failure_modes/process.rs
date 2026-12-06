@@ -2,12 +2,7 @@
 
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-    time::{Duration, Instant},
-};
+use std::{fs, path::PathBuf, process::Command};
 
 const REQUEST_ENV: &str = "ENGRAM_TEST_FOLDER_PROCESS_REQUEST";
 const KEY: &str = "mixed-folder-intent";
@@ -93,38 +88,15 @@ fn stored_receipt(store: &SqliteStore) -> TaskSyncImportResult {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn bounded_output(command: &mut Command, directory: &Path) -> Output {
-    let stdout = directory.join("child.stdout");
-    let stderr = directory.join("child.stderr");
-    let mut child = command
-        .stdout(fs::File::create(&stdout).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    // This generous deadline is a hang watchdog, not a timing assertion.
-    let (status, expired) = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break (status, false);
+struct OwnedChild(std::process::Child);
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        if started.elapsed() >= Duration::from_secs(120) {
-            child.kill().unwrap();
-            break (child.wait().unwrap(), true);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let output = Output {
-        status,
-        stdout: fs::read(stdout).unwrap(),
-        stderr: fs::read(stderr).unwrap(),
-    };
-    assert!(
-        !expired,
-        "owned child exceeded its 120-second watchdog\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
+    }
 }
 
 #[test]
@@ -154,24 +126,51 @@ fn folder_process_exit_recovers_atomic_state_and_receipt() {
         )
         .unwrap();
         let module = module_path!().split_once("::").unwrap().1;
-        let output = bounded_output(
-            Command::new(std::env::current_exe().unwrap())
-                .current_dir(home.path())
-                .env(REQUEST_ENV, &request_path)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    &format!("{module}::folder_apply_process_entry"),
-                    "--nocapture",
-                ]),
-            home.path(),
-        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .current_dir(home.path())
+            .env(REQUEST_ENV, &request_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .args([
+                "--ignored",
+                "--exact",
+                &format!("{module}::folder_apply_process_entry"),
+                "--nocapture",
+            ])
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
+            // Declared first inside the scope so an early unwind (including a
+            // panic while spawning a reader) still drops OwnedChild before
+            // scope joins any reader thread, killing and reaping the child so
+            // pipes reach EOF.
+            let mut child = OwnedChild(child);
+            let out_reader = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut stdout, &mut bytes).unwrap();
+                bytes
+            });
+            let err_reader = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut stderr, &mut bytes).unwrap();
+                bytes
+            });
+            let status = child.0.wait().unwrap();
+            (
+                status,
+                out_reader.join().unwrap(),
+                err_reader.join().unwrap(),
+            )
+        });
         assert_eq!(
-            output.status.code(),
+            status.code(),
             Some(if before_commit { 77 } else { 78 }),
             "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&stdout_bytes),
+            String::from_utf8_lossy(&stderr_bytes)
         );
         let mut store = SqliteStore::open(&database).unwrap();
         if before_commit {

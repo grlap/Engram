@@ -123,6 +123,8 @@ fn deadline_and_repository_failures_do_not_request_an_unhelpful_rebuild() {
     assert!(!error.to_string().contains("rebuild"));
     let not_repository = fixture.root.parent().unwrap().join("not-a-repository");
     fs::create_dir(&not_repository).unwrap();
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let error = read_task_delta(
         &not_repository,
         &fixture.tree.project.project_id,
@@ -131,11 +133,14 @@ fn deadline_and_repository_failures_do_not_request_an_unhelpful_rebuild() {
     )
     .unwrap_err();
     assert_eq!(code(&error), "task_sync_git_query_failed");
-    assert!(!error.to_string().contains("rebuild"));
+    assert!(!error.to_string().contains("deadline"), "{error}");
+    assert!(!error.to_string().contains("rebuild"), "{error}");
 }
 
 #[test]
 fn oversized_blobs_and_other_responses_have_distinct_bounded_refusals() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::new(1);
     let prior = fixture.commit();
     let relative = Fixture::relative(fixture.tree.tasks[0].id);
@@ -164,6 +169,8 @@ fn oversized_blobs_and_other_responses_have_distinct_bounded_refusals() {
 
 #[test]
 fn aggregate_payload_limit_counts_real_selected_blob_bytes() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::new(2);
     let prior = fixture.commit();
     let mut total = 0;
@@ -251,6 +258,8 @@ fn changes_between(fixture: &Fixture, prior: &str, incoming: &str) -> Vec<Change
 
 #[test]
 fn a_document_over_its_file_limit_is_named_even_when_it_also_outgrows_the_byte_budget() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::new(1);
     let prior = fixture.commit();
     let relative = Fixture::relative(fixture.tree.tasks[0].id);
@@ -306,39 +315,39 @@ fn a_task_reader_keeps_its_minute_and_spends_bounded_or_cold_time_without_resett
     let project = &fixture.tree.project.project_id;
     let expected = fixture.text(&["rev-parse", "HEAD^{tree}"]);
 
-    let mut ordinary = Reader::new(&fixture.root, project).unwrap();
-    ordinary.started = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
-    assert_eq!(ordinary.commit_tree(&commit, "prior").unwrap(), expected);
-    ordinary.started = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
-    let error = ordinary.commit_tree(&commit, "prior").unwrap_err();
-    assert_eq!(code(&error), "task_sync_git_query_failed");
-    assert!(error.to_string().contains("deadline"));
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let ordinary = Reader::new(&fixture.root, project).unwrap();
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_secs(31));
+        assert_eq!(ordinary.commit_tree(&commit, "prior").unwrap(), expected);
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_secs(30));
+        let error = ordinary.commit_tree(&commit, "prior").unwrap_err();
+        assert_eq!(code(&error), "task_sync_git_query_failed");
+        assert!(error.to_string().contains("deadline"));
 
-    // An internal phase can use less than a fresh minute; it must not renew
-    // the caller's already spent time or mistake that remainder for an override.
-    let mut bounded = Reader::bounded(&fixture.root, project, Duration::from_secs(29)).unwrap();
-    assert_eq!(bounded.commit_tree(&commit, "prior").unwrap(), expected);
-    bounded.started = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
-    assert!(
-        bounded
-            .commit_tree(&commit, "prior")
-            .unwrap_err()
-            .to_string()
-            .contains("deadline")
-    );
+        // An internal phase can use less than a fresh minute; it must not renew
+        // the caller's already spent time or mistake that remainder for an override.
+        let bounded = Reader::bounded(&fixture.root, project, Duration::from_secs(29)).unwrap();
+        assert_eq!(bounded.commit_tree(&commit, "prior").unwrap(), expected);
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_secs(30));
+        assert!(
+            bounded
+                .commit_tree(&commit, "prior")
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
 
-    // Cold reads keep their longer allowance instead of being reduced to a
-    // fresh minute when they acquire the common warning observer.
-    let mut cold = Reader::cold(&fixture.root, project).unwrap();
-    cold.started = Instant::now().checked_sub(Duration::from_secs(90)).unwrap();
-    assert_eq!(cold.commit_tree(&commit, "prior").unwrap(), expected);
-    cold.started = Instant::now()
-        .checked_sub(Duration::from_secs(601))
-        .unwrap();
-    assert!(
-        cold.commit_tree(&commit, "prior")
-            .unwrap_err()
-            .to_string()
-            .contains("deadline")
-    );
+        // Cold reads keep their longer allowance instead of being reduced to a
+        // fresh minute when they acquire the common warning observer.
+        let cold = Reader::cold(&fixture.root, project).unwrap();
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_secs(90));
+        assert_eq!(cold.commit_tree(&commit, "prior").unwrap(), expected);
+        crate::storage::operation_deadline::advance_test_clock(Duration::from_secs(511));
+        assert!(
+            cold.commit_tree(&commit, "prior")
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    });
 }

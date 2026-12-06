@@ -92,12 +92,7 @@ fn adapter<'a>(
     root: &Path,
     free_space: &'a dyn Fn(&Path) -> io::Result<u64>,
 ) -> DirectoryAdapter<'a> {
-    DirectoryAdapter::new(
-        root.to_path_buf(),
-        identity(),
-        Duration::from_secs(120),
-        free_space,
-    )
+    DirectoryAdapter::new(root.to_path_buf(), identity(), Duration::MAX, free_space)
 }
 
 fn project_dir(root: &Path) -> PathBuf {
@@ -301,12 +296,7 @@ fn confirm_answers_missing_for_a_gone_or_changed_copy_and_unknown_when_unreachab
 }
 
 fn adapter_at(root: &Path) -> DirectoryAdapter<'static> {
-    DirectoryAdapter::new(
-        root.to_path_buf(),
-        identity(),
-        Duration::from_secs(120),
-        &plenty,
-    )
+    DirectoryAdapter::new(root.to_path_buf(), identity(), Duration::MAX, &plenty)
 }
 
 fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -327,7 +317,7 @@ fn decoding_writes_no_more_than_the_declared_length() {
         &mut output,
         declared.len() as u64,
         Instant::now(),
-        Duration::from_secs(60),
+        Duration::MAX,
     )
     .unwrap_err();
     assert!(matches!(error, Decode::Invalid(_)), "{error:?}");
@@ -339,7 +329,7 @@ fn decoding_writes_no_more_than_the_declared_length() {
         &mut output,
         declared.len() as u64,
         Instant::now(),
-        Duration::from_secs(60),
+        Duration::MAX,
     )
     .unwrap();
     assert_eq!(sha, sha256(&declared));
@@ -370,12 +360,7 @@ fn decoding_writes_no_more_than_the_declared_length() {
 fn put_checks_target_space_first_and_cleans_only_its_own_files_when_space_runs_out() {
     let fixture = fixture();
     let (path, capture) = artifact(fixture.home.path(), "space", &incompressible(50_000), 5);
-    let probe = DirectoryAdapter::new(
-        fixture.root.clone(),
-        identity(),
-        Duration::from_secs(60),
-        &plenty,
-    );
+    let probe = DirectoryAdapter::new(fixture.root.clone(), identity(), Duration::MAX, &plenty);
     let (attempt, stored) = probe
         .prepare(&path, &capture, uuid::Uuid::now_v7())
         .unwrap();
@@ -683,7 +668,7 @@ fn decoding_refuses_anything_after_the_gzip_stream() {
             &mut output,
             declared.len() as u64,
             Instant::now(),
-            Duration::from_secs(60),
+            Duration::MAX,
         )
         .unwrap_err();
         assert!(matches!(error, Decode::Invalid(_)), "{error:?}");
@@ -1039,7 +1024,7 @@ fn a_copy_made_for_an_earlier_identity_is_restored_but_never_confirmed_or_touche
     let again = DirectoryAdapter::new(
         fixture.root.clone(),
         ObjectId::from_canonical_bytes(b"the target set again"),
-        Duration::from_secs(120),
+        Duration::MAX,
         &plenty,
     );
     let page = again.list(&project(), None).unwrap();
@@ -1278,29 +1263,41 @@ fn a_reconcile_whose_read_passes_its_deadline_cannot_say_and_keeps_the_copy() {
 // not.
 #[test]
 fn a_request_floor_gives_a_started_request_its_time_but_never_starts_a_spent_budget() {
-    use super::push::Transport;
-    let request = || {
-        std::thread::sleep(Duration::from_millis(50));
-        "answered"
-    };
-    let floor = Duration::from_secs(30);
+    use super::push::{Transport, with_transport_recv_hook};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let floor = Duration::MAX;
     let mut nearly_spent = Transport {
         budget: Duration::from_millis(10),
         used: Duration::from_millis(9),
         floor,
     };
-    let given = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-    let seen = std::sync::Arc::clone(&given);
-    assert_eq!(
-        nearly_spent
-            .run(move |left| {
+    let (worker_entered_tx, worker_entered_rx) = mpsc::channel();
+    let (release_worker_tx, release_worker_rx) = mpsc::channel();
+    let given = Arc::new(Mutex::new(Duration::ZERO));
+    let seen = Arc::clone(&given);
+    let waited = Arc::new(Mutex::new(None));
+    let seen_wait = Arc::clone(&waited);
+    let outcome = with_transport_recv_hook(
+        move |wait| {
+            // Confirm the worker is parked before recv_timeout begins, then
+            // record the caller's actual wait budget and release the worker.
+            worker_entered_rx.recv().unwrap();
+            *seen_wait.lock().unwrap() = Some(wait);
+            release_worker_tx.send(()).unwrap();
+        },
+        || {
+            nearly_spent.run(move |left| {
                 *seen.lock().unwrap() = left;
-                request()
+                worker_entered_tx.send(()).unwrap();
+                release_worker_rx.recv().unwrap();
+                "answered"
             })
-            .ok(),
-        Some("answered")
+        },
     );
+    assert_eq!(outcome.ok(), Some("answered"));
     assert_eq!(*given.lock().unwrap(), floor);
+    assert_eq!(*waited.lock().unwrap(), Some(floor));
     for (budget, used) in [
         (Duration::from_millis(10), Duration::from_millis(10)),
         (Duration::ZERO, Duration::ZERO),
@@ -1310,6 +1307,6 @@ fn a_request_floor_gives_a_started_request_its_time_but_never_starts_a_spent_bud
             used,
             floor,
         };
-        assert!(matches!(spent.run(move |_| request()), Err(None)));
+        assert!(matches!(spent.run(|_| "answered"), Err(None)));
     }
 }

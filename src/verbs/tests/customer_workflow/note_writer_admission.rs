@@ -1,10 +1,11 @@
 use super::*;
 use crate::storage::{
     WorkWriterAdmissionReason, advance_writer_admission_window, last_writer_admission_allowance,
-    with_writer_admission_test_policy,
+    last_writer_admission_native_busy_timeout, with_frozen_writer_admission_policy,
+    with_writer_admission_test_policy, writer_admission_acquisitions,
 };
 use std::sync::mpsc;
-use std::time::{Duration as WallDuration, Instant};
+use std::time::Duration as WallDuration;
 
 fn input(target: &str, text: &str) -> NoteInput {
     NoteInput {
@@ -37,18 +38,6 @@ fn count_notes(verbs: &AgentVerbs, target: &str, text: &str) -> usize {
         .count()
 }
 
-/// Holds a thread until its partner has also arrived, so their admission windows
-/// start together. The hang guard stops a partner that never comes hanging the
-/// test; the main thread's own wait then reports it.
-fn meet(arrived: &std::sync::atomic::AtomicUsize) {
-    use std::sync::atomic::Ordering;
-    arrived.fetch_add(1, Ordering::SeqCst);
-    let waiting = Instant::now();
-    while arrived.load(Ordering::SeqCst) < 2 && waiting.elapsed() < WallDuration::from_secs(60) {
-        std::thread::yield_now();
-    }
-}
-
 #[test]
 fn note_writer_admission_holder_and_non_holder_outlive_old_timeout_exactly_once() {
     let (_directory, holder, path, project) = fixture();
@@ -79,72 +68,127 @@ fn note_writer_admission_holder_and_non_holder_outlive_old_timeout_exactly_once(
         .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
         .unwrap();
     assert_eq!(old_timeout, 5000);
+    let old_timeout_duration = WallDuration::from_millis(u64::from(old_timeout));
+    // Verify the direct native SQLite busy_timeout branch installs the full
+    // production admission window (exceeding the raw 5 s connection default)
+    // immediately before BEGIN IMMEDIATE without forcing the clock-read busy
+    // handler or sleeping on wall time.
+    let native_probe = add(&holder, "Native timeout target", None, false, 5);
+    with_frozen_writer_admission_policy(
+        || {},
+        || {
+            holder
+                .note(&input(&native_probe, "Native timeout probe"), at(5))
+                .unwrap();
+            let installed = last_writer_admission_native_busy_timeout()
+                .expect("native SQLite busy_timeout was installed on direct note");
+            assert_eq!(installed, crate::operation_time::MINIMUM);
+            assert!(installed > old_timeout_duration);
+        },
+    );
+    let beyond_old_timeout = WallDuration::from_millis(u64::from(old_timeout) + 250);
     let transaction = blocker
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let (ready, started) = mpsc::channel();
-    let arrived = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (owner_crossed_tx, owner_crossed_rx) = mpsc::channel();
+    let (peer_crossed_tx, peer_crossed_rx) = mpsc::channel();
+
     std::thread::scope(|scope| {
-        let owner_ready = ready.clone();
+        let (owner_release_tx, owner_release_rx) = mpsc::channel();
+        let (peer_release_tx, peer_release_rx) = mpsc::channel();
         let owner_target = target.clone();
         let holder_ref = &holder;
-        let owner_arrived = std::sync::Arc::clone(&arrived);
         let owner = scope.spawn(move || {
-            let mut first = true;
-            with_writer_admission_test_policy(
-                None,
-                move || {
-                    if first {
-                        first = false;
-                        meet(&owner_arrived);
-                        owner_ready.send(()).unwrap();
-                    }
-                },
-                || {
-                    let began = Instant::now();
-                    let result = holder_ref
-                        .note(&input(&owner_target, "Holder contended note"), at(6))
-                        .unwrap();
-                    assert!(began.elapsed() >= WallDuration::from_millis(u64::from(old_timeout)));
-                    assert!(!result.text().contains("observation, no run credit"));
-                },
-            );
+            crate::storage::operation_deadline::with_test_clock(|start| {
+                let mut crossed = false;
+                crate::storage::operation_deadline::with_wait_pause_hook(
+                    move |now| {
+                        if !crossed {
+                            crossed = true;
+                            let step = beyond_old_timeout
+                                .saturating_sub(now.saturating_duration_since(start));
+                            crate::storage::operation_deadline::advance_test_clock(step);
+                            let _ = owner_crossed_tx.send(());
+                            let _ = owner_release_rx.recv();
+                        }
+                    },
+                    || {
+                        with_writer_admission_test_policy(
+                            None,
+                            || {},
+                            || {
+                                let result = holder_ref
+                                    .note(&input(&owner_target, "Holder contended note"), at(6))
+                                    .unwrap();
+                                assert!(
+                                    last_writer_admission_allowance().unwrap()
+                                        > old_timeout_duration
+                                );
+                                assert!(writer_admission_acquisitions().iter().any(
+                                    |(began, returned)| {
+                                        returned.saturating_duration_since(*began)
+                                            >= old_timeout_duration
+                                    }
+                                ));
+                                assert!(!result.text().contains("observation, no run credit"));
+                            },
+                        );
+                    },
+                );
+            });
         });
         let peer_target = target.clone();
         let peer_ref = &peer;
         let observer = scope.spawn(move || {
-            let mut first = true;
-            with_writer_admission_test_policy(
-                None,
-                move || {
-                    if first {
-                        first = false;
-                        meet(&arrived);
-                        ready.send(()).unwrap();
-                    }
-                },
-                || {
-                    let began = Instant::now();
-                    let result = peer_ref
-                        .note(&input(&peer_target, "Peer contended note"), at(6))
-                        .unwrap();
-                    assert!(began.elapsed() >= WallDuration::from_millis(u64::from(old_timeout)));
-                    assert!(result.text().contains("observation, no run credit"));
-                },
-            );
+            crate::storage::operation_deadline::with_test_clock(|start| {
+                let mut crossed = false;
+                crate::storage::operation_deadline::with_wait_pause_hook(
+                    move |now| {
+                        if !crossed {
+                            crossed = true;
+                            let step = beyond_old_timeout
+                                .saturating_sub(now.saturating_duration_since(start));
+                            crate::storage::operation_deadline::advance_test_clock(step);
+                            let _ = peer_crossed_tx.send(());
+                            let _ = peer_release_rx.recv();
+                        }
+                    },
+                    || {
+                        with_writer_admission_test_policy(
+                            None,
+                            || {},
+                            || {
+                                let result = peer_ref
+                                    .note(&input(&peer_target, "Peer contended note"), at(6))
+                                    .unwrap();
+                                assert!(
+                                    last_writer_admission_allowance().unwrap()
+                                        > old_timeout_duration
+                                );
+                                assert!(writer_admission_acquisitions().iter().any(
+                                    |(began, returned)| {
+                                        returned.saturating_duration_since(*began)
+                                            >= old_timeout_duration
+                                    }
+                                ));
+                                assert!(result.text().contains("observation, no run credit"));
+                            },
+                        );
+                    },
+                );
+            });
         });
-        // Hang guards only: each window starts at its note's first acquisition,
-        // right after these hooks meet, so waiting for them spends neither window.
-        started.recv_timeout(WallDuration::from_secs(60)).unwrap();
-        started.recv_timeout(WallDuration::from_secs(60)).unwrap();
-        // Both real BEGINs face the same real writer beyond the raw SQLite
-        // connection's default timeout. This is the only long control; all
-        // negative cases are short. Product requirement: a note outlives that
-        // wait inside its one-minute admission window (sqlite-store.md), so this
-        // stays on the real clock, well inside the window.
-        std::thread::sleep(WallDuration::from_millis(u64::from(old_timeout) + 250));
+        // Release the real SQLite write lock only after both writers have
+        // actually hit SQLITE_BUSY and crossed the old 5-second timeout on
+        // their test clocks, still inside the one-minute admission window.
+        // Release writers sequentially so the second writer never spins its
+        // test clock while the first writer performs real disk I/O.
+        owner_crossed_rx.recv().unwrap();
+        peer_crossed_rx.recv().unwrap();
         transaction.commit().unwrap();
+        owner_release_tx.send(()).unwrap();
         owner.join().unwrap();
+        peer_release_tx.send(()).unwrap();
         observer.join().unwrap();
     });
     assert_eq!(count_notes(&holder, &target, "Holder contended note"), 1);
