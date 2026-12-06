@@ -1,10 +1,10 @@
 {
   "id": "01a21731-d54f-7e63-9bcb-dc1ab61c1687",
   "external_ref": null,
-  "title": "Make master pass strict clippy on Rust 1.100 stable (map_unwrap_or, needless_range_loop)",
-  "outcome": "Make master pass strict clippy on Rust 1.100 stable (map_unwrap_or, needless_range_loop)",
+  "title": "Make master pass strict clippy on Rust 1.100.1 stable (map_unwrap_or, large_futures)",
+  "outcome": "Make master pass strict clippy on Rust 1.100.1 stable (4 map_unwrap_or, 1 large_futures)",
   "acceptance": [
-    "`cargo clippy --all-targets --all-features -- -D warnings` passes on Rust 1.100 stable (clippy 0.1.100) and still passes on 1.99.1, with no lint allowed or suppressed: the 22 map_unwrap_or and 5 needless_range_loop findings listed in the provenance note are rewritten",
+    "`cargo clippy --all-targets --all-features -- -D warnings` passes on Rust 1.100.1 stable (clippy 0.1.100) and still passes on 1.99.1, with no lint allowed or suppressed: the 5 remaining findings on clean 3bffdda3 listed in note 6741c2fe70fc43679682eb16494bcb28 (4 map_unwrap_or and 1 large_futures) are rewritten",
     "The full gate passes on the fixed candidate on Central; behaviour is unchanged, and no test is deleted or loosened"
   ],
   "acceptance_bindings": [],
