@@ -1,0 +1,26 @@
+{
+  "id": "01a251dd-f481-7be2-ba27-7f5d2699d826",
+  "external_ref": null,
+  "title": "Include numeric exit code in Windows exchange DiagnosticOutput report",
+  "outcome": "Include numeric child exit code in Windows fixture diagnostic failure reports.",
+  "acceptance": [
+    "Carry capture.exit_code in test-only DiagnosticOutput in src/task_sync/exchange/process.rs and print it in diagnostics::report() in src/task_sync/exchange/tests/windows/diagnostics.rs."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
