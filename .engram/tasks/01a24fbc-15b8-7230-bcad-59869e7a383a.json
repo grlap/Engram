@@ -1,0 +1,26 @@
+{
+  "id": "01a24fbc-15b8-7230-bcad-59869e7a383a",
+  "external_ref": null,
+  "title": "Anchor request_budget::expiry() on operation_deadline::now()",
+  "outcome": "request_budget::expiry() always matches CopyWaitScope's operation_deadline clock domain under any injected test clock.",
+  "acceptance": [
+    "request_budget::expiry() anchors on operation_deadline::now() so CopyWaitScope busy-handler waits always share the same clock domain even when a test installs a custom allowance clock."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
