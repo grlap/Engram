@@ -65,23 +65,19 @@ async fn child(fixture: &Fixture, case: &str, handoff: Option<&str>) {
         outgoing::require(&mut command, digest);
     }
     let started = Instant::now();
-    // Run the isolated fixture child without a wall-clock timeout: killing a
-    // healthy, progressing HTTPS/Git child on a fixed timer fails whenever the
-    // host is busy or slower.
-    let output = tokio::process::Command::from(command)
-        .output()
+    // Supervise the isolated fixture child in a kill-on-drop Windows Job Object
+    // without a wall-clock timeout: abrupt test termination still reaps the
+    // fixture and its Node HTTPS server, while a healthy, progressing child
+    // never fails on a fixed timer.
+    let output = diagnostics::supervise(command)
         .await
-        .unwrap_or_else(|error| {
-            panic!("isolated HTTPS data workflow {case} spawn failed: {error}")
+        .unwrap_or_else(|report| {
+            panic!(
+                "isolated HTTPS data workflow {case} failed (elapsed_ms={}):\n{report}",
+                started.elapsed().as_millis(),
+            )
         });
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "isolated HTTPS data workflow {case} failed (exit {:?}, elapsed_ms={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status.code(),
-        started.elapsed().as_millis(),
-    );
     println!(
         "isolated HTTPS data workflow {case} elapsed_ms={}",
         started.elapsed().as_millis(),
