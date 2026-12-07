@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { once } from "node:events";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { inspectLinuxProcessGroup, linuxProcMountIsUnfiltered, parseLinuxProcStat, parseLinuxSelfNsPids, posixGroupExitOptions, posixStopProtocol, requestStop, runPosixCommand, startLinuxProcessGroupWitness, stopController, validatePosixCleanupReceipt, waitForPosixGroupExit } from "../launcher-stop.mjs";
+import { hasOpenRegularLogInLsof, inspectDarwinProcessGroup, inspectLinuxProcessGroup, linuxProcMountIsUnfiltered, parseDarwinPsRows, parseLinuxProcStat, parseLinuxSelfNsPids, posixGroupExitOptions, posixStopProtocol, requestStop, runPosixCommand, startDarwinProcessGroupWitness, startLinuxProcessGroupWitness, stopController, validatePosixCleanupReceipt, waitForPosixGroupExit } from "../launcher-stop.mjs";
 import { createRun, executeRun, notifyRun } from "../test-launcher.mjs";
 import { asOneOperation, warningSink } from "../operation-warning.mjs";
 
@@ -71,8 +71,22 @@ test("POSIX normal-exit group confirmation waits past 60s with one warning unles
   assert.equal(normalOptions.helperStartTimeTicks, 100n);
   assert.equal(normalOptions.groupToken, "tok-1");
   assert.equal(normalOptions.control, control);
+  // Darwin with canonical private stage log path enables unbounded normal-exit confirmation.
+  const darwinNormalOptions = posixGroupExitOptions({
+    stopped: false,
+    proof: { stopped: false },
+    logPath: "/private/tmp/run-1/focused.log",
+    control,
+    platform: "darwin",
+  });
+  assert.equal(darwinNormalOptions.timeoutMs, Number.POSITIVE_INFINITY);
+  assert.equal(darwinNormalOptions.logPath, "/private/tmp/run-1/focused.log");
+  assert.equal(darwinNormalOptions.control, control);
   // Where group identity cannot be established, keep the bounded 60s unconfirmed fallback.
   assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", control, platform: "darwin" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: true, proof: { stopped: false }, logPath: "/private/tmp/run-1/focused.log", control, platform: "darwin" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, terminationError: "EPERM" }, logPath: "/private/tmp/run-1/focused.log", control, platform: "darwin" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false }, logPath: "/private/tmp/run-1/focused.log", groupProbe: () => {}, control, platform: "darwin" }).timeoutMs, 60_000);
   assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false }, groupToken: "tok-1", control, platform: "linux" }).timeoutMs, 60_000);
   assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, control, platform: "linux" }).timeoutMs, 60_000);
   assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", groupProbe: () => {}, control, platform: "linux" }).timeoutMs, 60_000);
@@ -454,7 +468,7 @@ test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, an
         if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
       },
       inspectGroup: () => ({ status }),
-    }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: procfs-witness-inconclusive\)/u);
+    }), /disappearance is unconfirmed \(POSIX group witness unsupported: witness-inconclusive\)/u);
     assert.equal(clock, 60_750);
   }
 
@@ -486,7 +500,7 @@ test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, an
         if (probeMode === "EPERM") throw Object.assign(new Error("perm"), { code: "EPERM" });
       },
       inspectGroup: () => ({ status: "unsupported", reason: "filtered-or-ambiguous-procfs" }),
-    }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: filtered-or-ambiguous-procfs\)/u);
+    }), /disappearance is unconfirmed \(POSIX group witness unsupported: filtered-or-ambiguous-procfs\)/u);
     assert.equal(clock, 60_000);
   }
 
@@ -503,7 +517,7 @@ test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, an
     inspectGroup: () => (clock < 70_000
       ? { status: "live" }
       : { status: "unsupported", reason: "unverified-leaderless-group" }),
-  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: unverified-leaderless-group\)/u);
+  }), /disappearance is unconfirmed \(POSIX group witness unsupported: unverified-leaderless-group\)/u);
   assert.equal(clock, 130_000);
 
   // Proof of numeric PID/PGID reuse resolves immediately (including when another UID's replacement group returns EPERM).
@@ -539,7 +553,7 @@ test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, an
       stalledScanCalls += 1;
       return { promise: new Promise(() => {}), release: () => { stalledReleased += 1; } };
     },
-  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: procfs-witness-stalled\)/u);
+  }), /disappearance is unconfirmed \(POSIX group witness unsupported: witness-stalled\)/u);
   assert.equal(stalledScanCalls, 1, "at most one off-loop witness scan is outstanding");
   assert.equal(stalledReleased, 1, "stalled witness handle is released on timeout settlement");
   assert.equal(clock, 60_000);
@@ -618,8 +632,177 @@ test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, an
       if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
     },
     inspectGroup: () => ({ status: "unsupported", reason: "unreaped-zombies-unconfirmed" }),
-  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: unreaped-zombies-unconfirmed\)/u);
+  }), /disappearance is unconfirmed \(POSIX group witness unsupported: unreaped-zombies-unconfirmed\)/u);
   assert.equal(clock, 60_000);
+});
+
+test("POSIX Darwin /bin/ps + lsof witness distinguishes live anchored groups, post-reap reused leaders, zombies, and cancellation", async () => {
+  const logPath = "/private/var/folders/ab/run 1/focused.log";
+  const sampleTable = [
+    "  0   0 R",
+    "  1   1 Ss",
+    "123 123 S+",
+    "456 123 S",
+  ].join("\n");
+  assert.deepEqual(parseDarwinPsRows(sampleTable), [
+    { pid: 0, pgid: 0, stat: "R" },
+    { pid: 1, pgid: 1, stat: "Ss" },
+    { pid: 123, pgid: 123, stat: "S+" },
+    { pid: 456, pgid: 123, stat: "S" },
+  ]);
+  assert.equal(parseDarwinPsRows(`${sampleTable}\nmalformed row\n`), null);
+
+  // Structured lsof -F pftn matches exact canonical regular log file on numeric FDs only (handles spaces in path).
+  const matchingLsof = `p456\nfcwd\ntDIR\nn${logPath}\nf1w\ntREG\nn${logPath}\n`;
+  assert.deepEqual(hasOpenRegularLogInLsof(matchingLsof, new Set([456]), logPath), {
+    matched: true, seenCount: 1, malformed: false,
+  });
+  // cwd, non-REG (e.g. PIPE), or path suffix mismatch never count as a live log anchor.
+  assert.deepEqual(hasOpenRegularLogInLsof(`p456\nfcwd\ntREG\nn${logPath}\nf1w\ntPIPE\nn${logPath}\nf2w\ntREG\nn${logPath}.extra\n`, new Set([456]), logPath), {
+    matched: false, seenCount: 1, malformed: false,
+  });
+  assert.deepEqual(hasOpenRegularLogInLsof("garbage line\n", new Set([456]), logPath), {
+    matched: false, seenCount: 0, malformed: true,
+  });
+  // Tolerate unexpected single-letter lsof fields after a valid PID header while preserving exact match semantics.
+  assert.deepEqual(hasOpenRegularLogInLsof(`p456\ncnode\nf1w\ntREG\nn${logPath}\n`, new Set([456]), logPath), {
+    matched: true, seenCount: 1, malformed: false,
+  });
+
+  // Missing log path refuses generation-blind matching.
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    readPsRows: async () => ({ ok: true, stdout: sampleTable }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "unsupported", reason: "missing-log-path" });
+
+  // Unavailable /bin/ps or /usr/sbin/lsof reports unsupported; empty ps output reports unknown.
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: false, code: "ENOENT" }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "unsupported", reason: "ps-unavailable" });
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: "" }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "unknown" });
+
+  // Absent group when other processes exist.
+  assert.deepEqual(await inspectDarwinProcessGroup(999, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: sampleTable }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "absent" });
+
+  // Post-reap presence of pid === pgid && pgid === pgid unconditionally proves PID/PGID reuse (no lstart ambiguity).
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: sampleTable }),
+    readOpenFiles: async () => { throw new Error("should not call lsof after post-reap leader PID reuse"); },
+  }), { status: "reused", reason: "leader-pid-reused" });
+
+  // Unreaped zombies never falsely confirm disappearance.
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: "1 1 Ss\n456 123 Z+\n" }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "unsupported", reason: "unreaped-zombies-unconfirmed" });
+
+  // Leaderless live member holding the run's private 0600 log fd confirms live;
+  // missing log fd falls back; vanished PID or malformed lsof is transient unknown; missing lsof is unsupported.
+  const leaderlessTable = "1 1 Ss\n456 123 S\n";
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: leaderlessTable }),
+    readOpenFiles: async () => ({ ok: true, stdout: matchingLsof }),
+  }), { status: "live" });
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: leaderlessTable }),
+    readOpenFiles: async () => ({ ok: true, stdout: "p456\nf1w\ntREG\nn/dev/null\n" }),
+  }), { status: "unsupported", reason: "unverified-leaderless-group" });
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: leaderlessTable }),
+    readOpenFiles: async () => ({ ok: true, stdout: "" }),
+  }), { status: "unknown" });
+  assert.deepEqual(await inspectDarwinProcessGroup(123, {
+    logPath,
+    readPsRows: async () => ({ ok: true, stdout: leaderlessTable }),
+    readOpenFiles: async () => ({ ok: false, code: "ENOENT" }),
+  }), { status: "unsupported", reason: "lsof-unavailable" });
+
+  // Off-loop startDarwinProcessGroupWitness runs /bin/ps then /usr/sbin/lsof, cancels cleanly, and enforces output limit.
+  const spawnCalls = [];
+  const makeMockChild = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stdout.destroyed = false;
+    child.stdout.destroy = () => { child.stdout.destroyed = true; };
+    child.exitCode = null;
+    child.signalCode = null;
+    child.unreffed = false;
+    child.killedWith = null;
+    child.unref = () => { child.unreffed = true; };
+    child.kill = (sig) => { child.killedWith = sig; child.signalCode = sig; };
+    return child;
+  };
+  const liveHandle = startDarwinProcessGroupWitness(123, {
+    logPath,
+    spawnProcess(bin, args) {
+      spawnCalls.push([bin, args]);
+      const child = makeMockChild();
+      queueMicrotask(() => {
+        if (bin === "/bin/ps") {
+          child.stdout.emit("data", Buffer.from(leaderlessTable));
+        } else {
+          child.stdout.emit("data", Buffer.from(matchingLsof));
+        }
+        child.exitCode = 0;
+        child.emit("close", 0, null);
+      });
+      return child;
+    },
+  });
+  assert.deepEqual(await liveHandle.promise, { status: "live" });
+  assert.equal(spawnCalls.length, 2);
+  assert.deepEqual(spawnCalls[0], ["/bin/ps", ["-A", "-o", "pid=,pgid=,stat="]]);
+  assert.deepEqual(spawnCalls[1], ["/usr/sbin/lsof", ["-n", "-P", "-F", "pftn", "-p", "456"]]);
+
+  // Releasing an in-flight stage-1 Darwin witness kills it and never spawns lsof.
+  let stage1Child = null;
+  let cancelSpawnCount = 0;
+  const cancelHandle = startDarwinProcessGroupWitness(123, {
+    logPath,
+    spawnProcess() {
+      cancelSpawnCount += 1;
+      stage1Child = makeMockChild();
+      return stage1Child;
+    },
+  });
+  cancelHandle.release();
+  assert.deepEqual(await cancelHandle.promise, { status: "unknown" });
+  assert.equal(cancelSpawnCount, 1);
+  assert.equal(stage1Child.killedWith, "SIGKILL");
+  assert.equal(stage1Child.stdout.destroyed, true);
+  assert.equal(stage1Child.unreffed, true);
+
+  // Oversized witness stdout terminates the child and returns unknown.
+  let oversizedChild = null;
+  const limitHandle = startDarwinProcessGroupWitness(123, {
+    logPath,
+    maxBytes: 16,
+    spawnProcess() {
+      oversizedChild = makeMockChild();
+      queueMicrotask(() => {
+        oversizedChild.stdout.emit("data", Buffer.alloc(32, 0x41));
+      });
+      return oversizedChild;
+    },
+  });
+  assert.deepEqual(await limitHandle.promise, { status: "unknown" });
+  assert.equal(oversizedChild.killedWith, "SIGKILL");
+  assert.equal(oversizedChild.stdout.destroyed, true);
 });
 
 test("POSIX cleanup receipt validator accepts legitimate proofs and rejects malformed shapes", () => {
@@ -792,6 +975,67 @@ if (["darwin", "linux"].includes(process.platform)) for (const errorCode of ["EP
     });
   });
 }
+
+if (process.platform === "darwin") test("POSIX Darwin real /bin/ps + lsof witness confirms live leaderless descendant holding stage log", async (t) => {
+  await repository(async (root) => {
+    const broker = parkingBroker(t, root);
+    let fd = null;
+    try {
+      const log = join(root, "darwin-witness.log");
+      fd = openSync(log, "wx", 0o600);
+      const logPath = realpathSync.native(log);
+      assert.equal((await broker.next())[0], "listening");
+      const connected = broker.next();
+      const descendantCode = `${broker.parked}\nsocket.once('connect', () => { process.send('ready'); process.disconnect(); });`;
+      const leaderCode = [
+        `const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendantCode)}], { detached: false, stdio: ['ignore', 1, 2, 'ipc'] });`,
+        "let ready = false;",
+        "child.once('message', (msg) => { if (msg === 'ready') { ready = true; process.exit(0); } });",
+        "child.once('error', () => process.exit(2));",
+        "child.once('exit', () => { if (!ready) process.exit(3); });",
+      ].join(" ");
+      const leader = spawn(process.execPath, ["-e", leaderCode], {
+        cwd: root,
+        env,
+        detached: true,
+        stdio: ["ignore", fd, fd],
+      });
+      const pgid = leader.pid;
+      const exited = once(leader, "exit", { signal: t.signal });
+      const leaderFailed = exited.then(([code, signal]) => {
+        if (code !== 0 || signal !== null) {
+          throw new Error(`Darwin witness leader failed (code=${code}, signal=${signal})`);
+        }
+        return new Promise(() => {});
+      });
+      leaderFailed.catch(() => {});
+      const [brokerEvent] = await Promise.race([connected, leaderFailed]);
+      const [exitCode, exitSignal] = await exited;
+      assert.equal(exitCode, 0);
+      assert.equal(exitSignal, null);
+      assert.equal(brokerEvent, "connected");
+      const handle = startDarwinProcessGroupWitness(pgid, { logPath });
+      try {
+        assert.deepEqual(await handle.promise, { status: "live" });
+      } finally {
+        handle.release();
+      }
+      const disconnected = broker.next();
+      assert.notEqual(broker.release(), false, "parked descendant is released through broker");
+      assert.equal((await disconnected)[0], "closed");
+      await waitForPosixGroupExit(pgid, {
+        logPath,
+        timeoutMs: Number.POSITIVE_INFINITY,
+        stopTimeoutMs: Number.POSITIVE_INFINITY,
+      });
+    } finally {
+      await broker.close();
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  });
+});
 
 if (["darwin", "linux"].includes(process.platform)) test("POSIX private-channel EOF cleans the helper's owned group", async (t) => {
   await repository(async (root) => {

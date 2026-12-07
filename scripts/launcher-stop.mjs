@@ -513,25 +513,222 @@ export function startLinuxProcessGroupWitness(pgid, { helperStartTimeTicks, grou
   return { promise, release };
 }
 
+export function parseDarwinPsRows(output) {
+  if (typeof output !== "string") return null;
+  const rows = [];
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\d+)\s+(\d+)\s+(\S+)$/u.exec(line);
+    if (!match) return null;
+    const pid = Number(match[1]);
+    const pgid = Number(match[2]);
+    const stat = match[3];
+    if (!Number.isInteger(pid) || pid < 0 || !Number.isInteger(pgid) || pgid < 0) {
+      return null;
+    }
+    rows.push({ pid, pgid, stat });
+  }
+  return rows;
+}
+
+export function hasOpenRegularLogInLsof(output, pids, logPath) {
+  if (typeof output !== "string" || typeof logPath !== "string" || !logPath || logPath.includes("\0")) {
+    return { matched: false, seenCount: 0, malformed: true };
+  }
+  const seen = new Set();
+  let currentPid = null;
+  let currentFd = null;
+  let currentType = null;
+  for (const rawLine of output.split(/\r?\n/u)) {
+    if (!rawLine) continue;
+    const tag = rawLine[0];
+    const value = rawLine.slice(1);
+    if (tag === "p") {
+      if (!/^\d+$/u.test(value)) return { matched: false, seenCount: seen.size, malformed: true };
+      const pid = Number(value);
+      if (!Number.isInteger(pid) || pid <= 0) return { matched: false, seenCount: seen.size, malformed: true };
+      currentPid = pid;
+      currentFd = null;
+      currentType = null;
+      if (pids.has(pid)) seen.add(pid);
+    } else if (tag === "f") {
+      if (currentPid === null || !value) return { matched: false, seenCount: seen.size, malformed: true };
+      currentFd = value;
+      currentType = null;
+    } else if (tag === "t") {
+      if (currentPid === null || currentFd === null || !value) return { matched: false, seenCount: seen.size, malformed: true };
+      currentType = value;
+    } else if (tag === "n") {
+      if (currentPid === null || currentFd === null) return { matched: false, seenCount: seen.size, malformed: true };
+      if (pids.has(currentPid) && /^\d+[rwu]?$/u.test(currentFd) && currentType === "REG" && value === logPath) {
+        return { matched: true, seenCount: seen.size, malformed: false };
+      }
+    } else if (currentPid === null || !/^[a-zA-Z]/u.test(tag)) {
+      return { matched: false, seenCount: seen.size, malformed: true };
+    }
+  }
+  return { matched: false, seenCount: seen.size, malformed: false };
+}
+
+export async function inspectDarwinProcessGroup(pgid, {
+  logPath,
+  readPsRows,
+  readOpenFiles,
+} = {}) {
+  if (!Number.isInteger(pgid) || pgid <= 0) return { status: "unknown" };
+  if (typeof logPath !== "string" || logPath.length === 0 || logPath.includes("\0")) {
+    return { status: "unsupported", reason: "missing-log-path" };
+  }
+  const rowsResult = await readPsRows();
+  if (!rowsResult?.ok) {
+    if (rowsResult?.code === "ENOENT" || rowsResult?.code === "EACCES") {
+      return { status: "unsupported", reason: "ps-unavailable" };
+    }
+    return { status: "unknown" };
+  }
+  const rows = parseDarwinPsRows(rowsResult.stdout);
+  if (rows === null || rows.length === 0) return { status: "unknown" };
+  const members = rows.filter((row) => row.pgid === pgid);
+  if (members.length === 0) return { status: "absent" };
+  // waitForPosixGroupExit only runs after the original helper (pid === pgid)
+  // has been reaped via waitpid. Under POSIX/XNU, a new process can only hold
+  // pid === pgid && pgid === pgid after every original group member is gone.
+  if (members.some((row) => row.pid === pgid)) {
+    return { status: "reused", reason: "leader-pid-reused" };
+  }
+  const liveMembers = members.filter((row) => !row.stat.startsWith("Z"));
+  if (liveMembers.length === 0) {
+    return { status: "unsupported", reason: "unreaped-zombies-unconfirmed" };
+  }
+  const livePidList = liveMembers.map((row) => row.pid);
+  const livePidSet = new Set(livePidList);
+  const openResult = await readOpenFiles(livePidList);
+  if (!openResult?.ok) {
+    if (openResult?.code === "ENOENT" || openResult?.code === "EACCES") {
+      return { status: "unsupported", reason: "lsof-unavailable" };
+    }
+    return { status: "unknown" };
+  }
+  const check = hasOpenRegularLogInLsof(openResult.stdout, livePidSet, logPath);
+  if (check.matched) return { status: "live" };
+  if (check.malformed || check.seenCount < livePidSet.size) return { status: "unknown" };
+  return { status: "unsupported", reason: "unverified-leaderless-group" };
+}
+
+function runBoundedWitnessCommand(bin, args, { spawnProcess = spawn, maxBytes = 8 * 1024 * 1024 } = {}) {
+  let child;
+  try {
+    child = spawnProcess(bin, args, {
+      env: { LC_ALL: "C", TZ: "UTC", PATH: "/bin:/usr/bin:/usr/sbin" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch (error) {
+    return { promise: Promise.resolve({ ok: false, code: error?.code }), cancel() {} };
+  }
+  child.unref?.();
+  let done = false;
+  let totalBytes = 0;
+  const chunks = [];
+  const finishChild = () => {
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    } catch { /* already gone */ }
+    try { child.stdout?.destroy(); } catch { /* ignore */ }
+    child.unref?.();
+  };
+  let resolvePromise = () => {};
+  const settle = (value) => {
+    if (done) return;
+    done = true;
+    resolvePromise(value);
+  };
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+    child.stdout?.on("error", () => {});
+    child.stdout?.on("data", (chunk) => {
+      if (done) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        finishChild();
+        settle({ ok: false, reason: "output-limit" });
+        return;
+      }
+      chunks.push(buf);
+    });
+    child.once("error", (error) => {
+      finishChild();
+      settle({ ok: false, code: error?.code });
+    });
+    child.once("close", (code, signal) => {
+      if (done) return;
+      if (code === 0 && signal === null) {
+        settle({ ok: true, stdout: Buffer.concat(chunks).toString("utf8") });
+      } else {
+        settle({ ok: false, code, signal });
+      }
+    });
+  });
+  const cancel = () => {
+    if (done) return;
+    finishChild();
+    settle({ ok: false, reason: "cancelled" });
+  };
+  return { promise, cancel };
+}
+
+export function startDarwinProcessGroupWitness(pgid, {
+  logPath,
+  spawnProcess = spawn,
+  maxBytes = 8 * 1024 * 1024,
+} = {}) {
+  let released = false;
+  let cancelActive = () => {};
+  const release = () => {
+    released = true;
+    cancelActive();
+    cancelActive = () => {};
+  };
+  const runStep = (bin, args) => {
+    if (released) return Promise.resolve({ ok: false, reason: "cancelled" });
+    const step = runBoundedWitnessCommand(bin, args, { spawnProcess, maxBytes });
+    cancelActive = step.cancel;
+    return step.promise.finally(() => {
+      if (cancelActive === step.cancel) cancelActive = () => {};
+    });
+  };
+  const promise = inspectDarwinProcessGroup(pgid, {
+    logPath,
+    readPsRows: () => runStep("/bin/ps", ["-A", "-o", "pid=,pgid=,stat="]),
+    readOpenFiles: (pids) => runStep("/usr/sbin/lsof", ["-n", "-P", "-F", "pftn", "-p", pids.join(",")]),
+  }).then(
+    (result) => (released ? { status: "unknown" } : result),
+    () => ({ status: "unknown" }),
+  );
+  return { promise, release };
+}
+
 const maxConsecutiveInconclusiveScans = 4;
 
 // Called only after the live child handle has reported helper closure. Never
 // send a terminating signal to this numeric group after its leader has exited.
 // Confirmation warns once after ten seconds. Where generation-aware group
 // identity is available (Linux /proc paired with the helper's start time and
-// inherited group token), normal completion waits without a wall-clock cutoff
-// unless an explicit stop arrives (applying the shared stop confirmation
-// minute), the witness reports `unsupported` (including unreaped zombies or
-// leaderless members whose environment is scrubbed/unreadable, applying the
-// shared confirmation minute from that observation while still accepting ESRCH
-// or reuse proof throughout), an off-loop witness scan stalls, or consecutive
-// inconclusive (`unknown`/`absent`) scans persist past the transient retry
-// budget. Proof of numeric PID/PGID reuse (`reused`) confirms original group
-// disappearance. Where group identity cannot be established, confirmation keeps
-// the bounded unconfirmed fallback.
+// inherited group token, or Darwin /bin/ps post-reap reuse proof paired with
+// structured /usr/sbin/lsof confirmation of the run's private 0600 log fd),
+// normal completion waits without a wall-clock cutoff unless an explicit stop
+// arrives (applying the shared stop confirmation minute), the witness reports
+// `unsupported` (including unreaped zombies or unverified leaderless members,
+// applying the shared confirmation minute from that observation while still
+// accepting ESRCH or reuse proof throughout), an off-loop witness scan stalls,
+// or consecutive inconclusive (`unknown`/`absent`) scans persist past the
+// transient retry budget. Proof of numeric PID/PGID reuse (`reused`) confirms
+// original group disappearance. Where group identity cannot be established,
+// confirmation keeps the bounded unconfirmed fallback.
 export async function waitForPosixGroupExit(pgid, { probe,
   timeoutMs = operationMinimumMs, stopTimeoutMs = operationMinimumMs, control, inspectGroup,
-  helperStartTimeTicks, groupToken, inspectIntervalMs = 250, now = () => performance.now(), sleep = pause } = {}) {
+  helperStartTimeTicks, groupToken, logPath, inspectIntervalMs = 250, now = () => performance.now(), sleep = pause } = {}) {
   validatePosixGroupExitTimeout(timeoutMs);
   validatePosixGroupExitTimeout(stopTimeoutMs);
   if (typeof inspectIntervalMs !== "number" || !Number.isFinite(inspectIntervalMs) || inspectIntervalMs < 0) {
@@ -543,7 +740,9 @@ export async function waitForPosixGroupExit(pgid, { probe,
     ? inspectGroup
     : (usingDefaultProbe && process.platform === "linux"
       ? (pid) => startLinuxProcessGroupWitness(pid, { helperStartTimeTicks, groupToken })
-      : null);
+      : (usingDefaultProbe && process.platform === "darwin"
+        ? (pid) => startDarwinProcessGroupWitness(pid, { logPath })
+        : null));
   const started = now();
   let deadline = started + timeoutMs;
   let witnessDeadline = Number.POSITIVE_INFINITY;
@@ -567,7 +766,7 @@ export async function waitForPosixGroupExit(pgid, { probe,
     catch { /* observation never fails the confirmation */ }
   };
   const applyInspection = (inspection) => {
-    if (unsupportedReason === "procfs-witness-stalled") {
+    if (unsupportedReason === "witness-stalled") {
       unsupportedReason = null;
       witnessDeadline = Number.POSITIVE_INFINITY;
     }
@@ -583,14 +782,14 @@ export async function waitForPosixGroupExit(pgid, { probe,
       unsupportedReason = null;
     } else if (inspection?.status === "unsupported") {
       inconclusiveScans = 0;
-      unsupportedReason = inspection.reason ?? "filtered-procfs";
+      unsupportedReason = inspection.reason ?? "witness-unsupported";
       if (!Number.isFinite(witnessDeadline)) {
         witnessDeadline = now() + stopTimeoutMs;
       }
     } else {
       inconclusiveScans += 1;
       if (inconclusiveScans >= maxConsecutiveInconclusiveScans) {
-        unsupportedReason ??= "procfs-witness-inconclusive";
+        unsupportedReason ??= "witness-inconclusive";
         if (!Number.isFinite(witnessDeadline)) {
           witnessDeadline = now() + stopTimeoutMs;
         }
@@ -623,7 +822,7 @@ export async function waitForPosixGroupExit(pgid, { probe,
           // /proc/<pid>/environ read) so stop polling and deadlines still run.
           if (!Number.isFinite(witnessDeadline)
               && current - scanStartedAt >= Math.min(stopTimeoutMs, Math.max(inspectIntervalMs, 250))) {
-            unsupportedReason ??= "procfs-witness-stalled";
+            unsupportedReason ??= "witness-stalled";
             witnessDeadline = scanStartedAt + stopTimeoutMs;
           }
         } else if (lastInspectedAt === null || current - lastInspectedAt >= inspectIntervalMs) {
@@ -670,7 +869,7 @@ export async function waitForPosixGroupExit(pgid, { probe,
       if (now() >= effectiveDeadline) {
         const witnessExpired = witnessDeadline <= deadline && unsupportedReason !== null;
         throw new Error(witnessExpired
-          ? `owned POSIX process group disappearance is unconfirmed (Linux /proc witness unsupported: ${unsupportedReason})`
+          ? `owned POSIX process group disappearance is unconfirmed (POSIX group witness unsupported: ${unsupportedReason})`
           : "owned POSIX process group disappearance is unconfirmed");
       }
       const remaining = Number.isFinite(effectiveDeadline) ? Math.max(0, effectiveDeadline - now()) : 25;
@@ -694,15 +893,20 @@ export function posixGroupExitOptions({
   platform = process.platform,
   inspectGroup,
   groupToken,
+  logPath,
 } = {}) {
   const boundedByState = stopped || proof?.stopped === true || Boolean(proof?.terminationError);
   const helperStartTimeTicks = typeof proof?.startTimeTicks === "string" && /^\d+$/u.test(proof.startTimeTicks)
     ? BigInt(proof.startTimeTicks)
     : undefined;
   const hasGroupToken = typeof groupToken === "string" && groupToken.length > 0 && !groupToken.includes("\0");
+  const hasLogPath = typeof logPath === "string" && logPath.length > 0 && !logPath.includes("\0");
   const hasIdentityWitness = inspectGroup !== undefined
     ? Boolean(inspectGroup)
-    : (groupProbe === undefined && platform === "linux" && helperStartTimeTicks !== undefined && hasGroupToken);
+    : (groupProbe === undefined && (
+      (platform === "linux" && helperStartTimeTicks !== undefined && hasGroupToken)
+      || (platform === "darwin" && hasLogPath)
+    ));
   const timeoutMs = groupExitTimeoutMs !== undefined
     ? validatePosixGroupExitTimeout(groupExitTimeoutMs)
     : ((boundedByState || !hasIdentityWitness) ? operationMinimumMs : Number.POSITIVE_INFINITY);
@@ -721,6 +925,7 @@ export function posixGroupExitOptions({
     ...(groupProbe === undefined ? {} : { probe: groupProbe }),
     ...(inspectGroup === undefined ? {} : { inspectGroup }),
     ...(hasGroupToken ? { groupToken } : {}),
+    ...(hasLogPath ? { logPath } : {}),
   };
 }
 
@@ -731,7 +936,14 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
   const helperEnv = { ...(env ?? process.env), ENGRAM_POSIX_GROUP_TOKEN: groupToken };
   const receipt = join(runDir, `group-${randomUUID()}.json`);
   const helper = fileURLToPath(new URL("./launcher-process-group.mjs", import.meta.url));
-  const fd = namedIfSlow("command log creation", () => openSync(log, "wx", 0o600));
+  const { fd, logPath } = warnWhileBlocking("command log creation", () => {
+    const fd = openSync(log, "wx", 0o600);
+    let logPath;
+    if (process.platform === "darwin") {
+      try { logPath = realpathSync.native(log); } catch { logPath = undefined; }
+    }
+    return { fd, logPath };
+  });
   let unregister = () => {}, child, admitted = false, stopped = false, helperExited = false, deadline, closing = () => {};
   // From the spawn to the helper's ready message: a cold start past ten
   // seconds is named. Settled on readiness, error or exit.
@@ -798,7 +1010,7 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
     // EPERM must eventually become ESRCH, never merely be treated as success.
     await waitForPosixGroupExit(
       child.pid,
-      posixGroupExitOptions({ stopped, proof, groupExitTimeoutMs, groupExitStopTimeoutMs, groupProbe, control, groupToken }),
+      posixGroupExitOptions({ stopped, proof, groupExitTimeoutMs, groupExitStopTimeoutMs, groupProbe, control, groupToken, logPath }),
     );
     const unsolicited = proof.stopped === true && !stopped;
     return { code: unsolicited ? 1 : proof.code, signal: proof.signal,
