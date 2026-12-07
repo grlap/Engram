@@ -1,0 +1,26 @@
+{
+  "id": "01a24edc-d289-7c30-a6bf-25053c6b7aeb",
+  "external_ref": null,
+  "title": "Assert clock-step replacement in Windows cleanup stop fixtures",
+  "outcome": "Assert the simulated clock-step replacement in both new Windows cleanup fixtures in scripts/test-launcher-tests/stop.mjs",
+  "acceptance": [
+    "Both new Windows cleanup simulated-clock fixtures in scripts/test-launcher-tests/stop.mjs explicitly assert that the fakeElapsed += 50; replacement took effect before launching"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

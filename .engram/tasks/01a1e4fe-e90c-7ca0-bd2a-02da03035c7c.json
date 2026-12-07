@@ -5,7 +5,7 @@
   "outcome": "Cut the number of Git processes a task-sync command starts, so commands stay well inside their deadlines on Windows",
   "acceptance": [
     "The number of Git subprocesses started by each slow task-sync path (the memory sync refusal that took more than 10 s alone, the destination and Publisher::publish setups that hit their 60 s and 120 s limits) is measured on Windows, with per-call cost and total, from evidence rather than estimate",
-    "Each measured path starts a bounded number of Git processes that doesn't grow with unrelated repository or history size, and the task_sync_cli and destination suites finish on Central well inside their unchanged deadlines",
+    "Each measured path starts a bounded number of Git processes that doesn't grow with unrelated repository or history size; on Central, the landed task_sync_cli suite (covering ordinary, incremental, memory, and multi-host sync flows that replaced the unlanded destination prototype) and real-HTTPS engram task-sync sync publication/merge measurements with normal TLS and active 60 s deadlines finish well inside their unchanged deadlines",
     "No deadline is raised and no assertion is weakened; a test counts the Git processes a representative command starts and fails if the count regresses"
   ],
   "acceptance_bindings": [],
@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Cut task-sync Git subprocess starts on Windows via batched data-worktree admission (w-bafd82af7c17 / 8fae0d26), single command admission reuse (w-349d2fae607f / 1d877b95), and bounded GIT_TRACE2_EVENT regression ceilings for combined memory and ordinary sync CLI commands (af7b3894), verified by Windows local and real-HTTPS measurements, Central task_sync_cli & Windows FULL passes, and independent acceptance evaluation b3c68e1e9d664b84ae458e4c1e273965 (3/3 PASS).",
+    "completed_at": "2026-12-07T05:26:01.676709300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

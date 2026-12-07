@@ -1,0 +1,26 @@
+{
+  "id": "01a24f36-67cb-7ea1-a52d-88740d920377",
+  "external_ref": null,
+  "title": "Clarify short-budget CLI test description in scripts/source-input.test.mjs",
+  "outcome": "CLI source-input test title matches what the test verifies under ENGRAM_TEST_DISABLE_SOURCE_DEADLINE=1.",
+  "acceptance": [
+    "Rename or clarify the short-budget CLI test in scripts/source-input.test.mjs so its title accurately describes accepted --timeout-ms argument values while Rust unit tests verify budget normalization."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
