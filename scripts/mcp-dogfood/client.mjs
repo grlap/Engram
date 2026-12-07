@@ -1,6 +1,26 @@
 import { resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { HostLoadSamples, McpCloseObservation } from "../mcp-close.mjs";
+import { CLOSE_NOTICE_MS, HostLoadSamples, McpCloseObservation } from "../mcp-close.mjs";
+
+const liveChildren = new Set();
+let processExitListenerAttached = false;
+
+function terminateLiveChildrenOnExit() {
+  for (const child of liveChildren) {
+    try { child?.kill?.("SIGKILL"); } catch { /* process is exiting */ }
+  }
+  liveChildren.clear();
+}
+
+function registerLiveChild(child) {
+  if (!child) return () => {};
+  if (!processExitListenerAttached) {
+    processExitListenerAttached = true;
+    process.once("exit", terminateLiveChildrenOnExit);
+  }
+  liveChildren.add(child);
+  return () => { liveChildren.delete(child); };
+}
 
 function failPending(pending, error) {
   for (const { reject } of pending.values()) reject(error);
@@ -44,10 +64,15 @@ function parseJsonRpcFrame(line, context = "") {
 }
 
 // Bind the one client class to the entry point's shared support closures.
-export function createMcpClient({ root, binary, SOFT_TIMING_MS, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, timingLine, recordWalSample, phaseNotice, phaseTraceLine, assertProseNamesFields, spawnImpl = spawn }) {
+export function createMcpClient({ root, binary, SOFT_TIMING_MS, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, timingLine, recordWalSample, phaseNotice, phaseTraceLine, assertProseNamesFields, spawnImpl = spawn, getTestSignal = () => undefined }) {
 class McpClient {
-  constructor(engramHome, sessionId, actorContext, actorId = sessionId, extraArgs = [], { phaseTrace = true, softTimingMs = SOFT_TIMING_MS, cwd = root } = {}) {
+  #closing = false;
+  #releaseExitCustody = () => {};
+  #releaseAbortCustody = () => {};
+
+  constructor(engramHome, sessionId, actorContext, actorId = sessionId, extraArgs = [], { phaseTrace = true, softTimingMs = SOFT_TIMING_MS, cwd = root, signal = getTestSignal() } = {}) {
     this.engramHome = engramHome;
+    this.signal = signal;
     this.nextId = 1;
     this.pending = new Map();
     this.stderr = "";
@@ -121,6 +146,8 @@ class McpClient {
     });
     this.closed = new Promise((resolvePromise) => {
       this.child.once("close", (code, signal) => {
+        this.#releaseExitCustody();
+        this.#releaseAbortCustody();
         this.closeObservation.didClose(code, signal);
         this.hostLoad.stop();
         this.flushStderr();
@@ -135,8 +162,71 @@ class McpClient {
         resolvePromise({ code, signal });
       });
     });
-    this.child.on("exit", (code, signal) => this.serverExited(code, signal));
-    this.child.on("error", (error) => this.failTransport(error));
+    let abortExitTimer = null;
+    const clearAbortExitTimer = () => {
+      if (abortExitTimer !== null) {
+        clearTimeout(abortExitTimer);
+        abortExitTimer = null;
+      }
+    };
+    const terminateOnAbort = () => {
+      if (this.#closing) return;
+      const alreadyExited = Boolean(
+        this.closeObservation.exit || this.closeObservation.close
+          || this.child?.exitCode != null || this.child?.signalCode != null,
+      );
+      if (!alreadyExited) {
+        let killReturned;
+        let killFailed = false;
+        try {
+          if (typeof this.child?.kill === "function") killReturned = this.child.kill("SIGKILL");
+        } catch {
+          killFailed = true;
+        }
+        if (killFailed || killReturned === false) {
+          try { this.child?.unref?.(); } catch { /* best-effort handle release */ }
+        } else if (abortExitTimer === null) {
+          abortExitTimer = setTimeout(() => {
+            abortExitTimer = null;
+            try { this.child?.unref?.(); } catch { /* best-effort handle release */ }
+          }, CLOSE_NOTICE_MS);
+          abortExitTimer.unref?.();
+        }
+      }
+      for (const stream of [this.child?.stdin, this.child?.stdout, this.child?.stderr]) {
+        try { stream?.destroy?.(); } catch { /* best-effort stream cleanup */ }
+      }
+      this.failTransport(new Error(`MCP test aborted before close: ${this.stderr}${this.stderrBuffer}`));
+    };
+    const unregisterLiveChild = registerLiveChild(this.child);
+    let exitCustodyReleased = false;
+    this.#releaseExitCustody = () => {
+      clearAbortExitTimer();
+      if (exitCustodyReleased) return;
+      exitCustodyReleased = true;
+      unregisterLiveChild();
+    };
+    let abortCustodyReleased = false;
+    this.#releaseAbortCustody = () => {
+      if (abortCustodyReleased) return;
+      abortCustodyReleased = true;
+      this.signal?.removeEventListener("abort", terminateOnAbort);
+    };
+    if (this.signal) {
+      if (this.signal.aborted) terminateOnAbort();
+      else this.signal.addEventListener("abort", terminateOnAbort, { once: true });
+    }
+    this.child.on("exit", (code, signal) => {
+      this.#releaseExitCustody();
+      this.serverExited(code, signal);
+    });
+    this.child.on("error", (error) => {
+      if (this.child.pid === undefined || this.child.exitCode != null || this.child.signalCode != null) {
+        this.#releaseExitCustody();
+        this.#releaseAbortCustody();
+      }
+      this.failTransport(error);
+    });
     this.child.stdin.on("error", (error) => this.failTransport(error));
   }
 
@@ -414,16 +504,26 @@ class McpClient {
     return result;
   }
 
-  async close() {
+  async close({ signal } = {}) {
     // Closing the last SQLite owner may checkpoint/remove the WAL. Capture
     // it before EOF as well as on slow calls and before fixture cleanup.
     recordWalSample(this.engramHome);
     this.hostLoad?.sample();
     // Plain stand-ins in the phase-rendering tests have only a close promise.
     const observation = this.closeObservation ?? new McpCloseObservation();
-    if (!this.closeObservation) this.closed.then(({ code, signal }) => observation.didClose(code, signal));
+    if (!this.closeObservation) {
+      this.closed.then(
+        ({ code, signal: exitSignal }) => observation.didClose(code, exitSignal),
+        (error) => observation.didFail(error),
+      );
+    }
     const started = observation.now();
     if (!this.child.stdin.destroyed) this.child.stdin.end();
+    const isRealClient = #closing in this;
+    const effectiveSignal = signal && this.signal && signal !== this.signal
+      ? AbortSignal.any([this.signal, signal])
+      : (signal ?? this.signal);
+    if (isRealClient) this.#closing = true;
     try {
       await observation.check({
         started,
@@ -431,8 +531,17 @@ class McpClient {
         pending: () => this.pending.size,
         stderr: () => `${this.stderr}${this.stderrBuffer ?? ""}`,
         collect: () => this.hostLoad?.report(started) ?? { state: "unknown" },
+        signal: effectiveSignal,
       });
+    } catch (error) {
+      if (isRealClient && effectiveSignal?.aborted) {
+        this.failTransport(error);
+      }
+      throw error;
     } finally {
+      if (isRealClient) {
+        this.#closing = false;
+      }
       this.hostLoad?.stop();
       // Slow calls whose record never came read as unavailable, on a failed
       // close as much as on a clean one.

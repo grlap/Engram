@@ -41,7 +41,15 @@ impl Drop for ChildGuard {
     }
 }
 
-pub(crate) async fn run(mut command: Command, action: &str) -> Result<Output> {
+pub(crate) async fn run(command: Command, action: &str) -> Result<Output> {
+    run_with_deadline(command, action, Some(crate::operation_time::MINIMUM)).await
+}
+
+async fn run_with_deadline(
+    mut command: Command,
+    action: &str,
+    deadline: Option<std::time::Duration>,
+) -> Result<Output> {
     let started = Instant::now();
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -75,16 +83,17 @@ pub(crate) async fn run(mut command: Command, action: &str) -> Result<Output> {
         let status = child.as_mut().inner_mut().wait().await?;
         Ok::<_, anyhow::Error>(Output { status, stdout })
     };
-    let result = match tokio::time::timeout(
-        crate::operation_time::MINIMUM.saturating_sub(started.elapsed()),
-        run,
-    )
-    .await
-    {
-        Ok(result) => result.with_context(|| format!("Git {action}")),
-        Err(_) => Err(anyhow!(
-            "Git {action} exceeded 60 seconds; inspect the data branch before retrying"
-        )),
+    let result = match deadline {
+        Some(limit) => {
+            match tokio::time::timeout(limit.saturating_sub(started.elapsed()), run).await {
+                Ok(result) => result.with_context(|| format!("Git {action}")),
+                Err(_) => Err(anyhow!(
+                    "Git {action} exceeded {} seconds; inspect the data branch before retrying",
+                    limit.as_secs()
+                )),
+            }
+        }
+        None => run.await.with_context(|| format!("Git {action}")),
     };
     if result.is_ok() {
         child.disarm();
@@ -119,6 +128,17 @@ pub(crate) fn network(repository: &Path, args: &[&str]) -> Command {
 
 pub(crate) async fn checked(command: Command, action: &str) -> Result<Vec<u8>> {
     let output = run(command, action).await?;
+    ensure!(
+        output.status.success(),
+        "Git {action} failed ({})",
+        output.status
+    );
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+pub(crate) async fn checked_unbounded(command: Command, action: &str) -> Result<Vec<u8>> {
+    let output = run_with_deadline(command, action, None).await?;
     ensure!(
         output.status.success(),
         "Git {action} failed ({})",

@@ -1,7 +1,7 @@
 // A living session/group leader owns every terminating signal. The worker
 // sends intent over IPC and, after this helper exits, only observes absence.
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { exitFlushMs, namedIfSlow, warningSink, warnWhileBlocking } from "./operation-warning.mjs";
 
 // Warnings go to the stage log off the thread doing the work. Before this
@@ -12,6 +12,20 @@ const spec = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"))
 // Inside an operation the parent already names, such as a preflight probe,
 // this helper names nothing itself.
 if (spec.ownedByParent) warningSink.write = () => {};
+function readSelfStartTimeTicks() {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const raw = readFileSync("/proc/self/stat", "utf8");
+    const end = raw.lastIndexOf(")");
+    if (end <= 0) return undefined;
+    const fields = raw.slice(end + 1).trim().split(/\s+/u);
+    const ticks = fields[19];
+    return typeof ticks === "string" && /^\d+$/u.test(ticks) ? ticks : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const startTimeTicks = readSelfStartTimeTicks();
 let child, started = false, cleaning = false, stopping = false, completed = false;
 let outcome = { code: null, signal: null };
 let timer;
@@ -21,6 +35,7 @@ let timer;
 // by a watcher thread while it runs, or as it returns.
 function writeReceipt(fields, flag) {
   const write = () => writeFileSync(spec.receipt, `${JSON.stringify({ protocol: "posix-group-v1", pid: process.pid,
+    ...(startTimeTicks === undefined ? {} : { startTimeTicks }),
     cleanupStarted: true, stopped: stopping, ...outcome, ...fields })}\n`, { flag, mode: 0o600 });
   return spec.ownedByParent ? write() : warnWhileBlocking("process group receipt write", write);
 }

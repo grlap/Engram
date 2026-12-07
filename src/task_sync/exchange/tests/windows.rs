@@ -56,13 +56,38 @@ impl Fixture {
             .env("ENGRAM_EXCHANGE_FIXTURE_ROOT", &self.0);
         command
     }
-    fn assert_released(&self) {
+    fn check_released(&self) -> Result<(), String> {
         for name in ["child", "grandchild"] {
             let path = self.0.join(format!("{name}.lock"));
-            assert!(path.exists(), "fixture descendant never started: {name}");
-            while descendant_holds_lock(&self.0, name) {
-                std::thread::sleep(Duration::from_millis(5));
+            if !path.exists() {
+                return Err(format!("fixture descendant never started: {name}"));
             }
+        }
+        // Verify that the outer test's ProbeGate was released synchronously so
+        // any descendant that escaped or survived job closure wakes from the
+        // kernel file lock, records its survival, and exits cleanly. Terminated
+        // job members fail CreateThread with STATUS_PROCESS_IS_TERMINATING and
+        // never record survival.
+        readiness::assert_post_close_probe_released(&self.0)?;
+        let mut survivors = Vec::new();
+        for name in ["child", "grandchild"] {
+            while descendant_holds_lock(&self.0, name) {
+                std::thread::yield_now();
+            }
+            let marker = readiness::survived_marker(&self.0, name);
+            if marker.exists() || readiness::trace_recorded_survival(&self.0, name) {
+                let detail = fs::read_to_string(&marker).unwrap_or_else(|_| "trace-only".into());
+                survivors.push((name, detail));
+            }
+        }
+        if let Some((first, detail)) = survivors.first() {
+            return Err(format!("descendant survived job close: {first} ({detail})"));
+        }
+        Ok(())
+    }
+    fn assert_released(&self) {
+        if let Err(error) = self.check_released() {
+            panic!("{error}");
         }
     }
     fn git(&self, args: &[&str]) {
@@ -133,6 +158,138 @@ impl Fixture {
 #[ignore = "subprocess entry; exercised by owned exchange tests"]
 fn process_fixture() {
     readiness::process_fixture();
+}
+
+#[tokio::test]
+async fn task_exchange_windows_custody_probe_detects_and_cleans_up_surviving_descendants() {
+    struct ChildCleanup {
+        child: Option<tokio::process::Child>,
+        probe_gate: readiness::ProbeGate,
+    }
+    impl ChildCleanup {
+        fn publish_probe(&mut self) {
+            self.probe_gate.publish();
+        }
+    }
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.start_kill();
+            }
+            self.probe_gate.publish_best_effort();
+        }
+    }
+    let fixture = Fixture::new();
+    let probe_gate = readiness::ProbeGate::hold(&fixture.0);
+    let mut command = fixture.command("child");
+    command
+        .env("ENGRAM_EXCHANGE_READY_STDERR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command).spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap());
+    let mut guard = ChildCleanup {
+        child: Some(child),
+        probe_gate,
+    };
+    let expected_ready = format!("engram-ready:{}", fixture.0.display());
+    // Wait on the grandchild's readiness line over the inherited stderr pipe
+    // while competing directly against early child exit (reliable channel,
+    // zero polling sleeps, unaffected by libtest stdout banners). On early
+    // exit, dropping guard releases ProbeGate so any surviving grandchild exits
+    // and closes stderr before the runtime tears down.
+    let wait_ready = async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = tokio::io::AsyncBufReadExt::read_line(&mut stderr, &mut line)
+                .await
+                .expect("read grandchild readiness from inherited stderr");
+            if read == 0 {
+                panic!("inherited stderr reached EOF before grandchild signaled readiness");
+            }
+            if line.trim_end_matches(['\r', '\n']) == expected_ready {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = wait_ready => {}
+        status = guard.child.as_mut().unwrap().wait() => {
+            drop(guard);
+            panic!("unconfined child exited before grandchild signaled readiness: {status:?}");
+        }
+    }
+    assert!(descendant_holds_lock(&fixture.0, "grandchild"));
+    guard.publish_probe();
+    let error = tokio::task::spawn_blocking({
+        let root = fixture.0.clone();
+        move || Fixture(root).check_released()
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("descendant survived job close"), "{error}");
+    assert_eq!(
+        fs::read_to_string(readiness::survived_marker(&fixture.0, "child")).unwrap(),
+        "survived"
+    );
+    assert_eq!(
+        fs::read_to_string(readiness::survived_marker(&fixture.0, "grandchild")).unwrap(),
+        "survived"
+    );
+    let status = guard.child.take().unwrap().wait().await.unwrap();
+    assert_eq!(status.code(), Some(99));
+    // Verify inherited pipes reach EOF cleanly once surviving descendants exit.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out)
+        .await
+        .unwrap();
+    tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err)
+        .await
+        .unwrap();
+    assert!(!descendant_holds_lock(&fixture.0, "child"));
+    assert!(!descendant_holds_lock(&fixture.0, "grandchild"));
+}
+
+#[tokio::test]
+async fn task_exchange_windows_root_exit_probe_breaks_inherited_pipe_deadlock() {
+    let fixture = Fixture::new();
+    let cancel = Cancellation::default();
+    // Simulate a broken root-exit reap so descendants survive holding inherited
+    // stdout/stderr pipes; the early post-close probe inside execute_into must
+    // let them exit, unblock pipe EOF, and surface survival via check_released.
+    // Synchronize the missing-probe guard directly on the owned root process
+    // handle becoming signaled in execute_into (no poll-count or timer heuristic).
+    let root_path = fixture.0.clone();
+    let missing_probe_guard = move || {
+        !root_path.join(readiness::POST_CLOSE_PROBE).exists()
+            || !readiness::probe_gate_is_released(&root_path)
+    };
+    let result = super::super::process::execute_without_root_exit_reap(
+        fixture.command("root-exits"),
+        RunLimits::default(),
+        &cancel,
+        Some(&missing_probe_guard),
+    )
+    .await;
+    result.expect("root-exit path must publish early post-close probe and reach pipe EOF");
+    let error = fixture.check_released().unwrap_err();
+    assert!(error.contains("descendant survived job close"), "{error}");
+    assert_eq!(
+        fs::read_to_string(readiness::survived_marker(&fixture.0, "child")).unwrap(),
+        "survived"
+    );
+    assert_eq!(
+        fs::read_to_string(readiness::survived_marker(&fixture.0, "grandchild")).unwrap(),
+        "survived"
+    );
+    assert!(!descendant_holds_lock(&fixture.0, "child"));
+    assert!(!descendant_holds_lock(&fixture.0, "grandchild"));
 }
 
 #[tokio::test]

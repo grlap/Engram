@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { posixStopProtocol, requestStop, runPosixCommand, stopController, validatePosixCleanupReceipt, waitForPosixGroupExit } from "../launcher-stop.mjs";
+import { inspectLinuxProcessGroup, linuxProcMountIsUnfiltered, parseLinuxProcStat, parseLinuxSelfNsPids, posixGroupExitOptions, posixStopProtocol, requestStop, runPosixCommand, startLinuxProcessGroupWitness, stopController, validatePosixCleanupReceipt, waitForPosixGroupExit } from "../launcher-stop.mjs";
 import { createRun, executeRun, notifyRun } from "../test-launcher.mjs";
 import { asOneOperation, warningSink } from "../operation-warning.mjs";
 
@@ -49,9 +49,584 @@ test("POSIX group confirmation waits the shared minute and names itself once aft
   assert.equal(warnings.length, 1);
 });
 
+test("POSIX normal-exit group confirmation waits past 60s with one warning unless stopped", async (t) => {
+  const warnings = [];
+  t.mock.method(warningSink, "write", (text) => { warnings.push(text); });
+  let clock = 0;
+  let onStop = null;
+  const control = {
+    register(callback) {
+      onStop = callback;
+      return () => { onStop = null; };
+    },
+  };
+  const normalOptions = posixGroupExitOptions({
+    stopped: false,
+    proof: { stopped: false, startTimeTicks: "100" },
+    groupToken: "tok-1",
+    control,
+    platform: "linux",
+  });
+  assert.equal(normalOptions.timeoutMs, Number.POSITIVE_INFINITY);
+  assert.equal(normalOptions.helperStartTimeTicks, 100n);
+  assert.equal(normalOptions.groupToken, "tok-1");
+  assert.equal(normalOptions.control, control);
+  // Where group identity cannot be established, keep the bounded 60s unconfirmed fallback.
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", control, platform: "darwin" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false }, groupToken: "tok-1", control, platform: "linux" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, control, platform: "linux" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", groupProbe: () => {}, control, platform: "linux" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: true, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", control, platform: "linux" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: true, startTimeTicks: "100" }, groupToken: "tok-1", control, platform: "linux" }).timeoutMs, 60_000);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100", terminationError: "EPERM" }, groupToken: "tok-1", control, platform: "linux" }).timeoutMs, 60_000);
+  const explicitInfinityOptions = posixGroupExitOptions({ stopped: false, proof: { stopped: false }, groupExitTimeoutMs: Number.POSITIVE_INFINITY, control, platform: "darwin" });
+  assert.equal(explicitInfinityOptions.control, control);
+  assert.equal(explicitInfinityOptions.stopTimeoutMs, Number.POSITIVE_INFINITY);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false }, groupExitTimeoutMs: Number.POSITIVE_INFINITY, groupExitStopTimeoutMs: 60_000, control, platform: "darwin" }).stopTimeoutMs, 60_000);
+  assert.equal(normalOptions.stopTimeoutMs, undefined);
+  assert.equal(posixGroupExitOptions({ stopped: false, proof: { stopped: false, startTimeTicks: "100" }, groupToken: "tok-1", groupExitTimeoutMs: 500, control, platform: "linux" }).timeoutMs, 500);
+  assert.throws(() => posixGroupExitOptions({ groupExitTimeoutMs: Number.NaN }), RangeError);
+  assert.throws(() => posixGroupExitOptions({ groupExitTimeoutMs: -1 }), RangeError);
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.NaN,
+    probe() { throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
+  }), RangeError);
+
+  // Normal exit: still confirms after 90 simulated seconds, with one 10s warning.
+  await waitForPosixGroupExit(123, {
+    ...normalOptions,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() { throw Object.assign(new Error("group probe"), { code: clock < 90_000 ? "EPERM" : "ESRCH" }); },
+  });
+  assert.ok(clock >= 90_000, `${clock}`);
+  assert.equal(warnings.length, 1);
+  assert.equal(onStop, null, "control callback is unregistered after confirmation");
+
+  // Stop arriving during normal-exit confirmation starts the 60s stop budget from that stop.
+  clock = 0;
+  warnings.length = 0;
+  let stopFired = false;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    ...normalOptions,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      if (!stopFired && clock >= 70_000) {
+        stopFired = true;
+        onStop?.();
+      }
+    },
+    probe() {
+      // Finite scripted transition past the 130s stop cutoff prevents an
+      // unbounded microtask loop if stop deadline installation ever regresses.
+      throw Object.assign(new Error("still present"), { code: clock < 200_000 ? "EPERM" : "ESRCH" });
+    },
+  }), /disappearance is unconfirmed/u);
+  assert.equal(clock, 130_000);
+  assert.equal(warnings.length, 1);
+  assert.equal(onStop, null, "control callback is unregistered after rejection");
+
+  // A stop already latched during the helper phase is replayed when post-exit
+  // confirmation registers with an explicit Infinity override.
+  const latchedControl = stopController(".", { runId: "test-00000000-0000-0000-0000-000000000001", stopProtocol: posixStopProtocol }, {
+    readIntent: () => ({ id: "stop-1", actor: "tester", reason: "already stopped" }),
+  });
+  try {
+    let helperStopped = false;
+    const unregisterHelper = latchedControl.register(() => { helperStopped = true; });
+    assert.equal(helperStopped, true);
+    unregisterHelper();
+    clock = 0;
+    await assert.rejects(waitForPosixGroupExit(123, {
+      timeoutMs: Number.POSITIVE_INFINITY,
+      control: latchedControl,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      probe() {
+        throw Object.assign(new Error("still present"), { code: clock < 100_000 ? "EPERM" : "ESRCH" });
+      },
+    }), /disappearance is unconfirmed/u);
+    assert.equal(clock, 60_000);
+  } finally {
+    latchedControl.close();
+  }
+});
+
+test("POSIX Linux /proc witness distinguishes unreaped zombies, reused PGIDs, and live or unreadable entries", async (t) => {
+  const warnings = [];
+  t.mock.method(warningSink, "write", (text) => { warnings.push(text); });
+  const statLine = (pid, comm, state, pgrp, numThreads = 1, { session = pgrp, startTimeTicks = 100 } = {}) =>
+    `${pid} (${comm}) ${state} 1 ${pgrp} ${session} 0 -1 0 0 0 0 0 0 0 0 0 20 0 ${numThreads} 0 ${startTimeTicks}`;
+  const unfilteredMount = "24 1 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n";
+  const hidePidMount = "24 1 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2\n";
+  const hidePidZeroMount = "24 1 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=0\n";
+  const stackedMount = `${hidePidMount}${unfilteredMount}`;
+  const pidOvermount = `${unfilteredMount}25 24 0:6 / /proc/42 rw - tmpfs tmpfs rw\n`;
+  const statOvermount = `${unfilteredMount}26 24 0:6 / /proc/42/stat ro - tmpfs tmpfs ro\n`;
+  const callerPid = 500;
+  const helperStartTimeTicks = 100n;
+  const groupToken = "tok-1";
+  const matchingEnviron = `PATH=/usr/bin\0ENGRAM_POSIX_GROUP_TOKEN=${groupToken}\0`;
+  const selfStatus = `Name:\tnode\nNSpid:\t${callerPid}\n`;
+  const nestedSelfStatus = `Name:\tnode\nNSpid:\t${callerPid}\t${callerPid}\n`;
+  const matchingSelf = { callerPid, helperStartTimeTicks, groupToken, readLink: () => String(callerPid) };
+
+  assert.deepEqual(parseLinuxProcStat(statLine(42, "my (tricky) proc", "Z", 123, 1, { startTimeTicks: 105 })), {
+    pid: 42, state: "Z", pgrp: 123, session: 123, numThreads: 1, startTimeTicks: 105n,
+  });
+  assert.deepEqual(parseLinuxProcStat(statLine(2, "kthreadd", "S", 0, 1, { startTimeTicks: 0 })), {
+    pid: 2, state: "S", pgrp: 0, session: 0, numThreads: 1, startTimeTicks: 0n,
+  });
+  assert.equal(parseLinuxProcStat("malformed"), null);
+  assert.deepEqual(parseLinuxSelfNsPids(selfStatus), [callerPid]);
+  assert.deepEqual(parseLinuxSelfNsPids(nestedSelfStatus), [callerPid, callerPid]);
+  assert.equal(parseLinuxSelfNsPids("NSpid:\t0x1f\n"), null);
+  assert.equal(parseLinuxSelfNsPids("Name:\tnode\n"), null);
+  assert.equal(linuxProcMountIsUnfiltered(unfilteredMount), true);
+  assert.equal(linuxProcMountIsUnfiltered(hidePidZeroMount), true);
+  assert.equal(linuxProcMountIsUnfiltered(hidePidMount), false);
+  assert.equal(linuxProcMountIsUnfiltered(stackedMount), false);
+  assert.equal(linuxProcMountIsUnfiltered(pidOvermount), false);
+  assert.equal(linuxProcMountIsUnfiltered(statOvermount), false);
+  assert.equal(linuxProcMountIsUnfiltered(""), false);
+
+  // Missing helper start time refuses generation-blind matching.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    callerPid,
+    readLink: () => String(callerPid),
+    readdir: () => ["42"],
+    readText: (path) => (path.endsWith("/self/status") ? selfStatus : unfilteredMount),
+  }), { status: "unsupported", reason: "missing-helper-start-time" });
+
+  // Unreaped zombies cannot prove quiescence from userspace /proc scans, so preserve the bounded fallback;
+  // unrelated kernel threads (pgrp=0) and exiting tasks (numThreads=0) in other groups are ignored.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["self", "2", "42", "77", "99"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/2/stat")) return statLine(2, "kthreadd", "S", 0, 1, { startTimeTicks: 0 });
+      if (path.endsWith("/42/stat")) return statLine(42, "helper child", "Z", 123, 1, { startTimeTicks: 105 });
+      if (path.endsWith("/77/stat")) return statLine(77, "exiting-other", "X", 888, 0, { startTimeTicks: 105 });
+      return statLine(99, "other", "S", 999, 1, { startTimeTicks: 105 });
+    },
+  }), { status: "unsupported", reason: "unreaped-zombies-unconfirmed" });
+  // Reused leader PID (even when a lower-numbered child appears earlier in /proc) proves original group disappeared.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42", "123"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/42/stat")) return statLine(42, "replacement-child", "S", 123, 1, { startTimeTicks: 251 });
+      return statLine(123, "replacement-leader", "S", 123, 1, { startTimeTicks: 250 });
+    },
+  }), { status: "reused", reason: "leader-pid-reused" });
+  // Group member in a different session or older than the helper proves numeric PGID reuse.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      return statLine(42, "other-session", "S", 123, 1, { session: 900, startTimeTicks: 250 });
+    },
+  }), { status: "reused", reason: "session-mismatch" });
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      return statLine(42, "older-proc", "S", 123, 1, { session: 123, startTimeTicks: 50 });
+    },
+  }), { status: "reused", reason: "older-start-time" });
+  // Mismatched /proc/self symlink, ancestor PID namespace (even with equal numeric PID), or unreadable status report unsupported.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    callerPid,
+    helperStartTimeTicks,
+    readLink: () => "9999",
+    readdir: () => ["42"],
+    readText: (path) => (path.endsWith("/self/mountinfo") ? unfilteredMount : statLine(42, "dead", "Z", 123, 1)),
+  }), { status: "unsupported", reason: "pid-namespace-mismatch" });
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return nestedSelfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      return statLine(42, "dead", "Z", 123, 1);
+    },
+  }), { status: "unsupported", reason: "pid-namespace-unverified" });
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      return statLine(42, "dead", "Z", 123, 1);
+    },
+  }), { status: "unsupported", reason: "self-status-unavailable" });
+  // Stacked /proc mounts report unsupported rather than guessing mount order.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return stackedMount;
+      return statLine(42, "dead", "Z", 123, 1);
+    },
+  }), { status: "unsupported", reason: "filtered-or-ambiguous-procfs" });
+  // Mount covering /proc/<pid> or /proc/<pid>/stat reports unsupported.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42", "43"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return pidOvermount;
+      return statLine(43, "dead", "Z", 123, 1);
+    },
+  }), { status: "unsupported", reason: "filtered-or-ambiguous-procfs" });
+  // A zombie leader with surviving sibling threads (numThreads > 1) is still live when positively anchored.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/42/environ")) return matchingEnviron;
+      return statLine(42, "defunct-leader", "Z", 123, 2);
+    },
+  }), { status: "live" });
+  // Leaderless live group without the inherited group token (e.g. a replacement group whose new
+  // session leader already exited) reports unsupported so the wait uses the bounded fallback.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/42/environ")) return "PATH=/usr/bin\0ENGRAM_POSIX_GROUP_TOKEN=other-token\0";
+      return statLine(42, "replacement-orphan", "S", 123, 1, { startTimeTicks: 250 });
+    },
+  }), { status: "unsupported", reason: "unverified-leaderless-group" });
+  // A live process that disappears between reading /stat and /environ is treated as transient unknown.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/42/environ")) throw Object.assign(new Error("gone"), { code: "ENOENT" });
+      return statLine(42, "exiting-now", "S", 123, 1, { startTimeTicks: 105 });
+    },
+  }), { status: "unknown" });
+  // hidepid=2 procfs mount reports unsupported rather than trusting a filtered view.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return hidePidMount;
+      return statLine(42, "dead", "Z", 123, 1);
+    },
+  }), { status: "unsupported", reason: "filtered-or-ambiguous-procfs" });
+  // Refused /proc directory listing reports unsupported rather than unknown.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+    readText: (path) => (path.endsWith("/self/status") ? selfStatus : unfilteredMount),
+  }), { status: "unsupported", reason: "procfs-unreadable" });
+  // Live member (anchored by inherited group token) or unreadable /proc entry never reports zombies-only.
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42", "43"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/43/environ")) return matchingEnviron;
+      return path.endsWith("/42/stat") ? statLine(42, "dead", "Z", 123, 1) : statLine(43, "alive", "S", 123, 1);
+    },
+  }), { status: "live" });
+  assert.deepEqual(inspectLinuxProcessGroup(123, {
+    ...matchingSelf,
+    readdir: () => ["42", "43"],
+    readText: (path) => {
+      if (path.endsWith("/self/status")) return selfStatus;
+      if (path.endsWith("/self/mountinfo")) return unfilteredMount;
+      if (path.endsWith("/42/stat")) return statLine(42, "dead", "Z", 123, 1);
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    },
+  }), { status: "unsupported", reason: "procfs-entry-unreadable" });
+
+  for (const badInterval of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    await assert.rejects(waitForPosixGroupExit(123, {
+      inspectIntervalMs: badInterval,
+      probe() { throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
+    }), RangeError);
+  }
+
+  // Subthreshold unknown bursts separated by a positive live scan reset the
+  // inconclusive counter and never restore a 60s cutoff (ESRCH at 90s succeeds).
+  let clock = 0;
+  let polls = 0;
+  let witnessCalls = 0;
+  await waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      polls += 1;
+      // Inject an EPERM at 25ms to confirm throttling is preserved across EPERM.
+      if (clock === 25) throw Object.assign(new Error("perm"), { code: "EPERM" });
+      if (clock >= 90_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup() {
+      witnessCalls += 1;
+      // Three unknowns, then positive live (resets), then three more unknowns, then live.
+      if ((witnessCalls >= 1 && witnessCalls <= 3) || (witnessCalls >= 5 && witnessCalls <= 7)) {
+        return { status: "unknown" };
+      }
+      return { status: "live" };
+    },
+  });
+  assert.equal(clock, 90_000);
+  assert.ok(polls > witnessCalls, `expected throttled witness calls (${witnessCalls}) < probe polls (${polls})`);
+
+  // A transient unsupported scan clears its witness fallback once positive live identity returns,
+  // allowing normal completion past 60s, while an explicit stop deadline is never cleared by live scans.
+  clock = 0;
+  witnessCalls = 0;
+  await waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 90_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup() {
+      witnessCalls += 1;
+      return witnessCalls === 1
+        ? { status: "unsupported", reason: "procfs-entry-unreadable" }
+        : { status: "live" };
+    },
+  });
+  assert.equal(clock, 90_000);
+  clock = 0;
+  let stopCallback = null;
+  let stopSent = false;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    control: {
+      register(callback) { stopCallback = callback; return () => { stopCallback = null; }; },
+    },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      if (!stopSent && clock >= 10_000) {
+        stopSent = true;
+        stopCallback?.();
+      }
+    },
+    probe() {
+      if (clock >= 200_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => (clock < 500
+      ? { status: "unsupported", reason: "procfs-entry-unreadable" }
+      : { status: "live" }),
+  }), /^Error: owned POSIX process group disappearance is unconfirmed$/u);
+  assert.equal(clock, 70_000);
+
+  // Repeated inconclusive (`unknown` or `absent`) scans switch to the bounded 60s fallback instead of waiting forever.
+  for (const status of ["unknown", "absent"]) {
+    clock = 0;
+    await assert.rejects(waitForPosixGroupExit(123, {
+      timeoutMs: Number.POSITIVE_INFINITY,
+      inspectIntervalMs: 250,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      probe() {
+        if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      },
+      inspectGroup: () => ({ status }),
+    }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: procfs-witness-inconclusive\)/u);
+    assert.equal(clock, 60_750);
+  }
+
+  // Slow teardown (400ms, past inspectIntervalMs) still succeeds via ESRCH throughout the fallback budget.
+  clock = 0;
+  await waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 400) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => ({ status: "unsupported", reason: "filtered-or-ambiguous-procfs" }),
+  });
+  assert.equal(clock, 400);
+
+  // Persistent lingering group under unsupported procfs (both probe success and EPERM) falls back to the 60s budget
+  // and reports the unsupported reason, with finite scripted ESRCH fallback so a regression never spins forever.
+  for (const probeMode of ["ok", "EPERM"]) {
+    clock = 0;
+    await assert.rejects(waitForPosixGroupExit(123, {
+      timeoutMs: Number.POSITIVE_INFINITY,
+      inspectIntervalMs: 250,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      probe() {
+        if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        if (probeMode === "EPERM") throw Object.assign(new Error("perm"), { code: "EPERM" });
+      },
+      inspectGroup: () => ({ status: "unsupported", reason: "filtered-or-ambiguous-procfs" }),
+    }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: filtered-or-ambiguous-procfs\)/u);
+    assert.equal(clock, 60_000);
+  }
+
+  // Late unsupported observation after 70s of verified live teardown grants the full 60s fallback from now().
+  clock = 0;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 200_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => (clock < 70_000
+      ? { status: "live" }
+      : { status: "unsupported", reason: "unverified-leaderless-group" }),
+  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: unverified-leaderless-group\)/u);
+  assert.equal(clock, 130_000);
+
+  // Proof of numeric PID/PGID reuse resolves immediately (including when another UID's replacement group returns EPERM).
+  for (const probeMode of ["ok", "EPERM"]) {
+    clock = 0;
+    await waitForPosixGroupExit(123, {
+      timeoutMs: Number.POSITIVE_INFINITY,
+      inspectIntervalMs: 250,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      probe() {
+        if (probeMode === "EPERM") throw Object.assign(new Error("perm"), { code: "EPERM" });
+      },
+      inspectGroup: () => ({ status: "reused", reason: "leader-pid-reused" }),
+    });
+    assert.equal(clock, 0);
+  }
+
+  // Stalled off-loop witness keeps at most one scan in flight, releases its
+  // retained handle on settlement, and bounds the stall at stopTimeoutMs.
+  clock = 0;
+  let stalledScanCalls = 0;
+  let stalledReleased = 0;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => {
+      stalledScanCalls += 1;
+      return { promise: new Promise(() => {}), release: () => { stalledReleased += 1; } };
+    },
+  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: procfs-witness-stalled\)/u);
+  assert.equal(stalledScanCalls, 1, "at most one off-loop witness scan is outstanding");
+  assert.equal(stalledReleased, 1, "stalled witness handle is released on timeout settlement");
+  assert.equal(clock, 60_000);
+
+  // ESRCH releases a stalled off-loop witness immediately without waiting for it.
+  clock = 0;
+  let esrchReleased = 0;
+  await waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 500) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => ({ promise: new Promise(() => {}), release: () => { esrchReleased += 1; } }),
+  });
+  assert.equal(clock, 500);
+  assert.equal(esrchReleased, 1, "stalled witness handle is released on ESRCH");
+
+  // Stop arriving at 100ms before a later scan stalls at 250ms wins at 5100ms
+  // (earlier than the 5250ms stall bound) with the plain stop-unconfirmed error
+  // and releases the stalled witness handle.
+  clock = 0;
+  let stalledStop = null;
+  let firedStalledStop = false;
+  let stopScanCalls = 0;
+  let stopScanReleased = 0;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    stopTimeoutMs: 5_000,
+    inspectIntervalMs: 250,
+    control: {
+      register(callback) { stalledStop = callback; return () => { stalledStop = null; }; },
+    },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      if (!firedStalledStop && clock >= 100) {
+        firedStalledStop = true;
+        stalledStop?.();
+      }
+    },
+    probe() {
+      if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => {
+      stopScanCalls += 1;
+      if (stopScanCalls === 1) return { status: "live" };
+      return { promise: new Promise(() => {}), release: () => { stopScanReleased += 1; } };
+    },
+  }), /^Error: owned POSIX process group disappearance is unconfirmed$/u);
+  assert.equal(clock, 5_100);
+  assert.equal(stopScanReleased, 1, "stalled witness handle is released when stop deadline expires");
+
+  // Subprocess Linux witness boots ESM, imports inspectLinuxProcessGroup, and
+  // returns deterministic missing-helper-start-time without scanning host procfs
+  // (keepAlive keeps the IPC handle referenced during the isolated boot test;
+  // production callers keep keepAlive=false so the subprocess stays unreffed).
+  const witnessHandle = startLinuxProcessGroupWitness(123, { groupToken: "tok-1", keepAlive: true });
+  try {
+    const witnessResult = await witnessHandle.promise;
+    assert.deepEqual(witnessResult, { status: "unsupported", reason: "missing-helper-start-time" });
+  } finally {
+    witnessHandle.release();
+  }
+
+  // Persistent unreaped zombies never falsely confirm cleanup; they keep the bounded unconfirmed fallback.
+  clock = 0;
+  await assert.rejects(waitForPosixGroupExit(123, {
+    timeoutMs: Number.POSITIVE_INFINITY,
+    inspectIntervalMs: 250,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    probe() {
+      if (clock >= 100_000) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    },
+    inspectGroup: () => ({ status: "unsupported", reason: "unreaped-zombies-unconfirmed" }),
+  }), /disappearance is unconfirmed \(Linux \/proc witness unsupported: unreaped-zombies-unconfirmed\)/u);
+  assert.equal(clock, 60_000);
+});
+
 test("POSIX cleanup receipt validator accepts legitimate proofs and rejects malformed shapes", () => {
   const base = { protocol: posixStopProtocol, pid: 42, cleanupStarted: true, stopped: false, code: 0, signal: null };
   assert.deepEqual(validatePosixCleanupReceipt(base, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: false });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, startTimeTicks: "123456" }, 42, { code: null, signal: "SIGKILL" }),
     { hasTerminationError: false, hasError: false });
   assert.deepEqual(validatePosixCleanupReceipt({ ...base, code: 255 }, 42, { code: null, signal: "SIGKILL" }),
     { hasTerminationError: false, hasError: false });
@@ -68,6 +643,10 @@ test("POSIX cleanup receipt validator accepts legitimate proofs and rejects malf
   for (const [bad, outcome] of [
     [null, { code: null, signal: "SIGKILL" }],
     [{ ...base, stopped: "yes" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, startTimeTicks: 123456 }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, startTimeTicks: "" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, startTimeTicks: "-1" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, startTimeTicks: "12x" }, { code: null, signal: "SIGKILL" }],
     [{ ...base, code: -1, signal: null }, { code: null, signal: "SIGKILL" }],
     [{ ...base, code: 256, signal: null }, { code: null, signal: "SIGKILL" }],
     [{ ...base, code: 0, signal: "SIGTERM" }, { code: null, signal: "SIGKILL" }],
@@ -260,7 +839,24 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX private-channel 
         assert.equal(exitCode, null, `POSIX helper exited with code ${exitCode} instead of group SIGKILL`);
         assert.equal(exitSignal, "SIGKILL", `POSIX helper terminated by signal ${exitSignal}`);
       }
-      await waitForPosixGroupExit(helper.pid, { timeoutMs: Number.POSITIVE_INFINITY });
+      if (process.platform === "linux") {
+        let procStatReadable = false;
+        try {
+          procStatReadable = /^\d+$/u.test(readFileSync("/proc/self/stat", "utf8").split(")").at(-1)?.trim().split(/\s+/u)[19] ?? "");
+        } catch {
+          procStatReadable = false;
+        }
+        if (procStatReadable) {
+          assert.match(parsedReceipt.startTimeTicks ?? "", /^\d+$/u, "Linux helper receipt records startTimeTicks");
+        } else {
+          assert.equal(parsedReceipt.startTimeTicks, undefined, "Linux helper omits startTimeTicks when /proc/self/stat is unavailable");
+        }
+      }
+      await waitForPosixGroupExit(helper.pid, {
+        timeoutMs: Number.POSITIVE_INFINITY,
+        stopTimeoutMs: Number.POSITIVE_INFINITY,
+        ...(parsedReceipt.startTimeTicks ? { helperStartTimeTicks: BigInt(parsedReceipt.startTimeTicks) } : {}),
+      });
       assert.equal(broker.release() === false, false);
     } catch (error) {
       failure = error;

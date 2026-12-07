@@ -3416,11 +3416,13 @@ mod tests {
     }
 
     fn git_push(dir: &Path, args: &[&str]) {
+        let mut command = ordinary::network(dir, args);
+        command
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join("absent-global-config"));
         sync_runtime()
-            .block_on(ordinary::checked(
-                ordinary::network(dir, args),
-                "push test fixture",
-            ))
+            .block_on(ordinary::checked_unbounded(command, "push test fixture"))
             .unwrap();
     }
 

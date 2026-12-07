@@ -158,6 +158,384 @@ test("MCP close reports a slow child and waits for its actual exit and stdio", a
   }
 });
 
+test("MCP close aborts an unresponsive child with child termination, stream cleanup, and diagnostics", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const preAborted of [false, true]) {
+    let now = 0;
+    const observation = new McpCloseObservation({ now: () => now });
+    observation.shutdownMilestone({ engram_mcp_shutdown_trace: 1, stage: "input_ended", server_elapsed_ms: 5 });
+    let kills = 0;
+    const killSignals = [];
+    const child = {
+      pid: 456,
+      kill(sig) { kills += 1; killSignals.push(sig); },
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    };
+    const controller = new AbortController();
+    if (preAborted) controller.abort();
+    const checked = observation.check({
+      started: 0,
+      child,
+      pending: () => 2,
+      stderr: () => "stuck-stderr",
+      collect: () => ({ state: "measured", intervals: [] }),
+      warn() {},
+      signal: controller.signal,
+    });
+    if (!preAborted) {
+      now = 2500;
+      controller.abort();
+    }
+    await assert.rejects(checked, (error) => {
+      assert.match(error.message, /MCP server close aborted before exit/u);
+      assert.match(error.message, /"pid":456/u);
+      assert.match(error.message, /"pending":2/u);
+      assert.match(error.message, /"input_ended"/u);
+      assert.match(error.message, /stuck-stderr/u);
+      return true;
+    });
+    assert.equal(kills, 1);
+    assert.deepEqual(killSignals, ["SIGKILL"]);
+    for (const stream of [child.stdin, child.stdout, child.stderr]) assert.ok(stream.destroyed);
+  }
+
+  // McpClient terminates a live child when its AbortSignal fires even before close().
+  const child = new EventEmitter();
+  child.pid = 789;
+  child.kills = 0;
+  child.kill = () => { child.kills += 1; };
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const controller = new AbortController();
+  const Client = createMcpClient({ ...support, spawnImpl: () => child, getTestSignal: () => controller.signal });
+  const client = new Client("unused", "abort-custody", undefined, "abort-custody", [], { phaseTrace: false });
+  const pending = client.request("never-answered");
+  controller.abort();
+  await assert.rejects(pending, /MCP test aborted before close/u);
+  assert.equal(child.kills, 1);
+  for (const stream of [child.stdin, child.stdout, child.stderr]) assert.ok(stream.destroyed);
+  child.emit("close", 1, null);
+
+  // EventEmitter child abort waits for child exit before rejecting, and a failed kill surfaces termination_error.
+  {
+    const live = new EventEmitter();
+    live.pid = 790;
+    live.exitCode = null;
+    live.signalCode = null;
+    live.stdin = new PassThrough();
+    live.stdout = new PassThrough();
+    live.stderr = new PassThrough();
+    let killCalled = false;
+    live.kill = () => { killCalled = true; return true; };
+    const observation = new McpCloseObservation({ now: () => 100 });
+    const abort = new AbortController();
+    let settled = false;
+    const checked = observation.check({
+      started: 0,
+      child: live,
+      stderr: () => { throw new Error("stderr read boom"); },
+      warn() {},
+      signal: abort.signal,
+    });
+    checked.catch(() => { settled = true; });
+    abort.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(killCalled, true);
+    assert.equal(settled, false, "abort waits for child exit before rejecting");
+    // A live-child error before actual exit must not release the abort waiter early.
+    live.emit("error", new Error("live-child-error-before-exit"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, "live-child error does not count as exit witness");
+    live.exitCode = 1;
+    live.emit("exit", 1, null);
+    await assert.rejects(checked, /MCP server close aborted before exit.*stderr unavailable: stderr read boom/u);
+  }
+  {
+    const failingKill = {
+      pid: 791,
+      kill() { throw new Error("EPERM kill"); },
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    };
+    const observation = new McpCloseObservation({ now: () => 50 });
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(
+      observation.check({ started: 0, child: failingKill, warn() {}, signal: abort.signal }),
+      /"termination_error":"EPERM kill"/u,
+    );
+  }
+
+  // Explicit close({ signal }) combines with the constructor test signal, and post-exit stdio hangs remain abortable.
+  {
+    const stuck = new EventEmitter();
+    stuck.pid = 792;
+    stuck.exitCode = null;
+    stuck.signalCode = null;
+    stuck.kills = 0;
+    stuck.kill = () => {
+      stuck.kills += 1;
+      stuck.signalCode = "SIGTERM";
+      queueMicrotask(() => stuck.emit("exit", null, "SIGTERM"));
+      return true;
+    };
+    stuck.stdin = new PassThrough();
+    stuck.stdout = new PassThrough();
+    stuck.stderr = new PassThrough();
+    const testAbort = new AbortController();
+    const callerAbort = new AbortController();
+    const ClientWithSignals = createMcpClient({ ...support, spawnImpl: () => stuck, getTestSignal: () => testAbort.signal });
+    const clientWithSignals = new ClientWithSignals("unused", "combined-abort", undefined, "combined-abort", [], { phaseTrace: false });
+    const closing = clientWithSignals.close({ signal: callerAbort.signal });
+    testAbort.abort();
+    await assert.rejects(closing, /MCP server close aborted before exit/u);
+    assert.equal(stuck.kills, 1);
+    stuck.emit("close", null, "SIGTERM");
+  }
+  {
+    const stdioHung = new EventEmitter();
+    stdioHung.pid = 793;
+    stdioHung.exitCode = null;
+    stdioHung.signalCode = null;
+    stdioHung.kills = 0;
+    stdioHung.kill = () => { stdioHung.kills += 1; return true; };
+    stdioHung.stdin = new PassThrough();
+    stdioHung.stdout = new PassThrough();
+    stdioHung.stderr = new PassThrough();
+    const testAbort = new AbortController();
+    const ClientAfterExit = createMcpClient({ ...support, spawnImpl: () => stdioHung, getTestSignal: () => testAbort.signal });
+    const clientAfterExit = new ClientAfterExit("unused", "post-exit-abort", undefined, "post-exit-abort", [], { phaseTrace: false });
+    const pendingReq = clientAfterExit.request("after-exit-open-pipe");
+    stdioHung.exitCode = 0;
+    stdioHung.emit("exit", 0, null);
+    testAbort.abort();
+    await assert.rejects(pendingReq, /MCP test aborted before close/u);
+    assert.equal(stdioHung.kills, 0, "post-exit abort before close does not signal an exited PID");
+    for (const stream of [stdioHung.stdin, stdioHung.stdout, stdioHung.stderr]) assert.ok(stream.destroyed);
+    stdioHung.emit("close", 0, null);
+  }
+  {
+    // Aborting close({ signal }) after a clean exit while inherited stdio stays open
+    // skips child.kill(), destroys streams, and reports abort before stdio close.
+    const stdioHungClose = new EventEmitter();
+    stdioHungClose.pid = 796;
+    stdioHungClose.exitCode = null;
+    stdioHungClose.signalCode = null;
+    stdioHungClose.kills = 0;
+    stdioHungClose.kill = () => { stdioHungClose.kills += 1; return false; };
+    stdioHungClose.stdin = new PassThrough();
+    stdioHungClose.stdout = new PassThrough();
+    stdioHungClose.stderr = new PassThrough();
+    const callerAbort = new AbortController();
+    const ClientCloseAfterExit = createMcpClient({ ...support, spawnImpl: () => stdioHungClose });
+    const clientCloseAfterExit = new ClientCloseAfterExit("unused", "post-exit-close-abort", undefined, "post-exit-close-abort", [], { phaseTrace: false });
+    stdioHungClose.exitCode = 0;
+    stdioHungClose.emit("exit", 0, null);
+    const closing = clientCloseAfterExit.close({ signal: callerAbort.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    callerAbort.abort();
+    await assert.rejects(closing, (error) => {
+      assert.match(error.message, /MCP server close aborted before stdio close/u);
+      assert.doesNotMatch(error.message, /kill_returned/u);
+      return true;
+    });
+    assert.equal(stdioHungClose.kills, 0);
+    for (const stream of [stdioHungClose.stdin, stdioHungClose.stdout, stdioHungClose.stderr]) assert.ok(stream.destroyed);
+    stdioHungClose.emit("close", 0, null);
+  }
+
+  // Synchronous kill()->emit("exit") without exitCode/signalCode still resolves without hanging.
+  {
+    const syncExit = new EventEmitter();
+    syncExit.pid = 794;
+    syncExit.exitCode = null;
+    syncExit.signalCode = null;
+    syncExit.stdin = new PassThrough();
+    syncExit.stdout = new PassThrough();
+    syncExit.stderr = new PassThrough();
+    const signals = [];
+    syncExit.kill = (sig) => {
+      signals.push(sig);
+      syncExit.emit("exit", null, sig);
+      return true;
+    };
+    const observation = new McpCloseObservation({ now: () => 20 });
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(
+      observation.check({ started: 0, child: syncExit, warn() {}, signal: abort.signal }),
+      /MCP server close aborted before exit/u,
+    );
+    assert.deepEqual(signals, ["SIGKILL"]);
+  }
+
+  // Child 'error' on a live process keeps abort custody active until exit/close.
+  {
+    const liveErr = new EventEmitter();
+    liveErr.pid = 795;
+    liveErr.exitCode = null;
+    liveErr.signalCode = null;
+    liveErr.kills = 0;
+    liveErr.kill = () => { liveErr.kills += 1; return true; };
+    liveErr.stdin = new PassThrough();
+    liveErr.stdout = new PassThrough();
+    liveErr.stderr = new PassThrough();
+    const abort = new AbortController();
+    const ClientLiveErr = createMcpClient({ ...support, spawnImpl: () => liveErr, getTestSignal: () => abort.signal });
+    const clientLiveErr = new ClientLiveErr("unused", "live-err-custody", undefined, "live-err-custody", [], { phaseTrace: false });
+    liveErr.emit("error", new Error("transient kill EPERM"));
+    abort.abort();
+    assert.equal(liveErr.kills, 1);
+    for (const stream of [liveErr.stdin, liveErr.stdout, liveErr.stderr]) assert.ok(stream.destroyed);
+    liveErr.emit("close", 1, null);
+    assert.ok(clientLiveErr.transportFailure);
+  }
+
+  // Plain stand-in with a rejected closed promise rejects close() cleanly without unhandled rejection.
+  {
+    const standin = {
+      child: { stdin: { destroyed: false, end() {} } },
+      closed: Promise.reject(new Error("standin close failed")),
+      pending: new Map(),
+      stderr: "",
+      awaitingPhase: new Set(),
+      phaseRecords: new Map(),
+      phaseNotices: [],
+    };
+    await assert.rejects(McpClient.prototype.close.call(standin), /standin close failed/u);
+  }
+
+  // Post-abort exit confirmation is bounded (reports exit_unconfirmed and unrefs a killed child
+  // that never exits), rejects out-of-range Node timer delays, and captures pending before stream cleanup.
+  await assert.rejects(
+    new McpCloseObservation().check({ started: 0, abortExitTimeoutMs: 0x8000_0000 }),
+    RangeError,
+  );
+  for (const preAborted of [false, true]) {
+    const wedged = new EventEmitter();
+    wedged.pid = 797;
+    wedged.exitCode = null;
+    wedged.signalCode = null;
+    wedged.unreffed = 0;
+    wedged.unref = () => { wedged.unreffed += 1; };
+    let pendingCount = 2;
+    wedged.kill = () => true;
+    wedged.stdin = new PassThrough();
+    wedged.stdout = new PassThrough();
+    wedged.stderr = new PassThrough();
+    wedged.stdout.once("close", () => { pendingCount = 0; });
+    const observation = new McpCloseObservation({ now: () => 123 });
+    const abort = new AbortController();
+    if (preAborted) abort.abort();
+    const checked = observation.check({
+      started: 0,
+      child: wedged,
+      pending: () => pendingCount,
+      warn() {},
+      signal: abort.signal,
+    });
+    if (!preAborted) abort.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(CLOSE_NOTICE_MS);
+    await assert.rejects(checked, (error) => {
+      assert.match(error.message, /MCP server close aborted before exit/u);
+      assert.match(error.message, /"pending":2/u);
+      assert.match(error.message, /"exit_unconfirmed":true/u);
+      return true;
+    });
+    assert.equal(wedged.unreffed, 1, "unconfirmed live child handle is unreffed so the test runner can exit");
+  }
+
+  // Constructor-signal abort before close() also unrefs on kill failure or after CLOSE_NOTICE_MS
+  // when a killed child never exits, without requiring close() to be called.
+  for (const killMode of ["false", "throw", "wedged"]) {
+    const preCloseChild = new EventEmitter();
+    preCloseChild.pid = 799;
+    preCloseChild.exitCode = null;
+    preCloseChild.signalCode = null;
+    preCloseChild.unreffed = 0;
+    preCloseChild.unref = () => { preCloseChild.unreffed += 1; };
+    preCloseChild.kill = () => {
+      if (killMode === "throw") throw new Error("EPERM");
+      return killMode === "wedged";
+    };
+    preCloseChild.stdin = new PassThrough();
+    preCloseChild.stdout = new PassThrough();
+    preCloseChild.stderr = new PassThrough();
+    const abort = new AbortController();
+    const ClientPreClose = createMcpClient({ ...support, spawnImpl: () => preCloseChild, getTestSignal: () => abort.signal });
+    const clientPreClose = new ClientPreClose("unused", `pre-close-${killMode}`, undefined, `pre-close-${killMode}`, [], { phaseTrace: false });
+    const req = clientPreClose.request("pending-before-close");
+    abort.abort();
+    await assert.rejects(req, /MCP test aborted before close/u);
+    if (killMode === "wedged") {
+      assert.equal(preCloseChild.unreffed, 0, "wedged child waits for bounded exit window before unref");
+      t.mock.timers.tick(CLOSE_NOTICE_MS);
+    }
+    assert.equal(preCloseChild.unreffed, 1, `pre-close abort (${killMode}) releases event-loop ref`);
+    preCloseChild.exitCode = 1;
+    preCloseChild.emit("exit", 1, null);
+    preCloseChild.emit("close", 1, null);
+  }
+
+  // Aborting close() with a held buffered reply and open stdio rejects outstanding held RPC promises.
+  {
+    const heldChild = new EventEmitter();
+    heldChild.pid = 798;
+    heldChild.exitCode = null;
+    heldChild.signalCode = null;
+    heldChild.kill = () => true;
+    heldChild.stdin = new PassThrough();
+    heldChild.stdout = new PassThrough();
+    heldChild.stderr = new PassThrough();
+    const abort = new AbortController();
+    const ClientHeldAbort = createMcpClient({ ...support, spawnImpl: () => heldChild });
+    const clientHeldAbort = new ClientHeldAbort("unused", "held-close-abort", undefined, "held-close-abort", [], { phaseTrace: false });
+    clientHeldAbort.holdReplies();
+    const heldReq = clientHeldAbort.request("held-method");
+    heldChild.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } })}\n`);
+    await new Promise((resolve) => setImmediate(resolve));
+    heldChild.exitCode = 0;
+    heldChild.emit("exit", 0, null);
+    const closing = clientHeldAbort.close({ signal: abort.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    abort.abort();
+    await assert.rejects(closing, /MCP server close aborted before stdio close/u);
+    await assert.rejects(heldReq, /MCP server close aborted before stdio close/u);
+    heldChild.emit("close", 0, null);
+  }
+
+  // Many concurrent live clients share a single process 'exit' listener without exceeding MaxListeners.
+  {
+    const beforeListeners = process.listenerCount("exit");
+    const children = [];
+    for (let index = 0; index < 12; index += 1) {
+      const dummy = new EventEmitter();
+      dummy.pid = 800 + index;
+      dummy.exitCode = null;
+      dummy.signalCode = null;
+      dummy.kill = () => true;
+      dummy.stdin = new PassThrough();
+      dummy.stdout = new PassThrough();
+      dummy.stderr = new PassThrough();
+      const ClientMany = createMcpClient({ ...support, spawnImpl: () => dummy });
+      new ClientMany("unused", `many-${index}`, undefined, `many-${index}`, [], { phaseTrace: false });
+      children.push(dummy);
+    }
+    assert.ok(process.listenerCount("exit") - beforeListeners <= 1, "shared process exit listener avoids MaxListenersExceededWarning");
+    for (const dummy of children) {
+      dummy.exitCode = 0;
+      dummy.emit("exit", 0, null);
+      for (const stream of [dummy.stdin, dummy.stdout, dummy.stderr]) stream.destroy();
+      dummy.emit("close", 0, null);
+    }
+  }
+});
+
 test("MCP close shutdown milestones retain stage times and leave gaps unknown", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;
@@ -591,6 +969,7 @@ test("a client's own stall is not attributed to the server or its send", async (
         client.child.stderr.off("data", onData);
         client.child.stderr.off("end", onEnd);
         client.child.stderr.off("error", onEnd);
+        client.child.stderr.off("close", onClose);
         client.child.off("exit", onExit);
       };
       cleanupRecordListeners = cleanup;
@@ -607,6 +986,7 @@ test("a client's own stall is not attributed to the server or its send", async (
         cleanup();
         rejectRecord(error ?? new Error(`MCP stderr ended before phase record for id=${id} arrived`));
       };
+      const onClose = () => onEnd();
       const onExit = (code, signal) => {
         if (client.phaseRecords.has(id)) {
           onData();
@@ -620,6 +1000,7 @@ test("a client's own stall is not attributed to the server or its send", async (
       client.child.stderr.on("data", onData);
       client.child.stderr.once("end", onEnd);
       client.child.stderr.once("error", onEnd);
+      client.child.stderr.once("close", onClose);
       client.child.once("exit", onExit);
     });
     // Observe rejection from creation so an early server exit or stderr EOF

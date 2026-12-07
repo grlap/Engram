@@ -56,6 +56,10 @@ pub(super) async fn execute_sanitized(
         &mut capture,
         #[cfg(test)]
         deadline,
+        #[cfg(test)]
+        true,
+        #[cfg(test)]
+        None,
     )
     .await?;
     Ok(RunOutput {
@@ -83,6 +87,10 @@ pub(super) async fn execute_push(
         &mut capture,
         #[cfg(test)]
         TestDeadline::Request,
+        #[cfg(test)]
+        true,
+        #[cfg(test)]
+        None,
     )
     .await
     .map_err(|error| {
@@ -141,6 +149,8 @@ pub(super) async fn execute_diagnostic(
                 false,
                 &mut capture,
                 TestDeadline::Fixture(deadline_hook),
+                true,
+                None,
             )
             .await
         }
@@ -152,6 +162,31 @@ pub(super) async fn execute_diagnostic(
     }
 }
 
+#[cfg(test)]
+pub(super) async fn execute_without_root_exit_reap(
+    command: Command,
+    limits: RunLimits,
+    cancel: &Cancellation,
+    after_root_exit: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<RunOutput, RunError> {
+    let mut capture = Capture::default();
+    execute_into(
+        command,
+        limits,
+        cancel,
+        false,
+        &mut capture,
+        TestDeadline::Fixture(None),
+        false,
+        after_root_exit,
+    )
+    .await?;
+    Ok(RunOutput {
+        stdout: capture.stdout,
+        stderr_bytes: capture.stderr.len(),
+    })
+}
+
 async fn execute_into(
     command: Command,
     limits: RunLimits,
@@ -159,8 +194,12 @@ async fn execute_into(
     allow_missing_config: bool,
     capture: &mut Capture,
     #[cfg(test)] deadline: TestDeadline<'_>,
+    #[cfg(test)] reap_on_root_exit: bool,
+    #[cfg(test)] after_root_exit: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), RunError> {
     let started = Instant::now();
+    #[cfg(test)]
+    let mut probe_gate = super::tests::windows::readiness::ProbeGate::for_command(&command);
     #[cfg(test)]
     let mut stage_trace = super::tests::windows::readiness::Trace::for_command(&command);
     #[cfg(test)]
@@ -239,7 +278,19 @@ async fn execute_into(
                     // Do not await the wrapper's potentially blocking completion-
                     // port wait. Terminate the job, keep it owned while draining,
                     // and close it on every return/drop (including cancellation).
-                    child.start_kill().map_err(|_| RunError::Process)?;
+                    #[cfg(not(test))]
+                    let reap_on_root_exit = true;
+                    if reap_on_root_exit {
+                        child.start_kill().map_err(|_| RunError::Process)?;
+                    }
+                    #[cfg(test)]
+                    if let Some(gate) = &mut probe_gate {
+                        gate.publish();
+                    }
+                    #[cfg(test)]
+                    if after_root_exit.is_some_and(|check| check()) {
+                        return Err(RunError::Deadline);
+                    }
                 }
             }
             if let Some(status) = status.as_ref().filter(|_| out_done && err_done) {
@@ -257,7 +308,12 @@ async fn execute_into(
         }
     }
     .await;
-    // The readers borrowed the captured output until the block above ended.
+    // The readers and confined job dropped before this point, so releasing the
+    // fixture probe gate here strictly signals any escaped descendants.
+    #[cfg(test)]
+    if let Some(gate) = &mut probe_gate {
+        gate.publish();
+    }
     #[cfg(test)]
     if let (Err(RunError::Git), Some(subcommand)) = (&result, &subcommand) {
         report_git_failure(subcommand, capture.exit_code, &capture.stderr);

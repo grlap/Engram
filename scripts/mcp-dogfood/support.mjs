@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ensureEngramBuilt, fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHomes } from "../test-temp.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -30,6 +31,7 @@ const HASH = /\b(?:[0-9a-f]{32}|[0-9a-f]{64})\b/u;
 const SOFT_TIMING_MS = 2000;
 const fixtureTimings = new Map();
 const testTimings = new WeakMap();
+const testSignals = new AsyncLocalStorage();
 
 function walBytes(home) {
   try {
@@ -79,7 +81,7 @@ function test(name, body) {
   return nodeTest(name, async (context) => {
     const timing = { started: performance.now(), homes: new Map() };
     testTimings.set(context, timing);
-    try { return await body(context); }
+    try { return await testSignals.run(context.signal, () => body(context)); }
     finally {
       const sizes = [...timing.homes.values()];
       const bytes = sizes.length && sizes.every((size) => size !== null)
@@ -248,6 +250,6 @@ function cliJson(engramHome, actorId, word, ...agentArgs) {
   return JSON.parse(executed.stdout);
 }
 
-  const McpClient = createMcpClient({ root, binary, SOFT_TIMING_MS, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, timingLine, recordWalSample, phaseNotice, phaseTraceLine, assertProseNamesFields });
+  const McpClient = createMcpClient({ root, binary, SOFT_TIMING_MS, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, timingLine, recordWalSample, phaseNotice, phaseTraceLine, assertProseNamesFields, getTestSignal: () => testSignals.getStore() });
   return { root, target, binary, AGENT_TOOLS, HASH, SOFT_TIMING_MS, fixtureTimings, testTimings, walBytes, timingLine, PHASE_TRACE_ENV, MAX_PHASE_RECORDS, PHASE_TIMED_STATES, phaseTraceLine, phaseNotice, test, fixtureHome, removeFixtureHomes, recordWalSample, shortRef, structured, receipt, assertRecordParity, assertProseNamesFields, structuredError, wait, buildAndInit, cliWord, cliText, cliJson, McpClient };
 }

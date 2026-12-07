@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -197,7 +197,12 @@ export function stopController(runDir, request, { readIntent = readStopIntent, r
   };
   return {
     inspect,
-    register(callback) { cancel = callback; inspect(); return () => { cancel = null; }; },
+    register(callback) {
+      cancel = callback;
+      if (intent || failure) callback();
+      else inspect();
+      return () => { if (cancel === callback) cancel = null; };
+    },
     check() {
       inspect();
       throwIfStopped();
@@ -232,24 +237,326 @@ export function validatePosixCleanupReceipt(proof, expectedPid, outcome) {
   const validOutcomePair = ((validNormalCode || validErrorCode) && proof.signal === null)
     || (proof.code === null && validSignalName)
     || (proof.code === null && proof.signal === null && (proof.stopped === true || hasError));
+  const hasStartTimeTicks = Object.hasOwn(proof, "startTimeTicks");
+  const validStartTimeTicks = !hasStartTimeTicks
+    || (typeof proof.startTimeTicks === "string" && /^\d+$/u.test(proof.startTimeTicks));
   const validHelperExit = hasTerminationError
     ? outcome?.code === 1 && outcome?.signal === null
     : outcome?.signal === "SIGKILL";
   if (proof.protocol !== posixStopProtocol || proof.pid !== expectedPid || proof.cleanupStarted !== true
     || typeof proof.stopped !== "boolean" || !validTerminationError || !validError
-    || !validOutcomePair || !validHelperExit) {
+    || !validStartTimeTicks || !validOutcomePair || !validHelperExit) {
     throw new Error("POSIX helper outcome or cleanup receipt is unconfirmed");
   }
   return { hasTerminationError, hasError };
 }
 
+function validatePosixGroupExitTimeout(timeoutMs) {
+  if (typeof timeoutMs !== "number" || Number.isNaN(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError("POSIX group exit timeout must be a non-negative number or Infinity");
+  }
+  return timeoutMs;
+}
+
+export function parseLinuxProcStat(statText) {
+  if (typeof statText !== "string") return null;
+  const start = statText.indexOf("(");
+  const end = statText.lastIndexOf(")");
+  if (start <= 0 || end <= start) return null;
+  const pid = Number(statText.slice(0, start).trim());
+  const fields = statText.slice(end + 1).trim().split(/\s+/u);
+  // After ')': 0=state, 1=ppid, 2=pgrp, 3=session, ..., 17=num_threads (20), 19=starttime (22).
+  if (fields.length < 20 || fields[0].length !== 1) return null;
+  const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
+  const numThreads = Number(fields[17]);
+  const startTimeRaw = fields[19];
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(pgrp) || pgrp < 0
+      || !Number.isInteger(session) || session < 0
+      || !Number.isInteger(numThreads) || numThreads < 0
+      || !/^\d+$/u.test(startTimeRaw)) return null;
+  return { pid, state: fields[0], pgrp, session, numThreads, startTimeTicks: BigInt(startTimeRaw) };
+}
+
+export function linuxProcMountIsUnfiltered(mountInfoText, procRoot = "/proc") {
+  if (typeof mountInfoText !== "string") return false;
+  const procPrefix = `${procRoot}/`;
+  const matches = [];
+  for (const line of mountInfoText.split(/\r?\n/u)) {
+    if (!line) continue;
+    const sep = line.indexOf(" - ");
+    if (sep < 0) continue;
+    const left = line.slice(0, sep).split(" ");
+    const right = line.slice(sep + 3).split(" ");
+    if (left.length < 6 || right.length < 3) continue;
+    const mountPoint = left[4];
+    if (mountPoint === procRoot) {
+      matches.push({ fsType: right[0], mountOptions: left[5], superOptions: right[2] });
+      continue;
+    }
+    // A mount over /proc/<pid> or /proc/<pid>/stat can hide a live member.
+    if (mountPoint.startsWith(procPrefix) && /^\d+(?:\/|$)/u.test(mountPoint.slice(procPrefix.length))) {
+      return false;
+    }
+  }
+  // Stacked mounts resolve by mount hierarchy, not row order; preserve uncertainty.
+  if (matches.length !== 1 || matches[0].fsType !== "proc") return false;
+  const [matched] = matches;
+  const options = [...matched.mountOptions.split(","), ...matched.superOptions.split(",")];
+  for (const opt of options) {
+    if (!opt.startsWith("hidepid=")) continue;
+    const value = opt.slice("hidepid=".length);
+    if (value !== "0" && value !== "off") return false;
+  }
+  return true;
+}
+
+export function parseLinuxSelfNsPids(statusText) {
+  if (typeof statusText !== "string") return null;
+  for (const line of statusText.split(/\r?\n/u)) {
+    if (!line.startsWith("NSpid:")) continue;
+    const tokens = line.slice("NSpid:".length).trim().split(/\s+/u).filter(Boolean);
+    if (tokens.length === 0 || tokens.some((token) => !/^\d+$/u.test(token))) return null;
+    const pids = tokens.map(Number);
+    if (pids.some((value) => !Number.isInteger(value) || value <= 0)) return null;
+    return pids;
+  }
+  return null;
+}
+
+export function inspectLinuxProcessGroup(pgid, { procRoot = "/proc", callerPid = process.pid,
+  helperStartTimeTicks, groupToken, readdir = readdirSync, readText = (path) => readFileSync(path, "utf8"),
+  readLink = readlinkSync } = {}) {
+  if (typeof helperStartTimeTicks !== "bigint" || helperStartTimeTicks < 0n) {
+    return { status: "unsupported", reason: "missing-helper-start-time" };
+  }
+  // Confirm procfs starts at the caller's exact PID namespace (not an ancestor
+  // namespace, even when numeric PIDs collide) before comparing PGIDs.
+  try {
+    if (readLink(`${procRoot}/self`) !== String(callerPid)) {
+      return { status: "unsupported", reason: "pid-namespace-mismatch" };
+    }
+    const nsPids = parseLinuxSelfNsPids(readText(`${procRoot}/self/status`));
+    if (!nsPids || nsPids.length !== 1 || nsPids[0] !== callerPid) {
+      return { status: "unsupported", reason: "pid-namespace-unverified" };
+    }
+  } catch (error) {
+    if (["EACCES", "EPERM", "ENOENT", "EINVAL"].includes(error?.code)) {
+      return { status: "unsupported", reason: "self-status-unavailable" };
+    }
+    return { status: "unknown" };
+  }
+  let mountInfo;
+  try { mountInfo = readText(`${procRoot}/self/mountinfo`); }
+  catch (error) {
+    if (["EACCES", "EPERM", "ENOENT", "EINVAL"].includes(error?.code)) {
+      return { status: "unsupported", reason: "mountinfo-unavailable" };
+    }
+    return { status: "unknown" };
+  }
+  if (!linuxProcMountIsUnfiltered(mountInfo, procRoot)) {
+    return { status: "unsupported", reason: "filtered-or-ambiguous-procfs" };
+  }
+  let entries;
+  try { entries = readdir(procRoot); }
+  catch (error) {
+    if (error?.code === "EACCES" || error?.code === "EPERM") {
+      return { status: "unsupported", reason: "procfs-unreadable" };
+    }
+    return { status: "unknown" };
+  }
+  let zombies = 0;
+  let sawHelperLeader = false;
+  const livePids = [];
+  for (const entry of entries) {
+    if (!/^\d+$/u.test(entry)) continue;
+    let raw;
+    try { raw = readText(`${procRoot}/${entry}/stat`); }
+    catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") continue;
+      if (error?.code === "EACCES" || error?.code === "EPERM") {
+        return { status: "unsupported", reason: "procfs-entry-unreadable" };
+      }
+      return { status: "unknown" };
+    }
+    const parsed = parseLinuxProcStat(raw);
+    if (!parsed) return { status: "unknown" };
+    // Linux cannot reallocate struct pid while any task remains in our old
+    // PGID or SID, so a new process holding numeric pid===pgid proves our
+    // original group already ceased to exist.
+    if (parsed.pid === pgid) {
+      if (parsed.startTimeTicks !== helperStartTimeTicks) {
+        return { status: "reused", reason: "leader-pid-reused" };
+      }
+      sawHelperLeader = true;
+    }
+    if (parsed.pgrp !== pgid) continue;
+    // Our detached helper created session===pgid; any member in a different
+    // session or older than the helper proves numeric PGID reuse.
+    if (parsed.session !== pgid) {
+      return { status: "reused", reason: "session-mismatch" };
+    }
+    if (parsed.startTimeTicks < helperStartTimeTicks) {
+      return { status: "reused", reason: "older-start-time" };
+    }
+    if ((parsed.state === "Z" || parsed.state === "X") && parsed.numThreads === 1) zombies += 1;
+    else livePids.push(parsed.pid);
+  }
+  if (livePids.length > 0) {
+    if (sawHelperLeader) return { status: "live" };
+    // A leaderless live group could be a replacement group whose new session
+    // leader already exited; require positive generation evidence via the
+    // inherited group token in /proc/<pid>/environ before remaining unbounded.
+    // Members that scrubbed their environment (e.g. env -i / env_clear) or are
+    // non-dumpable cannot be anchored this way and fall back to the bounded
+    // unconfirmed window.
+    if (typeof groupToken !== "string" || groupToken.length === 0 || groupToken.includes("\0")) {
+      return { status: "unsupported", reason: "unverified-leaderless-group" };
+    }
+    const expectedEntry = `ENGRAM_POSIX_GROUP_TOKEN=${groupToken}`;
+    let vanished = 0;
+    for (const pid of livePids) {
+      try {
+        const environ = readText(`${procRoot}/${pid}/environ`);
+        if (typeof environ === "string" && environ.split("\0").includes(expectedEntry)) {
+          return { status: "live" };
+        }
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ESRCH") vanished += 1;
+      }
+    }
+    if (vanished === livePids.length) return { status: "unknown" };
+    return { status: "unsupported", reason: "unverified-leaderless-group" };
+  }
+  // Userspace /proc scans cannot atomically prove group quiescence when
+  // unreaped zombies remain (a live member could fork and exit between readdir
+  // and stat), so preserve the unconfirmed bounded fallback while still
+  // accepting ESRCH or reuse proof throughout.
+  if (zombies > 0) {
+    return { status: "unsupported", reason: "unreaped-zombies-unconfirmed" };
+  }
+  return { status: "absent" };
+}
+
+const linuxWitnessSubprocessScript = `
+const [moduleUrl, pgidText, startTicksText, groupToken] = process.argv.slice(1);
+try {
+  const { inspectLinuxProcessGroup } = await import(moduleUrl);
+  const result = inspectLinuxProcessGroup(Number(pgidText), {
+    helperStartTimeTicks: /^\\d+$/u.test(startTicksText) ? BigInt(startTicksText) : undefined,
+    groupToken: groupToken || undefined,
+  });
+  if (typeof process.send === "function") process.send(result);
+} catch {
+  try { if (typeof process.send === "function") process.send({ status: "unknown" }); } catch {}
+}
+`;
+
+// Run the single Linux /proc witness inside an owned, unreffed subprocess so a
+// kernel-blocked /proc read neither stalls stop polling nor blocks launcher
+// process exit (unlike Worker threads, which Node joins at teardown).
+export function startLinuxProcessGroupWitness(pgid, { helperStartTimeTicks, groupToken, keepAlive = false } = {}) {
+  let child;
+  try {
+    child = spawn(process.execPath, [
+      "--input-type=module",
+      "-e",
+      linuxWitnessSubprocessScript,
+      import.meta.url,
+      String(pgid),
+      typeof helperStartTimeTicks === "bigint" ? String(helperStartTimeTicks) : "",
+      typeof groupToken === "string" ? groupToken : "",
+    ], { stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true });
+  } catch {
+    return { promise: Promise.resolve({ status: "unknown" }), release() {} };
+  }
+  if (!keepAlive) {
+    child.channel?.unref?.();
+    child.unref();
+  }
+  let done = false;
+  const detach = () => {
+    try { if (child.connected) child.disconnect(); } catch { /* already disconnected */ }
+    child.channel?.unref?.();
+    child.unref();
+  };
+  const release = () => {
+    if (done) return;
+    done = true;
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    } catch { /* already gone */ }
+    detach();
+  };
+  const promise = new Promise((resolve) => {
+    child.once("message", (result) => {
+      if (done) return;
+      done = true;
+      detach();
+      resolve(result);
+    });
+    child.once("error", () => {
+      if (done) return;
+      done = true;
+      detach();
+      resolve({ status: "unknown" });
+    });
+    // Use 'close' rather than 'exit' so any buffered IPC message delivered
+    // right before process exit is read before falling back to 'unknown'.
+    child.once("close", () => {
+      if (done) return;
+      done = true;
+      detach();
+      resolve({ status: "unknown" });
+    });
+  });
+  return { promise, release };
+}
+
+const maxConsecutiveInconclusiveScans = 4;
+
 // Called only after the live child handle has reported helper closure. Never
 // send a terminating signal to this numeric group after its leader has exited.
-// Confirmation waits the shared minute, naming itself once after ten seconds.
-export async function waitForPosixGroupExit(pgid, { probe = (pid) => process.kill(-pid, 0),
-  timeoutMs = operationMinimumMs, now = () => performance.now(), sleep = pause } = {}) {
-  const started = now(), deadline = started + timeoutMs;
+// Confirmation warns once after ten seconds. Where generation-aware group
+// identity is available (Linux /proc paired with the helper's start time and
+// inherited group token), normal completion waits without a wall-clock cutoff
+// unless an explicit stop arrives (applying the shared stop confirmation
+// minute), the witness reports `unsupported` (including unreaped zombies or
+// leaderless members whose environment is scrubbed/unreadable, applying the
+// shared confirmation minute from that observation while still accepting ESRCH
+// or reuse proof throughout), an off-loop witness scan stalls, or consecutive
+// inconclusive (`unknown`/`absent`) scans persist past the transient retry
+// budget. Proof of numeric PID/PGID reuse (`reused`) confirms original group
+// disappearance. Where group identity cannot be established, confirmation keeps
+// the bounded unconfirmed fallback.
+export async function waitForPosixGroupExit(pgid, { probe,
+  timeoutMs = operationMinimumMs, stopTimeoutMs = operationMinimumMs, control, inspectGroup,
+  helperStartTimeTicks, groupToken, inspectIntervalMs = 250, now = () => performance.now(), sleep = pause } = {}) {
+  validatePosixGroupExitTimeout(timeoutMs);
+  validatePosixGroupExitTimeout(stopTimeoutMs);
+  if (typeof inspectIntervalMs !== "number" || !Number.isFinite(inspectIntervalMs) || inspectIntervalMs < 0) {
+    throw new RangeError("POSIX group witness interval must be a non-negative finite number");
+  }
+  const usingDefaultProbe = probe === undefined;
+  const probeGroup = usingDefaultProbe ? ((pid) => process.kill(-pid, 0)) : probe;
+  const groupWitness = inspectGroup !== undefined
+    ? inspectGroup
+    : (usingDefaultProbe && process.platform === "linux"
+      ? (pid) => startLinuxProcessGroupWitness(pid, { helperStartTimeTicks, groupToken })
+      : null);
+  const started = now();
+  let deadline = started + timeoutMs;
+  let witnessDeadline = Number.POSITIVE_INFINITY;
   let warned = false;
+  let inconclusiveScans = 0;
+  let unsupportedReason = null;
+  let lastInspectedAt = null;
+  let scanInFlight = null;
+  let scanStartedAt = null;
+  let releaseInFlightScan = () => {};
+  let pendingInspection = null;
+  let settled = false;
+  let unregister = () => {};
   const warnOnce = () => {
     const waited = now() - started;
     // Inside an operation that is named already, such as a preflight command,
@@ -259,21 +566,169 @@ export async function waitForPosixGroupExit(pgid, { probe = (pid) => process.kil
     try { warningSink.write(`warning: process group cleanup confirmation is still running after 10 seconds; attempt=${nextAttempt()}; elapsed_ms=${Math.round(waited)}\n`); }
     catch { /* observation never fails the confirmation */ }
   };
-  while (true) {
-    try { probe(pgid); }
-    catch (error) {
-      if (error.code === "ESRCH") { warnOnce(); return; }
-      if (error.code !== "EPERM") { warnOnce(); throw error; }
+  const applyInspection = (inspection) => {
+    if (unsupportedReason === "procfs-witness-stalled") {
+      unsupportedReason = null;
+      witnessDeadline = Number.POSITIVE_INFINITY;
     }
-    warnOnce();
-    if (now() >= deadline) throw new Error("owned POSIX process group disappearance is unconfirmed");
-    await sleep(Math.min(25, Math.max(0, deadline - now())));
+    if (inspection?.status === "reused") {
+      warnOnce();
+      return true;
+    }
+    if (inspection?.status === "live") {
+      // Positive generation identity clears any transient witness fallback
+      // without lifting an explicit timeout or stop deadline.
+      inconclusiveScans = 0;
+      witnessDeadline = Number.POSITIVE_INFINITY;
+      unsupportedReason = null;
+    } else if (inspection?.status === "unsupported") {
+      inconclusiveScans = 0;
+      unsupportedReason = inspection.reason ?? "filtered-procfs";
+      if (!Number.isFinite(witnessDeadline)) {
+        witnessDeadline = now() + stopTimeoutMs;
+      }
+    } else {
+      inconclusiveScans += 1;
+      if (inconclusiveScans >= maxConsecutiveInconclusiveScans) {
+        unsupportedReason ??= "procfs-witness-inconclusive";
+        if (!Number.isFinite(witnessDeadline)) {
+          witnessDeadline = now() + stopTimeoutMs;
+        }
+      }
+    }
+    return false;
+  };
+  if (control && !Number.isFinite(timeoutMs)) {
+    unregister = control.register(() => {
+      deadline = Math.min(deadline, now() + stopTimeoutMs);
+    });
+  }
+  try {
+    while (true) {
+      try {
+        probeGroup(pgid);
+      } catch (error) {
+        if (error.code === "ESRCH") { warnOnce(); return; }
+        if (error.code !== "EPERM") { warnOnce(); throw error; }
+      }
+      if (groupWitness) {
+        if (pendingInspection !== null) {
+          const completed = pendingInspection;
+          pendingInspection = null;
+          if (applyInspection(completed)) return;
+        }
+        const current = now();
+        if (scanInFlight !== null) {
+          // Bound an off-loop scan that stalls in the kernel (e.g. D-state
+          // /proc/<pid>/environ read) so stop polling and deadlines still run.
+          if (!Number.isFinite(witnessDeadline)
+              && current - scanStartedAt >= Math.min(stopTimeoutMs, Math.max(inspectIntervalMs, 250))) {
+            unsupportedReason ??= "procfs-witness-stalled";
+            witnessDeadline = scanStartedAt + stopTimeoutMs;
+          }
+        } else if (lastInspectedAt === null || current - lastInspectedAt >= inspectIntervalMs) {
+          const rawResult = groupWitness(pgid);
+          const scanPromise = typeof rawResult?.then === "function"
+            ? rawResult
+            : (typeof rawResult?.promise?.then === "function" ? rawResult.promise : null);
+          if (scanPromise !== null) {
+            const token = {};
+            const release = typeof rawResult?.release === "function" ? rawResult.release : () => {};
+            scanInFlight = token;
+            scanStartedAt = current;
+            releaseInFlightScan = release;
+            scanPromise.then(
+              (inspection) => {
+                if (!settled && scanInFlight === token) {
+                  pendingInspection = inspection;
+                  scanInFlight = null;
+                  scanStartedAt = null;
+                  releaseInFlightScan = () => {};
+                  lastInspectedAt = now();
+                }
+              },
+              () => {
+                if (!settled && scanInFlight === token) {
+                  pendingInspection = { status: "unknown" };
+                  scanInFlight = null;
+                  scanStartedAt = null;
+                  releaseInFlightScan = () => {};
+                  lastInspectedAt = now();
+                }
+              },
+            );
+          } else {
+            lastInspectedAt = current;
+            if (applyInspection(rawResult)) return;
+          }
+        }
+      } else {
+        inconclusiveScans = 0;
+      }
+      warnOnce();
+      const effectiveDeadline = Math.min(deadline, witnessDeadline);
+      if (now() >= effectiveDeadline) {
+        const witnessExpired = witnessDeadline <= deadline && unsupportedReason !== null;
+        throw new Error(witnessExpired
+          ? `owned POSIX process group disappearance is unconfirmed (Linux /proc witness unsupported: ${unsupportedReason})`
+          : "owned POSIX process group disappearance is unconfirmed");
+      }
+      const remaining = Number.isFinite(effectiveDeadline) ? Math.max(0, effectiveDeadline - now()) : 25;
+      await sleep(Math.min(25, remaining));
+    }
+  } finally {
+    settled = true;
+    try { releaseInFlightScan(); } catch { /* best-effort witness handle release */ }
+    releaseInFlightScan = () => {};
+    unregister();
   }
 }
 
-export async function runPosixCommand(command, args, { cwd, env, log, runDir, control, groupExitTimeoutMs, helperCloseTimeoutMs, groupProbe }) {
+export function posixGroupExitOptions({
+  stopped = false,
+  proof,
+  groupExitTimeoutMs,
+  groupExitStopTimeoutMs,
+  groupProbe,
+  control,
+  platform = process.platform,
+  inspectGroup,
+  groupToken,
+} = {}) {
+  const boundedByState = stopped || proof?.stopped === true || Boolean(proof?.terminationError);
+  const helperStartTimeTicks = typeof proof?.startTimeTicks === "string" && /^\d+$/u.test(proof.startTimeTicks)
+    ? BigInt(proof.startTimeTicks)
+    : undefined;
+  const hasGroupToken = typeof groupToken === "string" && groupToken.length > 0 && !groupToken.includes("\0");
+  const hasIdentityWitness = inspectGroup !== undefined
+    ? Boolean(inspectGroup)
+    : (groupProbe === undefined && platform === "linux" && helperStartTimeTicks !== undefined && hasGroupToken);
+  const timeoutMs = groupExitTimeoutMs !== undefined
+    ? validatePosixGroupExitTimeout(groupExitTimeoutMs)
+    : ((boundedByState || !hasIdentityWitness) ? operationMinimumMs : Number.POSITIVE_INFINITY);
+  // An explicit Infinity override (used by integration test fixtures so host
+  // teardown latency never flakes a test) also disables the 60s stop/witness
+  // cutoff unless groupExitStopTimeoutMs is explicitly supplied; production
+  // callers leave groupExitTimeoutMs undefined and retain the 60s bounds.
+  const stopTimeoutMs = groupExitStopTimeoutMs !== undefined
+    ? validatePosixGroupExitTimeout(groupExitStopTimeoutMs)
+    : (groupExitTimeoutMs === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : undefined);
+  return {
+    timeoutMs,
+    ...(stopTimeoutMs !== undefined ? { stopTimeoutMs } : {}),
+    ...(helperStartTimeTicks !== undefined ? { helperStartTimeTicks } : {}),
+    ...(!Number.isFinite(timeoutMs) && control ? { control } : {}),
+    ...(groupProbe === undefined ? {} : { probe: groupProbe }),
+    ...(inspectGroup === undefined ? {} : { inspectGroup }),
+    ...(hasGroupToken ? { groupToken } : {}),
+  };
+}
+
+export async function runPosixCommand(command, args, { cwd, env, log, runDir, control, groupExitTimeoutMs, groupExitStopTimeoutMs, helperCloseTimeoutMs, groupProbe }) {
   if (!["darwin", "linux"].includes(process.platform)) throw refused("POSIX process groups are unavailable on this platform");
   control.check();
+  const groupToken = randomUUID();
+  const helperEnv = { ...(env ?? process.env), ENGRAM_POSIX_GROUP_TOKEN: groupToken };
   const receipt = join(runDir, `group-${randomUUID()}.json`);
   const helper = fileURLToPath(new URL("./launcher-process-group.mjs", import.meta.url));
   const fd = namedIfSlow("command log creation", () => openSync(log, "wx", 0o600));
@@ -286,7 +741,7 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
       // Inside an operation the parent already names, such as a preflight probe,
       // the helper names nothing itself.
       const spec = Buffer.from(JSON.stringify({ command, args, cwd, receipt, ownedByParent: insideOperation() })).toString("base64");
-      child = spawn(process.execPath, [helper, spec], { cwd, env, detached: true,
+      child = spawn(process.execPath, [helper, spec], { cwd, env: helperEnv, detached: true,
         stdio: ["ignore", fd, fd, "ipc"] });
       const send = (message) => {
         if (child.connected) child.send(message, () => {});
@@ -331,16 +786,20 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
         done({ code, signal });
       });
     });
+    // Release the helper-phase cancellation slot before post-exit group
+    // confirmation so an arriving stop can bound an unbounded normal wait.
+    unregister();
+    unregister = () => {};
     // Validate the already-final helper receipt before any group wait: a
     // missing or invalid receipt already makes cleanup unconfirmed.
     const proof = read(receipt);
     validatePosixCleanupReceipt(proof, child.pid, outcome);
     // Closure/reaping precedes every group probe. Signal zero only observes;
     // EPERM must eventually become ESRCH, never merely be treated as success.
-    await waitForPosixGroupExit(child.pid, {
-      ...(groupExitTimeoutMs === undefined ? {} : { timeoutMs: groupExitTimeoutMs }),
-      ...(groupProbe === undefined ? {} : { probe: groupProbe }),
-    });
+    await waitForPosixGroupExit(
+      child.pid,
+      posixGroupExitOptions({ stopped, proof, groupExitTimeoutMs, groupExitStopTimeoutMs, groupProbe, control, groupToken }),
+    );
     const unsolicited = proof.stopped === true && !stopped;
     return { code: unsolicited ? 1 : proof.code, signal: proof.signal,
       ...(unsolicited ? { error: "POSIX helper stopped without a controller request" }
