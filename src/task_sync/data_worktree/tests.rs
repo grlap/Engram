@@ -11,23 +11,24 @@ mod spawn_count;
 
 #[test]
 fn administration_queries_keep_the_original_operation_deadline() {
-    let started = Instant::now();
-    let budget = Budget::within(started, Duration::from_secs(60)).unwrap();
-    super::budget_probe::install(Some((0, Duration::from_secs(30))));
-    let remaining = budget.bound().unwrap();
-    let (bounds, stalled) = super::budget_probe::finish();
-    assert!(stalled && bounds == [remaining]);
-    assert!(remaining <= Duration::from_secs(30));
-    assert!(!remaining.is_zero());
+    crate::storage::operation_deadline::with_test_clock(|started| {
+        let budget = Budget::within(started, Duration::from_secs(60)).unwrap();
+        super::budget_probe::install(Some((0, Duration::from_secs(30))));
+        let remaining = budget.bound().unwrap();
+        let (bounds, stalled) = super::budget_probe::finish();
+        assert!(stalled && bounds == [remaining]);
+        assert!(remaining <= Duration::from_secs(30));
+        assert!(!remaining.is_zero());
 
-    super::budget_probe::install(Some((0, Duration::from_secs(60))));
-    let error = budget.bound().unwrap_err();
-    let (bounds, stalled) = super::budget_probe::finish();
-    assert!(stalled && bounds.is_empty());
-    assert!(matches!(
-        error.downcast_ref::<git::QueryFailure>(),
-        Some(git::QueryFailure::Deadline)
-    ));
+        super::budget_probe::install(Some((0, Duration::from_secs(60))));
+        let error = budget.bound().unwrap_err();
+        let (bounds, stalled) = super::budget_probe::finish();
+        assert!(stalled && bounds.is_empty());
+        assert!(matches!(
+            error.downcast_ref::<git::QueryFailure>(),
+            Some(git::QueryFailure::Deadline)
+        ));
+    });
 }
 
 struct Fixture {

@@ -209,13 +209,17 @@ fn managed_setup_stages_evidence_with_plain_git_add_and_reads_the_committed_pack
         )]),
     };
     let index = fs::read(f.admin.join("index")).unwrap();
-    let read = crate::task_sync::git::read_selected_evidence(
-        &binding_id,
-        &binding,
-        &intent,
-        Duration::from_secs(60),
-    )
-    .unwrap();
+    let read = {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+        crate::task_sync::git::read_selected_evidence(
+            &binding_id,
+            &binding,
+            &intent,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    };
     assert_eq!(read.packs[0].to_bytes().unwrap(), bytes);
     assert_eq!(fs::read(f.admin.join("index")).unwrap(), index);
     assert_eq!(fs::read(private).unwrap(), b"private bytes stay local");

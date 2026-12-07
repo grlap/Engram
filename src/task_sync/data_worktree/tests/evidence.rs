@@ -256,8 +256,12 @@ fn selected_evidence_reads_large_raw_blob_without_changing_code_and_refuses_chan
         );
         assert!(queries.is_empty() && !stalled);
     }
-    let read = git::read_selected_evidence(&binding_id, &binding, &intent, Duration::from_secs(60))
-        .unwrap();
+    let read = {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+        git::read_selected_evidence(&binding_id, &binding, &intent, Duration::from_secs(60))
+            .unwrap()
+    };
     assert_eq!(read.packs[0].to_bytes().unwrap(), bytes);
     assert_eq!(read.commit.oid, intent.source.oid);
     assert_eq!(f.code_snapshot(), before);
@@ -285,9 +289,18 @@ fn selected_evidence_reads_large_raw_blob_without_changing_code_and_refuses_chan
         .unwrap()
         .key()
         .clone();
-    assert!(
+    let mismatch_error = {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
         git::read_selected_evidence(&binding_id, &binding, &intent, Duration::from_secs(60))
-            .is_err()
+            .err()
+            .expect("changed selected bytes must fail")
+    };
+    assert!(
+        mismatch_error
+            .downcast_ref::<git::SelectionMismatch>()
+            .is_some(),
+        "{mismatch_error:#}"
     );
     assert_eq!(f.code_snapshot(), before);
     assert_eq!(
@@ -306,74 +319,76 @@ fn selected_evidence_observations_spend_the_read_deadline(
     binding: &Binding,
     intent: &EvidenceIntent,
 ) {
-    use super::super::budget_probe;
-    let deadline = Duration::from_secs(60);
-    let read = || git::read_selected_evidence(binding_id, binding, intent, deadline);
-    let is_deadline = |error: &anyhow::Error| {
-        error.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<git::QueryFailure>(),
-                Some(git::QueryFailure::Deadline)
-            )
-        })
-    };
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        use super::super::budget_probe;
+        let deadline = Duration::from_secs(60);
+        let read = || git::read_selected_evidence(binding_id, binding, intent, deadline);
+        let is_deadline = |error: &anyhow::Error| {
+            error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<git::QueryFailure>(),
+                    Some(git::QueryFailure::Deadline)
+                )
+            })
+        };
 
-    budget_probe::install(None);
-    read().unwrap();
-    let (bounds, _) = budget_probe::finish();
-    assert_ne!(bounds, [] as [Duration; 0]);
-    assert!(bounds.iter().all(|bound| *bound < deadline), "{bounds:?}");
-    assert!(
-        bounds.windows(2).all(|pair| pair[1] <= pair[0]),
-        "{bounds:?}"
-    );
+        budget_probe::install(None);
+        read().unwrap();
+        let (bounds, _) = budget_probe::finish();
+        assert_ne!(bounds, [] as [Duration; 0]);
+        assert!(bounds.iter().all(|bound| *bound < deadline), "{bounds:?}");
+        assert!(
+            bounds.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{bounds:?}"
+        );
 
-    // An exchange phase's admitted remainder is allowed below the public floor.
-    let warning = crate::operation_time::Warning::start("selected evidence budget test");
-    let remaining = Duration::from_secs(40);
-    budget_probe::install(None);
-    git::read_selected_evidence_remaining(binding_id, binding, intent, remaining, &warning)
-        .unwrap();
-    let (internal_bounds, _) = budget_probe::finish();
-    assert_eq!(internal_bounds.len(), bounds.len());
-    assert!(internal_bounds.iter().all(|bound| *bound < remaining));
+        // An exchange phase's admitted remainder is allowed below the public floor.
+        let warning = crate::operation_time::Warning::start("selected evidence budget test");
+        let remaining = Duration::from_secs(40);
+        budget_probe::install(None);
+        git::read_selected_evidence_remaining(binding_id, binding, intent, remaining, &warning)
+            .unwrap();
+        let (internal_bounds, _) = budget_probe::finish();
+        assert_eq!(internal_bounds.len(), bounds.len());
+        assert!(internal_bounds.iter().all(|bound| *bound < remaining));
 
-    // The initial observation's first query takes longer than the whole read.
-    budget_probe::install(Some((0, deadline)));
-    let Err(error) = read() else {
-        panic!("a spent budget must refuse the first query")
-    };
-    let (refused, stalled) = budget_probe::finish();
-    assert!(
-        stalled && refused.is_empty() && is_deadline(&error),
-        "{error:#}"
-    );
+        // The initial observation's first query takes longer than the whole read.
+        budget_probe::install(Some((0, deadline)));
+        let Err(error) = read() else {
+            panic!("a spent budget must refuse the first query")
+        };
+        let (refused, stalled) = budget_probe::finish();
+        assert!(
+            stalled && refused.is_empty() && is_deadline(&error),
+            "{error:#}"
+        );
 
-    // The final revalidation's last query does.
-    budget_probe::install(Some((bounds.len() - 1, deadline)));
-    let Err(error) = read() else {
-        panic!("a spent budget must refuse the final revalidation")
-    };
-    let (refused, stalled) = budget_probe::finish();
-    assert!(stalled && is_deadline(&error), "{error:#}");
-    assert_eq!(refused.len(), bounds.len() - 1);
+        // The final revalidation's last query does.
+        budget_probe::install(Some((bounds.len() - 1, deadline)));
+        let Err(error) = read() else {
+            panic!("a spent budget must refuse the final revalidation")
+        };
+        let (refused, stalled) = budget_probe::finish();
+        assert!(stalled && is_deadline(&error), "{error:#}");
+        assert_eq!(refused.len(), bounds.len() - 1);
 
-    // A slow first query that leaves budget lets the read finish within it.
-    let spent = Duration::from_secs(20);
-    budget_probe::install(Some((0, spent)));
-    read().unwrap();
-    let (later, stalled) = budget_probe::finish();
-    assert!(stalled && later.len() == bounds.len());
-    assert!(
-        later
-            .iter()
-            .all(|bound| *bound <= deadline.checked_sub(spent).unwrap()),
-        "{later:?}"
-    );
-    assert_eq!(
-        DataWorktree::observe(&f.code, &f.data, "engram-data")
-            .unwrap()
-            .head,
-        None
-    );
+        // A slow first query that leaves budget lets the read finish within it.
+        let spent = Duration::from_secs(20);
+        budget_probe::install(Some((0, spent)));
+        read().unwrap();
+        let (later, stalled) = budget_probe::finish();
+        assert!(stalled && later.len() == bounds.len());
+        assert!(
+            later
+                .iter()
+                .all(|bound| *bound <= deadline.checked_sub(spent).unwrap()),
+            "{later:?}"
+        );
+        assert_eq!(
+            DataWorktree::observe(&f.code, &f.data, "engram-data")
+                .unwrap()
+                .head,
+            None
+        );
+    });
 }

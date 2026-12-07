@@ -71,6 +71,8 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_COMMITTER_EMAIL", "counts@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"));
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     git::run_query_command(
         command,
         args[0],
@@ -527,18 +529,22 @@ fn task_sync_status_queries_keep_their_verb_with_filter_overrides() {
     assert!(!configured_queries.contains_key("-c"));
     assert_eq!(configured_queries, baseline_queries);
 
-    let error = git::query_listing(
-        &exchange.checkout,
-        &[
-            "-c",
-            "filter.engram-count-fixture.clean=",
-            "status",
-            "--engram-fixture-invalid",
-        ],
-        Duration::from_secs(60),
-        git::MAX_LISTING_BYTES,
-    )
-    .unwrap_err();
+    let error = {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+        git::query_listing(
+            &exchange.checkout,
+            &[
+                "-c",
+                "filter.engram-count-fixture.clean=",
+                "status",
+                "--engram-fixture-invalid",
+            ],
+            Duration::from_secs(60),
+            git::MAX_LISTING_BYTES,
+        )
+        .unwrap_err()
+    };
     assert!(
         matches!(
             error.downcast_ref::<git::QueryFailure>(),

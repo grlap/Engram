@@ -386,13 +386,17 @@ async fn evidence_input(
     let recipe = store
         .retain_task_sync_evidence_recipe(id, binding, &intent, at(70))
         .unwrap();
-    let batch = crate::task_sync::git::read_selected_evidence(
-        id,
-        binding,
-        &intent,
-        std::time::Duration::from_secs(60),
-    )
-    .unwrap();
+    let batch = {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+        crate::task_sync::git::read_selected_evidence(
+            id,
+            binding,
+            &intent,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap()
+    };
     InspectedEvidence {
         binding_id: id.clone(),
         binding: binding.clone(),

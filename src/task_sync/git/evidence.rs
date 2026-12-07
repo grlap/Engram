@@ -63,7 +63,7 @@ pub(crate) fn read_selected_evidence_remaining(
     deadline: std::time::Duration,
     warning: &crate::operation_time::Warning,
 ) -> Result<CommitEvidenceBatch> {
-    let started = std::time::Instant::now();
+    let started = crate::storage::operation_deadline::now();
     ensure!(!deadline.is_zero(), "evidence read deadline is exhausted");
     binding.validate()?;
     intent.validate(binding_id, binding)?;
@@ -141,9 +141,8 @@ fn evidence_remaining_budget(
     if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
         return (!deadline.is_zero()).then_some(deadline);
     }
-    deadline
-        .checked_sub(started.elapsed())
-        .filter(|left| !left.is_zero())
+    let elapsed = crate::storage::operation_deadline::now().saturating_duration_since(started);
+    deadline.checked_sub(elapsed).filter(|left| !left.is_zero())
 }
 
 fn evidence_within_deadline(deadline: std::time::Duration, started: std::time::Instant) -> bool {
@@ -151,7 +150,7 @@ fn evidence_within_deadline(deadline: std::time::Duration, started: std::time::I
     if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
         return true;
     }
-    started.elapsed() <= deadline
+    crate::storage::operation_deadline::now().saturating_duration_since(started) <= deadline
 }
 
 pub(crate) fn decode_selected_pack(

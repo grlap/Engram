@@ -81,9 +81,11 @@ impl Budget {
         if super::exchange::test_support::wall_clock_deadlines_disabled() {
             return Ok(QUERY_BOUND);
         }
-        let now = Instant::now();
         #[cfg(test)]
-        let now = now + budget_probe::before_query();
+        let skew = budget_probe::before_query();
+        let now = crate::storage::operation_deadline::now();
+        #[cfg(test)]
+        let now = now + skew;
         let left = end.saturating_duration_since(now);
         if left.is_zero() {
             return Err(git::QueryFailure::Deadline.into());
@@ -2477,7 +2479,7 @@ fn ensure_attached_head_target_within(
 
 fn effective_query_budget(budget: Budget) -> Budget {
     match budget {
-        Budget::PerQuery => Budget::Until(Instant::now() + QUERY_BOUND),
+        Budget::PerQuery => Budget::Until(crate::storage::operation_deadline::now() + QUERY_BOUND),
         other => other,
     }
 }
@@ -2490,7 +2492,7 @@ fn check_budget_deadline(budget: Budget) -> Result<()> {
     if super::exchange::test_support::wall_clock_deadlines_disabled() {
         return Ok(());
     }
-    let now = Instant::now();
+    let now = crate::storage::operation_deadline::now();
     #[cfg(test)]
     let now = now + budget_probe::skew();
     if end.saturating_duration_since(now).is_zero() {
@@ -4193,6 +4195,9 @@ pub(crate) mod budget_probe {
             let Some(probe) = probe.as_mut() else {
                 return Duration::ZERO;
             };
+            if crate::storage::operation_deadline::test_clock_active() {
+                crate::storage::operation_deadline::advance_test_clock(Duration::from_millis(1));
+            }
             if let Some((index, stall)) = probe.stall
                 && index == probe.queries
             {

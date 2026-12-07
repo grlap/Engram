@@ -9,6 +9,8 @@ fn git(root: &std::path::Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "publication@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"));
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let bytes = crate::task_sync::git::run_query_command(
         command,
         args[0],

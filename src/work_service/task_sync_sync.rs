@@ -6654,6 +6654,8 @@ mod tests {
 
     #[test]
     fn admit_tree_structure_and_bounds_rejects_deeply_nested_empty_subtrees() {
+        let _no_wall_clock_deadlines =
+            crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
         let (exchange, _, _) = setup_sync_exchange();
         let code = exchange.data().code_checkout.clone();
 
