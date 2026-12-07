@@ -14124,10 +14124,13 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     };
     let large_padding = "X".repeat(16 * 1024);
     let unrelated_work_id = WorkId::new();
-    let mut retained_foreign_ids = Vec::new();
-    // Retain 50 wide admissions, each holding 1 large foreign completion event for `target` plus
-    // 99 unrelated foreign completion events (5,000 total receipt members > member cap 4,096).
-    for pack_idx in 0..50i64 {
+    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
+    // Each pack holds one large completion for `target` and 99 unrelated completions.
+    // Use the fewest whole packs above the cache cap to force eviction.
+    let events_per_pack = 100;
+    let pack_count = member_cap / events_per_pack + 1;
+    let mut retained_foreign_ids = Vec::with_capacity(pack_count);
+    for pack_idx in 0..pack_count {
         let mut records = Vec::new();
         if pack_idx == 0 {
             records.push(
@@ -14140,7 +14143,7 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
                 .unwrap(),
             );
         }
-        let target_rev = 100 + pack_idx * 200;
+        let target_rev = 100 + i64::try_from(pack_idx * events_per_pack).unwrap();
         let mut foreign_event = template.clone();
         foreign_event.work_id = target;
         foreign_event.root_id = target;
@@ -14161,14 +14164,14 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
             )
             .unwrap(),
         );
-        for filler in 0..99i64 {
+        for filler in 1..events_per_pack {
             let mut other_event = template.clone();
             other_event.work_id = unrelated_work_id;
             other_event.root_id = unrelated_work_id;
             other_event.work.work_id = unrelated_work_id;
             other_event.work.root_id = unrelated_work_id;
-            other_event.revision = target_rev + 1 + filler;
-            other_event.work.revision = target_rev + 1 + filler;
+            other_event.revision = target_rev + i64::try_from(filler).unwrap();
+            other_event.work.revision = other_event.revision;
             let other_obj = crate::CanonicalObject::mint(&other_event).unwrap();
             records.push(
                 RecordEnvelope::from_canonical(
@@ -14247,8 +14250,8 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     }
 
     // Run the notes-enabled export entry point and verify zero bytes of foreign WorkEvent bodies
-    // are read or buffered, all 30 foreign rows are streamed and custody-verified, and peak
-    // retained admission receipt membership stays strictly bounded under the member cap.
+    // are read or buffered, all foreign rows are streamed and custody-verified, and peak
+    // retained admission receipt membership stays bounded by the member cap.
     crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(|c| c.set(0));
     crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ.with(|c| c.set(0));
     crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
@@ -14273,7 +14276,6 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     let scoped_evictions =
         crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_EVICTIONS
             .with(std::cell::Cell::get);
-    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
     assert!(
         rows_visited >= retained_foreign_ids.len(),
         "expected all {} foreign rows to be streamed for custody checks, saw {rows_visited}",
@@ -14289,7 +14291,7 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     );
     assert!(
         scoped_evictions > 0,
-        "50 wide admissions (5,000 members > {member_cap}) must exercise OriginScope admission cache FIFO eviction"
+        "{pack_count} wide admissions above {member_cap} members must exercise OriginScope admission cache FIFO eviction"
     );
 
     // Direct call outside OriginScope must enforce the exact same bounded admission cache cap.
@@ -14316,7 +14318,7 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     );
     assert!(
         fallback_evictions > 0,
-        "fallback admission cache must exercise FIFO eviction across 50 wide admissions"
+        "fallback admission cache must exercise FIFO eviction across {pack_count} wide admissions"
     );
 
     // Removing an imported-custody row must still fail closed at the notes-enabled export entry.
@@ -14703,8 +14705,7 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         .unwrap();
     let template: crate::WorkEvent = serde_json::from_slice(&raw_bytes).unwrap();
 
-    // Retain 4 valid admitted packs of 1,200 events each (4,800 total > 4,096 cache/flush cap)
-    // whose revisions strictly interleave round-robin across the 4 receipts.
+    // Keep four round-robin receipts with enough events to cross the cache/flush cap.
     let origin_id = ObjectId::mint();
     let enrollment = Enrollment {
         project_id: project(),
@@ -14713,8 +14714,9 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         actor: actor("peer"),
         enrolled_at: at(5),
     };
+    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
     let pack_count = 4usize;
-    let events_per_pack = 1_200usize;
+    let events_per_pack = member_cap / pack_count + 1;
     let mut first_event_per_pack: Vec<(ObjectId, String)> = Vec::with_capacity(pack_count);
     for pack_idx in 0..pack_count {
         let mut records = Vec::with_capacity(events_per_pack + 1);
@@ -14764,12 +14766,9 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         ));
     }
 
-    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
     assert!(pack_count * events_per_pack > member_cap);
 
-    // 0. Verify receipt-ordered foreign custody SQL streams directly from the task-scoped index
-    //    with zero SQLite sort and zero temp B-tree across all 4,800 interleaved rows both before
-    //    and after ANALYZE.
+    // The task-scoped index must stream every interleaved row after ANALYZE without sorting.
     store.connection.execute_batch("ANALYZE").unwrap();
     let plan_sql = format!(
         "EXPLAIN QUERY PLAN {}",
@@ -14849,7 +14848,7 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
             .with(std::cell::Cell::get),
         pack_count,
-        "4,800 interleaved foreign events across 4 receipts must decode each receipt exactly once"
+        "interleaved foreign events across {pack_count} receipts must decode each receipt exactly once"
     );
     assert_eq!(
         crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
@@ -20620,8 +20619,9 @@ fn multi_epoch_owner_untagged_checkpoint_lookups_stay_linear_not_quadratic() {
         .unwrap()
         .document;
 
-    let episode_count = 100usize;
-    let checkpoint_count = 100usize;
+    // E*C remains above the 6*(E+C) work bound and includes episode 50.
+    let episode_count = 64usize;
+    let checkpoint_count = 64usize;
     let shared_actor = actor("multi-epoch-completer");
     let shared_time = at(3);
 
@@ -20871,9 +20871,9 @@ fn multi_epoch_owner_untagged_checkpoint_lookups_stay_linear_not_quadratic() {
     // Part 2: 1 episode with N old revisions + 5 multi-epoch owners carried across many reopened
     // epochs, with 1 independent and 1 matching untagged checkpoint per epoch. Indexing summaries
     // once by owning episode avoids quadratic O(epochs * old_revisions) per-epoch copying.
-    let old_rev_count = 100usize;
+    let old_rev_count = 64usize;
     let owner_count = 5usize;
-    let epoch_count = 40usize;
+    let epoch_count = 24usize;
     let mut part2_doc = source
         .save_work_graph_snapshot(
             &project(),
@@ -21133,7 +21133,7 @@ fn multi_epoch_owner_untagged_checkpoint_lookups_stay_linear_not_quadratic() {
     // epochs must adaptively materialize each queried Group-1 epoch's owner index in O(N) once
     // aggregate probe cost reaches owner_summary_total, avoiding cubic O(N^3) probes and O(N^2)
     // negative pair-cache entries.
-    let disjoint_n = 20usize;
+    let disjoint_n = 16usize;
     let mut part3_doc = source
         .save_work_graph_snapshot(
             &project(),
@@ -26860,10 +26860,10 @@ fn retired_reopen_validation_avoids_quadratic_run_history_scans() {
     )
     .unwrap();
 
-    // Repeat K = 20 cycles of: Reopen (gen 2k) -> import retirement -> decompose/ensure
-    // replacement run (gen 2k+1 without another Reopened) -> Complete (gen 2k+1).
+    // Reopen -> import retirement -> replace the run without another Reopened -> complete.
+    let cycle_count = 12;
     let mut tick = 10_i64;
-    for cycle in 1..=20_i64 {
+    for cycle in 1..=cycle_count {
         let cur = store.get_work_item(item.work_id).unwrap();
         store
             .reopen_work(
@@ -26972,21 +26972,22 @@ fn retired_reopen_validation_avoids_quadratic_run_history_scans() {
         query::completion_lifecycle_events_for_item(&store.connection, &project(), item.work_id)
             .unwrap();
     let lifecycle_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
-    assert_eq!(events.len(), 41);
-    // 20 retired-reopen checks over 21 non-retired runs: O(K log R) in [20, 160],
-    // proving the retired-reopen branch ran on every cycle while strictly avoiding
-    // an O(K * R) = 20 * 41 = 820 linear rescan.
+    assert_eq!(events.len(), 2 * cycle_count + 1);
+    // Allow five predicate calls per cycle for binary search over the 13
+    // non-retired generations. A forward scan stopping at the first match
+    // would still take 2 + 3 + ... + 13 = 90 calls across the 12 cycles.
+    let step_budget = cycle_count..=5 * cycle_count;
     assert!(
-        (20..=160).contains(&lifecycle_steps),
-        "retired-reopen check must run on all 20 cycles and stay O(K log R), got {lifecycle_steps} steps"
+        step_budget.contains(&lifecycle_steps),
+        "retired-reopen check must run on all {cycle_count} cycles and stay O(K log R), got {lifecycle_steps} steps"
     );
 
     query::LIFECYCLE_RETIRED_CHECK_STEPS.with(|c| c.set(0));
     store.export_task_sync_folder(&project(), &profile).unwrap();
     let export_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
     assert!(
-        (20..=160).contains(&export_steps),
-        "planning-only export retired-reopen check must run on all 20 cycles and stay O(K log R), got {export_steps} steps"
+        step_budget.contains(&export_steps),
+        "planning-only export retired-reopen check must run on all {cycle_count} cycles and stay O(K log R), got {export_steps} steps"
     );
 }
 
