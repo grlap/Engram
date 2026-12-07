@@ -1,6 +1,6 @@
 //! Git-selected staged, unstaged and untracked inputs for the shared identity.
 
-use super::{Query, Repository, before_deadline};
+use super::{CaptureDeadline, Query, Repository, before_deadline};
 use crate::source::{Entry, GitDelta, Gitlink};
 use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -10,7 +10,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read as _,
     path::{Component, Path},
-    time::Instant,
 };
 
 #[path = "submodules.rs"]
@@ -91,7 +90,7 @@ pub(super) fn capture(
 
 struct DeltaHash {
     hash: Sha256,
-    deadline: Instant,
+    deadline: CaptureDeadline,
 }
 
 impl DeltaHash {

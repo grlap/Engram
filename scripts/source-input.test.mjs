@@ -24,7 +24,7 @@ function run(args, env = {}) {
   delete environment.ENGRAM_PROJECT_FILE;
   Object.assign(environment, { HOME: sandbox, USERPROFILE: sandbox, XDG_CONFIG_HOME: sandbox,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
-    TMP: scratch, TEMP: scratch, TMPDIR: scratch }, env);
+    TMP: scratch, TEMP: scratch, TMPDIR: scratch, ENGRAM_TEST_DISABLE_SOURCE_DEADLINE: "1" }, env);
   try {
     const result = spawnSync(binary, ["source", ...args], {
       cwd: repository, env: environment, encoding: "utf8", maxBuffer: 1024 * 1024 + 4096,

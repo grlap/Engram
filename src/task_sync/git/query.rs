@@ -166,6 +166,8 @@ pub(crate) fn run_listing_observed(
 enum QueryDeadline {
     Relative(Duration),
     Absolute(Instant),
+    #[cfg(any(test, debug_assertions))]
+    Unbounded,
 }
 
 /// Run an already isolated local query with the same output and time bounds.
@@ -208,6 +210,34 @@ pub(crate) fn run_command_until(
         missing,
         input.map(|bytes| (bytes, MAX_BYTES)),
         QueryDeadline::Absolute(deadline),
+        stderr_policy,
+        move |stdout| {
+            let mut bytes = Vec::new();
+            stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(Failure::OutputLimit.into());
+            }
+            let empty = bytes.is_empty();
+            Ok((bytes, empty))
+        },
+    )
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn run_command_unbounded(
+    command: std::process::Command,
+    command_name: &str,
+    missing: bool,
+    input: Option<&[u8]>,
+    stderr_policy: StderrPolicy,
+) -> Result<Vec<u8>> {
+    let _warning = crate::operation_time::Warning::start("local Git query");
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        missing,
+        input.map(|bytes| (bytes, MAX_BYTES)),
+        QueryDeadline::Unbounded,
         stderr_policy,
         move |stdout| {
             let mut bytes = Vec::new();
@@ -342,6 +372,24 @@ pub(crate) fn stream_command_until<T: Send + 'static>(
     )
 }
 
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn stream_command_unbounded<T: Send + 'static>(
+    command: std::process::Command,
+    command_name: &str,
+    stderr_policy: StderrPolicy,
+    read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        false,
+        None,
+        QueryDeadline::Unbounded,
+        stderr_policy,
+        |stdout| read(stdout).map(|value| (value, false)),
+    )
+}
+
 fn run_command_read_stdout<T: Send + 'static>(
     command: std::process::Command,
     command_name: &str,
@@ -383,6 +431,8 @@ fn run_command_read_stdout_at<T: Send + 'static>(
                 return Err(Failure::Deadline.into());
             }
         }
+        #[cfg(any(test, debug_assertions))]
+        QueryDeadline::Unbounded => {}
     }
     ensure!(
         input.is_none_or(|(bytes, limit)| bytes.len() as u64 <= limit),
@@ -404,6 +454,8 @@ fn run_command_read_stdout_at<T: Send + 'static>(
             bound.saturating_sub(real_start.elapsed())
         }
         QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
+        #[cfg(any(test, debug_assertions))]
+        QueryDeadline::Unbounded => Duration::MAX,
     };
     let remaining_now = || match deadline {
         QueryDeadline::Relative(bound) => {
@@ -416,6 +468,8 @@ fn run_command_read_stdout_at<T: Send + 'static>(
             bound.saturating_sub(start.elapsed())
         }
         QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
+        #[cfg(any(test, debug_assertions))]
+        QueryDeadline::Unbounded => Duration::MAX,
     };
     if remaining_real().is_zero() {
         return Err(Failure::Deadline.into());
@@ -442,6 +496,8 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     let absolute_deadline = match deadline {
         QueryDeadline::Absolute(instant) => Some(instant),
         QueryDeadline::Relative(_) => None,
+        #[cfg(any(test, debug_assertions))]
+        QueryDeadline::Unbounded => None,
     };
     let reaper = if absolute_deadline.is_some() {
         Some(ensure_reaper()?)

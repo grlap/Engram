@@ -592,14 +592,28 @@ if (process.platform === "win32") test("native cleanup confirmation returns an u
     const local = copyLauncher(root, undefined, { disableCleanupBudget: false });
     const path = join(root, "scripts", "launcher-process-job.cs");
     const source = readFileSync(path, "utf8");
-    // The real job is empty; inject only the observed membership count and a
-    // shorter confirmation allowance and warning time, simulating an OS
-    // cleanup that stalls.
+    // The real job is empty; inject simulated elapsed readings, a no-op sleep,
+    // an observed membership count, and a short budget/warning pair so warning
+    // and expiry do not depend on real Stopwatch or Thread.Sleep timing.
     // Keyed on the names, so the production values can change freely.
-    const changed = source.replace(/(\bCleanupBudgetMs = )[^;]+;/u, (_, name) => `${name}100;`)
-      .replace(/(\bWarnAfterMs = )[^;]+;/u, (_, name) => `${name}50;`)
-      .replace("active = accounting.ActiveProcesses;", "active = accounting.ActiveProcesses + 1;");
-    for (const injected of ["CleanupBudgetMs = 100;", "WarnAfterMs = 50;", "active = accounting.ActiveProcesses + 1;"]) {
+    const changed = source.replace(/(\bconst int NormalCleanupBudgetMs = )[^;]+;/u, (_, name) => `${name}100;`)
+      .replace(/(\bconst int CleanupBudgetMs = )[^;]+;/u, (_, name) => `${name}100;`)
+      .replace(/(\bconst int WarnAfterMs = )[^;]+;/u, (_, name) => `${name}50;`)
+      .replace("if (writer != null) writer.Join(Math.Max(0, allowanceMs));", "if (writer != null) writer.Join();")
+      .replace("bool warned = false;", "bool warned = false; long fakeElapsed = 0;")
+      .replace("long elapsed = clock.ElapsedMilliseconds;", "long elapsed = fakeElapsed;")
+      .replace("active = accounting.ActiveProcesses;", "active = accounting.ActiveProcesses + 1;")
+      .replace("Thread.Sleep(10);", "fakeElapsed += 50;");
+    for (const injected of [
+      "const int NormalCleanupBudgetMs = 100;",
+      "const int CleanupBudgetMs = 100;",
+      "const int WarnAfterMs = 50;",
+      "if (writer != null) writer.Join();",
+      "bool warned = false; long fakeElapsed = 0;",
+      "long elapsed = fakeElapsed;",
+      "active = accounting.ActiveProcesses + 1;",
+      "fakeElapsed += 50;",
+    ]) {
       assert.ok(changed.includes(injected), injected);
     }
     writeFileSync(path, changed);
@@ -615,6 +629,98 @@ if (process.platform === "win32") test("native cleanup confirmation returns an u
     // The stalled confirmation named itself once in the stage log.
     const warned = readFileSync(logPath(runDir, result.stages[0]), "utf8")
       .match(/^warning: process job cleanup confirmation is still running after 10 seconds; attempt=\d+\/0; elapsed_ms=\d+\r?$/gmu);
+    assert.equal(warned?.length, 1);
+  });
+});
+
+if (process.platform === "win32") test("native normal-exit cleanup confirmation waits past stop budget while warning once and settles when membership clears", async () => {
+  await repository(async (root) => {
+    const local = copyLauncher(root, undefined, { disableCleanupBudget: false });
+    const path = join(root, "scripts", "launcher-process-job.cs");
+    const source = readFileSync(path, "utf8");
+    const changed = source.replace(/(\bconst int CleanupBudgetMs = )[^;]+;/u, (_, name) => `${name}100;`)
+      .replace(/(\bconst int WarnAfterMs = )[^;]+;/u, (_, name) => `${name}50;`)
+      .replace("if (writer != null) writer.Join(Math.Max(0, allowanceMs));", "if (writer != null) writer.Join();")
+      .replace("bool warned = false;", "bool warned = false; long fakeElapsed = 0;")
+      .replace("long elapsed = clock.ElapsedMilliseconds;", "long elapsed = fakeElapsed;")
+      .replace("active = accounting.ActiveProcesses;", "active = fakeElapsed < 150 ? accounting.ActiveProcesses + 1 : accounting.ActiveProcesses;")
+      .replace("Thread.Sleep(10);", "fakeElapsed += 50;");
+    for (const injected of [
+      "const int NormalCleanupBudgetMs = -1;",
+      "const int CleanupBudgetMs = 100;",
+      "const int WarnAfterMs = 50;",
+      "if (writer != null) writer.Join();",
+      "active = fakeElapsed < 150 ? accounting.ActiveProcesses + 1 : accounting.ActiveProcesses;",
+    ]) {
+      assert.ok(changed.includes(injected), injected);
+    }
+    writeFileSync(path, changed);
+    const module = await import(pathToFileURL(local).href);
+    const runDir = await module.createRun({ root, stages: [stage("contained")] }, env);
+    const requestPath = join(runDir, "request.json");
+    writeFileSync(requestPath, JSON.stringify({ ...json(requestPath), stopProtocol }));
+    const result = await module.executeRun(runDir, env);
+    assert.equal(result.state, "passed");
+    assert.equal(result.exitCode, 0);
+    const receipt = readdirSync(runDir).find((name) => /^job-.*\.json$/u.test(name));
+    assert.deepEqual([json(join(runDir, receipt)).CleanupConfirmed, json(join(runDir, receipt)).ActiveProcesses], [true, 0]);
+    const warned = readFileSync(logPath(runDir, result.stages[0]), "utf8")
+      .match(/^warning: process job cleanup confirmation is still running after 10 seconds; attempt=\d+\/0; elapsed_ms=50\r?$/gmu);
+    assert.equal(warned?.length, 1);
+  });
+});
+
+if (process.platform === "win32") test("native normal-exit cleanup confirmation arms stop budget from stop time when cancelled during cleanup", async () => {
+  await repository(async (root) => {
+    // Clearing between stop (200) and stop+budget (300) still settles as confirmed,
+    // proving the budget is measured from stopStartedAt rather than expiring immediately at 200.
+    const settledLauncher = copyLauncher(root, undefined, { disableCleanupBudget: false });
+    const path = join(root, "scripts", "launcher-process-job.cs");
+    const baseSource = readFileSync(path, "utf8");
+    const buildInjected = (activeExpr) => baseSource
+      .replace(/(\bconst int CleanupBudgetMs = )[^;]+;/u, (_, name) => `${name}100;`)
+      .replace(/(\bconst int WarnAfterMs = )[^;]+;/u, (_, name) => `${name}50;`)
+      .replace("if (writer != null) writer.Join(Math.Max(0, allowanceMs));", "if (writer != null) writer.Join();")
+      .replace("bool warned = false;", "bool warned = false; long fakeElapsed = 0;")
+      .replace("long elapsed = clock.ElapsedMilliseconds;", "long elapsed = fakeElapsed; if (fakeElapsed > 500) throw new InvalidOperationException(\"simulated cleanup guard exceeded\");")
+      .replace("active = accounting.ActiveProcesses;", activeExpr)
+      .replace("if (cancellation != null && !stopped && cancellation.IsCompleted)", "if (cancellation != null && !stopped && fakeElapsed >= 200)")
+      .replace("Thread.Sleep(10);", "fakeElapsed += 50;");
+    const settledSource = buildInjected("active = fakeElapsed < 250 ? accounting.ActiveProcesses + 1 : accounting.ActiveProcesses;");
+    for (const injected of [
+      "const int NormalCleanupBudgetMs = -1;",
+      "const int CleanupBudgetMs = 100;",
+      "if (writer != null) writer.Join();",
+      "if (fakeElapsed > 500) throw new InvalidOperationException",
+      "if (cancellation != null && !stopped && fakeElapsed >= 200)",
+      "active = fakeElapsed < 250 ? accounting.ActiveProcesses + 1 : accounting.ActiveProcesses;",
+    ]) {
+      assert.ok(settledSource.includes(injected), injected);
+    }
+    writeFileSync(path, settledSource);
+    const module = await import(pathToFileURL(settledLauncher).href);
+    const settledRun = await module.createRun({ root, stages: [stage("contained")] }, env);
+    const settledReq = join(settledRun, "request.json");
+    writeFileSync(settledReq, JSON.stringify({ ...json(settledReq), stopProtocol }));
+    const settledResult = await module.executeRun(settledRun, env);
+    assert.deepEqual([settledResult.state, settledResult.exitCode, settledResult.reason], ["failed", 1, undefined]);
+    const settledReceipt = readdirSync(settledRun).find((name) => /^job-.*\.json$/u.test(name));
+    assert.deepEqual([json(join(settledRun, settledReceipt)).Stopped, json(join(settledRun, settledReceipt)).CleanupConfirmed, json(join(settledRun, settledReceipt)).ActiveProcesses], [true, true, 0]);
+
+    // Encode simulated elapsed + 1 in ActiveProcesses so the terminal receipt
+    // proves exact expiry at stop (200) + CleanupBudgetMs (100) = 300 (301),
+    // while the finite simulated guard prevents looping if the cutoff regresses.
+    const expiredSource = buildInjected("active = (uint)(fakeElapsed + 1);");
+    writeFileSync(path, expiredSource);
+    const expiredRun = await module.createRun({ root, stages: [stage("contained")] }, env);
+    const expiredReq = join(expiredRun, "request.json");
+    writeFileSync(expiredReq, JSON.stringify({ ...json(expiredReq), stopProtocol }));
+    const expiredResult = await module.executeRun(expiredRun, env);
+    assert.equal(expiredResult.reason, "process-cleanup-unconfirmed");
+    const expiredReceipt = readdirSync(expiredRun).find((name) => /^job-.*\.json$/u.test(name));
+    assert.deepEqual([json(join(expiredRun, expiredReceipt)).Stopped, json(join(expiredRun, expiredReceipt)).CleanupConfirmed, json(join(expiredRun, expiredReceipt)).ActiveProcesses], [true, false, 301]);
+    const warned = readFileSync(logPath(expiredRun, expiredResult.stages[0]), "utf8")
+      .match(/^warning: process job cleanup confirmation is still running after 10 seconds; attempt=\d+\/0; elapsed_ms=50\r?$/gmu);
     assert.equal(warned?.length, 1);
   });
 });

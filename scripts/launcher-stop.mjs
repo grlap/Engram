@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { asOneOperation, insideOperation, namedIfSlow, nextAttempt, operationMinimumMs, warnAfterMs, warningSink, warnWhileBlocking, warnWhileRunning } from "./operation-warning.mjs";
@@ -213,6 +214,35 @@ export function stopController(runDir, request, { readIntent = readStopIntent, r
   };
 }
 
+// Validate the POSIX helper's final receipt before any group wait.
+// Rejects malformed proofs, unknown signal names, out-of-range exit codes,
+// impossible code/signal combinations, and helper exit outcomes that disagree
+// with the recorded termination state.
+export function validatePosixCleanupReceipt(proof, expectedPid, outcome) {
+  if (!proof || typeof proof !== "object" || Array.isArray(proof)) {
+    throw new Error("POSIX helper outcome or cleanup receipt is unconfirmed");
+  }
+  const hasTerminationError = Object.hasOwn(proof, "terminationError");
+  const validTerminationError = !hasTerminationError || proof.terminationError === "EPERM";
+  const hasError = Object.hasOwn(proof, "error");
+  const validError = !hasError || (typeof proof.error === "string" && proof.error.length > 0);
+  const validSignalName = typeof proof.signal === "string" && Object.hasOwn(osConstants.signals, proof.signal);
+  const validNormalCode = Number.isInteger(proof.code) && proof.code >= 0 && proof.code <= 255;
+  const validErrorCode = hasError && Number.isInteger(proof.code) && proof.code < 0;
+  const validOutcomePair = ((validNormalCode || validErrorCode) && proof.signal === null)
+    || (proof.code === null && validSignalName)
+    || (proof.code === null && proof.signal === null && (proof.stopped === true || hasError));
+  const validHelperExit = hasTerminationError
+    ? outcome?.code === 1 && outcome?.signal === null
+    : outcome?.signal === "SIGKILL";
+  if (proof.protocol !== posixStopProtocol || proof.pid !== expectedPid || proof.cleanupStarted !== true
+    || typeof proof.stopped !== "boolean" || !validTerminationError || !validError
+    || !validOutcomePair || !validHelperExit) {
+    throw new Error("POSIX helper outcome or cleanup receipt is unconfirmed");
+  }
+  return { hasTerminationError, hasError };
+}
+
 // Called only after the live child handle has reported helper closure. Never
 // send a terminating signal to this numeric group after its leader has exited.
 // Confirmation waits the shared minute, naming itself once after ten seconds.
@@ -241,13 +271,13 @@ export async function waitForPosixGroupExit(pgid, { probe = (pid) => process.kil
   }
 }
 
-export async function runPosixCommand(command, args, { cwd, env, log, runDir, control, groupExitTimeoutMs, helperCloseTimeoutMs }) {
+export async function runPosixCommand(command, args, { cwd, env, log, runDir, control, groupExitTimeoutMs, helperCloseTimeoutMs, groupProbe }) {
   if (!["darwin", "linux"].includes(process.platform)) throw refused("POSIX process groups are unavailable on this platform");
   control.check();
   const receipt = join(runDir, `group-${randomUUID()}.json`);
   const helper = fileURLToPath(new URL("./launcher-process-group.mjs", import.meta.url));
   const fd = namedIfSlow("command log creation", () => openSync(log, "wx", 0o600));
-  let unregister = () => {}, child, admitted = false, stopped = false, deadline, closing = () => {};
+  let unregister = () => {}, child, admitted = false, stopped = false, helperExited = false, deadline, closing = () => {};
   // From the spawn to the helper's ready message: a cold start past ten
   // seconds is named. Settled on readiness, error or exit.
   const starting = warnWhileRunning("POSIX helper startup");
@@ -267,6 +297,7 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
       unregister = control.register(() => {
         if (stopped) return;
         stopped = true;
+        if (helperExited) return;
         send({ kind: "stop" });
         // The shared minute for the helper's own cleanup, plus its one-second
         // TERM-to-KILL step.
@@ -291,6 +322,7 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
       // Reap the helper independently of IPC EOF: escaped descendants must
       // not keep a completed command waiting for inherited descriptors.
       child.once("exit", (code, signal) => {
+        helperExited = true;
         starting();
         clearTimeout(deadline);
         closing();
@@ -299,14 +331,16 @@ export async function runPosixCommand(command, args, { cwd, env, log, runDir, co
         done({ code, signal });
       });
     });
+    // Validate the already-final helper receipt before any group wait: a
+    // missing or invalid receipt already makes cleanup unconfirmed.
+    const proof = read(receipt);
+    validatePosixCleanupReceipt(proof, child.pid, outcome);
     // Closure/reaping precedes every group probe. Signal zero only observes;
     // EPERM must eventually become ESRCH, never merely be treated as success.
-    await waitForPosixGroupExit(child.pid, groupExitTimeoutMs === undefined ? undefined : { timeoutMs: groupExitTimeoutMs });
-    const proof = read(receipt);
-    if (proof.protocol !== posixStopProtocol || proof.pid !== child.pid || proof.cleanupStarted !== true
-      || (proof.terminationError && proof.terminationError !== "EPERM")
-      || (!proof.terminationError && outcome.signal !== "SIGKILL")
-      || !(Number.isInteger(proof.code) || proof.code === null)) throw new Error("POSIX helper outcome or cleanup receipt is unconfirmed");
+    await waitForPosixGroupExit(child.pid, {
+      ...(groupExitTimeoutMs === undefined ? {} : { timeoutMs: groupExitTimeoutMs }),
+      ...(groupProbe === undefined ? {} : { probe: groupProbe }),
+    });
     const unsolicited = proof.stopped === true && !stopped;
     return { code: unsolicited ? 1 : proof.code, signal: proof.signal,
       ...(unsolicited ? { error: "POSIX helper stopped without a controller request" }

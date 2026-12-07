@@ -182,7 +182,7 @@ function copyLauncher(root, transform = (source) => source, { disableCleanupBudg
   if (disableCleanupBudget) {
     const jobSourcePath = join(scripts, "launcher-process-job.cs");
     const jobSource = readFileSync(jobSourcePath, "utf8");
-    const updated = jobSource.replace(/\bconst int CleanupBudgetMs = [^;]+;/u, "const int CleanupBudgetMs = Int32.MaxValue;");
+    const updated = jobSource.replace(/\bconst int CleanupBudgetMs = [^;]+;/u, "const int CleanupBudgetMs = -1;");
     assert.notEqual(updated, jobSource, "expected CleanupBudgetMs constant in launcher-process-job.cs");
     writeFileSync(jobSourcePath, updated);
   }

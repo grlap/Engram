@@ -18,6 +18,7 @@ export function initLauncherTestSupport(entryUrl = new URL("../test-launcher.tes
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CEILING_DIRECTORIES: fixtureRoot,
+    ENGRAM_TEST_DISABLE_SOURCE_DEADLINE: "1",
   });
   // Candidate conformance must use the binary built from this checkout, even
   // when the outer launcher used an installed owner to admit its own input.

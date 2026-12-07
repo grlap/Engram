@@ -33,8 +33,12 @@ pub(crate) use query::StderrPolicy as QueryStderrPolicy;
 pub(crate) use query::run as query;
 #[cfg(test)]
 pub(crate) use query::run_command as run_query_command;
+#[cfg(any(test, debug_assertions))]
+pub(crate) use query::run_command_unbounded as run_query_command_unbounded;
 pub(crate) use query::run_command_until as run_query_command_until;
 pub(crate) use query::run_observed as query_observed;
+#[cfg(any(test, debug_assertions))]
+pub(crate) use query::stream_command_unbounded as stream_query_command_unbounded;
 pub(crate) use query::stream_command_until as stream_query_command_until;
 #[cfg(all(test, windows))]
 pub(crate) use query::test_clock::PendingQuery;

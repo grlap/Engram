@@ -787,12 +787,19 @@ line after ten seconds, reports `stop-request-unreadable`. A requester whose pos
 cleanup remains refused receives a `warning:` line, while the published stop
 intent remains available to the worker.
 The reason is `process-cleanup-unconfirmed` in the result, summary and
-notification. Cleanup observation has a one-minute confirmation allowance,
-with one `warning:` line after ten seconds (in the stage log on Windows);
-Windows expiry reports the residual count, while POSIX expiry reports that
-group disappearance is unconfirmed, rather than waiting forever. A POSIX
-helper that does not close within a minute and a second of a stop, warned
-after ten seconds, is also unconfirmed.
+notification. On Windows, after a normal stage exit whose `TerminateJobObject`
+succeeded, cleanup observation warns once after ten seconds in the stage log
+and waits for the OS to finish job rundown rather than failing an otherwise
+completed run on a real one-minute cutoff (a failed `QueryInformationJobObject`
+call still reports `process-cleanup-unconfirmed` immediately); an operator stop
+(including one arriving during cleanup) or a launch/assignment failure keeps
+the one-minute confirmation allowance and reports the residual count on expiry.
+On POSIX, helper receipt validation runs before any group wait so a missing or
+invalid receipt reports `process-cleanup-unconfirmed` immediately, and group
+disappearance observation keeps its one-minute confirmation allowance with one
+`warning:` line after ten seconds, rather than waiting forever. A POSIX helper
+that does not close within a minute and a second of a stop, warned after ten
+seconds, is also unconfirmed.
 Missing helper outcome or cleanup-initiation proof remains uncertainty even
 if the group is absent. This does not
 promise that an OS call itself can be interrupted. A helper startup failure

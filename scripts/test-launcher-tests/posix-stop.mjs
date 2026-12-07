@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { posixStopProtocol, requestStop, runPosixCommand, stopController, waitForPosixGroupExit } from "../launcher-stop.mjs";
+import { posixStopProtocol, requestStop, runPosixCommand, stopController, validatePosixCleanupReceipt, waitForPosixGroupExit } from "../launcher-stop.mjs";
 import { createRun, executeRun, notifyRun } from "../test-launcher.mjs";
 import { asOneOperation, warningSink } from "../operation-warning.mjs";
 
@@ -47,6 +47,39 @@ test("POSIX group confirmation waits the shared minute and names itself once aft
   }), /disappearance is unconfirmed/u);
   assert.ok(clock >= 60_000, `${clock}`);
   assert.equal(warnings.length, 1);
+});
+
+test("POSIX cleanup receipt validator accepts legitimate proofs and rejects malformed shapes", () => {
+  const base = { protocol: posixStopProtocol, pid: 42, cleanupStarted: true, stopped: false, code: 0, signal: null };
+  assert.deepEqual(validatePosixCleanupReceipt(base, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: false });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, code: 255 }, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: false });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, code: null, signal: "SIGTERM" }, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: false });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, stopped: true, code: null, signal: null }, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: false });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, code: null, signal: null, error: "spawn ENOENT" }, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: true });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, code: -2, signal: null, error: "spawn ENOENT" }, 42, { code: null, signal: "SIGKILL" }),
+    { hasTerminationError: false, hasError: true });
+  assert.deepEqual(validatePosixCleanupReceipt({ ...base, terminationError: "EPERM" }, 42, { code: 1, signal: null }),
+    { hasTerminationError: true, hasError: false });
+  for (const [bad, outcome] of [
+    [null, { code: null, signal: "SIGKILL" }],
+    [{ ...base, stopped: "yes" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: -1, signal: null }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: 256, signal: null }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: 0, signal: "SIGTERM" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: null, signal: "SIGBOGUS" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: null, signal: "not-a-signal" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, code: null, signal: null }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, terminationError: false }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, terminationError: "EPERM" }, { code: null, signal: "SIGKILL" }],
+    [{ ...base, error: "" }, { code: null, signal: "SIGKILL" }],
+  ]) {
+    assert.throws(() => validatePosixCleanupReceipt(bad, 42, outcome), /receipt is unconfirmed/u);
+  }
 });
 
 test("POSIX group confirmation inside a named operation, such as a preflight, is named once, by that operation", async (t) => {
@@ -263,9 +296,13 @@ if (["darwin", "linux"].includes(process.platform)) test("POSIX absent helper re
     const module = await import(pathToFileURL(join(root, "scripts", "launcher-stop.mjs")).href);
     const runDir = await createRun({ root, detached: true, stages: [stage("unused")] }, env);
     const control = stopController(runDir, json(join(runDir, "request.json")));
+    let probes = 0;
     try {
       await assert.rejects(module.runPosixCommand(process.execPath, ["-e", ""], { cwd: root, env,
-        log: join(runDir, "missing.log"), runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY }), (error) => error.cleanupUnconfirmed === true);
+        log: join(runDir, "missing.log"), runDir, control, groupExitTimeoutMs: Number.POSITIVE_INFINITY,
+        groupProbe() { probes += 1; throw Object.assign(new Error("probe must not run before receipt validation"), { code: "ESRCH" }); } }),
+      (error) => error.cleanupUnconfirmed === true);
+      assert.equal(probes, 0, "missing helper receipt must reject before probing the process group");
     } finally { control.close(); }
   });
 });

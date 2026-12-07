@@ -26,6 +26,37 @@ struct Capture {
     source_id: crate::source::SourceId,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CaptureDeadline {
+    Until(Instant),
+    #[cfg(any(test, debug_assertions))]
+    Unbounded,
+}
+
+impl CaptureDeadline {
+    fn as_instant(self) -> Option<Instant> {
+        match self {
+            Self::Until(instant) => Some(instant),
+            #[cfg(any(test, debug_assertions))]
+            Self::Unbounded => None,
+        }
+    }
+
+    fn expired(self) -> bool {
+        match self {
+            Self::Until(instant) => crate::operation_time::now() >= instant,
+            #[cfg(any(test, debug_assertions))]
+            Self::Unbounded => false,
+        }
+    }
+}
+
+#[cfg(all(not(test), debug_assertions))]
+fn test_source_deadline_disabled() -> bool {
+    std::env::var_os("ENGRAM_TEST_DISABLE_SOURCE_DEADLINE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
 // The source API owns the warning through observation and final result processing.
 pub(crate) fn observe(root: &Path, budget: Duration) -> crate::source::Observation {
     use crate::source::{Observation, RefusalCode};
@@ -39,20 +70,28 @@ pub(crate) fn observe(root: &Path, budget: Duration) -> crate::source::Observati
             ),
         );
     }
+    #[cfg(all(not(test), debug_assertions))]
+    if test_source_deadline_disabled() {
+        return observe_with_deadline(root, CaptureDeadline::Unbounded);
+    }
     observe_until(root, crate::operation_time::now() + budget)
 }
 
 /// Observe `root` bounded by the caller's exact absolute `deadline` without
 /// re-anchoring a remaining duration against a later clock read.
 pub(crate) fn observe_until(root: &Path, deadline: Instant) -> crate::source::Observation {
+    observe_with_deadline(root, CaptureDeadline::Until(deadline))
+}
+
+fn observe_with_deadline(root: &Path, deadline: CaptureDeadline) -> crate::source::Observation {
     use crate::source::{Observation, RefusalCode, Status};
-    if crate::operation_time::now() >= deadline {
+    if deadline.expired() {
         let mut observed = Observation::unavailable(
             None,
             RefusalCode::Deadline,
             "source observation exceeded its deadline".into(),
         );
-        observed.deadline = Some(deadline);
+        observed.deadline = deadline.as_instant();
         return observed;
     }
     let mut known_root = None;
@@ -70,13 +109,13 @@ pub(crate) fn observe_until(root: &Path, deadline: Instant) -> crate::source::Ob
             entries: value.entries,
             refusal: None,
             source_id: Some(value.source_id),
-            deadline: Some(deadline),
+            deadline: deadline.as_instant(),
         },
         Err(error) => {
             Observation::unavailable(known_root, refusal_code(&error), format!("{error:#}"))
         }
     };
-    observed.deadline = Some(deadline);
+    observed.deadline = deadline.as_instant();
     observed
 }
 
@@ -94,14 +133,18 @@ fn refusal_code(error: &anyhow::Error) -> crate::source::RefusalCode {
 
 // The shared process helper may return after its allowance (for example while
 // draining a closed child's pipe). An overdue result is never usable here.
-fn before_deadline<T>(deadline: Instant, result: Result<T>) -> Result<T> {
-    if crate::operation_time::now() >= deadline {
+fn before_deadline<T>(deadline: CaptureDeadline, result: Result<T>) -> Result<T> {
+    if deadline.expired() {
         return Err(crate::task_sync::git::QueryFailure::Deadline.into());
     }
     result
 }
 
-fn capture(root: &Path, deadline: Instant, known_root: &mut Option<String>) -> Result<Capture> {
+fn capture(
+    root: &Path,
+    deadline: CaptureDeadline,
+    known_root: &mut Option<String>,
+) -> Result<Capture> {
     use crate::source::SourceId;
     #[cfg(test)]
     READS.set(READS.get() + 1);
@@ -203,7 +246,7 @@ fn path_output(bytes: Vec<u8>) -> Result<PathBuf> {
 
 struct Query<'a> {
     git: &'a Path,
-    deadline: Instant,
+    deadline: CaptureDeadline,
 }
 
 impl<'a> Query<'a> {
@@ -220,7 +263,7 @@ impl<'a> Query<'a> {
 struct Repository<'a, 'r> {
     git: &'a Path,
     root: &'r Path,
-    deadline: Instant,
+    deadline: CaptureDeadline,
     filter_overrides: &'r [String],
 }
 
@@ -282,13 +325,22 @@ impl Repository<'_, '_> {
         read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         ensure_before_deadline(self.deadline)?;
-        let result = crate::task_sync::git::stream_query_command_until(
-            self.command(args),
-            args[0],
-            self.deadline,
-            crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
-            read,
-        );
+        let result = match self.deadline {
+            CaptureDeadline::Until(deadline) => crate::task_sync::git::stream_query_command_until(
+                self.command(args),
+                args[0],
+                deadline,
+                crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
+                read,
+            ),
+            #[cfg(any(test, debug_assertions))]
+            CaptureDeadline::Unbounded => crate::task_sync::git::stream_query_command_unbounded(
+                self.command(args),
+                args[0],
+                crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
+                read,
+            ),
+        };
         before_deadline(self.deadline, result)
     }
 
@@ -383,23 +435,33 @@ fn run_query(
     command: Command,
     name: &str,
     missing: bool,
-    deadline: Instant,
+    deadline: CaptureDeadline,
     input: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     ensure_before_deadline(deadline)?;
-    let result = crate::task_sync::git::run_query_command_until(
-        command,
-        name,
-        missing,
-        input,
-        deadline,
-        crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
-    );
+    let result = match deadline {
+        CaptureDeadline::Until(deadline) => crate::task_sync::git::run_query_command_until(
+            command,
+            name,
+            missing,
+            input,
+            deadline,
+            crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
+        ),
+        #[cfg(any(test, debug_assertions))]
+        CaptureDeadline::Unbounded => crate::task_sync::git::run_query_command_unbounded(
+            command,
+            name,
+            missing,
+            input,
+            crate::task_sync::git::QueryStderrPolicy::RequireEmpty,
+        ),
+    };
     before_deadline(deadline, result)
 }
 
-fn ensure_before_deadline(deadline: Instant) -> Result<()> {
-    if crate::operation_time::now() >= deadline {
+fn ensure_before_deadline(deadline: CaptureDeadline) -> Result<()> {
+    if deadline.expired() {
         return Err(crate::task_sync::git::QueryFailure::Deadline.into());
     }
     Ok(())
@@ -428,13 +490,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(FIXTURE, mode);
-            run_query(
-                command,
-                "status",
-                false,
-                Instant::now() + Duration::from_secs(10),
-                None,
-            )
+            run_query(command, "status", false, CaptureDeadline::Unbounded, None)
         };
         let bytes = run("complete").unwrap();
         assert!(String::from_utf8(bytes).unwrap().contains("fixture output"));
@@ -449,7 +505,7 @@ mod tests {
             .checked_sub(Duration::from_millis(1))
             .unwrap();
         for result in [Ok(Vec::<u8>::new()), Ok(b"?? changed\0".to_vec())] {
-            let error = before_deadline(deadline, result).unwrap_err();
+            let error = before_deadline(CaptureDeadline::Until(deadline), result).unwrap_err();
             assert_eq!(refusal_code(&error), RefusalCode::Deadline);
         }
         let error = anyhow::Error::from(QueryFailure::OutputLimit)

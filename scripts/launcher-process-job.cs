@@ -100,9 +100,12 @@ public static class LauncherProcessJob
         }
         text.Append('\\', slashes * 2); text.Append('"'); return text.ToString();
     }
-    // This bounds confirmation after cancellation or root exit, not stage
-    // execution: the shared minute, named once in the stage log after ten
-    // seconds. An OS wait that cannot settle is explicitly unconfirmed.
+    // Normal completion waits without a real-clock expiry after
+    // TerminateJobObject while still naming itself once after ten seconds;
+    // operator stop and error paths keep the one-minute fallback so a stalled
+    // cancellation does not hang forever. Tests inject a short positive budget
+    // with simulated elapsed readings to exercise unconfirmed cleanup.
+    const int NormalCleanupBudgetMs = -1;
     const int CleanupBudgetMs = 60000;
     const int WarnAfterMs = 10000;
     static void Warn(string operation, long elapsedMs) {
@@ -151,9 +154,10 @@ public static class LauncherProcessJob
             if (writer != null) writer.Join(Math.Max(0, allowanceMs));
         } catch { /* observation never fails the work */ }
     }
-    static bool ConfirmCleanup(IntPtr job, Stopwatch clock, out uint active) {
+    static bool ConfirmCleanup(IntPtr job, Stopwatch clock, int budgetMs, Task<string> cancellation, ref bool stopped, out uint active) {
         active = UInt32.MaxValue;
         bool warned = false;
+        long stopStartedAt = -1;
         do {
             Accounting accounting;
             bool queried = QueryInformationJobObject(job, 1, out accounting,
@@ -166,14 +170,23 @@ public static class LauncherProcessJob
             if (!queried) return false;
             active = accounting.ActiveProcesses;
             if (active == 0) return true;
-            if (elapsed >= CleanupBudgetMs) return false;
+            if (cancellation != null && !stopped && cancellation.IsCompleted) {
+                stopped = true;
+                stopStartedAt = elapsed;
+            }
+            int effectiveBudget = stopped ? CleanupBudgetMs : budgetMs;
+            long budgetElapsed = stopStartedAt >= 0 ? elapsed - stopStartedAt : elapsed;
+            if (effectiveBudget >= 0 && budgetElapsed >= effectiveBudget) return false;
             Thread.Sleep(10);
         } while (true);
     }
-    static bool WaitWithWarning(IntPtr handle) {
+    static bool WaitWithWarning(IntPtr handle, int budgetMs) {
         if (WaitForSingleObject(handle, (uint)WarnAfterMs) == 0) return true;
         Warn("suspended process cleanup confirmation", WarnAfterMs);
-        return WaitForSingleObject(handle, (uint)(CleanupBudgetMs - WarnAfterMs)) == 0;
+        uint remaining = budgetMs < 0
+            ? 0xFFFFFFFFu
+            : (uint)Math.Max(0, budgetMs - WarnAfterMs);
+        return WaitForSingleObject(handle, remaining) == 0;
     }
     // Set when the parent already names the operation this helper serves, such
     // as a preflight probe: then this helper names nothing itself.
@@ -230,7 +243,7 @@ public static class LauncherProcessJob
             var clock = Stopwatch.StartNew();
             Check(TerminateJobObject(job, 1));
             uint active;
-            cleanup = ConfirmCleanup(job, clock, out active);
+            cleanup = ConfirmCleanup(job, clock, NormalCleanupBudgetMs, cancellation, ref stopped, out active);
             return new Outcome { ExitCode = stopped ? 1 : unchecked((int)exit), Stopped = stopped,
                 CleanupConfirmed = cleanup, ActiveProcesses = active, Phase = "workload" };
         } catch (Exception failure) {
@@ -239,11 +252,11 @@ public static class LauncherProcessJob
             else if (!assigned) {
                 // Assignment failure leaves only a suspended process. No
                 // workload instruction has run, but cleanup still needs proof.
-                cleanup = TerminateProcess(process.process, 1) && WaitWithWarning(process.process);
+                cleanup = TerminateProcess(process.process, 1) && WaitWithWarning(process.process, CleanupBudgetMs);
                 if (!cleanup) active = 1;
             } else {
                 var clock = Stopwatch.StartNew();
-                cleanup = TerminateJobObject(job, 1) && ConfirmCleanup(job, clock, out active);
+                cleanup = TerminateJobObject(job, 1) && ConfirmCleanup(job, clock, CleanupBudgetMs, null, ref stopped, out active);
                 if (!cleanup && active == 0) active = UInt32.MaxValue;
             }
             return new Outcome { ExitCode = 1, Stopped = stopped, CleanupConfirmed = cleanup,

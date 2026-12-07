@@ -478,6 +478,13 @@ mod tests {
     }
 
     #[test]
+    fn public_budget_raises_shorter_requests_to_sixty_seconds() {
+        assert_eq!(public_budget(1), crate::operation_time::MINIMUM);
+        assert_eq!(public_budget(59_999), crate::operation_time::MINIMUM);
+        assert_eq!(public_budget(60_000), crate::operation_time::MINIMUM);
+    }
+
+    #[test]
     fn source_change_nullable_fields_are_required_and_types_are_closed() {
         let tombstone = serde_json::json!({
             "path": "deleted", "status": " D", "origin": null, "blob": null, "mode": null
