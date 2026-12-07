@@ -1,0 +1,28 @@
+{
+  "id": "01a25147-db54-7aa0-a8b4-dbf387f102cc",
+  "external_ref": null,
+  "title": "Resolve Windows Clippy advisories in task-sync exchange",
+  "outcome": "Clear the four Windows task-sync Clippy warnings without changing Git exchange outcomes, process custody, or assertion diagnostics.",
+  "acceptance": [
+    "Windows Clippy reports none of the four diagnostic locations recorded from the R62 gate.",
+    "Focused Windows exchange tests preserve process custody and readiness outcomes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "clippy",
+    "task-sync"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

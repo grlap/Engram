@@ -1,0 +1,27 @@
+{
+  "id": "01a2509c-b034-7ad2-8292-f7e96e99cf18",
+  "external_ref": null,
+  "title": "Tighten MCP close-abort held-RPC/pending diagnostics and POSIX inconclusive-scan reset coverage",
+  "outcome": "MCP close-abort diagnostics and held-RPC cleanup plus POSIX inconclusive-scan reset/absent coverage are tightened.",
+  "acceptance": [
+    "Aborting an in-progress McpClient.close() rejects outstanding held RPC promises while preserving held replies on normal close, and McpCloseObservation captures the pending RPC count at abort start before destroying streams.",
+    "Simulated-clock POSIX witness tests verify that a live scan resets the consecutive inconclusive scan counter across subthreshold unknown bursts past 60s and that four consecutive absent scans bound the wait."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
