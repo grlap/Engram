@@ -21,7 +21,7 @@
   ],
   "assigned_to": "greg/codex",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e4fe-e90c-7ca0-bd2a-02da03035c7c",
   "child_requirement": "required",
   "prerequisites": [
@@ -30,5 +30,12 @@
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Introduced operation-local sealed ReadSelection (CommandRead / AdmittedRead) so each task-sync command admits its data-worktree selection once and reuses it across read-only phases while standalone readers and pre-effect write/commit/import/export/recovery owners retain full revalidation guards, with real GIT_TRACE2_EVENT per-command Git-start regression tests. Landed on origin/master as 1d877b95e1b3ca9d0eb7f3676a5d38b5a5c5da1f and installed on Central.",
+    "completed_at": "2026-12-06T22:36:53.976657800Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
