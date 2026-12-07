@@ -10,19 +10,18 @@ use std::{
 #[test]
 fn canonical_repository_queries_keep_their_discovery_boundary() {
     use crate::task_sync::git;
-    use std::{fs, time::Duration};
+    use std::fs;
 
     let home = crate::test_support::temp_home().unwrap();
     let repository = home.path().join("repository");
     let child = repository.join("child");
     fs::create_dir_all(&child).unwrap();
     let run = |command, name| {
-        git::run_query_command(
+        git::run_query_command_unbounded(
             command,
             name,
             false,
             None,
-            Duration::from_secs(60),
             git::QueryStderrPolicy::ErrorOnly,
         )
     };

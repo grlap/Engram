@@ -83,9 +83,7 @@ fn repository() -> crate::test_support::TempHome {
     directory
 }
 fn source(root: &std::path::Path) -> crate::source::SourceId {
-    crate::source::inspect(root, crate::source::MAX_BUDGET)
-        .source_id
-        .unwrap()
+    crate::source::inspect_for_test(root).source_id.unwrap()
 }
 
 impl Fixture {

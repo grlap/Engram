@@ -2008,12 +2008,11 @@ fn reftable_data_worktree_admits_and_revalidates_unborn_and_populated() {
     let mut init = git::command(&code, &["init", "--ref-format=reftable", "-b", "main"]);
     init.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", code.join("absent-global-config"));
-    if let Err(error) = git::run_query_command(
+    if let Err(error) = git::run_query_command_unbounded(
         init,
         "init",
         false,
         None,
-        Duration::from_secs(30),
         git::QueryStderrPolicy::ErrorOnly,
     ) {
         let chain = format!("{error:#}").to_ascii_lowercase();

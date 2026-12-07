@@ -351,12 +351,11 @@ fn literal_tree(root: &Path, entries: &[(String, String, String)]) -> String {
         );
     }
     let args = ["hash-object", "-t", "tree", "--literally", "-w", "--stdin"];
-    let written = git::run_query_command(
+    let written = git::run_query_command_unbounded(
         git::command(root, &args),
         args[0],
         false,
         Some(bytes.as_slice()),
-        Duration::from_secs(30),
         git::QueryStderrPolicy::ErrorOnly,
     )
     .unwrap();

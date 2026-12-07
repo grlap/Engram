@@ -753,10 +753,9 @@ fn remote_verification_focused_committed_pass_is_cited_by_evaluation_and_complet
         for fresh in [false, true] {
             let mut f = prepared(bound, fresh);
             let _source = real_git_root(&mut f, committed(RemoteVerificationPurpose::Verification));
-            let source = crate::source::inspect(
-                std::path::Path::new(&f.request.association.root.workspace_id),
-                crate::source::MAX_BUDGET,
-            )
+            let source = crate::source::inspect_for_test(std::path::Path::new(
+                &f.request.association.root.workspace_id,
+            ))
             .source_id
             .unwrap();
             f.request.completion.input = RemoteRunInput::SourceId(Box::new(

@@ -485,7 +485,7 @@ pub(super) fn shared_host(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let source_id = crate::source::inspect(source_root, crate::source::MAX_BUDGET)
+    let source_id = crate::source::inspect_for_test(source_root)
         .source_id
         .expect("complete fixture source");
     let mut host = HostSession::bind(store, work, claim, second);

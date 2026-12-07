@@ -1095,11 +1095,7 @@ fn live_git_currency_service_prose_completion_does_not_read_git() {
     attach_root(&mut f);
     f.record().unwrap();
     let root = PathBuf::from(&f.request.registration.root.workspace_id);
-    assert!(
-        crate::source::inspect(&root, crate::source::MAX_BUDGET)
-            .source_id
-            .is_some()
-    );
+    assert!(crate::source::inspect_for_test(&root).source_id.is_some());
     let work = f
         .store
         .get_work_item(f.request.registration.binding.work_id)

@@ -14,12 +14,11 @@ pub(super) fn git(root: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "bootstrap@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"));
-    let bytes = crate::task_sync::git::run_query_command(
+    let bytes = crate::task_sync::git::run_query_command_unbounded(
         command,
         args[0],
         false,
         None,
-        std::time::Duration::from_secs(30),
         crate::task_sync::git::QueryStderrPolicy::ErrorOnly,
     )
     .unwrap();

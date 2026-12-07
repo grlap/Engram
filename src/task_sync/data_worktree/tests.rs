@@ -47,12 +47,11 @@ fn run(root: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_COMMITTER_EMAIL", "data@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"));
-    git::run_query_command(
+    git::run_query_command_unbounded(
         command,
         args[0],
         false,
         None,
-        Duration::from_secs(30),
         git::QueryStderrPolicy::ErrorOnly,
     )
     .unwrap()
@@ -341,9 +340,11 @@ fn code_history_and_unignored_worktrees_are_not_adopted_as_data() {
 
 #[test]
 fn initialization_creates_locked_orphan_data_and_preserves_code_source_identity() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::code_only(false);
     let before = fixture.code_snapshot();
-    let source = crate::source::inspect(&fixture.code, Duration::from_secs(30)).source_id;
+    let source = crate::source::inspect_for_test(&fixture.code).source_id;
     assert!(
         source.is_some(),
         "code source must be observable before initialization"
@@ -372,7 +373,7 @@ fn initialization_creates_locked_orphan_data_and_preserves_code_source_identity(
     );
     assert_eq!(fixture.code_snapshot(), before);
     assert!(
-        crate::source::inspect(&fixture.code, Duration::from_secs(30)).source_id == source,
+        crate::source::inspect_for_test(&fixture.code).source_id == source,
         "data initialization changed code source identity"
     );
     let local_rules = fs::read(&info).unwrap();

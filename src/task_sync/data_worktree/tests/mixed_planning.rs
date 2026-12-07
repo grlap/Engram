@@ -61,12 +61,11 @@ fn exchange_git(root: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_COMMITTER_EMAIL", "data@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"));
-    git::run_query_command(
+    git::run_query_command_unbounded(
         command,
         args[0],
         false,
         None,
-        Duration::from_secs(30),
         git::QueryStderrPolicy::ErrorOnly,
     )
     .unwrap()

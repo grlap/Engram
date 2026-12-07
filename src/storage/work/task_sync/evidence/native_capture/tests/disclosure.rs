@@ -1095,7 +1095,7 @@ fn withheld_project_feed_completion_fails_closed_without_body_and_allows_unrelat
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let peer_source_id = crate::source::inspect(peer_repo.path(), crate::source::MAX_BUDGET)
+    let peer_source_id = crate::source::inspect_for_test(peer_repo.path())
         .source_id
         .unwrap();
     let exec_b_session = SessionId("executor-b".into());
@@ -3302,10 +3302,9 @@ fn optional_sibling_withheld_completion_requires_verified_body_while_required_ch
                 .unwrap();
             assert!(status.success());
         }
-        let shared_source_id =
-            crate::source::inspect(shared_repo.path(), crate::source::MAX_BUDGET)
-                .source_id
-                .unwrap();
+        let shared_source_id = crate::source::inspect_for_test(shared_repo.path())
+            .source_id
+            .unwrap();
         let shared_ws = shared_repo.path().to_string_lossy().into_owned();
 
         let (_req_seal, req_run) = complete_one(

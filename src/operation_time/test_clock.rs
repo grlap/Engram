@@ -87,7 +87,7 @@ impl Drop for Probe {
     }
 }
 
-pub(super) fn now() -> Option<Instant> {
+pub(crate) fn now() -> Option<Instant> {
     CLOCK.with(|clock| {
         clock
             .borrow()

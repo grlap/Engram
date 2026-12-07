@@ -410,6 +410,51 @@ fn run_command_read_stdout<T: Send + 'static>(
     )
 }
 
+#[cfg(test)]
+use crate::committed_input::simulated_now;
+
+#[cfg(test)]
+fn simulated_remaining(deadline: QueryDeadline, sim_start: Option<Instant>) -> Option<Duration> {
+    match deadline {
+        QueryDeadline::Relative(bound) => {
+            if let (Some(sim_start), Some(sim_now)) = (sim_start, simulated_now()) {
+                return Some(if sim_now.saturating_duration_since(sim_start) >= bound {
+                    Duration::ZERO
+                } else {
+                    Duration::MAX
+                });
+            }
+            if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled() {
+                return Some(Duration::MAX);
+            }
+            None
+        }
+        QueryDeadline::Absolute(end) => simulated_now().map(|sim_now| {
+            if sim_now >= end {
+                Duration::ZERO
+            } else {
+                Duration::MAX
+            }
+        }),
+        QueryDeadline::Unbounded => Some(Duration::MAX),
+    }
+}
+
+fn absolute_spawn_deadline(deadline: QueryDeadline) -> Option<Instant> {
+    match deadline {
+        QueryDeadline::Absolute(instant) => {
+            #[cfg(test)]
+            if simulated_now().is_some() {
+                return None;
+            }
+            Some(instant)
+        }
+        QueryDeadline::Relative(_) => None,
+        #[cfg(any(test, debug_assertions))]
+        QueryDeadline::Unbounded => None,
+    }
+}
+
 fn run_command_read_stdout_at<T: Send + 'static>(
     mut command: std::process::Command,
     command_name: &str,
@@ -427,7 +472,11 @@ fn run_command_read_stdout_at<T: Send + 'static>(
             );
         }
         QueryDeadline::Absolute(end) => {
-            if Instant::now() >= end {
+            #[cfg(test)]
+            let now = simulated_now().unwrap_or_else(Instant::now);
+            #[cfg(not(test))]
+            let now = Instant::now();
+            if now >= end {
                 return Err(Failure::Deadline.into());
             }
         }
@@ -439,37 +488,35 @@ fn run_command_read_stdout_at<T: Send + 'static>(
         "Git admission input exceeded byte bound"
     );
     let real_start = Instant::now();
+    #[cfg(test)]
+    let sim_start = simulated_now();
     #[cfg(all(test, windows))]
     let (start, pending_poll) = test_clock::begin(command_name, real_start);
     #[cfg(not(all(test, windows)))]
     let start = real_start;
-    let remaining_real = || match deadline {
-        QueryDeadline::Relative(bound) => {
-            #[cfg(test)]
-            if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled()
-                || crate::storage::operation_deadline::test_clock_active()
-            {
-                return Duration::MAX;
-            }
-            bound.saturating_sub(real_start.elapsed())
+    let remaining_real = || {
+        #[cfg(test)]
+        if let Some(remaining) = simulated_remaining(deadline, sim_start) {
+            return remaining;
         }
-        QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
-        #[cfg(any(test, debug_assertions))]
-        QueryDeadline::Unbounded => Duration::MAX,
+        match deadline {
+            QueryDeadline::Relative(bound) => bound.saturating_sub(real_start.elapsed()),
+            QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
+            #[cfg(any(test, debug_assertions))]
+            QueryDeadline::Unbounded => Duration::MAX,
+        }
     };
-    let remaining_now = || match deadline {
-        QueryDeadline::Relative(bound) => {
-            #[cfg(test)]
-            if crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled()
-                || crate::storage::operation_deadline::test_clock_active()
-            {
-                return Duration::MAX;
-            }
-            bound.saturating_sub(start.elapsed())
+    let remaining_now = || {
+        #[cfg(test)]
+        if let Some(remaining) = simulated_remaining(deadline, sim_start) {
+            return remaining;
         }
-        QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
-        #[cfg(any(test, debug_assertions))]
-        QueryDeadline::Unbounded => Duration::MAX,
+        match deadline {
+            QueryDeadline::Relative(bound) => bound.saturating_sub(start.elapsed()),
+            QueryDeadline::Absolute(end) => end.saturating_duration_since(Instant::now()),
+            #[cfg(any(test, debug_assertions))]
+            QueryDeadline::Unbounded => Duration::MAX,
+        }
     };
     if remaining_real().is_zero() {
         return Err(Failure::Deadline.into());
@@ -493,12 +540,7 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     // shared deadline. Relative-deadline task-sync commands (including
     // mutating Git worktree operations under checkout locks) keep synchronous
     // child settlement before unwinding locks.
-    let absolute_deadline = match deadline {
-        QueryDeadline::Absolute(instant) => Some(instant),
-        QueryDeadline::Relative(_) => None,
-        #[cfg(any(test, debug_assertions))]
-        QueryDeadline::Unbounded => None,
-    };
+    let absolute_deadline = absolute_spawn_deadline(deadline);
     let reaper = if absolute_deadline.is_some() {
         Some(ensure_reaper()?)
     } else {
@@ -1226,16 +1268,7 @@ mod tests {
             command.env(ENV, mode).stderr(Stdio::piped());
             command
         };
-        let run = |mode, policy| {
-            run_command(
-                child(mode),
-                "status",
-                false,
-                None,
-                Duration::from_secs(5),
-                policy,
-            )
-        };
+        let run = |mode, policy| run_command_unbounded(child(mode), "status", false, None, policy);
         assert!(run("stderr", StderrPolicy::ErrorOnly).is_ok());
         let error = run("stderr", StderrPolicy::RequireEmpty).unwrap_err();
         assert!(matches!(
@@ -1254,15 +1287,9 @@ mod tests {
         // relying on a caller that already happened to request a pipe.
         let mut command = child("failure");
         command.stderr(Stdio::null());
-        let error = run_command(
-            command,
-            "worktree",
-            false,
-            None,
-            Duration::from_secs(5),
-            StderrPolicy::ErrorOnly,
-        )
-        .unwrap_err();
+        let error =
+            run_command_unbounded(command, "worktree", false, None, StderrPolicy::ErrorOnly)
+                .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<Failure>(),
             Some(Failure::Nonzero { code: Some(7), .. })

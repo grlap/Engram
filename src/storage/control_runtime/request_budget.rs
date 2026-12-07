@@ -87,10 +87,10 @@ pub(super) fn current() -> Option<ControlRequestBudget> {
     CURRENT.with(Cell::get)
 }
 
-/// When the current control allowance ends, on the real clock; `None`
-/// outside one.
+/// When the current control allowance ends, in the active budget's clock
+/// domain; `None` outside one.
 pub(crate) fn expiry() -> Option<Instant> {
-    current().map(|budget| Instant::now() + budget.remaining())
+    current().map(|budget| (budget.allowance.now)() + budget.remaining())
 }
 
 /// This synchronous scope restores the previous frame on return or unwind.

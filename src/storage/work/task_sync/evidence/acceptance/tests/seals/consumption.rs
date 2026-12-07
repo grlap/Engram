@@ -556,11 +556,7 @@ fn evaluated_completion_keeps_uncited_history_when_the_checkout_is_unavailable()
     let root = data.root.path();
     std::fs::rename(root.join(".git"), root.join("original-git")).unwrap();
     std::fs::write(root.join(".git"), "gitdir: missing-fixture-directory").unwrap();
-    assert!(
-        crate::source::inspect(root, crate::source::MAX_BUDGET)
-            .source_id
-            .is_none()
-    );
+    assert!(crate::source::inspect_for_test(root).source_id.is_none());
     let seal = data
         .target
         .store

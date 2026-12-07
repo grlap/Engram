@@ -530,9 +530,7 @@ fn remote_shared_live_currency_allows_equal_dirty_and_refuses_changed_source() {
                 if dirty {
                     std::fs::write(root.join("tracked"), "before local delta\n").unwrap();
                 }
-                let source = crate::source::inspect(&root, crate::source::MAX_BUDGET)
-                    .source_id
-                    .unwrap();
+                let source = crate::source::inspect_for_test(&root).source_id.unwrap();
                 equal(&mut f, &source);
                 let receipt = f.record().unwrap();
                 assert!(receipt.qualification.credited);

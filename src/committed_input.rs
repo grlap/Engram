@@ -33,6 +33,27 @@ pub(super) enum CaptureDeadline {
     Unbounded,
 }
 
+#[cfg(test)]
+pub(crate) fn simulated_now() -> Option<Instant> {
+    if let Some(now) = crate::operation_time::test_clock::now() {
+        return Some(now);
+    }
+    if crate::storage::operation_deadline::test_clock_active() {
+        return Some(crate::storage::operation_deadline::now());
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn clock_now() -> Instant {
+    simulated_now().unwrap_or_else(Instant::now)
+}
+
+#[cfg(not(test))]
+pub(crate) fn clock_now() -> Instant {
+    crate::operation_time::now()
+}
+
 impl CaptureDeadline {
     fn as_instant(self) -> Option<Instant> {
         match self {
@@ -44,7 +65,7 @@ impl CaptureDeadline {
 
     fn expired(self) -> bool {
         match self {
-            Self::Until(instant) => crate::operation_time::now() >= instant,
+            Self::Until(instant) => clock_now() >= instant,
             #[cfg(any(test, debug_assertions))]
             Self::Unbounded => false,
         }
@@ -55,6 +76,11 @@ impl CaptureDeadline {
 fn test_source_deadline_disabled() -> bool {
     std::env::var_os("ENGRAM_TEST_DISABLE_SOURCE_DEADLINE").as_deref()
         == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn observe_unbounded(root: &Path) -> crate::source::Observation {
+    observe_with_deadline(root, CaptureDeadline::Unbounded)
 }
 
 // The source API owns the warning through observation and final result processing.
@@ -74,7 +100,13 @@ pub(crate) fn observe(root: &Path, budget: Duration) -> crate::source::Observati
     if test_source_deadline_disabled() {
         return observe_with_deadline(root, CaptureDeadline::Unbounded);
     }
-    observe_until(root, crate::operation_time::now() + budget)
+    #[cfg(test)]
+    if simulated_now().is_none()
+        && crate::task_sync::exchange::test_support::wall_clock_deadlines_disabled()
+    {
+        return observe_with_deadline(root, CaptureDeadline::Unbounded);
+    }
+    observe_until(root, clock_now() + budget)
 }
 
 /// Observe `root` bounded by the caller's exact absolute `deadline` without
@@ -528,14 +560,15 @@ mod tests {
         let scratch = crate::test_support::temp_home().unwrap();
         let root = scratch.path();
         git(root, &["init", "-q"]);
+        let _clock = crate::operation_time::test_clock::Probe::install();
         let budget = Duration::from_millis(60_000);
-        let before = Instant::now();
+        let now = clock_now();
         let observation = observe(root, budget);
-        let after = Instant::now();
-        let deadline = observation
-            .deadline
-            .expect("an admitted budget sets the deadline");
-        assert!(deadline >= before + budget && deadline <= after + budget);
+        assert_eq!(
+            observation.deadline,
+            Some(now + budget),
+            "an admitted budget sets the exact deadline on the active clock"
+        );
 
         let observation = observe(root, budget + Duration::from_millis(1));
         assert_eq!(observation.status, Status::Unavailable);
@@ -551,14 +584,30 @@ mod tests {
         let scratch = crate::test_support::temp_home().unwrap();
         let root = scratch.path();
         git(root, &["init", "-q"]);
+        let _clock = crate::operation_time::test_clock::Probe::install();
         let floor = Duration::from_millis(crate::source::MIN_PUBLIC_BUDGET_MS);
-        let before = Instant::now();
+        let now = clock_now();
         let observation = crate::source::inspect(root, crate::source::public_budget(30_000));
-        let after = Instant::now();
-        let deadline = observation
-            .deadline
-            .expect("a raised public budget still sets one deadline");
-        assert!(deadline >= before + floor && deadline <= after + floor);
+        assert_eq!(
+            observation.deadline,
+            Some(now + floor),
+            "a raised public budget still sets one deadline"
+        );
+    }
+
+    #[test]
+    fn unbounded_test_observation_captures_source_without_a_wall_deadline() {
+        let scratch = crate::test_support::temp_home().unwrap();
+        let root = scratch.path();
+        git(root, &["init", "-q"]);
+        commit_file(root, "base\n");
+        let direct = observe_unbounded(root);
+        assert_eq!(direct.status, crate::source::Status::Clean);
+        assert!(direct.deadline.is_none());
+        let via_source = crate::source::inspect_for_test(root);
+        assert_eq!(via_source.status, crate::source::Status::Clean);
+        assert!(via_source.deadline.is_none());
+        assert_eq!(via_source.source_id, direct.source_id);
     }
 
     fn git(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -584,7 +633,7 @@ mod tests {
     }
 
     fn source_id(root: &Path) -> crate::source::SourceId {
-        let observation = observe(root, crate::source::MAX_BUDGET);
+        let observation = observe_unbounded(root);
         observation
             .source_id
             .unwrap_or_else(|| panic!("{:?}", observation.refusal))
@@ -659,7 +708,7 @@ mod tests {
                 }
             }));
         });
-        let observed = observe(root, crate::source::MAX_BUDGET);
+        let observed = observe_unbounded(root);
         crate::task_sync::git::BEFORE_QUERY.with(|hook| *hook.borrow_mut() = None);
 
         assert_ne!(new, old);
@@ -706,7 +755,7 @@ mod tests {
             "fixture must have an unmerged index"
         );
 
-        let observed = observe(root, crate::source::MAX_BUDGET);
+        let observed = observe_unbounded(root);
         assert_eq!(observed.status, crate::source::Status::Unavailable);
         assert!(observed.source_id.is_none());
         assert!(observed.refusal.unwrap().message.contains("unmerged"));
@@ -907,17 +956,9 @@ mod tests {
         commit();
         assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"]), tree);
         assert_ne!(source_id(root).commit, checked.commit);
-        assert!(
-            observe(&root.join("missing"), crate::source::MAX_BUDGET)
-                .refusal
-                .is_some()
-        );
+        assert!(observe_unbounded(&root.join("missing")).refusal.is_some());
         std::fs::create_dir(root.join("child")).unwrap();
-        assert!(
-            observe(&root.join("child"), crate::source::MAX_BUDGET)
-                .refusal
-                .is_some()
-        );
+        assert!(observe_unbounded(&root.join("child")).refusal.is_some());
     }
 
     #[test]
@@ -936,7 +977,7 @@ mod tests {
             root,
             &["config", "filter.fixture.clean", "echo ran > filter-ran"],
         );
-        let observation = observe(root, crate::source::MAX_BUDGET);
+        let observation = observe_unbounded(root);
         assert!(observation.source_id.is_none());
         let refusal = observation.refusal.unwrap();
         assert_eq!(refusal.code, crate::source::RefusalCode::InputUnavailable);

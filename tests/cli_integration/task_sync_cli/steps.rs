@@ -2,7 +2,7 @@ use super::*;
 use engram::{
     ActorContext, CanonicalObject, ObjectId, SessionId,
     task_sync::{
-        data_worktree::{DataWorktree, StagedCommitRequest},
+        data_worktree::StagedCommitRequest,
         ledger::{Binding, RepositoryBasis, RetainedCommit, StoreBasis, TargetBasis},
         progress::ExportCut,
     },
@@ -57,7 +57,17 @@ fn fixture() -> (
             .success()
     );
     let database = project_database_path(&home, &project);
-    let observed = DataWorktree::observe_project(&marker, &project, "engram-data").unwrap();
+    let checkout = fs::canonicalize(folder.parent().unwrap()).unwrap();
+    let git_directory = fs::canonicalize(
+        String::from_utf8(data_worktree::git(
+            &checkout,
+            &["rev-parse", "--absolute-git-dir"],
+        ))
+        .unwrap()
+        .trim(),
+    )
+    .unwrap();
+    let reference = "refs/heads/engram-data".to_owned();
     let actor = ActorContext {
         actor_id: "step-operator".into(),
         actor_kind: "agent".into(),
@@ -83,13 +93,13 @@ fn fixture() -> (
         },
         repository: RepositoryBasis {
             enrollment: uuid::Uuid::new_v4(),
-            main_checkout: observed.checkout.clone(),
-            git_directory: observed.git_directory.clone(),
+            main_checkout: checkout,
+            git_directory,
         },
-        branch: observed.reference.clone(),
+        branch: reference.clone(),
         target: TargetBasis {
             remote: "origin".into(),
-            reference: observed.reference.clone(),
+            reference,
             configuration_fingerprint: CanonicalObject::freeze(&"fixture target")
                 .unwrap()
                 .key()
@@ -112,7 +122,7 @@ fn explicit_steps_activate_replay_advance_only_data_and_read_canonical_history()
     let (owned, marker, folder, home, binding) = fixture();
     let project = binding.project.clone();
     let database = binding.store.database.clone();
-    let observed = DataWorktree::observe_project(&marker, &project, "engram-data").unwrap();
+    let checkout = binding.repository.main_checkout.clone();
     let code_before = source_identity(owned.path());
     let index_before = fs::read(owned.path().join(".git/index")).unwrap();
     let activation = json!({"action":"activate", "project_file":marker, "binding":binding});
@@ -135,8 +145,8 @@ fn explicit_steps_activate_replay_advance_only_data_and_read_canonical_history()
         .unwrap(),
     )
     .unwrap();
-    data_worktree::git(&observed.checkout, &["add", "--", ".engram"]);
-    let tree = String::from_utf8(data_worktree::git(&observed.checkout, &["write-tree"]))
+    data_worktree::git(&checkout, &["add", "--", ".engram"]);
+    let tree = String::from_utf8(data_worktree::git(&checkout, &["write-tree"]))
         .unwrap()
         .trim()
         .to_owned();
@@ -164,11 +174,7 @@ fn explicit_steps_activate_replay_advance_only_data_and_read_canonical_history()
         fs::read(owned.path().join(".git/index")).unwrap(),
         index_before
     );
-    assert!(
-        engram::source::inspect(owned.path(), std::time::Duration::from_secs(30))
-            .source_id
-            .eq(&code_before)
-    );
+    assert_eq!(source_identity(owned.path()), code_before);
     assert!(!owned.path().join(".engram").exists());
 
     // Incoming audit uses the same CLI runtime. Its asynchronous admission
@@ -208,7 +214,7 @@ fn explicit_steps_activate_replay_advance_only_data_and_read_canonical_history()
 
     // Historical reads do not depend on the current data checkout or opt-in.
     fs::remove_file(database.parent().unwrap().join("task-sync-setting.json")).unwrap();
-    fs::rename(&observed.checkout, owned.path().join("retired-data")).unwrap();
+    fs::rename(&checkout, owned.path().join("retired-data")).unwrap();
     let read = json!({"action":"read_binding", "binding":binding_id});
     assert_eq!(
         success(&run(&home, &marker, "step", &read))["record"],

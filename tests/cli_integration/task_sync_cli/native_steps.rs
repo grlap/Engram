@@ -104,9 +104,5 @@ fn native_capture_pages_stage_original_bytes_only_in_data_checkout() {
         fs::read(owned.path().join(".git/index")).unwrap(),
         index_before
     );
-    assert!(
-        engram::source::inspect(owned.path(), std::time::Duration::from_secs(30))
-            .source_id
-            .eq(&source_before)
-    );
+    assert_eq!(source_identity(owned.path()), source_before);
 }

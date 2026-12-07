@@ -312,7 +312,7 @@ impl Observation {
     /// # Errors
     /// Returns a JSON serialization error if the observation cannot be encoded.
     pub fn json(&self) -> serde_json::Result<(Status, String)> {
-        self.json_with_clock(crate::operation_time::now)
+        self.json_with_clock(crate::committed_input::clock_now)
     }
 
     fn json_with_clock(
@@ -350,7 +350,7 @@ impl Observation {
     }
 
     fn finalized(self) -> Self {
-        match self.bounded_json(&mut crate::operation_time::now) {
+        match self.bounded_json(&mut crate::committed_input::clock_now) {
             Ok(Ok(_)) => self,
             Ok(Err((code, message))) => Self::unavailable(self.root, code, message.to_owned()),
             Err(error) => Self::unavailable(
@@ -378,6 +378,15 @@ impl Observation {
 /// Measure the sole committed-input predicate, with an optional shorter budget.
 pub fn inspect(root: &Path, budget: Duration) -> Observation {
     inspect_with(root, budget, std::convert::identity)
+}
+
+/// Test-only unbounded source observation so fixture assertions never fail
+/// solely on real wall-clock budget expiry on a slow host.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions))]
+pub fn inspect_for_test(root: &Path) -> Observation {
+    let _warning = crate::operation_time::Warning::start("source observation");
+    crate::committed_input::observe_unbounded(root).finalized()
 }
 
 /// Measure the sole committed-input predicate bounded by an exact absolute

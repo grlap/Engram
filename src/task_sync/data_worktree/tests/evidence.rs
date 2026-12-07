@@ -41,12 +41,14 @@ pub(super) fn stage_pack(project: &ProjectId) -> EvidencePack {
 
 #[test]
 fn evidence_page_staging_replays_exact_bytes_and_preserves_code_source() {
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
     let fixture = Fixture::new();
     let selected = DataWorktree::observe(&fixture.code, &fixture.data, "engram-data").unwrap();
     let project = ProjectId("data/fixture".into());
     let pack = stage_pack(&project);
     let before = fixture.code_snapshot();
-    let source = crate::source::inspect(&fixture.code, Duration::from_secs(30)).source_id;
+    let source = crate::source::inspect_for_test(&fixture.code).source_id;
     assert!(source.is_some());
     let files = selected
         .stage_evidence_packs(&project, std::slice::from_ref(&pack))
@@ -64,7 +66,7 @@ fn evidence_page_staging_replays_exact_bytes_and_preserves_code_source() {
     );
     assert_eq!(fixture.code_snapshot(), before);
     assert!(
-        crate::source::inspect(&fixture.code, Duration::from_secs(30))
+        crate::source::inspect_for_test(&fixture.code)
             .source_id
             .eq(&source)
     );

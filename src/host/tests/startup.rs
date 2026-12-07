@@ -67,15 +67,6 @@ fn startup_refusal_is_one_bounded_terminal_response_without_dispatch() {
     }
 }
 
-thread_local! {
-    static CLOCK: std::cell::Cell<std::time::Instant> =
-        std::cell::Cell::new(std::time::Instant::now());
-}
-
-fn now() -> std::time::Instant {
-    CLOCK.with(std::cell::Cell::get)
-}
-
 fn open_startup(database: &Path) -> Result<HostControlServer, StoreError> {
     HostControlServer::open(
         database,
@@ -88,8 +79,8 @@ fn open_startup(database: &Path) -> Result<HostControlServer, StoreError> {
 
 // Startup's lock waits and its connection write share one control allowance.
 // With a second of it left, a store another connection is writing is refused
-// as busy after about that second, not after the one-minute ordinary wait, and
-// a store that opens keeps the ordinary wait for its later operations.
+// as busy after that simulated second, not after the one-minute ordinary wait,
+// and a store that opens keeps the ordinary wait for its later operations.
 #[test]
 fn startup_waits_only_what_is_left_of_its_control_allowance() {
     let directory = crate::test_support::temp_home().unwrap();
@@ -98,33 +89,43 @@ fn startup_waits_only_what_is_left_of_its_control_allowance() {
     let writer = rusqlite::Connection::open(&database).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let left = std::time::Duration::from_secs(1);
-    CLOCK.with(|clock| clock.set(std::time::Instant::now()));
-    let _frame = crate::storage::ControlRequestScope::with_clock(now);
     let spent = crate::storage::CONTROL_REQUEST_ALLOWANCE.saturating_sub(left);
-    CLOCK.with(|clock| clock.set(clock.get() + spent));
-    let started = std::time::Instant::now();
-    let Err(refused) = open_startup(&database) else {
-        panic!("a store another connection is writing must refuse startup");
-    };
-    let waited = started.elapsed();
-    assert!(
-        waited < crate::operation_time::MINIMUM / 2,
-        "waited {waited:?}: {refused}"
-    );
-    let mut output = Vec::new();
-    HostControlServer::serve_startup_failure(&refused, Cursor::new(b"{}\n"), &mut output).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output).unwrap()["error"]["code"],
-        "control_startup_busy"
-    );
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let _frame = crate::storage::ControlRequestScope::with_clock(
+            crate::storage::operation_deadline::now,
+        );
+        crate::storage::operation_deadline::advance_test_clock(spent);
+        let started = crate::storage::operation_deadline::now();
+        let Err(refused) = open_startup(&database) else {
+            panic!("a store another connection is writing must refuse startup");
+        };
+        let waited = crate::storage::operation_deadline::now().saturating_duration_since(started);
+        assert!(
+            waited >= left && waited < crate::operation_time::MINIMUM / 2,
+            "waited {waited:?}: {refused}"
+        );
+        let mut output = Vec::new();
+        HostControlServer::serve_startup_failure(&refused, Cursor::new(b"{}\n"), &mut output)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap()["error"]["code"],
+            "control_startup_busy"
+        );
+    });
     writer.execute_batch("ROLLBACK").unwrap();
-    let Ok(server) = open_startup(&database) else {
-        panic!("an idle store opens inside the same allowance");
-    };
-    assert_eq!(
-        server.store.test_busy_timeout(),
-        crate::operation_time::MINIMUM
-    );
+    crate::storage::operation_deadline::with_test_clock(|_| {
+        let _frame = crate::storage::ControlRequestScope::with_clock(
+            crate::storage::operation_deadline::now,
+        );
+        crate::storage::operation_deadline::advance_test_clock(spent);
+        let Ok(server) = open_startup(&database) else {
+            panic!("an idle store opens inside the same allowance");
+        };
+        assert_eq!(
+            server.store.test_busy_timeout(),
+            crate::operation_time::MINIMUM
+        );
+    });
 }
 
 /// Delivers a frame's first byte at once and the rest ten seconds later.

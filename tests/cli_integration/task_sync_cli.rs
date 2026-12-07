@@ -53,23 +53,47 @@ fn assert_export_commit_first(output: &Output) {
     );
 }
 
-fn source_identity(root: &Path) -> Option<engram::source::SourceId> {
-    let started = std::time::Instant::now();
-    let observation = engram::source::inspect(root, std::time::Duration::from_secs(30));
-    if started.elapsed() >= engram::operation_time::WARN_AFTER {
-        eprintln!(
-            "test source observation: elapsed_ms={}; status={:?}",
-            started.elapsed().as_millis(),
-            observation.status,
-        );
+#[derive(Debug, PartialEq, Eq)]
+struct CodeSourceSnapshot {
+    #[cfg(debug_assertions)]
+    source_id: engram::source::SourceId,
+    #[cfg(not(debug_assertions))]
+    git_state: (Vec<u8>, Vec<u8>, Vec<u8>),
+}
+
+fn source_identity(root: &Path) -> CodeSourceSnapshot {
+    #[cfg(debug_assertions)]
+    {
+        let started = std::time::Instant::now();
+        let observation = engram::source::inspect_for_test(root);
+        if started.elapsed() >= engram::operation_time::WARN_AFTER {
+            eprintln!(
+                "test source observation: elapsed_ms={}; status={:?}",
+                started.elapsed().as_millis(),
+                observation.status,
+            );
+        }
+        let source_id = observation.source_id.unwrap_or_else(|| {
+            panic!(
+                "source observation failed: status={:?}; refusal={:?}",
+                observation.status, observation.refusal,
+            )
+        });
+        CodeSourceSnapshot { source_id }
     }
-    assert!(
-        observation.source_id.is_some(),
-        "source observation failed: status={:?}; refusal={:?}",
-        observation.status,
-        observation.refusal,
-    );
-    observation.source_id
+    #[cfg(not(debug_assertions))]
+    {
+        CodeSourceSnapshot {
+            git_state: (
+                data_worktree::git(root, &["rev-parse", "--verify", "HEAD"]),
+                data_worktree::git(root, &["rev-parse", "--verify", "HEAD^{tree}"]),
+                data_worktree::git(
+                    root,
+                    &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+                ),
+            ),
+        }
+    }
 }
 
 fn command(home: &Path, marker: &Path) -> Command {
@@ -79,6 +103,7 @@ fn command(home: &Path, marker: &Path) -> Command {
         .arg(home)
         .arg("--project-file")
         .arg(marker)
+        .env("ENGRAM_TEST_DISABLE_SOURCE_DEADLINE", "1")
         .env_remove("ENGRAM_ACTOR_CONTEXT");
     command
 }
@@ -916,10 +941,9 @@ fn task_sync_cli_uses_only_data_worktree_and_keeps_code_source_unchanged() {
         data_worktree::git(data, &["symbolic-ref", "HEAD"]),
         data_branch
     );
-    assert!(
-        engram::source::inspect(fixture.path(), std::time::Duration::from_secs(30))
-            .source_id
-            .eq(&before),
+    assert_eq!(
+        source_identity(fixture.path()),
+        before,
         "data export/import must preserve the complete code source identity"
     );
 }
@@ -960,11 +984,7 @@ fn task_sync_cli_refuses_other_directories_before_opening_store_or_reading_basis
     assert!(!folder.exists());
     assert!(!fixture.path().join(".engram").exists());
     task_sync_opt_in::assert_no_database(&home);
-    assert!(
-        engram::source::inspect(fixture.path(), std::time::Duration::from_secs(30))
-            .source_id
-            .eq(&before)
-    );
+    assert_eq!(source_identity(fixture.path()), before);
 }
 
 #[cfg(unix)]

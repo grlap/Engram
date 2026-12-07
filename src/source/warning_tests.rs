@@ -197,3 +197,31 @@ async fn task_sync_command_warning_covers_short_queries_and_result_processing() 
     assert_eq!(clock.events().len(), 1);
     assert!(!clock.active("task-sync command"));
 }
+
+#[test]
+fn relative_git_query_expires_when_simulated_clock_passes_bound() {
+    let scratch = fixture();
+    let clock = Rc::new(Probe::install());
+    let _no_wall_clock_deadlines =
+        crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+    let (_queries, seen) = Queries::advance(Rc::clone(&clock), 61, 2);
+    let error = crate::task_sync::git::query(
+        scratch.path(),
+        &["rev-parse", "--verify", "HEAD"],
+        false,
+        None,
+        MAX_BUDGET,
+    )
+    .unwrap_err();
+    assert!(seen.get() >= 1);
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::task_sync::git::QueryFailure>(),
+            Some(crate::task_sync::git::QueryFailure::Deadline)
+        ),
+        "{error:#}"
+    );
+    let observation = inspect(scratch.path(), MAX_BUDGET);
+    assert_eq!(observation.status, Status::Unavailable);
+    assert_eq!(observation.refusal.unwrap().code, RefusalCode::Deadline);
+}

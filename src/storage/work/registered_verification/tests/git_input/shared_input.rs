@@ -7,7 +7,7 @@ use std::path::Path;
 mod kept_root;
 
 fn observed(root: &Path) -> SourceId {
-    let observation = crate::source::inspect(root, crate::source::MAX_BUDGET);
+    let observation = crate::source::inspect_for_test(root);
     observation.source_id.expect("fixture source identity")
 }
 
