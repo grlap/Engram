@@ -1,0 +1,27 @@
+{
+  "id": "01a24a86-729c-7a60-9106-3a64589389fd",
+  "external_ref": null,
+  "title": "Exclude equals-form -Z=help from focused Cargo Clippy detection",
+  "outcome": "Exclude Cargo equals-form -Z=help from focused Clippy advisory detection in scripts/test-launcher.mjs.",
+  "acceptance": [
+    "inspectShortCluster strips a single leading '=' from attached short-option values so Cargo's nightly '-Z=help' and '-vZ=help' invocations are excluded from focused Clippy advisory detection and reservation.",
+    "Focused launcher tests cover equals-form '-Z=help' and '-vZ=help' spellings and pass."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 4,
+  "labels": [
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "superseded",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": "01a24a85-e219-7931-b990-f44dbbf0dd20",
+  "disposal_reason": "Duplicate of w-f44dbbf0dd20 already filed by Engram::Merger-Central for the same Codex R3 Low finding (-Z=help).",
+  "completion": null
+}

@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Updated .claude/reviewers/testing.md at dbe2938771c69da69b2603c906ee4db4dcf3a7c2 to require naming a coverage gap and checking existing tests before requesting new cases, preferring the smallest check, with 0-finding dual review, doc-links PASS, and independent acceptance evaluation 2/2 PASS.",
+    "completed_at": "2026-12-05T04:08:44.771717200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

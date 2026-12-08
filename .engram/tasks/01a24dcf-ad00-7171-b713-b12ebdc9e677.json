@@ -1,0 +1,28 @@
+{
+  "id": "01a24dcf-ad00-7171-b713-b12ebdc9e677",
+  "external_ref": null,
+  "title": "Remove clippy::unnecessary_literal_unwrap warning in doctor landings wait",
+  "outcome": "src/bin_support/doctor/landings.rs builds cleanly under Clippy on all targets without unnecessary_literal_unwrap.",
+  "acceptance": [
+    "Resolve the clippy::unnecessary_literal_unwrap warning at src/bin_support/doctor/landings.rs:281:31 (unwrap_or_else() on None) without changing production timeout behavior.",
+    "cargo clippy --all-targets and doctor::landings unit tests pass with zero clippy::unnecessary_literal_unwrap warnings."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "clippy",
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

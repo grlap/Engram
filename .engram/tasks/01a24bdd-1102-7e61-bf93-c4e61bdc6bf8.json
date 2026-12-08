@@ -1,0 +1,27 @@
+{
+  "id": "01a24bdd-1102-7e61-bf93-c4e61bdc6bf8",
+  "external_ref": null,
+  "title": "Replace short real-clock setup windows in backup capture and push deadline tests with controlled expiry",
+  "outcome": "Backup capture and push deadline tests exercise deadline expiry deterministically without depending on real-clock setup speed.",
+  "acceptance": [
+    "Replace real-clock 1.5s/2s/5s deadline setup windows in src/backup/tests.rs and src/bin_support/backup/push/tests.rs with controlled clock or probe-driven expiry checks.",
+    "Keep equivalent typed deadline refusal, phase attribution, and stage/lock cleanup assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

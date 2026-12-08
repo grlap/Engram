@@ -1,0 +1,28 @@
+{
+  "id": "01a24a87-e922-7fb0-8b59-ef11d7185fd5",
+  "external_ref": null,
+  "title": "Charge octopus parent lookups and ancestry scans against tombstone verification step budget",
+  "outcome": "Bound parent head lookups and ancestry checks under TombstoneVerifyState's shared step budget in task_sync::git::delta",
+  "acceptance": [
+    "Every parent head lookup in the root/octopus arm of `verify_adopted_tombstone_side_commits` and per-merge `is_ancestor` / `older_lineage_heads` ancestry scans in `verify_competing_tombstone_history_inner` are charged against `TombstoneVerifyState`'s shared step budget (or ancestry lookups are cached and bounded) so a single commit cannot bypass the 512-step bound.",
+    "Focused unit tests verify that an octopus merge or deep ancestry scan stops cleanly on the shared budget without relying solely on the Git query deadline."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

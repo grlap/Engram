@@ -1,0 +1,26 @@
+{
+  "id": "01a24fbc-151d-7781-858d-64d689d2c471",
+  "external_ref": null,
+  "title": "Strip all inherited GIT_* env vars in cli_integration data_worktree::git",
+  "outcome": "CLI integration Git fixture helper strips all inherited GIT_* environment variables consistently with committed_input tests.",
+  "acceptance": [
+    "tests/cli_integration/common/task_sync_data_worktree.rs::git clears all inherited GIT_* environment variables before applying its fixture-specific overrides."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

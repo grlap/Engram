@@ -1,0 +1,27 @@
+{
+  "id": "01a25106-6ad4-7ca2-9eef-82a7cf6ded1c",
+  "external_ref": null,
+  "title": "Avoid redundant Linux witness subprocesses after sticky unsupported reason",
+  "outcome": "Avoid redundant Node witness subprocess spawns in waitForPosixGroupExit after a sticky unsupported reason.",
+  "acceptance": [
+    "Stop spawning repeated Linux /proc witness subprocesses once a sticky unsupported reason (such as missing-helper-start-time, filtered-or-ambiguous-procfs, or pid-namespace-*) is returned during waitForPosixGroupExit.",
+    "Preserve existing injected-clock fallback deadlines and add a simulated-clock unit test verifying sticky unsupported stops redundant scans."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

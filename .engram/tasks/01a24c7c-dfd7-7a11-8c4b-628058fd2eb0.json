@@ -1,0 +1,28 @@
+{
+  "id": "01a24c7c-dfd7-7a11-8c4b-628058fd2eb0",
+  "external_ref": null,
+  "title": "Attach persisted Open conflict recovery context to post-Open ref-guard release errors",
+  "outcome": "Post-Open HeldSyncRefGuard::release errors surface the persisted conflict ID, worktree path, and resolve/abort recovery context alongside Git lock diagnostics.",
+  "acceptance": [
+    "If HeldSyncRefGuard::release fails after ConflictPhase::Open has been persisted in open_isolated_conflict, the returned error includes the persisted conflict ID, conflict worktree path, and resolve/abort recovery guidance alongside the underlying Git lock cleanup diagnostic.",
+    "Focused unit or integration test verifies the post-Open release error context."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

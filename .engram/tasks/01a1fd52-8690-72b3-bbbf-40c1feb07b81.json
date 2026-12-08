@@ -17,12 +17,12 @@
   ],
   "assigned_to": "session-11312",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "cancelled",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
-  "disposal_reason": null,
+  "disposal_reason": "Duplicate implementation: commit 6b82a85ae2f65722f8140537b91075d1f85e6521 is already on origin/master and moved all three scale cases to benchmarks, retaining reduced ordinary lib coverage. Import evidence bf623259b774472d99d545e813d6893d and Windows FULL test-abadd95b-bfcd-477a-a1a0-62e11e8e77f4. This cancellation records no post-change Mac timing or acceptance verdict. Remaining slow-test audit is owned separately on w-bf0114084681. Source: Import mailbox #55 mailbox-message-cc90231f-687c-4130-8621-20d3fd01f80f.",
   "completion": null
 }

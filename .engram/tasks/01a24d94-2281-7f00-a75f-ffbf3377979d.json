@@ -1,0 +1,29 @@
+{
+  "id": "01a24d94-2281-7f00-a75f-ffbf3377979d",
+  "external_ref": null,
+  "title": "Resolve system PowerShell via SystemRoot in Windows exchange suspension test",
+  "outcome": "The Windows suspension test invokes the system PowerShell binary resolved via SystemRoot rather than an arbitrary PATH entry.",
+  "acceptance": [
+    "Resolve the Windows system PowerShell executable via SystemRoot (matching the launcher's system-copy resolution) instead of bare powershell.exe in src/task_sync/exchange/tests/windows/admission.rs.",
+    "task_exchange_windows_unsupported_controller_kills_suspended_child_before_code_runs passes on Windows without relying on PATH lookup for powershell.exe."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review",
+    "test",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

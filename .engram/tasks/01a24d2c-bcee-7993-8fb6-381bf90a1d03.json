@@ -1,0 +1,28 @@
+{
+  "id": "01a24d2c-bcee-7993-8fb6-381bf90a1d03",
+  "external_ref": null,
+  "title": "Revalidate standalone validate_memory_profile_staging_locked on empty scans and test populated staging",
+  "outcome": "Standalone validate_memory_profile_staging_locked revalidates HEAD after empty scans too, and unit test covers populated .pending staging files.",
+  "acceptance": [
+    "validate_memory_profile_staging_locked calls selection.check_read()? unconditionally after capability_staging_for_recovery returns Ok(...) (both Ok(Some(_)) and Ok(None)), keeping standalone read-freshness when HEAD moves during an empty staging scan while remaining a no-op under CommandRead/AdmittedRead.",
+    "Unit test in src/task_sync/data_worktree/tests/memories/command.rs covers both the no-staging standalone post-scan check and a populated valid .pending staging file under CommandRead vs stale cleanup."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a24d94-224a-7d51-af2f-86e6c81f44b8",
+  "external_ref": null,
+  "title": "Remove dead fsutil ETIMEDOUT assertion and stale hang comment in registration tests",
+  "outcome": "scripts/test-launcher-tests/registration.mjs contains no dead ETIMEDOUT assertion or stale hang-timeout comment on the fsutil probe.",
+  "acceptance": [
+    "Remove the unreachable assert.notEqual(..., \"ETIMEDOUT\", ...) assertion on the untimed fsutil spawnSync call in scripts/test-launcher-tests/registration.mjs and update its comment to state that the outer runner owns hang termination.",
+    "Focused registration tests in scripts/test-launcher.test.mjs pass."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review",
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

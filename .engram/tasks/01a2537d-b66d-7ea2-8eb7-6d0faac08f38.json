@@ -1,0 +1,27 @@
+{
+  "id": "01a2537d-b66d-7ea2-8eb7-6d0faac08f38",
+  "external_ref": null,
+  "title": "Pin explicit foreign_keys and cache_size values in in-memory template parity test",
+  "outcome": "Keep explicit foreign_keys and cache_size value assertions alongside cold-open parity checks in the in-memory template regression test",
+  "acceptance": [
+    "in_memory_template_matches_cold_open_and_mints_distinct_policy_identities asserts PRAGMA foreign_keys = 1 and PRAGMA main.cache_size = -32768 explicitly alongside cold-open parity checks"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

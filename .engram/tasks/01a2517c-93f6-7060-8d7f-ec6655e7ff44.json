@@ -1,0 +1,26 @@
+{
+  "id": "01a2517c-93f6-7060-8d7f-ec6655e7ff44",
+  "external_ref": null,
+  "title": "Close Darwin witness test log fd in nested finally on broker teardown failure",
+  "outcome": "Close stage log descriptor in Darwin witness test even when broker teardown rejects.",
+  "acceptance": [
+    "Guard closeSync(fd) inside a nested finally block in the Darwin real-host witness test in scripts/test-launcher-tests/posix-stop.mjs so fd is closed even if broker.close() rejects."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

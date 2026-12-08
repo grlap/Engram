@@ -1,0 +1,27 @@
+{
+  "id": "01a2455d-5cd4-7ac2-82e3-7bf5e8365a75",
+  "external_ref": null,
+  "title": "Handle valid intermediate Git symbolic references in data-worktree admission",
+  "outcome": "Handle valid intermediate Git symbolic references in data-worktree admission",
+  "acceptance": [
+    "A valid case-folded or non-UTF-8 intermediate files-backend symbolic reference reaching an ASCII code branch is handled through the checked Git fallback, while invalid chains remain refused."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

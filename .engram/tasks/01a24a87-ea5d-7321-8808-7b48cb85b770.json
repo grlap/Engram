@@ -1,0 +1,28 @@
+{
+  "id": "01a24a87-ea5d-7321-8808-7b48cb85b770",
+  "external_ref": null,
+  "title": "Pass --no-show-signature in task-sync tombstone history log query",
+  "outcome": "Pass --no-show-signature in changed_memory_head_commits so log.showSignature cannot interfere with provenance walks",
+  "acceptance": [
+    "`changed_memory_head_commits` in `src/task_sync/git/delta.rs` passes `--no-show-signature` alongside `-c log.follow=false -c log.showRoot=true --root --diff-merges=separate` so repository/user `log.showSignature=true` cannot invoke signature verification during provenance walks.",
+    "Focused unit test configures `log.showSignature=true` (and signed or mock gpg config) and verifies tombstone history verification succeeds without invoking signature verification."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a24d94-21f8-7640-8182-eea4feb9b994",
+  "external_ref": null,
+  "title": "Confirm child closure across abnormal MCP exits in root-probe-harness cleanup",
+  "outcome": "Abnormal MCP exits that have confirmed process and stdio closure allow root-probe fixture cleanup to retire the client while still surfacing the exit failure.",
+  "acceptance": [
+    "McpSession records childClosedConfirmed from the actual ChildProcess close event for abnormal as well as clean exits, destroying inherited pipes on failed exit and awaiting closure before propagating the failure.",
+    "createSession.shutdown retires confirmed-closed clients for fixture cleanup while still rejecting with the abnormal-exit or protocol failure, covered by root-probe unit tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review",
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

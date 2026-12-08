@@ -5,7 +5,7 @@
   "outcome": "Report Clippy findings without blocking check-in or landing; run an early blocking compile check and preserve blocking builds and tests.",
   "acceptance": [
     "scripts/test-launcher.mjs runs cargo check --all-targets --all-features early as a blocking step, and cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn early with native exits unchanged. Clippy warning findings are reported with locations in the run result, do not fail the gate, and let tests continue; compiler, deny/forbid errors in the uncapped check and spawn/tool failures remain blocking.",
-    "AGENTS.md and CLAUDE.md, kept identical, both existing coder-test-execution skill twins, .claude/commands/review-changes.md, the engram-repo gate example and docs/development.md carry exact agreed V3: Clippy warnings do not block check-in or landing, are recorded and assigned for next-round fixes, while compile/build/test/tool failures still block. Kimi agrees the reconciliation and authority-text (a), (b) and final-diff audit (c) apply, with Greg's verbatim widening word recorded.",
+    ".agents/skills/engram-integration/references/landing-authority.md, .agents/skills/engram-integration/references/gates-and-review.md, .agents/skills/coder-test-execution/SKILL.md and docs/development.md carry exact agreed V3 (preserving Kimi reconciliation consistency, leaving AGENTS.md/CLAUDE.md identical, .claude/skills/coder-test-execution/SKILL.md as its pointer shim, and existing links in .claude/commands/review-changes.md and .agents/skills/engram-repo/SKILL.md unchanged): Clippy warnings do not block check-in or landing, are recorded with locations and assigned for next-round fixes, while compile/build/test/tool failures still block. Current authority-text rules apply: (a) both coordinators (Engram and TermAl) record concurrence on the exact wording, (b) Greg is sent the exact wording and consequence before landing with his verbatim widening word recorded (be9b55c11d4742549bb6113bbadf8e9b), and (c) the Merger records the exact package comparison during normal integration before pushing.",
     "Behavioral launcher tests show a located Clippy warning is reported without failing the gate while later tests execute, and compile/tool failures still block. The actual toolchain's deny-level Clippy lint becomes warning with native exit0 under the capped command, while uncapped compiler/deny failures block. No test reads Markdown."
   ],
   "acceptance_bindings": [],
@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Made Clippy advisory in scripts/test-launcher.mjs (early blocking cargo check --all-targets --all-features + early capped JSON cargo clippy -- --cap-lints warn reporting located warnings in advisories.clippy without failing the gate), updated the 4 agreed authority/skill/docs Markdown files under authority-text (a)/(b)/(c) with Greg verbatim widening word be9b55c1, added behavioral launcher tests and verified actual-toolchain deny-lint capping vs uncapped compile/deny blocking. Landed fast-forward as f291a066443a9e49827de16669bb336475366bbc (Windows FULL test-8d6bfea5 PASS 10/10 + preflight 3/3, release test-09798a67 PASS, installed build 2cdda7c2c80b41b4fa69f1c33a4f3deeee313b0045cabfaeecf3818798f3326f). Independent acceptance evaluation bcc3d1fe37684badbd23588c58d19cfc passed 3/3.",
+    "completed_at": "2026-12-06T03:34:50.966953900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

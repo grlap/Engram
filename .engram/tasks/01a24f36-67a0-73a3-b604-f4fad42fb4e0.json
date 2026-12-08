@@ -1,0 +1,26 @@
+{
+  "id": "01a24f36-67a0-73a3-b604-f4fad42fb4e0",
+  "external_ref": null,
+  "title": "Bound negative error code range in POSIX cleanup receipt validator",
+  "outcome": "POSIX cleanup receipt validation rejects out-of-range negative integers when error text is present.",
+  "acceptance": [
+    "validatePosixCleanupReceipt in scripts/launcher-stop.mjs rejects negative error codes outside the native 32-bit signed integer range and unit tests in scripts/test-launcher-tests/posix-stop.mjs cover the boundary."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "test"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

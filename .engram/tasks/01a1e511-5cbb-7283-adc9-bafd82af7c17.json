@@ -5,7 +5,7 @@
   "outcome": "Reduce Git subprocesses used by every data-worktree observation while retaining exact root, administration, branch, HEAD, history and complete path admission.",
   "acceptance": [
     "A behavioral spawn-count regression measures representative empty and populated data-worktree observation before and after; the corrected observation uses a fixed small bound independent of unrelated files",
-    "Repository discovery and HEAD reads are batched, and complete cached plus ignored/unignored file inventory is read together, while existing rejection and code-preservation tests retain their strength",
+    "Repository discovery and HEAD reads are batched, and one status query tied to the observed branch and HEAD lists staged, modified, deleted, and non-ignored untracked paths for data-worktree admission. Admission rejects those paths outside .engram/, leaves ignored untracked files untouched, and preserves committed-tree validation and existing rejection and code-preservation coverage.",
     "Focused Windows data-worktree tests and independent complete-input reviews pass on the exact candidate, with no deadline increase or global cache"
   ],
   "acceptance_bindings": [],
@@ -21,12 +21,19 @@
   ],
   "assigned_to": "greg/codex",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e4fe-e90c-7ca0-bd2a-02da03035c7c",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Batched data-worktree admission discovery, HEAD verification, sparse/filter config scan, and branch-bound status path inventory with full behavioral spawn-count regression suite (10 unborn / 8 populated / 1 revalidate on files, <=10 populated / 1 revalidate on reftable), clean Codex+Claude dual review, Windows FULL 10/10 pass, release install, and independent 3/3 acceptance pass.",
+    "completed_at": "2026-12-05T09:46:14.983280500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

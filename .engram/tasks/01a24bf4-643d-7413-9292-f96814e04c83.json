@@ -1,0 +1,28 @@
+{
+  "id": "01a24bf4-643d-7413-9292-f96814e04c83",
+  "external_ref": null,
+  "title": "Extend symref replacement test to verify target referent stays unlocked during guard acquisition",
+  "outcome": "Files-backend symref replacement regression test verifies referent branch remains independently lockable during --no-deref guard acquisition.",
+  "acceptance": [
+    "The files-backend symref replacement test observes or keeps the target referent branch independently lockable/locked while HeldSyncRefGuard is acquired, proving the --no-deref guard locks only the sync ref itself and never dereferences the referent branch.",
+    "Focused task_sync_sync test passes cleanly on Windows and Unix."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

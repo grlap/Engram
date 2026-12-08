@@ -1,0 +1,29 @@
+{
+  "id": "01a24c21-fffb-7460-bbba-ff073ca995a8",
+  "external_ref": null,
+  "title": "Release Windows fixture handles when a local Git query times out",
+  "outcome": "Release Windows fixture handles when a local Git query times out",
+  "acceptance": [
+    "After a contained local Git query times out on Windows, fixture teardown can remove its temp directory and the launcher reports no remaining entries.",
+    "Verify teardown with deterministic test control without extending the query deadline or adding a wall-clock assertion."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "task-sync",
+    "test-infra",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
