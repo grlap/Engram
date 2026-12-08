@@ -1,0 +1,27 @@
+{
+  "id": "01a2549b-a8ef-76d1-b71e-e2946f843c09",
+  "external_ref": null,
+  "title": "Share linked Git worktree rebinding across CLI test fixtures",
+  "outcome": "The shared data-worktree, setup and materialization fixtures reuse one helper to read the linked-worktree administration name and rebind both Git pointers after copying.",
+  "acceptance": [
+    "The three test fixtures share one rebinding implementation and preserve their Git pointer paths, Windows path spelling, and per-test repository isolation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
