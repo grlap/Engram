@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed test-only task-sync fixture optimization. All three criteria pass in independent peer evidence review. Linux focused and Windows full outcomes retained; 49 changed-scope test passes and two ignored on both. DL560 summed libtest time 122.97s to 87.65s, with separate Git spawn measurement.",
+    "completed_at": "2026-12-07T21:11:25.297816437Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
