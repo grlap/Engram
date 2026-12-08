@@ -70,6 +70,7 @@ fn setup_actor_context_prepare_preserves_raw_text_and_first_attribution() {
 
 #[test]
 fn setup_actor_context_prepare_refuses_invalid_raw_text_before_state() {
+    let fixture = Fixture::new(false);
     for from_environment in [false, true] {
         for context in [
             "model\tsecret-context".into(),
@@ -79,7 +80,6 @@ fn setup_actor_context_prepare_refuses_invalid_raw_text_before_state() {
             "   ".into(),
             "a".repeat(4097),
         ] {
-            let fixture = Fixture::new(false);
             let before = snapshot(fixture.owned.path());
             let output = command(&fixture, &context, from_environment)
                 .output()

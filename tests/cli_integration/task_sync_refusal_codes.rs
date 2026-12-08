@@ -51,14 +51,17 @@ impl Fixture {
     fn store(&self, name: &str) -> PathBuf {
         let home = self.root.join(name);
         task_sync_opt_in::enable(&home, PROJECT);
-        let output = self.engram(&home).arg("init").output().unwrap();
-        assert!(output.status.success(), "{}", stderr(&output));
+        let db = engram::project_database_path(&home, &engram::ProjectId(PROJECT.into()));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(engram::SqliteStore::open(&db).unwrap());
         home
     }
 
     fn engram(&self, home: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
         command
+            // These CLI invocations are single-request commands; avoid a CPU-sized idle pool per child.
+            .env("TOKIO_WORKER_THREADS", "1")
             .arg("--home")
             .arg(home)
             .arg("--project-file")
@@ -183,27 +186,30 @@ impl Fixture {
         path.join("project.json")
     }
 
-    fn add(&self, home: &Path, title: &str) {
-        let output = self
-            .engram(home)
-            .args([
-                "work",
-                "--actor-id",
-                "author",
-                "--session-id",
-                "author-session",
-                "add",
-                title,
-            ])
-            .output()
+    fn add(home: &Path, title: &str) {
+        let project_id = engram::ProjectId(PROJECT.into());
+        let verbs = engram::verbs::AgentVerbs::new(
+            engram::project_database_path(home, &project_id),
+            project_id,
+            "author".into(),
+            engram::SessionId("author-session".into()),
+            None,
+        );
+        verbs
+            .add(
+                engram::verbs::AddInput {
+                    title: title.into(),
+                    ..engram::verbs::AddInput::default()
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
-        assert!(output.status.success(), "{}", stderr(&output));
     }
 
     /// A candidate exported from a fresh store holding one task.
     fn candidate(&self, name: &str) -> PathBuf {
         let source = self.store(&format!("{name}-source"));
-        self.add(&source, "shared task");
+        Self::add(&source, "shared task");
         let path = self.root.join(name);
         let output = self.exchange_snapshot(&source, "export", &path, false);
         assert!(output.status.success(), "{}", stderr(&output));
@@ -276,7 +282,7 @@ fn task_sync_import_refusals_carry_stable_codes_with_unchanged_text() {
 
     // Native planning still prevents selecting an empty destination basis.
     let native = fixture.store("native");
-    fixture.add(&native, "native task");
+    Fixture::add(&native, "native task");
     let refused = refusal(&fixture.exchange_snapshot(&native, "import", &candidate, true));
     assert_eq!(
         refused["error"]["code"],
@@ -368,9 +374,9 @@ fn task_sync_import_refusals_carry_stable_codes_with_unchanged_text() {
     // whichever basis is selected.
     let target_basis = fixture.own_basis(&target, "target-basis");
     let other = fixture.store("other");
-    fixture.add(&other, "other task");
+    Fixture::add(&other, "other task");
     let other_basis = fixture.own_basis(&other, "other-basis");
-    fixture.add(&target, "local change");
+    Fixture::add(&target, "local change");
     for basis in [&target_basis, &other_basis] {
         let refused = refusal(&fixture.import_with_basis(&target, &candidate, basis, true));
         assert_eq!(refused["error"]["code"], "task_sync_divergent_planning");
@@ -407,7 +413,7 @@ fn task_sync_folder_import_keeps_native_work_and_applies_independent_tasks() {
     for json in [true, false] {
         let name = if json { "json" } else { "plain" };
         let native = fixture.store(name);
-        fixture.add(&native, "native task");
+        Fixture::add(&native, "native task");
         let basis = fixture.own_basis(&native, &format!("{name}-basis"));
         let original = directory::read_folder(basis.parent().unwrap())
             .unwrap()
@@ -457,8 +463,8 @@ fn task_sync_folder_import_keeps_native_work_and_applies_independent_tasks() {
 fn task_sync_resolved_folder_edits_import_and_omitted_members_are_cancelled() {
     let fixture = Fixture::new();
     let source = fixture.store("source");
-    fixture.add(&source, "first task");
-    fixture.add(&source, "second task");
+    Fixture::add(&source, "first task");
+    Fixture::add(&source, "second task");
     let resolved = fixture.root.join("resolved");
     let output = fixture.exchange_snapshot(&source, "export", &resolved, false);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -549,7 +555,7 @@ fn task_sync_resolved_folder_edits_import_and_omitted_members_are_cancelled() {
 fn task_sync_export_refusals_carry_stable_codes_and_json_prints_the_receipt() {
     let fixture = Fixture::new();
     let source = fixture.store("source");
-    fixture.add(&source, "shared task");
+    Fixture::add(&source, "shared task");
 
     let path = fixture.root.join("exported");
     let output = fixture.exchange_snapshot(&source, "export", &path, true);
@@ -570,7 +576,7 @@ fn task_sync_export_refusals_carry_stable_codes_and_json_prints_the_receipt() {
 
     // A data folder that is not the one the last export recorded refuses the
     // incremental route, names the complete one, and is left untouched.
-    fixture.add(&source, "another task");
+    Fixture::add(&source, "another task");
     data_worktree::clear(&fixture.marker);
     let live = data_worktree::folder(&fixture.marker);
     let refused = refusal(

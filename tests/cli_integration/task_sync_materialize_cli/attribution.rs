@@ -52,6 +52,7 @@ fn setup_actor_context_materialize_preserves_raw_text_and_first_attribution() {
 
 #[test]
 fn setup_actor_context_materialize_refuses_invalid_raw_text_before_state() {
+    let fixture = Fixture::new();
     for from_environment in [false, true] {
         for context in [
             "model\tsecret-context".into(),
@@ -61,7 +62,6 @@ fn setup_actor_context_materialize_refuses_invalid_raw_text_before_state() {
             "   ".into(),
             "a".repeat(4097),
         ] {
-            let fixture = Fixture::new();
             let before = snapshot(fixture.owned.path());
             let output = command(&fixture, &context, from_environment)
                 .output()

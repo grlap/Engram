@@ -5,7 +5,7 @@ use serde_json::json;
 fn task_sync_export_requires_the_fixed_data_folder_even_when_other_parent_exists() {
     let fixture = Fixture::new();
     let source = fixture.store("source");
-    fixture.add(&source, "shared task");
+    Fixture::add(&source, "shared task");
     let relative = Path::new("missing/.engram");
     for parent_exists in [false, true] {
         if parent_exists {

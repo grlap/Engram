@@ -84,74 +84,161 @@ impl Fixture {
         let global_config = owned.path().join(".gitconfig");
         fs::write(&global_config, "[core]\n attributesFile =\n").unwrap();
         let root = owned.path().join("repository");
-        fs::create_dir(&root).unwrap();
-        let admin = if separate {
-            owned.path().join("administration")
+        let (code, common, root, admin) = if separate {
+            fs::create_dir(&root).unwrap();
+            let admin = owned.path().join("administration");
+            let separate_arg = format!("--separate-git-dir={}", admin.display());
+            git(&root, &["init", "--initial-branch=code", &separate_arg]);
+            fs::write(root.join(".engram-project"), "fixture-project\n").unwrap();
+            fs::write(
+                root.join(".gitignore"),
+                b"# private state\r\n/.engram/\r\n/target/\r\n*.db\r\n",
+            )
+            .unwrap();
+            fs::write(root.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
+            fs::write(root.join("unrelated.txt"), "ordinary code\n").unwrap();
+            git(&root, &["add", "."]);
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-m",
+                    "fixture",
+                ],
+            );
+            fs::write(admin.join("info/exclude"), b"/.engram-data/\n").unwrap();
+            let code = root;
+            let common = admin;
+            let root = code.join(".engram-data");
+            git(
+                &code,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    root.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            git(&root, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
+            git(&root, &["read-tree", "--empty"]);
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "Start metadata history",
+                ],
+            );
+            let admin = PathBuf::from(
+                String::from_utf8(git(&root, &["rev-parse", "--absolute-git-dir"]))
+                    .unwrap()
+                    .trim(),
+            );
+            (code, common, root, admin)
         } else {
-            root.join(".git")
+            static REPO_TEMPLATE: std::sync::OnceLock<(test_support::DirSnapshot, String)> =
+                std::sync::OnceLock::new();
+            let (template, admin_name) = REPO_TEMPLATE.get_or_init(|| {
+                let seed_owned = test_support::temp_home().unwrap();
+                fs::write(
+                    seed_owned.path().join(".gitconfig"),
+                    "[core]\n attributesFile =\n",
+                )
+                .unwrap();
+                let seed_code = seed_owned.path().join("repository");
+                fs::create_dir(&seed_code).unwrap();
+                git(
+                    &seed_code,
+                    &["init", "--template=", "--initial-branch=code"],
+                );
+                fs::create_dir_all(seed_code.join(".git/info")).unwrap();
+                fs::write(seed_code.join(".engram-project"), "fixture-project\n").unwrap();
+                fs::write(
+                    seed_code.join(".gitignore"),
+                    b"# private state\r\n/.engram/\r\n/target/\r\n*.db\r\n",
+                )
+                .unwrap();
+                fs::write(seed_code.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
+                fs::write(seed_code.join("unrelated.txt"), "ordinary code\n").unwrap();
+                git(&seed_code, &["add", "."]);
+                git(
+                    &seed_code,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "-m",
+                        "fixture",
+                    ],
+                );
+                fs::write(seed_code.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
+                let seed_data = seed_code.join(".engram-data");
+                git(
+                    &seed_code,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "--no-checkout",
+                        seed_data.to_str().unwrap(),
+                        "HEAD",
+                    ],
+                );
+                git(&seed_data, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
+                git(&seed_data, &["read-tree", "--empty"]);
+                git(
+                    &seed_data,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "Start metadata history",
+                    ],
+                );
+                let gitfile = fs::read_to_string(seed_data.join(".git")).unwrap();
+                let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                (test_support::DirSnapshot::capture(&seed_code), admin_name)
+            });
+            template.materialize(&root);
+            let code = root;
+            let common = code.join(".git");
+            let root = code.join(".engram-data");
+            let code_path = crate::data_worktree::git_path(&code);
+            let data_path = crate::data_worktree::git_path(&root);
+            fs::write(
+                root.join(".git"),
+                format!("gitdir: {code_path}/.git/worktrees/{admin_name}\n"),
+            )
+            .unwrap();
+            fs::write(
+                common.join(format!("worktrees/{admin_name}/gitdir")),
+                format!("{data_path}/.git\n"),
+            )
+            .unwrap();
+            let admin = common.join("worktrees").join(admin_name);
+            (code, common, root, admin)
         };
-        let mut args = vec!["init", "--initial-branch=code"];
-        let separate_arg = format!("--separate-git-dir={}", admin.display());
-        if separate {
-            args.push(&separate_arg);
-        }
-        git(&root, &args);
-        fs::write(root.join(".engram-project"), "fixture-project\n").unwrap();
-        fs::write(
-            root.join(".gitignore"),
-            b"# private state\r\n/.engram/\r\n/target/\r\n*.db\r\n",
-        )
-        .unwrap();
-        fs::write(root.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
-        fs::write(root.join("unrelated.txt"), "ordinary code\n").unwrap();
-        git(&root, &["add", "."]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-m",
-                "fixture",
-            ],
-        );
-        fs::write(admin.join("info/exclude"), b"/.engram-data/\n").unwrap();
-        let code = root;
-        let common = admin;
-        let root = code.join(".engram-data");
-        git(
-            &code,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                root.to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-        git(&root, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
-        git(&root, &["read-tree", "--empty"]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "Start metadata history",
-            ],
-        );
-        let admin = PathBuf::from(
-            String::from_utf8(git(&root, &["rev-parse", "--absolute-git-dir"]))
-                .unwrap()
-                .trim(),
-        );
         let home = owned.path().join("store-home");
         task_sync_opt_in::enable(&home, "fixture-project");
         Self {

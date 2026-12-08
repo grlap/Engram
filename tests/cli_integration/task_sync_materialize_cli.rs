@@ -36,77 +36,146 @@ struct Fixture {
     documents: BTreeMap<String, Vec<u8>>,
 }
 
+fn git_config_path(path: &Path) -> String {
+    let mut quoted = String::from("\"");
+    for ch in crate::data_worktree::git_path(path).chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 impl Fixture {
     fn new() -> Self {
+        static REPO_TEMPLATE: std::sync::OnceLock<(test_support::DirSnapshot, String, String)> =
+            std::sync::OnceLock::new();
+
         let owned = test_support::temp_home().unwrap();
         fs::write(
             owned.path().join("global.config"),
             b"[core]\n autocrlf = true\n eol = crlf\n",
         )
         .unwrap();
-        let root = owned.path().join("repository");
-        fs::create_dir(&root).unwrap();
-        git(&root, &["init", "--initial-branch=code"]);
-        git(&root, &["config", "core.autocrlf", "false"]);
-        for (key, name) in [
-            ("core.attributesFile", "attributes"),
-            ("core.excludesFile", "excludes"),
-        ] {
-            let path = owned.path().join(name);
-            fs::write(&path, b"").unwrap();
-            git(&root, &["config", key, path.to_str().unwrap()]);
-        }
-        let marker = root.join(".engram-project");
-        fs::write(&marker, b"materialize-cli\n").unwrap();
-        fs::write(root.join(".gitignore"), b"/.engram/\n").unwrap();
-        fs::write(root.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
-        git(&root, &["add", "."]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-m",
-                "fixture",
-            ],
-        );
-        fs::write(root.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
-        let code = root;
-        let root = code.join(".engram-data");
-        git(
-            &code,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                root.to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-        git(&root, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
-        git(&root, &["read-tree", "--empty"]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "Start metadata history",
-            ],
-        );
-        let admin = PathBuf::from(
-            String::from_utf8(git(&root, &["rev-parse", "--absolute-git-dir"]))
+        let attributes_path = owned.path().join("attributes");
+        let excludes_path = owned.path().join("excludes");
+        fs::write(&attributes_path, b"").unwrap();
+        fs::write(&excludes_path, b"").unwrap();
+        let (template, base_config, admin_name) = REPO_TEMPLATE.get_or_init(|| {
+            let seed_owned = test_support::temp_home().unwrap();
+            fs::write(
+                seed_owned.path().join("global.config"),
+                b"[core]\n autocrlf = true\n eol = crlf\n",
+            )
+            .unwrap();
+            let seed_code = seed_owned.path().join("repository");
+            fs::create_dir(&seed_code).unwrap();
+            git(
+                &seed_code,
+                &["init", "--template=", "--initial-branch=code"],
+            );
+            fs::create_dir_all(seed_code.join(".git/info")).unwrap();
+            let base_config = fs::read_to_string(seed_code.join(".git/config")).unwrap();
+            let seed_attr = seed_owned.path().join("attributes");
+            let seed_excl = seed_owned.path().join("excludes");
+            fs::write(&seed_attr, b"").unwrap();
+            fs::write(&seed_excl, b"").unwrap();
+            let mut config = base_config.clone();
+            let _ = std::fmt::Write::write_fmt(
+                &mut config,
+                format_args!(
+                    "\n[core]\n\tautocrlf = false\n\tattributesFile = {}\n\texcludesFile = {}\n",
+                    git_config_path(&seed_attr),
+                    git_config_path(&seed_excl),
+                ),
+            );
+            fs::write(seed_code.join(".git/config"), config).unwrap();
+            fs::write(seed_code.join(".engram-project"), b"materialize-cli\n").unwrap();
+            fs::write(seed_code.join(".gitignore"), b"/.engram/\n").unwrap();
+            fs::write(seed_code.join(".gitattributes"), b"*.md text eol=lf\n").unwrap();
+            git(&seed_code, &["add", "."]);
+            git(
+                &seed_code,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-m",
+                    "fixture",
+                ],
+            );
+            fs::write(seed_code.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
+            let seed_data = seed_code.join(".engram-data");
+            git(
+                &seed_code,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    seed_data.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            git(&seed_data, &["symbolic-ref", "HEAD", "refs/heads/ordinary"]);
+            git(&seed_data, &["read-tree", "--empty"]);
+            git(
+                &seed_data,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "Start metadata history",
+                ],
+            );
+            let gitfile = fs::read_to_string(seed_data.join(".git")).unwrap();
+            let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+                .file_name()
                 .unwrap()
-                .trim(),
+                .to_string_lossy()
+                .into_owned();
+            (
+                test_support::DirSnapshot::capture(&seed_code),
+                base_config,
+                admin_name,
+            )
+        });
+        let code = owned.path().join("repository");
+        template.materialize(&code);
+        let mut config = base_config.clone();
+        let _ = std::fmt::Write::write_fmt(
+            &mut config,
+            format_args!(
+                "\n[core]\n\tautocrlf = false\n\tattributesFile = {}\n\texcludesFile = {}\n",
+                git_config_path(&attributes_path),
+                git_config_path(&excludes_path),
+            ),
         );
+        fs::write(code.join(".git/config"), config).unwrap();
+        let marker = code.join(".engram-project");
+        let root = code.join(".engram-data");
+        let code_path = crate::data_worktree::git_path(&code);
+        let data_path = crate::data_worktree::git_path(&root);
+        fs::write(
+            root.join(".git"),
+            format!("gitdir: {code_path}/.git/worktrees/{admin_name}\n"),
+        )
+        .unwrap();
+        fs::write(
+            code.join(format!(".git/worktrees/{admin_name}/gitdir")),
+            format!("{data_path}/.git\n"),
+        )
+        .unwrap();
+        let admin = code.join(".git").join("worktrees").join(admin_name);
         let home = owned.path().join("home");
         let project = ProjectId("materialize-cli".into());
         task_sync_opt_in::enable(&home, &project.0);
@@ -207,6 +276,8 @@ impl Fixture {
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
+        // Setup materialization is synchronous; avoid a CPU-sized idle pool per child.
+        command.env("TOKIO_WORKER_THREADS", "1");
         isolate(&mut command, &self.root);
         command
             .current_dir(&self.root)

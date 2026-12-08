@@ -99,6 +99,8 @@ fn source_identity(root: &Path) -> CodeSourceSnapshot {
 fn command(home: &Path, marker: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
     command
+        // Single-request task-sync CLI invocations need no CPU-sized idle Tokio pool.
+        .env("TOKIO_WORKER_THREADS", "1")
         .arg("--home")
         .arg(home)
         .arg("--project-file")

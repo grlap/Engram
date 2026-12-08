@@ -9,6 +9,13 @@ use std::{
     process::{Command, Output},
 };
 
+use chrono::Utc;
+use engram::{
+    ActorContext, ChildRequirement, CreateWorkRequest, DevelopmentNoopRedactor, ProjectId,
+    SessionId, SqliteStore, WorkItemKind, WorkOrigin,
+    domain::{AssuranceLevel, DEFAULT_WORK_PRIORITY},
+    project_database_path,
+};
 use serde_json::Value;
 
 /// One more full page than `--limit 200` holds, so the opt-in shows a literal
@@ -38,19 +45,71 @@ impl Fixture {
         };
         let output = fixture.run(&["init"]);
         assert!(output.status.success(), "{}", stderr(&output));
+        let project_id = ProjectId("work-ls-page-bytes".into());
+        let session_id = SessionId("page-reader-session".into());
+        let actor = ActorContext {
+            actor_id: "page-reader".into(),
+            actor_kind: "agent".into(),
+            assurance: AssuranceLevel::Asserted,
+            run_id: None,
+            session_id: Some(session_id.clone()),
+            source_tool: Some("work_propose".into()),
+            source_skill: None,
+            provenance_chain: Vec::new(),
+            reason: "create local root work".into(),
+        };
+        let mut store =
+            SqliteStore::open_unresolved(project_database_path(&fixture.home, &project_id))
+                .unwrap();
+        let mut last_work_id = None;
         for index in 0..items {
+            let now = Utc::now();
             let title = format!(
                 "page budget item {index:03} {}",
                 "with a long title ".repeat(8)
             );
-            let output = fixture.work(&["add", &title, "--accept", "the row is listed once"]);
-            assert!(output.status.success(), "{}", stderr(&output));
+            let work = store
+                .create_work(
+                    &CreateWorkRequest {
+                        external_ref: None,
+                        notes: Vec::new(),
+                        project_id: project_id.clone(),
+                        parent_id: None,
+                        child_requirement: ChildRequirement::Required,
+                        title: title.clone(),
+                        outcome: title,
+                        acceptance: vec!["the row is listed once".into()],
+                        acceptance_bindings: Vec::new(),
+                        kind: WorkItemKind::Task,
+                        priority: DEFAULT_WORK_PRIORITY,
+                        labels: Vec::new(),
+                        assigned_to: None,
+                        deferred_until: None,
+                        evaluation_mode: None,
+                        origin: WorkOrigin::Local,
+                        source_snapshot_id: None,
+                        actor: actor.clone(),
+                        idempotency_key: format!("work-ls-page-bytes-seed-{index:03}"),
+                        created_at: now,
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+            last_work_id = Some((work.work_id, now));
         }
+        if let Some((work_id, now)) = last_work_id {
+            store
+                .focus_work_session(&project_id, &session_id, work_id, now)
+                .unwrap();
+        }
+        drop(store);
         fixture
     }
 
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_engram"))
+            // `init` and `work ls` are synchronous; avoid a CPU-sized idle pool per child.
+            .env("TOKIO_WORKER_THREADS", "1")
             .arg("--home")
             .arg(&self.home)
             .arg("--project-file")
