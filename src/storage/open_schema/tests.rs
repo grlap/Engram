@@ -1180,3 +1180,146 @@ fn warm_open_skips_the_writer_lock_but_a_needed_binding_escalates() {
 
     drop(SqliteStore::open(&database).expect("retry and persist the required binding"));
 }
+
+#[test]
+fn in_memory_template_matches_cold_open_and_mints_distinct_policy_identities() {
+    let identities = [
+        None,
+        Some(HostPathPolicy {
+            case_fold_paths: false,
+            windows_alias_rules: false,
+        }),
+        Some(HostPathPolicy {
+            case_fold_paths: true,
+            windows_alias_rules: true,
+        }),
+    ];
+    for identity in identities {
+        let hits_before_cold = SqliteStore::in_memory_template_hits();
+        let cold = SqliteStore::open_in_memory_cold(identity).expect("cold in-memory store");
+        assert_eq!(
+            SqliteStore::in_memory_template_hits(),
+            hits_before_cold,
+            "cold open must not use the in-memory template path"
+        );
+        let first = SqliteStore::open_in_memory_with_host_path_identity(identity)
+            .expect("first templated in-memory store");
+        assert_eq!(
+            SqliteStore::in_memory_template_hits(),
+            hits_before_cold + 1,
+            "first public in-memory open must take the template fast path"
+        );
+        let second = SqliteStore::open_in_memory_with_host_path_identity(identity)
+            .expect("second templated in-memory store");
+        assert_eq!(
+            SqliteStore::in_memory_template_hits(),
+            hits_before_cold + 2,
+            "second public in-memory open must take the template fast path"
+        );
+
+        assert_eq!(
+            stored_schema_definitions(&first.connection).unwrap(),
+            stored_schema_definitions(&cold.connection).unwrap()
+        );
+        assert_eq!(first.host_path_identity(), cold.host_path_identity());
+        assert_eq!(
+            first.stored_host_path_policy().unwrap(),
+            cold.stored_host_path_policy().unwrap()
+        );
+        assert_eq!(first.work_schema_version(), cold.work_schema_version());
+        for pragma in [
+            "PRAGMA foreign_keys",
+            "PRAGMA main.cache_size",
+            "PRAGMA synchronous",
+        ] {
+            let actual: i64 = first
+                .connection
+                .query_row(pragma, [], |row| row.get(0))
+                .unwrap();
+            let expected: i64 = cold
+                .connection
+                .query_row(pragma, [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma} differs from cold open");
+        }
+        let actual_journal: String = first
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let expected_journal: String = cold
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual_journal, expected_journal);
+        let non_minted_shape = |connection: &Connection| {
+            let mut snapshot = test_database_shape_snapshot(connection).unwrap();
+            snapshot.rows.retain(|(table, _)| {
+                !matches!(
+                    table.as_str(),
+                    "objects" | "control_policy_versions" | "control_policy_state"
+                )
+            });
+            snapshot
+        };
+        assert_eq!(
+            non_minted_shape(&first.connection),
+            non_minted_shape(&cold.connection),
+            "templated store non-policy table state differs from cold open"
+        );
+        assert!(first.verify_all().unwrap().is_healthy());
+        assert!(second.verify_all().unwrap().is_healthy());
+
+        let (first_head, _, _) = SqliteStore::load_control_policy_head(&first.connection).unwrap();
+        let (second_head, _, _) =
+            SqliteStore::load_control_policy_head(&second.connection).unwrap();
+        assert_ne!(
+            first_head.policy_id, second_head.policy_id,
+            "cloned in-memory stores must mint distinct initial policy ObjectIds"
+        );
+        assert_ne!(
+            first_head.authority_id, second_head.authority_id,
+            "cloned in-memory stores must mint distinct initial authority ObjectIds"
+        );
+    }
+
+    // Active cold-open hooks must bypass the template fast path.
+    let hits_before_hook = SqliteStore::in_memory_template_hits();
+    crate::storage::FAIL_COLD_SCHEMA_AFTER_DDL.set(true);
+    assert!(matches!(
+        SqliteStore::open_in_memory(),
+        Err(StoreError::InvalidControlProjection(reason))
+            if reason.contains("injected cold-schema failure")
+    ));
+    assert_eq!(
+        SqliteStore::in_memory_template_hits(),
+        hits_before_hook,
+        "injected cold-open hook must bypass the template fast path"
+    );
+}
+
+#[test]
+fn bundled_sqlite_disables_global_memstatus_and_memory_management_mutexes() {
+    let connection = Connection::open_in_memory().expect("in-memory connection");
+    let mut statement = connection
+        .prepare("PRAGMA compile_options")
+        .expect("prepare compile_options");
+    let options: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query compile_options")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect compile_options");
+    assert!(
+        options.iter().any(|option| option == "DEFAULT_MEMSTATUS=0"),
+        "expected DEFAULT_MEMSTATUS=0 in SQLite compile_options; got {options:?}"
+    );
+    assert!(
+        !options
+            .iter()
+            .any(|option| option == "ENABLE_MEMORY_MANAGEMENT"),
+        "expected ENABLE_MEMORY_MANAGEMENT to be disabled in SQLite compile_options; got {options:?}"
+    );
+    assert!(
+        options.iter().any(|option| option == "THREADSAFE=1"),
+        "expected THREADSAFE=1 in SQLite compile_options; got {options:?}"
+    );
+}

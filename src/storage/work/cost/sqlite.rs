@@ -142,6 +142,10 @@ thread_local! {
 /// The marker keeps the guard on the thread whose collector it owns.
 pub(crate) struct Scope(std::marker::PhantomData<std::rc::Rc<()>>);
 
+pub(crate) fn is_active() -> bool {
+    CURRENT.with_borrow(Option::is_some)
+}
+
 pub(crate) fn start() -> Scope {
     CURRENT.with_borrow_mut(|current| {
         assert!(current.is_none(), "SQLite cost scopes must not nest");

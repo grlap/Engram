@@ -174,6 +174,14 @@ pub(in crate::storage) fn preflight_schema(
     connection: &Connection,
     allow_initialization: bool,
 ) -> Result<(), StoreError> {
+    preflight_schema_with_definitions(connection, allow_initialization, None)
+}
+
+pub(in crate::storage) fn preflight_schema_with_definitions(
+    connection: &Connection,
+    allow_initialization: bool,
+    actual_definitions: Option<&[super::super::SchemaDefinition]>,
+) -> Result<(), StoreError> {
     let metadata_exists = connection.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM sqlite_master
@@ -196,7 +204,15 @@ pub(in crate::storage) fn preflight_schema(
         }
         return Err(super::super::different_build_store_error());
     }
-    if current_work_durable_schema_issue(connection)?.is_some() {
+    let durable_issue = match actual_definitions {
+        Some(actual) => super::super::current_schema_definition_issue_for_definitions(
+            actual,
+            SchemaOwner::Work,
+            SchemaDurability::Durable,
+        )?,
+        None => current_work_durable_schema_issue(connection)?,
+    };
+    if durable_issue.is_some() {
         return Err(super::super::different_build_store_error());
     }
     let version = connection.query_row(
@@ -253,12 +269,11 @@ pub(in crate::storage) fn require_work_schema_version(
 pub(in crate::storage) fn initialize_schema(
     connection: &mut Connection,
     allow_initialization: bool,
-) -> Result<(), StoreError> {
-    preflight_schema(connection, allow_initialization)?;
-    if current_work_schema_is_complete(connection)? {
-        return Ok(());
-    }
-    let metadata_exists = connection.query_row(
+) -> Result<i64, StoreError> {
+    // Validate durable schema, version marker, and rebuildable projections in
+    // one read snapshot so concurrent writers cannot split them across checks.
+    let snapshot = connection.unchecked_transaction()?;
+    let metadata_exists = snapshot.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM sqlite_master
              WHERE type = 'table' AND name = 'work_schema_metadata'
@@ -267,15 +282,44 @@ pub(in crate::storage) fn initialize_schema(
         |row| row.get::<_, bool>(0),
     )?;
     if metadata_exists {
+        let actual = super::super::stored_schema_definitions(&snapshot)?;
+        if super::super::current_schema_definition_issue_for_definitions(
+            &actual,
+            SchemaOwner::Work,
+            SchemaDurability::Durable,
+        )?
+        .is_some()
+        {
+            return Err(super::super::different_build_store_error());
+        }
+        let version = snapshot.query_row(
+            "SELECT schema_version FROM work_schema_metadata WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        super::super::require_current_schema_marker(version, CURRENT_WORK_SCHEMA_VERSION)?;
+        if super::super::current_schema_definition_issue_for_definitions(
+            &actual,
+            SchemaOwner::Work,
+            SchemaDurability::Rebuildable,
+        )?
+        .is_none()
+        {
+            snapshot.commit()?;
+            return Ok(version);
+        }
         return Err(StoreError::InvalidWorkProjection(
             super::super::schema_diagnostics::WORK_PROJECTION_REFUSAL.into(),
         ));
     }
+    preflight_schema(&snapshot, allow_initialization)?;
+    snapshot.commit()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     preflight_schema(&transaction, allow_initialization)?;
     create_schema_on(&transaction)?;
+    let version = schema_version(&transaction)?;
     transaction.commit()?;
-    Ok(())
+    Ok(version)
 }
 
 /// Creates the work schema and its marker inside the caller's write
@@ -2192,30 +2236,4 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         }
     }
     Ok(findings)
-}
-
-fn current_work_schema_is_complete(connection: &Connection) -> Result<bool, StoreError> {
-    let metadata_exists = connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master
-             WHERE type = 'table' AND name = 'work_schema_metadata'
-         )",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !metadata_exists {
-        return Ok(false);
-    }
-    let version = connection
-        .query_row(
-            "SELECT schema_version FROM work_schema_metadata WHERE singleton = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    if version != Some(CURRENT_WORK_SCHEMA_VERSION) {
-        return Ok(false);
-    }
-    Ok(current_work_durable_schema_issue(connection)?.is_none()
-        && current_work_rebuildable_schema_issue(connection)?.is_none())
 }

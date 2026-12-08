@@ -1,0 +1,11 @@
+# Repo-local Cargo build settings.
+#
+# Bundled SQLite (libsqlite3-sys) compiles with SQLITE_DEFAULT_MEMSTATUS=1 and
+# SQLITE_ENABLE_MEMORY_MANAGEMENT by default, which serialize every allocation
+# and page-cache LRU update across all connections through global mutexes
+# (SQLITE_MUTEX_STATIC_MEM and SQLITE_MUTEX_STATIC_LRU). Engram does not use
+# sqlite3_status() memory accounting or global sqlite3_release_memory(), so
+# disabling both eliminates cross-connection contention during concurrent runs
+# and multi-threaded test execution.
+[env]
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT", force = true }

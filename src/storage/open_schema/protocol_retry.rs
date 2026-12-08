@@ -159,6 +159,11 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn has_injected() -> bool {
+    INJECTED.with(|slot| slot.get().is_some_and(|(_, remaining, _)| remaining > 0))
+}
+
+#[cfg(test)]
 fn take_injected(phase: OpenPhase) -> bool {
     INJECTED.with(|slot| match slot.get() {
         Some((at, remaining, step)) if at == phase && remaining > 0 => {

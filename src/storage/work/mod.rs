@@ -601,8 +601,8 @@ pub(super) use query::{
 };
 pub(super) use schema::{
     create_schema_on, initialize_schema, is_rebuildable_schema_object, is_rebuilt_projection_table,
-    owns_schema_object, preflight_schema, repair_rebuildable_schema_on,
-    require_work_schema_version, schema_version,
+    owns_schema_object, preflight_schema, preflight_schema_with_definitions,
+    repair_rebuildable_schema_on, require_work_schema_version, schema_version,
 };
 pub(in crate::storage) use unadmitted::{
     decide_accounting_on, open_unadmitted_obligations_on, opened_obligations_of_on,

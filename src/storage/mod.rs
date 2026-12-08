@@ -599,8 +599,43 @@ const VERIFICATION_APPLICABILITY_DDL: &str = "CREATE INDEX objects_verification_
 
 const DIFFERENT_BUILD_STORE_MESSAGE: &str = "the store schema is not recognized by this Engram build; use the Engram build that owns this store; this build cannot convert its schema";
 
-static CURRENT_SCHEMA_REFERENCE: std::sync::OnceLock<Vec<SchemaDefinition>> =
-    std::sync::OnceLock::new();
+struct SchemaReference {
+    all: Vec<SchemaDefinition>,
+    core_durable: Vec<SchemaDefinition>,
+    core_rebuildable: Vec<SchemaDefinition>,
+    work_durable: Vec<SchemaDefinition>,
+    work_rebuildable: Vec<SchemaDefinition>,
+}
+
+impl SchemaReference {
+    fn from_definitions(all: Vec<SchemaDefinition>) -> Self {
+        let partition = |owner, durability| {
+            all.iter()
+                .filter(|definition| schema_object_matches_owner(definition, owner))
+                .filter(|definition| schema_object_matches_durability(definition, durability))
+                .cloned()
+                .collect()
+        };
+        Self {
+            core_durable: partition(SchemaOwner::Core, SchemaDurability::Durable),
+            core_rebuildable: partition(SchemaOwner::Core, SchemaDurability::Rebuildable),
+            work_durable: partition(SchemaOwner::Work, SchemaDurability::Durable),
+            work_rebuildable: partition(SchemaOwner::Work, SchemaDurability::Rebuildable),
+            all,
+        }
+    }
+
+    fn expected(&self, owner: SchemaOwner, durability: SchemaDurability) -> &[SchemaDefinition] {
+        match (owner, durability) {
+            (SchemaOwner::Core, SchemaDurability::Durable) => &self.core_durable,
+            (SchemaOwner::Core, SchemaDurability::Rebuildable) => &self.core_rebuildable,
+            (SchemaOwner::Work, SchemaDurability::Durable) => &self.work_durable,
+            (SchemaOwner::Work, SchemaDurability::Rebuildable) => &self.work_rebuildable,
+        }
+    }
+}
+
+static CURRENT_SCHEMA_REFERENCE: std::sync::OnceLock<SchemaReference> = std::sync::OnceLock::new();
 
 std::thread_local! {
     static BUILDING_SCHEMA_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -632,7 +667,14 @@ fn building_schema_reference() -> bool {
 }
 
 fn normalized_schema_definition(sql: &str) -> String {
-    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut normalized = String::with_capacity(sql.len());
+    for (index, token) in sql.split_whitespace().enumerate() {
+        if index > 0 {
+            normalized.push(' ');
+        }
+        normalized.push_str(token);
+    }
+    normalized
 }
 
 pub(super) fn different_build_store_error() -> StoreError {
@@ -668,7 +710,7 @@ fn stored_schema_definitions(connection: &Connection) -> Result<Vec<SchemaDefini
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn current_schema_reference() -> Result<&'static [SchemaDefinition], StoreError> {
+fn schema_reference() -> Result<&'static SchemaReference, StoreError> {
     if let Some(reference) = CURRENT_SCHEMA_REFERENCE.get() {
         return Ok(reference);
     }
@@ -677,15 +719,14 @@ fn current_schema_reference() -> Result<&'static [SchemaDefinition], StoreError>
     let reference = stored_schema_definitions(&store.connection)?;
     drop(store);
     drop(guard);
-    let _ = CURRENT_SCHEMA_REFERENCE.set(reference);
-    CURRENT_SCHEMA_REFERENCE
-        .get()
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            StoreError::InvalidControlProjection(
-                "current-schema reference was not initialized".into(),
-            )
-        })
+    let _ = CURRENT_SCHEMA_REFERENCE.set(SchemaReference::from_definitions(reference));
+    CURRENT_SCHEMA_REFERENCE.get().ok_or_else(|| {
+        StoreError::InvalidControlProjection("current-schema reference was not initialized".into())
+    })
+}
+
+fn current_schema_reference() -> Result<&'static [SchemaDefinition], StoreError> {
+    Ok(schema_reference()?.all.as_slice())
 }
 
 fn schema_object_matches_owner(definition: &SchemaDefinition, owner: SchemaOwner) -> bool {
@@ -758,31 +799,38 @@ pub(super) fn current_schema_definition_issue(
     owner: SchemaOwner,
     durability: SchemaDurability,
 ) -> Result<Option<String>, StoreError> {
-    let reference = current_schema_reference()?;
     let actual = stored_schema_definitions(connection)?;
+    current_schema_definition_issue_for_definitions(&actual, owner, durability)
+}
+
+fn current_schema_definition_issue_for_definitions(
+    actual: &[SchemaDefinition],
+    owner: SchemaOwner,
+    durability: SchemaDurability,
+) -> Result<Option<String>, StoreError> {
+    let reference = schema_reference()?;
+    if actual == reference.all.as_slice() {
+        return Ok(None);
+    }
     if durability == SchemaDurability::Durable
-        && let Some(issue) = orphan_fts_schema_issue(reference, &actual, owner)
+        && let Some(issue) = orphan_fts_schema_issue(&reference.all, actual, owner)
     {
         return Ok(Some(issue));
     }
-    let expected = reference
+    let expected = reference.expected(owner, durability);
+    let mut matching_actual = actual
         .iter()
         .filter(|definition| schema_object_matches_owner(definition, owner))
-        .filter(|definition| schema_object_matches_durability(definition, durability))
-        .cloned()
-        .collect::<Vec<_>>();
-    let actual = actual
-        .into_iter()
-        .filter(|definition| schema_object_matches_owner(definition, owner))
-        .filter(|definition| schema_object_matches_durability(definition, durability))
-        .collect::<Vec<_>>();
-    if actual == expected {
+        .filter(|definition| schema_object_matches_durability(definition, durability));
+    if matching_actual.clone().eq(expected.iter()) {
         return Ok(None);
     }
+    let actual = matching_actual.by_ref().collect::<Vec<_>>();
 
-    for definition in &expected {
+    for definition in expected {
         match actual
             .iter()
+            .copied()
             .find(|candidate| candidate.name == definition.name)
         {
             None => {
@@ -806,6 +854,7 @@ pub(super) fn current_schema_definition_issue(
         .collect::<HashSet<_>>();
     if let Some(unexpected) = actual
         .iter()
+        .copied()
         .find(|definition| !expected_names.contains(definition.name.as_str()))
     {
         return Ok(Some(format!(
@@ -1829,6 +1878,9 @@ const MAX_CONTROL_POLICY_OPERATION_INTENT_BYTES: usize = 96 * 1_024;
 const MAX_CONTROL_POLICY_OPERATION_RESULT_BYTES: usize = 16 * 1_024;
 const MAX_CONTROL_POLICY_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
+// Any new thread-local open/cold-init test hook added here must also be
+// checked in `has_cold_open_test_hooks()` so `open_in_memory()` bypasses its
+// template fast path whenever the hook is armed.
 #[cfg(test)]
 thread_local! {
     static CONTROL_POLICY_VERSION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -1918,6 +1970,20 @@ fn control_policy_version_load_count() -> usize {
 #[cfg(test)]
 fn fail_cold_schema_after_ddl() -> bool {
     FAIL_COLD_SCHEMA_AFTER_DDL.replace(false)
+}
+
+#[cfg(test)]
+fn has_cold_open_test_hooks() -> bool {
+    FAIL_COLD_SCHEMA_AFTER_DDL.get()
+        || FAIL_COLD_SCHEMA_BEFORE_COMMIT.get()
+        || BEFORE_COLD_LOCK.with(|slot| slot.borrow().is_some())
+        || BETWEEN_WORK_SCHEMA_PROBES.with(|slot| slot.borrow().is_some())
+        || BEFORE_OPEN_LOCK.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(test)]
+fn enter_schema_reference_build_guard() -> Result<SchemaReferenceBuildGuard, StoreError> {
+    SchemaReferenceBuildGuard::enter()
 }
 
 struct ControlPolicyProjection {

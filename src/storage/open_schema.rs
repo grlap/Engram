@@ -8,11 +8,11 @@ use super::{
     ObjectId, ObligationRuleSet, OpenWriteNeed, OptionalExtension, Path,
     ProjectPolicyAuthorityDecision, ProjectPolicyEpoch, ProjectPolicyOperation, SCHEMA_VERSION,
     SchemaDurability, SchemaOwner, Scope, SqliteStore, StoreError, TransactionBehavior, Utc,
-    current_schema_definition_issue, derived_project_memory_state_rows_on,
-    describe_host_path_policy, different_build_store_error, drop_schema_object, enum_name,
-    open_sqlite_file, params, publish_without_replacing, remove_store_files,
-    require_current_schema_marker, store_sidecars, unique_sibling_path,
-    validate_keyed_project_memory_shape, work,
+    current_schema_definition_issue, current_schema_definition_issue_for_definitions,
+    derived_project_memory_state_rows_on, describe_host_path_policy, different_build_store_error,
+    drop_schema_object, enum_name, open_sqlite_file, params, publish_without_replacing,
+    remove_store_files, require_current_schema_marker, store_sidecars, stored_schema_definitions,
+    unique_sibling_path, validate_keyed_project_memory_shape, work,
 };
 
 #[cfg(test)]
@@ -79,6 +79,11 @@ pub use store_copy::{CopyInterrupt, VerifiedStoreCopy};
 pub(crate) struct OperationWaitToken {
     ordinary_timeout: std::time::Duration,
     scope: lock_wait::CopyWaitScope,
+}
+
+#[cfg(test)]
+thread_local! {
+    static IN_MEMORY_TEMPLATE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -869,10 +874,110 @@ impl SqliteStore {
     pub fn open_in_memory_with_host_path_identity(
         identity: Option<HostPathPolicy>,
     ) -> Result<Self, StoreError> {
+        #[cfg(test)]
+        if !Self::has_in_memory_open_hooks() {
+            return Self::open_in_memory_from_template(identity);
+        }
+        Self::open_in_memory_cold(identity)
+    }
+
+    fn open_in_memory_cold(identity: Option<HostPathPolicy>) -> Result<Self, StoreError> {
         let connection = Connection::open_in_memory()?;
         #[cfg(test)]
         super::work_cost::sqlite::install(&connection);
         Self::from_connection(connection, identity)
+    }
+
+    #[cfg(test)]
+    fn has_in_memory_open_hooks() -> bool {
+        building_schema_reference()
+            || super::copy_trace::recording()
+            || super::has_cold_open_test_hooks()
+            || super::work_cost::sqlite::is_active()
+            || crate::phase_trace::active()
+            || crate::phase_trace::control::active()
+            || protocol_retry::has_injected()
+            || super::operation_deadline::current().is_some()
+            || super::control_runtime::request_budget::expiry().is_some()
+    }
+
+    #[cfg(test)]
+    const fn in_memory_template_slot(identity: Option<HostPathPolicy>) -> usize {
+        match identity {
+            None => 0,
+            Some(HostPathPolicy {
+                case_fold_paths: false,
+                windows_alias_rules: false,
+            }) => 1,
+            Some(HostPathPolicy {
+                case_fold_paths: false,
+                windows_alias_rules: true,
+            }) => 2,
+            Some(HostPathPolicy {
+                case_fold_paths: true,
+                windows_alias_rules: false,
+            }) => 3,
+            Some(HostPathPolicy {
+                case_fold_paths: true,
+                windows_alias_rules: true,
+            }) => 4,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_memory_template_hits() -> usize {
+        IN_MEMORY_TEMPLATE_HITS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(test)]
+    fn open_in_memory_from_template(identity: Option<HostPathPolicy>) -> Result<Self, StoreError> {
+        static TEMPLATES: [std::sync::OnceLock<Vec<u8>>; 5] =
+            [const { std::sync::OnceLock::new() }; 5];
+        IN_MEMORY_TEMPLATE_HITS.with(|hits| hits.set(hits.get() + 1));
+        let slot = &TEMPLATES[Self::in_memory_template_slot(identity)];
+        let template = if let Some(bytes) = slot.get() {
+            bytes.as_slice()
+        } else {
+            let guard = super::enter_schema_reference_build_guard()?;
+            let seed = Self::open_in_memory_cold(identity)?;
+            // Strip minted initial policy/authority records before caching the
+            // schema image so every cloned in-memory store mints its own
+            // distinct policy and authority ObjectIds and timestamp.
+            seed.connection.execute_batch(
+                "DELETE FROM control_policy_state;
+                 DELETE FROM control_policy_versions;
+                 DELETE FROM objects;",
+            )?;
+            let bytes = seed.connection.serialize(rusqlite::MAIN_DB)?.to_vec();
+            drop(seed);
+            drop(guard);
+            let _ = slot.set(bytes);
+            slot.get()
+                .ok_or_else(|| {
+                    StoreError::InvalidControlProjection(
+                        "in-memory store template was not initialized".into(),
+                    )
+                })?
+                .as_slice()
+        };
+        let mut connection = Connection::open_in_memory()?;
+        let mut cursor = std::io::Cursor::new(template);
+        connection.deserialize_read_exact(rusqlite::MAIN_DB, &mut cursor, template.len(), false)?;
+        LockWait::Timeout(lock_wait::store_lock_wait()).install(&connection)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        connection.pragma_update(Some("main"), "cache_size", -32_768_i64)?;
+        connection.execute_batch(crate::durability::sqlite_synchronous_normal())?;
+        connection.execute_batch("BEGIN IMMEDIATE;")?;
+        Self::initialize_control_policy_on(&connection)?;
+        connection.execute_batch("COMMIT;")?;
+        super::work_cost::sqlite::install(&connection);
+        Ok(Self {
+            connection,
+            connection_id: super::next_connection_id(),
+            writer_admission: None,
+            work_schema_version: crate::schema::WORK_SCHEMA_VERSION,
+            host_path_policy: identity,
+        })
     }
 
     fn from_connection(
@@ -1036,11 +1141,27 @@ impl SqliteStore {
         if store_has_schema && !core_store_exists {
             return Err(different_build_store_error());
         }
-        if core_store_exists && Self::current_core_durable_schema_issue(connection)?.is_some() {
+        let actual_schema = if core_store_exists {
+            Some(stored_schema_definitions(connection)?)
+        } else {
+            None
+        };
+        if let Some(actual) = actual_schema.as_deref()
+            && current_schema_definition_issue_for_definitions(
+                actual,
+                SchemaOwner::Core,
+                SchemaDurability::Durable,
+            )?
+            .is_some()
+        {
             return Err(different_build_store_error());
         }
         let allow_initialization = !store_has_schema;
-        work::preflight_schema(connection, allow_initialization)?;
+        work::preflight_schema_with_definitions(
+            connection,
+            allow_initialization,
+            actual_schema.as_deref(),
+        )?;
         if Self::sqlite_table_exists(connection, "control_changes")? {
             Self::require_task_local_cursor_schema(connection)?;
         }
@@ -1050,9 +1171,25 @@ impl SqliteStore {
         Self::preflight_control_policy_schema(connection)?;
         let control_policy_preexisted = Self::control_policy_preexisted(connection)?;
         enter(ControlPhase::SchemaInit);
-        let core_schema_complete = Self::current_core_schema_is_complete(connection)?;
+        let core_rebuildable_issue = match actual_schema.as_deref() {
+            Some(actual) => current_schema_definition_issue_for_definitions(
+                actual,
+                SchemaOwner::Core,
+                SchemaDurability::Rebuildable,
+            )?,
+            None => None,
+        };
+        let core_schema_complete = if core_store_exists && core_rebuildable_issue.is_none() {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM control_policy_state WHERE singleton = 1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
         if core_store_exists && !core_schema_complete {
-            let issue = Self::current_core_rebuildable_schema_issue(connection)?
+            let issue = core_rebuildable_issue
                 .unwrap_or_else(|| "the current schema inventory is incomplete".into());
             return Err(StoreError::InvalidControlProjection(format!(
                 "{}{issue}; run `engram doctor --repair-projections` explicitly",
@@ -1295,9 +1432,9 @@ impl SqliteStore {
                 [],
             )?;
         }
-        if core_schema_complete {
+        let work_schema_version = if core_schema_complete {
             Self::initialize_control_policy(connection, control_policy_preexisted)?;
-            work::initialize_schema(connection, allow_initialization)?;
+            work::initialize_schema(connection, allow_initialization)?
         } else {
             work::task_sync::evidence::create_schema(connection)?;
             Self::initialize_control_policy_on(connection)?;
@@ -1322,11 +1459,12 @@ impl SqliteStore {
                 )
                 .into());
             }
+            let version = work::schema_version(connection)?;
             connection.execute_batch("COMMIT;")?;
             guard.release();
             protocol_retry::enter_phase(phase, OpenPhase::StoreSetup)?;
-        }
-        let work_schema_version = work::schema_version(connection)?;
+            version
+        };
         Ok(OpenAttempt::Opened {
             work_schema_version,
         })
@@ -2174,24 +2312,6 @@ impl SqliteStore {
             invalid.push(finding);
         }
         Ok(())
-    }
-
-    fn current_core_schema_is_complete(connection: &Connection) -> Result<bool, StoreError> {
-        if !Self::sqlite_table_exists(connection, "objects")? {
-            return Ok(false);
-        }
-        if Self::current_core_durable_schema_issue(connection)?.is_some()
-            || Self::current_core_rebuildable_schema_issue(connection)?.is_some()
-        {
-            return Ok(false);
-        }
-        connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM control_policy_state WHERE singleton = 1)",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(StoreError::from)
     }
 
     fn preflight_host_path_policy(

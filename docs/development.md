@@ -233,16 +233,20 @@ filename producer fixture runs on Windows and non-Apple Unix targets; APFS
 requires valid UTF-8 filenames, so that fixture is not built on Apple targets.
 
 The default is eight test threads, or the number of available processors on a
-host with fewer, or four on a host that reports no usable count. It comes from
-one measurement, of the unit-test binary on a
-quiet 24-core Windows host: 68 s at four threads, 42 s at eight, 59 s at
-twelve and 119 s at twenty-four, while total processor time rose from 242 s to
-2210 s. Rebuilding the bundled SQLite without memory-status tracking, which
-was tried and not adopted, removed that rise in processor time and part of the
-extra wall time (38 s at eight threads, 66 s at twenty-four), but wall time
-still rose past eight threads, so the cause is only partly known. Other hosts
-and the other test binaries were not measured. Set `ENGRAM_TEST_THREADS` or
-`RUST_TEST_THREADS` to use another count.
+host with fewer, or four on a host that reports no usable count. That default
+came from an earlier measurement of the unit-test binary on a quiet 24-core
+Windows host: 68 s at four threads, 42 s at eight, 59 s at twelve and 119 s at
+twenty-four, while total processor time rose from 242 s to 2210 s; rebuilding
+bundled SQLite without memory-status tracking then removed that rise in
+processor time and part of the extra wall time (38 s at eight threads, 66 s at
+twenty-four), leaving wall time still rising past eight threads for reasons
+only partly isolated. `.cargo/config.toml` now sets
+`LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT"`
+so bundled SQLite removes the global `SQLITE_MUTEX_STATIC_MEM` and
+`SQLITE_MUTEX_STATIC_LRU` mutexes across concurrent connections (verified by
+the `PRAGMA compile_options` unit test), while keeping the default of eight
+test threads to avoid unmeasured regressions past eight. Set
+`ENGRAM_TEST_THREADS` or `RUST_TEST_THREADS` to use another count.
 
 The shell entry point tries to raise the file-descriptor soft limit to 16384,
 or to the hard limit when that is lower. When the host refuses, it asks for
