@@ -1045,6 +1045,33 @@ catch {
   return started ? { state: "alive", created: `ps:${started}` } : unknown("unreadable process start time");
 }
 
+// Resolve the name only for the refusal message. Native spawn remains
+// responsible for choosing Git, including relative PATH and link traversal.
+function gitPathForRefusal(root, env) {
+  const windows = process.platform === "win32";
+  const pathKey = windows ? Object.keys(env).sort().find((key) => key.toUpperCase() === "PATH") : "PATH";
+  const suppliedPath = pathKey === undefined ? undefined : env[pathKey];
+  const path = suppliedPath ?? (windows ? process.env.PATH ?? "" : "/usr/bin:/bin");
+  const directories = windows
+    ? (path.match(/(?:^|;)(?:"[^"]*"|'[^']*'|[^;]+)/gu) ?? [])
+      .map((entry) => entry.replace(/^;?["']?|["']$/gu, ""))
+    : path.split(delimiter);
+  if (windows && !Object.hasOwn(process.env, "NoDefaultCurrentDirectoryInExePath")) directories.unshift(root);
+  for (const directory of directories) {
+    // On POSIX follow links before interpreting ".." in a PATH entry.
+    const base = windows ? resolve(root, directory)
+      : isAbsolute(directory) ? directory : directory ? `${root}/${directory}` : root;
+    for (const name of windows ? ["git.com", "git.exe"] : ["git"]) {
+      const candidate = windows ? join(base, name) : `${base}/${name}`;
+      try {
+        if (!statSync(candidate).isFile()) continue;
+        if (!windows) accessSync(candidate, constants.X_OK);
+        return windows ? candidate : realpathSync.native(candidate);
+      } catch { /* continue searching */ }
+    }
+  }
+}
+
 export async function createRun({ root = repository, stages, notifyTo, requiredBinaryEnv = [], full = false, detached = false,
   item, nextTransition, input: runInput, requestMessageId, selectInput = false, commitInputStatus = captureCommitInputStatus }, env = process.env, registrationOptions = {}) {
   if (runInput !== undefined && runInput !== "commit") throw usageFailure("unsupported run input; use --input commit");
@@ -1071,15 +1098,20 @@ export async function createRun({ root = repository, stages, notifyTo, requiredB
   // The caller's discovery ceiling bounds where artifacts may be allocated.
   // It does not redirect Git and is not part of the owner's input measurement.
   if (env.GIT_CEILING_DIRECTORIES !== undefined) directoryEnv.GIT_CEILING_DIRECTORIES = env.GIT_CEILING_DIRECTORIES;
+  const lookupEnv = runInput === "commit" || selectInput ? directoryEnv : undefined;
   // A Git subprocess can be slow on a busy host; name it once after ten seconds.
   const git = warnWhileBlocking("run directory lookup", () => spawnSync("git",
     ["rev-parse", "--path-format=absolute", "--git-path", "review-runs"],
-    { cwd: root, encoding: "utf8", windowsHide: true,
-      ...(runInput === "commit" || selectInput ? { env: directoryEnv } : {}) }));
+    { cwd: root, encoding: "utf8", windowsHide: true, env: lookupEnv }));
   if (git.error || git.status !== 0) throw usageFailure(
     "git-run-directory-unavailable; run the launcher from a repository worktree with Git available");
+  const runHome = git.stdout.trim();
+  if (!isAbsolute(runHome)) {
+    const gitExecutable = namedIfSlow("Git executable lookup", () => gitPathForRefusal(root, lookupEnv ?? process.env));
+    throw usageFailure(`git-run-directory-relative; Git 2.31 or newer is required; resolved Git: ${gitExecutable === undefined ? "unavailable" : quote(gitExecutable)}`);
+  }
   const runId = `test-${randomUUID()}`;
-  const runDir = join(git.stdout.trim(), runId);
+  const runDir = join(runHome, runId);
   namedIfSlow("run directory creation", () => mkdirSync(runDir, { recursive: true, mode: 0o700 }));
   const request = { runId, root: resolve(root), stages, notifyTo, requiredBinaryEnv, full, detached,
     ...(sourceBinary ? { sourceBinary } : {}),

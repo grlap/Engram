@@ -11,7 +11,39 @@ import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics
 import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
-  const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord } = support;
+  const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord, copyLauncher } = support;
+test("launcher refuses old Git before creating a run directory", (t) => {
+  const root = fixtureHome("launcher-old-git-", t);
+  const local = copyLauncher(root);
+  const windows = process.platform === "win32";
+  const bin = windows ? join(root, "bin") : join(root, "toolchain", "bin");
+  mkdirSync(bin, { recursive: true });
+  const fakeGit = join(bin, windows ? "git.exe" : "git");
+  let pathEntry = bin;
+  if (windows) {
+    nodeFixtureExecutable(fakeGit);
+    writeFileSync(join(root, "rev-parse"), 'console.log(process.argv[2] + "\\n.git/review-runs");\n');
+  } else {
+    writeFileSync(fakeGit, '#!/bin/sh\nprintf "%s\\n" "$2" .git/review-runs\n', { mode: 0o700 });
+    const link = join(root, "current");
+    symlinkSync(bin, link);
+    // The kernel follows the symlink before ".." when searching PATH.
+    pathEntry = `${link}/../bin`;
+  }
+  const before = readdirSync(root).sort();
+  const fixtureEnv = withPrependedPath(env, pathEntry);
+  // POSIX uses PATH even if a differently cased variable appears first.
+  const launchEnv = windows ? fixtureEnv : { Path: "", ...fixtureEnv };
+  const result = spawnSync(process.execPath, [local, "focused", "--input", "commit", "--", process.execPath, "-e", ""],
+    { cwd: root, env: launchEnv, encoding: "utf8", windowsHide: true });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /^FAIL launcher: git-run-directory-relative; Git 2\.31 or newer is required;/u);
+  assert.ok(result.stderr.includes(JSON.stringify(windows ? fakeGit : realpathSync.native(fakeGit))), result.stderr);
+  assert.deepEqual(readdirSync(root).sort(), before);
+});
+
 for (const code of [0, 23]) {
   test(`fixture failures report child diagnostics before cleanup (exit ${code})`, async () => {
     const original = new assert.AssertionError({ message: "original fixture assertion", actual: "actual", expected: "expected", operator: "strictEqual" });
