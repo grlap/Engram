@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Removed real-time 60/120-second completion pass/fail cutoffs across the Windows HTTPS workflow supervisor, Rust tests, and JS fixture/launcher harnesses while preserving behavioral outcome checks, child custody (Windows JobObject/KillOnDrop + kernel ProbeGate + inherited stderr readiness, Linux /proc witness, Darwin ps+lsof witness), and simulated-time validation across 7 cumulative commits landed on origin/master through 2ab7fcb6d8f6e96102150da115f6d66db75177b4 (installed on Central as 63fe2bcca331c6973ee15f9207e0865cb537d562e14b9c9f39e2b97951cba82e, 7/7 stores ready) and verified 2/2 PASS by independent evaluation cea1de098c4645cf91f3d5922c3eab13.",
+    "completed_at": "2026-12-07T22:27:23.164907100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

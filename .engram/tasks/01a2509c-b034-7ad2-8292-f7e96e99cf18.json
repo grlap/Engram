@@ -16,12 +16,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "cancelled",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
-  "disposal_reason": null,
+  "disposal_reason": "All R51 Low items were resolved directly inside R52-R62 landed at edb1f94f42b5fd74eee2420cca6cebcc0beb28c1 under w-c909a7fadc9c.",
   "completion": null
 }

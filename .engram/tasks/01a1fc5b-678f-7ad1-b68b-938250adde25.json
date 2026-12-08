@@ -25,7 +25,18 @@
   "parent_id": "01a1947d-b015-7fa2-b76c-dd205a1454a3",
   "child_requirement": "required",
   "prerequisites": [],
-  "blockers": [],
+  "blockers": [
+    {
+      "blocker_id": "01a2531e-fa12-79a2-a6ed-cff805bf1f61",
+      "kind": "manual",
+      "detail": "Greg: luki zostaw na razie, nie zamykaj. Wznowienie po dyspozycji Grega, sygnał od Engram::Coordinator session-21331",
+      "created_by": {
+        "actor_id": "greg/gemini",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-08T00:47:48.516463200Z"
+    }
+  ],
   "superseded_by": null,
   "disposal_reason": null,
   "completion": null
