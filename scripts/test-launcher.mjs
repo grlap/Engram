@@ -700,6 +700,8 @@ const SLOW_TEST_THRESHOLD_MS = 10_000;
 export async function extractStageTimings(log, stageName) {
   const binaries = [];
   const tests = [];
+  const nodeGroups = new Map();
+  let nodeFailureDetails = false;
   let current = stageName;
   const read = (raw, tooLong) => {
     if (tooLong) return;
@@ -725,9 +727,23 @@ export async function extractStageTimings(log, stageName) {
       tests.push({ kind: "rust-test", stage: stageName, name: nextest[2], ms: Math.round(Number(nextest[1]) * 1000) });
       return;
     }
-    const nodeTestLine = /^\s*[✔✖]\s+(.+?)\s+\((\d+(?:\.\d+)?)ms\)$/u.exec(line);
+    // The spec reporter repeats failures with more detail after its summary.
+    if (line === "✖ failing tests:") nodeFailureDetails = true;
+    if (nodeFailureDetails) return;
+    // The Node spec reporter opens a group before printing its children.
+    // Its closing duration covers the group, so it is not an individual case.
+    const nodeGroup = /^([ \t]*)▶ (.+)$/u.exec(line);
+    if (nodeGroup) {
+      nodeGroups.set(nodeGroup[1], nodeGroup[2]);
+      return;
+    }
+    const nodeTestLine = /^([ \t]*)[✔✖]\s+(.+?)\s+\((\d+(?:\.\d+)?)ms\)$/u.exec(line);
     if (nodeTestLine) {
-      tests.push({ kind: "node-test", stage: stageName, name: nodeTestLine[1], ms: Math.round(Number(nodeTestLine[2])) });
+      const [, indent, name, ms] = nodeTestLine;
+      const group = nodeGroups.get(indent);
+      nodeGroups.delete(indent);
+      if (group === name) return;
+      tests.push({ kind: "node-test", stage: stageName, name, ms: Math.round(Number(ms)) });
     }
   };
   try { await eachLine(log, read); } catch { /* best-effort timing extraction */ }
@@ -777,11 +793,16 @@ export async function formatRunTimings(runDir) {
       lines.push(`  ${(bin.ms / 1000).toFixed(2).padStart(7)}s | ${bin.stage} | ${bin.target}`);
     }
   }
+  if (data.stages?.some(({ name, ms }) => (name === "rust" || name === "rust-scale") && ms !== null)) {
+    lines.push("Rust libtest has incomplete per-test timing. Slow-test warnings are lower bounds (>=).");
+  }
   if (data.slowestTests?.length) {
-    lines.push(`Slowest individual tests (threshold ${(data.slowThresholdMs / 1000).toFixed(0)}s):`);
+    lines.push(`Slowest individual tests with timing data (threshold ${(data.slowThresholdMs / 1000).toFixed(0)}s):`);
     for (const item of data.slowestTests.slice(0, 20)) {
       lines.push(`  ${item.atLeast ? ">=" : "  "}${(item.ms / 1000).toFixed(2).padStart(6)}s | ${item.stage} | ${item.name}`);
     }
+  } else {
+    lines.push("No individual test timings were available in the retained logs.");
   }
   return `${lines.join("\n")}\n`;
 }
