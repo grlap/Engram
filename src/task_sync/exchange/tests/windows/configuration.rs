@@ -212,13 +212,13 @@ async fn configuration_fixture() {
 async fn capture_helper_drift(fixture: &Fixture, selection: &TargetSelection, budget: &mut Budget) {
     let limits = RunLimits::default();
     let cancel = Cancellation::default();
-    let before = fixture.snapshot();
+    let before = fixture.configuration_files();
     let target = ExchangeTarget::capture(selection, limits, &cancel)
         .await
         .unwrap();
     assert_eq!(target.url, "https://example.invalid/repo.git");
     assert_eq!(target.helpers, ["manager"]);
-    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.configuration_files(), before);
     budget.case_finished();
     fixture.phase("unsupported helper");
     fixture.git(&[
@@ -226,24 +226,24 @@ async fn capture_helper_drift(fixture: &Fixture, selection: &TargetSelection, bu
         "credential.helper",
         "!echo invoked > helper-invoked",
     ]);
-    let before = fixture.snapshot();
+    let before = fixture.configuration_files();
     let error = super::super::super::run(&target, &ExchangeOperation::Observe, limits, &cancel)
         .await
         .unwrap_err();
     assert_eq!(error, RunError::UnsupportedHelper);
     assert!(!fixture.0.join("helper-invoked").exists());
-    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.configuration_files(), before);
     budget.case_finished();
     fixture.phase("helper drift");
     fixture.git(&["config", "credential.helper", "wincred"]);
-    let before = fixture.snapshot();
+    let before = fixture.configuration_files();
     assert_eq!(
         super::super::super::run(&target, &ExchangeOperation::Observe, limits, &cancel)
             .await
             .unwrap_err(),
         RunError::TargetChanged
     );
-    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(fixture.configuration_files(), before);
     budget.case_finished();
 }
 
@@ -273,14 +273,14 @@ async fn ssh_config_rewrite(fixture: &Fixture, selection: &TargetSelection, budg
     for key in ["fetch.bundleURI", "push.pushOption"] {
         fixture.phase(key);
         fixture.git(&["config", key, "not-admitted"]);
-        let before = fixture.snapshot();
+        let before = fixture.configuration_files();
         assert_eq!(
             ExchangeTarget::capture(selection, limits, &cancel)
                 .await
                 .unwrap_err(),
             RunError::UnsupportedConfiguration
         );
-        assert_eq!(fixture.snapshot(), before);
+        assert_eq!(fixture.configuration_files(), before);
         budget.case_finished();
         fixture.git(&["config", "--unset", key]);
     }

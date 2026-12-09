@@ -450,6 +450,50 @@ fn capture_dir_recursive(
     }
 }
 
+#[allow(dead_code)]
+pub(crate) type PathSnapshot = std::collections::BTreeMap<PathBuf, PathState>;
+
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathState {
+    Directory,
+    File(Vec<u8>),
+    Symlink(std::ffi::OsString),
+}
+
+/// Capture the selected paths, including bytes, empty directories and raw link
+/// targets. Missing paths are omitted. Use ordinary directories as ancestors
+/// of each selected path: the final component and entries discovered under it
+/// are inspected without following links. Select a link itself to compare it.
+#[allow(dead_code)]
+pub(crate) fn snapshot_paths(paths: impl IntoIterator<Item = PathBuf>) -> PathSnapshot {
+    fn collect(path: &Path, state: &mut PathSnapshot) {
+        let kind = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("inspect {}: {error}", path.display()),
+        };
+        let entry = if kind.is_symlink() {
+            PathState::Symlink(fs::read_link(path).unwrap().into_os_string())
+        } else if kind.is_dir() {
+            for child in fs::read_dir(path).unwrap() {
+                collect(&child.unwrap().path(), state);
+            }
+            PathState::Directory
+        } else {
+            assert!(kind.is_file(), "unexpected entry: {}", path.display());
+            PathState::File(fs::read(path).unwrap())
+        };
+        state.insert(path.to_owned(), entry);
+    }
+
+    let mut state = PathSnapshot::new();
+    for path in paths {
+        collect(&path, &mut state);
+    }
+    state
+}
+
 /// Creates a unique fixture in the run directory `root`, which must lie
 /// directly in `product_root` (a `target/tmp/engram`). Nothing is created
 /// until `target/`, `target/tmp` and `product_root` are known not to be links.

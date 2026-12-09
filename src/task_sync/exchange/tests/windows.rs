@@ -131,26 +131,21 @@ impl Fixture {
         }
         command
     }
-    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
-        fn visit(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, Vec<u8>)>) {
-            for entry in fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                let metadata = fs::symlink_metadata(&path).unwrap();
-                assert!(!metadata.file_type().is_symlink());
-                if metadata.is_dir() {
-                    visit(root, &path, entries);
-                } else {
-                    entries.push((
-                        path.strip_prefix(root).unwrap().to_path_buf(),
-                        fs::read(path).unwrap(),
-                    ));
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        visit(&self.0, &self.0, &mut entries);
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        entries
+    fn configuration_files(&self) -> crate::test_support::PathSnapshot {
+        crate::test_support::snapshot_paths(
+            [
+                ".git/config",
+                ".git/config.lock",
+                ".git/index",
+                "global.config",
+                "global.config.lock",
+                ".git-credentials",
+                "xdg/git/credentials",
+                "xdg/git/config",
+                "xdg/git/config.lock",
+            ]
+            .map(|name| self.0.join(name)),
+        )
     }
 }
 

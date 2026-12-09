@@ -626,6 +626,7 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+    use crate::test_support::{PathState, snapshot_paths};
     use engram::domain::{CompletionLanding, WorkId};
 
     #[test]
@@ -890,50 +891,6 @@ mod tests {
             .to_owned()
     }
 
-    #[derive(Debug, Eq, PartialEq)]
-    enum SnapshotEntry {
-        Directory,
-        File(Vec<u8>),
-        Symlink(std::ffi::OsString),
-    }
-
-    fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, SnapshotEntry> {
-        fn collect(
-            root: &Path,
-            directory: &Path,
-            files: &mut std::collections::BTreeMap<PathBuf, SnapshotEntry>,
-        ) {
-            for entry in std::fs::read_dir(directory).unwrap_or_else(|error| {
-                panic!("snapshot directory {}: {error}", directory.display())
-            }) {
-                let path = entry.expect("snapshot entry").path();
-                let relative = path.strip_prefix(root).expect("snapshot root").to_owned();
-                let kind = std::fs::symlink_metadata(&path)
-                    .unwrap_or_else(|error| panic!("snapshot metadata {}: {error}", path.display()))
-                    .file_type();
-                if kind.is_symlink() {
-                    let target = std::fs::read_link(&path).unwrap_or_else(|error| {
-                        panic!("snapshot link {}: {error}", path.display())
-                    });
-                    files.insert(relative, SnapshotEntry::Symlink(target.into_os_string()));
-                } else if kind.is_dir() {
-                    files.insert(relative, SnapshotEntry::Directory);
-                    collect(root, &path, files);
-                } else if kind.is_file() {
-                    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
-                        panic!("snapshot bytes {}: {error}", path.display())
-                    });
-                    files.insert(relative, SnapshotEntry::File(bytes));
-                } else {
-                    panic!("unsupported snapshot entry {}: {kind:?}", path.display());
-                }
-            }
-        }
-        let mut files = std::collections::BTreeMap::new();
-        collect(directory, directory, &mut files);
-        files
-    }
-
     #[test]
     fn fixture_snapshot_preserves_bytes_and_links_without_following_targets() {
         let home = crate::test_support::temp_home().expect("scratch directory");
@@ -969,17 +926,22 @@ mod tests {
                 std::io::ErrorKind::NotFound
             }
         );
-        let before = snapshot(&tree);
+        let capture = || {
+            snapshot_paths(
+                ["empty", "bytes", "link", "dangling", "cycle"].map(|name| tree.join(name)),
+            )
+        };
+        let before = capture();
         assert_eq!(before.len(), 5);
-        assert_eq!(before[Path::new("empty")], SnapshotEntry::Directory);
+        assert_eq!(before[&tree.join("empty")], PathState::Directory);
         assert_eq!(
-            before[Path::new("bytes")],
-            SnapshotEntry::File(vec![0, 255, 10])
+            before[&tree.join("bytes")],
+            PathState::File(vec![0, 255, 10])
         );
         for name in ["link", "dangling", "cycle"] {
             assert_eq!(
-                before[Path::new(name)],
-                SnapshotEntry::Symlink(
+                before[&tree.join(name)],
+                PathState::Symlink(
                     std::fs::read_link(tree.join(name))
                         .unwrap()
                         .into_os_string()
@@ -987,17 +949,17 @@ mod tests {
             );
         }
         std::fs::write(first.join("same"), b"changed outside snapshot").unwrap();
-        assert_eq!(snapshot(&tree), before);
+        assert_eq!(capture(), before);
         std::fs::write(first.join("same"), b"equal target bytes").unwrap();
         crate::test_support::remove_dir_link(&link);
         crate::test_support::make_dir_link(&second, &link);
-        assert_ne!(snapshot(&tree), before);
+        assert_ne!(capture(), before);
         for entry in [&link, &dangling, &cycle] {
             crate::test_support::remove_dir_link(entry);
         }
-        let ordinary = snapshot(&tree);
+        let ordinary = capture();
         std::fs::write(tree.join("bytes"), [0, 254, 10]).unwrap();
-        assert_ne!(snapshot(&tree), ordinary);
+        assert_ne!(capture(), ordinary);
     }
 
     #[test]
@@ -1007,8 +969,8 @@ mod tests {
             let changed = PathBuf::from(spelling);
             assert_eq!(original, changed);
             assert_ne!(
-                SnapshotEntry::Symlink(original.clone().into_os_string()),
-                SnapshotEntry::Symlink(changed.into_os_string())
+                PathState::Symlink(original.clone().into_os_string()),
+                PathState::Symlink(changed.into_os_string())
             );
         }
     }
@@ -1026,28 +988,20 @@ mod tests {
         std::os::unix::fs::symlink("../first", &link).unwrap();
         let dangling = tree.join("dangling");
         std::os::unix::fs::symlink("../missing", &dangling).unwrap();
-        let before = snapshot(&tree);
+        let capture = || snapshot_paths(["link", "dangling"].map(|name| tree.join(name)));
+        let before = capture();
         assert_eq!(before.len(), 2);
-        assert_eq!(
-            before[Path::new("link")],
-            SnapshotEntry::Symlink("../first".into())
-        );
-        assert_eq!(
-            before[Path::new("dangling")],
-            SnapshotEntry::Symlink("../missing".into())
-        );
+        assert_eq!(before[&link], PathState::Symlink("../first".into()));
+        assert_eq!(before[&dangling], PathState::Symlink("../missing".into()));
         for spelling in [".././first", "../first/"] {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(spelling, &link).unwrap();
-            assert_ne!(snapshot(&tree), before);
-            assert_eq!(
-                snapshot(&tree)[Path::new("link")],
-                SnapshotEntry::Symlink(spelling.into())
-            );
+            assert_ne!(capture(), before);
+            assert_eq!(capture()[&link], PathState::Symlink(spelling.into()));
         }
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("../second", &link).unwrap();
-        assert_ne!(snapshot(&tree), before);
+        assert_ne!(capture(), before);
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&dangling).unwrap();
     }
@@ -1064,7 +1018,31 @@ mod tests {
         std::fs::write(victim.join("untouched.txt"), b"victim").expect("victim content");
         git(&victim, &["add", "untouched.txt"]);
         git(&victim, &["commit", "-q", "-m", "victim"]);
-        let before = snapshot(&victim);
+        // These are the checkout and Git paths init, add, commit and worktree add
+        // could change if the inherited routing took effect.
+        let victim_paths = [
+            "untouched.txt",
+            "content.txt",
+            "linked.txt",
+            ".git/HEAD",
+            ".git/HEAD.lock",
+            ".git/COMMIT_EDITMSG",
+            ".git/config",
+            ".git/config.lock",
+            ".git/index",
+            ".git/index.lock",
+            ".git/refs",
+            ".git/logs",
+            ".git/objects",
+            ".git/worktrees",
+            ".git/shallow",
+            ".git/info/grafts",
+            ".git/description",
+            ".git/info/exclude",
+            ".git/hooks",
+        ];
+        let victim_state = || snapshot_paths(victim_paths.map(|name| victim.join(name)));
+        let before = victim_state();
         let victim_git = victim.join(".git");
         let run = |repository: &Path, args: &[&str]| {
             let mut command = Command::new("git");
@@ -1146,9 +1124,9 @@ mod tests {
             Some(128)
         );
         assert_eq!(
-            snapshot(&victim),
+            victim_state(),
             before,
-            "victim tree and Git bytes changed"
+            "victim checkout or Git state changed"
         );
     }
 

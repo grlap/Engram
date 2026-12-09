@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::BTreeMap;
 
 fn command(fixture: &Fixture, context: &str, from_environment: bool) -> Command {
     let mut command = fixture.command(&fixture.root, &fixture.code.join(".engram-project"));
@@ -12,19 +11,19 @@ fn command(fixture: &Fixture, context: &str, from_environment: bool) -> Command 
     command
 }
 
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut result = BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            result.insert(path.clone(), None);
-            result.extend(snapshot(&path));
-        } else {
-            let bytes = fs::read(&path).unwrap();
-            result.insert(path, Some(bytes));
-        }
-    }
-    result
+fn prepare_state(fixture: &Fixture) -> test_support::PathSnapshot {
+    let store =
+        engram::project_database_path(&fixture.home, &engram::ProjectId("fixture-project".into()));
+    // The linked-worktree administration holds the index, intent, lock and
+    // any pending files. The store directory includes settings and sidecars.
+    test_support::snapshot_paths([
+        fixture.root.clone(),
+        fixture.code.join(".engram"),
+        fixture.admin.clone(),
+        fixture.common.join("config"),
+        fixture.common.join("index"),
+        store.parent().unwrap().to_owned(),
+    ])
 }
 
 #[test]
@@ -50,7 +49,7 @@ fn setup_actor_context_prepare_preserves_raw_text_and_first_attribution() {
                 fixture.intent()["attribution"]["actor_context"],
                 serde_json::to_value(expected).unwrap()
             );
-            let before = snapshot(fixture.owned.path());
+            let before = prepare_state(&fixture);
             let output = command(&fixture, "different valid context", from_environment)
                 .output()
                 .unwrap();
@@ -62,7 +61,7 @@ fn setup_actor_context_prepare_preserves_raw_text_and_first_attribution() {
             let repeated: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(repeated["operation"], first["operation"]);
             assert_eq!(repeated["repeated"], true);
-            assert_eq!(snapshot(fixture.owned.path()), before);
+            assert_eq!(prepare_state(&fixture), before);
             task_sync_opt_in::assert_no_database(&fixture.home);
         }
     }
@@ -80,7 +79,7 @@ fn setup_actor_context_prepare_refuses_invalid_raw_text_before_state() {
             "   ".into(),
             "a".repeat(4097),
         ] {
-            let before = snapshot(fixture.owned.path());
+            let before = prepare_state(&fixture);
             let output = command(&fixture, &context, from_environment)
                 .output()
                 .unwrap();
@@ -93,7 +92,7 @@ fn setup_actor_context_prepare_refuses_invalid_raw_text_before_state() {
                 "{error}"
             );
             assert!(!error.contains("secret-context"), "{error}");
-            assert_eq!(snapshot(fixture.owned.path()), before);
+            assert_eq!(prepare_state(&fixture), before);
             assert!(!fixture.intent_path().exists());
             assert!(!fixture.admin.join("engram-task-sync-setup.lock").exists());
             task_sync_opt_in::assert_no_database(&fixture.home);

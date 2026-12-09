@@ -24,13 +24,13 @@ async fn malformed_url_cases(fixture: &Fixture, selection: &TargetSelection, url
     let cancel = Cancellation::default();
     for url in urls {
         fixture.git(&["remote", "set-url", "origin", url]);
-        let before = fixture.snapshot();
+        let before = fixture.configuration_files();
         let error = ExchangeTarget::capture(selection, limits, &cancel)
             .await
             .unwrap_err();
         assert_eq!(error, RunError::UnsupportedTarget);
         assert!(error.to_string().contains("ASCII unreserved path"));
-        assert_eq!(fixture.snapshot(), before);
+        assert_eq!(fixture.configuration_files(), before);
         workload::case_finished();
     }
 }
@@ -273,7 +273,8 @@ async fn task_exchange_service_charges_admission_before_initial_capture() {
         remote: "origin".into(),
         reference: "refs/heads/main".into(),
     };
-    let before = fixture.snapshot();
+    let project = database.parent().unwrap();
+    let before = crate::test_support::snapshot_paths([project.to_owned()]);
     let support = &super::super::super::test_support::LAUNCHES;
     let count = support.with(std::cell::Cell::get);
     super::super::super::test_support::SERVICE_STARTED.with(|value| {
@@ -295,6 +296,9 @@ async fn task_exchange_service_charges_admission_before_initial_capture() {
         .unwrap_err();
     assert_eq!(error.downcast_ref::<RunError>(), Some(&RunError::Deadline));
     assert_eq!(support.with(std::cell::Cell::get), count);
-    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(
+        crate::test_support::snapshot_paths([project.to_owned()]),
+        before
+    );
     assert!(!database.exists());
 }

@@ -33,7 +33,7 @@ fn setup_actor_context_materialize_preserves_raw_text_and_first_attribution() {
             ));
             let journal: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
             assert_eq!(journal["attribution"]["actor_context"], expected);
-            let before = snapshot(fixture.owned.path());
+            let before = fixture.materialize_state();
             let output = command(&fixture, "different valid context", from_environment)
                 .output()
                 .unwrap();
@@ -41,7 +41,7 @@ fn setup_actor_context_materialize_preserves_raw_text_and_first_attribution() {
             assert_eq!(repeated["operation"], first["operation"]);
             assert_eq!(repeated["repeated"], true);
             assert_eq!(repeated["attribution"], first["attribution"]);
-            assert_eq!(snapshot(fixture.owned.path()), before);
+            assert_eq!(fixture.materialize_state(), before);
             assert_eq!(
                 fs::read(&fixture.store).unwrap(),
                 b"source must not be opened as SQLite"
@@ -62,7 +62,7 @@ fn setup_actor_context_materialize_refuses_invalid_raw_text_before_state() {
             "   ".into(),
             "a".repeat(4097),
         ] {
-            let before = snapshot(fixture.owned.path());
+            let before = fixture.materialize_state();
             let output = command(&fixture, &context, from_environment)
                 .output()
                 .unwrap();
@@ -75,7 +75,7 @@ fn setup_actor_context_materialize_refuses_invalid_raw_text_before_state() {
                 "{error}"
             );
             assert!(!error.contains("secret-context"), "{error}");
-            assert_eq!(snapshot(fixture.owned.path()), before);
+            assert_eq!(fixture.materialize_state(), before);
         }
     }
 }

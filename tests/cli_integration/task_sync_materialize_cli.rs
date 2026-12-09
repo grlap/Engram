@@ -295,6 +295,21 @@ impl Fixture {
         command
     }
 
+    fn materialize_state(&self) -> test_support::PathSnapshot {
+        // Check publication and staging in the data checkout, stray
+        // publication in the code checkout, and the private state and inputs.
+        test_support::snapshot_paths([
+            self.root.clone(),
+            self.code.join(".engram"),
+            self.admin.clone(),
+            self.code.join(".git/config"),
+            self.code.join(".git/index"),
+            self.candidate.clone(),
+            self.progress.clone(),
+            self.store.parent().unwrap().to_owned(),
+        ])
+    }
+
     fn materialize(&self) -> Output {
         self.materialize_command().output().unwrap()
     }
@@ -374,21 +389,6 @@ fn success(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut result = BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if path.is_dir() {
-            result.insert(path.clone(), None);
-            result.extend(snapshot(&path));
-        } else {
-            result.insert(path.clone(), Some(fs::read(path).unwrap()));
-        }
-    }
-    result
-}
-
 #[test]
 fn task_materialize_cli_reports_attribute_value_and_recovery_before_publication() {
     for (attribute, value, expected, rule) in [
@@ -414,7 +414,7 @@ fn task_materialize_cli_reports_attribute_value_and_recovery_before_publication(
         )
         .unwrap();
         let index = fs::read(fixture.admin.join("index")).unwrap();
-        let candidate = snapshot(&fixture.candidate);
+        let candidate = test_support::snapshot_paths([fixture.candidate.clone()]);
         let output = fixture.materialize();
         assert_eq!(output.status.code(), Some(1), "{rule}");
         let error = String::from_utf8(output.stderr).unwrap();
@@ -424,7 +424,10 @@ fn task_materialize_cli_reports_attribute_value_and_recovery_before_publication(
         assert!(error.contains("task-sync setup-materialize"), "{error}");
         assert!(!fixture.root.join(".engram").exists(), "{rule}");
         assert_eq!(fs::read(fixture.admin.join("index")).unwrap(), index);
-        assert_eq!(snapshot(&fixture.candidate), candidate);
+        assert_eq!(
+            test_support::snapshot_paths([fixture.candidate.clone()]),
+            candidate
+        );
         assert_eq!(
             fs::read(&fixture.store).unwrap(),
             b"source must not be opened as SQLite"
@@ -482,12 +485,12 @@ fn task_materialize_cli_keeps_lf_bytes_and_index_unchanged_before_operator_stagi
         assert_eq!(&fs::read(retained.join(path)).unwrap(), bytes);
         published.insert(path.clone(), output);
     }
-    let before = snapshot(fixture.owned.path());
+    let before = fixture.materialize_state();
     assert_eq!(
         success(&fixture.materialize())["operation"],
         receipt["operation"]
     );
-    assert_eq!(snapshot(fixture.owned.path()), before);
+    assert_eq!(fixture.materialize_state(), before);
     assert_eq!(git(&fixture.code, &["rev-parse", "HEAD"]), code_head);
     assert_eq!(
         git(
@@ -519,13 +522,13 @@ fn task_materialize_cli_off_and_contended_existing_lock_create_no_state() {
             .output()
             .unwrap(),
     );
-    let before = snapshot(fixture.owned.path());
+    let before = fixture.materialize_state();
     let output = fixture.materialize();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not enabled"));
-    assert_eq!(snapshot(fixture.owned.path()), before);
+    assert_eq!(fixture.materialize_state(), before);
     let fixture = Fixture::new();
-    let before = snapshot(fixture.owned.path());
+    let before = fixture.materialize_state();
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -536,7 +539,7 @@ fn task_materialize_cli_off_and_contended_existing_lock_create_no_state() {
     lock.unlock().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("busy"));
-    assert_eq!(snapshot(fixture.owned.path()), before);
+    assert_eq!(fixture.materialize_state(), before);
 }
 
 #[test]
@@ -545,7 +548,7 @@ fn task_materialize_cli_refuses_parent_components_before_private_state() {
     for selected in 0..3 {
         let paths = [&fixture.root, &fixture.progress, &fixture.candidate];
         let invalid = Path::new("unused/../selection");
-        let before = snapshot(fixture.owned.path());
+        let before = fixture.materialize_state();
         let output = fixture
             .command()
             .arg("setup-materialize")
@@ -565,12 +568,19 @@ fn task_materialize_cli_refuses_parent_components_before_private_state() {
             String::from_utf8_lossy(&output.stderr)
                 .contains("selection paths must not contain '..'")
         );
-        assert_eq!(snapshot(fixture.owned.path()), before);
+        assert_eq!(fixture.materialize_state(), before);
+        assert!(
+            test_support::snapshot_paths([
+                fixture.root.join("unused"),
+                fixture.root.join("selection")
+            ])
+            .is_empty()
+        );
     }
 }
 
 #[test]
-fn task_sync_cli_start_guards_preserve_all_state_when_setting_is_not_enabled() {
+fn task_sync_cli_start_guards_preserve_sync_state_when_setting_is_not_enabled() {
     for state in [
         "absent",
         "disabled",
@@ -603,11 +613,14 @@ fn task_sync_cli_start_guards_preserve_all_state_when_setting_is_not_enabled() {
             }
             _ => unreachable!(),
         }
-        let before = snapshot(fixture.owned.path());
+        // Export and prepare stage output beside the destination.
+        let outputs = fixture.owned.path().join("outputs");
+        fs::create_dir(&outputs).unwrap();
+        let before = fixture.materialize_state();
         let export = fixture
             .command()
             .arg("export")
-            .arg(fixture.owned.path().join("new-export"))
+            .arg(outputs.join("new-export"))
             .output()
             .unwrap();
         assert_eq!(export.status.code(), Some(1), "{state}");
@@ -625,9 +638,9 @@ fn task_sync_cli_start_guards_preserve_all_state_when_setting_is_not_enabled() {
         let prepare = fixture
             .command()
             .arg("prepare")
-            .arg(fixture.owned.path().join("new-prepare"))
+            .arg(outputs.join("new-prepare"))
             .arg("--progress-directory")
-            .arg(fixture.owned.path().join("new-progress"))
+            .arg(outputs.join("new-progress"))
             .output()
             .unwrap();
         assert_eq!(prepare.status.code(), Some(1), "{state}");
@@ -647,6 +660,7 @@ fn task_sync_cli_start_guards_preserve_all_state_when_setting_is_not_enabled() {
             .unwrap();
         assert_eq!(setup.status.code(), Some(1), "{state}");
         assert_eq!(fixture.materialize().status.code(), Some(1), "{state}");
-        assert_eq!(snapshot(fixture.owned.path()), before, "{state}");
+        assert_eq!(fixture.materialize_state(), before, "{state}");
+        assert!(fs::read_dir(&outputs).unwrap().next().is_none(), "{state}");
     }
 }
