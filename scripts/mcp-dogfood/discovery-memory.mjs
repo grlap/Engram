@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { closeFixtureClients } from "../test-temp.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { after } from "node:test";
+import { promisify } from "node:util";
 import { assertTerseShow } from "../terse-show-assertions.mjs";
 
 export function registerStatusRecovery(support) {
@@ -1178,11 +1179,11 @@ test("note and history windows continue through CLI and MCP with complete detail
     const first = receipt(await client.call("show", { work_ref, notes: true }));
     assert.equal(first.notes.at(-1).summary, bodies.at(-1));
     assert.ok(first.notes_window.after);
+    const runCli = promisify(execFile);
     const seen = [];
     let after;
-    do {
-      const result = await client.call("show", { work_ref, notes: true, after });
-      const page = receipt(result);
+    let page = receipt(await client.call("show", { work_ref, notes: true, after }));
+    for (;;) {
       assert.equal(page.notes_window.byte_budget, 12288);
       if (after) {
         assert.deepEqual(page.work, { short_ref: work_ref, title: "Window traversal" });
@@ -1192,17 +1193,29 @@ test("note and history windows continue through CLI and MCP with complete detail
         assert.equal(page.full_detail, `engram work show '${work_ref}'`);
         assert.equal(JSON.stringify(page).match(/"title":/gu)?.length, 1);
       }
-      const shell = cli("show", work_ref, "--notes", ...(after ? ["--after", after] : []), "--json");
-      assert.equal(shell.status, 0, shell.stderr);
-      assert.ok(Buffer.byteLength(shell.stdout) <= 12288);
-      assertRecordParity(JSON.parse(shell.stdout), page);
       assert.ok(Buffer.byteLength(JSON.stringify(page)) < 12288);
       assert.equal(page.notes_window.newer, seen.length);
       assert.equal(page.notes_omitted, bodies.length - page.notes.length);
       seen.push(...page.notes.toReversed().map(({ summary }) => summary));
-      after = page.notes_window.after;
       assert.ok(seen.length <= bodies.length);
-    } while (after);
+
+      const args = [...context, "show", work_ref, "--notes", ...(after ? ["--after", after] : []), "--json"];
+      const nextAfter = page.notes_window.after;
+      // Read each page over MCP before checking it over CLI. Only the next
+      // MCP page overlaps the CLI check, and both reads settle before cleanup.
+      const [shell, nextPage] = await Promise.allSettled([
+        runCli(binary, args, { cwd: root, encoding: "utf8" }),
+        nextAfter ? client.call("show", { work_ref, notes: true, after: nextAfter }) : undefined,
+      ]);
+      if (shell.status === "rejected") throw shell.reason;
+      const { stdout } = shell.value;
+      assert.ok(Buffer.byteLength(stdout) <= 12288);
+      assertRecordParity(JSON.parse(stdout), page);
+      if (!nextAfter) break;
+      if (nextPage.status === "rejected") throw nextPage.reason;
+      after = nextAfter;
+      page = receipt(nextPage.value);
+    }
     assert.deepEqual(seen.toReversed(), bodies);
     structuredError(await client.call("show", { work_ref, history: true, after: first.notes_window.after }), "work_show_cursor_invalid");
     const huge = `next:\n${"ü detail\n".repeat(2500)}END`;
