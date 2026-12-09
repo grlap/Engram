@@ -278,7 +278,10 @@ fn wait(child: &mut Child, bound: Duration) -> GitRun {
                 });
                 #[cfg(not(test))]
                 let injected: Option<Duration> = None;
+                #[cfg(test)]
                 let elapsed = injected.unwrap_or_else(|| started.elapsed());
+                #[cfg(not(test))]
+                let elapsed = started.elapsed();
                 if elapsed >= bound {
                     GitRun::TimedOut
                 } else {
