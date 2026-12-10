@@ -24,7 +24,7 @@
 //! naming the tasks the located failure involves.
 //! Each removal is independently rechecked at its writer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod relations;
 
@@ -84,6 +84,9 @@ pub(super) struct Prospective<'a> {
     /// Snapshots of the validated resolved scope, including added tasks.
     snapshots: HashMap<WorkId, crate::WorkGraphSnapshotItem>,
     notes_included: bool,
+    /// The peer's shared history can be admitted while the task's local
+    /// planning and relations remain part of the effective native graph.
+    pub(super) preserve_planning: BTreeSet<WorkId>,
 }
 
 impl<'a> Prospective<'a> {
@@ -127,6 +130,7 @@ impl<'a> Prospective<'a> {
             current_roots,
             snapshots,
             notes_included: project.notes_included,
+            preserve_planning: BTreeSet::new(),
         }
     }
 
@@ -849,7 +853,9 @@ pub(super) fn apply_on(
         // roots only for tasks whose changes will actually be applied.
         let mut expected_roots = prospective.current_roots.clone();
         for task in selected.tasks.iter().filter(|task| !task.is_unchanged()) {
-            if let Some(root) = prospective.roots.get(&task.id) {
+            if !prospective.preserve_planning.contains(&task.id)
+                && let Some(root) = prospective.roots.get(&task.id)
+            {
                 expected_roots.insert(task.id, *root);
             }
         }
@@ -1061,6 +1067,7 @@ fn effective_documents(
         .collect::<HashMap<_, _>>();
     for task in &plan.tasks {
         match task.delta {
+            TaskDelta::Changed(_) if prospective.preserve_planning.contains(&task.id) => {}
             TaskDelta::Changed(_) | TaskDelta::Added => {
                 effective.insert(task.id, prospective.resolved_task(task.id)?.clone());
             }

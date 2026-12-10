@@ -261,6 +261,11 @@ enum TaskSyncCommand {
         /// Consume the advertised memory component after task application.
         #[arg(long)]
         include_memories: bool,
+        /// Apply only these task IDs from the data branch's committed HEAD.
+        #[arg(long = "task", value_name = "UUID", conflicts_with_all = [
+            "basis", "empty_basis", "rebuild", "include_memories", "task_resolution", "memory_resolution"
+        ])]
+        tasks: Vec<uuid::Uuid>,
         /// Import a committed agent resolution against its exact task-text comparisons.
         #[arg(long, value_name = "JSON", conflicts_with_all = ["basis", "empty_basis", "rebuild"])]
         task_resolution: Option<PathBuf>,
@@ -984,6 +989,7 @@ fn run_folder_exchange(
             rebuild,
             dry_run,
             include_memories,
+            tasks,
             task_resolution,
             memory_resolution,
             mark_untagged_seeds,
@@ -991,6 +997,25 @@ fn run_folder_exchange(
         } => {
             let outcome = (|| -> Result<(TaskSyncImportResult, bool)> {
                 service.require_task_sync_enabled()?;
+                if !tasks.is_empty() {
+                    let data =
+                        engram::task_sync::data_worktree::DataWorktree::observe_committed_project(
+                            project_file,
+                            selected_project,
+                            &branch,
+                        )?;
+                    data.select_admitted_folder(&path)?;
+                    let ids = tasks.into_iter().map(engram::WorkId).collect::<Vec<_>>();
+                    let receipt = service.import_selected_task_sync_tasks(
+                        &data,
+                        &ids,
+                        dry_run,
+                        chrono::Utc::now(),
+                    )?;
+                    attribution.print_notices();
+                    println!("{}", serde_json::to_string_pretty(&receipt)?);
+                    return Ok((receipt.result, false));
+                }
                 let selection =
                     CommandRead::observe_project(project_file, selected_project, &branch)?;
                 let data = selection.worktree();

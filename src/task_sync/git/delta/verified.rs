@@ -772,6 +772,60 @@ pub(crate) fn read_tasks_with_sizes_at(
     }
     let reader = Reader::bounded(repository, project, deadline)?;
     let tree = reader.commit_tree(commit, "selected")?;
+    read_task_paths(&reader, &tree, &mut selected)?;
+    Ok(selected)
+}
+
+type TaskBlobs = BTreeMap<WorkId, Option<(TaskDocument, u64)>>;
+
+/// The requested committed documents and their immediate relation endpoints.
+pub(crate) struct ImportTaskSelection {
+    pub(crate) tasks: BTreeMap<WorkId, Option<TaskDocument>>,
+    pub(crate) related: BTreeMap<WorkId, Option<TaskDocument>>,
+}
+
+pub(crate) fn read_import_task_selection(
+    repository: &Path,
+    project: &ProjectId,
+    base: &str,
+    commit: &str,
+    ids: &[WorkId],
+    recovery: &str,
+    deadline: Duration,
+) -> Result<ImportTaskSelection> {
+    let reader = Reader::bounded(repository, project, deadline)?;
+    let tree = reader.commit_tree(commit, "selected import")?;
+    require_ancestor(&reader, base, commit, recovery)?;
+    let mut selected = ids.iter().map(|id| (*id, None)).collect::<TaskBlobs>();
+    read_task_paths(&reader, &tree, &mut selected)?;
+    let mut related = selected
+        .values()
+        .flatten()
+        .flat_map(|(task, _)| {
+            task.parent_id
+                .into_iter()
+                .chain(task.prerequisites.iter().copied())
+                .chain(task.superseded_by)
+        })
+        .filter(|id| !selected.contains_key(id))
+        .map(|id| (id, None))
+        .collect::<TaskBlobs>();
+    if !related.is_empty() {
+        read_task_paths(&reader, &tree, &mut related)?;
+    }
+    let documents = |blobs: TaskBlobs| {
+        blobs
+            .into_iter()
+            .map(|(id, entry)| (id, entry.map(|(document, _)| document)))
+            .collect()
+    };
+    Ok(ImportTaskSelection {
+        tasks: documents(selected),
+        related: documents(related),
+    })
+}
+
+fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
     let paths = selected
         .keys()
         .map(|id| format!(".engram/tasks/{}.json", id.0))
@@ -781,7 +835,7 @@ pub(crate) fn read_tasks_with_sizes_at(
     // bounds them all.
     let mut listed = Vec::new();
     for batch in path_batches(&paths) {
-        let mut args = vec!["ls-tree", "-z", "--full-name", tree.as_str(), "--"];
+        let mut args = vec!["ls-tree", "-z", "--full-name", tree, "--"];
         args.extend(batch.iter().map(String::as_str));
         for entry in super::parse_entries(&reader.query(&args)?)? {
             let id = task_path(&entry.name)?;
@@ -807,7 +861,7 @@ pub(crate) fn read_tasks_with_sizes_at(
         let size = u64::try_from(bytes.len())?;
         selected.insert(*id, Some((document(&bytes, *id)?, size)));
     }
-    Ok(selected)
+    Ok(())
 }
 
 /// The argument bytes one listing may carry: a quarter of Windows' 32,767

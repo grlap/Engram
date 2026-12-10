@@ -109,6 +109,8 @@ pub struct SharedBlocker {
     pub created_at: DateTime<Utc>,
 }
 
+pub(crate) const SELECTED_COMMIT_PROVENANCE: &str = "task_sync_selected_commit";
+
 /// One complete planning identity with optional reported shared notes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -161,6 +161,71 @@ pub struct FolderDeltaOutcome {
 }
 
 impl SqliteStore {
+    /// Apply just the selected committed texts. Keep the ordinary source,
+    /// membership and cut, and leave the applied tasks pending there so a
+    /// subsequent ordinary import can distinguish them from local edits.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "exact folder basis, selected documents, and tip check share the writer transaction"
+    )]
+    pub(crate) fn import_selected_folder_tasks(
+        &mut self,
+        expected_head: &ObjectId,
+        head: &FolderHead,
+        profile: &ExportProfile,
+        actor: &ActorContext,
+        selection: &crate::task_sync::git::ImportTaskSelection,
+        dry_run: bool,
+        now: DateTime<Utc>,
+        check_tip: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<TaskSyncImportResult> {
+        let transaction = self.begin_work_mutation()?;
+        if folder_head::head_on(&transaction, &head.project_id, profile)?
+            .as_ref()
+            .map(|(id, current)| (id, current))
+            != Some((expected_head, head))
+        {
+            return Err(TaskSyncRefusal::BaselineHeadMoved
+                .invalid("another export or import moved the folder basis; retry selected import")
+                .into());
+        }
+        folder_head::require_current_baseline_cut(&transaction, head, true)?;
+        let application = origin::with_origin_scope(&transaction, || {
+            selected::admit_import_on(&transaction, head, profile, actor, selection, now)
+        })?;
+        let changed = !application.plan.is_unchanged();
+        if changed {
+            let mut next = head.clone();
+            next.previous = Some(expected_head.clone());
+            next.reason = FolderHeadReason::Import;
+            // These documents were applied locally ahead of exchange, not
+            // removed from the source's outstanding ordinary import.
+            next.pending
+                .extend(origin::with_origin_scope(&transaction, || {
+                    super::incremental::planning_fingerprints(
+                        &transaction,
+                        &head.project_id,
+                        profile.include_notes,
+                        application
+                            .plan
+                            .additions()
+                            .chain(application.plan.changed_ids()),
+                    )
+                })?);
+            folder_head::append_on(&transaction, &next)?;
+        }
+        check_tip()?;
+        if !dry_run {
+            transaction.commit()?;
+        }
+        Ok(TaskSyncImportResult {
+            task_count: selection.tasks.len(),
+            changed,
+            dry_run,
+            tasks: application.tasks,
+        })
+    }
+
     pub(crate) fn require_task_sync_folder_bootstrap(
         &self,
         project: &ProjectId,
@@ -810,7 +875,7 @@ fn apply_on(
             "the folder has no confirmed import basis; preserve the data and confirm the exact export commit before merging, or run `{recovery}` with your saved envelope"
         ))
     })?;
-    let published = if matches!(basis, FolderDeltaBasis::Caller) {
+    let mut published = if matches!(basis, FolderDeltaBasis::Caller) {
         head.exported
             .keys()
             .copied()
@@ -949,11 +1014,12 @@ fn apply_on(
     // A held task changed here too conflicts with the other host's bytes. It
     // stays held with its fingerprint at hold time and owed to the export,
     // which names how to resolve it; the rest of the import goes ahead.
+    let mut preserve_planning = BTreeSet::new();
     for &task in &changed_held {
         if resolutions.contains_key(&task) {
             continue;
         }
-        let incoming = changes.remove(&task).flatten();
+        let incoming = changes.get(&task).and_then(Option::as_ref);
         let base = request.written.get(&task).map_or_else(
             || {
                 comparison_basis
@@ -962,12 +1028,26 @@ fn apply_on(
             },
             Option::as_ref,
         );
+        if let Some(incoming) = incoming
+            && head.pending.get(&task).and_then(Option::as_ref)
+                == Some(&super::incremental::planning_fingerprint(incoming.clone())?)
+            && match comparison_basis.get(&task) {
+                Some(entry) => selected_revision_after(transaction, project, task, entry.position)?,
+                None => origin::selected_addition_on(transaction, project, task)?,
+            }
+        {
+            // The peer still has the selected planning. Admit its shared
+            // history and leave the local edit in the outgoing change set.
+            preserve_planning.insert(task);
+            continue;
+        }
         let current = comparison_document(
             transaction,
             &head.profile,
             task,
             comparison_basis.get(&task),
         )?;
+        let incoming = changes.remove(&task).flatten();
         let mut detail =
             "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export --rebuild` writes this host's version over the held one and any held edit not applied here is lost".to_owned();
         if real_overlap(base, current.as_ref(), incoming.as_ref()) {
@@ -1018,10 +1098,17 @@ fn apply_on(
                 changes.remove(&task);
             }
             // A local task absent from the admitted comparison stays owed
-            // to the next export.
+            // to the next export unless an earlier selected import already
+            // admitted its committed addition.
             (None, Some(_)) if !published.contains(&task) => {
-                changes.remove(&task);
-                unpublished.push(task);
+                if head.pending.get(&task).is_some_and(Option::is_some)
+                    && origin::selected_addition_on(transaction, project, task)?
+                {
+                    published.insert(task);
+                } else {
+                    changes.remove(&task);
+                    unpublished.push(task);
+                }
             }
             // An addition whose id another project already holds.
             (Some(_), Some(owner)) if owner != project.0 => {
@@ -1164,6 +1251,7 @@ fn apply_on(
         &changes,
         seeds,
         &published,
+        preserve_planning.clone(),
         |read| {
             let compared = read
                 .intersection(&local)
@@ -1286,13 +1374,16 @@ fn apply_on(
         transaction,
         project,
         request.profile.include_notes,
-        unapplied.iter().copied(),
+        unapplied.difference(&preserve_planning).copied(),
     )?;
-    // A task set aside on retry keeps its fingerprint from the original hold.
+    // Neither a set-aside edit nor a rejected shared update agreed to the
+    // local planning. Keep the hold's fingerprint so the retry sees the edit.
     pending.extend(
         set_aside
             .iter()
-            .map(|row| (row.task, head.pending.get(&row.task).cloned().flatten())),
+            .map(|row| row.task)
+            .chain(unapplied.intersection(&preserve_planning).copied())
+            .map(|task| (task, head.pending.get(&task).cloned().flatten())),
     );
     let applied = changes
         .iter()
@@ -1314,11 +1405,19 @@ fn apply_on(
         let ids = applied.keys().copied().collect::<Vec<_>>();
         let prior = baseline::entries(transaction, project, ids.iter().copied())?;
         let recorded = baseline::head(transaction, project)?.map(|head| head.record);
-        baseline::append(
+        let retired_unshared = applied
+            .iter()
+            .filter_map(|(&id, document)| {
+                (document.is_none() && !prior.contains_key(&id) && published.contains(&id))
+                    .then_some(id)
+            })
+            .collect();
+        baseline::append_retiring(
             transaction,
             project,
             recorded,
             applied.clone(),
+            retired_unshared,
             None,
             request.profile,
             request.now,
@@ -1326,6 +1425,9 @@ fn apply_on(
         reconciliation::advance_on(transaction, project, ids, &prior)?;
     }
     for task in applied.values().filter_map(Option::as_ref) {
+        if preserve_planning.contains(&task.id) {
+            continue;
+        }
         super::reported::refresh_restored_completion_on(
             transaction,
             task,
@@ -1419,6 +1521,43 @@ fn apply_on(
         memories: Vec::new(),
         memory_partial: false,
     })
+}
+
+/// Look only at this pending task's own revisions after its last ordinary
+/// baseline entry. A later partial import may have advanced the folder cut
+/// without admitting this task.
+fn selected_revision_after(
+    transaction: &rusqlite::Transaction<'_>,
+    project: &ProjectId,
+    task: WorkId,
+    position: i64,
+) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM work_project_feed_tasks task
+            CROSS JOIN work_feed_entries entry
+              ON entry.feed_kind = 'project' AND entry.feed_id = task.project_id
+              AND entry.position = task.position AND entry.work_id = task.work_id
+            CROSS JOIN objects object ON object.object_id = entry.object_id
+            WHERE task.project_id = ?1 AND task.work_id = ?2 AND task.position > ?3
+              AND entry.object_kind = 'work_event'
+              AND json_extract(object.canonical_json, '$.actor.source_tool') = ?4
+              AND EXISTS (
+                SELECT 1 FROM json_each(object.canonical_json, '$.actor.provenance_chain') link
+                WHERE json_extract(link.value, '$.source') = ?5
+                  AND json_extract(link.value, '$.relation') = 'derived_from'
+                  AND json_extract(link.value, '$.reference') IS NOT NULL
+              )
+        )",
+        rusqlite::params![
+            project.0,
+            task.0.to_string(),
+            position,
+            super::IMPORT_TOOL,
+            crate::task_sync::SELECTED_COMMIT_PROVENANCE,
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn comparison_document(

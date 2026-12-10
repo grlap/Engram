@@ -7,7 +7,6 @@ mod path;
 mod query;
 mod snapshot;
 
-pub(crate) use delta::read_tasks_with_sizes_at;
 #[cfg(test)]
 pub(crate) use delta::take_blob_reads;
 pub use delta::{
@@ -20,6 +19,7 @@ pub(crate) use delta::{
     memory_publication_retirements, read_folder_task_delta, read_legacy_writes,
     read_unmerged_task_text_in_env, require_immutable_memory_revisions, require_sole_parent,
 };
+pub(crate) use delta::{ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at};
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;
 pub(crate) use evidence::read_selected_evidence_remaining;

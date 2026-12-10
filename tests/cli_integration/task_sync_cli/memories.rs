@@ -246,6 +246,441 @@ fn memory_sync_cli_export_starts_as_many_git_processes_for_many_keys_as_for_two(
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one two-store history exercises selection and ordinary retries on the same commits"
+)]
+fn selected_import_keeps_pending_memory_retirement_for_ordinary_import() {
+    let (owned, marker, author) = setup();
+    let receiver = owned.path().join("peer-home");
+    let project = ProjectId("memory-cli-fixture".into());
+    task_sync_opt_in::enable(&receiver, &project.0);
+    success(command(&receiver, &marker).arg("init").output().unwrap());
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let ordinary = ["--include-memories", "--json"];
+    let export_args = |machine| {
+        [
+            "--include-memories",
+            "--include-notes",
+            "--origin-machine",
+            machine,
+            "--json",
+        ]
+    };
+    let run = |args: &[&str]| sync_output(&receiver, &marker, "import", &folder, args);
+    let export = |message| {
+        let args = export_args("publisher");
+        success(sync_output(&author, &marker, "export", &folder, &args));
+        git(data, &["add", "-A", "--", ".engram"]);
+        git(data, &["commit", "-m", message]);
+        success(sync_output(&author, &marker, "export", &folder, &args));
+    };
+    let store = || SqliteStore::open(project_database_path(&receiver, &project)).unwrap();
+    let folder_head = || {
+        store()
+            .task_sync_folder_head(
+                &project,
+                &ExportProfile {
+                    include_notes: true,
+                    origin_machine: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let session = engram::SessionId("memory-session".into());
+    let actor = engram::ActorContext {
+        actor_id: "memory-fixture".into(),
+        actor_kind: "agent".into(),
+        assurance: engram::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(session.clone()),
+        source_tool: None,
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "Read the receiver's memory state".into(),
+    };
+    let memory_history = || store().project_memory_full(&project, &session, &actor, "rule", None);
+    let document = |title| {
+        let observed =
+            DataWorktree::observe(marker.parent().unwrap(), data, "engram-data").unwrap();
+        directory::read_resolved_data_folder_with_memories(&observed)
+            .unwrap()
+            .tree
+            .tasks
+            .into_iter()
+            .find(|task| task.title == title)
+            .unwrap()
+    };
+
+    work(&author, &marker, &["add", "Already shared"]);
+    let created = super::work(&author, &marker, &["add", "Task to revise", "--json"]);
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let original_ref = created["work"]["short_ref"].as_str().unwrap();
+    work(&author, &marker, &["claim", original_ref]);
+    work(
+        &author,
+        &marker,
+        &[
+            "update",
+            original_ref,
+            "--release",
+            "--reason",
+            "Publisher activity recorded",
+        ],
+    );
+    work(
+        &author,
+        &marker,
+        &["remember", "Still needed here", "--key", "rule"],
+    );
+    export("Enroll both stores");
+    let local = document("Already shared").id;
+    let enrolled = document("Task to revise");
+    assert!(!enrolled.activity.is_empty());
+    let revised = enrolled.id;
+    let revised_arg = revised.0.to_string();
+    let local_arg = local.0.to_string();
+    let cold = refusal_json(&run(&["--task", &local_arg, "--json"]));
+    assert!(
+        cold.to_string().contains("confirmed folder basis"),
+        "{cold}"
+    );
+    assert!(store().get_work_item(local).is_err());
+    success(run(&["--empty-basis", "--include-memories", "--json"]));
+    work(
+        &receiver,
+        &marker,
+        &[
+            "update",
+            &local.0.to_string(),
+            "--title",
+            "Unpublished local edit",
+        ],
+    );
+    let memory = memory_history().unwrap();
+    assert_eq!(memory.body, "Still needed here");
+    let assert_memory_preserved = || {
+        let held = memory_history().unwrap();
+        assert_eq!(held.current_revision, memory.current_revision);
+        assert_eq!(held.body, memory.body);
+    };
+    let (base, ordinary_head) = folder_head();
+
+    let parent = super::work(&author, &marker, &["add", "Selected parent", "--json"]);
+    let added: Value = serde_json::from_slice(&parent.stdout).unwrap();
+    let parent_ref = added["work"]["short_ref"].as_str().unwrap();
+    work(
+        &author,
+        &marker,
+        &["add", "Selected child", "--under", parent_ref],
+    );
+    work(
+        &author,
+        &marker,
+        &["add", "Child of edited parent", "--under", &local_arg],
+    );
+    work(
+        &author,
+        &marker,
+        &["update", &revised_arg, "--title", "Revised on the branch"],
+    );
+    work(&author, &marker, &["add", "Removed in successor"]);
+    work(&author, &marker, &["add", "Omitted task"]);
+    work(&author, &marker, &["forget", "rule"]);
+    export("Publish selected tasks, an omitted task and a memory retirement");
+
+    let parent = document("Selected parent").id;
+    let child = document("Selected child").id;
+    let omitted = document("Omitted task").id;
+    let linked = document("Child of edited parent").id;
+    let removed = document("Removed in successor").id;
+    let removed_arg = removed.0.to_string();
+    let parent_arg = parent.0.to_string();
+    let child_arg = child.0.to_string();
+    let selected = [
+        "--task",
+        parent_arg.as_str(),
+        "--task",
+        child_arg.as_str(),
+        "--task",
+        revised_arg.as_str(),
+        "--task",
+        removed_arg.as_str(),
+        "--json",
+    ];
+    let refusal = refusal_json(&run(&["--task", &child_arg, "--json"]));
+    let reason = refusal["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("unresolved parent") && reason.contains(&parent_arg),
+        "{refusal}"
+    );
+    assert_eq!(folder_head().0, base);
+    assert!(store().get_work_item(child).is_err());
+    assert_memory_preserved();
+    let bypass = refusal_json(&run(&[
+        "--task",
+        &linked.0.to_string(),
+        "--task",
+        &local_arg,
+        "--json",
+    ]));
+    let reason = bypass["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("different local planning") && reason.contains(&local_arg),
+        "{bypass}"
+    );
+    assert!(store().get_work_item(linked).is_err());
+
+    let unrelated_memory = folder.join("memories").join("unrelated-working-file");
+    fs::write(&unrelated_memory, b"outside the committed selection").unwrap();
+    let receipt: Value = serde_json::from_slice(&success(run(&selected)).stdout).unwrap();
+    fs::remove_file(unrelated_memory).unwrap();
+    assert_eq!(receipt["route"], "selected");
+    assert_eq!(receipt["changed"], true);
+    let (selected_head, selected_basis) = folder_head();
+    assert_eq!(selected_basis.import_basis(), ordinary_head.import_basis());
+    assert_eq!(selected_basis.cut, ordinary_head.cut);
+    let before_retry = store().get_work_item(child).unwrap();
+    assert_eq!(before_retry.parent_id, Some(parent));
+    assert_eq!(before_retry.root_id, parent);
+    assert!(store().get_work_item(omitted).is_err());
+    assert_eq!(
+        store().get_work_item(local).unwrap().title,
+        "Unpublished local edit"
+    );
+    assert_memory_preserved();
+
+    let retry: Value = serde_json::from_slice(&success(run(&selected)).stdout).unwrap();
+    assert_eq!(retry["changed"], false);
+    assert_eq!(folder_head().0, selected_head);
+    assert_eq!(store().get_work_item(child).unwrap(), before_retry);
+    assert_eq!(
+        store().get_work_item(revised).unwrap().title,
+        "Revised on the branch"
+    );
+    work(&receiver, &marker, &["claim", &revised_arg]);
+    work(
+        &receiver,
+        &marker,
+        &[
+            "update",
+            &revised_arg,
+            "--title",
+            "Edit layered over selection",
+        ],
+    );
+    work(
+        &receiver,
+        &marker,
+        &[
+            "update",
+            &revised_arg,
+            "--release",
+            "--reason",
+            "Local revision recorded",
+        ],
+    );
+    work(
+        &receiver,
+        &marker,
+        &["update", &revised_arg, "--after", &removed_arg],
+    );
+    work(
+        &receiver,
+        &marker,
+        &["update", &revised_arg, "--label", "restricted"],
+    );
+
+    work(
+        &receiver,
+        &marker,
+        &[
+            "update",
+            &child_arg,
+            "--title",
+            "Local change after selection",
+        ],
+    );
+    let refusal = refusal_json(&run(&["--task", &child_arg, "--json"]));
+    assert!(
+        refusal["error"]["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&child_arg),
+        "{refusal}"
+    );
+    assert_eq!(
+        store().get_work_item(child).unwrap().title,
+        "Local change after selection"
+    );
+    assert_eq!(folder_head().0, selected_head);
+    assert_memory_preserved();
+
+    work(
+        &author,
+        &marker,
+        &[
+            "update",
+            &child_arg,
+            "--title",
+            "Selected child in successor",
+        ],
+    );
+    work(
+        &author,
+        &marker,
+        &["note", &revised_arg, "Peer note from the successor"],
+    );
+    export("Change a previously selected task before ordinary admission");
+    assert!(
+        document("Revised on the branch")
+            .notes
+            .iter()
+            .any(|note| note.body == "Peer note from the successor")
+    );
+    let removed_file = format!(".engram/tasks/{removed_arg}.json");
+    let linked_file = format!(".engram/tasks/{}.json", linked.0);
+    git(data, &["rm", "--", &removed_file, &linked_file]);
+    git(data, &["commit", "-m", "Remove a selected task"]);
+    let dry = run(&["--include-memories", "--json", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(3), "{dry:?}");
+    let preview: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        preview["tasks"].as_array().unwrap().iter().any(|row| {
+            row["task"] == child_arg
+                && row["status"] == "held"
+                && row["reason"] == "local_planning_changed"
+        }),
+        "{preview}"
+    );
+    assert!(
+        preview["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task"] == removed_arg && row["reason"] == "retained_reference" }),
+        "{preview}"
+    );
+    assert!(
+        preview["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task"] == omitted.0.to_string() && row["status"] == "applied" }),
+        "{preview}"
+    );
+    assert_eq!(folder_head().0, selected_head);
+    assert_memory_preserved();
+    work(
+        &receiver,
+        &marker,
+        &["update", &revised_arg, "--drop-after", &removed_arg],
+    );
+    let revised_file = format!(".engram/tasks/{revised_arg}.json");
+    let revised_path = data.join(&revised_file);
+    let valid_bytes = fs::read(&revised_path).unwrap();
+    let mut invalid_peer: engram::task_sync::TaskDocument =
+        serde_json::from_slice(&valid_bytes).unwrap();
+    invalid_peer.activity.clear();
+    invalid_peer.notes.clear();
+    fs::write(
+        &revised_path,
+        format!("{}\n", serde_json::to_string_pretty(&invalid_peer).unwrap()),
+    )
+    .unwrap();
+    git(data, &["add", "--", &revised_file]);
+    git(
+        data,
+        &["commit", "-m", "Remove a retained activity episode"],
+    );
+    let partial = run(&ordinary);
+    assert_eq!(partial.status.code(), Some(3), "{partial:?}");
+    let partial: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert!(
+        partial["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task"] == revised_arg && row["reason"] == "activity_removal" }),
+        "{partial}"
+    );
+    assert_eq!(
+        folder_head().1.pending.get(&revised),
+        selected_basis.pending.get(&revised)
+    );
+    assert_eq!(
+        store().get_work_item(revised).unwrap().title,
+        "Edit layered over selection"
+    );
+    assert!(
+        partial["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["key"] == "rule" && row["outcome"]["retired"] == true }),
+        "{partial}"
+    );
+
+    fs::write(&revised_path, valid_bytes).unwrap();
+    git(data, &["add", "--", &revised_file]);
+    git(
+        data,
+        &["commit", "-m", "Restore the retained activity episode"],
+    );
+    work(
+        &receiver,
+        &marker,
+        &["update", &child_arg, "--title", "Selected child"],
+    );
+    let receipt: Value = serde_json::from_slice(&success(run(&ordinary)).stdout).unwrap();
+    assert_eq!(receipt["route"], "incremental");
+    let store = store();
+    let imported_child = store.get_work_item(child).unwrap();
+    assert_eq!(imported_child.parent_id, Some(parent));
+    assert_eq!(imported_child.title, "Selected child in successor");
+    assert_eq!(store.get_work_item(omitted).unwrap().title, "Omitted task");
+    assert_eq!(
+        store.get_work_item(revised).unwrap().title,
+        "Edit layered over selection"
+    );
+    assert_eq!(
+        store.get_work_item(local).unwrap().title,
+        "Unpublished local edit"
+    );
+    assert!(matches!(
+        memory_history(),
+        Err(engram::storage::StoreError::ProjectMemoryRetired(ref key)) if key == "rule"
+    ));
+    let shown = super::work(
+        &receiver,
+        &marker,
+        &["show", &revised_arg, "--notes", "--json"],
+    );
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("Peer note from the successor"));
+    let exported: Value = serde_json::from_slice(
+        &success(sync_output(
+            &receiver,
+            &marker,
+            "export",
+            &folder,
+            &export_args("receiver"),
+        ))
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(exported["route"], "incremental");
+    assert!(!data.join(&removed_file).exists());
+    let exported_task = document("Edit layered over selection");
+    assert_eq!(exported_task.id, revised);
+    assert_eq!(
+        exported_task.notes,
+        [] as [engram::task_sync::notes::SharedNote; 0]
+    );
+}
+
+#[test]
 fn memory_sync_cli_explicit_retirement_reports_unseen_suffix_and_counterpart_retirement() {
     let (owned, marker, author_home) = setup();
     let peer_home = owned.path().join("peer-home");

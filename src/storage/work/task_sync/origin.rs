@@ -582,6 +582,35 @@ pub(in crate::storage::work) fn original_acceptance_bindings(
     Ok(origin.task.acceptance_bindings)
 }
 
+/// A selected addition was already admitted from a committed document even
+/// when no ordinary baseline has recorded the task yet.
+pub(super) fn selected_addition_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    task: crate::WorkId,
+) -> Result<bool, StoreError> {
+    let item = match super::super::query::load_work_item(connection, task) {
+        Ok(item) => item,
+        Err(StoreError::WorkNotFound(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if item.project_id != *project
+        || item.created_by.source_tool.as_deref() != Some(super::IMPORT_TOOL)
+    {
+        return Ok(false);
+    }
+    let origin = lookup(connection, &super::origin_reference(&item.created_by)?)?;
+    let selected = origin.actor.provenance_chain.iter().any(|link| {
+        link.source == crate::task_sync::SELECTED_COMMIT_PROVENANCE
+            && link.relation == crate::domain::ProvenanceRelation::DerivedFrom
+            && link.reference.is_some()
+    });
+    if selected {
+        return Ok(validate_record(connection, &origin)? == task && origin.project_id == *project);
+    }
+    Ok(false)
+}
+
 pub(in crate::storage::work) fn validate_item_origin(
     connection: &Connection,
     record_id: &ObjectId,

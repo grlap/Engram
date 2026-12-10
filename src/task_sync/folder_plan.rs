@@ -362,6 +362,18 @@ pub fn plan_selected(
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     membership: &BTreeSet<WorkId>,
 ) -> Result<DeltaPlan, StoreError> {
+    plan_selected_preserving(project, current, changes, membership, &BTreeSet::new())
+}
+
+/// Classify the peer's own document, using only its shared fields for tasks
+/// whose incoming governing planning this host has already applied.
+pub(crate) fn plan_selected_preserving(
+    project: &ProjectDocument,
+    current: &BTreeMap<WorkId, TaskDocument>,
+    changes: &BTreeMap<WorkId, Option<TaskDocument>>,
+    membership: &BTreeSet<WorkId>,
+    preserve_planning: &BTreeSet<WorkId>,
+) -> Result<DeltaPlan, StoreError> {
     if current.len() > 200_000 || changes.len() > 200_000 || membership.len() > 200_000 {
         return Err(
             TaskSyncRefusal::InvalidGraph.invalid("selected planning exceeds supported bound")
@@ -382,6 +394,14 @@ pub fn plan_selected(
     let mut tasks = Vec::with_capacity(changes.len());
     for (id, next) in changes {
         let delta = match (current.get(id), next) {
+            // Validate against retained history even when the visible export
+            // of the local task filters out otherwise retained members.
+            (Some(_), Some(_)) if preserve_planning.contains(id) => {
+                TaskDelta::Changed(Box::new(TaskChange {
+                    shared: true,
+                    ..TaskChange::default()
+                }))
+            }
             (Some(held), Some(next)) => compare(held, next)?,
             (None, Some(_)) => TaskDelta::Added,
             (Some(_), None) if membership.contains(id) => TaskDelta::Deleted,

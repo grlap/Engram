@@ -180,7 +180,7 @@ impl DataWorktree {
             .branch
             .strip_prefix("refs/heads/")
             .context("binding requires a data branch ref")?;
-        let observed = Self::observe_within(code, checkout, branch, budget)?;
+        let observed = Self::observe_within(code, checkout, branch, budget, true)?;
         ensure!(
             observed.git_directory == std::fs::canonicalize(&binding.repository.git_directory)?,
             "data worktree administration differs from binding"
@@ -662,7 +662,7 @@ impl DataWorktree {
     /// data directory. A committed entry outside it is refused where a commit
     /// is made, taken in, recorded or pushed, not here.
     pub fn observe(code_checkout: &Path, checkout: &Path, branch: &str) -> Result<Self> {
-        Self::observe_within(code_checkout, checkout, branch, Budget::PerQuery)
+        Self::observe_within(code_checkout, checkout, branch, Budget::PerQuery, true)
     }
 
     fn observe_within(
@@ -670,6 +670,7 @@ impl DataWorktree {
         checkout: &Path,
         branch: &str,
         budget: Budget,
+        inspect_worktree: bool,
     ) -> Result<Self> {
         // Every query below spends the same operation budget.
         let query =
@@ -842,7 +843,9 @@ impl DataWorktree {
                 budget,
             )?;
         }
-        observed.check_data_paths_with_overrides_within(&filter_overrides, budget)?;
+        if inspect_worktree {
+            observed.check_data_paths_with_overrides_within(&filter_overrides, budget)?;
+        }
         verify_code_head_unchanged(
             &observed.code_checkout,
             &observed.common_directory,

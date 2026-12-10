@@ -63,7 +63,7 @@ fn ignored_memory_import() -> anyhow::Error {
 /// What one folder import did, and by which route.
 #[derive(Debug, Serialize)]
 pub struct FolderImportReceipt {
-    /// `incremental`, `unchanged`, `enrol`, `enrol-unbound` or `rebuild`.
+    /// `incremental`, `unchanged`, `selected`, `enrol`, `enrol-unbound` or `rebuild`.
     pub route: &'static str,
     #[serde(flatten)]
     pub result: TaskSyncImportResult,
@@ -157,6 +157,108 @@ pub(super) struct RefImportPreCommitMeta {
 }
 
 impl LocalWorkService {
+    /// Apply explicit task IDs from the dedicated data worktree's exact commit
+    /// without importing the memory component or advancing ordinary exchange.
+    ///
+    /// # Errors
+    /// Requires an enabled writer and a confirmed, enrolled folder basis.
+    /// Refuses moved or divergent input and unresolved selected planning.
+    pub fn import_selected_task_sync_tasks(
+        &self,
+        data: &DataWorktree,
+        tasks: &[WorkId],
+        dry_run: bool,
+        now: DateTime<Utc>,
+    ) -> Result<FolderImportReceipt> {
+        self.require_task_sync_writer()?;
+        self.require_task_sync_enabled()?;
+        anyhow::ensure!(!tasks.is_empty(), "select at least one task UUID");
+        let branch = data
+            .reference
+            .strip_prefix("refs/heads/")
+            .context("select a data branch")?;
+        let _sync_lock = super::task_sync_conflict::acquire_sync_lock(
+            &data.common_directory,
+            &self.project_id,
+            branch,
+        )?;
+        let _lock = lock_folder(data)?;
+        Self::require_legacy_checkout_not_behind_sync_ref(data)?;
+        directory::FolderWrite::require_no_unowned_journal(data)?;
+        directory::require_no_capability_staging(data)?;
+        let commit = data.head_commit().ok_or_else(|| {
+            TaskSyncRefusal::CommitContextRequired
+                .invalid("selected task import needs a committed data folder")
+        })?;
+        data.check_commit(commit)?;
+        let envelope = directory::committed_folder_basis(data, commit)?
+            .context("committed project.json is missing")?;
+        if envelope.project_id != self.project_id {
+            return Err(TaskSyncRefusal::OriginMismatch
+                .invalid("the committed folder belongs to another project")
+                .into());
+        }
+        let recovery = saved_basis_import_command(envelope.memory_capable);
+        let unavailable = || {
+            TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+                "selected task import needs this host's confirmed folder basis with the same notes profile; enroll or reconcile the folder first with `{recovery}`"
+            ))
+        };
+        let lookup = ExportProfile {
+            origin_machine: None,
+            ..envelope.profile.clone()
+        };
+        let (id, head) = self
+            .task_sync_folder_head(&lookup, now)?
+            .ok_or_else(&unavailable)?;
+        let source = head
+            .import_basis()
+            .filter(|_| !head.rewritten && head.exported.is_empty())
+            .ok_or_else(unavailable)?;
+        let profile = ExportProfile {
+            origin_machine: head
+                .profile
+                .origin_machine
+                .clone()
+                .or(envelope.profile.origin_machine),
+            ..head.profile.clone()
+        };
+        let selection = git::read_import_task_selection(
+            &data.checkout,
+            &self.project_id,
+            &source.commit,
+            commit,
+            tasks,
+            recovery,
+            GIT_DEADLINE,
+        )?;
+        let mut actor = self.actor(
+            "task-sync:import",
+            "import selected committed task planning",
+        );
+        actor.provenance_chain.push(crate::domain::ProvenanceLink {
+            relation: crate::domain::ProvenanceRelation::DerivedFrom,
+            source: crate::task_sync::SELECTED_COMMIT_PROVENANCE.into(),
+            reference: Some(commit.into()),
+        });
+        let result = self.lock_store_at(now)?.import_selected_folder_tasks(
+            &id,
+            &head,
+            &profile,
+            &actor,
+            &selection,
+            dry_run,
+            now,
+            || data.check_head(),
+        )?;
+        Ok(FolderImportReceipt {
+            route: "selected",
+            result,
+            memories: Vec::new(),
+            memory_partial: false,
+        })
+    }
+
     /// Import the data worktree's `.engram` folder.
     ///
     /// An ordinary import compares the clean incoming tip with the recorded

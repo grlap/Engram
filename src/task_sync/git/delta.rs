@@ -22,13 +22,15 @@ use sha2::Digest;
 mod verified;
 mod written;
 
-pub(crate) use verified::read_tasks_with_sizes_at;
 pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use verified::{
     FolderTaskSelection, GitTaskConflict, read_folder_task_delta, read_unmerged_task_text_in_env,
     require_sole_parent,
+};
+pub(crate) use verified::{
+    ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at,
 };
 pub(crate) use written::read_legacy_writes;
 

@@ -644,7 +644,7 @@ pub(super) fn planning_fingerprints(
         // host's planning only with itself, so one fixed alias, independent
         // of any export profile, keeps every fingerprint comparable; a note
         // already retained keeps its own alias in this comparison capture.
-        let (mut document, _) = super::capture::capture_document_on(
+        let (document, _) = super::capture::capture_document_on(
             connection,
             item,
             include_notes,
@@ -653,16 +653,19 @@ pub(super) fn planning_fingerprints(
             &mut NoteOmissions::default(),
             &mut NoteOmissions::default(),
         )?;
-        document.notes.clear();
-        document.activity.clear();
-        let bytes = serde_json::to_vec(&document)
-            .map_err(|error| StoreError::InvalidWorkProjection(error.to_string()))?;
-        fingerprints.insert(
-            id,
-            Some(crate::ObjectId::from_canonical_bytes(&bytes).to_string()),
-        );
+        fingerprints.insert(id, Some(planning_fingerprint(document)?));
     }
     Ok(fingerprints)
+}
+
+pub(super) fn planning_fingerprint(
+    mut document: crate::task_sync::TaskDocument,
+) -> Result<String, StoreError> {
+    document.notes.clear();
+    document.activity.clear();
+    let bytes = serde_json::to_vec(&document)
+        .map_err(|error| StoreError::InvalidWorkProjection(error.to_string()))?;
+    Ok(crate::ObjectId::from_canonical_bytes(&bytes).to_string())
 }
 
 /// The held tasks among `ids` whose local planning document no longer has

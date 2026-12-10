@@ -1193,7 +1193,26 @@ dependent memories and leaves Git fetch, merge, commit and push to the caller.
 Once the committed data HEAD advertises this capability, task-only export
 also refuses with `memory_profile_requires_opt_in`, even if the working
 `.engram` directory was removed or the committed memory component is empty.
-Pass `--include-memories` on explicit export or import of that folder.
+Pass `--include-memories` on explicit export or ordinary import of that folder.
+
+To apply only named tasks on an enrolled host that already has a confirmed
+folder basis, use `engram task-sync import .engram-data/.engram --task UUID`.
+Repeat `--task` for each task to apply. The command reads the data branch's
+committed HEAD and ignores working copies of the selected files. It neither
+reads nor applies memory histories and keeps the last ordinary import or
+export basis. The next ordinary import still applies the other changes,
+including memories when selected with `--include-memories`.
+If you edit an imported task before that ordinary import, the import keeps
+your edit for the next export when the committed planning still matches the
+version you selected. A competing change to that task can still require
+conflict resolution.
+
+If a parent, prerequisite or replacement is missing locally, include its
+UUID in the same selection. If a referenced task differs locally, reconcile
+it or include it if its change can be applied safely. Conflicts refuse the
+whole selection. Use `--dry-run` to preview, and use ordinary import for
+differences in shared notes, activity or completion text on an existing task,
+including shared history present only on this host.
 
 Each key has `.engram/memories/KEY/head.json` and immutable `ID.json` revision
 files. The head selects one ordered predecessor chain, or an attributed

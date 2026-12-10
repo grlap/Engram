@@ -62,11 +62,11 @@ pub struct FolderHead {
     /// How the folder on disk relates to the data branch, so the next export
     /// can prove the disk is this head's before it writes over it.
     pub disk: FolderDisk,
-    /// Held tasks whose folder bytes are another host's, never claimed as
-    /// ours: each with the content fingerprint its local planning document
-    /// had when it was held, `None` when this host had none. A claim and its
-    /// release leave that document unchanged, so a held task still at its
-    /// fingerprint changed nothing here and the next import may apply it.
+    /// Tasks that still need ordinary import. This includes held tasks and
+    /// tasks applied locally by an explicit selected import ahead of the
+    /// folder baseline. Each stores the local planning fingerprint at that
+    /// point, or `None` when the local task was absent. If it still matches,
+    /// the next import may apply the incoming document.
     pub pending: BTreeMap<WorkId, Option<String>>,
     /// Local changes an import passed over: the next export writes them,
     /// although the cut has moved past them.

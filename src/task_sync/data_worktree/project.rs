@@ -22,6 +22,26 @@ pub(super) fn code_for_project(marker: &Path, project: &crate::ProjectId) -> Res
 }
 
 impl DataWorktree {
+    /// Bind the dedicated checkout's commit for an operation that reads Git
+    /// objects and never publishes or reads data from the index or worktree.
+    ///
+    /// # Errors
+    /// Refuses unsafe project, checkout, or branch attribution.
+    pub fn observe_committed_project(
+        marker: &Path,
+        project: &crate::ProjectId,
+        branch: &str,
+    ) -> Result<Self> {
+        let code = code_for_project(marker, project)?;
+        Self::observe_within(
+            &code,
+            &code.join(DIRECTORY_NAME),
+            branch,
+            super::Budget::PerQuery,
+            false,
+        )
+    }
+
     /// Select only `.engram` directly inside this admitted data checkout.
     /// The directory may be absent for a first export; parent aliases and
     /// linked directories never select another publication location.
