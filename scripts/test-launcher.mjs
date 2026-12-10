@@ -255,7 +255,7 @@ function boundedRunError(message, runDir) {
   return message.slice(0, diagnosticLimit - suffix.length) + suffix;
 }
 
-export function reserveCommandResult(result, entry, field, index, runDir, { clippyAdvisory = false } = {}) {
+export function reserveCommandResult(result, entry, field, index, runDir, { clippyAdvisory = false, windowsJob = false } = {}) {
   // These are the existing producers' bounds, encoded as their largest
   // representation: control characters require six JSON bytes each.
   const diagnostic = "\0".repeat(diagnosticLimit);
@@ -279,6 +279,8 @@ export function reserveCommandResult(result, entry, field, index, runDir, { clip
   entries[index] = completed;
   const terminal = { ...result, [field]: entries,
     processCleanup: [...(result.processCleanup ?? []), cleanup],
+    ...(windowsJob ? { runCleanup: { scope: "windows-jobs", confirmed: false, activeProcesses: integer,
+      command: { kind: "preflight", name: entry.name }, disposition: "retain-evidence-and-contact-run-owner" } } : {}),
     sourceIdAfter: result.sourceIdBefore, ended: new Date().toISOString(), state: "failed", exitCode: 1,
     reason: "input-unverified", error: diagnostic, interrupted: true,
     stop: { protocol: posixStopProtocol, runId: result.runId, id: randomUUID(),
@@ -328,6 +330,7 @@ export function requiredStages(platform = process.platform) {
 // docs/development.md gives the grammar and who may treat it as evidence.
 const stageKinds = new Set(["test", "build", "lint", "typecheck", "other"]);
 const recordToken = /^[a-z0-9][a-z0-9-]*$/u;
+const binaryEnvName = /^[A-Z][A-Z0-9_]*$/u;
 // Either separator ends a directory on every host: a record names the runner
 // the same way wherever it was produced.
 const runnerName = (command) => command.split(/[\\/]/u).at(-1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/u, "");
@@ -1390,9 +1393,15 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
   let request, heartbeat, control;
   let result = { runId: basename(runDir), started: null, stages: [], limitations: sourceIdLimitations() };
   const resultPath = join(runDir, "results.json");
-  let cleanupUnconfirmed = false;
-  const commandRun = async (binary, args, log) => {
+  let cleanupUnconfirmed = false, windowsStopCommand;
+  const commandRun = async (binary, args, entry, kind) => {
     control?.check();
+    const { log } = entry;
+    const windowsJob = control && request.stopProtocol === stopProtocol;
+    const retainCleanup = (cleanup) => {
+      entry.cleanup = cleanup;
+      windowsStopCommand = { kind, entry };
+    };
     let outcome;
     try {
       if (control && request.stopProtocol === posixStopProtocol) {
@@ -1412,14 +1421,23 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
           : await runCommand(binary, args, { cwd: request.root, env: childEnv, log });
       }
     } catch (error) {
-      if (error.cleanupUnconfirmed === true) cleanupUnconfirmed = true;
+      if (error.cleanupUnconfirmed === true) {
+        cleanupUnconfirmed = true;
+        if (windowsJob) retainCleanup(error.cleanup);
+      }
       else if (control && !error.reason) error.reason = "helper-start-failed";
       throw error;
     }
     if (outcome.cleanup) (result.processCleanup ??= []).push(outcome.cleanup);
     if (outcome.error) outcome.error = boundedRunError(outcome.error, runDir);
-    // runJobCommand returns only after the job has no remaining members.
-    control?.check();
+    // A normal exit may race with a stop during supervisor teardown. Record
+    // that command's normal result before checking for a between-command stop.
+    if (windowsJob && !outcome.stopped) return outcome;
+    try { control?.check(); }
+    catch (error) {
+      if (windowsJob && error.reason === "stopped") retainCleanup(outcome.cleanup);
+      throw error;
+    }
     return outcome;
   };
   // Let Rustup read the repository's toolchain file, not an inherited override.
@@ -1431,19 +1449,25 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
   }
   const probe = async (name, command, args) => {
     const log = join(runDir, `preflight-${name}.log`);
-    reserveCommandResult(result, { name, log, started: new Date().toISOString(), command: [command, ...args] },
-      "preflight", result.preflight.length, runDir);
+    const entry = { name, log, started: new Date().toISOString(), command: [command, ...args] };
+    reserveCommandResult(result, entry, "preflight", result.preflight.length, runDir,
+      { windowsJob: request.stopProtocol === stopProtocol });
     let outcome;
     // The launcher's own version probes are its setup: one operation, its
     // log, process start and wait included, named once.
-    try { outcome = await asOneOperation("preflight command", () => commandRun(command, args, log)); }
-    catch (error) { if (["stopped", "helper-start-failed"].includes(error.reason)) throw error; throw because("preflight-failed", error); }
+    try { outcome = await asOneOperation("preflight command", () => commandRun(command, args, entry, "preflight")); }
+    catch (error) {
+      if (entry.cleanup) result.preflight.push(entry);
+      if (["stopped", "helper-start-failed"].includes(error.reason)) throw error;
+      throw because("preflight-failed", error);
+    }
     const processing = warnWhileRunning("preflight log processing");
     let excerpt;
     try { excerpt = await diagnostics(log, outcome.code !== 0 || Boolean(outcome.error)); }
     finally { processing(); }
     result.preflight.push({ name, ...outcome, log, diagnostics: excerpt });
     save(resultPath, result);
+    if (request.stopProtocol === stopProtocol) control.check();
     if (outcome.code !== 0 || outcome.error) throw because("preflight-failed", new Error(`${name} preflight failed (${outcome.error ?? outcome.code}); see ${log}`));
   };
   try {
@@ -1544,7 +1568,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     }
     if (request.notifyTo) validateNotification(request, env);
     for (const name of request.requiredBinaryEnv) {
-      if (!/^[A-Z][A-Z0-9_]*$/u.test(name)) throw new Error("invalid binary environment variable name");
+      if (!binaryEnvName.test(name)) throw new Error("invalid binary environment variable name");
       if (!env[name] || !isAbsolute(env[name])) throw because("preflight-failed", new Error(`required binary environment variable ${name} must be an absolute executable path`));
       let binary;
       try { binary = executable(env[name], request.root, childEnv); }
@@ -1590,14 +1614,15 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
       const running = { ...entry, state: "running", cwd: request.root, started: new Date().toISOString(),
         command: [stage.command, ...stage.args], log: join(runDir, `${stage.name}.log`) };
       const clippyAdvisory = isClippyStage(stage);
-      reserveCommandResult(result, running, "stages", index, runDir, { clippyAdvisory });
+      reserveCommandResult(result, running, "stages", index, runDir,
+        { clippyAdvisory, windowsJob: request.stopProtocol === stopProtocol });
       // Publish the proposed state before changing the in-memory stage. A
       // refused pre-spawn save leaves this stage factually unrun.
       const pending = [...result.stages];
       pending[index] = running;
       save(resultPath, { ...result, stages: pending });
       Object.assign(entry, running);
-      const outcome = await runStage(() => commandRun(stage.command, stage.args, entry.log));
+      const outcome = await runStage(() => commandRun(stage.command, stage.args, entry, "stage"));
       Object.assign(entry, outcome, { ended: new Date().toISOString(), state: outcome.code === 0 && !outcome.error ? "passed" : "failed" });
       if (request.full && entry.state === "passed" && stage.name === "rust") {
         childEnv.ENGRAM_TEST_BINARY_READY = "1";
@@ -1628,6 +1653,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
         }
       } finally { processing(); }
       save(resultPath, result);
+      if (request.stopProtocol === stopProtocol) control.check();
       if (entry.state === "failed") break;
     }
     let status, sourceRefusal;
@@ -1677,15 +1703,30 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
   // The same lock orders stop acceptance against this final terminal save.
   // No process is launched or waited on while the lock is held.
   const commit = async () => {
-    if (control && !cleanupUnconfirmed) {
+    const windowsJob = request?.stopProtocol === stopProtocol;
+    if (control && (!cleanupUnconfirmed || windowsJob)) {
       try { await control.settle(); }
       catch (error) {
-        Object.assign(result, { state: "failed", exitCode: 1, reason: error.reason ?? "launcher-error",
-          error: boundedRunError(error.message, runDir) });
-        if (error.reason === "stopped") Object.assign(result, { interrupted: true, stop: error.stop });
+        if (!cleanupUnconfirmed) {
+          Object.assign(result, { state: "failed", exitCode: 1, reason: error.reason ?? "launcher-error",
+            error: boundedRunError(error.message, runDir) });
+        }
+        if (error.reason === "stopped") Object.assign(result, { reason: "stopped", interrupted: true, stop: error.stop });
       }
     }
-    if (cleanupUnconfirmed) {
+    if (windowsJob && result.reason === "stopped") {
+      // Earlier commands already settled. Their receipts say nothing about
+      // the command that was active when the stop was accepted.
+      const current = windowsStopCommand?.entry.cleanup;
+      const confirmed = !windowsStopCommand || current?.confirmed === true;
+      result.runCleanup = {
+        scope: "windows-jobs",
+        confirmed,
+        activeProcesses: windowsStopCommand ? current?.activeProcesses ?? null : 0,
+        ...(windowsStopCommand && { command: { kind: windowsStopCommand.kind, name: windowsStopCommand.entry.name } }),
+        disposition: confirmed ? "none" : "retain-evidence-and-contact-run-owner",
+      };
+    } else if (cleanupUnconfirmed) {
       Object.assign(result, { state: "failed", exitCode: 1, reason: "process-cleanup-unconfirmed" });
       delete result.interrupted;
       delete result.stop;
@@ -1760,12 +1801,15 @@ function stateCounts(entries, state) {
   for (const entry of entries) counts[state(entry)] += 1;
   return counts;
 }
-function completionInput(request, result) {
+function completionInput(request, result, stoppedWindowsJob) {
   const values = [request.sourceId, result.sourceIdBefore, result.sourceIdAfter];
   const comparisons = values.map((value) => compareSourceIds(request.sourceId, value));
-  const comparison = result.reason === "input-changed" ? "mismatch"
+  const mismatch = comparisons.includes("mismatch");
+  // An accepted Windows stop can replace input-changed as the terminal reason
+  // before the worker has captured its final source sample.
+  const comparison = result.reason === "input-changed" || (stoppedWindowsJob && mismatch) ? "mismatch"
     : comparisons.includes("unknown") ? "unknown"
-      : comparisons.includes("mismatch") ? "mismatch" : "matched";
+      : mismatch ? "mismatch" : "matched";
   return { comparison };
 }
 
@@ -1776,7 +1820,9 @@ export function completionMetadata(request, result, now = Date.now()) {
     ? value.map((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry) ? entry : {}) : [];
   const stages = entries(result.stages);
   const preflight = entries(result.preflight);
-  const input = completionInput(request, result);
+  const stoppedWindowsJob = result.reason === "stopped" && result.interrupted === true
+    && (result.stop?.protocol === stopProtocol || request.stopProtocol === stopProtocol);
+  const input = completionInput(request, result, stoppedWindowsJob);
   const liveness = runLiveness(result, now);
   const inferredInterruption = liveness === "interrupted" && !isTerminal(result) && result.interrupted !== true;
   const interrupted = result.interrupted === true || stages.some((entry) => Boolean(entry.signal)) || liveness === "interrupted";
@@ -1801,7 +1847,7 @@ export function completionMetadata(request, result, now = Date.now()) {
       ? interruptedStage.name : stage;
   const exit = Number.isInteger(result.exitCode) ? result.exitCode : null;
   const inputUnverified = verdict === "UNKNOWN" && terminal && liveness === "passed" && input.comparison === "unknown";
-  const reason = input.comparison === "mismatch" ? "input-changed"
+  const reason = stoppedWindowsJob ? "stopped" : input.comparison === "mismatch" ? "input-changed"
     : inputUnverified ? "input-unverified"
       : result.reason === "stopped" ? "stopped" : inferredInterruption ? "heartbeat-stale" : interrupted ? "interrupted" : completionReasons.has(result.reason) ? result.reason
       : verdict === "PASS" ? "completed" : !terminal ? "no-terminal-result" : failed ? "stage-failed" : "launcher-error";
@@ -1853,6 +1899,21 @@ function renderCompletion(runDir, request, result, now) {
   }
   if (result.reason === "stopped" && result.stop) {
     lines.push(`stop: actor=${quote(result.stop.actor)} reason=${quote(result.stop.reason)} requestedAt=${quote(result.stop.requestedAt)}`);
+  }
+  if (result.reason === "stopped"
+    && (result.stop?.protocol === stopProtocol || request.stopProtocol === stopProtocol)) {
+    const { confirmed, activeProcesses, command } = result.runCleanup ?? {};
+    const status = confirmed === true && activeProcesses === 0 ? "confirmed" : "unconfirmed";
+    const active = Number.isInteger(activeProcesses) && activeProcesses >= 0 && activeProcesses < 0xffffffff
+      ? activeProcesses : "unknown";
+    const name = typeof command?.name === "string" ? command.name : "";
+    const validCommand = command?.kind === "stage" ? recordToken.test(name)
+      : command?.kind === "preflight" && (recordToken.test(name) || binaryEnvName.test(name));
+    if (validCommand) {
+      lines.push(`${command.kind} cleanup: ${command.name} status=${status} activeProcesses=${active}`);
+    }
+    const disposition = status === "confirmed" ? "none" : "retain-evidence-and-contact-run-owner";
+    lines.push(`run cleanup: status=${status} scope=windows-jobs activeProcesses=${active} disposition=${disposition}`);
   }
   if (request.item !== undefined) lines.push(`ITEM ${quote(request.item)}`);
   else lines.push("item: undeclared");

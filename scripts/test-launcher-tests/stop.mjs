@@ -355,17 +355,40 @@ test("a leftover stop lock cannot discard a terminal result or its notification"
 
 test("stopped completion keeps the interrupted wire vocabulary and notification retry payload", async () => {
   await repository(async (root) => {
-    const runDir = await createRun({ root, stages: [stage("rust"), stage("later")], notifyTo: "fixture-parent" }, env);
+    const runDir = await createRun({ root, input: "commit", stages: [stage("rust"), stage("later")], notifyTo: "fixture-parent" }, env);
     const request = json(join(runDir, "request.json"));
-    const result = { ...json(join(runDir, "results.json")), state: "failed", exitCode: 1, interrupted: true,
+    const admitted = json(join(runDir, "results.json"));
+    const sourceIdAfter = { ...request.sourceId, git_delta: { ...request.sourceId.git_delta, dirty: true } };
+    const result = { ...admitted, state: "failed", exitCode: 1, interrupted: true,
       reason: "stopped", error: "stopped by operator: fixture-owner: superseded", ended: new Date().toISOString(),
-      stop: { actor: "fixture-owner", reason: "superseded", requestedAt: new Date().toISOString() },
+      stop: { protocol: stopProtocol, actor: "fixture-owner", reason: "superseded", requestedAt: new Date().toISOString() },
+      sourceIdBefore: request.sourceId, sourceIdAfter,
+      input: { ...admitted.input, outcome: "input_changed", eligible: false },
       stages: [{ name: "rust", state: "failed", outcome: "unknown" }, { name: "later", state: "unrun" }] };
     rewriteResults(runDir, () => result);
     const summary = await summarize(runDir);
     assert.match(summary, /^INTERRUPTED test-\S+ exit=1$/mu);
     assert.match(summary, /^reason: stopped$/mu);
+    assert.match(summary, /^input: mismatch;/mu);
+    assert.match(summary, /^committed-input: .*outcome="input_changed" eligible=false$/mu);
     assert.match(summary, /stop: actor="fixture-owner" reason="superseded"/u);
+    assert.match(summary, /^run cleanup: status=unconfirmed scope=windows-jobs activeProcesses=unknown disposition=retain-evidence-and-contact-run-owner$/mu);
+    const beforeExecution = { ...result, sourceIdBefore: sourceIdAfter, sourceIdAfter: undefined,
+      stages: result.stages.map(({ name }) => ({ name, state: "unrun" })),
+      runCleanup: { confirmed: true, activeProcesses: 0 } };
+    const beforeSummary = await summarize(runDir, { request, result: beforeExecution });
+    assert.match(beforeSummary, /^reason: stopped$/mu);
+    assert.match(beforeSummary, /^input: mismatch;/mu);
+    const unsampled = await summarize(runDir, { request, result: { ...beforeExecution, sourceIdBefore: request.sourceId } });
+    assert.match(unsampled, /^input: unknown;/mu);
+    const observed = await summarize(runDir, { request, result: {
+      ...result, runCleanup: { confirmed: false, activeProcesses: 1, command: { kind: "stage", name: "rust" } },
+    } });
+    assert.match(observed, /^stage cleanup: rust status=unconfirmed activeProcesses=1$/mu);
+    const probe = await summarize(runDir, { request, result: {
+      ...result, runCleanup: { confirmed: false, activeProcesses: null, command: { kind: "preflight", name: "REQUIRED_TOOL" } },
+    } });
+    assert.match(probe, /^preflight cleanup: REQUIRED_TOOL status=unconfirmed activeProcesses=unknown$/mu);
     const record = machineRecord(request, result);
     assert.match(record, /overall=interrupted .*reason=stopped/u);
     assert.doesNotMatch(record, /overall=passed|state=passed/u);
@@ -375,6 +398,7 @@ test("stopped completion keeps the interrupted wire vocabulary and notification 
       key = args[args.indexOf("--idempotency-key") + 1];
       return { code: 1 };
     }), /notification failed/u);
+    assert.equal(payload.toString("utf8"), summary);
     await notifyRun(runDir, env, async (_command, args) => {
       assert.deepEqual(readFileSync(args[args.indexOf("--message-file") + 1]), payload);
       assert.equal(args[args.indexOf("--idempotency-key") + 1], key);
@@ -437,6 +461,10 @@ if (process.platform === "win32") for (const active of ["cargo-check", "rust", "
         assert.deepEqual(result.stages.map(({ state }) => state), ["passed", "failed", "unrun"]);
         assert.ok(result.processCleanup.length >= 2);
         assert.ok(result.processCleanup.every(({ confirmed, activeProcesses }) => confirmed && activeProcesses === 0));
+        assert.deepEqual(result.stages[1].cleanup, result.processCleanup.at(-1));
+        assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: true, activeProcesses: 0,
+          command: { kind: "stage", name: active }, disposition: "none" });
+        assert.match(await summarize(runDir), /^run cleanup: status=confirmed scope=windows-jobs activeProcesses=0 disposition=none$/mu);
         assert.equal(json(join(runDir, "notification.json")).ok, true);
         assert.equal(broker.release() === false, false, "the unrelated broker is still alive");
         for (const [index, pid] of pids.entries()) {
@@ -501,6 +529,7 @@ if (process.platform === "win32") test("a retained stop before admission starts 
     assert.ok(result.stages.every(({ state }) => state === "unrun"));
     assert.deepEqual(result.preflight, []);
     assert.equal(result.processCleanup, undefined);
+    assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: true, activeProcesses: 0, disposition: "none" });
   });
 });
 
@@ -518,9 +547,10 @@ async function containedFixture(root, transform = (source) => source, source = "
 if (process.platform === "win32") test("a stop accepted at the pre-spawn boundary retains its classification and actor", async () => {
   await repository(async (root) => {
     const { module, runDir } = await containedFixture(root, (source) => {
-      const changed = source.replace(/control\?\.check\(\);\r?\n    let outcome;/u, `control?.check();
-    await requestStop(request.runId, { root: request.root, actor: 'boundary-owner', reason: 'superseded at spawn' });
-    let outcome;`);
+      const anchor = "outcome = control";
+      const changed = source.replace(anchor, `await requestStop(request.runId,
+          { root: request.root, actor: 'boundary-owner', reason: 'superseded at spawn' });
+        ${anchor}`);
       assert.notEqual(changed, source);
       return changed;
     });
@@ -529,19 +559,15 @@ if (process.platform === "win32") test("a stop accepted at the pre-spawn boundar
     const result = await module.executeRun(runDir, env);
     assert.deepEqual([result.reason, result.interrupted, result.stop.actor], ["stopped", true, "boundary-owner"]);
     assert.equal(result.processCleanup, undefined);
+    assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: true, activeProcesses: 0, disposition: "none" });
     assert.equal(readdirSync(runDir).some((name) => name.startsWith("job-")), false);
   });
 });
 
-if (process.platform === "win32") test("a transient final stop read under the commit lock surfaces the retained stop, not a pass", async () => {
-  await repository(async (root) => {
-    // Only the final read's boundary is injected: the copied worker's stop
-    // reads see no request until commit holds the stop lock. There the first
-    // read is refused as a scanner would refuse it, and the next one finds a
-    // retained request.
-    const anchor = "control = stopController(runDir, request);";
-    const { module, runDir } = await containedFixture(root, (source) => {
-      const changed = source.replace(anchor, `control = stopController(runDir, request, { retryDelayMs: 0, readIntent: (() => {
+function injectTransientFinalRead(source) {
+  // Expose the intent only under the terminal lock, after one sharing refusal.
+  const anchor = "control = stopController(runDir, request);";
+  const changed = source.replace(anchor, `control = stopController(runDir, request, { retryDelayMs: 0, readIntent: (() => {
       let finalReads = 0;
       return (dir, runId) => {
         if (!existsSync(join(dir, "stop.control.lock"))) return null;
@@ -550,19 +576,26 @@ if (process.platform === "win32") test("a transient final stop read under the co
           writeFileSync(join(dir, "final-read-eperm.marker"), "");
           throw Object.assign(new Error("scanner holds request"), { code: "EPERM" });
         }
+        const retained = join(dir, "stop.request.json");
+        if (existsSync(retained)) return JSON.parse(readFileSync(retained, "utf8"));
         return { protocol: stopProtocol, runId, id: "final-read-fixture", actor: "final-owner",
           reason: "superseded at commit", requestedAt: new Date().toISOString() };
       };
     })() });`);
-      assert.notEqual(changed, source);
-      return changed;
-    });
+  assert.notEqual(changed, source);
+  return changed;
+}
+
+if (process.platform === "win32") test("a transient final stop read under the commit lock surfaces the retained stop, not a pass", async () => {
+  await repository(async (root) => {
+    const { module, runDir } = await containedFixture(root, injectTransientFinalRead);
     const result = await module.executeRun(runDir, env);
     assert.ok(existsSync(join(runDir, "final-read-eperm.marker")), "the final read was refused once under the lock");
     assert.deepEqual([result.state, result.reason, result.interrupted], ["failed", "stopped", true]);
     assert.deepEqual([result.stop.id, result.stop.actor], ["final-read-fixture", "final-owner"]);
     assert.deepEqual(result.stages.map(({ state }) => state), ["passed"]);
     assert.deepEqual([result.processCleanup?.[0]?.confirmed, result.processCleanup?.[0]?.activeProcesses], [true, 0]);
+    assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: true, activeProcesses: 0, disposition: "none" });
     const saved = json(join(runDir, "results.json"));
     assert.deepEqual([saved.state, saved.reason, saved.interrupted, saved.stop.id], ["failed", "stopped", true, "final-read-fixture"]);
   });
@@ -725,33 +758,130 @@ if (process.platform === "win32") test("native normal-exit cleanup confirmation 
   });
 });
 
-if (process.platform === "win32") for (const proof of ["missing", "unconfirmed"]) {
-  test(`${proof} cleanup proof overrides a requested stop in result, summary and notification`, async () => {
+if (process.platform === "win32") for (const proof of ["missing", "unconfirmed", "preflight-launch", "normal-exit"]) {
+  test(`${proof} cleanup proof stays separate from a requested stop in result, summary and notification`, async (t) => {
+    withoutIdentityTimeout(t, systemProbes);
     await repository(async (root) => {
-      const local = copyLauncher(root);
-      writeFileSync(join(root, "scripts", "launcher-process-job.ps1"), `param([string]$Spec)
+      const preflight = proof === "preflight-launch";
+      const normalExit = proof === "normal-exit";
+      const local = copyLauncher(root, proof === "unconfirmed" ? injectTransientFinalRead : undefined);
+      const broker = proof === "unconfirmed" ? parkingBroker(t, root) : null;
+      const pidFile = join(root, ".git", "remaining.pid");
+      let failure;
+      try {
+        if (broker) {
+          assert.equal((await broker.next())[0], "listening");
+          writeFileSync(join(root, "remaining.cjs"),
+            `${broker.parked} socket.once('connect', () => console.log('parked'));`);
+        }
+        const receipt = normalExit
+          ? { Phase: "workload", ExitCode: 0, Stopped: false, CleanupConfirmed: true, ActiveProcesses: 0 }
+          : { Phase: preflight ? "launch" : "workload", ExitCode: 1, Stopped: !preflight,
+            CleanupConfirmed: false, ActiveProcesses: 1 };
+        writeFileSync(join(root, "scripts", "launcher-process-job.ps1"), `param([string]$Spec)
 $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Spec)) | ConvertFrom-Json
+if ($request.args[1] -eq '/* completed */') {
+  [IO.File]::WriteAllText($request.receipt, '{"ExitCode":0,"Stopped":false,"CleanupConfirmed":true,"ActiveProcesses":0}')
+  exit 0
+}
+${broker ? `$launch = New-Object Diagnostics.ProcessStartInfo
+$launch.FileName = $request.command
+$launch.Arguments = '"' + (Join-Path $request.cwd 'remaining.cjs') + '"'
+$launch.WorkingDirectory = $request.cwd
+$launch.UseShellExecute = $false
+$launch.CreateNoWindow = $true
+$launch.RedirectStandardOutput = $true
+$descendant = [Diagnostics.Process]::Start($launch)
+[IO.File]::WriteAllText((Join-Path $request.cwd '.git/remaining.pid'), [string]$descendant.Id)
+if ($descendant.StandardOutput.ReadLine() -ne 'parked') { throw 'descendant failed to park' }
+` : ""}
 $intent = @{ protocol = 'windows-job-v1'; runId = [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($request.receipt));
  id = 'fixture'; actor = 'operator'; reason = 'superseded'; requestedAt = [DateTime]::UtcNow.ToString('o') }
-[IO.File]::WriteAllText((Join-Path ([IO.Path]::GetDirectoryName($request.receipt)) 'stop.request.json'), ($intent | ConvertTo-Json))
-${proof === "unconfirmed" ? "[IO.File]::WriteAllText($request.receipt, '{\"ExitCode\":1,\"Stopped\":true,\"CleanupConfirmed\":false,\"ActiveProcesses\":1}')" : ""}
-exit 1
+$stop = Join-Path ([IO.Path]::GetDirectoryName($request.receipt)) 'stop.request.json'
+[IO.File]::WriteAllText("$stop.tmp", ($intent | ConvertTo-Json))
+[IO.File]::Move("$stop.tmp", $stop)
+${proof !== "missing" ? `[IO.File]::WriteAllText($request.receipt, '${JSON.stringify(receipt)}')` : ""}
+exit ${receipt.ExitCode}
 `);
-      const module = await import(pathToFileURL(local).href);
-      const runDir = await module.createRun({ root, stages: [stage("contained")], notifyTo: "fixture-parent" }, env);
-      const path = join(runDir, "request.json");
-      writeFileSync(path, JSON.stringify({ ...json(path), stopProtocol }));
-      const result = await module.executeRun(runDir, env);
-      assert.deepEqual([result.state, result.reason, result.interrupted, result.stop], ["failed", "process-cleanup-unconfirmed", undefined, undefined]);
-      assert.match(await module.summarize(runDir), /^reason: process-cleanup-unconfirmed$/mu);
-      assert.match(module.machineRecord(json(path), result), /reason=process-cleanup-unconfirmed/u);
-      await module.notifyRun(runDir, env, async (_command, args) => {
-        const body = readFileSync(args[args.indexOf("--message-file") + 1], "utf8");
-        assert.match(body, /^FAIL /u);
-        assert.match(body, /^reason: process-cleanup-unconfirmed$/mu);
-        assert.doesNotMatch(body, /stop: actor=/u);
-        return { code: 0 };
-      });
+        const module = await import(pathToFileURL(local).href);
+        const fixtureEnv = { ...env, REQUIRED_TOOL: process.execPath };
+        const runDir = await module.createRun({ root, stages: [stage("completed", "/* completed */"),
+          stage("contained"), stage("later", "throw Error('must not run')")], notifyTo: "fixture-parent",
+          ...(preflight ? { requiredBinaryEnv: ["REQUIRED_TOOL"] } : {}) }, fixtureEnv);
+        const path = join(runDir, "request.json");
+        const request = { ...json(path), stopProtocol };
+        writeFileSync(path, JSON.stringify(request));
+        const result = await module.executeRun(runDir, fixtureEnv);
+        const activeProcesses = broker ? 1 : null;
+        if (broker) {
+          assert.equal(processIdentity(Number(readFileSync(pidFile, "utf8"))).state, "alive");
+          assert.ok(existsSync(join(runDir, "final-read-eperm.marker")));
+        }
+        assert.deepEqual([result.state, result.reason, result.interrupted, result.exitCode], ["failed", "stopped", true, 1]);
+        assert.equal(result.stop.actor, "operator");
+        const states = result.stages.map(({ state }) => state);
+        if (normalExit) {
+          assert.deepEqual(states, ["passed", "passed", "unrun"]);
+          assert.deepEqual(result.processCleanup, result.stages.slice(0, 2).map(({ cleanup }) => cleanup));
+          assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: true, activeProcesses: 0, disposition: "none" });
+          return;
+        }
+        assert.deepEqual(states, preflight ? ["unrun", "unrun", "unrun"] : ["passed", "failed", "unrun"]);
+        assert.deepEqual(result.processCleanup, preflight ? undefined : [result.stages[0].cleanup]);
+        if (!preflight) assert.equal(result.stages[0].cleanup.confirmed, true);
+        const command = preflight ? { kind: "preflight", name: "REQUIRED_TOOL" } : { kind: "stage", name: "contained" };
+        const cleanup = preflight ? result.preflight[0].cleanup : result.stages[1].cleanup;
+        assert.deepEqual([cleanup.confirmed, cleanup.activeProcesses], [false, activeProcesses]);
+        if (proof !== "missing") assert.deepEqual(json(cleanup.receipt), receipt);
+        else assert.equal(existsSync(cleanup.receipt), false);
+        assert.deepEqual(result.runCleanup, { scope: "windows-jobs", confirmed: false, activeProcesses,
+          command, disposition: "retain-evidence-and-contact-run-owner" });
+        const assertSummary = (body) => {
+          assert.match(body, /^INTERRUPTED /u);
+          assert.match(body, /^reason: stopped$/mu);
+          assert.match(body, /^stop: actor="operator" reason="superseded"/mu);
+          assert.ok(body.includes(`completed: ${preflight ? "unrun" : "passed"} `));
+          assert.match(body, /^later: unrun /mu);
+          assert.ok(body.includes(`${command.kind} cleanup: ${command.name} status=unconfirmed activeProcesses=${activeProcesses ?? "unknown"}`));
+          assert.ok(body.includes("run cleanup: status=unconfirmed scope=windows-jobs"));
+          assert.ok(body.includes("disposition=retain-evidence-and-contact-run-owner"));
+        };
+        assertSummary(await module.summarize(runDir));
+        assert.match(module.machineRecord(request, result), /overall=interrupted .*reason=stopped/u);
+        await module.notifyRun(runDir, fixtureEnv, async (_command, args) => {
+          assertSummary(readFileSync(args[args.indexOf("--message-file") + 1], "utf8"));
+          return { code: 0 };
+        });
+        const saved = directoryBytes(runDir);
+        assert.equal((await requestStop(basename(runDir), { root, actor: "late", reason: "retry" })).terminal, true);
+        assert.deepEqual(directoryBytes(runDir), saved);
+        if (broker) assert.equal(processIdentity(Number(readFileSync(pidFile, "utf8"))).state, "alive");
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        if (broker) {
+          try {
+            await broker.close();
+            if (existsSync(pidFile)) {
+              const pid = Number(readFileSync(pidFile, "utf8"));
+              assert.ok(Number.isSafeInteger(pid) && pid > 0);
+              // Closing the broker lets the descendant exit before this lookup.
+              const waited = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+                `$ErrorActionPreference = 'Stop'
+try { $process = [Diagnostics.Process]::GetProcessById(${pid}) }
+catch [ArgumentException] { exit 0 }
+try { $process.WaitForExit() }
+finally { $process.Dispose() }
+exit 0`], { cwd: root, windowsHide: true, encoding: "utf8" });
+              assert.equal(waited.status, 0, waited.error?.message ?? waited.stderr);
+            }
+          } catch (error) {
+            if (!failure) throw error;
+            t.diagnostic(`could not settle parked descendant: ${error.message}`);
+          }
+        }
+      }
     });
   });
 }

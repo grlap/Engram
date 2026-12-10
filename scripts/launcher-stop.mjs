@@ -1139,15 +1139,25 @@ export async function runJobCommand(command, args, { cwd, env, log, runDir, cont
       throw Object.assign(new Error(proof.Error ?? "job helper could not start"),
         { reason: "helper-start-failed", helperStartupFailure: true });
     }
-    if (proof.CleanupConfirmed !== true || proof.ActiveProcesses !== 0 || !Number.isInteger(proof.ExitCode)
-      || outcome.signal || !Number.isInteger(outcome.code) || (outcome.code >>> 0) !== (proof.ExitCode >>> 0)) throw new Error(`job cleanup or exit receipt is unconfirmed: ${receipt}`);
+    const matchingExit = Number.isInteger(proof.ExitCode) && !outcome.signal
+      && Number.isInteger(outcome.code) && (outcome.code >>> 0) === (proof.ExitCode >>> 0);
+    if (proof.CleanupConfirmed !== true || proof.ActiveProcesses !== 0 || !matchingExit) {
+      // The helper uses UINT32_MAX when it cannot observe membership.
+      const active = proof.ActiveProcesses;
+      const activeProcesses = matchingExit && proof.Phase === "workload" && proof.CleanupConfirmed === false
+        && Number.isInteger(active) && active > 0 && active < 0xffffffff ? active : null;
+      throw Object.assign(new Error(`job cleanup or exit receipt is unconfirmed: ${receipt}`), { activeProcesses });
+    }
     return { code: proof.ExitCode >>> 0, signal: null, ...(proof.Error ? { error: proof.Error } : {}),
       cleanup: { method: stopProtocol, confirmed: true, activeProcesses: 0, receipt }, stopped: proof.Stopped === true };
   } catch (error) {
     if (error.reason === "stopped") throw error;
     // Missing proof after supervisor startup is uncertainty. A missing disk
     // marker is never evidence that the supervisor did not launch a workload.
-    if (supervisorStarted && !error.helperStartupFailure) throw Object.assign(error, { cleanupUnconfirmed: true });
+    if (supervisorStarted && !error.helperStartupFailure) throw Object.assign(error, {
+      cleanupUnconfirmed: true,
+      cleanup: { method: stopProtocol, confirmed: false, activeProcesses: error.activeProcesses ?? null, receipt },
+    });
     throw Object.assign(error, { reason: "helper-start-failed" });
   } finally {
     unregister();

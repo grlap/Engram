@@ -783,15 +783,24 @@ The existing wire classification is retained: `state: "failed"`,
 `interrupted: true`, `reason: "stopped"`, a nonzero integer `exitCode`, and
 `ended`, with attribution in `stop`. The summary begins `INTERRUPTED`; the v1
 machine record reports `overall=interrupted reason=stopped`, never a pass. The
-stop command emits no execution record. If cleanup cannot be confirmed, the
-result instead reports a cleanup failure and makes no successful-stop claim.
+stop command emits no execution record. On Windows, a stopped result records
+the accepted stop intent. Read `runCleanup.confirmed` for the state of cleanup.
+`results.json` also records cleanup on the affected command when the job was
+interrupted or its cleanup could not be confirmed. Earlier receipts confirm
+only their own commands. Historical stopped results with no `runCleanup`
+are shown with unconfirmed cleanup. The summary and notification retain the stop
+and show whether cleanup is confirmed, the
+last observed process count when available, and the disposition. For unconfirmed
+cleanup, retain the run evidence and contact the run owner. The terminal stop
+command still only reads the saved result.
 An invalid stop request reports `stop-request-invalid`; one that stays
 unreadable through a minute of transient read refusals, with one `warning:`
 line after ten seconds, reports `stop-request-unreadable`. A requester whose post-publication temporary-file
 cleanup remains refused receives a `warning:` line, while the published stop
 intent remains available to the worker.
-The reason is `process-cleanup-unconfirmed` in the result, summary and
-notification. On Windows, after a normal stage exit whose `TerminateJobObject`
+Outside an accepted Windows stop, unconfirmed cleanup reports
+`process-cleanup-unconfirmed` in the result, summary and notification. On
+Windows, after a normal stage exit whose `TerminateJobObject`
 succeeded, cleanup observation warns once after ten seconds in the stage log
 and waits for the OS to finish job rundown rather than failing an otherwise
 completed run on a real one-minute cutoff (a failed `QueryInformationJobObject`
