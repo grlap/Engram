@@ -5,6 +5,8 @@ state.
 
 For a new mechanism or a significant behavior change, the item states the goal, the observed problem, the proposed behavior and its cost before code. The project coordinator chooses the design reviewers before code; they check necessity, simpler existing alternatives, real host behavior and possible damage to functionality. Do not require protection for hypothetical scenarios; a severity label is not evidence. Do not dismiss a concrete correctness defect merely because no incident has occurred. Small fixes use ordinary review only.
 
+Every new check, audit, validation or full read names its production caller and the operation that triggers it. A check reached only by tests or by a command added for itself is a removal finding. On an ordinary path (sync, export, import, exchange, evaluate, done), a full snapshot/read of unchanged task documents or history, or one process per document when the existing delta suffices, is at least a Medium finding. An explicitly required initial/bootstrap read, reading the changed set, or a full read inside an explicitly needed audit that never runs on an ordinary path is not a finding by itself; one process per document is. Batching does not resolve an unneeded read; remove it.
+
 ## Check
 
 - Domain meaning must not depend on SQLite, CLI, MCP, or proprietary tracker
