@@ -1,0 +1,29 @@
+{
+  "id": "01a25e82-3132-72c3-878b-093a4ce3e5a3",
+  "external_ref": null,
+  "title": "Clarify Coordinator responsibility for delivery and closure",
+  "outcome": "The Coordinator role states responsibility for moving assigned work through delivery and closure, using the agreed shared wording.",
+  "acceptance": [
+    "The exact paragraph agreed by the Engram and TermAl Coordinators appears under Standing and before Core responsibilities in the Coordinator role reference.",
+    "The patch changes only that Markdown reference and passes the documentation link check; the exact input has independent Codex and Claude review."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "dl560",
+    "greg-directed",
+    "team-roles"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
