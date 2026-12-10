@@ -1,0 +1,31 @@
+{
+  "id": "01a2544a-684d-7291-8e30-143461cddafd",
+  "external_ref": null,
+  "title": "Report Windows launcher stop cleanup as unconfirmed while run-owned descendants survive",
+  "outcome": "A stopped Windows test-launcher run preserves its terminal verdict and reports cleanup evidence for the interrupted stage and run separately. Run-level cleanup is confirmed only when the owned process tree has been shown empty. A live or unproven tree remains explicit to operators and callers.",
+  "acceptance": [
+    "A deterministic Windows launcher stop regression covers an interrupted stage with a live run-owned descendant after earlier stages have confirmed cleanup. Its terminal result preserves the stopped verdict and reports run cleanup as unconfirmed with the still-live or unproven scope, plus a supported disposition.",
+    "A stopped Windows launcher run permits confirmed cleanup only when the interrupted stage and its owned descendants are accounted for as empty. Stage receipts from already completed or preflight steps cannot establish that the interrupted stage is clean.",
+    "The operator-visible summary preserves the stop reason, completed and unrun stages, and the run's original evidence. Resolved cleanup and unconfirmed cleanup are distinguishable without adding wall-clock pass conditions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "launcher",
+    "process-custody",
+    "test-infra",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
