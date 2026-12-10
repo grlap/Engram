@@ -18,14 +18,21 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1b8e9-3e93-7cc1-ba63-7413b4728667",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Verified that the published d6280ba2 already preserves both import-custody WorkEvents as immutable origin evidence. Typed checkpoint, root and evidence dependencies still close, and import refuses missing or wrongly typed required originals. Both existing custody tests passed in the retained exact DL560 FULL run.",
+    "completed_at": "2026-12-09T04:18:53.611798434Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "27d3b2b20c8646b1a23021c2de185513": {

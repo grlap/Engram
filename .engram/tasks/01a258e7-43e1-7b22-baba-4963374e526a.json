@@ -1,0 +1,28 @@
+{
+  "id": "01a258e7-43e1-7b22-baba-4963374e526a",
+  "external_ref": null,
+  "title": "Keep targeted task-sync refusal checks sensitive to misplaced writes",
+  "outcome": "Existing no-write tests detect relevant ref mutations and state created elsewhere in the fixture's Engram home while retaining narrowly selected snapshots.",
+  "acceptance": [
+    "Existing setup and materialize refusal and repeat tests check the affected shared Git refs for unintended changes using the smallest relevant path selection.",
+    "The existing Windows admission-before-capture test checks that the fixture's Engram home is unchanged while retaining the launch-count and database assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "simplification",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

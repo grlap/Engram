@@ -1,0 +1,38 @@
+{
+  "id": "01a2583c-c41f-7a32-926e-ca2b6f800114",
+  "external_ref": null,
+  "title": "Consolidate task-sync fixture copy and rebind setup",
+  "outcome": "Consolidate task-sync fixture copy and rebind setup",
+  "acceptance": [
+    "The three task-sync fixture paths that copy and rebind data worktrees share one helper while retaining their current Git and path behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "review-low",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [
+    {
+      "blocker_id": "01a25840-202f-74e0-a938-1a11f31f2a73",
+      "kind": "manual",
+      "detail": "Duplicate of the already filed refreshed-review Low w-e2946f843c09, identified by previous DL560 Merger in native mailbox mailbox-49c85a49-f3d4-4711-b0f9-97ef3b3aadc9 message #1. The canonical reference is unavailable in the active fresh-seed store. Hold this local record as provenance only and route fixes to the original item.",
+      "created_by": {
+        "actor_id": "dev/codex",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-09T00:42:07.263971914Z"
+    }
+  ],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

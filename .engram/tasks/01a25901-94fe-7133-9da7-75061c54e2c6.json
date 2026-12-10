@@ -1,0 +1,35 @@
+{
+  "id": "01a25901-94fe-7133-9da7-75061c54e2c6",
+  "external_ref": null,
+  "title": "Reclaim DL560 space from build artifacts of completed work",
+  "outcome": "Reclaim DL560 space from build artifacts of completed work",
+  "acceptance": [
+    "The cleanup records exact resolved build/cache paths, ownership, terminal run evidence, process and retention checks, and effective bytes.",
+    "Only eligible build artifacts of completed work are removed, protected state and evidence remain, and free space on the same filesystem is recorded before and after."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "cleanup",
+    "dl560"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Removed five exact, unused compilation/cache paths belonging to completed DL560 work. Free space rose from 5,559,418,880 B to 18,126,647,296 B on the same ext4 volume, a measured gain of 12,567,228,416 B. Protected Git state, installed and backup binaries, stores, worktrees and original gate evidence were verified after deletion.",
+    "completed_at": "2026-12-09T04:16:54.084209670Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

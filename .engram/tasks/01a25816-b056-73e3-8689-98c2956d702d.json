@@ -1,0 +1,27 @@
+{
+  "id": "01a25816-b056-73e3-8689-98c2956d702d",
+  "external_ref": null,
+  "title": "Qualify the Git executable path shown in launcher refusals",
+  "outcome": "Keep the launcher’s old-Git refusal diagnostic honest when native process search skips a PATH entry.",
+  "acceptance": [
+    "If native Git search skips an executable shim, such as a POSIX script with a missing interpreter, the old-Git refusal may identify a PATH candidate as unverified but must not present that shim as the executable that ran. The refusal still occurs before creating a run directory."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 4,
+  "labels": [
+    "launcher",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

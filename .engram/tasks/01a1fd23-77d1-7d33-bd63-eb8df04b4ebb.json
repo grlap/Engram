@@ -19,12 +19,19 @@
   ],
   "assigned_to": "session-11312",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified exact d6280ba2 on origin/master and in the active DL560 Engram installation. Existing no-write tests now check the selected write paths. The documented release procedure still calls the two-build fixture, so it remains.",
+    "completed_at": "2026-12-09T03:49:36.854642851Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

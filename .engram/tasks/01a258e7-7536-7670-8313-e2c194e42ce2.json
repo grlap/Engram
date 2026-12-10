@@ -1,0 +1,29 @@
+{
+  "id": "01a258e7-7536-7670-8313-e2c194e42ce2",
+  "external_ref": null,
+  "title": "Characterize the Windows B rev-parse crash during the legacy-adoption FULL test",
+  "outcome": "Determine what the original Windows B FULL failure can establish about the Git child and isolate a distinguishing observation for any later investigation.",
+  "acceptance": [
+    "The retained incident evidence identifies the exact failed run, child error, stage, and parent and candidate comparison results, and states which fault details are available.",
+    "Any approved follow-up comparison isolates a concrete distinguishing condition or records the specific missing evidence and owner."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "gate",
+    "test-infra",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a25915-2fca-78d2-b94a-ae9741b330b5",
+  "external_ref": null,
+  "title": "Cover gate timing groups and disclose focused libtest timing limits",
+  "outcome": "The timing report makes libtest coverage limits visible in focused Cargo runs and exercises group and failure recap parsing in the existing in-process timing case.",
+  "acceptance": [
+    "Focused Cargo timing reports identify missing exact libtest timing when their retained logs contain only binary totals or slow-case lower bounds.",
+    "The existing timing parser test verifies leaves remain, group totals and failure recap copies are excluded, and the no-exact-timing message is visible."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "observability",
+    "test-infra"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

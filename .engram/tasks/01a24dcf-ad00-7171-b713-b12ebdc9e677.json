@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Removed the production literal unwrap from doctor landings wait while preserving elapsed-time and timeout behavior. Existing doctor::landings tests and all-target Clippy passed on the exact landed commit. Final DL560 FULL passed and the exact release was installed with readiness 4/4.",
+    "completed_at": "2026-12-09T02:24:06.939421336Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
