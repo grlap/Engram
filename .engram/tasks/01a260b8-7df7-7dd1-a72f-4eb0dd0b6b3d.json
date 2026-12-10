@@ -1,0 +1,28 @@
+{
+  "id": "01a260b8-7df7-7dd1-a72f-4eb0dd0b6b3d",
+  "external_ref": null,
+  "title": "Validate retained task activity when ordinary import sees a disclosure-filtered local view",
+  "outcome": "A project that already admitted a shared activity episode can retain it during an ordinary committed folder import even when the receiver's export view hides the episode and the incoming file omits it.",
+  "acceptance": [
+    "An ordinary import detects an incoming omission of a retained shared activity episode when a restriction or author exclusion hides the episode in the local export view.",
+    "The retention check leaves local disclosure filtering in force and applies only to the selected changed task scope."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
