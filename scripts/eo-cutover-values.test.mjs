@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import { CutoverError, inventory, retiredColumns, retiredTables, verifyPreservation } from "./eo-cutover-values.mjs";
+import { CutoverError, inventory, retiredColumns, retiredTables, taskSyncBackfillColumns, verifyPreservation } from "./eo-cutover-values.mjs";
 import { assertTempClean, fixtureHome, tempSnapshot } from "./test-temp.mjs";
 
 const tempBefore = tempSnapshot();
@@ -11,7 +11,10 @@ after(() => assertTempClean(tempBefore));
 
 const markerName = "work_schema_metadata";
 const markerReason = "format marker; the new store keeps its own";
-const marker = () => table(markerName, ["singleton", "schema_version"], [{ singleton: 1, schema_version: 1 }]);
+const markerColumns = ["singleton", "schema_version", "task_sync_durable_format"];
+const markerRow = { singleton: 1, schema_version: 1, task_sync_durable_format: 1 };
+const marker = () => table(markerName, markerColumns, [markerRow]);
+const legacyMarker = () => table(markerName, ["singleton", "schema_version"], [{ singleton: 1, schema_version: 1 }]);
 function table(name, columns, rows = []) { return { name, columns, rows }; }
 function transfer(tables = [], { sequences = {}, omissions = [], includeMarker = true } = {}) {
   const entries = includeMarker && !tables.some(entry => entry.name === markerName) ? [marker(), ...tables] : tables;
@@ -144,19 +147,71 @@ test("malformed blobs are refused for ordinary durable rows", async t => {
 
 test("the final format marker must have exactly its permitted singleton row", async t => {
   const read = fixture(t);
-  const before = (await read(transfer())).value;
+  const current = (await read(transfer())).value;
+  verifyPreservation(current, (await read(transfer())).value, report());
+  for (const text of [transfer([], { includeMarker: false }), transfer([legacyMarker()])]) {
+    const after = (await read(text)).value;
+    assert.throws(() => verifyPreservation(current, after, report()), refusal("format_marker_invalid"));
+  }
+  const legacy = legacyMarker();
   const variants = [
-    transfer([], { includeMarker: false }),
-    transfer([table(markerName, ["singleton", "schema_version"], [])]),
-    transfer([table(markerName, ["singleton", "schema_version"], [{ singleton: 1, schema_version: 2 }])]),
-    transfer([table(markerName, ["singleton", "schema_version"], [{ singleton: 2, schema_version: 1 }])]),
-    transfer([table(markerName, ["singleton", "schema_version"], [{ singleton: 1, schema_version: 1 }, { singleton: 1, schema_version: 1 }])]),
-    transfer([table(markerName, ["singleton", "schema_version", "extra"], [{ singleton: 1, schema_version: 1, extra: "value" }])]),
+    transfer([table(markerName, markerColumns, [])]),
+    ...markerColumns.map(column => transfer([table(markerName, markerColumns, [{ ...markerRow, [column]: 2 }])])),
+    transfer([table(markerName, markerColumns, [{ ...markerRow, task_sync_durable_format: "1" }])]),
+    transfer([table(markerName, markerColumns, ['{"singleton":1,"schema_version":1,"task_sync_durable_format":1.0}'])]),
+    transfer([table(markerName, markerColumns, [markerRow, markerRow])]),
+    transfer([table(markerName, [...markerColumns, "extra"], [{ ...markerRow, extra: "value" }])]),
+    transfer([table(markerName, legacy.columns, [{ ...legacy.rows[0], schema_version: 2 }])]),
+    transfer([table(markerName, legacy.columns, [legacy.rows[0], legacy.rows[0]])]),
   ];
   for (const text of variants) {
-    const changed = (await read(text)).value;
-    assert.throws(() => verifyPreservation(before, changed, report()), refusal("format_marker_invalid"));
+    const malformed = (await read(text)).value;
+    assert.throws(() => verifyPreservation(current, malformed, report()), refusal("format_marker_invalid"));
+    assert.throws(() => verifyPreservation(malformed, current, report()), refusal("format_marker_invalid"));
   }
+});
+
+test("only the three reported pre-fence backfills may augment a preserved store", async t => {
+  const read = fixture(t);
+  const sourceRow = table("durable", ["value"], [{ value: "preserve" }]);
+  const before = (await read(transfer([legacyMarker(), sourceRow]))).value;
+  const bounds = {
+    work_id: "fixture-work", has_restored: 0, inherited_restored_count: 0, latest_restored_generation: null,
+    latest_restored_record_id: null, max_explicit_episode: null, untagged_episode_slots: null, restored_note_total: null,
+    native_completed: 1, native_lifecycle_count: 1, latest_lifecycle_position: 1, latest_lifecycle_event_id: "fixture-event",
+  };
+  const tables = [...taskSyncBackfillColumns].map(([name, columns]) => table(name, columns,
+    name === "work_completion_episode_bounds" ? [bounds] : []));
+  const counts = Object.fromEntries(tables.map(({ name, rows }) => [name, rows.length]));
+  const imported = { ...report(), backfilled_tables: counts };
+  const current = (await read(transfer([sourceRow, ...tables]))).value;
+  assert.equal(verifyPreservation(before, current, imported).preserved_rows, 1);
+  assert.throws(() => verifyPreservation(before, current, report()), refusal("backfill_report_invalid"));
+  for (const backfilled_tables of [
+    { ...counts, unrelated: 0 },
+    { ...counts, work_task_sync_admitted_notes: -1 },
+    { ...counts, work_task_sync_admitted_notes: "0" },
+  ]) {
+    assert.throws(() => verifyPreservation(before, current, { ...imported, backfilled_tables }), refusal("backfill_report_invalid"));
+  }
+  for (const changedTables of [
+    tables.slice(1),
+    tables.map(entry => entry.name === "work_completion_episode_bounds" ? { ...entry, rows: [] } : entry),
+    tables.map(entry => entry.name === "work_task_sync_admitted_notes" ? { ...entry, columns: ["unexpected"] } : entry),
+  ]) {
+    const changed = (await read(transfer([sourceRow, ...changedTables]))).value;
+    assert.throws(() => verifyPreservation(before, changed, imported), refusal("backfill_table_differs"));
+  }
+  const wrongSource = (await read(transfer([legacyMarker(), sourceRow, tables[0]]))).value;
+  assert.throws(() => verifyPreservation(wrongSource, current, imported), refusal("backfill_table_differs"));
+  verifyPreservation(current, current, report());
+  assert.throws(() => verifyPreservation(current, current, imported), refusal("backfill_report_invalid"));
+  const changedBounds = tables.map(entry => entry.name === "work_completion_episode_bounds"
+    ? { ...entry, rows: [{ ...bounds, native_completed: 2 }] } : entry);
+  const changedCurrent = (await read(transfer([sourceRow, ...changedBounds]))).value;
+  assert.throws(() => verifyPreservation(current, changedCurrent, report()), refusal("surviving_values_or_order_differ"));
+  const changed = (await read(transfer([table("durable", ["value"], [{ value: "changed" }]), ...tables]))).value;
+  assert.throws(() => verifyPreservation(before, changed, imported), refusal("surviving_values_or_order_differ"));
 });
 
 test("sequence high-water marks remain exact and extra or retired sequences are refused", async t => {
