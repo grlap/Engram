@@ -1,0 +1,28 @@
+{
+  "id": "01a262dc-db51-7563-952a-5a66e9a8e579",
+  "external_ref": null,
+  "title": "Make the Windows exchange request-deadline test deterministic",
+  "outcome": "Exercise Windows task-exchange request deadline and process custody without making coverage depend on whether a slow host can launch descendants inside a 200 ms request.",
+  "acceptance": [
+    "The Windows exchange test covers request deadline expiration without the 200 ms wall-clock budget, and keeps the event-driven descendant cleanup and dropped-future assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "task-sync",
+    "test-infra",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

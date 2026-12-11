@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published and installed the Windows launcher fix. An accepted stop preserves the interrupted/stopped verdict, native command attribution and original evidence. Run cleanup is confirmed only with evidence for an empty owned scope; unknown or live descendants have separate stage/run evidence and an operator disposition. Original Windows B FULL on the landed commit passed all ten stages and preflight; the retained freeze output passes the native and deterministic stop cases. DL560 readiness 4/4. Active Engram policy records author-linked acceptance, with all three criteria evidenced.",
+    "completed_at": "2026-12-10T18:02:11.164545398Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
