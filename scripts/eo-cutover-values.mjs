@@ -6,6 +6,17 @@ import { createInterface } from "node:readline";
 export const retiredTables = ["control_sessions", "control_turn_results", "control_turn_grants", "control_turn_grant_supersessions"];
 export const retiredColumns = ["required_assurance", "supported_effects_json", "grant_ttl_seconds"];
 const addedTables = new Set(["work_task_sync_import_heads", "work_task_sync_reconciliation_holds"]);
+const legacyMarkerColumns = ["schema_version", "singleton"];
+const currentMarkerColumns = [...legacyMarkerColumns, "task_sync_durable_format"];
+export const taskSyncBackfillColumns = new Map([
+  ["work_task_sync_planning_members", ["project_id", "work_id", "position", "record_id", "document_json", "include_notes"]],
+  ["work_task_sync_admitted_notes", ["project_id", "work_id", "note_id", "record_id", "note_index", "note_json"]],
+  ["work_completion_episode_bounds", [
+    "work_id", "has_restored", "inherited_restored_count", "latest_restored_generation", "latest_restored_record_id",
+    "max_explicit_episode", "untagged_episode_slots", "restored_note_total", "native_completed",
+    "native_lifecycle_count", "latest_lifecycle_position", "latest_lifecycle_event_id",
+  ]],
+]);
 const numberToken = Symbol("number token");
 const sourceTokens = JSON.parse("9007199254740993", (_key, _value, context) => context?.source) === "9007199254740993";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value) && !Object.hasOwn(value, numberToken);
@@ -120,6 +131,27 @@ export async function inventory(file) {
   return { rows, formerPlanning, sequences: header.sequences, omissions: header.left_out, seen };
 }
 
+function isFormatMarker(entry, columns) {
+  return entry?.count === 1 && equal([...entry.columns].sort(), columns)
+    && columns.every(column => entry.marker?.[column]?.[numberToken] === "1");
+}
+
+function verifyBackfilledTables(before, after, report, legacy) {
+  const counts = Object.hasOwn(report, "backfilled_tables") ? report.backfilled_tables : {};
+  requireValue(object(counts) && Object.keys(counts).length === (legacy ? taskSyncBackfillColumns.size : 0),
+    "backfill_report_invalid");
+  if (!legacy) return;
+  // Import reconstructs these tables from retained history when they are absent
+  // in a pre-fence store. Check the declared backfill against the re-export.
+  for (const [name, columns] of taskSyncBackfillColumns) {
+    const count = counts[name];
+    const actual = after.rows.get(name);
+    requireValue(Object.hasOwn(counts, name) && Number.isSafeInteger(count) && count >= 0, "backfill_report_invalid");
+    requireValue(!before.rows.has(name) && actual?.count === count
+      && equal([...actual.columns].sort(), [...columns].sort()), "backfill_table_differs");
+  }
+}
+
 export function verifyPreservation(before, after, report) {
   requireValue(object(report) && Array.isArray(report.left_out), "import_report_invalid");
   const omitted = new Map();
@@ -147,11 +179,13 @@ export function verifyPreservation(before, after, report) {
       throw new CutoverError("retirement_count_differs", "compare");
     }
   }
-  const marker = after.rows.get("work_schema_metadata");
-  requireValue(marker?.count === 1 && equal([...marker.columns].sort(), ["schema_version", "singleton"])
-    && integer(marker.marker?.schema_version) === 1 && integer(marker.marker?.singleton) === 1, "format_marker_invalid");
-  if (before.rows.has("work_schema_metadata")) expectedOmissions.set("work_schema_metadata", {
-    rows: before.rows.get("work_schema_metadata").count, reason: "format marker; the new store keeps its own" });
+  const previousMarker = before.rows.get("work_schema_metadata");
+  const legacy = isFormatMarker(previousMarker, legacyMarkerColumns);
+  requireValue(isFormatMarker(after.rows.get("work_schema_metadata"), currentMarkerColumns)
+    && (!previousMarker || legacy || isFormatMarker(previousMarker, currentMarkerColumns)), "format_marker_invalid");
+  verifyBackfilledTables(before, after, report, legacy);
+  if (previousMarker) expectedOmissions.set("work_schema_metadata", {
+    rows: previousMarker.count, reason: "format marker; the new store keeps its own" });
   requireValue(omitted.size === expectedOmissions.size && [...expectedOmissions].every(([name, value]) => {
     const actual = omitted.get(name); return actual?.rows === value.rows && actual?.reason === value.reason;
   }), "retirement_report_differs");
@@ -163,6 +197,7 @@ export function verifyPreservation(before, after, report) {
     preserved += expected.count;
   }
   for (const [name, actual] of after.rows) {
+    if (legacy && taskSyncBackfillColumns.has(name)) continue;
     if (!before.rows.has(name) && (!addedTables.has(name) || actual.count !== 0)) throw new CutoverError("unexpected_new_rows", "compare");
   }
   const expectedSequences = Object.fromEntries(Object.entries(before.sequences).filter(([name]) => !retiredTables.includes(name)));
