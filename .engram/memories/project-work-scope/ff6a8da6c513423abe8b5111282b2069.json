@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "project-work-scope",
+    "revision_id": "ff6a8da6c513423abe8b5111282b2069",
+    "previous": null,
+    "body_sha256": "2e9a0f98c319dcf21142cbfcbf47ad9d11ec83355def465d0bff7aafc05ea0a3",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-11T02:31:07.209144200Z"
+    }
+  },
+  "body": "Pracujemy nad własnymi projektami TermAl i Engram. Działamy na systemach, do których mamy uprawnienia. Nie prowadzimy prób ataku."
+}

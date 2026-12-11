@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Windows launcher stop results preserve the stopped verdict, keep cleanup evidence for the active command separate from earlier receipts and state when run cleanup remains unconfirmed. The summary and notification carry the stage breakdown and the supported disposition. Landed on origin/master; WinB FULL passed 10/10 with 3/3 preflight, and DL560 readiness passed 4/4. Independent acceptance passed all three criteria.",
+    "completed_at": "2026-12-10T18:09:11.917152700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
