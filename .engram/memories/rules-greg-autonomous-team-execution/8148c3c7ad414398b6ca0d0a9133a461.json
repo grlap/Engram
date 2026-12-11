@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-autonomous-team-execution",
+    "revision_id": "8148c3c7ad414398b6ca0d0a9133a461",
+    "previous": null,
+    "body_sha256": "9a4fdd0b97238e912fee65e4205010db8ca2bcb24b7eb0962d0b9c471ed7626c",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-11T16:32:43.744739800Z"
+    }
+  },
+  "body": "Greg’s direction for the Engram and TermAl teams: “zapisz to sobie gdzies i dla wszystkich pracujecie autonomicznie”.\n\nAll roles carry authorized work forward without waiting for Greg to prompt them or approve routine steps. The current owner takes the next in-scope action, records the result, and hands it directly to the next owner. The Coordinator is accountable for progress through delivery and closure. When a step stalls, identify the concrete blocker, use a supported route within existing authority, and continue independent work in parallel. Ask Greg only for a specific decision or operator action that actually requires him, with the exact request and why it is required. Existing project authority applies."
+}
