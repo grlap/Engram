@@ -1,0 +1,29 @@
+{
+  "id": "01a265cb-6f46-7a32-af17-86fcc6e7cd77",
+  "external_ref": null,
+  "title": "Admit the current task-sync format marker in Windows offline cutover",
+  "outcome": "The Windows offline cutover preservation check recognizes the current durable task-sync export format and can prepare WinB's two legacy stores without weakening preservation or the pre-activation checks.",
+  "acceptance": [
+    "The comparator accepts the exact current work_schema_metadata columns and values emitted by the candidate while refusing missing, unknown or invalid marker data.",
+    "The supported Windows rehearsal activates and restores both coherent WinB snapshots with verified preservation and natural readiness."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "cutover",
+    "migration",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
