@@ -105,7 +105,11 @@ pub(crate) async fn publish_delta_retry_remaining(
         cancel,
         operation: input.original.intent.operation,
     });
-    publish_with(store, &checked, &mut io).await
+    let publication = publish_with(store, &checked, &mut io);
+    // Keep the larger Windows publication future out of the retry state.
+    #[cfg(windows)]
+    let publication = Box::pin(publication);
+    publication.await
 }
 
 enum Mode {

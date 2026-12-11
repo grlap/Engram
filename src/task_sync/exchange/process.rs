@@ -57,9 +57,7 @@ pub(super) async fn execute_sanitized(
         #[cfg(test)]
         deadline,
         #[cfg(test)]
-        true,
-        #[cfg(test)]
-        None,
+        TestRootExit::Reap,
     )
     .await?;
     Ok(RunOutput {
@@ -88,9 +86,7 @@ pub(super) async fn execute_push(
         #[cfg(test)]
         TestDeadline::Request,
         #[cfg(test)]
-        true,
-        #[cfg(test)]
-        None,
+        TestRootExit::Reap,
     )
     .await
     .map_err(|error| {
@@ -129,6 +125,12 @@ pub(super) enum TestDeadline<'a> {
 }
 
 #[cfg(test)]
+enum TestRootExit<'a> {
+    Reap,
+    SkipReap(Option<&'a (dyn Fn() -> bool + Sync)>),
+}
+
+#[cfg(test)]
 pub(super) async fn execute_diagnostic(
     command: Command,
     limits: RunLimits,
@@ -149,8 +151,7 @@ pub(super) async fn execute_diagnostic(
                 false,
                 &mut capture,
                 TestDeadline::Fixture(deadline_hook),
-                true,
-                None,
+                TestRootExit::Reap,
             )
             .await
         }
@@ -177,8 +178,7 @@ pub(super) async fn execute_without_root_exit_reap(
         false,
         &mut capture,
         TestDeadline::Fixture(None),
-        false,
-        after_root_exit,
+        TestRootExit::SkipReap(after_root_exit),
     )
     .await?;
     Ok(RunOutput {
@@ -194,8 +194,7 @@ async fn execute_into(
     allow_missing_config: bool,
     capture: &mut Capture,
     #[cfg(test)] deadline: TestDeadline<'_>,
-    #[cfg(test)] reap_on_root_exit: bool,
-    #[cfg(test)] after_root_exit: Option<&(dyn Fn() -> bool + Sync)>,
+    #[cfg(test)] root_exit: TestRootExit<'_>,
 ) -> Result<(), RunError> {
     let started = Instant::now();
     #[cfg(test)]
@@ -280,6 +279,8 @@ async fn execute_into(
                     // and close it on every return/drop (including cancellation).
                     #[cfg(not(test))]
                     let reap_on_root_exit = true;
+                    #[cfg(test)]
+                    let reap_on_root_exit = matches!(root_exit, TestRootExit::Reap);
                     if reap_on_root_exit {
                         child.start_kill().map_err(|_| RunError::Process)?;
                     }
@@ -288,7 +289,9 @@ async fn execute_into(
                         gate.publish();
                     }
                     #[cfg(test)]
-                    if after_root_exit.is_some_and(|check| check()) {
+                    if let TestRootExit::SkipReap(Some(check)) = root_exit
+                        && check()
+                    {
                         return Err(RunError::Deadline);
                     }
                 }
