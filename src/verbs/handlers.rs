@@ -651,7 +651,11 @@ impl AgentVerbs {
         if let Some(advisory) = &evaluation_obligations
             && word != "show"
         {
-            reminders.extend(advisory.reminder_lines());
+            if word == "note" {
+                reminders.extend(advisory.note_reminder_lines());
+            } else {
+                reminders.extend(advisory.reminder_lines());
+            }
             if action_required {
                 reminders.push("resolve obligations needing action, then request a fresh acceptance evaluation before done".into());
             } else if fresh_pass {

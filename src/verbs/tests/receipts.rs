@@ -48,6 +48,34 @@ fn test_next_cut() -> crate::work_service::WorkNextReadCut {
 }
 
 #[test]
+fn note_summary_requires_an_exact_zero_even_when_visible_rows_need_no_action() {
+    use crate::storage::WorkObligationCompletionAction;
+    use crate::verbs::evaluation_guidance::EvaluationObligations;
+
+    let mut page = page(VerificationKind::Test, WorkObligationState::Open);
+    page.items[0].completion_action = Some(WorkObligationCompletionAction::DoneWaives);
+    page.open_total = Some(35);
+    page.omitted_count = 27;
+    page.items.resize(8, page.items[0].clone());
+    for total in [Some(0), Some(1), None] {
+        page.action_required_total = total;
+        let advisory = EvaluationObligations::from_page(&page, None, 8).unwrap();
+        let detailed = advisory.reminder_lines();
+        let note = advisory.note_reminder_lines();
+        let before = serde_json::to_vec(&detailed).unwrap().len();
+        let after = serde_json::to_vec(&note).unwrap().len();
+        eprintln!("note obligation reminders, required={total:?}: {before} -> {after} JSON bytes");
+        if total == Some(0) {
+            assert_eq!(note.len(), 1);
+            assert!(after < before);
+        } else {
+            assert_eq!(note, detailed);
+            assert!(advisory.requires_action());
+        }
+    }
+}
+
+#[test]
 fn compact_next_keeps_obligation_timing_and_exact_omissions_when_rows_shed() {
     use crate::verbs::evaluation_guidance::{EvaluationObligation, EvaluationObligations};
     use crate::work_service::WorkDiscoveryView;

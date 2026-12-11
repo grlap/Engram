@@ -50,6 +50,38 @@ fn hundreds_of_open_changes_keep_guidance_exact_and_bounded() {
             + usize::try_from(advisory["omitted_open"].as_u64().expect("omitted")).unwrap(),
         128
     );
+
+    let noted = verbs
+        .note(
+            &NoteInput {
+                status: true,
+                work_ref: Some(item.work_ref.clone()),
+                text: "Ready for assessment".into(),
+                refs: Vec::new(),
+            },
+            at(201),
+        )
+        .expect("holder checkpoint");
+    assert!(noted.value["evidence"].is_string());
+    assert!(noted.value["checkpoint"].is_string());
+    assert_eq!(noted.value["obligations"]["open"], 128);
+    let summary = noted.value["reminders"][0].as_str().expect("summary");
+    assert!(summary.contains("128 open obligations"));
+    assert!(summary.contains("0 require action before evaluation"));
+    assert!(summary.contains(advisory["timing"].as_str().expect("show timing")));
+    assert!(!summary.contains("engram work "));
+    let detail = format!("engram work show '{}' --notes", item.work_ref);
+    assert_eq!(noted.value["full_detail"], detail);
+    let note_text = noted.text();
+    let show_text = shown.text();
+    assert!(note_text.contains(summary));
+    assert!(note_text.contains(&detail));
+    assert!(note_text.contains("request acceptance evaluation"));
+    for row in advisory["items"].as_array().unwrap() {
+        let label = row["label"].as_str().unwrap();
+        assert!(show_text.contains(label));
+        assert!(!note_text.contains(label));
+    }
 }
 
 #[test]

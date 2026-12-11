@@ -95,6 +95,21 @@ impl EvaluationObligations {
         lines
     }
 
+    pub(super) fn note_reminder_lines(&self) -> Vec<String> {
+        // Only the run-wide count covers obligations outside the visible page.
+        if self.action_required_total != Some(0) {
+            return self.reminder_lines();
+        }
+        vec![format!(
+            "Of {} open obligation{}, 0 require action before evaluation. \
+             At completion these changes are recorded as untested or displaced. \
+             {} See full detail for individual obligations.",
+            self.open_total,
+            if self.open_total == 1 { "" } else { "s" },
+            self.timing,
+        )]
+    }
+
     pub(super) fn requires_action(&self) -> bool {
         self.action_required_total.is_some_and(|total| total > 0)
             || self.action_required_total.is_none()
