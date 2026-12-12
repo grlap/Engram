@@ -1,12 +1,13 @@
 /* Machine folios V–VIII: component styles, then responsive and print rules. */
 .folio-machine,
+.folio-idea.signal,
 html[data-theme="machine"] .site-header,
 html[data-theme="machine"] .folio-footer,
 html[data-theme="machine"] .mobile-nav {
   --paper: #06070a;
   --ink: #eef2f6;
   --muted: #a1aebe;
-  --olive: #5ef2ff;
+  --accent: #5ef2ff;
   --sepia: #7f8b9a;
   --line: #283544;
   --neon: #5ef2ff;
@@ -33,16 +34,11 @@ html[data-theme="machine"] .folio-footer {
 html[data-theme="machine"] .brand-mark {
   stroke: var(--neon);
 }
-html[data-theme="machine"] .chapter-nav a[aria-current] {
-  border-color: var(--neon);
-}
 html[data-theme="machine"] .page-index a {
   font: var(--text-label) var(--mono);
   letter-spacing: 1px;
 }
-html[data-theme="machine"] .page-index a[aria-current] {
-  border-color: var(--neon);
-  color: var(--neon);
+html[data-theme="machine"] .page-index a[aria-current]::before {
   box-shadow: 0 0 14px var(--neon-dim);
 }
 html[data-theme="machine"] .page-count,
@@ -233,7 +229,7 @@ html[data-theme="machine"] .menu-toggle span {
   animation-play-state: var(--motion-state);
 }
 .cyber-display {
-  margin: 22px 0 20px;
+  margin: 14px 0 16px;
   font: 900 clamp(52px, 5.7vw, 88px) / 0.94 var(--wide);
   letter-spacing: -0.045em;
   text-transform: uppercase;
@@ -338,29 +334,19 @@ h2.cyber-display {
   opacity: .65;
 }
 .core-figure {
+  mix-blend-mode: screen;
   position: relative;
   justify-self: center;
   margin-block: -15px 0;
-  width: min(110%, 55svh, 640px);
+  width: min(100%, 56svh, 640px);
 }
 .core-stage {
   position: relative;
   aspect-ratio: 1;
-  overflow: visible;
-  isolation: isolate;
 }
 .core-image {
   width: 100%;
   height: auto;
-  display: block;
-  /* Fade every edge independently, keeping the face in the opaque center. */
-  mask-image:
-    linear-gradient(90deg, transparent, #000 14% 86%, transparent),
-    linear-gradient(transparent, #000 9% 84%, transparent);
-  mask-composite: intersect;
-  animation: core-float 12s ease-in-out infinite;
-  animation-play-state: var(--motion-state);
-  mix-blend-mode: screen;
 }
 .core-scan {
   position: absolute;
@@ -380,9 +366,9 @@ h2.cyber-display {
   stroke-width: 0.6;
   fill: none;
   opacity: 0.28;
-  inset: 4%;
-  width: 92%;
-  height: 92%;
+  inset: 6% 7% auto auto;
+  width: 54%;
+  height: 54%;
 }
 .core-rings .orbit {
   transform-origin: 350px 350px;
@@ -394,6 +380,7 @@ h2.cyber-display {
   animation-direction: reverse;
 }
 .core-rings .orbit-dot {
+  stroke: none;
   fill: var(--hot);
   stroke: none;
 }
@@ -824,6 +811,18 @@ html:not(.js-motion) .gauge .arc {
 .folio-machine .folio-content {
   z-index: 1;
 }
+/* Blend the plate with the city through its parent stacking context. */
+.folio-machine-boot .folio-content {
+  z-index: auto;
+}
+@media (min-width: 1001px) {
+  .folio-machine-boot .machine-world::after {
+    background:
+      radial-gradient(ellipse 35% 62% at 73% 49%, #02030bf7 24%, #06070a9e 57%, transparent 93%),
+      linear-gradient(90deg, #06070af5, #06070adb 36%, #06070a40 78%),
+      linear-gradient(#06070aee, transparent 30% 70%, #06070af2);
+  }
+}
 .folio-machine::after {
   content: "";
   inset: 0;
@@ -857,28 +856,7 @@ html:not(.js-motion) .gauge .arc {
   max-width: 48ch;
 }
 .folio-machine-boot .cyber-display {
-  font-size: clamp(52px, 5.4vw, 80px);
-}
-.core-stage::before {
-  content: "";
-  position: absolute;
-  inset: 13% 10%;
-  border: 1px solid #5ef2ff24;
-  border-radius: 50%;
-  box-shadow: 0 0 100px #5ef2ff13, inset 0 0 80px #a51c671a;
-  z-index: -1;
-}
-.portrait-label {
-  position: absolute;
-  z-index: 2;
-  right: 0;
-  top: 7%;
-  border-right: 2px solid var(--hot);
-  padding-right: 12px;
-  text-align: right;
-  font: .625rem / 1.8 var(--mono);
-  letter-spacing: 1.8px;
-  color: var(--muted);
+  font-size: clamp(48px, min(5.4vw, 7.3svh), 80px);
 }
 .core-figure figcaption > span:last-child {
   text-align: right;
@@ -1083,18 +1061,6 @@ html[data-theme="machine"] .folio-footer::after {
   background: var(--hot);
   box-shadow: 0 0 10px var(--hot);
 }
-.core-stage::after {
-  content: "";
-  position: absolute;
-  inset: 5%;
-  pointer-events: none;
-  opacity: .45;
-  background:
-    linear-gradient(var(--hot), var(--hot)) left top / 28px 1px no-repeat,
-    linear-gradient(var(--hot), var(--hot)) left top / 1px 28px no-repeat,
-    linear-gradient(var(--neon), var(--neon)) right bottom / 28px 1px no-repeat,
-    linear-gradient(var(--neon), var(--neon)) right bottom / 1px 28px no-repeat;
-}
 @keyframes neon-flicker {
   0%, 91%, 94%, 100% { opacity: 1; }
   92% { opacity: .82; }
@@ -1112,10 +1078,6 @@ html[data-theme="machine"] .folio-footer::after {
   50% {
     opacity: 0.25;
   }
-}
-@keyframes core-float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-7px); }
 }
 @keyframes core-scan {
   from {
@@ -1143,7 +1105,7 @@ html[data-theme="machine"] .folio-footer::after {
     gap: 28px;
   }
 }
-@media (min-width: 761px) and (max-height: 900px) {
+@media (min-width: 761px) and (max-height: 1000px) {
   .cyber-display {
     margin: 14px 0 12px;
   }
@@ -1212,18 +1174,41 @@ html[data-theme="machine"] .folio-footer::after {
     display: none;
   }
 }
-@media (min-width: 1001px) and (max-height: 900px) {
+@media (min-width: 1001px) and (max-height: 820px) {
+  .step-list li {
+    padding-block: 10px;
+  }
+  .gauge-figure {
+    width: min(100%, 32svh);
+  }
+  .folio-machine .hud-grid {
+    margin-top: 12px;
+  }
+  .folio-machine .hud-line {
+    padding-bottom: 12px;
+  }
+  .limits-panel li {
+    padding-block: 6px;
+  }
+  .folio-machine .sheet-copy > .text-link {
+    margin-top: 12px;
+  }
+  .limits-panel, .step-list {
+    margin-top: 12px;
+  }
+}
+@media (min-width: 1001px) and (max-height: 1000px) {
   .folio-machine .hud-grid {
     gap: 35px;
   }
   .folio-machine-boot .cyber-display {
-    font-size: clamp(48px, 4.8vw, 68px);
+    font-size: clamp(43px, min(4.8vw, 7.2svh), 68px);
   }
   .folio-machine-boot .cyber-lead {
     line-height: 1.5;
   }
   .core-figure {
-    width: min(108%, 56svh);
+    width: min(100%, 56svh);
   }
   .hud-tile {
     grid-template-columns: auto 1fr;
@@ -1235,6 +1220,16 @@ html[data-theme="machine"] .folio-footer::after {
   }
   .key {
     padding: 14px 12px;
+  }
+}
+@media (min-width: 1051px) and (max-height: 750px) {
+  .folio-machine-boot .cyber-display {
+    font-size: max(42px, 6.6svh);
+  }
+  .limits-panel li {
+    grid-template-columns: 120px 1fr;
+    padding-block: 5px;
+    line-height: 1.4;
   }
 }
 @media (max-width: 1100px) {
@@ -1304,9 +1299,6 @@ html[data-theme="machine"] .folio-footer::after {
   .key {
     padding: 17px 12px;
   }
-  .portrait-label {
-    font-size: .5rem;
-  }
   .core-figure figcaption {
     font-size: .5625rem;
     letter-spacing: .8px;
@@ -1334,7 +1326,7 @@ html[data-theme="machine"] .folio-footer::after {
     border: 1px solid ButtonText;
   }
 }
-@media (max-width: 1360px) {
+@media (max-width: 1200px) {
   html[data-theme="machine"] .page-index a { font-size: .75rem; }
 }
 @media print {

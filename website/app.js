@@ -1,6 +1,8 @@
 const root = document.documentElement;
 const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
 const motionToggle = document.querySelector("#motion-toggle");
+const cover = document.querySelector("#idea");
+const portrait = cover.querySelector(".portrait");
 let manuallyPaused = false;
 
 try {
@@ -13,6 +15,7 @@ function syncMotion() {
   const paused = manuallyPaused || motionPreference.matches;
   root.dataset.motion = paused ? "paused" : "playing";
   if (paused) {
+    clearLens();
     document.querySelectorAll(".boot-line").forEach((line) => {
       line.classList.add("boot-revealed");
     });
@@ -91,15 +94,15 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener("click", (event) => {
   if (!event.target.closest(".site-header") && !mobileNav.hidden) closeMenu();
 });
-window.matchMedia("(min-width: 1251px)").addEventListener("change", closeMenu);
+window.matchMedia("(min-width: 1051px)").addEventListener("change", closeMenu);
 
 const folios = [...document.querySelectorAll("[data-folio]")];
 const folioLinks = [...document.querySelectorAll("[data-folio-link]")];
 const nextFolio = document.querySelector("#next-folio");
 const folioTitles = [
   "The idea",
-  "The mechanism",
-  "Your notebook",
+  "How it works",
+  "Get started",
   "Agent notes",
   "The machine",
   "Vocabulary",
@@ -112,6 +115,71 @@ const machineStart = folios.findIndex((folio) =>
 let activeFolio = -1;
 let folioFrame;
 
+const [ink, signal] = portrait.querySelectorAll("img");
+const plateToggle = document.querySelector("#plate-toggle");
+
+function updateTheme() {
+  const night =
+    (activeFolio >= machineStart && machineStart !== -1) ||
+    (folios[activeFolio] === cover && cover.classList.contains("signal"));
+  root.dataset.theme = night ? "machine" : "manuscript";
+  document.querySelector('meta[name="theme-color"]').content =
+    night ? "#06070a" : "#f9f7f0";
+}
+
+// The second plate is optional. Keep the engraving usable on a slow connection.
+function enablePlate() {
+  plateToggle.hidden = false;
+}
+if (signal.naturalWidth) enablePlate();
+else signal.addEventListener("load", enablePlate, { once: true });
+
+function clearLens() {
+  portrait.classList.remove("exploring");
+}
+
+plateToggle.addEventListener("pointermove", (event) => {
+  if (
+    event.pointerType !== "mouse" ||
+    root.dataset.motion === "paused" ||
+    cover.classList.contains("signal")
+  ) return;
+  const bounds = portrait.getBoundingClientRect();
+  // Keep the lens inside the print so it never shows a cut edge.
+  const x = (event.clientX - bounds.left) / bounds.width;
+  const y = (event.clientY - bounds.top) / bounds.height;
+  const radius = Math.min(x, y, 1 - x, 1 - y, 0.16);
+  if (radius <= 0) return clearLens();
+  portrait.style.setProperty("--radius", radius * 100 + "%");
+  portrait.style.setProperty("--x", x * 100 + "%");
+  portrait.style.setProperty("--y", y * 100 + "%");
+  portrait.classList.add("exploring");
+});
+plateToggle.addEventListener("pointerleave", clearLens);
+
+function flipPlate() {
+  clearLens();
+  const night = cover.classList.toggle("signal");
+  ink.setAttribute("aria-hidden", String(night));
+  signal.setAttribute("aria-hidden", String(!night));
+  plateToggle.querySelector("span").textContent = night
+    ? "Return to ink"
+    : "Reveal machine";
+  updateTheme();
+}
+
+plateToggle.addEventListener("click", () => {
+  if (!document.startViewTransition || root.dataset.motion === "paused") {
+    flipPlate();
+    return;
+  }
+  const bounds = portrait.getBoundingClientRect();
+  const x = bounds.left + bounds.width * 0.66;
+  const y = bounds.top + bounds.height * 0.33;
+  root.style.setProperty("--origin", `${x}px ${y}px`);
+  document.startViewTransition(flipPlate);
+});
+
 function updateFolio() {
   folioFrame = undefined;
   const midpoint = window.innerHeight / 2;
@@ -122,11 +190,10 @@ function updateFolio() {
   if (index === -1) index = 0;
   if (index === activeFolio) return;
   activeFolio = index;
-  root.dataset.theme =
-    machineStart !== -1 && index >= machineStart ? "machine" : "manuscript";
+  updateTheme();
   for (const link of folioLinks) {
     const machineGroup = index >= machineStart && machineStart !== -1 &&
-      link.hash === "#machine-boot" && link.closest(".chapter-nav, .mobile-nav");
+      link.hash === "#machine-boot" && link.closest(".chapter-nav");
     if (link.hash === `#${folios[index].id}` || machineGroup) {
       link.setAttribute("aria-current", "location");
     } else {
@@ -144,7 +211,7 @@ function updateFolio() {
   document.querySelector("#current-page").textContent =
     folios[index].dataset.folio;
   document.querySelector("#page-cue").textContent =
-    nextIndex === 0 ? "Return to the first page" : "Scroll to turn the page";
+    nextIndex === 0 ? "Back to the start" : folioTitles[nextIndex];
   nextFolio.querySelector(".page-arrow").textContent =
     nextIndex === 0 ? "↑" : "↓";
 }
@@ -297,9 +364,7 @@ bindTabs([...document.querySelectorAll("[data-step]")], (tab) => {
   document.querySelector("#demo-aside").textContent = step.aside;
   document.querySelector("#demo-description").textContent = step.description;
   document.querySelectorAll(".diagram-node").forEach((node) => {
-    const active = node.dataset.node === selected;
-    node.querySelector("circle").style.fill = active ? "#dddcc7" : "#f0ece0";
-    node.querySelector("circle").style.stroke = active ? "#575b39" : "#96917d";
+    node.classList.toggle("active", node.dataset.node === selected);
   });
 });
 

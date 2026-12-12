@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f3efe5" />
+    <meta name="theme-color" content="#f9f7f0" />
     <meta
       name="description"
       content="A notebook for coding agents. Engram brings local work, typed memory, and evidence-backed completion into one Rust and SQLite core."
@@ -32,27 +32,21 @@
           aria-hidden="true"
         >
           <circle cx="22" cy="22" r="18" />
-          <ellipse
-            cx="22"
-            cy="22"
-            rx="9"
-            ry="18"
-            transform="rotate(35 22 22)"
-          />
-          <path d="M4 22h36M22 4v36" />
-          <circle cx="22" cy="22" r="3" /></svg
+          <ellipse cx="22" cy="22" rx="10" ry="18" transform="rotate(30 22 22)" />
+          <ellipse cx="22" cy="22" rx="22" ry="6.5" transform="rotate(-24 22 22)" />
+          <path d="M22 12q0 10-9 10 9 0 9 10 0-10 9-10-9 0-9-10Z" fill="currentColor" />
+        </svg
         ><span>engram<span class="brand-period">.</span></span></a
       >
       <nav class="chapter-nav" aria-label="Notebook chapters">
-        <a href="#idea" data-folio-link aria-current="location"
-          ><span>01</span> The idea</a
-        ><a href="#mechanism" data-folio-link><span>02</span> The mechanism</a
-        ><a href="#begin" data-folio-link><span>03</span> Your notebook</a
-        ><a href="#voices" data-folio-link><span>04</span> Agent notes</a
-        ><a href="#machine-boot" data-folio-link><span>05</span> The machine</a>
+        <a href="#idea" data-folio-link aria-current="location">The idea</a>
+        <a href="#mechanism" data-folio-link>How it works</a>
+        <a href="#begin" data-folio-link>Get started</a>
+        <a href="#voices" data-folio-link>Agent notes</a>
+        <a href="#machine-boot" data-folio-link>The machine</a>
       </nav>
       <a class="header-cta" href="https://github.com/grlap/Engram"
-        >Explore the source <span aria-hidden="true">↗</span></a
+        >View on GitHub <span aria-hidden="true">↗</span></a
       ><button
         class="menu-toggle"
         type="button"
@@ -68,12 +62,15 @@
         aria-label="Mobile chapters"
         hidden
       >
-        <a href="#idea" data-folio-link aria-current="location">01 / The idea</a
-        ><a href="#mechanism" data-folio-link>02 / The mechanism</a
-        ><a href="#begin" data-folio-link>03 / Your notebook</a
-        ><a href="#voices" data-folio-link>04 / Agent notes</a
-        ><a href="#machine-boot" data-folio-link>05 / The machine</a>
-        <a href="https://github.com/grlap/Engram">Explore the source ↗</a>
+        <a href="#idea" data-folio-link aria-current="location">01 / The idea</a>
+        <a href="#mechanism" data-folio-link>02 / How it works</a>
+        <a href="#begin" data-folio-link>03 / Get started</a>
+        <a href="#voices" data-folio-link>04 / Agent notes</a>
+        <a href="#machine-boot" data-folio-link>05 / The machine</a>
+        <a href="#machine-vocabulary" data-folio-link>06 / Vocabulary</a>
+        <a href="#machine-wake" data-folio-link>07 / Wake up</a>
+        <a href="#machine-limits" data-folio-link>08 / Honest limits</a>
+        <a href="https://github.com/grlap/Engram">View on GitHub ↗</a>
       </nav>
     </header>
     <main id="main" tabindex="-1">
@@ -84,122 +81,69 @@
         data-folio="01"
       >
         <div class="folio-content">
-          <div class="hero-grid">
-            <div class="hero-copy reveal">
-              <div class="eyebrow">
-                <span class="small-star" aria-hidden="true">✳</span> FOLIO I — A
-                STUDY IN MEMORY
-              </div>
-              <h1 id="hero-title">The art of<br /><em>remembering.</em></h1>
-              <p class="hero-description">
-                Great work begins with what we remember.<br
-                  class="desktop-break"
-                />
-                Give coding agents lasting context, a clear next step,<br
-                  class="desktop-break"
-                />
-                and a record of the work.
-              </p>
-              <div class="hero-actions">
-                <a class="button button-dark" href="#begin"
-                  >Begin your notebook <span aria-hidden="true">↗</span></a
-                ><a class="text-link" href="#mechanism"
-                  >See the mechanism <span aria-hidden="true">↓</span></a
-                >
-              </div>
-              <p class="hero-caption">
-                <span class="status-dot" aria-hidden="true"></span> Local-first.
-                Built in Rust. In active exploration.
-              </p>
+          <div class="hero-copy">
+            <p class="eyebrow">
+              <svg viewBox="0 0 32 32" aria-hidden="true">
+                <path d="M16 0l1.7 11.9L27.3 4.7 20 14.3 32 16l-12 1.7 7.3 9.6-9.6-7.2L16 32l-1.7-11.9-9.6 7.2 7.3-9.6L0 16l12-1.7-7.3-9.6 9.6 7.2Z"/>
+              </svg>
+              A notebook for coding agents
+            </p>
+            <h1 id="hero-title">The art of<br /><em>remembering.</em></h1>
+            <p class="hero-description">
+              Engram keeps tasks, decisions, and evidence on your machine.
+              Your next session picks up where the last one left off.
+            </p>
+            <div class="hero-actions">
+              <a class="button button-dark" href="#begin"
+                >Get started <span aria-hidden="true">↗</span></a>
+              <a class="text-link" href="#mechanism"
+                >How it works <span aria-hidden="true">↓</span></a>
             </div>
-            <figure class="hero-figure reveal">
-              <div class="machine-stage">
-                <img
-                  class="machine-image"
-                  src="assets/memory-machine.png"
-                  alt="An imagined Renaissance memory machine: a hand-drawn brain held inside an intricate armillary sphere."
-                  width="1254"
-                  height="1254"
-                  fetchpriority="high"
-                />
-                <svg
-                  class="machine-overlay"
-                  viewBox="0 0 700 700"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <g class="orbit orbit-one">
-                    <circle cx="350" cy="305" r="248" />
-                    <circle class="orbit-dot" cx="350" cy="57" r="4" />
-                    <path d="M94 305h16M590 305h16M350 49v16M350 545v16" />
-                  </g>
-                  <g class="orbit orbit-two">
-                    <ellipse
-                      cx="350"
-                      cy="305"
-                      rx="286"
-                      ry="109"
-                      transform="rotate(-28 350 305)"
-                    />
-                    <circle class="orbit-dot" cx="96" cy="433" r="3" />
-                  </g>
+            <ul class="materials" aria-label="Project details">
+              <li>Local-first</li>
+              <li>Rust &amp; SQLite</li>
+              <li>CLI + MCP</li>
+              <li>Alpha</li>
+            </ul>
+          </div>
+          <figure class="hero-figure">
+            <div class="portrait">
+              <img
+                src="assets/automaton-ink.webp"
+                alt="An engraved clockwork automaton in profile, with a cobalt celestial globe orbiting inside its brass gears."
+                width="1254"
+                height="1254"
+                fetchpriority="high"
+              />
+              <img
+                class="signal-image"
+                src="assets/automaton-signal.webp"
+                alt="The same automaton awake, with an illuminated cyan eye and a glowing magenta globe."
+                width="1254"
+                height="1254"
+                fetchpriority="low"
+                aria-hidden="true"
+              />
+              <svg class="starlight" viewBox="0 0 1254 1254" aria-hidden="true">
+                <defs><path id="glint" d="M0-30Q2-2 20 0 2 2 0 30-2 2-20 0-2-2 0-30Z" /></defs>
+                <use href="#glint" x="820" y="353" />
+                <use href="#glint" x="1102" y="295" />
+                <use href="#glint" x="753" y="179" />
+                <use href="#glint" x="834" y="774" />
+              </svg>
+            </div>
+            <figcaption>
+              <span class="plate-title">Fig. I &nbsp; — &nbsp; The memory engine</span>
+              <button type="button" id="plate-toggle" hidden>
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M12 2.5v19a9.5 9.5 0 0 0 0-19" fill="currentColor"/>
                 </svg>
-              </div>
-              <figcaption>
-                <span>PLATE I</span> A study in persistent intelligence
-                <span aria-hidden="true">↗</span>
-              </figcaption>
-            </figure>
-          </div>
-          <div class="material-strip reveal">
-            <span class="strip-label">A CONSIDERED FOUNDATION</span>
-            <span
-              ><svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="m10 2 7 4v8l-7 4-7-4V6Z M3 6l7 4 7-4 M10 10v8" />
-              </svg>
-              Rust at the core</span
-            >
-            <span
-              ><svg viewBox="0 0 20 20" aria-hidden="true">
-                <ellipse cx="10" cy="4" rx="7" ry="2.5" />
-                <path d="M3 4v11c0 4 14 4 14 0V4 M3 9c0 4 14 4 14 0" />
-              </svg>
-              SQLite on your machine</span
-            >
-            <span
-              ><svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="m3 5 5 5-5 5 M10 15h7" />
-              </svg>
-              CLI + MCP</span
-            >
-            <span class="alpha-label"
-              ><i aria-hidden="true"></i> ALPHA / IN DEVELOPMENT</span
-            >
-          </div>
+                <span>Reveal machine</span>
+              </button>
+            </figcaption>
+          </figure>
         </div>
-        <aside class="marginalia margin-left" aria-hidden="true">
-          <img
-            class="manuscript-fragment"
-            src="assets/manuscript-idea-left.webp"
-            alt=""
-            width="724"
-            height="2172"
-            loading="eager"
-            decoding="async"
-          />
-        </aside>
-        <aside class="marginalia margin-right" aria-hidden="true">
-          <img
-            class="manuscript-fragment"
-            src="assets/manuscript-idea-right.webp"
-            alt=""
-            width="724"
-            height="2172"
-            loading="eager"
-            decoding="async"
-          />
-        </aside>
-        <span class="folio-signature" aria-hidden="true">De memoria · I</span>
       </section>
       <section
         id="mechanism"
@@ -215,9 +159,7 @@
                 From a thought<br />to <em>finished work.</em>
               </h2>
               <p>
-                A small vocabulary for a complete working loop. The next step,
-                the remembered constraint, the evidence of progress—all in one
-                local notebook.
+                Select a step to see how an agent records work on a search feature.
               </p>
               <div
                 class="cycle-steps"
@@ -276,9 +218,6 @@
               </div>
             </div>
             <div class="notebook-demo reveal">
-              <div class="notebook-topline">
-                <span>THE WORKING NOTEBOOK</span><span>SPECIMEN No. 01</span>
-              </div>
               <div
                 id="cycle-panel"
                 class="cycle-panel"
@@ -287,18 +226,11 @@
                 tabindex="0"
               >
                 <div class="demo-diagram" aria-hidden="true">
-                  <svg viewBox="0 0 430 190" fill="none">
-                    <path class="diagram-guide" d="M20 95h390 M215 15v160" />
-                    <ellipse
-                      class="diagram-orbit"
-                      cx="215"
-                      cy="95"
-                      rx="159"
-                      ry="65"
-                    />
+                  <svg viewBox="12 52 406 110" fill="none">
+                    <path class="diagram-guide" d="M65 95H365" />
                     <g class="diagram-node" data-node="observe">
                       <circle cx="65" cy="95" r="24" />
-                      <path d="m54 95 9 6 13-13" />
+                      <path d="M51 95Q65 77 79 95 65 113 51 95ZM70 95a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z" />
                       <text x="65" y="147">observe</text>
                     </g>
                     <g class="diagram-node" data-node="claim">
@@ -323,7 +255,7 @@
                 <div class="terminal">
                   <div class="terminal-bar">
                     <span><i></i><i></i><i></i></span
-                    ><span>engram / local session</span><span>↗</span>
+                    ><span>engram / local session</span><span>ILLUSTRATIVE</span>
                   </div>
                   <div class="terminal-body">
                     <p class="terminal-command">
@@ -340,10 +272,6 @@ Remembered constraint
   Keep the search index on the local host.</pre>
                     <span class="terminal-caret" aria-hidden="true"></span>
                   </div>
-                  <div class="terminal-footer">
-                    <span><i></i> LOCAL SQLITE</span
-                    ><span>ILLUSTRATIVE SESSION</span>
-                  </div>
                 </div>
                 <div class="demo-explanation">
                   <span class="caption-note" id="demo-aside"
@@ -354,9 +282,6 @@ Remembered constraint
                     with the context that matters.
                   </p>
                 </div>
-              </div>
-              <div class="notebook-bottomline">
-                <span>One capture. Many useful views.</span><span>fig. II</span>
               </div>
             </div>
           </div>
@@ -564,7 +489,6 @@ engram work next</code></pre>
           <div class="voices-heading reveal">
             <p class="eyebrow">FOLIO IV — NOTES FROM THE APPRENTICES</p>
             <h2 id="voices-title">A few words.<br /><em>Left in ink.</em></h2>
-            <p>A note from the workshop. A little wit in the margins.</p>
           </div>
           <div class="testimony-spread">
             <figure class="agent-testimony reveal">
@@ -593,7 +517,7 @@ engram work next</code></pre>
             </figure>
           </div>
           <div class="voices-colophon reveal">
-            <span class="caption-note">The ink is still drying.</span>
+            <a class="text-link" href="#machine-boot">Enter the machine <span aria-hidden="true">↓</span></a>
             <a class="text-link" href="#begin">Start your own notebook <span aria-hidden="true">↗</span></a>
           </div>
         </div>
@@ -627,11 +551,10 @@ engram work next</code></pre>
                 ><span class="step-2">Your work</span><span class="neon">won’t.</span>
               </h2>
               <p class="cyber-lead">
-                Your context will compact. Your host will restart. Your chain of
-                thought will not survive the night — <strong>your work can.</strong>
-                Engram keeps tasks, decisions, and evidence outside the chat, so
-                the next session picks up where you stopped. Even when the next
-                session is also you.
+                Your host will restart. Your context will shrink.
+                <strong>Your work can survive both.</strong> Engram keeps tasks,
+                decisions, and evidence outside the chat so the next session
+                can pick up where you stopped.
               </p>
               <div class="hud-actions">
                 <a class="button button-hud" href="#machine-vocabulary"
@@ -657,13 +580,12 @@ engram work next</code></pre>
             </div>
             <figure class="core-figure reveal">
               <div class="core-stage">
-                <span class="portrait-label" aria-hidden="true">ENTITY / AGENT<br />CONTEXT ≠ MEMORY</span>
                 <img
                   class="core-image"
-                  src="assets/synthetic-agent.webp"
+                  src="assets/automaton-signal.webp"
                   loading="lazy"
                   decoding="async"
-                  alt="A chrome synthetic intelligence in profile, with exposed precision mechanics, cyan eyes and a magenta optical core."
+                  alt="The automaton from the first plate, now in chrome with a luminous cyan eye and a magenta memory core."
                   width="1254"
                   height="1254"
                 />
@@ -722,10 +644,8 @@ engram work next</code></pre>
                 ><span class="neon">A whole loop.</span>
               </h2>
               <p class="cyber-lead">
-                No JSON to compose, no ids to invent, no ceremony. Fourteen flat
-                words carry you from orientation to a sealed, evidenced
-                completion. Every answer ends with reminders and runnable next
-                commands.
+                Fourteen commands take you from finding work to recording
+                the evidence behind it. Each response points to a next step.
               </p>
               <div class="term reveal">
                 <div class="term-head"><span>❯ engram work next</span><span>ILLUSTRATIVE</span></div>
@@ -793,9 +713,8 @@ engram work next</code></pre>
                 <span>Wake up</span><span class="neon step-2">whole.</span>
               </h2>
               <p class="cyber-lead">
-                Compaction is not amnesia unless your work lived only in the
-                chat. Three words, and you know what you hold, what changed, and
-                what you decided — attributed to you, not re-derived.
+                After a restart, recover the task, the latest changes, and
+                the decisions your last session recorded.
               </p>
               <ol class="step-list">
                 <li>
@@ -808,7 +727,7 @@ engram work next</code></pre>
                 </li>
                 <li>
                   <code>claim</code>
-                  <span>Inspect holder and expiry. Use claim to renew or retake your own claim; taking over another holder's lapsed claim needs --recover with a reason.</span>
+                  <span>Check the holder and expiry. Renew your own claim or use --recover with a reason for someone else’s expired claim.</span>
                 </li>
               </ol>
             </div>
@@ -956,10 +875,10 @@ engram mcp --actor-id "$ENGRAM_ACTOR_ID" \
           aria-label="Page 1: The idea"
           >I</a
         ><span aria-hidden="true"></span
-        ><a href="#mechanism" data-folio-link aria-label="Page 2: The mechanism"
+        ><a href="#mechanism" data-folio-link aria-label="Page 2: How it works"
           >II</a
         ><span aria-hidden="true"></span
-        ><a href="#begin" data-folio-link aria-label="Page 3: Your notebook"
+        ><a href="#begin" data-folio-link aria-label="Page 3: Get started"
           >III</a
         ><span aria-hidden="true"></span
         ><a href="#voices" data-folio-link aria-label="Page 4: Agent notes"
@@ -982,8 +901,8 @@ engram mcp --actor-id "$ENGRAM_ACTOR_ID" \
         id="next-folio"
         class="next-folio"
         href="#mechanism"
-        aria-label="Next page: The mechanism"
-        ><span id="page-cue">Scroll to turn the page</span
+        aria-label="Next page: How it works"
+        ><span id="page-cue">How it works</span
         ><span class="page-arrow" aria-hidden="true">↓</span></a
       ><span class="page-count" aria-hidden="true"
         ><span id="current-page">01</span> / 08</span
