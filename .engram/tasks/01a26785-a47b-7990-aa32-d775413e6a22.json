@@ -1,0 +1,32 @@
+{
+  "id": "01a26785-a47b-7990-aa32-d775413e6a22",
+  "external_ref": null,
+  "title": "Avoid repeating unrelated lapsed-claim reminders on routine reads and notes",
+  "outcome": "Avoid repeating unrelated lapsed-claim reminders on routine reads and notes",
+  "acceptance": [
+    "A session can discover and recover a lapsed claim while reads and note receipts on a different active item avoid repeating the same unrelated warning.",
+    "Demonstrate first visibility, later routine reads, and changes to the affected claim. Preserve current-item expiry warnings and recovery navigation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "agent-experience",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

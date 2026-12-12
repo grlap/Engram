@@ -1,0 +1,33 @@
+{
+  "id": "01a26785-8371-7ab2-9eeb-1d741cefb50b",
+  "external_ref": null,
+  "title": "Find earlier criterion evidence in long runs without rewriting holder notes",
+  "outcome": "Find earlier criterion evidence in long runs without rewriting holder notes",
+  "acceptance": [
+    "A holder can point evaluation at selected same-run note locators for a criterion and recover the original records even outside the newest evidence window, without manually copying their text.",
+    "A bounded read distinguishes selected, omitted and unavailable evidence and offers continuation. It keeps the evidence cut, attribution, citation eligibility and ordinary verification requirements intact.",
+    "Demonstrate selection for early and recent stages, compare reads with the newest-page workflow and check mismatched criterion or run without adding a heavyweight fixture."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "agent-experience",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
