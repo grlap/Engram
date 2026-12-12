@@ -13,6 +13,9 @@ enum CachedFeedObject {
     InvalidBase,
     WorkEventDecodeFailed,
     RemoteProblem(String),
+    SharedDisposalInvalid {
+        work_id: Option<String>,
+    },
     UnsupportedOrUnbound {
         work_event_work_id: Option<String>,
     },
@@ -140,19 +143,33 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
             row.get::<_, Option<String>>(5)?,
         ))
     })?;
+    let mut shared_disposal_batch =
+        super::super::task_sync::shared_disposal::SharedDisposalBatchTracker::default();
     for row in rows {
         let (feed_kind, feed_id, position, entry_kind, stored_hash, projected_work_id) = row?;
         *checked += 1;
         let label = format!("work_feed:{feed_kind}:{feed_id}:{position}");
         let feed_key = format!("{feed_kind}:{feed_id}");
         if duplicate_positions.contains(&(feed_key.clone(), position)) {
+            if feed_kind == "project"
+                && entry_kind
+                    == super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND
+            {
+                shared_disposal_batch.invalidate_position(&feed_id, position);
+                shared_disposal_batch.record_raw_invalid_work(
+                    &feed_id,
+                    projected_work_id.as_deref(),
+                    position,
+                );
+            }
             invalid.push(label);
             continue;
         }
-        // Preserve pre-optimization error order: a non-work_event row carrying a
-        // projected work_id fails with `unexpected_work_id_binding` (or invalid
-        // base) before any fallible typed validation runs.
-        if entry_kind != "work_event" && projected_work_id.is_some() {
+        // Preserve pre-optimization error order: a row without work_id binding
+        // support carrying a projected work_id fails with
+        // `unexpected_work_id_binding` (or invalid base) before any fallible
+        // typed validation runs.
+        if !allows_projected_work_id(&entry_kind) && projected_work_id.is_some() {
             if validate_feed_object_base(&mut object_lookup, &stored_hash, &entry_kind)?.is_none() {
                 invalid.push(label);
             } else {
@@ -161,20 +178,39 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
             continue;
         }
         let cache_key = (stored_hash.clone(), entry_kind.clone());
-        if !object_cache.contains_key(&cache_key) {
-            let computed = validate_feed_object_once(
+        let is_shared_disposal =
+            entry_kind == super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND;
+        let shared_disposal_verdict = if is_shared_disposal {
+            Some(validate_shared_disposal_feed_entry(
                 connection,
                 &mut object_lookup,
-                work_items,
-                obligations,
-                raw_occurrences.as_ref(),
-                &precomputed_unadmitted,
+                &feed_kind,
+                &feed_id,
+                position,
+                projected_work_id.as_deref(),
                 &stored_hash,
-                &entry_kind,
-            )?;
-            object_cache.insert(cache_key.clone(), computed);
-        }
-        match &object_cache[&cache_key] {
+                &mut shared_disposal_batch,
+            )?)
+        } else {
+            if !object_cache.contains_key(&cache_key) {
+                let computed = validate_feed_object_once(
+                    connection,
+                    &mut object_lookup,
+                    work_items,
+                    obligations,
+                    raw_occurrences.as_ref(),
+                    &precomputed_unadmitted,
+                    &stored_hash,
+                    &entry_kind,
+                )?;
+                object_cache.insert(cache_key.clone(), computed);
+            }
+            None
+        };
+        let verdict = shared_disposal_verdict
+            .as_ref()
+            .unwrap_or_else(|| &object_cache[&cache_key]);
+        match verdict {
             CachedFeedObject::InvalidBase => {
                 invalid.push(label);
             }
@@ -192,8 +228,15 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
                     invalid.push(format!("{label}:remote_verification:{problem}"));
                 }
             }
+            CachedFeedObject::SharedDisposalInvalid { work_id } => {
+                if *work_id == projected_work_id {
+                    invalid.push(format!("{label}:shared_disposal_admission"));
+                } else {
+                    invalid.push(format!("{label}:work_id_binding"));
+                }
+            }
             CachedFeedObject::UnsupportedOrUnbound { work_event_work_id } => {
-                if entry_kind == "work_event" {
+                if allows_projected_work_id(&entry_kind) {
                     if *work_event_work_id != projected_work_id {
                         invalid.push(format!("{label}:work_id_binding"));
                         continue;
@@ -208,7 +251,7 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
                 work_event_work_id,
                 expected,
             } => {
-                if entry_kind == "work_event" {
+                if allows_projected_work_id(&entry_kind) {
                     if *work_event_work_id != projected_work_id {
                         invalid.push(format!("{label}:work_id_binding"));
                         continue;
@@ -312,7 +355,7 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
                   'verification_evidence', 'environment_evidence', 'imported_evidence_consumption', 'named_root_binding', 'registered_host_run',
                  'remote_terminal_origin', 'remote_verification_association',
                  'work_obligation', 'work_obligation_resolution', 'unadmitted_execution_observation',
-                 'task_sync_import_planning', 'task_sync_producing_origin', 'task_sync_origin_recovery', 'task_sync_reconciliation_hold',
+                 'task_sync_import_planning', 'task_sync_shared_disposal_admission', 'task_sync_producing_origin', 'task_sync_origin_recovery', 'task_sync_reconciliation_hold',
                  'task_sync_shared_import_version'
              )
                AND entry.object_id IS NULL
@@ -352,6 +395,70 @@ fn validate_feed_object_base(
         return Ok(None);
     }
     Ok(Some((hash, object)))
+}
+
+fn allows_projected_work_id(entry_kind: &str) -> bool {
+    entry_kind == "work_event"
+        || entry_kind == super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "feed position and batch tracker avoid O(N^2) rescanning across admission batches"
+)]
+fn validate_shared_disposal_feed_entry(
+    connection: &Connection,
+    object_lookup: &mut rusqlite::Statement<'_>,
+    feed_kind: &str,
+    feed_id: &str,
+    position: i64,
+    projected_work_id: Option<&str>,
+    stored_hash: &str,
+    batch_tracker: &mut super::super::task_sync::shared_disposal::SharedDisposalBatchTracker,
+) -> Result<CachedFeedObject, StoreError> {
+    let entry_kind = super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND;
+    let Some((hash, object)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
+    else {
+        if feed_kind == "project" {
+            batch_tracker.invalidate_position(feed_id, position);
+            batch_tracker.record_raw_invalid_work(feed_id, projected_work_id, position);
+        }
+        return Ok(CachedFeedObject::InvalidBase);
+    };
+    let Ok(admission) = object
+        .decode::<super::super::task_sync::shared_disposal::TaskSyncSharedDisposalAdmission>(
+    ) else {
+        if feed_kind == "project" {
+            batch_tracker.invalidate_position(feed_id, position);
+            batch_tracker.record_raw_invalid_work(feed_id, projected_work_id, position);
+        }
+        return Ok(CachedFeedObject::SharedDisposalInvalid { work_id: None });
+    };
+    let work_id = Some(admission.work_id.0.to_string());
+    if feed_kind != "project"
+        || feed_id != admission.project_id.0
+        || projected_work_id != work_id.as_deref()
+    {
+        if feed_kind == "project" {
+            batch_tracker.invalidate_position(feed_id, position);
+            batch_tracker.record_raw_invalid_work(feed_id, projected_work_id, position);
+        }
+        return Ok(CachedFeedObject::SharedDisposalInvalid { work_id });
+    }
+    match super::super::task_sync::shared_disposal::verify_shared_disposal_admission_on(
+        connection,
+        &hash,
+        &admission,
+        position,
+        batch_tracker,
+    ) {
+        Ok(()) => Ok(CachedFeedObject::Valid {
+            work_event_work_id: work_id,
+            expected: HashSet::from([format!("project:{}", admission.project_id.0)]),
+        }),
+        Err(StoreError::Sqlite(error)) => Err(StoreError::Sqlite(error)),
+        Err(_) => Ok(CachedFeedObject::SharedDisposalInvalid { work_id }),
+    }
 }
 
 #[allow(

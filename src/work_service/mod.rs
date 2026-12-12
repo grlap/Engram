@@ -863,6 +863,27 @@ fn agent_change_object(
                 created_at,
             }))
         }
+        "task_sync_shared_disposal_admission" => {
+            let position = position.ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "shared disposal admission delivery is missing its feed position".into(),
+                )
+            })?;
+            let projected =
+                crate::storage::shared_disposal_projection(store, position, object, project_id)?;
+            Ok(WorkChangeProjection::Visible(WorkChangeSummary {
+                schema_version: SCHEMA_VERSION,
+                object_kind: object_kind.into(),
+                work_id: Some(projected.work_id),
+                work_ref: Some(projected.work_ref),
+                revision: Some(projected.revision),
+                change_kind: "task_sync_shared_disposal_admission".into(),
+                summary: compact_text(&projected.summary),
+                actor_id: Some(compact_text(&projected.actor.actor_id)),
+                actor_context: projected_actor_context(&projected.actor),
+                created_at: projected.created_at,
+            }))
+        }
         "work_checkpoint" => {
             let checkpoint = serde_json::from_value::<WorkCheckpoint>(object)?;
             let item = store.get_work_item(checkpoint.work_id)?;

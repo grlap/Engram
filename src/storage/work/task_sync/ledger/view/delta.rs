@@ -98,6 +98,24 @@ pub(in crate::storage::work::task_sync) fn lookup(
         let selected = match &event.transition {
             Transition::DeltaImportApplied { prepared, receipt } => {
                 receipt.validate(binding_id, &binding, intent)?;
+                let planning: crate::task_sync::delta::DeltaPlanning = read::object(
+                    connection,
+                    &receipt.planning,
+                    crate::task_sync::delta::DELTA_PLANNING_KIND,
+                    &mut budget,
+                )?;
+                require(
+                    planning.project_id == binding.project && planning.prepared == *prepared,
+                    "delta receipt planning binding differs",
+                )?;
+                super::super::super::shared_disposal::verify_delta_after_cut_on(
+                    connection,
+                    &binding.project,
+                    &planning.local_planning,
+                    &receipt.after_cut,
+                    event.recorded_at,
+                    intent.candidate.changed.len(),
+                )?;
                 prepared
             }
             Transition::PlanningDeferred {

@@ -497,6 +497,9 @@ pub(super) fn apply_on(
                         })
                 }
             }
+            TaskDelta::Changed(change) if change.shared_disposal => {
+                reconciliation_conflict(transaction, task.id)?
+            }
             TaskDelta::Added => match origins {
                 Some(_) => admit_addition(transaction, prospective, task.id)?,
                 None => None,

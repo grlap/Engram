@@ -994,6 +994,7 @@ pub(super) fn work_feed_required_object_kind(kind: &str) -> Option<&'static str>
         "work_obligation_resolution" => Some("work_obligation_resolution"),
         "unadmitted_execution_observation" => Some("unadmitted_execution_observation"),
         "task_sync_import_planning" => Some("task_sync_import_planning"),
+        "task_sync_shared_disposal_admission" => Some("task_sync_shared_disposal_admission"),
         "task_sync_producing_origin" => Some("task_sync_producing_origin"),
         "task_sync_origin_recovery" => Some("task_sync_origin_recovery"),
         "task_sync_reconciliation_hold" => Some("task_sync_reconciliation_hold"),

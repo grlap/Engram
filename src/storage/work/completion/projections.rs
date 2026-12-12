@@ -616,6 +616,7 @@ impl SqliteStore {
         super::super::feed_tasks::verify(connection, &mut checked, &mut invalid)?;
         super::super::open_participation::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::baseline::verify(connection, &mut checked, &mut invalid)?;
+        super::super::task_sync::shared_disposal::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::folder_head::verify(
             connection,
             inventory,
@@ -702,6 +703,7 @@ fn seed_restored_projection_expectations(
             "SELECT record.work_id, record.generation_index, record.record_id,
                     record.max_explicit_episode, record.untagged_episode_slots,
                     record.note_count,
+                    record.disposal_lifecycle, record.disposal_superseded_by, record.disposal_reason,
                     object.object_kind, object.canonical_json
              FROM work_restored_records record
              LEFT JOIN objects object ON object.object_id = record.record_id
@@ -717,8 +719,13 @@ fn seed_restored_projection_expectations(
                     untagged_episode_slots: row.get(4)?,
                 },
                 row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<Vec<u8>>>(7)?,
+                (
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ),
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<Vec<u8>>>(10)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -765,6 +772,7 @@ fn seed_restored_projection_expectations(
         stored_hash,
         stored_stats,
         stored_note_count,
+        (stored_disposal_lifecycle, stored_disposal_superseded_by, stored_disposal_reason),
         object_kind,
         bytes,
     ) in rows
@@ -799,6 +807,11 @@ fn seed_restored_projection_expectations(
             |(inherited, _, _, stats, notes)| (*inherited, *stats, *notes),
         );
         let expected_stats = super::super::query::next_restored_episode_stats(prev, &record);
+        let (
+            expected_disposal_lifecycle,
+            expected_disposal_superseded_by,
+            expected_disposal_reason,
+        ) = super::super::task_sync::shared_disposal::restored_disposal_summary(&record);
         let internally_bound = object_kind.as_deref() == Some("work_restored_record")
             && record.schema_version == crate::WORK_GRAPH_SNAPSHOT_SCHEMA_VERSION
             && record.work_id == work_id
@@ -806,7 +819,10 @@ fn seed_restored_projection_expectations(
             && i64::try_from(record.generation_index).ok() == Some(generation)
             && generation == *expected_generation
             && stored_stats == expected_stats
-            && i64::try_from(record.history.notes.len()).ok() == Some(stored_note_count);
+            && i64::try_from(record.history.notes.len()).ok() == Some(stored_note_count)
+            && stored_disposal_lifecycle.as_deref() == expected_disposal_lifecycle
+            && stored_disposal_superseded_by == expected_disposal_superseded_by
+            && stored_disposal_reason == expected_disposal_reason;
         if !internally_bound {
             invalid.push(label);
             continue;
@@ -823,6 +839,11 @@ fn seed_restored_projection_expectations(
         // Audit every inherited notice, including captures omitted by bounded
         // reads. No native proposal objects are created when history is restored.
         let source_audit = load_work_item(connection, work_id).and_then(|item| {
+            if record.project_id != item.project_id {
+                return Err(StoreError::InvalidWorkProjection(
+                    "restored record belongs to another project".into(),
+                ));
+            }
             crate::storage::work::validate_restored_source_notices_on(connection, &item, &record)
         });
         if let Err(error) = source_audit {

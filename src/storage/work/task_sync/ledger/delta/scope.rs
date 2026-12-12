@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 type AppliedScope = (
     BTreeMap<WorkId, Option<TaskDocument>>,
     Vec<crate::task_sync::reconciliation::ReconciliationWorkBasis>,
+    crate::task_sync::folder_plan::DeltaPlan,
 );
 
 pub(super) use super::super::super::selected::snapshots;
@@ -109,7 +110,7 @@ pub(super) fn apply(
         "incoming source delta membership differs",
     )?;
     overlay::overlay(&input.binding.project, source.component, &source_changes)?;
-    let (before, _) = super::super::super::selected::admit_on(
+    let (before, application) = super::super::super::selected::admit_on(
         transaction,
         &input.binding.project,
         &input.binding.profile,
@@ -132,5 +133,5 @@ pub(super) fn apply(
         now,
         false,
     )?;
-    Ok((changes, before))
+    Ok((changes, before, application.plan))
 }

@@ -478,6 +478,8 @@ fn reparenting_stays_unsupported_while_prerequisites_are_planned() {
 fn cancelled(task: &TaskDocument) -> TaskDocument {
     edited(task, |task| {
         task.lifecycle = WorkLifecycle::Cancelled;
+        task.superseded_by = None;
+        task.completion = None;
         task.disposal_reason = Some("Dropped".into());
     })
 }
@@ -542,32 +544,98 @@ fn an_open_task_disposed_elsewhere_is_a_reported_outcome_and_completion_is_too()
 }
 
 #[test]
-fn a_disposal_of_work_this_side_holds_ended_or_proposed_stays_unsupported() {
+fn a_disposal_of_work_this_side_holds_completed_proposed_or_non_monotonic_stays_unsupported() {
     let b = task("b");
+    let c = task("c");
     let proposed = edited(&task("proposed"), |task| {
         task.lifecycle = WorkLifecycle::Proposed;
     });
-    let ended = cancelled(&task("ended"));
-    let current = tree(&[proposed.clone(), ended.clone(), b.clone()]);
-    let resolved = tree(&[cancelled(&proposed), superseded(&ended, b.id), b.clone()]);
+    let done = completed("done");
+    let sup_rev = superseded(&task("sup-rev"), b.id);
+    let sup_swap = superseded(&task("sup-swap"), b.id);
+    let current = tree(&[
+        proposed.clone(),
+        done.clone(),
+        sup_rev.clone(),
+        sup_swap.clone(),
+        b.clone(),
+        c.clone(),
+    ]);
+    let resolved = tree(&[
+        cancelled(&proposed),
+        cancelled(&done),
+        cancelled(&sup_rev),
+        superseded(&sup_swap, c.id),
+        b.clone(),
+        c.clone(),
+    ]);
     let plan = deltas(plan(
         &current,
         &resolved,
-        &members(&[&proposed, &ended, &b]),
+        &members(&[&proposed, &done, &sup_rev, &sup_swap, &b, &c]),
     ));
     assert_eq!(
         delta(&plan, proposed.id),
         &fields(vec![TaskField::Lifecycle, TaskField::DisposalReason])
     );
     assert_eq!(
-        delta(&plan, ended.id),
+        delta(&plan, done.id),
+        &fields(vec![
+            TaskField::Lifecycle,
+            TaskField::DisposalReason,
+            TaskField::Completion,
+        ])
+    );
+    assert_eq!(
+        delta(&plan, sup_rev.id),
         &fields(vec![
             TaskField::Lifecycle,
             TaskField::SupersededBy,
             TaskField::DisposalReason,
         ])
     );
+    assert_eq!(
+        delta(&plan, sup_swap.id),
+        &fields(vec![TaskField::SupersededBy])
+    );
     assert!(!plan.is_applicable());
+}
+
+#[test]
+fn monotonic_shared_disposal_reconciliation_is_classified_applicable() {
+    let b = task("b");
+    let same_cancel = cancelled(&task("same-cancel"));
+    let specialize = cancelled(&task("specialize"));
+    let same_sup = superseded(&task("same-sup"), b.id);
+    let current = tree(&[
+        same_cancel.clone(),
+        specialize.clone(),
+        same_sup.clone(),
+        b.clone(),
+    ]);
+    let resolved = tree(&[
+        edited(&same_cancel, |task| {
+            task.disposal_reason = Some("Peer cancellation reason".into());
+        }),
+        superseded(&specialize, b.id),
+        edited(&same_sup, |task| {
+            task.disposal_reason = Some("Peer supersession reason".into());
+        }),
+        b.clone(),
+    ]);
+    let plan = deltas(plan(
+        &current,
+        &resolved,
+        &members(&[&same_cancel, &specialize, &same_sup, &b]),
+    ));
+    let expected = TaskDelta::Changed(Box::new(TaskChange {
+        shared_disposal: true,
+        ..TaskChange::default()
+    }));
+    for id in [same_cancel.id, specialize.id, same_sup.id] {
+        assert_eq!(delta(&plan, id), &expected);
+    }
+    assert!(plan.is_applicable());
 }
 
 #[test]

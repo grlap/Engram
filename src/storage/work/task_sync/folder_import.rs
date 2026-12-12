@@ -1392,6 +1392,8 @@ fn apply_on(
         .collect::<BTreeMap<_, _>>();
     let mut tasks = application.tasks;
     tasks.extend(set_aside);
+    let prior_shared_disposals =
+        super::shared_disposal::capture_prior_for_plan_on(transaction, project, &application.plan)?;
     if let Some(join) = legacy_join {
         join.finish(
             transaction,
@@ -1423,6 +1425,21 @@ fn apply_on(
             request.now,
         )?;
         reconciliation::advance_on(transaction, project, ids, &prior)?;
+    }
+    if !prior_shared_disposals.is_empty() {
+        let applied_docs = applied
+            .iter()
+            .filter(|(id, _)| !preserve_planning.contains(id))
+            .filter_map(|(&id, doc)| doc.as_ref().map(|task| (id, task)))
+            .collect();
+        super::shared_disposal::record_admissions_for_plan_on(
+            transaction,
+            project,
+            &prior_shared_disposals,
+            &applied_docs,
+            request.actor,
+            request.now,
+        )?;
     }
     for task in applied.values().filter_map(Option::as_ref) {
         if preserve_planning.contains(&task.id) {

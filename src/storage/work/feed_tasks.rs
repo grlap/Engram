@@ -305,6 +305,9 @@ fn affected(
         "work_event" => work_id
             .map(|id| BTreeSet::from([id.to_owned()]))
             .ok_or_else(|| invalid("a work-event feed entry has no work id")),
+        super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND => work_id
+            .map(|id| BTreeSet::from([id.to_owned()]))
+            .ok_or_else(|| invalid("a shared-disposal admission feed entry has no work id")),
         "work_evidence" | "work_restored_evidence" | "work_observation" => {
             one(subject(content()?)?)
         }
@@ -362,5 +365,23 @@ mod tests {
             assert!(affected(kind, None, None).unwrap().is_empty(), "{kind}");
         }
         assert!(affected("unclassified_feed_family", None, None).is_err());
+        let work_id = "01a233d8-1db7-7480-8e2b-000000000001";
+        assert_eq!(
+            affected(
+                super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND,
+                None,
+                Some(work_id),
+            )
+            .unwrap(),
+            BTreeSet::from([work_id.to_owned()])
+        );
+        assert!(
+            affected(
+                super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND,
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -366,7 +366,12 @@ fn apply_on(
     if let Some(deferred) = deferred::try_defer_on(transaction, chain, input, &prepared, now)? {
         return Ok(deferred);
     }
-    let (changes, before) = scope::apply(transaction, input, now)?;
+    let (changes, before, plan) = scope::apply(transaction, input, now)?;
+    let prior_shared_disposals = super::super::shared_disposal::capture_prior_for_plan_on(
+        transaction,
+        &input.binding.project,
+        &plan,
+    )?;
     let DeltaBasis::Incoming {
         local_before,
         source_changed,
@@ -384,6 +389,30 @@ fn apply_on(
         &input.binding.profile,
         now,
     )?;
+    if !prior_shared_disposals.is_empty() {
+        let applied_docs = input
+            .intent
+            .candidate
+            .changed
+            .iter()
+            .filter_map(|id| {
+                input
+                    .payload
+                    .documents
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .map(|task| (*id, task))
+            })
+            .collect();
+        super::super::shared_disposal::record_admissions_for_plan_on(
+            transaction,
+            &input.binding.project,
+            &prior_shared_disposals,
+            &applied_docs,
+            &input.intent.actor,
+            now,
+        )?;
+    }
     for task in input
         .intent
         .candidate
@@ -574,12 +603,16 @@ pub(super) fn validate_receipt_on(
     let local =
         folder::retained_planning_on(connection, &planning.local_planning, &binding.project)?;
     require(
-        local.created_at == event.recorded_at
-            && result.after_cut.anchor.as_ref().is_some_and(|anchor| {
-                anchor.object_id == planning.local_planning
-                    && anchor.object_kind == folder::IMPORT_PLANNING_KIND
-            }),
+        local.created_at == event.recorded_at,
         "delta receipt final planning cut or time differs",
+    )?;
+    super::super::shared_disposal::verify_delta_after_cut_on(
+        connection,
+        &binding.project,
+        &planning.local_planning,
+        &result.after_cut,
+        event.recorded_at,
+        intent.candidate.changed.len(),
     )?;
     producing_origin::check_cut_on(
         connection,

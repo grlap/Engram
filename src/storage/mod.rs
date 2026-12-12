@@ -43,6 +43,7 @@ pub(crate) use work::task_sync::shared::{
     RestoredMarkerClassification, SupersededCompletionSets, is_superseded_restored_checkpoint,
     restored_event_lifecycle_segments,
 };
+pub(crate) use work::task_sync::shared_disposal::shared_disposal_projection;
 pub use work::task_sync::{TaskSyncTaskResult, TaskSyncTaskStatus};
 pub mod migration;
 mod named_root_read;

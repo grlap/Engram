@@ -106,8 +106,10 @@ pub(super) fn apply_on(
     let stats = query::next_restored_episode_stats(prev_stats, &record);
     let object = CanonicalObject::mint(&record)?;
     SqliteStore::insert_object(transaction, "work_restored_record", &object)?;
+    let (disposal_lifecycle, disposal_superseded_by, disposal_reason) =
+        super::shared_disposal::restored_disposal_summary(&record);
     transaction.execute(
-        "INSERT INTO work_restored_records(work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO work_restored_records(work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count, disposal_lifecycle, disposal_superseded_by, disposal_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             task.id.0.to_string(),
             i64::try_from(generation_index)
@@ -117,6 +119,9 @@ pub(super) fn apply_on(
             stats.untagged_episode_slots,
             i64::try_from(record.history.notes.len())
                 .map_err(|_| invalid("reported note count exceeds storage bound"))?,
+            disposal_lifecycle,
+            disposal_superseded_by,
+            disposal_reason,
         ],
     )?;
     query::upsert_durable_restored_episode_bounds(
@@ -272,8 +277,10 @@ pub(super) fn refresh_restored_completion_on(
     let stats = query::next_restored_episode_stats(prev_stats, &record);
     let object = CanonicalObject::mint(&record)?;
     SqliteStore::insert_object(transaction, "work_restored_record", &object)?;
+    let (disposal_lifecycle, disposal_superseded_by, disposal_reason) =
+        super::shared_disposal::restored_disposal_summary(&record);
     transaction.execute(
-        "INSERT INTO work_restored_records(work_id,generation_index,record_id,max_explicit_episode,untagged_episode_slots,note_count) VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO work_restored_records(work_id,generation_index,record_id,max_explicit_episode,untagged_episode_slots,note_count,disposal_lifecycle,disposal_superseded_by,disposal_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
             task.id.0.to_string(),
             i64::try_from(record.generation_index)
@@ -283,6 +290,9 @@ pub(super) fn refresh_restored_completion_on(
             stats.untagged_episode_slots,
             i64::try_from(record.history.notes.len())
                 .map_err(|_| invalid("reported note count exceeds storage bound"))?,
+            disposal_lifecycle,
+            disposal_superseded_by,
+            disposal_reason,
         ],
     )?;
     query::upsert_durable_restored_episode_bounds(

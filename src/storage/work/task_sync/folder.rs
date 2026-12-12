@@ -820,14 +820,33 @@ fn apply_planned_changes(
         None => true,
         Some(baseline) => baseline.tree.folder_documents()? != applied_tree.folder_documents()?,
     };
+    let prior_shared_disposals =
+        super::shared_disposal::capture_prior_for_plan_on(transaction, request.project, plan)?;
+    result.changed |= !prior_shared_disposals.is_empty();
     if result.changed {
         record_baseline(
             transaction,
             request.project,
             baseline,
             &applied_tree,
+            &prior_shared_disposals,
             request.export_basis,
             request.profile,
+            request.now,
+        )?;
+    }
+    if !prior_shared_disposals.is_empty() {
+        let applied_docs = expected
+            .iter()
+            .filter(|(id, _)| changed.contains(id))
+            .map(|(&id, task)| (id, task))
+            .collect();
+        super::shared_disposal::record_admissions_for_plan_on(
+            transaction,
+            request.project,
+            &prior_shared_disposals,
+            &applied_docs,
+            request.actor,
             request.now,
         )?;
     }
@@ -1009,16 +1028,28 @@ fn audit_origins(connection: &rusqlite::Connection) -> Result<(), StoreError> {
 /// Appends the record that turns `baseline` into `tree`: only the tasks that
 /// joined, changed or left, chained to the head it was planned against. The
 /// append refuses if that head is no longer the latest one.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "baseline recording needs transaction, scope, tree, admitted shared disposals, and metadata"
+)]
 fn record_baseline(
     transaction: &rusqlite::Transaction<'_>,
     project: &ProjectId,
     baseline: Option<&Baseline>,
     tree: &TaskTree,
+    admitted_shared_disposals: &BTreeMap<WorkId, super::shared_disposal::PriorDisposalBasis>,
     export_basis: &str,
     profile: &ExportProfile,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let changes = changes(baseline.map(|baseline| &baseline.tree), tree);
+    let mut changes = changes(baseline.map(|baseline| &baseline.tree), tree);
+    if !admitted_shared_disposals.is_empty() {
+        for task in &tree.tasks {
+            if admitted_shared_disposals.contains_key(&task.id) {
+                changes.entry(task.id).or_insert_with(|| Some(task.clone()));
+            }
+        }
+    }
     let selected = changes.keys().copied().collect::<Vec<_>>();
     let previous = baseline::entries(transaction, project, selected.iter().copied())?;
     baseline::append(
@@ -1116,11 +1147,13 @@ pub(super) fn record_complete_baseline_for_test(
     let transaction = store.begin_work_mutation()?;
     let project = &tree.project.project_id;
     let current = baseline::load(&transaction, project)?;
+    let empty_disposals = BTreeMap::new();
     record_baseline(
         &transaction,
         project,
         current.as_ref(),
         tree,
+        &empty_disposals,
         &documents_fingerprint(&tree.folder_documents()?),
         &ExportProfile {
             include_notes: tree.project.notes_included,

@@ -1780,10 +1780,12 @@ fn insert_prepared_load_on(
                 total_notes,
             ),
         );
+        let (disposal_lifecycle, disposal_superseded_by, disposal_reason) =
+            super::super::work::task_sync::shared_disposal::restored_disposal_summary(record);
         transaction.execute(
             "INSERT INTO work_restored_records
-                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count, disposal_lifecycle, disposal_superseded_by, disposal_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.work_id.0.to_string(),
                 i64::try_from(record.generation_index)
@@ -1793,6 +1795,9 @@ fn insert_prepared_load_on(
                 stats.untagged_episode_slots,
                 i64::try_from(record.history.notes.len())
                     .map_err(|_| corrupt("record note count exceeds SQLite range"))?,
+                disposal_lifecycle,
+                disposal_superseded_by,
+                disposal_reason,
             ],
         )?;
         super::super::work::note_index::append_inherited(transaction, object.key(), record)?;

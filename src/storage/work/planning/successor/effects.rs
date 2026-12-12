@@ -191,7 +191,7 @@ fn derive_in_snapshot(
             {
                 return Err(unsupported("terminal metadata on reopened work"));
             }
-        } else if item.lifecycle != document.lifecycle
+        } else if current.lifecycle != document.lifecycle
             || (!completion_text_changed && current.completion != document.completion)
             || current.disposal_reason != document.disposal_reason
             || current.superseded_by != document.superseded_by

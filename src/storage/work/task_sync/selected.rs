@@ -282,6 +282,13 @@ fn shared_update_refusal(id: WorkId) -> StoreError {
     ))
 }
 
+fn shared_disposal_refusal(id: WorkId) -> StoreError {
+    TaskSyncRefusal::ImportConflict.invalid(format!(
+        "selected task {} differs in shared disposal reconciliation; use ordinary import to reconcile shared disposals",
+        id.0
+    ))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "shared admission of the captured destination component"
@@ -346,12 +353,17 @@ fn admit_captured_on(
         &members,
         &preserve_planning,
     )?;
-    if !record_shared_updates
-        && let Some(task) = plan.tasks.iter().find(
-            |task| matches!(&task.delta, folder_plan::TaskDelta::Changed(change) if change.shared),
-        )
-    {
-        return Err(shared_update_refusal(task.id));
+    if !record_shared_updates {
+        for task in &plan.tasks {
+            if let folder_plan::TaskDelta::Changed(change) = &task.delta {
+                if change.shared {
+                    return Err(shared_update_refusal(task.id));
+                }
+                if change.shared_disposal {
+                    return Err(shared_disposal_refusal(task.id));
+                }
+            }
+        }
     }
     let local_tree = TaskTree {
         project: project_document.clone(),

@@ -152,8 +152,19 @@ pub(in crate::storage::work) fn capture_document_on(
         .map(|(_, event)| event)
         .collect::<Vec<_>>();
     let prerequisites = query::load_prerequisite_projection_ids(connection, id)?;
-    let disposal_reason =
+    let native_disposal_reason =
         graph_snapshot::current_disposal_reason_indexed(connection, id, item.lifecycle, &events)?;
+    let reconciled = super::shared_disposal::reconciled_disposal_on(connection, &item)?;
+    let (effective_lifecycle, effective_superseded_by, disposal_reason) =
+        if let Some(reconciled) = reconciled {
+            (
+                reconciled.lifecycle,
+                reconciled.superseded_by,
+                Some(reconciled.disposal_reason),
+            )
+        } else {
+            (item.lifecycle, item.superseded_by, native_disposal_reason)
+        };
     let completion = graph_snapshot::completion_from_events_indexed(
         connection,
         &item,
@@ -206,12 +217,12 @@ pub(in crate::storage::work) fn capture_document_on(
             labels: item.labels,
             assigned_to: item.assigned_to,
             deferred_until: item.deferred_until,
-            lifecycle: item.lifecycle,
+            lifecycle: effective_lifecycle,
             parent_id: item.parent_id,
             child_requirement: item.child_requirement,
             prerequisites,
             blockers,
-            superseded_by: item.superseded_by,
+            superseded_by: effective_superseded_by,
             disposal_reason,
             completion,
             notes: shared_notes,

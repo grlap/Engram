@@ -36,6 +36,7 @@ pub(in crate::storage) mod reconciliation;
 pub(in crate::storage) mod reported;
 mod selected;
 pub(in crate::storage) mod shared;
+pub(crate) mod shared_disposal;
 pub(in crate::storage) use ledger::verify_exchange;
 pub(crate) use origin::OriginScopeGuard;
 pub(in crate::storage) use origin::enter_origin_scope;
@@ -737,8 +738,10 @@ fn insert_constructed_task(
         super::query::RestoredEpisodeStats::initial(),
         record,
     );
+    let (disposal_lifecycle, disposal_superseded_by, disposal_reason) =
+        shared_disposal::restored_disposal_summary(record);
     connection.execute(
-        "INSERT INTO work_restored_records (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count) VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+        "INSERT INTO work_restored_records (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count, disposal_lifecycle, disposal_superseded_by, disposal_reason) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             task.id.0.to_string(),
             object.key().as_str(),
@@ -746,6 +749,9 @@ fn insert_constructed_task(
             stats.untagged_episode_slots,
             i64::try_from(record.history.notes.len())
                 .map_err(|_| invalid("restored note count exceeds SQLite range"))?,
+            disposal_lifecycle,
+            disposal_superseded_by,
+            disposal_reason,
         ],
     )?;
     super::query::upsert_durable_restored_episode_bounds(

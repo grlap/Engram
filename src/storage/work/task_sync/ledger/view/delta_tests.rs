@@ -158,6 +158,64 @@ impl Fixture {
             },
         };
         let prepared = Self::event(&store, &mut ledger, preparation);
+        let local_planning_obj = crate::CanonicalObject::mint(
+            &crate::storage::work::task_sync::baseline::TaskSyncImportPlanning {
+                project_id: basis.project.clone(),
+                previous: None,
+                changes: BTreeMap::new(),
+                inventory_root: InventoryRoot::ZERO.hex(),
+                export_basis: None,
+                profile: basis.profile.clone(),
+                created_at: at(12),
+                retired_unshared: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let local_planning = local_planning_obj.key().clone();
+        Self::put(
+            &store,
+            crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND,
+            &local_planning_obj,
+        );
+        store
+            .connection
+            .execute(
+                "INSERT INTO work_feed_heads (feed_kind, feed_id, position) VALUES ('project', ?1, 1)",
+                [basis.project.0.as_str()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id, work_id)
+                 VALUES ('project', ?1, 1, ?2, ?3, NULL)",
+                params![
+                    basis.project.0.as_str(),
+                    crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND,
+                    local_planning.as_str(),
+                ],
+            )
+            .unwrap();
+        let delta_planning_obj = crate::CanonicalObject::mint(&DeltaPlanning {
+            project_id: basis.project.clone(),
+            prepared: prepared.clone(),
+            local_planning: local_planning.clone(),
+            source_changes: BTreeMap::new(),
+        })
+        .unwrap();
+        let delta_planning = delta_planning_obj.key().clone();
+        Self::put(&store, DELTA_PLANNING_KIND, &delta_planning_obj);
+        let after_cut = OriginQualifiedCut {
+            position: crate::FeedPosition {
+                feed: crate::FeedId::Project(basis.project.clone()),
+                position: 1,
+            },
+            anchor: Some(crate::task_sync::progress::FeedAnchor {
+                object_kind: crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND.into(),
+                object_id: local_planning,
+            }),
+            ..cut
+        };
         let event = Event {
             schema_version: 1,
             binding: binding.clone(),
@@ -168,8 +226,8 @@ impl Fixture {
             transition: Transition::DeltaImportApplied {
                 prepared: prepared.clone(),
                 receipt: Box::new(DeltaImportReceipt {
-                    planning: ObjectId::mint(),
-                    after_cut: cut,
+                    planning: delta_planning,
+                    after_cut,
                     before: Vec::new(),
                     tasks: Vec::new(),
                     holds: Vec::new(),
@@ -255,9 +313,9 @@ fn delta_receipt_lookup_reads_no_prepared_task_documents_after_later_movement() 
             event: f.event.clone()
         }
     );
-    // Exactly the binding and compact outcome are decoded. The prepared
-    // payload and predecessor checkpoint documents never enter the decoder.
-    assert_eq!(READS.with(std::cell::Cell::get), 2);
+    // Exactly the binding, compact outcome, and compact DeltaPlanning are decoded.
+    // The prepared payload and predecessor checkpoint documents never enter the decoder.
+    assert_eq!(READS.with(std::cell::Cell::get), 3);
     assert_eq!(state(&f.store), before);
     assert!(!f.intent.candidate.directory.exists());
     let sql = crate::storage::work::task_sync::closure::membership::head::select_sql();
@@ -344,4 +402,87 @@ fn delta_receipt_lookup_refuses_changed_intent_and_stale_or_missing_links_withou
             .is_err()
     );
     assert_eq!(state(&f.store), damaged);
+
+    // Deleting the local planning feed row must fail closed with the exact
+    // missing-planning refusal in completed_task_sync_delta_import.
+    let f = Fixture::new(1);
+    f.store
+        .connection
+        .execute(
+            "DELETE FROM work_feed_entries WHERE feed_kind = 'project' AND position = 1",
+            [],
+        )
+        .unwrap();
+    let missing_err = f
+        .store
+        .completed_task_sync_delta_import(&f.binding, &f.intent)
+        .unwrap_err();
+    assert!(
+        missing_err
+            .to_string()
+            .contains("delta receipt local planning record is missing from feed"),
+        "expected missing local planning refusal, got: {missing_err}"
+    );
+
+    // A receipt whose after_cut anchor names a different local_planning than
+    // its DeltaPlanning must fail closed with the final-cut mismatch error.
+    let f = Fixture::new(1);
+    let mut mismatched_event = f.event.clone();
+    if let Transition::DeltaImportApplied { receipt, .. } = &mut mismatched_event.transition {
+        receipt.after_cut.anchor = Some(crate::task_sync::progress::FeedAnchor {
+            object_kind: crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND.into(),
+            object_id: ObjectId::mint(),
+        });
+    } else {
+        panic!("expected DeltaImportApplied");
+    }
+    let mismatched_obj = crate::CanonicalObject::mint(&mismatched_event).unwrap();
+    Fixture::put(&f.store, super::super::EVENT_KIND, &mismatched_obj);
+    f.store
+        .connection
+        .execute(
+            "UPDATE work_task_sync_exchange_operations
+             SET latest_event_id = ?2, completed_event_id = ?2
+             WHERE binding_id = ?1 AND latest_event_id = ?3",
+            params![
+                f.binding.as_str(),
+                mismatched_obj.key().as_str(),
+                f.outcome.as_str()
+            ],
+        )
+        .unwrap();
+    f.store
+        .connection
+        .execute(
+            "UPDATE work_task_sync_exchange_heads
+             SET tail_id = ?2,
+                 last_incoming_completed_id = CASE
+                     WHEN last_incoming_completed_id = ?3 THEN ?2
+                     ELSE last_incoming_completed_id
+                 END
+             WHERE binding_id = ?1 AND tail_id = ?3",
+            params![
+                f.binding.as_str(),
+                mismatched_obj.key().as_str(),
+                f.outcome.as_str()
+            ],
+        )
+        .unwrap();
+    f.store
+        .connection
+        .execute(
+            "UPDATE objects SET object_kind = 'test_superseded_event' WHERE object_id = ?1",
+            [f.outcome.as_str()],
+        )
+        .unwrap();
+    let mismatch_err = f
+        .store
+        .completed_task_sync_delta_import(&f.binding, &f.intent)
+        .unwrap_err();
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("delta receipt final planning cut differs"),
+        "mismatched after_cut planning anchor must fail closed: {mismatch_err}"
+    );
 }

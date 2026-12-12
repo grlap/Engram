@@ -143,6 +143,52 @@ pub(super) fn refuse_held_scope_on(
     Ok(())
 }
 
+fn refuse_terminal_disposal_change_on(
+    connection: &Connection,
+    input: &InspectedDelta,
+) -> Result<(), StoreError> {
+    for id in &input.intent.candidate.changed {
+        let Some(next) = input.payload.documents.get(id).and_then(Option::as_ref) else {
+            continue;
+        };
+        let item = match query::load_work_item(connection, *id) {
+            Ok(item) => item,
+            Err(StoreError::WorkNotFound(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        if item.project_id != input.binding.project
+            || !matches!(
+                item.lifecycle,
+                crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
+            )
+        {
+            continue;
+        }
+        let (current_lifecycle, current_superseded_by, current_reason) =
+            super::super::super::shared_disposal::effective_disposal_on(connection, &item)?;
+        if current_lifecycle != next.lifecycle
+            || current_superseded_by != next.superseded_by
+            || current_reason != next.disposal_reason
+        {
+            if super::super::super::shared_disposal::is_monotonic_disposal_transition(
+                current_lifecycle,
+                current_superseded_by,
+                next.lifecycle,
+                next.superseded_by,
+                *id,
+            ) {
+                return Err(invalid(
+                    "deferred planning cannot include shared-disposal reconciliation alongside live work",
+                ));
+            }
+            return Err(invalid(
+                "deferred planning cannot include unsupported terminal disposal change alongside live work",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn try_defer_on(
     transaction: &Transaction<'_>,
     chain: &mut super::Chain,
@@ -204,6 +250,10 @@ pub(super) fn try_defer_on(
         )?;
         return Ok(None);
     }
+    // Deferred planning successors cannot settle either shared-disposal
+    // reconciliation writes or unsupported terminal disposal changes; refuse
+    // both before creating a hold that could never settle.
+    refuse_terminal_disposal_change_on(transaction, input)?;
     // Governing changes decide whether to defer. Once deferred, the complete
     // atomic candidate needs held bases, including independent shared members,
     // so its successor can account for every selected task in its receipt.

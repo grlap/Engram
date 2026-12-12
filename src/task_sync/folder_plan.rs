@@ -67,6 +67,10 @@ pub enum TaskDelta {
 /// together so that a
 /// change of several kinds is judged once, as one change to one task.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent change flags classified in one folder comparison"
+)]
 pub struct TaskChange {
     /// Changed planning fields, admitted through the ordinary revision writer.
     pub scalar: Option<ScalarChange>,
@@ -78,6 +82,10 @@ pub struct TaskChange {
     /// Open: its lifecycle, replacement and reason, as the resolved document
     /// carries them.
     pub reported_disposal: bool,
+    /// Monotonic shared-planning disposal reconciliation of an already-disposed
+    /// local task (same-state reason update or `Cancelled -> Superseded`),
+    /// leaving native `Disposed` history and revisions untouched.
+    pub shared_disposal: bool,
     /// Additive notes or monotonic informational activity, never runtime state.
     pub shared: bool,
     /// The other changed fields, in document order.
@@ -463,6 +471,46 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
         incoming.lifecycle,
         crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
     ) && held.lifecycle == crate::WorkLifecycle::Open;
+    let shared_disposal = matches!(
+        held.lifecycle,
+        crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
+    ) && matches!(
+        incoming.lifecycle,
+        crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
+    ) && (held.lifecycle != incoming.lifecycle
+        || held.superseded_by != incoming.superseded_by
+        || held.disposal_reason != incoming.disposal_reason)
+        && incoming
+            .disposal_reason
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty())
+        && match (held.lifecycle, incoming.lifecycle) {
+            (crate::WorkLifecycle::Cancelled, crate::WorkLifecycle::Cancelled) => {
+                held.superseded_by.is_none() && incoming.superseded_by.is_none()
+            }
+            (crate::WorkLifecycle::Superseded, crate::WorkLifecycle::Superseded) => {
+                held.superseded_by.is_some() && held.superseded_by == incoming.superseded_by
+            }
+            (crate::WorkLifecycle::Cancelled, crate::WorkLifecycle::Superseded) => {
+                held.superseded_by.is_none()
+                    && incoming
+                        .superseded_by
+                        .is_some_and(|target| target != held.id)
+            }
+            (crate::WorkLifecycle::Superseded, crate::WorkLifecycle::Cancelled)
+            | (
+                crate::WorkLifecycle::Proposed
+                | crate::WorkLifecycle::Open
+                | crate::WorkLifecycle::Completed,
+                _,
+            )
+            | (
+                _,
+                crate::WorkLifecycle::Proposed
+                | crate::WorkLifecycle::Open
+                | crate::WorkLifecycle::Completed,
+            ) => false,
+        };
     let completion_text_changed = held.lifecycle == crate::WorkLifecycle::Completed
         && incoming.lifecycle == crate::WorkLifecycle::Completed
         && completion
@@ -491,7 +539,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
             && !(completion_text_changed && field == TaskField::Completion)
             && !(reported_completion
                 && matches!(field, TaskField::Lifecycle | TaskField::Completion))
-            && !(reported_disposal
+            && !((reported_disposal || shared_disposal)
                 && matches!(
                     field,
                     TaskField::Lifecycle | TaskField::SupersededBy | TaskField::DisposalReason
@@ -518,6 +566,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
         && relations.is_empty()
         && !reported_completion
         && !reported_disposal
+        && !shared_disposal
         && !shared
     {
         return Ok(TaskDelta::Unchanged);
@@ -535,6 +584,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
         relations,
         reported_completion,
         reported_disposal,
+        shared_disposal,
         shared,
         unsupported,
     })))

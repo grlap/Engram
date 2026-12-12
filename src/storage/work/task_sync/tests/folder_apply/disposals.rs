@@ -3,6 +3,8 @@
 use super::*;
 use crate::storage::TaskSyncTaskStatus;
 
+mod shared_reconciliation;
+
 fn cancelled(tree: &TaskTree, id: WorkId, reason: &str) -> TaskTree {
     edited(tree, id, |task| {
         task.lifecycle = WorkLifecycle::Cancelled;

@@ -217,6 +217,27 @@ pub(in crate::storage::work::task_sync) fn capture_on(
                 pending.insert(super::component::work_id(&owner?)?);
             }
         }
+        for owner in connection
+            .prepare_cached(
+                "SELECT work_id FROM work_task_sync_shared_disposals
+                 INDEXED BY work_task_sync_shared_disposals_replacement
+                 WHERE project_id = ?1
+                   AND lifecycle = 'superseded'
+                   AND superseded_by = ?2",
+            )?
+            .query_map(
+                rusqlite::params![project.0.as_str(), id.0.to_string()],
+                |row| row.get::<_, String>(0),
+            )?
+        {
+            let owner_id = super::component::work_id(&owner?)?;
+            if pending.contains(&owner_id) || result.documents.contains_key(&owner_id) {
+                continue;
+            }
+            #[cfg(test)]
+            INCOMING_EDGES.with(|count| count.set(count.get() + 1));
+            pending.insert(owner_id);
+        }
     }
     Ok(result)
 }

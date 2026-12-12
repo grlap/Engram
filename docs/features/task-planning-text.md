@@ -463,8 +463,17 @@ required to be live here: the peer chose it, and this store may already have
 ended it, as a local supersession followed by ending the replacement would
 also leave it. An exact repeat changes nothing, and
 the disposed task exports and round-trips with the same lifecycle,
-replacement and reason. A disposal of a task held Proposed, completed,
-cancelled or superseded stays an unsupported field. A disposed required child
+replacement and reason. A disposal of a task held Proposed or completed stays
+an unsupported field. For a task already held locally cancelled or superseded,
+ordinary folder and strict-delta import admits a refined disposal reason and a
+monotonic `Cancelled -> Superseded` transition as an immutable shared-disposal
+admission while preserving the native disposal history and revision; same-state
+reason refinement is accepted in either direction, with the latest admitted
+reason governing export and comparison while the native reason and revision stay
+unchanged. Reversals (`Superseded -> Cancelled`, reopening) and replacement
+swaps stay refused as unsupported fields; deferred strict deltas alongside live
+work also refuse shared-disposal reconciliation, and selected/native-component
+exchange refuses it and directs the caller to ordinary import. A disposed required child
 still needs the parent's explicit waiver before the parent completes locally;
 a reported completion of the parent needs none, since it carries no native
 seal and admission only refuses it while a required child stays Open or

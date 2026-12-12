@@ -174,11 +174,25 @@ fn insert_reserved_feed_entry(
                 position.position,
                 object,
             )?;
+            super::task_sync::shared_disposal::record_planning_withdrawals_on(
+                transaction,
+                &project.0,
+                object,
+            )?;
             super::task_sync::baseline::record_on(
                 transaction,
                 &project.0,
                 position.position,
                 object,
+            )?;
+        }
+        if object_kind == super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND {
+            super::task_sync::shared_disposal::record_admission_projection_on(
+                transaction,
+                &project.0,
+                position.position,
+                object,
+                work_id,
             )?;
         }
         if object_kind == super::task_sync::folder::IMPORT_PLANNING_KIND
@@ -230,6 +244,21 @@ pub(super) fn append_to_project_feed(
     if object_kind == crate::task_sync::origin::recovery::RECOVERY_KIND {
         super::task_sync::ledger::recovery::projection::record(transaction, object.key())?;
     }
+    Ok(position)
+}
+
+/// Appends one task-attributed project-feed record (such as an admitted shared
+/// disposal reconciliation) without fabricating root or run execution feeds.
+pub(super) fn append_to_project_feed_for_work(
+    transaction: &Transaction<'_>,
+    project_id: &crate::domain::ProjectId,
+    work_id: WorkId,
+    object_kind: &str,
+    object: &CanonicalObject,
+) -> Result<FeedPosition, StoreError> {
+    super::task_sync::evidence::require_native(transaction, object.key())?;
+    let position = reserve_feed_position(transaction, &FeedId::Project(project_id.clone()))?;
+    insert_reserved_feed_entry(transaction, &position, object_kind, object, Some(work_id))?;
     Ok(position)
 }
 

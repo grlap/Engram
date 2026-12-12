@@ -10,7 +10,7 @@ fn refusal(id: WorkId, reason: &'static str, detail: String) -> Conflict {
     Conflict { id, reason, detail }
 }
 
-/// Each reported supersession the plan selects, with the replacement it links.
+/// Each newly introduced supersession the plan selects, with the replacement it links.
 pub(super) fn replacements(
     plan: &DeltaPlan,
     prospective: &Prospective<'_>,
@@ -20,14 +20,18 @@ pub(super) fn replacements(
         .filter(|task| {
             matches!(&task.delta,
                 crate::task_sync::folder_plan::TaskDelta::Changed(change)
-                    if change.reported_disposal)
+                    if change.reported_disposal || change.shared_disposal)
         })
         .filter_map(|task| {
-            prospective
+            let replacement = prospective
                 .resolved
                 .get(&task.id)
-                .and_then(|document| document.superseded_by)
-                .map(|replacement| (task.id, replacement))
+                .and_then(|document| document.superseded_by)?;
+            let current_replacement = prospective
+                .current
+                .get(&task.id)
+                .and_then(|document| document.superseded_by);
+            (current_replacement != Some(replacement)).then_some((task.id, replacement))
         })
         .collect()
 }

@@ -134,6 +134,12 @@ pub(super) fn combined_graph_is_acyclic_with_dependency(
             .or_default()
             .push(parse_work_id(&prerequisite)?);
     }
+    for (owner, replacement) in
+        super::task_sync::shared_disposal::active_shared_replacements_on(connection, project_id)?
+    {
+        graph.entry(owner).or_default().push(replacement);
+        graph.entry(replacement).or_default();
+    }
     if let Some((source, replacement)) = proposed_supersession {
         graph.entry(source).or_default().push(replacement);
         graph.entry(replacement).or_default();

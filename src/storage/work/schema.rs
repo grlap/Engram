@@ -114,6 +114,7 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("trigger", "work_feed_entries_require_work_id"),
     ("table", "work_project_feed_tasks"),
     ("index", "work_feed_entries_planning"),
+    ("index", "work_feed_entries_shared_disposal"),
     ("index", "work_project_feed_tasks_task"),
     ("index", "work_project_feed_tasks_planning"),
     ("table", "work_project_feed_coverage"),
@@ -125,11 +126,14 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_baseline"),
     ("index", "work_task_sync_baseline_retired"),
     ("table", "work_task_sync_baseline_heads"),
+    ("table", "work_task_sync_shared_disposals"),
+    ("index", "work_task_sync_shared_disposals_replacement"),
     ("table", "work_task_sync_last_noted"),
     ("table", "work_task_sync_withdrawn_notes"),
     ("table", "work_task_sync_note_first_admissions"),
     ("index", "work_task_sync_admitted_notes_by_note"),
     ("index", "work_task_sync_planning_members_record"),
+    ("index", "work_task_sync_planning_members_withdrawals"),
     ("table", "work_task_sync_graph_edges"),
     ("index", "work_task_sync_graph_edges_target"),
     ("table", "work_task_sync_graph_nodes"),
@@ -141,6 +145,86 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_shared_identity_members"),
     ("index", "work_task_sync_shared_identity_lookup"),
     ("table", "work_task_sync_document_members"),
+];
+
+/// Historical rebuildable shared-disposal projection objects retired from the
+/// current schema. Recognized only so `doctor --repair-projections` drops them
+/// cleanly during a projection repair; never recreated.
+const RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
+    ("trigger", "work_feed_entries_shared_disposal_cov_delete"),
+    ("trigger", "work_feed_entries_shared_disposal_cov_insert"),
+    (
+        "trigger",
+        "work_feed_entries_shared_disposal_cov_replace_insert",
+    ),
+    (
+        "trigger",
+        "work_feed_entries_shared_disposal_cov_replace_update",
+    ),
+    (
+        "trigger",
+        "work_feed_entries_shared_disposal_cov_update_new",
+    ),
+    (
+        "trigger",
+        "work_feed_entries_shared_disposal_cov_update_old",
+    ),
+    (
+        "trigger",
+        "work_task_sync_baseline_shared_disposal_cov_delete",
+    ),
+    (
+        "trigger",
+        "work_task_sync_baseline_shared_disposal_cov_insert",
+    ),
+    (
+        "trigger",
+        "work_task_sync_baseline_shared_disposal_cov_update",
+    ),
+    (
+        "trigger",
+        "work_task_sync_baseline_shared_disposal_pending_insert",
+    ),
+    (
+        "trigger",
+        "work_task_sync_baseline_shared_disposal_pending_update",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_pending_cov_delete",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_pending_cov_update_new",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_pending_cov_update_old",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_verified_cov_delete",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_verified_cov_insert",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_verified_cov_update_new",
+    ),
+    (
+        "trigger",
+        "work_task_sync_shared_disposal_verified_cov_update_old",
+    ),
+    ("trigger", "work_task_sync_shared_disposals_cov_delete"),
+    ("trigger", "work_task_sync_shared_disposals_cov_insert"),
+    ("trigger", "work_task_sync_shared_disposals_cov_update"),
+    ("index", "work_feed_entries_shared_disposal_project"),
+    ("index", "work_task_sync_shared_disposals_invalid"),
+    ("table", "work_task_sync_shared_disposal_coverage"),
+    ("table", "work_task_sync_shared_disposal_pending"),
+    ("table", "work_task_sync_shared_disposal_verified"),
 ];
 
 pub(in crate::storage) fn owns_schema_object(name: &str) -> bool {
@@ -161,6 +245,7 @@ pub(in crate::storage) fn is_rebuildable_schema_object(object_type: &str, name: 
             .iter()
             .any(|table| super::super::is_fts_schema_object(name, table)))
         || REBUILDABLE_WORK_SCHEMA_OBJECTS.contains(&(object_type, name))
+        || RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS.contains(&(object_type, name))
 }
 
 /// An ordinary table repair drops and derives again from the records it
@@ -541,6 +626,9 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              max_explicit_episode INTEGER,
              untagged_episode_slots INTEGER,
              note_count INTEGER NOT NULL DEFAULT 0 CHECK(note_count >= 0),
+             disposal_lifecycle TEXT,
+             disposal_superseded_by TEXT,
+             disposal_reason TEXT,
              PRIMARY KEY(work_id, generation_index),
              CHECK(generation_index >= 0)
          ) STRICT, WITHOUT ROWID;
@@ -812,6 +900,11 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
         "CREATE INDEX IF NOT EXISTS work_feed_entries_work_event_item
              ON work_feed_entries(feed_kind, work_id, position DESC)
              WHERE object_kind = 'work_event' AND work_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS work_feed_entries_shared_disposal
+             ON work_feed_entries(feed_kind, feed_id, work_id, position DESC)
+             WHERE feed_kind = 'project'
+               AND object_kind = 'task_sync_shared_disposal_admission'
+               AND work_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS work_feed_entries_environment_cut
              ON work_feed_entries(feed_id, position, object_id)
              WHERE feed_kind = 'run_execution'
@@ -830,6 +923,9 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              ON work_task_sync_admitted_notes(note_id, project_id, work_id);
          CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_record
              ON work_task_sync_planning_members(project_id, work_id, record_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_withdrawals
+             ON work_task_sync_planning_members(project_id, work_id, position)
+             WHERE document_json IS NULL;
          CREATE INDEX IF NOT EXISTS work_session_state_retention
              ON work_session_state(project_id, updated_at_ms, session_id);",
     )?;
@@ -841,6 +937,7 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
     super::feed_tasks::create_schema(connection)?;
     super::open_participation::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
+    super::task_sync::shared_disposal::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
     super::task_sync::ledger::view::create_schema(connection)?;
     super::task_sync::producing_origin::view::create_schema(connection)?;
@@ -861,6 +958,9 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
     preflight_schema(connection, false)?;
+    for (_, object) in RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS {
+        super::super::drop_schema_object(connection, object)?;
+    }
     for (_, object) in REBUILDABLE_WORK_SCHEMA_OBJECTS {
         super::super::drop_schema_object(connection, object)?;
     }
@@ -915,6 +1015,9 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              max_explicit_episode INTEGER,
              untagged_episode_slots INTEGER,
              note_count INTEGER NOT NULL DEFAULT 0 CHECK(note_count >= 0),
+             disposal_lifecycle TEXT,
+             disposal_superseded_by TEXT,
+             disposal_reason TEXT,
              PRIMARY KEY(work_id, generation_index),
              CHECK(generation_index >= 0)
          ) STRICT, WITHOUT ROWID;
@@ -1077,6 +1180,11 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS work_feed_entries_work_event_item
              ON work_feed_entries(feed_kind, work_id, position DESC)
              WHERE object_kind = 'work_event' AND work_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS work_feed_entries_shared_disposal
+             ON work_feed_entries(feed_kind, feed_id, work_id, position DESC)
+             WHERE feed_kind = 'project'
+               AND object_kind = 'task_sync_shared_disposal_admission'
+               AND work_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS work_feed_entries_environment_cut
              ON work_feed_entries(feed_id, position, object_id)
              WHERE feed_kind = 'run_execution'
@@ -1096,7 +1204,10 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS work_task_sync_admitted_notes_by_note
              ON work_task_sync_admitted_notes(note_id, project_id, work_id);
          CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_record
-             ON work_task_sync_planning_members(project_id, work_id, record_id);",
+             ON work_task_sync_planning_members(project_id, work_id, record_id);
+         CREATE INDEX IF NOT EXISTS work_task_sync_planning_members_withdrawals
+             ON work_task_sync_planning_members(project_id, work_id, position)
+             WHERE document_json IS NULL;",
     )?;
     connection.execute_batch(WORK_RESTORED_COVERAGE_TRIGGERS_SQL)?;
     super::observation::create_schema(connection)?;
@@ -1106,6 +1217,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     super::feed_tasks::create_schema(connection)?;
     super::open_participation::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
+    super::task_sync::shared_disposal::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
     super::task_sync::ledger::view::create_schema(connection)?;
     super::task_sync::producing_origin::view::create_schema(connection)?;
@@ -1127,6 +1239,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     restored_findings.extend(super::feed_tasks::rebuild(connection)?);
     restored_findings.extend(super::open_participation::rebuild(connection)?);
     restored_findings.extend(super::task_sync::baseline::rebuild(connection)?);
+    restored_findings.extend(super::task_sync::shared_disposal::rebuild(connection)?);
     restored_findings.extend(super::task_sync::folder_head::rebuild(connection)?);
     restored_findings.extend(super::task_sync::closure::documents::rebuild(connection)?);
     restored_findings.extend(super::task_sync::closure::source::rebuild(connection)?);
@@ -1348,11 +1461,13 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
                 prev_note_total.saturating_add(note_count),
             ),
         );
+        let (disposal_lifecycle, disposal_superseded_by, disposal_reason) =
+            super::task_sync::shared_disposal::restored_disposal_summary(&record);
         insert_restored_row(
             connection,
             "INSERT INTO work_restored_records
-                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (work_id, generation_index, record_id, max_explicit_episode, untagged_episode_slots, note_count, disposal_lifecycle, disposal_superseded_by, disposal_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             &[
                 &work_id,
                 &generation,
@@ -1360,6 +1475,9 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
                 &stats.max_explicit_episode,
                 &stats.untagged_episode_slots,
                 &note_count,
+                &disposal_lifecycle,
+                &disposal_superseded_by,
+                &disposal_reason,
             ],
             &label,
             &mut findings,
