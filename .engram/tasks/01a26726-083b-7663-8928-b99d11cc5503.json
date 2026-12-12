@@ -1,0 +1,41 @@
+{
+  "id": "01a26726-083b-7663-8928-b99d11cc5503",
+  "external_ref": null,
+  "title": "Pilot a short single-item view for resuming work from an owner status and evidence",
+  "outcome": "Measure whether an agent can decide who acts next and what is missing with fewer bytes and no extra tool calls on representative recoveries. Use existing records and keep the full detail route.",
+  "acceptance": [
+    "Compare the current read path with an opt-in short view on a real handoff with a clipped stop or wait, a ready item, and a completed check with incomplete settlement. Report total bytes and number of reads including all follow-ups required to decide.",
+    "Keep holder, blocker or required child, owner status distinct from peer observations, original locators, clip flags and applicable evidence separate. Surface the next recorded action when known. Missing, superseded or partial evidence remains explicitly so.",
+    "Verify the same ownership, stop, scope and evidence decisions as the complete records. Recommend the smallest useful change or reject the pilot if additional reads negate the gain. No change to permissions, startup obligations, verification rules or durable state."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "agent-experience",
+    "cli",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "mcp",
+    "optimization"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Completed a read-only three-case pilot of an opt-in compact item/evidence view. All three decision paths matched the baseline with six reads each and 19.1% fewer UTF-8 response bytes. Recommended minimal projection preserving complete evidence, custody, attribution and continuation. Forwarded the result to Codex 25654. No product changes. Independent acceptance passed all three criteria.",
+    "completed_at": "2026-12-11T22:27:56.192253Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

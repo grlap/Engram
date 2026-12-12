@@ -1,0 +1,32 @@
+{
+  "id": "01a26785-9bc8-7771-95ec-4635eefaefe7",
+  "external_ref": null,
+  "title": "Decide how to cite a previous holder’s observations across a handoff",
+  "outcome": "Decide how to cite a previous holder’s observations across a handoff",
+  "acceptance": [
+    "Trace the same-run handoff case and distinguish holder evidence, subsequent non-holder observations and ordinary peer notes, including the identity available for each.",
+    "Record a decision with the authority owner on how an evaluator can reference attributed context without promoting an observation to verified proof or requiring the holder to rewrite it. Record the resulting implementation or documented procedure."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "agent-experience",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

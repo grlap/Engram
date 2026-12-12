@@ -1,0 +1,33 @@
+{
+  "id": "01a26785-9eb0-7ea2-bf77-3b985bddf6b4",
+  "external_ref": null,
+  "title": "Give actionable next commands and policy-specific completion guidance on evaluated work",
+  "outcome": "Give actionable next commands and policy-specific completion guidance on evaluated work",
+  "acceptance": [
+    "Under an evaluated policy, a note receipt that requires evaluation does not suggest immediate completion. The next step reflects required action, pending evaluation or a current pass, retaining a usable path to details.",
+    "Explain the policy restriction on links and link_basis before invocation, retain completion links for projects where allowed, and make the CLI equivalent of MCP search discoverable.",
+    "Exercise both policy paths and check text and structured guidance with existing lightweight cases."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "agent-experience",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

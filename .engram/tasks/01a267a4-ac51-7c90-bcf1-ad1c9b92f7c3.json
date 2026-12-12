@@ -1,0 +1,27 @@
+{
+  "id": "01a267a4-ac51-7c90-bcf1-ad1c9b92f7c3",
+  "external_ref": null,
+  "title": "Check in the approved Engram website and notify its coordinator",
+  "outcome": "Check in the approved Engram website and notify its coordinator",
+  "acceptance": [
+    "The approved eight-file website change is committed and confirmed on origin/master.",
+    "The Engram coordinator is notified of the check-in and its scope."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "website"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

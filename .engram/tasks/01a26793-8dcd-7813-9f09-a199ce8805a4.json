@@ -1,0 +1,33 @@
+{
+  "id": "01a26793-8dcd-7813-9f09-a199ce8805a4",
+  "external_ref": null,
+  "title": "Report declared-source eligibility before an acceptance PASS",
+  "outcome": "Engram exposes one host-only, read-only decision about the run-level declared-source check for a prospective PASS, so TermAl can surface the specific current cause before starting unnecessary evaluation work. Submission remains authoritative.",
+  "acceptance": [
+    "At a single active Work-channel project, item revision, acceptance basis, run cut and claim/root binding, return the existing submission predicate's conditional run-level result for a prospective PASS with the complete declared source_id. A changed basis produces stale; an unavailable measurement or unsupported route produces no decision. Only Engram-resolved inputs are measured.",
+    "The supported result distinguishes no proof required, eligible and refused for this predicate, with typed reason and remedy and a deciding verification locator and position only when one exists. Original and current root binding provenance remain distinguishable; no choice is inferred from candidate order.",
+    "Preserve submission ordering, citation and verdict handling, and revalidation. A diagnostic neither grants verification credit nor blocks non-PASS verdicts. Keep existing named-root and criterion-candidate reads independent. Limit the extra read/measurement to the justified case and demonstrate it against the case where a judgment-only PASS was refused."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 2,
+  "labels": [
+    "acceptance-evaluation",
+    "area-host-integration",
+    "coordination",
+    "termal"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [
+    "01a1d8be-4185-7c73-bf74-533dc8a63969"
+  ],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

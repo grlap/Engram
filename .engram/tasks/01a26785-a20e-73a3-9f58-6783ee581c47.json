@@ -1,0 +1,32 @@
+{
+  "id": "01a26785-a20e-73a3-9f58-6783ee581c47",
+  "external_ref": null,
+  "title": "Preserve honest landing evidence when the exact push time is unavailable",
+  "outcome": "Preserve honest landing evidence when the exact push time is unavailable",
+  "acceptance": [
+    "Document the seal and CLI/MCP landing constraints and identify how to retain known commit, remote, branch and confirmation details without inventing pushed_at.",
+    "Obtain a scoped decision on an independently labelled confirmation timestamp or another supported evidence route, covering historical records and authority implications before implementation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "agent-experience",
+    "continuous",
+    "coordination",
+    "greg-directed",
+    "optimization",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
