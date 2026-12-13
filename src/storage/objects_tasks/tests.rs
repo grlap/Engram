@@ -4,8 +4,39 @@ use crate::*;
 
 use crate::{
     DevelopmentNoopRedactor,
-    domain::{NoteVisibility, ProjectId},
+    domain::{
+        ActorContext, AssuranceLevel, ForgetProjectMemoryRequest, NoteVisibility, ProjectId,
+        ProjectMemoryRetiringTargetChange, ProvenanceLink, RememberProjectMemoryRequest,
+    },
 };
+use chrono::{TimeZone, Utc};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use std::cell::RefCell;
+
+thread_local! {
+    static OBJECT_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn trace_objects_sql(event: &TraceEvent<'_>) {
+    let TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
+    if !sql.starts_with("-- ") && sql.contains("objects") {
+        OBJECT_SQL.with(|statements| statements.borrow_mut().push((*sql).to_owned()));
+    }
+}
+
+fn capture_objects_sql<T>(connection: &Connection, run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    OBJECT_SQL.with(|statements| statements.borrow_mut().clear());
+    connection.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| trace_objects_sql(&event)),
+    );
+    let outcome = run();
+    connection.trace_v2(TraceEventCodes::empty(), None);
+    let statements = OBJECT_SQL.with(|statements| std::mem::take(&mut *statements.borrow_mut()));
+    (outcome, statements)
+}
 
 #[test]
 fn task_cursor_arithmetic_refuses_overflow() {
@@ -219,5 +250,285 @@ fn an_oversized_task_event_is_refused() {
     assert!(matches!(
         oversized,
         Err(StoreError::InvalidTaskProjection(_))
+    ));
+}
+
+#[test]
+fn fresh_insert_object_executes_one_objects_statement_without_lookup() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let fresh = CanonicalObject::mint(&Example {
+        title: "Fresh".into(),
+        body: "Insert without preliminary lookup.".into(),
+    })
+    .expect("mint canonical object");
+
+    let (result, statements) = capture_objects_sql(&store.connection, || {
+        SqliteStore::insert_object(&store.connection, "memory_version", &fresh)
+    });
+    result.expect("fresh insert should succeed");
+    assert_eq!(
+        statements.len(),
+        1,
+        "fresh insert must execute a single SQL statement on objects, saw: {statements:?}"
+    );
+    assert!(
+        statements[0].starts_with("INSERT INTO objects"),
+        "expected INSERT without preliminary SELECT, saw: {statements:?}"
+    );
+
+    let (stored_kind, stored_bytes, created_at): (String, Vec<u8>, String) = store
+        .connection
+        .query_row(
+            "SELECT object_kind, canonical_json, created_at FROM objects WHERE object_id = ?1",
+            [fresh.key().as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("stored object row");
+    assert_eq!(stored_kind, "memory_version");
+    assert_eq!(stored_bytes, fresh.bytes());
+
+    let (replay_result, replay_statements) = capture_objects_sql(&store.connection, || {
+        SqliteStore::insert_object(&store.connection, "memory_version", &fresh)
+    });
+    replay_result.expect("identical replay should succeed");
+    assert_eq!(
+        replay_statements.len(),
+        2,
+        "replay should fall back to lookup only after INSERT conflict, saw: {replay_statements:?}"
+    );
+    assert!(replay_statements[0].starts_with("INSERT INTO objects"));
+    assert!(replay_statements[1].starts_with("SELECT object_kind, canonical_json FROM objects"));
+
+    let (after_kind, after_bytes, after_created_at): (String, Vec<u8>, String) = store
+        .connection
+        .query_row(
+            "SELECT object_kind, canonical_json, created_at FROM objects WHERE object_id = ?1",
+            [fresh.key().as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("stored object row after replay");
+    assert_eq!(
+        (after_kind, after_bytes, after_created_at),
+        (stored_kind, stored_bytes, created_at)
+    );
+
+    // An identical replay inside an explicit transaction keeps prior writes intact.
+    let second = CanonicalObject::mint(&Example {
+        title: "Prior".into(),
+        body: "Written before replay in the same transaction.".into(),
+    })
+    .expect("mint second object");
+    let transaction = store.connection.transaction().expect("transaction");
+    SqliteStore::insert_object(&transaction, "memory_version", &second)
+        .expect("fresh insert inside transaction");
+    SqliteStore::insert_object(&transaction, "memory_version", &fresh)
+        .expect("identical replay inside transaction");
+    transaction
+        .commit()
+        .expect("transaction should commit cleanly after replay conflict");
+    let loaded: Example = store.get(second.key()).expect("get second").expect("row");
+    assert_eq!(loaded.title, "Prior");
+}
+
+#[test]
+fn insert_object_preserves_conflict_precedence_and_propagates_unrelated_errors() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let original = store
+        .append(
+            "memory_version",
+            &Example {
+                title: "Original".into(),
+                body: "Canonical bytes.".into(),
+            },
+        )
+        .expect("append original");
+
+    assert!(matches!(
+        SqliteStore::insert_object(&store.connection, "report", &original),
+        Err(StoreError::ObjectKindMismatch {
+            hash,
+            stored,
+            requested,
+        }) if hash == *original.key() && stored == "memory_version" && requested == "report"
+    ));
+
+    let different_bytes = CanonicalObject::identified(
+        original.key(),
+        &Example {
+            title: "Original".into(),
+            body: "Conflicting bytes under the same id.".into(),
+        },
+    )
+    .expect("identified collision");
+    assert!(matches!(
+        SqliteStore::insert_object(&store.connection, "memory_version", &different_bytes),
+        Err(StoreError::ImmutableCollision(id)) if id == *original.key()
+    ));
+    // Different-byte collision takes precedence over kind mismatch.
+    assert!(matches!(
+        SqliteStore::insert_object(&store.connection, "report", &different_bytes),
+        Err(StoreError::ImmutableCollision(id)) if id == *original.key()
+    ));
+
+    // Unrelated trigger constraint propagates directly without a fallback lookup.
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_test_kind BEFORE INSERT ON objects
+             WHEN NEW.object_kind = 'blocked_kind'
+             BEGIN
+                 SELECT RAISE(ABORT, 'blocked by test trigger');
+             END;",
+        )
+        .expect("install temp trigger");
+    let blocked = CanonicalObject::mint(&Example {
+        title: "Blocked".into(),
+        body: "Trigger failure must propagate.".into(),
+    })
+    .expect("mint blocked");
+    let (trigger_err, trigger_sql) = capture_objects_sql(&store.connection, || {
+        SqliteStore::insert_object(&store.connection, "blocked_kind", &blocked)
+    });
+    assert!(matches!(
+        trigger_err,
+        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+    ));
+    assert_eq!(trigger_sql.len(), 1, "saw: {trigger_sql:?}");
+
+    // Storage errors (such as query_only / SQLITE_READONLY) propagate directly.
+    store
+        .connection
+        .pragma_update(None, "query_only", true)
+        .expect("enable query_only");
+    let readonly_obj = CanonicalObject::mint(&Example {
+        title: "ReadOnly".into(),
+        body: "Read-only storage error must propagate.".into(),
+    })
+    .expect("mint readonly");
+    let (readonly_err, readonly_sql) = capture_objects_sql(&store.connection, || {
+        SqliteStore::insert_object(&store.connection, "memory_version", &readonly_obj)
+    });
+    assert!(matches!(
+        readonly_err,
+        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.code == rusqlite::ErrorCode::ReadOnly
+    ));
+    assert_eq!(readonly_sql.len(), 1, "saw: {readonly_sql:?}");
+}
+
+#[test]
+fn insert_project_memory_version_object_preserves_uniqueness_and_replay_precedence() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let project_id = ProjectId("project-insert-object-uniqueness".into());
+    let key = "unique-root-key";
+    let actor = ActorContext {
+        actor_id: "insert-object-agent".into(),
+        actor_kind: "agent".into(),
+        assurance: AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(SessionId("insert-object-session".into())),
+        source_tool: Some("remember".into()),
+        source_skill: None,
+        provenance_chain: Vec::<ProvenanceLink>::new(),
+        reason: "test project-memory uniqueness with insert_object".into(),
+    };
+    let _created = store
+        .remember_project_memory(
+            &RememberProjectMemoryRequest {
+                revise: false,
+                expected_revision: None,
+                retiring_target: ProjectMemoryRetiringTargetChange::Keep,
+                project_id: project_id.clone(),
+                session_id: SessionId("insert-object-session".into()),
+                key: Some(key.into()),
+                body: "First root memory body.".into(),
+                actor: actor.clone(),
+                created_at: Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("create initial project memory");
+
+    let (stored_root_id, stored_root_bytes): (String, Vec<u8>) = store
+        .connection
+        .query_row(
+            "SELECT object_id, canonical_json FROM objects
+             WHERE object_kind = 'memory_version'
+               AND json_extract(canonical_json, '$.project_key') = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("stored root memory bytes");
+    let stored_root_id = ObjectId::from_stored(stored_root_id).expect("root object id");
+    let stored_root = CanonicalObject::stored(&stored_root_id, stored_root_bytes.clone())
+        .expect("canonical stored root");
+
+    // Replaying the exact same root object succeeds rather than triggering ProjectMemoryExists.
+    SqliteStore::insert_project_memory_version_object(
+        &store.connection,
+        &stored_root,
+        &project_id,
+        key,
+    )
+    .expect("identical project-memory root replay should succeed");
+
+    // Same-byte kind mismatch still beats uniqueness conflicts.
+    assert!(matches!(
+        SqliteStore::insert_object(&store.connection, "report", &stored_root),
+        Err(StoreError::ObjectKindMismatch { .. })
+    ));
+
+    // Different bytes with the same object_id AND same root unique key keep ImmutableCollision precedence.
+    let mut conflicting_json: serde_json::Value =
+        serde_json::from_slice(&stored_root_bytes).expect("decode root json");
+    conflicting_json["body"] = serde_json::Value::String("Mutated body under same id.".into());
+    let same_id_conflict = CanonicalObject::identified(&stored_root_id, &conflicting_json)
+        .expect("build same-id root conflict");
+    assert!(matches!(
+        SqliteStore::insert_project_memory_version_object(
+            &store.connection,
+            &same_id_conflict,
+            &project_id,
+            key,
+        ),
+        Err(StoreError::ImmutableCollision(id)) if id == stored_root_id
+    ));
+
+    // A distinct object_id targeting the same active root key still propagates SQLITE_CONSTRAINT_UNIQUE
+    // to insert_project_memory_version_object -> ProjectMemoryExists.
+    let distinct_id_conflict =
+        CanonicalObject::mint(&conflicting_json).expect("mint distinct-id root conflict");
+    assert!(matches!(
+        SqliteStore::insert_project_memory_version_object(
+            &store.connection,
+            &distinct_id_conflict,
+            &project_id,
+            key,
+        ),
+        Err(StoreError::ProjectMemoryExists(existing_key)) if existing_key == key
+    ));
+
+    // After forgetting the memory, a distinct object_id targeting the retired root key still returns ProjectMemoryRetired.
+    store
+        .forget_project_memory(
+            &ForgetProjectMemoryRequest {
+                project_id: project_id.clone(),
+                session_id: SessionId("insert-object-session".into()),
+                key: key.into(),
+                actor,
+                created_at: Utc.timestamp_millis_opt(1_700_000_005_000).unwrap(),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("forget project memory");
+    assert!(matches!(
+        SqliteStore::insert_project_memory_version_object(
+            &store.connection,
+            &distinct_id_conflict,
+            &project_id,
+            key,
+        ),
+        Err(StoreError::ProjectMemoryRetired(retired_key)) if retired_key == key
     ));
 }

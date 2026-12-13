@@ -351,33 +351,38 @@ impl SqliteStore {
         object_kind: &str,
         object: &CanonicalObject,
     ) -> Result<(), StoreError> {
-        let existing: Option<(String, Vec<u8>)> = connection
-            .query_row(
-                "SELECT object_kind, canonical_json FROM objects WHERE object_id = ?1",
-                [object.key().as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match existing {
-            Some((stored_kind, bytes)) if bytes == object.bytes() && stored_kind == object_kind => {
-                Ok(())
+        match connection.execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, ?2, ?3)",
+            params![object.key().as_str(), object_kind, object.bytes()],
+        ) {
+            Ok(_) => Ok(()),
+            Err(error) if is_object_key_or_unique_conflict(&error) => {
+                let existing: Option<(String, Vec<u8>)> = connection
+                    .query_row(
+                        "SELECT object_kind, canonical_json FROM objects WHERE object_id = ?1",
+                        [object.key().as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                match existing {
+                    Some((stored_kind, bytes))
+                        if bytes == object.bytes() && stored_kind == object_kind =>
+                    {
+                        Ok(())
+                    }
+                    Some((stored_kind, bytes)) if bytes == object.bytes() => {
+                        Err(StoreError::ObjectKindMismatch {
+                            hash: object.key().clone(),
+                            stored: stored_kind,
+                            requested: object_kind.to_owned(),
+                        })
+                    }
+                    Some(_) => Err(StoreError::ImmutableCollision(object.key().clone())),
+                    None => Err(StoreError::Sqlite(error)),
+                }
             }
-            Some((stored_kind, bytes)) if bytes == object.bytes() => {
-                Err(StoreError::ObjectKindMismatch {
-                    hash: object.key().clone(),
-                    stored: stored_kind,
-                    requested: object_kind.to_owned(),
-                })
-            }
-            Some(_) => Err(StoreError::ImmutableCollision(object.key().clone())),
-            None => {
-                connection.execute(
-                    "INSERT INTO objects (object_id, object_kind, canonical_json)
-                     VALUES (?1, ?2, ?3)",
-                    params![object.key().as_str(), object_kind, object.bytes()],
-                )?;
-                Ok(())
-            }
+            Err(error) => Err(StoreError::Sqlite(error)),
         }
     }
 
@@ -456,4 +461,16 @@ impl SqliteStore {
         )?;
         Ok(ChangeCursor(cursor))
     }
+}
+
+fn is_object_key_or_unique_conflict(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            )
+    )
 }
