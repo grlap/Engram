@@ -14,7 +14,8 @@ Maintain one manifest in the existing work record or handoff package. Use it
 through integration and closure. Include:
 
 - Work item and acceptance revision.
-- Exact input identity as defined by the project, attested `--no-renames` in-scope path list, `cutover_class` (`none`, `projection_repair`, or `migration_required`), `landing_surface`, and `authority_text` (`none` or affected authority paths; when non-`none`, include both coordinators' `(a)` concurrence and Greg's `(b)` wording-and-consequence notice references — the Merger itself performs and records the `(c)` exact-package comparison before pushing per [Engram integration](../engram-integration/SKILL.md#engram-adoption-of-canonical-team-roles)).
+- Exact input identity as defined by the project, attested `--no-renames` in-scope path list, `cutover_class` (`none`, `projection_repair`, or `migration_required`), `landing_surface` and `authority_text` (`none` or affected authority paths).
+- For authority text, include the frozen base and commit, committed diff, and locator of the original list of governing paths with Git modes and blob IDs. Link both coordinators' `(a)` concurrences and Greg's `(b)` exact wording and consequence notice, all citing that locator. Include Greg's verbatim approval and source for any widening. The Merger performs and records [comparison `(c)`](../engram-integration/SKILL.md#engram-adoption-of-canonical-team-roles) during integration before pushing.
 - Each criterion, its status, and links to the original evidence.
 - Each check's host, command or mode, scope, result, and eligibility for credit.
 - Compact review pointers (`delegationId`, `resultId`, `submissionAttempt`, clean status) and finding dispositions (do not paste full review transcripts).
