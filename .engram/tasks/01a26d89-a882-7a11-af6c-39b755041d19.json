@@ -1,0 +1,30 @@
+{
+  "id": "01a26d89-a882-7a11-af6c-39b755041d19",
+  "external_ref": null,
+  "title": "Tell reviewers to use the supplied Engram source_id without hashing artifacts",
+  "outcome": "Make the existing source identity rule explicit in Engram's review invocation and read-only review command. Preserve Git inspection and document the separate TermAl acceptance prompt handoff.",
+  "acceptance": [
+    "The parent gives each reviewer the complete producer source_id and locator, with an explicit instruction to use it alone for input identity, without computing hashes of files, patches or diff output.",
+    "The reviewer command enforces the same instruction and retains start and end Git checks, whole-diff inspection, and honest reporting of missing evidence. The exact reviewed Markdown change passes the link check and lands on master.",
+    "Identify how the independent evaluator receives instructions and route the equivalent TermAl change to the owner, recording the handoff separately from Engram publication."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "agent-experience",
+    "greg-directed",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
