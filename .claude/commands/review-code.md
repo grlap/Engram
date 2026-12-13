@@ -59,6 +59,25 @@ Read the whole committed diff, including added files, as described in
 [/review-changes section 3](review-changes.md#3-freeze-the-review-input).
 Report the root, diff scope and both boundary checks.
 
+Review affected guidance and links in Markdown and the website, including
+in mixed changes. Resolve new or changed repository links and fragments
+against the frozen tree, including website URLs pointing to `master`.
+Check relative links after moves.
+For path or anchor changes, look up incoming references across the frozen
+tree, including unchanged files. Check removed paths even when the only
+change is deleting an asset. Check the intended section and numbered
+suffixes. Adding a duplicate heading can redirect a working link. Flag
+broken or misdirected links and conflicting instructions. Reviewers run no gates.
+
+For every contribution touching [a link source](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry),
+record two lists of repository-relative paths in your original structured
+`notes`. In a family split, report both lists for your assigned paths.
+List affected link targets, including non-Markdown targets. Separately
+list files where headings or anchors are added, moved, renamed or removed,
+including changes to generated anchors. Give both paths for a move.
+Write `[]` for an empty list. A deleted path, new link source or heading
+or anchor edit can affect incoming links even if the frozen tree has none.
+
 If Git inspection is still refused and you cannot see some or all of the diff,
 say so under Coverage in the result. Name what you could not see and how you
 reviewed it instead, for example by reading the changed files. Matching boundary
@@ -133,6 +152,9 @@ Return one consolidated review:
   ordered `--no-renames` path list, `cutover_class`, `landing_surface` and
   `authority_text` (none or the authority paths) for your assigned scope.
   Report any missing field or disagreement.
+- For a package touching a link source, include both section 1 lists in
+  Coverage and the original structured `notes`. Give affected targets and
+  files with heading or anchor edits separately, using `[]` when empty.
 
 ## Actionable
 ### Critical / High

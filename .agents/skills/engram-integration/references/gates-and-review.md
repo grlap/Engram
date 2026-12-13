@@ -4,11 +4,11 @@ These rules govern verification and review; they grant no commit, push, install,
 
 ## Required Quality Gates
 
-Before `READY`, the Coder selects [focused checks](../../coder-test-execution/SKILL.md) for the changed behavior. The Merger owns [landing validation](#required-landing-validation-by-changed-surface) on the final candidate. Only the Merger queues `FULL`, including for a single package.
+Before `READY`, the Coder obtains both reviews and, for changes beyond Markdown, selects [focused checks](../../coder-test-execution/SKILL.md) for the changed behavior. The Merger owns [landing validation](#required-landing-validation-by-changed-surface) on the final candidate. Only the Merger queues `FULL`, including for a single package.
 
 Use the [launcher](../../../../docs/development.md#test-launcher) on the clean commit for each stage.
 - **Merger landing gate:** `node scripts/test-launcher.mjs full --input commit` — runs the full sequence below on a clean candidate commit with complete `source_id` verified at admission, before, and after execution.
-- **Coder review check:** `node scripts/test-launcher.mjs focused --input commit -- COMMAND ARGS...` runs a targeted check. For Markdown-only changes, use the link check below.
+- **Coder review check:** `node scripts/test-launcher.mjs focused --input commit -- COMMAND ARGS...` runs a targeted check.
 
 Full gate sequence (Windows replaces `scripts/test-rust.sh` with `pwsh -NoProfile -File scripts/test-rust.ps1`):
 ```bash
@@ -29,10 +29,12 @@ Run cargo check --all-targets --all-features early as a blocking check. Run Clip
 
 | Changed surface | Required landing validation |
 | --- | --- |
-| Only `.md` prose, instructions, skills, or commands | `node scripts/test-launcher.mjs focused --input commit -- node scripts/check-doc-links.mjs` (both reviewers still review) |
-| Any non-`.md` file (`.rs`, `.mjs`, `.ps1`, `.sh`, tests, config, lockfiles, fixtures) | Full gate (`full --input commit`) |
+| Only regular `.md` prose, instructions, skills or commands (`md_only`) | Two independent reviews of the frozen contribution. No focused run, link check, `FULL` slot or launcher receipt is required. |
+| Any other change, including mixed or uncertain scope | Full gate (`full --input commit`) and any other required checks for those changes |
 
-- Markdown code blocks are prose; mixed/uncertain changes use the stronger gate. Exported `.engram/project.json`, `.engram/tasks/`, and evidence packs stay in `MAIN/.engram-data/` on the orphan `engram-data` branch and are excluded from code commits and code `source_id` ([task-sync data branch](test-refs.md#task-sync-data-branch)).
+- Classify the complete `--no-renames` diff against the candidate's parent. Every old and new path present must be a regular Markdown file for `md_only`. Additions and deletions qualify. Symlinks, gitlinks, binary content and changes to an existing file's mode require the stronger gate. Markdown code blocks count as prose.
+- Reviewers inspect changed links and anchors with the surrounding text. The link checker remains available for diagnosis. A Markdown contribution adds no check to a mixed batch. The normal `FULL` sequence, including its docs stage, stays intact.
+- Exported `.engram/project.json`, `.engram/tasks/`, and evidence packs stay in `MAIN/.engram-data/` on the orphan `engram-data` branch and are excluded from code commits and code `source_id` ([task-sync data branch](test-refs.md#task-sync-data-branch)).
 - **No wording-pinning tests:** Never add automated tests that read, pin, or compare `AGENTS.md`, `CLAUDE.md`, or Markdown prose wording, or mirror implementation text instead of observable behavior (general-purpose link validation and Git input-identity checks are exempt).
 - **No wall-clock timer/deadline tests:** Never add tests that rely on real-time timers, sleeps, or wall-clock completion deadlines (e.g., expecting an operation to finish within 60 seconds). Test timeouts/expirations with an injected or controlled clock, concurrency with explicit synchronization, and performance by counting operations.
 - **Absolute ban on file hashing (`source_id` only):** Never hash files or executables on disk (for example, hashing `std::env::current_exe()` or any binary/workspace file with SHA-256). Use `source_id` only for source/build/input identity; default answer to any file-hashing proposal is **no** (escalate to Greg if an exception is ever thought necessary). Sole Greg-approved exception (2026-12-01): recording the SHA-256 of a SQLite backup artifact at capture and verifying it against its manifest digest during explicit `engram backup` (`push`, `status --check-target`, `fetch`, `restore`) and `engram restore` operations (never source/build/workspace inputs, executables, or ordinary files).
@@ -57,7 +59,7 @@ Apply the [adopted coordination rules](../../../../docs/agent-pair-workflow.md#a
 
 ### Review scheduling
 
-- The Coder runs focused checks and the independent review pair in parallel on the same frozen commit, with the foreground fallback in `/review-changes` section 2. Markdown-only changes still need both reviews. A failed Coder check discards reviews of that input. Include passing results and review evidence in `READY` without waiting for a `FULL` slot.
+- Start both reviews on the same frozen commit. For `md_only`, record the review evidence in `READY` and omit the test wait. Otherwise run focused checks in parallel with review, with the foreground fallback in `/review-changes` section 2. A failed required check discards reviews of that input. Include applicable results and both reviews in `READY` without waiting for a `FULL` slot.
 - Before coding a new mechanism or significant behavior change, run a read-only design review ([architecture lens](../../../../.claude/reviewers/architecture.md)) during the previous item's gate/review (including Kimi in a security-sensitive design review is case-by-case because TermAl cannot gate Kimi's network tools).
 - During a gate/review, do only non-mutating work on the next item (no worktree/index edits or focus changes); use a separate root session/worktree for parallel code items.
 - The Merger adopts clean Coder reviews on unchanged carries under [section 6a](review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry) without commissioning duplicate pairs.

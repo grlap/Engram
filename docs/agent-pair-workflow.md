@@ -23,14 +23,14 @@ Codex or Claude, as the standing approval describes.
    belong to the review; a parent's result cannot replace a missing reviewer
    check.
 2. **One parent owns each review input.** For Engram: implement corrections,
-   freeze the candidate commit, run focused checks and obtain exactly two
+   freeze the candidate commit, run applicable focused checks and obtain two
    independent read-only reviews from different vendors — Codex and Claude,
    with at most one Kimi stand-in, for an unavailable Codex or Claude, as the
    [standing approval](../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) describes — or the family split the standing approval allows — then
    consolidate findings. The Coder owns focused checks, reviewer coordination
    and acceptance. Reviewers inspect and report. The Merger queues the final
-   `FULL` gate after `READY`. Markdown-only changes use the committed-input
-   link check and both reviews without taking a `FULL` slot.
+   `FULL` gate after `READY` when required. For Markdown only, both reviews
+   suffice without a focused check, link check or `FULL` slot.
    Use supported host tools for required checks. Keep host-security acceptance
    separate from product review, with no competing owners or duplicate proof
    obligations. Other projects retain their applicable review requirements.
@@ -203,8 +203,8 @@ executed result once. Every failure receives a cause and an action under the
 project's gate policy. A rerun follows an identified fix or changed condition.
 
 The parent freezes the review input using the project's existing tooling. In
-Engram focused checks run in parallel with review on that input, so their
-results are attached when they complete. The packet identifies:
+Engram, run any required focused checks in parallel with review and attach
+the results when they arrive. The packet identifies:
 
 - The intended behavior and acceptance criteria.
 - The exact source basis and included change set, including relevant staged,
@@ -223,12 +223,12 @@ actually defines and verifies that boundary.
 
 ### 5. Obtain independent review
 
-For Engram, the parent follows `/review-changes`. Run focused checks and the
+For Engram, the parent follows `/review-changes`. Run required checks and the
 two independent `/review-code` delegations in parallel on one frozen commit
 (Greg, 2026-09-26). Use Codex and Claude through TermAl with
 `writePolicy: readOnly`. The command covers the single Kimi stand-in for
 an unavailable reviewer and the optional third review. Verify the freeze and
-consolidate results once the checks pass and both reviews return.
+consolidate results once both reviews return and any required checks pass.
 
 The parent owns `/review-changes`. A bounded execution worker may run its
 logged checks once. The parent retains responsibility for review and validation.

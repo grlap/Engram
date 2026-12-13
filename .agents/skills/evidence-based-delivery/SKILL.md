@@ -15,9 +15,10 @@ through integration and closure. Include:
 
 - Work item and acceptance revision.
 - Exact input identity as defined by the project, attested `--no-renames` in-scope path list, `cutover_class` (`none`, `projection_repair`, or `migration_required`), `landing_surface` and `authority_text` (`none` or affected authority paths).
+- For packages touching a link source, include [both lists from the original reviews](../../../.claude/commands/review-changes.md#6-verify-freeze-and-collect-results). List affected targets and files with heading or anchor edits separately. Use `[]` for an empty list.
 - For authority text, include the frozen base and commit, committed diff, and locator of the original list of governing paths with Git modes and blob IDs. Link both coordinators' `(a)` concurrences and Greg's `(b)` exact wording and consequence notice, all citing that locator. Include Greg's verbatim approval and source for any widening. The Merger performs and records [comparison `(c)`](../engram-integration/SKILL.md#engram-adoption-of-canonical-team-roles) during integration before pushing.
 - Each criterion, its status, and links to the original evidence.
-- Each check's host, command or mode, scope, result, and eligibility for credit.
+- For `md_only`, state that independent review suffices. Otherwise include each required check's host, command or mode, scope, result and eligibility for credit.
 - Compact review pointers (`delegationId`, `resultId`, `submissionAttempt`, clean status) and finding dispositions (do not paste full review transcripts).
 - Outstanding actions, their owners, and any evidence gaps.
 
@@ -57,11 +58,14 @@ event to verify and the artifact installed.
 
 Keep the criteria and their original evidence on the item. For a landed
 change, confirm both required reviews and any recorded unchanged-contribution
-proof, a terminal PASS from the required gate on the exact landed `source_id`,
+proof, the match between the verified final and landed `source_id`,
+a terminal PASS for each required gate on that input,
 the remote landing confirmation, and any installation evidence owed by the
-criteria. Verify the Merger's landing note against those records. Align the
-item's clean named root to the landed input and reuse eligible registered
-verification. Obtain the narrowest qualifying check only when required
+criteria. For `md_only`, use the reviews and identity comparison without
+a gate receipt. Never record an unrun check as passed. Explicitly bound
+criteria still require their own evidence. Verify the Merger's landing
+note against those records. Align the item's clean named root to the
+landed input and reuse eligible registered verification. Obtain the narrowest qualifying check only when required
 evidence is missing. For items without a landing, use their settled evidence
 and any required registered checks.
 

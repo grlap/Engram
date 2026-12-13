@@ -141,11 +141,12 @@ commit/tree values are created at runtime under the caller's owned test root.
 
 ## Quality gates
 
-The Coder runs focused checks on the committed input before handing the
-reviewed package to the Merger. The Merger queues
-`node scripts/test-launcher.mjs full --input commit` on a clean landing
-candidate with any non-`.md` path. Markdown-only changes use the
-committed-input link check in [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
+For [Markdown only](../.agents/skills/engram-integration/references/gates-and-review.md#required-landing-validation-by-changed-surface),
+two independent reviews suffice. Reviewers inspect changed links and anchors.
+The Coder can use `node scripts/check-doc-links.mjs` for diagnosis.
+For other changes the Coder runs focused checks on the committed input
+and the Merger queues `node scripts/test-launcher.mjs full --input commit`
+on the clean landing candidate. Markdown adds no separate run.
 Full mode preserves these gates in order:
 
 ```bash
@@ -456,10 +457,9 @@ parity checks establish the launcher's refusals and confirmation behavior;
 they do not establish end-to-end remote verification or host credit before
 that producer ships and a real run demonstrates it.
 
-Full mode with `--input commit` is the landing validation of a clean
-candidate commit with any non-`.md` path. Staged inputs are for focused
-correction checks. A Markdown-only candidate uses the focused link check
-with `--input commit` under [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
+Use full mode with `--input commit` for landing except for Markdown-only
+changes, which need only the independent reviews. Staged inputs are for
+focused correction checks. See [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
 
 Commands are argument arrays, not shell strings. Name `pwsh -NoProfile -File`
 or `sh` explicitly for shell scripts. Full mode chooses the correct Rust runner,
