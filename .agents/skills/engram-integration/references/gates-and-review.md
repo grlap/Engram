@@ -49,7 +49,7 @@ Apply the [adopted coordination rules](../../../../docs/agent-pair-workflow.md#a
 
 ### Review findings
 
-- **In-scope Medium+:** A defect introduced or worsened by the changeset, an existing defect in the specific code or behavior the patch modifies or relies on, or a defect directly breaking one of its items' acceptance criteria. Must be fixed and re-reviewed by both reviewers before closure (any unfixed in-scope Medium+, even if rejected on evidence, goes to Greg).
+- **In-scope Medium+:** A defect introduced or worsened by the changeset, an existing defect in the specific code or behavior the patch modifies or relies on, or a defect directly breaking one of its items' acceptance criteria. Fix and re-review with both reviewers before closure unless the [limited-impact Medium rule](landing-authority.md#limited-impact-medium-findings) is satisfied. Escalate any outstanding in-scope Medium+ left unfixed to Greg, even if rejected on evidence.
 - **Pre-existing out-of-scope:** A defect evidenced against the base commit as already existing in an adjacent path, mode, or recovery flow outside the behavior changed or relied on by the patch, not worsened by it, and not directly breaking its acceptance criteria. File as an **independent root** (never `--under`/`--optional`) with base-commit evidence and provenance — once confirmed out-of-scope by the reviewer or project coordinator, it **does not block landing and needs no exception from Greg** (unresolved scope disputes escalate to Greg).
 - **Low / Note:** Unfixed Low is filed as an independent root with provenance; Note needs no action.
 

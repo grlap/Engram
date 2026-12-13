@@ -21,6 +21,7 @@ Canonical skill bodies live under `.agents/skills/` (and `docs/skills/engram-use
 | Engram architecture, invariants, pre-release rules, worktrees, or `.evidence/` archival | [Engram repository](.agents/skills/engram-repo/SKILL.md) |
 | Candidates, reviews, quality gates, test refs, `engram-data` push, cutover, or landing | [Engram integration](.agents/skills/engram-integration/SKILL.md) |
 | Workspace limits, non-interactive shell, cleanup deletions, or cross-project feedback | [Engram workspace](.agents/skills/engram-workspace/SKILL.md) |
+| Choosing, reviewing or evaluating tests, assessing cost, or triaging review findings | [Test discipline](.agents/skills/test-discipline/SKILL.md) |
 | Focused test selection, completion notification, and waits | [Coder test execution](.agents/skills/coder-test-execution/SKILL.md) |
 | READY manifests, evidence reuse, atomic criteria, and closure | [Evidence-based delivery](.agents/skills/evidence-based-delivery/SKILL.md) |
 | Canonical project-agnostic team roles, single-writer `team-roster`, and stale-READY pre-check | [Team roles](.agents/skills/team-roles/SKILL.md) |

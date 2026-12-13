@@ -5,16 +5,14 @@ cross-platform coverage.
 
 ## Check
 
-- New behavior has a test that fails without it; assertions verify exact state
-  or output rather than merely “does not throw.”
-- Before requesting a new test case, name the specific uncovered behavior or
-  failure mode and check existing tests to confirm the contract is not already
-  covered. Prefer extending an existing case or writing a fast in-process check
-  when it exercises the same contract; reserve heavier Git, subprocess, or CLI
-  workflows for behavior that a cheaper check cannot reproduce (for example,
-  CLI wiring, exit codes, process boundaries, or real Git command behavior).
-  Keep the coverage, determinism, and engineering rules in this checklist in
-  force rather than weakening assertions.
+- Apply the [seven test decisions](../../.agents/skills/test-discipline/SKILL.md#seven-decisions-before-adding-work-to-the-suite).
+  Name the regression and the assertion that would catch it. Missing coverage
+  alone is at most Low. Rate actual defects separately and preserve required evidence.
+- Challenge unnecessary setup and oversized fixtures. For demonstrated,
+  unjustified recurring cost, report Medium and show how to retain coverage
+  more cheaply. A slow run alone cannot establish that finding.
+- SQL fixtures can exercise reachable states or promised diagnostics under the
+  [local database trust boundary](../../docs/features/security-and-trust.md#local-database-trust-boundary).
 - Report as Medium, for deletion, any test that reads a Markdown file and
   asserts that it contains given phrases, table rows or markers, and any test
   that only pins text or mirrors the implementation without verifying

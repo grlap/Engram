@@ -3,6 +3,10 @@
 Focus on canonical objects, exact-current SQLite definitions, transactions,
 and explicitly rebuildable projections.
 
+Apply the [local database trust boundary](../../docs/features/security-and-trust.md#local-database-trust-boundary).
+Trace application writers, interruption and repair paths. Avoid tables,
+triggers or repeated reads solely to detect arbitrary manual edits.
+
 ## Check
 
 - A record's id is a random UUID minted when it is stored, and a link holds

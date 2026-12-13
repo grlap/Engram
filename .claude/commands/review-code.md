@@ -68,6 +68,18 @@ or Kimi reviewer lists them with the Glob tool; a Codex reviewer runs
 `rg --files .claude/reviewers -g '*.md'`, which works in any shell. Apply each
 lens inline in this session. Do not create one child per lens.
 
+Apply [test discipline](../../.agents/skills/test-discipline/SKILL.md) across all lenses.
+Before rating a finding, trace a supported operation to the observed or
+demonstrable failure and expected behavior, or name the specific guarantee
+and where it fails. Respect the [local database trust boundary](../../docs/features/security-and-trust.md#local-database-trust-boundary).
+Reopen an excluded premise only with a new path or requirement.
+
+From [round four](../../.agents/skills/engram-integration/references/landing-authority.md#limited-impact-medium-findings),
+assess each proposed deferral and each Medium you raise independently.
+In your single structured result, include the finding, impact, decision
+and reason in `notes`. Keep the original severity visible. The parent
+owns tracker writes.
+
 ## 3. Project context
 
 Engram V1 is a Rust, host-local concurrent execution-memory system:
@@ -112,10 +124,10 @@ Return one consolidated review:
   not be seen and how they were reviewed instead.
 - The parent's `source_id` record locator, root, diff scope and read-only Git
   checks at both boundaries.
-- When the parent brief supplies a proposed `cutover_class` and declared
-  in-scope path list, state explicit agreement with both in TermAl's structured
-  result `notes` array as well as in Coverage (or file a finding if either is
-  wrong).
+- In Coverage and TermAl's structured `notes`, explicitly confirm the
+  ordered `--no-renames` path list, `cutover_class`, `landing_surface` and
+  `authority_text` (none or the authority paths) for your assigned scope.
+  Report any missing field or disagreement.
 
 ## Actionable
 ### Critical / High

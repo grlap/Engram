@@ -11,6 +11,19 @@ Engram is designed for a work deployment, so audit and security properties
 are V1 requirements — but the trust model is deliberately honest about what
 V1 does and does not assure.
 
+## Local database trust boundary
+
+Engram does not make local SQLite storage tamper-proof. Someone with
+independent write access can change rows or replace the file. Ordinary reads
+need not detect every such edit.
+
+Engram remains responsible for its writes, races, interrupted operations,
+migration and restore. Validate inputs to supported commands, imports and
+sync. For example, recovery must handle an interrupted import. A consistency
+check promised by `doctor` belongs in that diagnostic. SQL fixtures may
+exercise either case. Documented guarantees, including store-open refusal,
+projection rebuild and backup verification, still apply.
+
 ## Display labels are not a security boundary
 
 Terse work projections use `you`, stable project-scoped `peer-…` session labels,

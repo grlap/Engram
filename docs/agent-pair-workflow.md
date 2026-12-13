@@ -257,14 +257,9 @@ the agreed outcome and records the reasoning for any disagreement or deferral.
 Independent findings are evidence; responsibility for the disposition remains
 visible.
 
-Project policy determines what blocks completion or check-in. The standing rule
-for review findings lives in the engram-repo skill
-(`.agents/skills/engram-repo/SKILL.md`), not in this proposal: every justified
-finding of Medium or higher about the scope a change modifies is fixed
-before that change closes, while problems that already existed and are
-unrelated to that scope are identified, deduplicated against existing work,
-and recorded with
-their provenance without widening the change. Each frozen input is reviewed by
+The [project's review rules](../.agents/skills/engram-integration/references/gates-and-review.md#review-findings)
+govern dispositions, including any limited-impact deferral and follow-up for
+pre-existing problems. Each frozen input is reviewed by
 an independent review pair, and fixes address that round's actual findings; a
 fix that changes the reviewed input is handled as described below. Severity
 alone does not waive a failed required gate or an unmet acceptance criterion.

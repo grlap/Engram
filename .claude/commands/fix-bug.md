@@ -21,14 +21,14 @@ Fix the Engram work item whose ref is supplied in `$ARGUMENTS`.
    report retries, asserted-identity limits, local/external tracker separation,
    stable project identity, task-shared versus agent-private visibility,
    lease/cursor semantics, finalization barriers, and storage integrity.
-6. Add or update behavioral tests that would fail without the fix.
+6. Reuse an existing behavioral test if it fails before the fix and passes
+   afterward. For a gap in coverage, follow [test discipline](../../.agents/skills/test-discipline/SKILL.md)
+   and extend the smallest suitable case or add one that exposes the bug.
 7. Invoke `/review-changes` for the required gates and both reviews on the
    input identified by the parent's complete `source_id`.
-8. Fix every justified review finding of Medium or higher about the scope
-   this change modifies, and start a new round (gate, freeze and both
-   reviewers in parallel), as the engram-repo skill requires. Leave only a
-   Low or an existing problem unrelated to that scope for later, as an
-   independent root with a provenance note.
+8. Apply the [review findings rules](../../.agents/skills/engram-integration/references/gates-and-review.md#review-findings).
+   Fix outstanding in-scope Medium or higher findings and start a new
+   round on the changed input with the gate and both reviewers in parallel.
 9. `engram work note` the validation evidence, then `engram work done` with
    what was delivered; it tells you if anything is still owed. Never commit,
    push, or sync without explicit authority: Greg's word or, for commit,

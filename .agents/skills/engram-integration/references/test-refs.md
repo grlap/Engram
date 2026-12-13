@@ -4,7 +4,7 @@ Narrow Git push exceptions complementing [landing authority](landing-authority.m
 
 ## Test refs for remote runs
 
-The Merger (integration owner) may push a **merge-ready** detached candidate commit (every required review complete with no outstanding Medium-or-higher finding, focused compile/tests passed, parent = current `master`, ordinary commit message) to `origin` as `<commit>:refs/heads/test/<item>-<commit8>`:
+The Merger (integration owner) may push a **merge-ready** detached candidate commit (every required review complete with no outstanding Medium-or-higher finding and no deferred in-scope Medium, focused compile/tests passed, parent = current `master`, ordinary commit message) to `origin` as `<commit>:refs/heads/test/<item>-<commit8>`:
 1. Record complete `source_id` on the item before pushing (must equal reviewed or cleanly carried `source_id`).
 2. Runner checks it out in a fresh clean worktree, runs the standard launcher, and pushes nothing back.
 3. Focused run = evidence only; full gate counts as the landing gate on any host when the launcher observes that same recorded `source_id` at admission, before, and after execution, and the **run ID, host, and all three `source_id` observations are recorded on the item** (a missing or incomparable value does not count; Windows-only changes still need a Windows gate). Failed gate returns to owner.
