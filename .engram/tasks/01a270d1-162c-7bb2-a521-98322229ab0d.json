@@ -1,0 +1,29 @@
+{
+  "id": "01a270d1-162c-7bb2-a521-98322229ab0d",
+  "external_ref": null,
+  "title": "Polish recover-policy CLI wording and open_schema drift/preflight test assertions",
+  "outcome": "Tighten recover-policy CLI error wording and two open_schema regression tests from Round 3 Low review findings.",
+  "acceptance": [
+    "Update the final error string in src/bin_support/doctor.rs:316 for doctor --recover-policy so it states that recovery changed nothing and points to the report guidance instead of overstating ordinary-open fail-closed scope for historical-only corruption.",
+    "Reorder static_schema_reference_matches_fresh_store_without_in_memory_open in src/storage/open_schema/tests.rs so the static-vs-fresh inventory comparison and first-difference diagnostic run before existing-store reopens.",
+    "Strengthen ordinary_open_loads_active_policy_head_in_o1_while_doctor_and_recovery_verify_full_history in src/storage/open_schema/tests.rs to assert repair_rebuildable_projections_with_verify(&database, false) refuses a corrupt historical policy chain via preflight (not post-rebuild verify_all)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

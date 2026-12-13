@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Corrected Windows offline preservation checks and the runbook for the current three-integer destination marker, valid legacy sources and exactly the three importer-reported legacy backfills. Invalid markers refuse before readiness or activation. The WinB rehearsal and rollback succeeded on two private duplicates after supported projection repair. Original snapshots and live stores were left untouched.",
+    "completed_at": "2026-12-13T18:30:34.658210700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
