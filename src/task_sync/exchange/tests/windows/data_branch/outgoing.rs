@@ -15,12 +15,22 @@ use crate::{
         progress::{ExportCut, ExportProfile},
     },
 };
-use fixture::{Repositories, git};
+use fixture::Repositories;
+#[cfg(windows)]
+use fixture::git;
 use std::collections::{BTreeMap, BTreeSet};
 
+// The existing strict two-child workflow uses a Windows-only handoff
+// fixture. Its companion Unix transport/evidence tests do not need it.
+#[cfg(windows)]
+#[path = "outgoing/handoff.rs"]
 mod handoff;
+#[path = "outgoing/prepare.rs"]
 mod prepare;
+#[cfg(windows)]
+#[path = "outgoing/recovery.rs"]
 mod recovery;
+#[cfg(windows)]
 pub(super) use handoff::{digest as handoff_digest, publish_into_refusal, recover, require};
 pub(super) use prepare::incoming_carrier;
 
@@ -73,6 +83,7 @@ pub(super) fn create(
 }
 
 /// Exercise strict publication and retry with the ordinary product limits.
+#[cfg(windows)]
 pub(super) fn publication_limits() -> RunLimits {
     RunLimits::default()
 }

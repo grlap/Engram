@@ -4,7 +4,7 @@
 use super::super::{
     ExchangeTarget, PublicationAttempt, RunError, TargetSelection,
     admission::{GitSelection, observe_git_selection_data},
-    attempt::{AttemptIo, GitIo},
+    attempt::{AttemptIo, GitIo, publication_tip, push_rejected},
     remaining,
 };
 use super::{Cancellation, InspectedDelta, RunLimits, retention};
@@ -240,7 +240,7 @@ async fn dispatch(
 ) -> Result<PublicationAttempt> {
     // Record the exact refusal before any follow-up call; a lost fetch or
     // response then stays a known refusal, never an uncertain publication.
-    if let Err(RunError::NonFastForward) = io.push(&commit.commit.oid).await {
+    if push_rejected(io.push(&commit.commit.oid).await)? {
         record(
             store,
             input,
@@ -282,7 +282,7 @@ async fn observe(
     commit: &DeltaCommitSelection,
     io: &mut impl DeltaAttemptIo,
 ) -> Result<PublicationAttempt> {
-    let observed_tip = io.tip().await.ok().flatten();
+    let observed_tip = publication_tip(io.tip().await)?;
     let confirmed = observed_tip.as_deref() == Some(commit.commit.oid.as_str());
     let observation = if confirmed {
         PublicationObservation::Confirmed {

@@ -5,6 +5,11 @@
 //! Windows children start suspended, join a kill-on-close job, then resume. A
 //! hard parent exit before assignment can leave an inert suspended child: this
 //! is not atomic confinement. After assignment, dropping the job kills its tree.
+//! On macOS and Linux, Git leads a new session. An independent controller
+//! verifies its group's cleanup or returns a typed failure on every exit
+//! path of the launch. A descendant that leaves that group, by setsid or
+//! setpgid, is not owned, and nothing ends the group if Engram's own process
+//! dies abruptly.
 
 pub(crate) use attempt::publish_outgoing_remaining;
 pub(crate) use bootstrap::audit_incoming_data_commit_remaining;
@@ -31,13 +36,13 @@ pub use successor::apply_planning_successor;
 #[cfg(all(test, windows))]
 #[path = "tests/windows/diagnostics.rs"]
 mod fixture_diagnostics;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod process;
 #[cfg(windows)]
 pub(crate) use process::confined_command;
-/// Confined process control exists only on Windows. Elsewhere every launch is
-/// refused before spawn, behind the same awaited interface.
-#[cfg(not(windows))]
+/// Confined process control exists on Windows, macOS and Linux. Elsewhere every launch
+/// is refused before spawn, behind the same awaited interface.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod process {
     use super::{Cancellation, RunError, RunLimits, RunOutput};
 
@@ -63,7 +68,7 @@ mod process {
 }
 #[cfg(test)]
 mod phase_trace;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod push;
 mod retained;
 mod target;
@@ -87,7 +92,7 @@ pub(crate) mod test_support {
 
     /// Thread-local guard disabling cumulative and per-command relative
     /// wall-clock expiry on the guarded thread while keeping absolute
-    /// deadlines, limit validation, cancellation, Windows job ownership, and
+    /// deadlines, limit validation, cancellation, process ownership, and
     /// explicit finite-deadline tests unchanged.
     pub(crate) struct DisableWallClockDeadlines(bool);
 
@@ -145,6 +150,7 @@ impl Cancellation {
 pub struct RunLimits {
     /// A new request admits sixty through one hundred twenty seconds. Internal
     /// phases receive only the unspent part of that operation's allowance.
+    /// Unix may spend up to one additional second settling a terminated group.
     pub deadline: Duration,
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,
@@ -214,16 +220,20 @@ impl std::fmt::Debug for RunOutput {
 /// Refusals deliberately contain no URL, helper output or credential material.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RunError {
-    #[error("task exchange process control is supported only on Windows")]
+    #[error("task exchange process control is supported only on Windows, macOS and Linux")]
     UnsupportedPlatform,
     #[error(
         "task exchange requires one direct HTTPS URL without userinfo, query, fragment or unsafe characters; use an ASCII unreserved path, '/' and percent encoding; SSH and other transports are unsupported"
     )]
     UnsupportedTarget,
     #[error(
-        "task exchange requires manager, manager-core or wincred without helper arguments; remove unsupported helper configuration explicitly"
+        "task exchange requires Git Credential Manager (manager or manager-core) or this platform's own helper (wincred on Windows, osxkeychain on macOS, libsecret on Linux) without helper arguments; remove unsupported helper configuration explicitly"
     )]
     UnsupportedHelper,
+    #[error(
+        "task exchange cannot bind the Git Credential Manager store; change credential.credentialStore or GCM_CREDENTIAL_STORE from cache or an unsupported value to a supported non-cache store"
+    )]
+    UnsupportedCredentialStore,
     #[error(
         "task exchange refuses credential.<redacted URL scope>.helper from {origin}; move an admitted helper to unscoped credential.helper or remove the scoped entry"
     )]
@@ -258,12 +268,44 @@ pub enum RunError {
     Spawn,
     #[error("task exchange process or pipe failed; a remote result may be unknown")]
     Process,
+    #[error(
+        "task exchange cleanup was not proved: {detail}; interrupted={interrupted:?}; no success or publication is implied"
+    )]
+    Cleanup {
+        /// Process-local identity used only to correlate the final CLI drain.
+        controller: u64,
+        detail: String,
+        interrupted: Option<Box<Self>>,
+    },
+    #[error("task exchange cleanup capacity is full; no new Git process was launched")]
+    CleanupCapacity,
     #[error("task exchange Git command failed; no success or publication is implied")]
     Git,
     #[error(
         "task exchange selected branch was refused as non-fast-forward; preserve the commit and reconcile the data tips"
     )]
     NonFastForward,
+}
+
+/// Settle cleanup left by dropped exchange futures after their runtime ends.
+/// A failure means a process-group cleanup could not be proved; it must make
+/// an otherwise successful command fail. This never grants execution credit.
+///
+/// # Errors
+/// Returns a bounded, sanitized cleanup refusal for pending or failed cleanup.
+pub fn drain_process_cleanup(reported: Option<&RunError>) -> Result<(), RunError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        process::drain(reported.and_then(|error| match error {
+            RunError::Cleanup { controller, .. } => Some(*controller),
+            _ => None,
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = reported;
+        Ok(())
+    }
 }
 
 /// Execute a previously captured target after rechecking its effective configuration.

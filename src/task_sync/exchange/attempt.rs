@@ -232,7 +232,7 @@ async fn publish_with(
     // Only a completed exact single-ref rejection can request reconciliation.
     // It is recorded before any follow-up call, so a lost fetch or response
     // leaves a known refusal rather than an uncertain publication.
-    if let Err(RunError::NonFastForward) = io.push(&input.intent.commit.oid).await {
+    if push_rejected(io.push(&input.intent.commit.oid).await)? {
         record(
             store,
             input,
@@ -244,9 +244,34 @@ async fn publish_with(
         .await?;
         return refused(store, input, io, prepared, retry.is_some(), start).await;
     }
-    // Confirm every result by the exact remote tip. A timeout or broken pipe
-    // preserves uncertainty; observing never repeats the push.
+    // Confirm the transport result by the exact remote tip. A timeout or
+    // broken pipe preserves uncertainty; observing never repeats the push.
     observe(store, input, io).await
+}
+
+/// An unresolved local custody failure must reach the caller. The durable
+/// start already forces the next publication attempt to observe without pushing.
+pub(super) fn push_rejected(result: std::result::Result<(), RunError>) -> Result<bool> {
+    match result {
+        Err(error @ (RunError::Cleanup { .. } | RunError::CleanupCapacity)) => Err(error.into()),
+        Err(RunError::NonFastForward) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+pub(super) fn publication_tip(result: Result<Option<String>>) -> Result<Option<String>> {
+    match result {
+        Ok(tip) => Ok(tip),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<RunError>(),
+                Some(RunError::Cleanup { .. } | RunError::CleanupCapacity)
+            ) =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 const REFUSED: &str =
@@ -326,7 +351,7 @@ async fn observe(
     input: &InspectedExchange,
     io: &mut impl AttemptIo,
 ) -> Result<PublicationAttempt> {
-    let observed_tip = io.tip().await.ok().flatten();
+    let observed_tip = publication_tip(io.tip().await)?;
     let confirmed = observed_tip.as_deref() == Some(input.intent.commit.oid.as_str());
     let observation = if confirmed {
         PublicationObservation::Confirmed {

@@ -155,6 +155,7 @@ fn save_commit(input: &InspectedExchange) {
 #[derive(Default)]
 struct Io {
     tips: VecDeque<Option<String>>,
+    tip_error: Option<RunError>,
     ancestry: VecDeque<bool>,
     results: VecDeque<std::result::Result<(), RunError>>,
     pushes: usize,
@@ -180,7 +181,10 @@ impl AttemptIo for Io {
         })
     }
     fn tip(&mut self) -> impl Future<Output = Result<Option<String>>> {
-        ready_on_poll(move || Ok(self.tips.pop_front().unwrap_or(None)))
+        ready_on_poll(move || match self.tip_error.take() {
+            Some(error) => Err(error.into()),
+            None => Ok(self.tips.pop_front().unwrap_or(None)),
+        })
     }
     fn fetch(&mut self, tip: &str) -> impl Future<Output = Result<String>> {
         ready_on_poll(move || {
@@ -215,6 +219,54 @@ fn prepare(store: &mut SqliteStore, selected: &InspectedExchange) -> ObjectId {
         )
         .unwrap();
     id
+}
+
+#[tokio::test]
+async fn publication_preserves_cleanup_failure_and_recovers_by_observing_only() {
+    let home = crate::test_support::temp_home().unwrap();
+    let binding = binding(home.path());
+    let mut store = SqliteStore::open(&binding.store.database).unwrap();
+    let id = store.activate_task_sync_binding(&binding).unwrap();
+    let selected = input(&store, &id, &binding);
+    prepare(&mut store, &selected);
+    let request = CompletedExchangeRequest {
+        binding: id,
+        intent: selected.intent.clone(),
+    };
+    let cleanup = RunError::Cleanup {
+        controller: 1,
+        detail: "fixture could not prove group termination".into(),
+        interrupted: None,
+    };
+    let mut io = Io {
+        // The remote advanced despite the cleanup failure.
+        tips: VecDeque::from([None, Some(selected.intent.commit.oid.clone())]),
+        results: VecDeque::from([Err(cleanup.clone())]),
+        ..Io::default()
+    };
+    let error = publish_with(&mut store, &selected, &request, &mut io)
+        .await
+        .unwrap_err();
+    assert_eq!(error.downcast_ref::<RunError>(), Some(&cleanup));
+    assert_eq!(io.tips.len(), 1);
+    let events = store.task_sync_outgoing_events(&request).unwrap();
+    assert!(matches!(
+        events.last().unwrap().1.transition,
+        Transition::PushStarted { .. }
+    ));
+
+    io.tip_error = Some(cleanup.clone());
+    let error = publish_with(&mut store, &selected, &request, &mut io)
+        .await
+        .unwrap_err();
+    assert_eq!(error.downcast_ref::<RunError>(), Some(&cleanup));
+    assert_eq!(store.task_sync_outgoing_events(&request).unwrap(), events);
+
+    let confirmed = publish_with(&mut store, &selected, &request, &mut io)
+        .await
+        .unwrap();
+    assert!(matches!(confirmed, PublicationAttempt::Confirmed { .. }));
+    assert_eq!(io.pushes, 1);
 }
 
 #[tokio::test]

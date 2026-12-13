@@ -5,7 +5,7 @@ mod attempt;
 mod progress;
 mod resolution;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn delta_commit_and_progress_observe_abandoned_git_before_the_writer() {
     use super::super::writer_probe::{Probe, abandoned};

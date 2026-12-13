@@ -467,5 +467,5 @@ pub(crate) async fn record_exchange_progress_remaining(
     Ok(store.record_task_sync_exchange_progress(input, progress, now)?)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests;

@@ -1392,9 +1392,23 @@ explicit push disables tag following, mirroring, pruning and signing; fetch
 does not prune refs or tags, recurse into submodules, or write `FETCH_HEAD`.
 
 Engram launches Git directly and interpolates no caller text into a shell.
-Git can use its own shell to invoke its normal credential helper. Only the
-configured helper names `manager`, `manager-core`, and `wincred` are admitted,
-without helper arguments or `!` scripts. All ordered unscoped helper entries
+Git can use its own shell to invoke its normal credential helper. Only Git
+Credential Manager (`manager`, `manager-core`) and the platform's own keychain
+helper are admitted: `wincred` on Windows, `osxkeychain` on macOS and
+`libsecret` on Linux. Helper arguments, `!` scripts and another platform's
+keychain refuse. `cache` refuses on every platform because its daemon starts a
+session of its own, outside the runner's ownership, and `store` refuses because
+it keeps plaintext secrets. On macOS and Linux, Engram pins Git Credential
+Manager's selected store in `GCM_CREDENTIAL_STORE` from the existing environment
+or matching Git configuration. It refuses a cache or unsupported store before
+network launch. With no configured store, the pinned choice is the default
+Keychain on macOS and the no-op store on Linux. A keychain's graphical unlock
+prompt is still bounded by the deadline, and an explicitly configured GCM
+plaintext store still stores plaintext secrets. The `gpg` store is supported
+for encrypted credentials and may start a detached `gpg-agent`. That daemon
+remains part of the user's credential facility, outside Engram's process group.
+On Windows, Git Credential
+Manager uses its existing store configuration. All ordered unscoped helper entries
 are observed, including reset entries, and participate in drift detection.
 URL-scoped helper configuration refuses explicitly rather than approximating
 Git's matching rules; the refusal redacts its URL scope, names its bounded
@@ -1415,6 +1429,9 @@ uses the C locale. Other failures, multiple ref records, truncated output,
 cancellation and deadlines retain their existing categories and uncertainty.
 The named refusal describes that command only; it does not settle an earlier
 unknown attempt or authorize a retry or another push.
+Managed publication returns a cleanup failure from the push or the remote-tip
+check to the caller. The durable push-start record limits recovery to observing
+the remote tip before any new publication decision.
 
 On Windows, `process-wrap` starts the child suspended, assigns it to an owned
 kill-on-close Job Object, and then resumes it. Git's helpers and descendants
@@ -1430,9 +1447,58 @@ Confinement is not atomic at process creation: abrupt parent death between
 suspended spawn and job assignment can leave an inert suspended process.
 No child code has run in that interval. There is no claim of resource cleanup
 for that gap. A controller/spawn failure refuses instead of launching an
-unconfined fallback. Other platforms refuse before transport execution.
-Owned local subprocess tests establish controller cleanup, pipe bounds and
-configuration admission. They do not establish real-network authentication,
+unconfined fallback.
+
+On macOS and Linux, Git leads a new session and process group, with no
+controlling terminal and an unblocked signal mask. A cleanup controller thread
+is created before Git starts. It takes custody of the standard OS child
+before either pipe is registered with Tokio. If pipe setup fails, the same
+controller ends the group and reaps the root before returning a process error,
+or returns `Cleanup` if that result cannot be proved. It keeps the leader
+unreaped to reserve the group
+id, observes that ownership before each group signal, and repeats `SIGKILL`
+with complete member observations. Linux reads `/proc` and confirms that each
+terminal process has no sibling threads using the kernel's thread count.
+macOS reads the exact `KERN_PROC_PGRP` snapshot bytes and checks
+the known leader against the supported record layout. A small macOS-only
+workspace crate isolates the single numeric `sysctl` FFI call site, with bounded
+allocation, returned-length and errno checks. The main crate retains its ban on
+unsafe code; record decoding and cleanup control use safe Rust. A second complete
+observation must contain only identities already observed terminal before the
+controller reaps the leader. Root exit, cancellation, output overflow, pipe
+failure and future drop all request this same cleanup. The controller survives
+destruction of the calling Tokio runtime.
+
+This is a bounded verification mechanism, not a universal proof about a fork
+whose publication the kernel has not exposed, notably on macOS. An incomplete
+enumeration, uncertain ownership, signal failure or unproved cleanup at the
+deadline returns a typed `Cleanup` failure with bounded remaining or unproven
+PIDs. The Git operation receives its full supplied time budget. A root exit and
+pipe EOF observed within that budget keep their result while the controller
+proves termination. Cleanup can continue for up to one additional second,
+including when a launch receives a short remainder of the caller's budget.
+Failed cleanup retains the leader reservation in a registry capped at 64
+pending or failed controllers. Successful controllers retire immediately.
+At CLI exit, after its runtime is gone, pending cleanup is drained against the
+original deadlines, and any failure makes an otherwise successful exit fail.
+Library hosts must call `drain_process_cleanup` at their corresponding exit
+boundary. Passing an already reported cleanup error prevents a duplicate
+report for that controller. Enumeration costs repeated current-process snapshots, bounded by the
+deadline and a maximum of 1,048,576 process entries; it reads no
+retained execution history.
+
+The controller must be the exclusive reaper: foreign `waitpid`, ignored
+`SIGCHLD` or automatic child reaping invalidates its ownership assumption.
+Observation failure stops further signals. No numeric PID kill-on-drop fallback
+is used. An external reaper racing between observation and signal is outside
+this process ownership contract. A descendant that
+leaves the group, by starting a session of its own or by moving to another
+group, stays outside the runner's ownership. The runner settles its result
+by the operation deadline plus the cleanup allowance. On Unix, the process
+group can outlive an abrupt Engram exit. Unsupported platforms refuse
+before transport execution.
+Owned local subprocess and loopback HTTPS tests establish controller cleanup,
+pipe bounds, configuration admission and real Git exchange. They do not establish real-network authentication,
 cross-machine exchange, SSH support, or recovery of an unknown remote push.
 The caller must reconcile an uncertain remote outcome explicitly.
 

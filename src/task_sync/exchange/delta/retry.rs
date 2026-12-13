@@ -2,7 +2,9 @@
 //! call that committed the start returned no success.
 
 use super::super::{
-    ExchangeTarget, PublicationAttempt, RunError, TargetSelection, attempt::GitIo, remaining,
+    ExchangeTarget, PublicationAttempt, TargetSelection,
+    attempt::{GitIo, publication_tip, push_rejected},
+    remaining,
 };
 use super::{
     Cancellation, InspectedDelta, InspectedDeltaResolution, RunLimits,
@@ -294,7 +296,7 @@ async fn dispatch(
 ) -> Result<PublicationAttempt> {
     // Record the exact refusal before any follow-up call, so a lost fetch or
     // response still ends in the explicit stop rather than uncertainty.
-    if let Err(RunError::NonFastForward) = io.push(&commit.commit.oid).await {
+    if push_rejected(io.push(&commit.commit.oid).await)? {
         record(
             store,
             input,
@@ -342,7 +344,7 @@ async fn observe(
     #[cfg(test)]
     let _phase = super::super::phase_trace::phase("observe-retry");
     let (_, commit) = resolved(input)?;
-    let observed_tip = io.tip().await.ok().flatten();
+    let observed_tip = publication_tip(io.tip().await)?;
     let confirmed = observed_tip.as_deref() == Some(commit.commit.oid.as_str());
     let observation = if confirmed {
         PublicationObservation::Confirmed {

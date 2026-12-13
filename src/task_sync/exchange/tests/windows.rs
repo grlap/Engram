@@ -1,6 +1,11 @@
 use super::*;
 use std::{
-    fs, io::Write, os::windows::fs::OpenOptionsExt, path::Path, process::Stdio, time::Instant,
+    fs,
+    io::Write,
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
 };
 
 mod admission;
@@ -29,12 +34,12 @@ async fn run_fixture(
     .await
 }
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(PathBuf);
 impl Fixture {
     fn phase(&self, phase: &str) {
         fs::write(self.0.join("phase"), phase).unwrap();
     }
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::current_dir()
             .unwrap()
             .join("target/tmp")
@@ -106,7 +111,7 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    fn isolated_config_command_for(&self, test: &str) -> Command {
+    pub(super) fn isolated_config_command_for(&self, test: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", test, "--ignored", "--nocapture"])
@@ -132,20 +137,7 @@ impl Fixture {
         command
     }
     fn configuration_files(&self) -> crate::test_support::PathSnapshot {
-        crate::test_support::snapshot_paths(
-            [
-                ".git/config",
-                ".git/config.lock",
-                ".git/index",
-                "global.config",
-                "global.config.lock",
-                ".git-credentials",
-                "xdg/git/credentials",
-                "xdg/git/config",
-                "xdg/git/config.lock",
-            ]
-            .map(|name| self.0.join(name)),
-        )
+        super::policy_cases::configuration_files(&self.0)
     }
 }
 
@@ -407,48 +399,4 @@ async fn task_exchange_windows_cancelled_or_invalid_requests_create_no_process()
 #[tokio::test]
 async fn task_exchange_windows_config_capture_and_drift_never_run_unsupported_helpers() {
     configuration::run_groups().await;
-}
-
-#[tokio::test]
-async fn task_exchange_service_refuses_read_only_and_opt_out_before_any_git_process() {
-    let fixture = Fixture::new();
-    let database = fixture.0.join("not-created/db.sqlite");
-    let project = crate::ProjectId("exchange/service".into());
-    let service = || {
-        crate::LocalWorkService::new(
-            database.clone(),
-            project.clone(),
-            "fixture".into(),
-            crate::SessionId("fixture".into()),
-            None,
-        )
-    };
-    let selection = TargetSelection {
-        repository: fixture.0.join("missing-repository"),
-        remote: "origin".into(),
-        reference: "refs/heads/main".into(),
-    };
-    let cancel = Cancellation::default();
-    let error = service()
-        .into_read_only()
-        .run_task_sync_exchange(
-            &selection,
-            &ExchangeOperation::Observe,
-            RunLimits::default(),
-            &cancel,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("read-only"));
-    let error = service()
-        .run_task_sync_exchange(
-            &selection,
-            &ExchangeOperation::Observe,
-            RunLimits::default(),
-            &cancel,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("not enabled"));
-    assert!(!fixture.0.join("not-created").exists());
 }

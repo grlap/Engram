@@ -180,6 +180,9 @@ pub(super) fn network(
     operation: &ExchangeOperation,
 ) -> Result<Command, RunError> {
     let mut command = local(&target.selection.repository, &[]);
+    if let Some(store) = &target.credential_store {
+        command.env("GCM_CREDENTIAL_STORE", store);
+    }
     command
         .args([
             "-c",

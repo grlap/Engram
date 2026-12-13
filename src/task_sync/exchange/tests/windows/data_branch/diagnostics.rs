@@ -8,7 +8,9 @@ pub(super) struct Phase {
 }
 
 pub(super) fn phase(name: &'static str) -> Phase {
-    let unix_us = super::diagnostics::unix_micros();
+    let unix_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros());
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,

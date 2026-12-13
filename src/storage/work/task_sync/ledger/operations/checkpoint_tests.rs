@@ -1,19 +1,19 @@
 use super::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod audit_deadlines;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod data_bootstrap;
 mod delta;
 mod evidence;
 mod export;
 mod managed;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod orphan;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod retained_construction;
 mod store_binding;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod writer_probe;
 use crate::{
     FeedId, FeedPosition,
@@ -1507,9 +1507,9 @@ fn pending_audit_refuses_changed_independent_witness_or_canonical_event() {
     }
 }
 
-// The real retention owner uses the existing Windows process controller.
+// The real retention owner uses the confined process controller.
 // Portable cold Git reads have separate snapshot-reader coverage.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn incoming_commit_audit_reads_complete_real_git_selection_and_requires_its_canonical_owner()
 {

@@ -326,7 +326,7 @@ mod test_support;
 
 #[cfg(test)]
 pub(crate) use work::bound_assessment_fixture;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) use work::exchange_fixture;
 #[cfg(test)]
 pub(crate) use work::test_support::source_mutation_from_basis;

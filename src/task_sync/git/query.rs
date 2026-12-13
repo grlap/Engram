@@ -16,7 +16,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// most 512 bytes each, plus 1 MiB for everything else.
 pub(crate) const MAX_LISTING_BYTES: u64 = 2 * 100_000 * 512 + 1024 * 1024;
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) mod test_clock;
 
 #[cfg(test)]
@@ -490,9 +490,9 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     let real_start = Instant::now();
     #[cfg(test)]
     let sim_start = simulated_now();
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
     let (start, pending_poll) = test_clock::begin(command_name, real_start);
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(all(test, any(windows, target_os = "macos", target_os = "linux"))))]
     let start = real_start;
     let remaining_real = || {
         #[cfg(test)]
@@ -635,15 +635,15 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     // the controlled deadline check fires before draining stdout. Otherwise wait
     // on stdout EOF first (instant wakeup when Git closes stdout and exits) so
     // short queries never stall on a 10-15ms try_wait sleep.
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
     let wait_first = pending_poll;
-    #[cfg(not(all(test, windows)))]
+    #[cfg(not(all(test, any(windows, target_os = "macos", target_os = "linux"))))]
     let wait_first = false;
     let (status, (output, empty)) = if wait_first {
         let status = match wait_for_exit(
             &mut child,
             &remaining_now,
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
             pending_poll,
         ) {
             Ok(status) => status,
@@ -679,7 +679,7 @@ fn run_command_read_stdout_at<T: Send + 'static>(
         let status = match wait_for_exit(
             &mut child,
             &remaining_now,
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
             pending_poll,
         ) {
             Ok(status) => status,
@@ -1196,12 +1196,13 @@ fn terminate_and_reap(mut child: Child, reaper: Option<&ReaperHandle>) {
 fn wait_for_exit(
     child: &mut Child,
     remaining_now: &impl Fn() -> Duration,
-    #[cfg(all(test, windows))] mut pending_poll: bool,
+    #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+    mut pending_poll: bool,
 ) -> Result<ExitStatus> {
     let mut polls = 0u32;
     wait_until_exit(
         || {
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
             if std::mem::take(&mut pending_poll) {
                 return Ok(None);
             }

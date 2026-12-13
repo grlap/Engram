@@ -1,13 +1,18 @@
 use super::*;
 
 pub(super) struct Prepared {
+    #[cfg(windows)]
     pub(super) store: SqliteStore,
     pub(super) data: task_sync::data_worktree::DataWorktree,
     pub(super) target: ExchangeTarget,
+    #[cfg(windows)]
     pub(super) id: ObjectId,
+    #[cfg(windows)]
     pub(super) binding: Binding,
+    #[cfg(windows)]
     pub(super) intent: DeltaIntent,
     pub(super) selection: DeltaCommitSelection,
+    #[cfg(windows)]
     pub(super) tree: task_sync::TaskTree,
 }
 
@@ -206,13 +211,18 @@ pub(super) async fn prepare(repos: &Repositories) -> Prepared {
     .await
     .unwrap();
     Prepared {
+        #[cfg(windows)]
         store,
         data,
         target,
+        #[cfg(windows)]
         id,
+        #[cfg(windows)]
         binding,
+        #[cfg(windows)]
         intent,
         selection,
+        #[cfg(windows)]
         tree,
     }
 }

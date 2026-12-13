@@ -95,7 +95,7 @@ pub(crate) async fn apply_evidence_exchange_remaining(
         return Ok(original);
     }
     ensure!(
-        cfg!(windows),
+        cfg!(any(windows, target_os = "macos", target_os = "linux")),
         "evidence exchange requires supported confined Git execution"
     );
     binding.validate()?;

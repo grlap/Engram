@@ -4,7 +4,7 @@ use super::*;
 use crate::task_sync::ledger::CompletedExchange;
 use crate::task_sync::origin::private;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod windows;
 
 fn objects(store: &SqliteStore) -> Vec<(String, Vec<u8>)> {

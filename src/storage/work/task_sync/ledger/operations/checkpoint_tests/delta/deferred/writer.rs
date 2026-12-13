@@ -4,7 +4,7 @@ use crate::task_sync::exchange::apply_planning_successor;
 
 mod historical;
 mod recovery;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod retired;
 
 fn ended_fixture() -> (Fixture, CompletedExchange, crate::WorkRun) {
@@ -479,7 +479,7 @@ fn incoming_retention_refuses_an_active_hold_scope_before_retaining_and_the_hold
 /// still holds custody from the earlier hold's successor, and its explicit
 /// audited abandonment releases it without touching the hold or its task. The
 /// successor then resolves the hold and a later request is fetched and retained.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn a_carrier_fetched_for_a_held_scope_refusal_is_abandoned_by_audit_and_the_hold_resolves() {
     use crate::storage::work::task_sync::reconciliation::holds::held_by_on;

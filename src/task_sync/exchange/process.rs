@@ -1,26 +1,37 @@
-//! A job owns descendants even when Git exits before its credential helper.
+//! One launch owns its process tree and bounds its output. Cleanup is requested
+//! on every exit path of the launch: root exit,
+//! cancellation, deadline, output or pipe failure, and a dropped future.
+//!
+//! Windows places Git in a kill-on-close job. Unix starts Git as the leader of
+//! a new session and verifies cleanup of that group, returning a typed failure
+//! when termination cannot be proved. A descendant that starts its own session
+//! or moves to another group leaves Engram's ownership. The runner settles
+//! by the operation deadline plus its cleanup allowance. The Unix group can
+//! outlive an abrupt Engram exit.
 
 use super::{Cancellation, RunError, RunLimits, RunOutput};
-use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use std::{
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-pub(crate) fn confined_command(mut command: Command) -> CommandWrap {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let native = tokio::process::Command::from(command);
-    let mut wrapped = CommandWrap::from(native);
-    wrapped
-        .wrap(CreationFlags(CREATE_NO_WINDOW))
-        .wrap(KillOnDrop)
-        .wrap(JobObject);
-    wrapped
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+use job as platform;
+#[cfg(windows)]
+pub(crate) use job::confined_command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod session;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use session as platform;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(super) use session::{SETUP_FAILURE, fail_for, no_live_members};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn drain(reported: Option<u64>) -> Result<(), RunError> {
+    session::drain(reported)
 }
 
 pub(super) async fn execute(
@@ -56,9 +67,9 @@ pub(super) async fn execute_sanitized(
         &mut capture,
         #[cfg(test)]
         deadline,
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         true,
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         None,
     )
     .await?;
@@ -87,9 +98,9 @@ pub(super) async fn execute_push(
         &mut capture,
         #[cfg(test)]
         TestDeadline::Request,
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         true,
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         None,
     )
     .await
@@ -149,7 +160,9 @@ pub(super) async fn execute_diagnostic(
                 false,
                 &mut capture,
                 TestDeadline::Fixture(deadline_hook),
+                #[cfg(windows)]
                 true,
+                #[cfg(windows)]
                 None,
             )
             .await
@@ -162,7 +175,7 @@ pub(super) async fn execute_diagnostic(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) async fn execute_without_root_exit_reap(
     command: Command,
     limits: RunLimits,
@@ -194,42 +207,72 @@ async fn execute_into(
     allow_missing_config: bool,
     capture: &mut Capture,
     #[cfg(test)] deadline: TestDeadline<'_>,
-    #[cfg(test)] reap_on_root_exit: bool,
-    #[cfg(test)] after_root_exit: Option<&(dyn Fn() -> bool + Sync)>,
+    #[cfg(all(test, windows))] reap_on_root_exit: bool,
+    #[cfg(all(test, windows))] after_root_exit: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), RunError> {
     let started = Instant::now();
+    #[cfg(not(test))]
+    let request_start = Some(started);
     #[cfg(test)]
+    let request_start = (matches!(deadline, TestDeadline::Request)
+        && !super::test_support::wall_clock_deadlines_disabled())
+    .then_some(started);
+    // Settlement waits on Tokio's timer. Confirm the driver before giving
+    // the runtime any Unix child to settle. An unpolled Sleep registers no timer.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    drop(
+        std::panic::catch_unwind(|| tokio::time::sleep(Duration::ZERO))
+            .map_err(|_| RunError::Process)?,
+    );
+    #[cfg(all(test, windows))]
     let mut probe_gate = super::tests::windows::readiness::ProbeGate::for_command(&command);
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     let mut stage_trace = super::tests::windows::readiness::Trace::for_command(&command);
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     let label = super::fixture_diagnostics::label(&command);
     #[cfg(test)]
     let subcommand = git_subcommand(&command);
-    let mut wrapped = confined_command(command);
     // Native spawn itself is synchronous. Check the same deadline immediately
     // after it returns; no native-kernel preemption is claimed.
     #[cfg(test)]
     super::test_support::LAUNCHES.with(|count| count.set(count.get() + 1));
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     let trace = super::fixture_diagnostics::product(label);
+    #[cfg(all(test, windows))]
+    if let Some(trace) = &mut stage_trace {
+        trace.stage("before-native-spawn");
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let spawned = platform::Tree::spawn(command, request_start, limits.deadline);
+    #[cfg(windows)]
+    let spawned = platform::Tree::spawn(command).map_err(|_| RunError::Spawn);
+    #[cfg(all(test, windows))]
+    if let Some(trace) = &mut stage_trace {
+        trace.stage(if spawned.is_ok() {
+            "after-native-spawn"
+        } else {
+            "native-spawn-failed"
+        });
+    }
+    let mut tree = match spawned {
+        Ok(tree) => tree,
+        Err(error) => {
+            #[cfg(all(test, windows))]
+            if let Some(gate) = &mut probe_gate {
+                gate.publish();
+            }
+            #[cfg(all(test, windows))]
+            trace.finish(Some(&error));
+            return Err(error);
+        }
+    };
     let result = async {
-        #[cfg(test)]
-        if let Some(trace) = &mut stage_trace {
-            trace.stage("before-native-spawn");
-        }
-        let spawned = wrapped.spawn();
-        #[cfg(test)]
-        if let Some(trace) = &mut stage_trace {
-            trace.stage(if spawned.is_ok() {
-                "after-native-spawn"
-            } else {
-                "native-spawn-failed"
-            });
-        }
-        let mut child = spawned.map_err(|_| RunError::Spawn)?;
-        let stdout = child.stdout().take().ok_or(RunError::Process)?;
-        let stderr = child.stderr().take().ok_or(RunError::Process)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (stdout, stderr) = tree.pipes()?;
+        #[cfg(windows)]
+        let stdout = tree.stdout().ok_or(RunError::Process)?;
+        #[cfg(windows)]
+        let stderr = tree.stderr().ok_or(RunError::Process)?;
         #[cfg(test)]
         let observed_out = std::sync::Mutex::new(Vec::new());
         #[cfg(test)]
@@ -253,64 +296,91 @@ async fn execute_into(
         tokio::pin!(stdout, stderr);
         let mut out_done = false;
         let mut err_done = false;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut pipes_closed_in_budget = false;
+        #[cfg(windows)]
         let mut status: Option<std::process::ExitStatus> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(RunError::Cancelled);
             }
-            let expired = started.elapsed() >= limits.deadline;
+            let expired = request_start.is_some_and(|start| start.elapsed() >= limits.deadline);
             #[cfg(test)]
             let expired = match deadline {
-                TestDeadline::Request if super::test_support::wall_clock_deadlines_disabled() => {
-                    false
-                }
                 TestDeadline::Request => expired,
                 TestDeadline::Fixture(hook) => hook.is_some_and(|hook| {
                     hook(&observed_out.lock().unwrap(), &observed_err.lock().unwrap())
                 }),
             };
-            if expired {
+            #[cfg(test)]
+            if request_start.is_none() && expired {
                 return Err(RunError::Deadline);
             }
-            if status.is_none() {
-                status = child.try_wait().map_err(|_| RunError::Process)?;
-                if status.is_some() {
-                    // Do not await the wrapper's potentially blocking completion-
-                    // port wait. Terminate the job, keep it owned while draining,
-                    // and close it on every return/drop (including cancellation).
-                    #[cfg(not(test))]
-                    let reap_on_root_exit = true;
-                    if reap_on_root_exit {
-                        child.start_kill().map_err(|_| RunError::Process)?;
-                    }
-                    #[cfg(test)]
-                    if let Some(gate) = &mut probe_gate {
-                        gate.publish();
-                    }
-                    #[cfg(test)]
-                    if after_root_exit.is_some_and(|check| check()) {
-                        return Err(RunError::Deadline);
-                    }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                if let Some(exit) = tree.root_exited()?.filter(|_| pipes_closed_in_budget) {
+                    capture.exit_code = exit.code;
+                    return command_result(exit.code, allow_missing_config);
+                }
+                // When EOF was observed in time, let the controller report
+                // whether it observed root exit before its operation cutoff.
+                // Group proof is awaited separately by finish().
+                if expired && (!pipes_closed_in_budget || tree.settlement_expired()) {
+                    return Err(RunError::Deadline);
                 }
             }
-            if let Some(status) = status.as_ref().filter(|_| out_done && err_done) {
-                capture.exit_code = status.code();
-                if !(status.success() || allow_missing_config && status.code() == Some(1)) {
-                    return Err(RunError::Git);
+            #[cfg(windows)]
+            {
+                if expired {
+                    return Err(RunError::Deadline);
                 }
-                return Ok(());
+                if status.is_none() {
+                    status = tree.try_wait().map_err(|_| RunError::Process)?;
+                    if status.is_some() {
+                        // Do not await the wrapper's potentially blocking completion-
+                        // port wait. Terminate the job, keep it owned while draining,
+                        // and close it on every return/drop (including cancellation).
+                        #[cfg(not(test))]
+                        let reap_on_root_exit = true;
+                        if reap_on_root_exit {
+                            tree.start_kill().map_err(|_| RunError::Process)?;
+                        }
+                        #[cfg(test)]
+                        if let Some(gate) = &mut probe_gate {
+                            gate.publish();
+                        }
+                        #[cfg(test)]
+                        if after_root_exit.is_some_and(|check| check()) {
+                            return Err(RunError::Deadline);
+                        }
+                    }
+                }
+                if let Some(status) = status.as_ref().filter(|_| out_done && err_done) {
+                    capture.exit_code = status.code();
+                    return command_result(capture.exit_code, allow_missing_config);
+                }
             }
             tokio::select! {
                 result = &mut stdout, if !out_done => { result?; out_done = true; }
                 result = &mut stderr, if !err_done => { result?; err_done = true; }
                 () = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if out_done && err_done && !pipes_closed_in_budget {
+                pipes_closed_in_budget =
+                    request_start.is_none_or(|start| start.elapsed() < limits.deadline);
+            }
         }
     }
     .await;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let result = tree.finish(result).await;
+    // The readers borrowed the captured output until the block above ended.
+    #[cfg(windows)]
+    drop(tree);
     // The readers and confined job dropped before this point, so releasing the
     // fixture probe gate here strictly signals any escaped descendants.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     if let Some(gate) = &mut probe_gate {
         gate.publish();
     }
@@ -318,9 +388,17 @@ async fn execute_into(
     if let (Err(RunError::Git), Some(subcommand)) = (&result, &subcommand) {
         report_git_failure(subcommand, capture.exit_code, &capture.stderr);
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     trace.finish(result.as_ref().err());
     result
+}
+
+fn command_result(code: Option<i32>, allow_missing_config: bool) -> Result<(), RunError> {
+    if code == Some(0) || allow_missing_config && code == Some(1) {
+        Ok(())
+    } else {
+        Err(RunError::Git)
+    }
 }
 
 /// The Git subcommand only: never its other arguments, which may name a URL.

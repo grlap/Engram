@@ -1075,14 +1075,34 @@ fn main() -> ExitCode {
         .stack_size(CLI_STACK_BYTES)
         .spawn(run_cli)
     {
-        Ok(handle) => match handle.join() {
-            Ok(Ok(code)) => code,
-            Ok(Err(error)) => {
-                emit_anyhow_error(&error);
-                bin_support::control::failure_exit_code(&error)
+        Ok(handle) => {
+            let outcome = handle.join();
+            // The CLI thread's Tokio runtime has ended. An independent cleanup
+            // controller may still own Git after a future was dropped.
+            let reported = outcome
+                .as_ref()
+                .ok()
+                .and_then(|result| result.as_ref().err())
+                .and_then(|error| error.downcast_ref::<engram::task_sync::exchange::RunError>());
+            let cleanup = engram::task_sync::exchange::drain_process_cleanup(reported);
+            if let Err(error) = &cleanup {
+                emit_anyhow_error(&anyhow::anyhow!(error.clone()));
             }
-            Err(payload) => std::panic::resume_unwind(payload),
-        },
+            match outcome {
+                Ok(Ok(code)) => {
+                    if cleanup.is_ok() {
+                        code
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Ok(Err(error)) => {
+                    emit_anyhow_error(&error);
+                    bin_support::control::failure_exit_code(&error)
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
         Err(error) => {
             emit_anyhow_error(&anyhow::Error::from(error));
             ExitCode::FAILURE

@@ -48,6 +48,19 @@ async fn commit(repository: &std::path::Path) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn inspected_exchange_matches_exact_git_blobs_and_refuses_branch_target_and_tree_drift() {
+    super::super::tests::run_isolated_git_fixture(
+        "task_sync::exchange::admission::tests::inspection_fixture",
+        INSPECTION_COMPLETE,
+    )
+    .await;
+}
+
+const INSPECTION_COMPLETE: &str = "exchange inspection fixture complete";
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "isolated subprocess entry; exercised by the exchange inspection test"]
+async fn inspection_fixture() {
+    let _event_driven = super::super::test_support::DisableWallClockDeadlines::enter();
     let home = crate::test_support::temp_home().unwrap();
     let code = home.path().join("repository");
     std::fs::create_dir(&code).unwrap();
@@ -342,6 +355,7 @@ async fn inspected_exchange_matches_exact_git_blobs_and_refuses_branch_target_an
         .to_string()
         .contains("task blob differs")
     );
+    println!("{INSPECTION_COMPLETE}");
 }
 
 /// Git state that changes after inspection is observed again before every

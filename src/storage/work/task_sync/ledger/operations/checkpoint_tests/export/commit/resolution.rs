@@ -36,7 +36,7 @@ fn delta_resolution_without_recorded_rejection_preserves_unknown_dispatch() {
     assert!(f.store.verify_all().unwrap().is_healthy());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn delta_resolution_and_retry_keep_abandoned_git_outside_the_writer() {
     use super::super::super::writer_probe::{Probe, abandoned};

@@ -40,7 +40,7 @@ pub(crate) use query::run_observed as query_observed;
 #[cfg(any(test, debug_assertions))]
 pub(crate) use query::stream_command_unbounded as stream_query_command_unbounded;
 pub(crate) use query::stream_command_until as stream_query_command_until;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) use query::test_clock::PendingQuery;
 #[cfg(test)]
 pub(crate) use query::wait_until_exit;

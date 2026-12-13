@@ -17,6 +17,7 @@ pub struct ExchangeTarget {
     pub(super) url: String,
     pub(super) helpers: Vec<String>,
     pub(super) helper_config: Vec<u8>,
+    pub(super) credential_store: Option<String>,
 }
 
 impl fmt::Debug for ExchangeTarget {
@@ -35,15 +36,19 @@ impl ExchangeTarget {
     /// # Errors
     /// Refuses a canonical serialization failure.
     pub fn fingerprint(&self) -> Result<crate::ObjectId, crate::storage::StoreError> {
-        Ok(crate::CanonicalObject::freeze(&(
+        let target = (
             &self.selection.remote,
             &self.selection.reference,
             &self.url,
             &self.helpers,
             &self.helper_config,
-        ))?
-        .key()
-        .clone())
+        );
+        let frozen = if let Some(store) = &self.credential_store {
+            crate::CanonicalObject::freeze(&(target, store))?
+        } else {
+            crate::CanonicalObject::freeze(&target)?
+        };
+        Ok(frozen.key().clone())
     }
 
     /// Capture one configured HTTPS destination used for both fetch and push.
@@ -148,13 +153,75 @@ impl ExchangeTarget {
         let output =
             super::execute_config(config, super::remaining(limits, started)?, cancel).await?;
         let helpers = configured_helpers(&output)?;
+        let mut credential_store = None;
+        if cfg!(any(target_os = "macos", target_os = "linux"))
+            && helpers
+                .iter()
+                .any(|helper| matches!(helper.as_str(), "manager" | "manager-core"))
+        {
+            credential_store =
+                Some(capture_credential_store(selection, &url, limits, started, cancel).await?);
+        }
         Ok(Self {
             selection: selection.clone(),
             url,
             helpers,
             helper_config: output,
+            credential_store,
         })
     }
+}
+
+async fn capture_credential_store(
+    selection: &TargetSelection,
+    url: &str,
+    limits: RunLimits,
+    started: Instant,
+    cancel: &Cancellation,
+) -> Result<String, RunError> {
+    let setting = if let Some(value) = std::env::var_os("GCM_CREDENTIAL_STORE") {
+        value
+            .into_string()
+            .map_err(|_| RunError::UnsupportedCredentialStore)?
+    } else {
+        let config = command::local(
+            &selection.repository,
+            &[
+                "config",
+                "--null",
+                "--get-urlmatch",
+                "credential.credentialStore",
+                url,
+            ],
+        );
+        let bytes =
+            super::execute_config(config, super::remaining(limits, started)?, cancel).await?;
+        if bytes.is_empty() {
+            // GCM defaults to Keychain on macOS and has no credential store
+            // configured by default on Linux.
+            if cfg!(target_os = "macos") {
+                "keychain"
+            } else {
+                "none"
+            }
+            .into()
+        } else {
+            let value = bytes
+                .strip_suffix(&[0])
+                .ok_or(RunError::UnsupportedCredentialStore)?;
+            std::str::from_utf8(value)
+                .map_err(|_| RunError::UnsupportedCredentialStore)?
+                .to_owned()
+        }
+    };
+    let setting = setting.to_ascii_lowercase();
+    let supported = matches!(setting.as_str(), "gpg" | "plaintext" | "none")
+        || cfg!(target_os = "macos") && setting == "keychain"
+        || cfg!(target_os = "linux") && setting == "secretservice";
+    if !supported {
+        return Err(RunError::UnsupportedCredentialStore);
+    }
+    Ok(setting)
 }
 
 async fn query(
@@ -303,12 +370,31 @@ fn helper_names(bytes: &[u8]) -> Result<Vec<String>, RunError> {
             continue;
         }
         let helper = std::str::from_utf8(value).map_err(|_| RunError::UnsupportedHelper)?;
-        if !matches!(helper, "manager" | "manager-core" | "wincred") || result.len() >= 8 {
+        if !admitted_helper(helper) || result.len() >= 8 {
             return Err(RunError::UnsupportedHelper);
         }
         result.push(helper.to_owned());
     }
     Ok(result)
+}
+
+/// The platform's own keychain helper, beside Git Credential Manager.
+pub(super) const NATIVE_HELPER: Option<&str> = if cfg!(windows) {
+    Some("wincred")
+} else if cfg!(target_os = "macos") {
+    Some("osxkeychain")
+} else if cfg!(target_os = "linux") {
+    Some("libsecret")
+} else {
+    None
+};
+
+/// Only non-interactive credential facilities, by exact name. The `cache`
+/// helper starts a daemon in its own session, outside the runner's ownership,
+/// and `store` keeps plaintext secrets; neither is admitted on any platform.
+/// Git Credential Manager's store is separately captured and pinned on Unix.
+fn admitted_helper(helper: &str) -> bool {
+    matches!(helper, "manager" | "manager-core") || Some(helper) == NATIVE_HELPER
 }
 
 #[cfg(test)]
@@ -357,17 +443,36 @@ mod tests {
             b"custom\0",
             b"manager\n",
             b"manager\0!script\0",
+            b"cache\0",
+            b"store\0",
+            b"cache --timeout=1\0",
         ] {
             assert_eq!(helper_names(helper), Err(RunError::UnsupportedHelper));
         }
+        // Another platform's keychain helper is not admitted here.
+        for foreign in ["wincred", "osxkeychain", "libsecret"]
+            .into_iter()
+            .filter(|helper| Some(*helper) != NATIVE_HELPER)
+        {
+            assert_eq!(
+                helper_names(format!("{foreign}\0").as_bytes()),
+                Err(RunError::UnsupportedHelper),
+                "{foreign}"
+            );
+        }
         assert_eq!(helper_names(b"manager\0\0").unwrap(), Vec::<String>::new());
-        assert_eq!(helper_names(b"manager\0\0wincred\0").unwrap(), ["wincred"]);
-        assert_eq!(
-            helper_names(b"manager\0manager-core\0wincred\0")
-                .unwrap()
-                .len(),
-            3
-        );
+        if let Some(native) = NATIVE_HELPER {
+            assert_eq!(
+                helper_names(format!("manager\0\0{native}\0").as_bytes()).unwrap(),
+                [native]
+            );
+            assert_eq!(
+                helper_names(format!("manager\0manager-core\0{native}\0").as_bytes())
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
     }
 
     #[test]

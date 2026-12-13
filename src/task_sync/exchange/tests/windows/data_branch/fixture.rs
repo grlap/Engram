@@ -108,8 +108,9 @@ fn openssl(root: &Path, args: &[&str]) -> Output {
 impl Repositories {
     pub fn new(root: &Path) -> Self {
         let _phase = super::timing::phase("repository-setup");
-        // The enclosing process owns HOME/configuration and the Windows job.
-        let backend = PathBuf::from(line(root, &["--exec-path"])).join("git-http-backend.exe");
+        // The enclosing process owns HOME/configuration and process custody.
+        let backend = PathBuf::from(line(root, &["--exec-path"]))
+            .join(format!("git-http-backend{}", std::env::consts::EXE_SUFFIX));
         assert!(
             backend.is_file(),
             "required existing TLS fixture prerequisite {backend:?}; no installation or skip"
@@ -175,6 +176,7 @@ impl Repositories {
                 &["config", "--local", "remote.origin.url", &fixture.url],
             );
             git(code, &["config", "--local", "credential.helper", ""]);
+            #[cfg(windows)]
             git(code, &["config", "--local", "http.sslBackend", "openssl"]);
             git(
                 code,
@@ -191,6 +193,7 @@ impl Repositories {
 
     /// The repositories an earlier child of the same fixture set up, served
     /// again at the same endpoint: the binding's target fingerprint names it.
+    #[cfg(windows)]
     pub fn reopen(root: &Path) -> Self {
         let _phase = super::timing::phase("repository-reopen");
         let (previous, port) = parse_endpoint(&fs::read_to_string(root.join("endpoint")).unwrap())
@@ -270,7 +273,7 @@ impl Repositories {
 
 impl Drop for Repositories {
     fn drop(&mut self) {
-        // Only this fixture's child; the enclosing Windows job owns descendants.
+        // Only this fixture's child; the enclosing supervisor owns descendants.
         let _ = self.server.kill();
         let _ = self.server.wait();
     }

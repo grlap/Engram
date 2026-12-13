@@ -1,7 +1,5 @@
 use super::*;
 use std::path::PathBuf;
-#[cfg(windows)]
-use std::process::Command;
 
 fn target() -> ExchangeTarget {
     ExchangeTarget {
@@ -13,6 +11,7 @@ fn target() -> ExchangeTarget {
         url: "https://example.invalid/project.git".into(),
         helpers: vec!["manager".into()],
         helper_config: Vec::new(),
+        credential_store: None,
     }
 }
 
@@ -118,7 +117,7 @@ fn task_exchange_typed_commands_are_exact_non_force_and_do_not_expand_callers() 
     );
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[tokio::test]
 async fn task_exchange_unsupported_platform_never_launches_the_command() {
     let mut command = std::process::Command::new("must-not-be-launched");
@@ -166,8 +165,44 @@ fn task_exchange_limits_and_ref_validation_refuse_before_launch() {
     assert!(cancel.clone().is_cancelled());
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "tests/windows/data_branch.rs"]
+mod unix_data_branch;
+
+// The real-Git process tests cover the hosts whose native credential helper
+// and process behaviour they pin: Windows, macOS and Linux.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod policy_cases;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod service;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix;
 #[cfg(windows)]
 pub(super) mod windows;
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(super) async fn run_isolated_git_fixture(test: &str, complete: &str) {
+    #[cfg(not(windows))]
+    use unix::Fixture;
+    #[cfg(windows)]
+    use windows::Fixture;
+
+    let fixture = Fixture::new();
+    let output = process::execute_diagnostic(
+        fixture.isolated_config_command_for(test),
+        RunLimits::default(),
+        &Cancellation::default(),
+        None,
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.result.is_ok() && stdout.contains(complete),
+        "isolated Git fixture {test}: {:?}\n{stdout}\n{}",
+        output.result,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 #[tokio::test]
 async fn an_exchange_request_floor_is_checked_before_any_repository_or_process_effect() {
