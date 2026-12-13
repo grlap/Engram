@@ -1,0 +1,30 @@
+{
+  "id": "01a26d4b-ce3d-7413-82a5-dbc5c5a06169",
+  "external_ref": null,
+  "title": "Reduce runtime of nine task-sync service tests exceeding 60 seconds on Central",
+  "outcome": "Reduce the cost of the 9 listed task-sync library tests in the ordinary Windows FULL run. They share setup_sync_exchange. Measure setup, scenario work and parallel contention before attributing the delay. Preserve coverage of agent edits on abort, conflict setup and recovery, stale remote checks, competing tombstones, and first-time legacy migration.",
+  "acceptance": [
+    "Identify and reduce measured overhead in the affected scenarios. Preserve agent edits on abort, conflict setup and recovery, stale remote checks, competing tombstones, and first-time legacy migration, including isolation between tests.",
+    "Record comparable before and after evidence for all 9 cases on Central Windows with ordinary parallelism. Each passes without the libtest 60-second warning. Use the next normal FULL for confirmation. Avoid new timing assertions, skips, added retries, relaxed limits or stress cases."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "task-sync",
+    "test-runtime",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,30 @@
+{
+  "id": "01a26d4b-e02d-7652-bcd2-da336f9d7451",
+  "external_ref": null,
+  "title": "Reduce runtime of six ordinary task-sync CLI tests exceeding 60 seconds on Central",
+  "outcome": "Reduce the cost of the 6 listed task-sync CLI integration tests in the ordinary Windows FULL run. They share enrolled_hosts (directly or via retained_planning_hosts). Measure setup, scenario work and parallel contention before attributing the delay. Preserve coverage of retained edits and planning, memory opt-in and exchange, push and no-push, rejected push recovery, and the bounded Git process count as unrelated history grows.",
+  "acceptance": [
+    "Identify and reduce measured overhead in the affected scenarios. Preserve retained edits and planning, memory opt-in and exchange, push and no-push, rejected push recovery, and the bounded Git process count as unrelated history grows, including isolation between tests.",
+    "Record comparable before and after evidence for all 6 cases on Central Windows with ordinary parallelism. Each passes without the libtest 60-second warning. Use the next normal FULL for confirmation. Avoid new timing assertions, skips, added retries, relaxed limits or stress cases."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "task-sync",
+    "test-runtime",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

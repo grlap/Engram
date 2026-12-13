@@ -1,0 +1,28 @@
+{
+  "id": "01a26d50-9547-7d22-b55f-4a69bd820809",
+  "external_ref": null,
+  "title": "Clear two Clippy advisories in task-sync shared checkpoint tests",
+  "outcome": "Clear the two warnings in the shared checkpoint tests without changing test outcomes or production behavior.",
+  "acceptance": [
+    "In src/storage/work/task_sync/ledger/operations/checkpoint_tests/delta/shared_updates.rs, distinguish the similar bindings and avoid cloning a Copy value without suppressing the diagnostics. Preserve all existing assertions.",
+    "Confirm both advisories are absent in the next ordinary Windows Clippy run."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "clippy",
+    "task-sync"
+  ],
+  "assigned_to": "greg/codex",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

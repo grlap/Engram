@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Fixed the Windows control fixture by flooring synthetic registration timestamps at the persisted binding time. All original assertions retained. Focused control passed 28/28 and Central FULL passed 10/10 on the exact landed ee8d26ca input. Installed and verified. Independent acceptance passed 2/2.",
+    "completed_at": "2026-12-13T02:50:30.036687600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
