@@ -1,0 +1,30 @@
+{
+  "id": "01a26c0a-3668-7ca2-a02d-63f09ec73acd",
+  "external_ref": null,
+  "title": "Define a single Engram upgrade command for all stores",
+  "outcome": "Before implementation, publish the operator contract and implementation plan for a single `engram upgrade` command covering every store on a host, with preparation during normal operation and downtime limited to live changes.",
+  "acceptance": [
+    "The design documents read-only inventory of all stores and their consumers during normal operation with `engram upgrade`, and read-only candidate planning and build/readiness checks with `engram upgrade --candidate <release>`. It defines `--prepare` for a supported rehearsal on coherent copies.",
+    "The design specifies how `engram upgrade` recognizes each store's schema, selects a supported upgrade path, and reuses the existing cutover and rollback procedures. Unsupported or ambiguous states have a documented refusal and recovery path. The plan refuses mixed durable formats unless a supported converter is available. It documents when a partially ready build can handle mixed readiness through the existing projection repair procedure.",
+    "The operator procedure names the live steps that require consumers to stop, the checks before returning them to service, and the rollback boundary. It separates implementation work into follow-up tasks informed by the documented design. It defines `--apply` against fresh live data so writes made after rehearsal are preserved, and `--recover` from the upgrade journal. TermAl restart stays an explicit operator action."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "docs",
+    "greg-directed",
+    "migration"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

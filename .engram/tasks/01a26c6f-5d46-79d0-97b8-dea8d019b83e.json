@@ -1,0 +1,30 @@
+{
+  "id": "01a26c6f-5d46-79d0-97b8-dea8d019b83e",
+  "external_ref": null,
+  "title": "Surface the current role's skill and memory guidance end to end",
+  "outcome": "Define how the existing Engram startup orientation helps a TermAl session find the repository guidance and project memories relevant to its current descriptive role.",
+  "acceptance": [
+    "The design uses the existing startup and orientation read and takes the current descriptive role from TermAl's authoritative session state. It specifies the repository skill and role reference presented for a recognized role, and the relevant project memories with full-body locators and existing continuation cursors.",
+    "For absent, unknown or changed roles, startup continues to show the applicable global orientation. After a role change it uses the current role or the global fallback and does not surface stale role-specific instructions. Descriptive roles confer no grants and remain separate from `team-roster` authority designations.",
+    "Define the end-to-end TermAl proof for known, missing, unknown and changed role states, including readback of the actual guidance, working skill and memory locators, and cursor continuation without replacing the existing recovery path."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "agent-workflow",
+    "area-host-integration",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

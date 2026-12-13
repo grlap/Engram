@@ -1,0 +1,28 @@
+{
+  "id": "01a2706c-3b63-7fb1-a51b-55b85f797958",
+  "external_ref": null,
+  "title": "Assert immediate release of Unix Git process locks after awaited cleanup",
+  "outcome": "Make the Unix custody tests distinguish settled process-group cleanup at an awaited return from cleanup that completes only after dropping the future.",
+  "acceptance": [
+    "Awaited cancellation, process exit and output failure fixtures check existing descendant locks nonblockingly immediately after the runner returns, so late cleanup fails the check.",
+    "Deliberate future-drop fixtures continue waiting for an observable cleanup event without asserting a wall-clock duration."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

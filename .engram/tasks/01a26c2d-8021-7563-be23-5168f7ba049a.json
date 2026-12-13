@@ -1,0 +1,31 @@
+{
+  "id": "01a26c2d-8021-7563-be23-5168f7ba049a",
+  "external_ref": null,
+  "title": "Decide whether Engram publication can proceed independently of installation",
+  "outcome": "Record a design decision on whether, and under what conditions, the single Engram Merger may publish an exact reviewed release ahead of host installation or activation.",
+  "acceptance": [
+    "Record the exact proposal and a decision table for publication, installation and activation. Preserve single-Merger custody, all exact-candidate scope and evidence requirements, independent review, platform gates and publication holds. Distinguish candidate `cutover_class: migration_required` from `readiness: different_build_schema` reported by a live store. Both stop publication under current policy. Describe how the proposal would move each stop to activation and decide explicitly whether publication may proceed in each case.",
+    "For each proposed authority change, identify the exact wording and consequence, and document the required path: (a) exact-wording concurrence by both project Coordinators, (b) send Greg the exact wording and consequence before landing, with any objection stopping it, and (c) the Merger's recorded deterministic exact-package comparison on the final Git/`source_id` before landing or pushing. Every widening requires Greg's separate verbatim approval and its recorded source. Record Engram feedback and the TermAl review in the decision.",
+    "Define how to establish the cumulative cutover class from each host's installed build to the selected release. Account for every active store on each path, including mixed readiness, and retain the current migration approvals, cutover and rollback rules, and operator restart boundary.",
+    "Specify separate evidence for publication of the exact release and for host installation and activation. Identify which acceptance criteria require a verified live observation and remain open until that evidence is available."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "migration",
+    "release"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "role-coordinator",
+    "revision_id": "0d6f86e150ae4aa39d98ce564aaf5aaf",
+    "previous": null,
+    "body_sha256": "11c4b2c7aceaca25b0cb1dd5fb799b323dd07733dc2b6178db785ac96672c999",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-12T22:50:15.726951502Z"
+    }
+  },
+  "body": "A routine review round stays with its Coder. Recover a missing owner, a stalled handoff, a resource conflict or a decision that needs escalation. See .agents/skills/team-roles/references/coordinator.md."
+}

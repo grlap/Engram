@@ -1,0 +1,31 @@
+{
+  "id": "01a26c0f-affc-7941-9192-92fa122202d7",
+  "external_ref": null,
+  "title": "Read-only whole-home upgrade plan and rehearsal receipt",
+  "outcome": "An operator can inventory and plan an Engram home upgrade during normal operation and obtain a rehearsal receipt from coherent copies.",
+  "acceptance": [
+    "Read-only `engram upgrade` lists each unique store and its consumers in the selected home without opening the current work store.",
+    "`engram upgrade --candidate <release>` checks the target build and store readiness and reports the supported path for each store. An invalid target, unsupported format, or missing required converter refuses before any write to a live database.",
+    "`--prepare` rehearses the supported paths on coherent copies and returns a receipt identifying the candidate, the stores covered, and each rehearsal outcome for later revalidation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "migration"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [
+    "01a26c0a-3668-7ca2-a02d-63f09ec73acd"
+  ],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

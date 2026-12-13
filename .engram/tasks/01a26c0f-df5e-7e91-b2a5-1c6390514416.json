@@ -1,0 +1,31 @@
+{
+  "id": "01a26c0f-df5e-7e91-b2a5-1c6390514416",
+  "external_ref": null,
+  "title": "Apply and recover a rehearsed home upgrade",
+  "outcome": "An operator can apply a rehearsed upgrade to fresh data across an Engram home and recover interrupted execution from its journal.",
+  "acceptance": [
+    "`--apply` revalidates the target, inventory and rehearsal receipt. Where the supported path requires a pause, it quiesces the relevant consumers through the existing operator procedure and reads fresh data after quiescence. Writes made after rehearsal are preserved.",
+    "The live operation uses the existing install, projection repair and migration paths as applicable. It durably records the handoff before any retry, and `--recover` uses the recorded journal to resume or take the supported rollback path safely.",
+    "Completion is confirmed by an authoritative host readback of the running build and applicable store readiness. The existing operator authorization and restart boundary is preserved. TermAl restart remains an explicit operator action."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "greg-directed",
+    "migration"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [
+    "01a26c0f-affc-7941-9192-92fa122202d7"
+  ],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
