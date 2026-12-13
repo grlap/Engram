@@ -8,7 +8,7 @@ import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 import { removeWithRetry, requestStop, runJobCommand, stopController, stopProtocol, withStopLock } from "../launcher-stop.mjs";
 import { warningSink } from "../operation-warning.mjs";
-import { createRun, executable, executeRun, machineRecord, notifyRun, processIdentity, recoverRun, sameCreation, summarize, systemProbes } from "../test-launcher.mjs";
+import { createRun, executable, executeRun, formatRunTimings, machineRecord, notifyRun, processIdentity, recoverRun, sameCreation, summarize, systemProbes } from "../test-launcher.mjs";
 import { fixtureHome, removeFixtureHomes } from "../test-temp.mjs";
 
 export function registerStopTests(support) {
@@ -657,7 +657,12 @@ if (process.platform === "win32") test("native cleanup confirmation returns an u
     const result = await module.executeRun(runDir, env);
     assert.equal(result.reason, "process-cleanup-unconfirmed");
     const receipt = readdirSync(runDir).find((name) => /^job-.*\.json$/u.test(name));
-    assert.deepEqual([json(join(runDir, receipt)).CleanupConfirmed, json(join(runDir, receipt)).ActiveProcesses], [false, 1]);
+    const parsedReceipt = json(join(runDir, receipt));
+    assert.deepEqual([parsedReceipt.CleanupConfirmed, parsedReceipt.ActiveProcesses], [false, 1]);
+    assert.equal(result.stages[0].cleanup?.confirmed, false);
+    assert.ok(Number.isSafeInteger(result.stages[0].memory?.peakJobCommitBytes) && result.stages[0].memory.peakJobCommitBytes > 0);
+    assert.equal(result.peakCommit?.peakJobCommitBytes, result.stages[0].memory.peakJobCommitBytes);
+    assert.deepEqual(result.peakCommit?.peakJobSource, { kind: "stage", name: "contained" });
     assert.ok(result.ended);
     // The stalled confirmation named itself once in the stage log.
     const warned = readFileSync(logPath(runDir, result.stages[0]), "utf8")
@@ -907,6 +912,9 @@ if (process.platform === "win32") for (const policy of ["Restricted", "AllSigned
           powerShell: join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") });
       assert.equal(result.code, 0xC0000005);
       assert.equal(result.cleanup.confirmed, true);
+      assert.equal(Number.isSafeInteger(result.memory?.peakJobCommitBytes) && result.memory.peakJobCommitBytes > 0, true);
+      assert.equal(Number.isSafeInteger(result.memory?.peakProcessCommitBytes) && result.memory.peakProcessCommitBytes > 0, true);
+      assert.ok(result.memory.peakJobCommitBytes >= result.memory.peakProcessCommitBytes);
       const line = readFileSync(log, "utf8").split(/\r?\n/u).find((value) => value.startsWith('{"TEMP"'));
       assert.deepEqual(JSON.parse(line), { TEMP: root, TMP: root, PSModulePath: childEnv.PSModulePath });
       assert.deepEqual(readdirSync(join(root, "target", "tmp", "launcher-jobs")), []);
@@ -977,6 +985,49 @@ if (process.platform === "win32") test("a leftover stop lock after a clean stage
     assert.equal(result.exitCode, 0);
     assert.match(result.stopLockWarning, /timed out/u);
     assert.ok(result.ended);
+  });
+});
+
+if (process.platform === "win32") test("Windows job-supervised run records effective parallelism caps and peak commit in results, timings, and summary", async () => {
+  await repository(async (root) => {
+    const cleanEnv = Object.fromEntries(Object.entries(env)
+      .filter(([key]) => !["CARGO_BUILD_JOBS", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(key.toUpperCase())));
+    const { module, runDir } = await containedFixture(
+      root,
+      (source) => source,
+      "console.log(JSON.stringify({ jobs: process.env.CARGO_BUILD_JOBS, threads: process.env.RUST_TEST_THREADS }));",
+    );
+    const result = await module.executeRun(runDir, cleanEnv);
+    assert.equal(result.state, "passed");
+    assert.equal(result.exitCode, 0);
+    const savedResults = json(join(runDir, "results.json"));
+    const savedTimings = json(join(runDir, "timings.json"));
+    assert.equal(savedResults.windowsParallelism?.buildJobsSource, "default");
+    assert.equal(savedResults.windowsParallelism?.testThreadsSource, "default");
+    const line = readFileSync(logPath(runDir, savedResults.stages[0]), "utf8")
+      .split(/\r?\n/u).find((value) => value.startsWith('{"jobs":'));
+    assert.ok(line, "expected child parallelism JSON line in stage log");
+    const observed = JSON.parse(line);
+    assert.equal(observed.jobs, String(savedResults.windowsParallelism.buildJobs));
+    assert.equal(observed.threads, String(savedResults.windowsParallelism.testThreads));
+    const stageMemory = savedResults.stages[0].memory;
+    assert.ok(Number.isSafeInteger(stageMemory?.peakJobCommitBytes) && stageMemory.peakJobCommitBytes > 0);
+    assert.ok(Number.isSafeInteger(stageMemory?.peakProcessCommitBytes) && stageMemory.peakProcessCommitBytes > 0);
+    assert.deepEqual(savedResults.peakCommit, {
+      peakJobCommitBytes: stageMemory.peakJobCommitBytes,
+      peakJobSource: { kind: "stage", name: savedResults.stages[0].name },
+      peakProcessCommitBytes: stageMemory.peakProcessCommitBytes,
+      peakProcessSource: { kind: "stage", name: savedResults.stages[0].name },
+    });
+    assert.deepEqual(savedTimings.windowsParallelism, savedResults.windowsParallelism);
+    assert.deepEqual(savedTimings.peakCommit, savedResults.peakCommit);
+    assert.deepEqual(savedTimings.stages[0].memory, stageMemory);
+    const summary = await module.summarize(runDir);
+    assert.match(summary, new RegExp(`^windows-parallelism: build_jobs=${savedResults.windowsParallelism.buildJobs} \\(default\\) test_threads=${savedResults.windowsParallelism.testThreads} \\(default\\)$`, "mu"));
+    assert.match(summary, new RegExp(`^peak-commit: job=[0-9.]+MiB \\(${stageMemory.peakJobCommitBytes}B\\) \\[stage:${savedResults.stages[0].name}\\] process=[0-9.]+MiB \\(${stageMemory.peakProcessCommitBytes}B\\) \\[stage:${savedResults.stages[0].name}\\]$`, "mu"));
+    const timings = await formatRunTimings(runDir);
+    assert.match(timings, new RegExp(`^  windows-parallelism: build_jobs=${savedResults.windowsParallelism.buildJobs} \\(default\\) test_threads=${savedResults.windowsParallelism.testThreads} \\(default\\)$`, "mu"));
+    assert.match(timings, new RegExp(`^  peak-commit: job=[0-9.]+MiB \\(${stageMemory.peakJobCommitBytes}B\\) \\[stage:${savedResults.stages[0].name}\\] process=[0-9.]+MiB \\(${stageMemory.peakProcessCommitBytes}B\\) \\[stage:${savedResults.stages[0].name}\\]$`, "mu"));
   });
 });
 }

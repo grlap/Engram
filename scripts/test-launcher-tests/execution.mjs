@@ -3,11 +3,12 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { availableParallelism } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import test, { after, describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sourceIdLimitations } from "../launcher-source-id.mjs";
-import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, inspectFailure, isClippyStage, machineRecord, notifyRun, requiredStages, reserveCommandResult, summarize } from "../test-launcher.mjs";
+import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, formatRunTimings, inspectFailure, isClippyStage, machineRecord, notifyRun, requiredStages, reserveCommandResult, resolveWindowsParallelism, summarize } from "../test-launcher.mjs";
 import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
@@ -284,6 +285,205 @@ for (const platform of ["win32", "linux"]) {
       });
     });
 }
+
+test("Windows parallelism defaults cap Cargo build jobs and test threads while leaving non-Windows untouched", () => {
+  for (const platform of ["linux", "darwin"]) {
+    const inherited = { PATH: "/usr/bin" };
+    const resolved = resolveWindowsParallelism(inherited, { platform, cpus: 24 });
+    assert.equal(resolved.env, inherited);
+    assert.equal(resolved.windowsParallelism, null);
+    assert.equal(resolved.env.CARGO_BUILD_JOBS, undefined);
+    assert.equal(resolved.env.ENGRAM_TEST_THREADS, undefined);
+    assert.equal(resolved.env.RUST_TEST_THREADS, undefined);
+  }
+  const defaulted = resolveWindowsParallelism({ PATH: "C:\\Windows" }, { platform: "win32", cpus: 24 });
+  assert.deepEqual(defaulted.windowsParallelism, {
+    buildJobs: 2, buildJobsSource: "default", testThreads: 8, testThreadsSource: "default",
+  });
+  assert.equal(defaulted.env.CARGO_BUILD_JOBS, "2");
+  assert.equal(defaulted.env.ENGRAM_TEST_THREADS, "8");
+  assert.equal(defaulted.env.RUST_TEST_THREADS, "8");
+
+  const singleCore = resolveWindowsParallelism({}, { platform: "win32", cpus: 1 });
+  assert.deepEqual(singleCore.windowsParallelism, {
+    buildJobs: 1, buildJobsSource: "default", testThreads: 1, testThreadsSource: "default",
+  });
+
+  const overridden = resolveWindowsParallelism(
+    { cargo_build_jobs: "+04", engram_test_threads: "+06", RUST_TEST_THREADS: "12" },
+    { platform: "win32", cpus: 24 },
+  );
+  assert.deepEqual(overridden.windowsParallelism, {
+    buildJobs: 4, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 6, testThreadsSource: "ENGRAM_TEST_THREADS",
+  });
+  assert.equal(overridden.env.CARGO_BUILD_JOBS, "4");
+  assert.equal(overridden.env.ENGRAM_TEST_THREADS, "6");
+  assert.equal(overridden.env.RUST_TEST_THREADS, "6");
+  assert.equal(Object.hasOwn(overridden.env, "cargo_build_jobs"), false);
+  assert.equal(Object.hasOwn(overridden.env, "engram_test_threads"), false);
+
+  const negativeJobs = resolveWindowsParallelism({ CARGO_BUILD_JOBS: "-01", RUST_TEST_THREADS: "08" }, { platform: "win32", cpus: 24 });
+  assert.deepEqual(negativeJobs.windowsParallelism, {
+    buildJobs: -1, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "RUST_TEST_THREADS",
+  });
+  assert.equal(negativeJobs.env.CARGO_BUILD_JOBS, "-1");
+  assert.equal(negativeJobs.env.RUST_TEST_THREADS, "8");
+  assert.equal(negativeJobs.env.ENGRAM_TEST_THREADS, undefined);
+
+  const defaultTokenJobs = resolveWindowsParallelism({ CARGO_BUILD_JOBS: "default" }, { platform: "win32", cpus: 24 });
+  assert.deepEqual(defaultTokenJobs.windowsParallelism, {
+    buildJobs: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default",
+  });
+  assert.equal(defaultTokenJobs.env.CARGO_BUILD_JOBS, "default");
+
+  for (const invalid of [
+    { CARGO_BUILD_JOBS: "0" },
+    { CARGO_BUILD_JOBS: "-0" },
+    { CARGO_BUILD_JOBS: "abc" },
+    { CARGO_BUILD_JOBS: "2\n" },
+    { CARGO_BUILD_JOBS: "DEFAULT" },
+    { CARGO_BUILD_JOBS: "2147483648" },
+    { CARGO_BUILD_JOBS: "-2147483648" },
+    { ENGRAM_TEST_THREADS: "0" },
+    { ENGRAM_TEST_THREADS: "-2" },
+    { ENGRAM_TEST_THREADS: "8\n" },
+    { RUST_TEST_THREADS: "bad" },
+  ]) {
+    assert.throws(
+      () => resolveWindowsParallelism(invalid, { platform: "win32", cpus: 24 }),
+      (error) => error.reason === "preflight-failed" && /must be a (?:positive integer|non-zero integer or 'default')/u.test(error.message),
+      JSON.stringify(invalid),
+    );
+  }
+});
+
+test("Windows Rust wrapper applies default build-job and test-thread caps, honours overrides, and prints effective values",
+  { skip: process.platform !== "win32" }, async () => {
+    await repository(async (root) => {
+      const fixture = rustWrapperFixture(root, "win32");
+      const cleanEnv = Object.fromEntries(Object.entries(fixture.env)
+        .filter(([key]) => !["CARGO_BUILD_JOBS", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(key.toUpperCase())));
+      cleanEnv.PHASE_RECORD_BUILD_JOBS = "1";
+      const expectedJobs = String(Math.max(1, Math.min(2, availableParallelism())));
+      const expectedThreads = String(Math.max(1, Math.min(8, availableParallelism())));
+
+      const defaultRun = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
+        { cwd: root, env: cleanEnv, encoding: "utf8", windowsHide: true });
+      assert.equal(defaultRun.status, 0, defaultRun.stderr);
+      assert.match(defaultRun.stdout, new RegExp(`build jobs=${expectedJobs}, test threads=${expectedThreads}`, "u"));
+      assert.deepEqual(json(fixture.callsPath), [
+        { args: rustPhaseArgs[2], cwd: root, threads: expectedThreads, buildJobs: expectedJobs },
+      ]);
+
+      for (const [overrideEnv, expectedBuild, expectedThread] of [
+        [{ CARGO_BUILD_JOBS: "+03", ENGRAM_TEST_THREADS: "04" }, "3", "4"],
+        [{ CARGO_BUILD_JOBS: "-1", RUST_TEST_THREADS: "+06" }, "-1", "6"],
+        [{ CARGO_BUILD_JOBS: "default", ENGRAM_TEST_THREADS: "2" }, "default", "2"],
+      ]) {
+        unlinkSync(fixture.callsPath);
+        const overrideRun = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
+          { cwd: root, env: { ...cleanEnv, ...overrideEnv }, encoding: "utf8", windowsHide: true });
+        assert.equal(overrideRun.status, 0, overrideRun.stderr);
+        assert.match(overrideRun.stdout, new RegExp(`build jobs=${expectedBuild}, test threads=${expectedThread}`, "u"));
+        assert.deepEqual(json(fixture.callsPath), [
+          { args: rustPhaseArgs[2], cwd: root, threads: expectedThread, buildJobs: expectedBuild },
+        ]);
+      }
+
+      for (const badJobs of ["0", "abc", "2\n"]) {
+        if (existsSync(fixture.callsPath)) unlinkSync(fixture.callsPath);
+        const rejected = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
+          { cwd: root, env: { ...cleanEnv, CARGO_BUILD_JOBS: badJobs }, encoding: "utf8", windowsHide: true });
+        assert.equal(rejected.status, 2, rejected.stdout);
+        assert.match(rejected.stderr, /CARGO_BUILD_JOBS must be a non-zero integer or 'default'/u);
+        assert.equal(existsSync(fixture.callsPath), false, `invalid CARGO_BUILD_JOBS=${JSON.stringify(badJobs)} must not run cargo`);
+      }
+
+      for (const badThreads of ["0", "8\n"]) {
+        if (existsSync(fixture.callsPath)) unlinkSync(fixture.callsPath);
+        const rejected = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
+          { cwd: root, env: { ...cleanEnv, RUST_TEST_THREADS: badThreads }, encoding: "utf8", windowsHide: true });
+        assert.equal(rejected.status, 2, rejected.stdout);
+        assert.match(rejected.stderr, /RUST_TEST_THREADS must be a positive integer/u);
+        assert.equal(existsSync(fixture.callsPath), false, `invalid RUST_TEST_THREADS=${JSON.stringify(badThreads)} must not run cargo`);
+      }
+    });
+  });
+
+test("completion summary and timings render validated parallelism and per-peak commit sources while rejecting injected prose", async () => {
+  await repository(async (root) => {
+    const runDir = await createRun({ root, stages: [stage("check"), stage("rust")] }, env);
+    const request = json(join(runDir, "request.json"));
+    const base = {
+      runId: basename(runDir), state: "passed", exitCode: 0,
+      started: request.started, ended: new Date(Date.parse(request.started) + 1000).toISOString(),
+      sourceIdBefore: request.sourceId, sourceIdAfter: request.sourceId,
+      stages: [{ name: "check", state: "passed", code: 0 }, { name: "rust", state: "passed", code: 0 }],
+    };
+    const plainSummary = await summarize(runDir, { request, result: base });
+    assert.doesNotMatch(plainSummary, /^windows-parallelism:/mu);
+    assert.doesNotMatch(plainSummary, /^peak-commit:/mu);
+
+    const distinctSourcesResult = {
+      ...base,
+      windowsParallelism: { buildJobs: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      peakCommit: {
+        peakJobCommitBytes: 1024 * 1024 * 800, peakJobSource: { kind: "stage", name: "check" },
+        peakProcessCommitBytes: 1024 * 1024 * 500, peakProcessSource: { kind: "stage", name: "rust" },
+      },
+    };
+    const windowsSummary = await summarize(runDir, { request, result: distinctSourcesResult });
+    assert.match(windowsSummary, /^windows-parallelism: build_jobs=default \(CARGO_BUILD_JOBS\) test_threads=8 \(default\)$/mu);
+    assert.match(windowsSummary, /^peak-commit: job=800\.0MiB \(838860800B\) \[stage:check\] process=500\.0MiB \(524288000B\) \[stage:rust\]$/mu);
+
+    writeFileSync(join(runDir, "timings.json"), JSON.stringify({
+      runId: basename(runDir), state: "passed", totalMs: 1000, slowThresholdMs: 30000,
+      windowsParallelism: { buildJobs: -1, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      peakCommit: {
+        peakJobCommitBytes: null, peakJobSource: null,
+        peakProcessCommitBytes: 1024 * 1024 * 128, peakProcessSource: { kind: "stage", name: "rust" },
+      },
+      stages: [{ name: "check", state: "passed", ms: 500, executed: null }],
+      slowestBinaries: [], slowestTests: [], overThresholdCount: 0,
+    }));
+    const processOnlyTimings = await formatRunTimings(runDir);
+    assert.match(processOnlyTimings, /^  windows-parallelism: build_jobs=-1 \(CARGO_BUILD_JOBS\) test_threads=8 \(default\)$/mu);
+    assert.match(processOnlyTimings, /^  peak-commit: job=unknown process=128\.0MiB \(134217728B\) \[stage:rust\]$/mu);
+
+    const poisoned = {
+      ...base,
+      windowsParallelism: { buildJobs: 2, buildJobsSource: "INJECTED", testThreads: 8, testThreadsSource: "default" },
+      peakCommit: {
+        peakJobCommitBytes: 1024, peakJobSource: { kind: "stage", name: "INJECTED PROSE\n" },
+        peakProcessCommitBytes: 512, peakProcessSource: { kind: "stage", name: "ALSO INJECTED" },
+      },
+    };
+    const poisonedSummary = await summarize(runDir, { request, result: poisoned });
+    assert.doesNotMatch(poisonedSummary, /INJECTED/u);
+    assert.doesNotMatch(poisonedSummary, /^windows-parallelism:/mu);
+    assert.match(poisonedSummary, /^peak-commit: job=0\.0MiB \(1024B\) process=0\.0MiB \(512B\)$/mu);
+
+    writeFileSync(join(runDir, "timings.json"), JSON.stringify({
+      runId: basename(runDir), state: "passed", totalMs: 1000, slowThresholdMs: 30000,
+      windowsParallelism: poisoned.windowsParallelism, peakCommit: poisoned.peakCommit,
+      stages: [], slowestBinaries: [], slowestTests: [], overThresholdCount: 0,
+    }));
+    const poisonedTimings = await formatRunTimings(runDir);
+    assert.doesNotMatch(poisonedTimings, /INJECTED/u);
+    assert.doesNotMatch(poisonedTimings, /windows-parallelism:/u);
+    assert.match(poisonedTimings, /^  peak-commit: job=0\.0MiB \(1024B\) process=0\.0MiB \(512B\)$/mu);
+
+    if (process.platform === "win32") {
+      const cleanEnv = Object.fromEntries(Object.entries(env)
+        .filter(([key]) => !["CARGO_BUILD_JOBS", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(key.toUpperCase())));
+      const invalidDir = await createRun({ root, stages: [stage("never", "throw new Error('must not run')")] }, cleanEnv);
+      const invalidResult = await executeRun(invalidDir, { ...cleanEnv, CARGO_BUILD_JOBS: "0" });
+      assert.equal(invalidResult.state, "failed");
+      assert.equal(invalidResult.reason, "preflight-failed");
+      assert.equal(invalidResult.stages[0].state, "unrun");
+    }
+  });
+});
 
 test("Clippy warnings retain locations and native zero while later tests pass", async () => {
   await repository(async (root) => {

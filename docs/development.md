@@ -249,7 +249,15 @@ so bundled SQLite removes the global `SQLITE_MUTEX_STATIC_MEM` and
 `SQLITE_MUTEX_STATIC_LRU` mutexes across concurrent connections (verified by
 the `PRAGMA compile_options` unit test), while keeping the default of eight
 test threads to avoid unmeasured regressions past eight. Set
-`ENGRAM_TEST_THREADS` or `RUST_TEST_THREADS` to use another count.
+`ENGRAM_TEST_THREADS` or `RUST_TEST_THREADS` to use another count. On Windows,
+both `scripts/test-launcher.mjs` and `scripts/test-rust.ps1` also cap
+`CARGO_BUILD_JOBS` to `min(2, CPU)` by default so parallel `rustc`/`link.exe`
+invocations stay within commit memory limits; set the `CARGO_BUILD_JOBS`
+environment variable explicitly (a non-zero integer or `default`) to override
+(Cargo config `build.jobs` is superseded by the env var). Windows launcher runs
+record effective parallelism caps in `results.json`, `timings.json`, and the
+run summary, and job-supervised `full --detach` runs additionally record
+kernel-measured peak commit. Linux and macOS defaults remain unchanged.
 
 The shell entry point tries to raise the file-descriptor soft limit to 16384,
 or to the hard limit when that is lower. When the host refuses, it asks for

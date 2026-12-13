@@ -20,28 +20,51 @@ if ($cargoArgs.Count -gt 0) {
         $phases = @("ordinary")
     }
 }
+$previousBuildJobs = $env:CARGO_BUILD_JOBS
 $previousTestThreads = $env:RUST_TEST_THREADS
+
+# Cap Cargo build jobs conservatively on Windows so parallel rustc/link.exe
+# invocations stay within commit memory limits unless the caller overrides
+# CARGO_BUILD_JOBS (which accepts a non-zero integer or "default").
+$buildJobs = if ($env:CARGO_BUILD_JOBS) {
+    $env:CARGO_BUILD_JOBS
+} else {
+    [string][Math]::Max(1, [Math]::Min(2, [Environment]::ProcessorCount))
+}
+
+if ($buildJobs -cne "default") {
+    $parsedBuildJobs = 0
+    if ($buildJobs -notmatch '^[+-]?[0-9]+\z' -or -not [int]::TryParse($buildJobs, [ref]$parsedBuildJobs) -or $parsedBuildJobs -eq 0 -or $parsedBuildJobs -eq [int]::MinValue) {
+        [Console]::Error.WriteLine("CARGO_BUILD_JOBS must be a non-zero integer or 'default'; got '$buildJobs'.")
+        exit 2
+    }
+    $buildJobs = [string]$parsedBuildJobs
+}
 
 # Eight threads measured fastest of 4, 8, 12 and 24 on a 24-core Windows host
 # (16+ concurrent git.exe/engram.exe spawns regress under Windows CreateProcess/Defender).
+$testThreadsVar = "ENGRAM_TEST_THREADS"
 $testThreads = if ($env:ENGRAM_TEST_THREADS) {
     $env:ENGRAM_TEST_THREADS
 } elseif ($env:RUST_TEST_THREADS) {
+    $testThreadsVar = "RUST_TEST_THREADS"
     $env:RUST_TEST_THREADS
 } else {
-    [string][Math]::Min(8, [Environment]::ProcessorCount)
+    [string][Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount))
 }
 
 $parsedTestThreads = 0
-if (-not [int]::TryParse($testThreads, [ref]$parsedTestThreads) -or $parsedTestThreads -le 0) {
-    Write-Error "ENGRAM_TEST_THREADS must be a positive integer; got '$testThreads'."
+if ($testThreads -notmatch '^\+?[0-9]+\z' -or -not [int]::TryParse($testThreads, [ref]$parsedTestThreads) -or $parsedTestThreads -le 0) {
+    [Console]::Error.WriteLine("$testThreadsVar must be a positive integer; got '$testThreads'.")
     exit 2
 }
+$testThreads = [string]$parsedTestThreads
 
 Push-Location $repoRoot
 try {
+    $env:CARGO_BUILD_JOBS = $buildJobs
     $env:RUST_TEST_THREADS = $testThreads
-    Write-Output "Rust test gate: fd soft limit=n/a (Windows), test threads=$testThreads"
+    Write-Output "Rust test gate: fd soft limit=n/a (Windows), build jobs=$buildJobs, test threads=$testThreads"
 
     foreach ($phase in $phases) {
         switch ($phase) {
@@ -91,6 +114,7 @@ try {
         }
     }
 } finally {
+    $env:CARGO_BUILD_JOBS = $previousBuildJobs
     $env:RUST_TEST_THREADS = $previousTestThreads
     Pop-Location
 }

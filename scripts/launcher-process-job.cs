@@ -15,6 +15,8 @@ public static class LauncherProcessJob
         public bool Stopped { get; set; }
         public bool CleanupConfirmed { get; set; }
         public uint ActiveProcesses { get; set; }
+        public ulong? PeakJobCommitBytes { get; set; }
+        public ulong? PeakProcessCommitBytes { get; set; }
         public string Phase { get; set; }
         public string Error { get; set; }
     }
@@ -64,6 +66,8 @@ public static class LauncherProcessJob
     static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits info, uint size);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting info, uint size, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int kind, out ExtendedLimits info, uint size, IntPtr returned);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -153,6 +157,16 @@ public static class LauncherProcessJob
             lock (writerGate) { writer = warningWriter; }
             if (writer != null) writer.Join(Math.Max(0, allowanceMs));
         } catch { /* observation never fails the work */ }
+    }
+    static void CapturePeakCommit(IntPtr job, out ulong? peakJobCommitBytes, out ulong? peakProcessCommitBytes) {
+        peakJobCommitBytes = null;
+        peakProcessCommitBytes = null;
+        if (job == IntPtr.Zero) return;
+        ExtendedLimits limits;
+        if (QueryInformationJobObject(job, 9, out limits, (uint)Marshal.SizeOf(typeof(ExtendedLimits)), IntPtr.Zero)) {
+            peakJobCommitBytes = limits.PeakJobMemoryUsed.ToUInt64();
+            peakProcessCommitBytes = limits.PeakProcessMemoryUsed.ToUInt64();
+        }
     }
     static bool ConfirmCleanup(IntPtr job, Stopwatch clock, int budgetMs, Task<string> cancellation, ref bool stopped, out uint active) {
         active = UInt32.MaxValue;
@@ -244,10 +258,15 @@ public static class LauncherProcessJob
             Check(TerminateJobObject(job, 1));
             uint active;
             cleanup = ConfirmCleanup(job, clock, NormalCleanupBudgetMs, cancellation, ref stopped, out active);
+            ulong? peakJobCommitBytes, peakProcessCommitBytes;
+            CapturePeakCommit(job, out peakJobCommitBytes, out peakProcessCommitBytes);
             return new Outcome { ExitCode = stopped ? 1 : unchecked((int)exit), Stopped = stopped,
-                CleanupConfirmed = cleanup, ActiveProcesses = active, Phase = "workload" };
+                CleanupConfirmed = cleanup, ActiveProcesses = active,
+                PeakJobCommitBytes = peakJobCommitBytes, PeakProcessCommitBytes = peakProcessCommitBytes,
+                Phase = "workload" };
         } catch (Exception failure) {
             uint active = 0;
+            ulong? peakJobCommitBytes = null, peakProcessCommitBytes = null;
             if (process.process == IntPtr.Zero) cleanup = true;
             else if (!assigned) {
                 // Assignment failure leaves only a suspended process. No
@@ -258,9 +277,12 @@ public static class LauncherProcessJob
                 var clock = Stopwatch.StartNew();
                 cleanup = TerminateJobObject(job, 1) && ConfirmCleanup(job, clock, CleanupBudgetMs, null, ref stopped, out active);
                 if (!cleanup && active == 0) active = UInt32.MaxValue;
+                CapturePeakCommit(job, out peakJobCommitBytes, out peakProcessCommitBytes);
             }
             return new Outcome { ExitCode = 1, Stopped = stopped, CleanupConfirmed = cleanup,
-                ActiveProcesses = active, Phase = assigned ? "workload" : "launch", Error = failure.Message };
+                ActiveProcesses = active,
+                PeakJobCommitBytes = peakJobCommitBytes, PeakProcessCommitBytes = peakProcessCommitBytes,
+                Phase = assigned ? "workload" : "launch", Error = failure.Message };
         } finally {
             // Assignment failure leaves a suspended process: it must never run.
             if (process.process != IntPtr.Zero && !assigned) {

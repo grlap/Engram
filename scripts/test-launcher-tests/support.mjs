@@ -127,7 +127,9 @@ function rustWrapperFixture(root, platform) {
     import { existsSync, readFileSync, writeFileSync } from 'node:fs';
     const args = process.argv.slice(2);
     const calls = existsSync(process.env.PHASE_CALLS) ? JSON.parse(readFileSync(process.env.PHASE_CALLS, 'utf8')) : [];
-    calls.push({ args, cwd: process.cwd(), threads: process.env.RUST_TEST_THREADS });
+    const call = { args, cwd: process.cwd(), threads: process.env.RUST_TEST_THREADS };
+    if (process.env.PHASE_RECORD_BUILD_JOBS) call.buildJobs = process.env.CARGO_BUILD_JOBS;
+    calls.push(call);
     writeFileSync(process.env.PHASE_CALLS, JSON.stringify(calls));
     console.log('     Running unittests src/lib.rs (target/debug/deps/fixture)');
     if (process.env.PHASE_ISOLATED_EMPTY && args.includes('data_branch::task_exchange_windows_')) {

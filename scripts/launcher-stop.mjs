@@ -1139,6 +1139,11 @@ export async function runJobCommand(command, args, { cwd, env, log, runDir, cont
       throw Object.assign(new Error(proof.Error ?? "job helper could not start"),
         { reason: "helper-start-failed", helperStartupFailure: true });
     }
+    const peakCommitByte = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const peakJobCommitBytes = peakCommitByte(proof.PeakJobCommitBytes);
+    const peakProcessCommitBytes = peakCommitByte(proof.PeakProcessCommitBytes);
+    const memory = peakJobCommitBytes !== null || peakProcessCommitBytes !== null
+      ? { peakJobCommitBytes, peakProcessCommitBytes } : undefined;
     const matchingExit = Number.isInteger(proof.ExitCode) && !outcome.signal
       && Number.isInteger(outcome.code) && (outcome.code >>> 0) === (proof.ExitCode >>> 0);
     if (proof.CleanupConfirmed !== true || proof.ActiveProcesses !== 0 || !matchingExit) {
@@ -1146,9 +1151,12 @@ export async function runJobCommand(command, args, { cwd, env, log, runDir, cont
       const active = proof.ActiveProcesses;
       const activeProcesses = matchingExit && proof.Phase === "workload" && proof.CleanupConfirmed === false
         && Number.isInteger(active) && active > 0 && active < 0xffffffff ? active : null;
-      throw Object.assign(new Error(`job cleanup or exit receipt is unconfirmed: ${receipt}`), { activeProcesses });
+      const workloadMemory = matchingExit && proof.Phase === "workload" ? memory : undefined;
+      throw Object.assign(new Error(`job cleanup or exit receipt is unconfirmed: ${receipt}`),
+        { activeProcesses, ...(workloadMemory ? { memory: workloadMemory } : {}) });
     }
     return { code: proof.ExitCode >>> 0, signal: null, ...(proof.Error ? { error: proof.Error } : {}),
+      ...(memory ? { memory } : {}),
       cleanup: { method: stopProtocol, confirmed: true, activeProcesses: 0, receipt }, stopped: proof.Stopped === true };
   } catch (error) {
     if (error.reason === "stopped") throw error;
@@ -1157,6 +1165,7 @@ export async function runJobCommand(command, args, { cwd, env, log, runDir, cont
     if (supervisorStarted && !error.helperStartupFailure) throw Object.assign(error, {
       cleanupUnconfirmed: true,
       cleanup: { method: stopProtocol, confirmed: false, activeProcesses: error.activeProcesses ?? null, receipt },
+      ...(error.memory ? { memory: error.memory } : {}),
     });
     throw Object.assign(error, { reason: "helper-start-failed" });
   } finally {

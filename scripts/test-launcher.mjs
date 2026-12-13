@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, accessSync, closeSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync,
   openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { availableParallelism, hostname } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
@@ -270,6 +270,7 @@ export function reserveCommandResult(result, entry, field, index, runDir, { clip
     : undefined;
   const completed = { ...entry, state: "failed", ended: new Date().toISOString(), code: integer,
     signal: "SIGRTMAX+2147483647", stopped: true, cleanup, error: diagnostic,
+    ...(windowsJob ? { memory: { peakJobCommitBytes: integer, peakProcessCommitBytes: integer } } : {}),
     diagnostics: { text: diagnostic, truncated: true, fallback: "no recognized diagnostic; bounded failure tail" },
     ...(advisories ? { advisories } : {}),
     tests: { executed: integer, passed: integer, failed: integer, ignored: integer,
@@ -277,10 +278,22 @@ export function reserveCommandResult(result, entry, field, index, runDir, { clip
     reported: `the runners' summaries count ${integer} failed tests and the command exited 0` };
   const entries = [...result[field]];
   entries[index] = completed;
+  const longestName = (...values) => values.reduce((best, value) =>
+    typeof value === "string" && value.length > best.length ? value : best, entry.name);
+  const peakJobName = longestName(result.peakCommit?.peakJobSource?.name);
+  const peakProcessName = longestName(result.peakCommit?.peakProcessSource?.name);
   const terminal = { ...result, [field]: entries,
     processCleanup: [...(result.processCleanup ?? []), cleanup],
-    ...(windowsJob ? { runCleanup: { scope: "windows-jobs", confirmed: false, activeProcesses: integer,
-      command: { kind: "preflight", name: entry.name }, disposition: "retain-evidence-and-contact-run-owner" } } : {}),
+    ...(windowsJob ? {
+      runCleanup: { scope: "windows-jobs", confirmed: false, activeProcesses: integer,
+        command: { kind: "preflight", name: entry.name }, disposition: "retain-evidence-and-contact-run-owner" },
+      peakCommit: {
+        peakJobCommitBytes: integer,
+        peakJobSource: { kind: "preflight", name: peakJobName },
+        peakProcessCommitBytes: integer,
+        peakProcessSource: { kind: "preflight", name: peakProcessName },
+      },
+    } : {}),
     sourceIdAfter: result.sourceIdBefore, ended: new Date().toISOString(), state: "failed", exitCode: 1,
     reason: "input-unverified", error: diagnostic, interrupted: true,
     stop: { protocol: posixStopProtocol, runId: result.runId, id: randomUUID(),
@@ -293,6 +306,159 @@ export function reserveCommandResult(result, entry, field, index, runDir, { clip
 
 // Why a run did not pass, as the record's reason token.
 const because = (reason, error) => Object.assign(error, { reason });
+
+const positiveIntText = /^\+?[0-9]+$/u;
+const signedIntText = /^[+-]?[0-9]+$/u;
+const maxInt32 = 0x7fffffff;
+const windowsDefaultBuildJobs = 2;
+const windowsDefaultTestThreads = 8;
+
+function lookupEnvCaseInsensitive(env, upperName) {
+  let matched;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== upperName) continue;
+    if (key === upperName) return value;
+    matched = value;
+  }
+  return matched;
+}
+
+function setEnvCaseInsensitive(env, canonicalName, value) {
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === canonicalName) delete env[key];
+  }
+  if (value !== undefined) env[canonicalName] = value;
+}
+
+function parsePositiveIntEnv(name, raw) {
+  if (!positiveIntText.test(raw)) {
+    throw because("preflight-failed", new Error(`${name} must be a positive integer; got '${raw}'`));
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maxInt32) {
+    throw because("preflight-failed", new Error(`${name} must be a positive integer; got '${raw}'`));
+  }
+  return parsed;
+}
+
+function parseCargoBuildJobsEnv(raw) {
+  if (raw === "default") return "default";
+  if (!signedIntText.test(raw)) {
+    throw because("preflight-failed", new Error(`CARGO_BUILD_JOBS must be a non-zero integer or 'default'; got '${raw}'`));
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed === 0 || parsed < -maxInt32 || parsed > maxInt32) {
+    throw because("preflight-failed", new Error(`CARGO_BUILD_JOBS must be a non-zero integer or 'default'; got '${raw}'`));
+  }
+  return parsed;
+}
+
+// Cap Cargo compilation and test-runner concurrency conservatively on Windows
+// so default FULL runs do not exhaust commit memory on high-core hosts.
+// Non-Windows platforms are returned untouched unless explicitly opted in.
+export function resolveWindowsParallelism(env, { platform = process.platform, cpus = availableParallelism() } = {}) {
+  if (platform !== "win32") return { env, windowsParallelism: null };
+  const available = Number.isSafeInteger(cpus) && cpus > 0 ? cpus : 1;
+  const nextEnv = { ...env };
+  const rawBuildJobs = lookupEnvCaseInsensitive(env, "CARGO_BUILD_JOBS");
+  let buildJobs, buildJobsSource;
+  if (rawBuildJobs !== undefined && rawBuildJobs !== "") {
+    buildJobs = parseCargoBuildJobsEnv(rawBuildJobs);
+    buildJobsSource = "CARGO_BUILD_JOBS";
+  } else {
+    buildJobs = Math.max(1, Math.min(windowsDefaultBuildJobs, available));
+    buildJobsSource = "default";
+  }
+  setEnvCaseInsensitive(nextEnv, "CARGO_BUILD_JOBS", String(buildJobs));
+
+  const rawEngramThreads = lookupEnvCaseInsensitive(env, "ENGRAM_TEST_THREADS");
+  const rawRustThreads = lookupEnvCaseInsensitive(env, "RUST_TEST_THREADS");
+  let testThreads, testThreadsSource;
+  if (rawEngramThreads !== undefined && rawEngramThreads !== "") {
+    testThreads = parsePositiveIntEnv("ENGRAM_TEST_THREADS", rawEngramThreads);
+    testThreadsSource = "ENGRAM_TEST_THREADS";
+    setEnvCaseInsensitive(nextEnv, "ENGRAM_TEST_THREADS", String(testThreads));
+    setEnvCaseInsensitive(nextEnv, "RUST_TEST_THREADS", String(testThreads));
+  } else if (rawRustThreads !== undefined && rawRustThreads !== "") {
+    testThreads = parsePositiveIntEnv("RUST_TEST_THREADS", rawRustThreads);
+    testThreadsSource = "RUST_TEST_THREADS";
+    setEnvCaseInsensitive(nextEnv, "ENGRAM_TEST_THREADS", undefined);
+    setEnvCaseInsensitive(nextEnv, "RUST_TEST_THREADS", String(testThreads));
+  } else {
+    testThreads = Math.max(1, Math.min(windowsDefaultTestThreads, available));
+    testThreadsSource = "default";
+    setEnvCaseInsensitive(nextEnv, "ENGRAM_TEST_THREADS", String(testThreads));
+    setEnvCaseInsensitive(nextEnv, "RUST_TEST_THREADS", String(testThreads));
+  }
+  return {
+    env: nextEnv,
+    windowsParallelism: { buildJobs, buildJobsSource, testThreads, testThreadsSource },
+  };
+}
+
+function recordPeakCommit(result, kind, name, memory) {
+  if (!memory) return;
+  const { peakJobCommitBytes, peakProcessCommitBytes } = memory;
+  const current = result.peakCommit
+    ? {
+      peakJobCommitBytes: result.peakCommit.peakJobCommitBytes ?? null,
+      peakJobSource: result.peakCommit.peakJobSource ? { ...result.peakCommit.peakJobSource } : null,
+      peakProcessCommitBytes: result.peakCommit.peakProcessCommitBytes ?? null,
+      peakProcessSource: result.peakCommit.peakProcessSource ? { ...result.peakCommit.peakProcessSource } : null,
+    }
+    : { peakJobCommitBytes: null, peakJobSource: null, peakProcessCommitBytes: null, peakProcessSource: null };
+  let updated = false;
+  if (Number.isSafeInteger(peakJobCommitBytes) && peakJobCommitBytes >= 0
+      && (current.peakJobCommitBytes === null || peakJobCommitBytes > current.peakJobCommitBytes)) {
+    current.peakJobCommitBytes = peakJobCommitBytes;
+    current.peakJobSource = { kind, name };
+    updated = true;
+  }
+  if (Number.isSafeInteger(peakProcessCommitBytes) && peakProcessCommitBytes >= 0
+      && (current.peakProcessCommitBytes === null || peakProcessCommitBytes > current.peakProcessCommitBytes)) {
+    current.peakProcessCommitBytes = peakProcessCommitBytes;
+    current.peakProcessSource = { kind, name };
+    updated = true;
+  }
+  if (updated) result.peakCommit = current;
+}
+
+function validPeakCommitSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const { kind, name } = source;
+  if (typeof name !== "string") return null;
+  if (kind === "stage" && recordToken.test(name)) return `${kind}:${name}`;
+  if (kind === "preflight" && (recordToken.test(name) || binaryEnvName.test(name))) return `${kind}:${name}`;
+  return null;
+}
+
+function formatWindowsParallelismLine(wp) {
+  if (!wp || typeof wp !== "object") return null;
+  const { buildJobs, buildJobsSource, testThreads, testThreadsSource } = wp;
+  const validBuildJobs = buildJobs === "default"
+    || (Number.isSafeInteger(buildJobs) && buildJobs !== 0 && buildJobs >= -maxInt32 && buildJobs <= maxInt32);
+  if (!validBuildJobs
+      || !["default", "CARGO_BUILD_JOBS"].includes(buildJobsSource)
+      || !Number.isSafeInteger(testThreads) || testThreads <= 0 || testThreads > maxInt32
+      || !["default", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(testThreadsSource)) {
+    return null;
+  }
+  return `windows-parallelism: build_jobs=${buildJobs} (${buildJobsSource}) test_threads=${testThreads} (${testThreadsSource})`;
+}
+
+function formatPeakCommitLine(pc) {
+  if (!pc || typeof pc !== "object") return null;
+  const { peakJobCommitBytes, peakJobSource, peakProcessCommitBytes, peakProcessSource } = pc;
+  const validJob = Number.isSafeInteger(peakJobCommitBytes) && peakJobCommitBytes >= 0;
+  const validProcess = Number.isSafeInteger(peakProcessCommitBytes) && peakProcessCommitBytes >= 0;
+  if (!validJob && !validProcess) return null;
+  const formatMiB = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)}MiB (${bytes}B)`;
+  const jobSource = validJob ? validPeakCommitSource(peakJobSource) : null;
+  const processSource = validProcess ? validPeakCommitSource(peakProcessSource) : null;
+  const jobText = validJob ? `${formatMiB(peakJobCommitBytes)}${jobSource ? ` [${jobSource}]` : ""}` : "unknown";
+  const processText = validProcess ? `${formatMiB(peakProcessCommitBytes)}${processSource ? ` [${processSource}]` : ""}` : "unknown";
+  return `peak-commit: job=${jobText} process=${processText}`;
+}
 
 export function requiredStages(platform = process.platform) {
   const rustCommand = platform === "win32" ? "pwsh" : "sh";
@@ -759,7 +925,8 @@ export async function writeRunTimings(runDir, result) {
   const allTests = [];
   for (const entry of result.stages ?? []) {
     const ms = entry.started && entry.ended ? Math.max(0, Date.parse(entry.ended) - Date.parse(entry.started)) : null;
-    stageSummaries.push({ name: entry.name, state: entry.state, ms, executed: entry.tests?.executed ?? null });
+    stageSummaries.push({ name: entry.name, state: entry.state, ms, executed: entry.tests?.executed ?? null,
+      ...(entry.memory ? { memory: entry.memory } : {}) });
     if (typeof entry.log === "string" && exists(entry.log)) {
       const extracted = await extractStageTimings(entry.log, entry.name);
       allBinaries.push(...extracted.binaries);
@@ -774,6 +941,8 @@ export async function writeRunTimings(runDir, result) {
     state: result.state,
     totalMs,
     slowThresholdMs: SLOW_TEST_THRESHOLD_MS,
+    ...(result.windowsParallelism ? { windowsParallelism: result.windowsParallelism } : {}),
+    ...(result.peakCommit ? { peakCommit: result.peakCommit } : {}),
     stages: stageSummaries,
     slowestBinaries: allBinaries.slice(0, 20),
     slowestTests: allTests.slice(0, 30),
@@ -787,8 +956,14 @@ export async function formatRunTimings(runDir) {
   const timingsPath = join(runDir, "timings.json");
   const data = exists(timingsPath) ? readJson(timingsPath) : await writeRunTimings(runDir, readResults(runDir));
   const lines = [`TIMINGS ${data.runId ?? basename(runDir)} state=${data.state} total_ms=${data.totalMs ?? "unknown"} over_threshold=${data.overThresholdCount}`];
+  const parallelismLine = formatWindowsParallelismLine(data.windowsParallelism);
+  if (parallelismLine) lines.push(`  ${parallelismLine}`);
+  const peakCommitLine = formatPeakCommitLine(data.peakCommit);
+  if (peakCommitLine) lines.push(`  ${peakCommitLine}`);
   for (const stage of data.stages ?? []) {
-    lines.push(`  stage ${stage.name}: ${stage.state} ${stage.ms === null ? "unrun" : `${(stage.ms / 1000).toFixed(2)}s`}${stage.executed !== null ? ` executed=${stage.executed}` : ""}`);
+    const peak = Number.isSafeInteger(stage.memory?.peakJobCommitBytes) && stage.memory.peakJobCommitBytes >= 0
+      ? ` peak_commit=${(stage.memory.peakJobCommitBytes / (1024 * 1024)).toFixed(1)}MiB` : "";
+    lines.push(`  stage ${stage.name}: ${stage.state} ${stage.ms === null ? "unrun" : `${(stage.ms / 1000).toFixed(2)}s`}${stage.executed !== null ? ` executed=${stage.executed}` : ""}${peak}`);
   }
   if (data.slowestBinaries?.length) {
     lines.push("Slowest Rust binaries:");
@@ -1398,8 +1573,9 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     control?.check();
     const { log } = entry;
     const windowsJob = control && request.stopProtocol === stopProtocol;
-    const retainCleanup = (cleanup) => {
+    const retainCleanup = (cleanup, memory) => {
       entry.cleanup = cleanup;
+      if (memory) entry.memory = memory;
       windowsStopCommand = { kind, entry };
     };
     let outcome;
@@ -1423,19 +1599,23 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     } catch (error) {
       if (error.cleanupUnconfirmed === true) {
         cleanupUnconfirmed = true;
-        if (windowsJob) retainCleanup(error.cleanup);
+        if (windowsJob) {
+          retainCleanup(error.cleanup, error.memory);
+          if (error.memory) recordPeakCommit(result, kind, entry.name, error.memory);
+        }
       }
       else if (control && !error.reason) error.reason = "helper-start-failed";
       throw error;
     }
     if (outcome.cleanup) (result.processCleanup ??= []).push(outcome.cleanup);
+    if (outcome.memory) recordPeakCommit(result, kind, entry.name, outcome.memory);
     if (outcome.error) outcome.error = boundedRunError(outcome.error, runDir);
     // A normal exit may race with a stop during supervisor teardown. Record
     // that command's normal result before checking for a between-command stop.
     if (windowsJob && !outcome.stopped) return outcome;
     try { control?.check(); }
     catch (error) {
-      if (windowsJob && error.reason === "stopped") retainCleanup(outcome.cleanup);
+      if (windowsJob && error.reason === "stopped") retainCleanup(outcome.cleanup, outcome.memory);
       throw error;
     }
     return outcome;
@@ -1557,6 +1737,12 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     }
     await ready();
     control?.check();
+    const parallelism = resolveWindowsParallelism(childEnv);
+    childEnv = parallelism.env;
+    if (parallelism.windowsParallelism) {
+      result.windowsParallelism = parallelism.windowsParallelism;
+      save(resultPath, result);
+    }
     if (!Array.isArray(request.stages) || request.stages.length === 0) throw new Error("at least one stage is required");
     const names = new Set();
     for (const stage of request.stages) {
@@ -1885,6 +2071,10 @@ function renderCompletion(runDir, request, result, now) {
   if (registration) lines.push(registration);
   const hostWait = ownRunWaitLine(result.hostWait);
   if (hostWait) lines.push(hostWait);
+  const parallelismLine = formatWindowsParallelismLine(result.windowsParallelism);
+  if (parallelismLine) lines.push(parallelismLine);
+  const peakCommitLine = formatPeakCommitLine(result.peakCommit);
+  if (peakCommitLine) lines.push(peakCommitLine);
   if (request.input === "commit") {
     const input = result.input;
     const objectId = (value) => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value) ? value : "unknown";
