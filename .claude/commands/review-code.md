@@ -19,7 +19,7 @@ tracker, spawn agents, or launch nested review commands.** The writable
 Run only read-only inspection commands:
 
 ```bash
-git rev-parse HEAD
+git show -s --format="%H %T %P" HEAD
 git status --porcelain --untracked-files=all
 git diff --submodule=diff BASE COMMIT
 ```
@@ -49,10 +49,15 @@ commands run, not a Codex reviewer's shell:
   check. When raw bytes matter, report what the parent needs to verify
   directly under [section 3](review-changes.md#3-freeze-the-review-input).
 
-Cite the parent's complete `source_id` record and read the whole committed
-diff, including added files, as described in [/review-changes section 3](review-changes.md#3-freeze-the-review-input).
-At the start and end, confirm that HEAD equals the record's commit and the
-checkout is clean. Report the root, diff scope and both boundary checks.
+Use only the parent's complete `source_id` for input identity. Take
+`git_delta.sha256` as supplied. Never hash files, patches or command output.
+Report a missing, incomplete or mismatched record as an evidence gap.
+
+At the start and end, cite the record locator and check the commit, tree,
+sole parent and clean checkout against the supplied record and base.
+Read the whole committed diff, including added files, as described in
+[/review-changes section 3](review-changes.md#3-freeze-the-review-input).
+Report the root, diff scope and both boundary checks.
 
 If Git inspection is still refused and you cannot see some or all of the diff,
 say so under Coverage in the result. Name what you could not see and how you
