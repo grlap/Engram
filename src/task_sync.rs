@@ -25,6 +25,8 @@ pub mod driver;
 pub mod evidence;
 pub mod exchange;
 pub(crate) mod file_lock;
+#[cfg(test)]
+pub(crate) mod folder_counts;
 pub mod folder_plan;
 pub mod folder_resolution;
 pub mod notes;
@@ -115,6 +117,7 @@ pub(crate) const SELECTED_COMMIT_PROVENANCE: &str = "task_sync_selected_commit";
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDocument {
+    #[cfg_attr(test, serde(deserialize_with = "folder_counts::document_id"))]
     pub id: WorkId,
     pub external_ref: Option<String>,
     pub title: String,

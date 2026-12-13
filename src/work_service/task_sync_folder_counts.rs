@@ -5,7 +5,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -21,7 +21,7 @@ use crate::{
         self, FORMAT, ProjectDocument, TaskDocument, TaskTree,
         data_worktree::DataWorktree,
         directory::{self, DestinationBasis},
-        git,
+        folder_counts, git,
         progress::ExportProfile,
     },
 };
@@ -339,6 +339,9 @@ struct Phase {
     file_reads: usize,
     blob_reads: usize,
     decodes: usize,
+    task_decodes: usize,
+    adjacency_visits: usize,
+    validation_visits: usize,
 }
 
 fn reset() {
@@ -358,6 +361,7 @@ fn observed(route: &str, written: usize, removed: usize) -> Phase {
             .filter(|path| path.starts_with(".engram/tasks/"))
             .count(),
         decodes: crate::canonical::canonical_decode_count(),
+        ..Phase::default()
     }
 }
 
@@ -375,11 +379,14 @@ pub(super) struct Exchange {
 
 impl Exchange {
     pub(super) fn new(size: usize) -> Self {
-        let exchange = Self::unborn(size);
-        directory::write_data_folder(&exchange.data(), &exchange.tree, &profile()).unwrap();
-        exchange.commit("Publish the shared planning");
-        exchange.enrol(&exchange.a);
-        exchange
+        Self::unborn(size).publish()
+    }
+
+    fn publish(self) -> Self {
+        directory::write_data_folder(&self.data(), &self.tree, &profile()).unwrap();
+        self.commit("Publish the shared planning");
+        self.enrol(&self.a);
+        self
     }
 
     pub(super) fn with_peer(size: usize) -> (Self, Host) {
@@ -741,24 +748,68 @@ fn assert_export_git_counts(cases: [(usize, &[usize]); 2]) {
     );
 }
 
+fn start_phase() {
+    reset();
+    folder_counts::start();
+}
+
+fn check_phase(mut phase: Phase, scope: &[WorkId], new_file: Option<WorkId>) -> Phase {
+    let visits = folder_counts::finish();
+    phase.task_decodes = visits.decoded.len();
+    phase.adjacency_visits = visits.edges_examined.len();
+    phase.validation_visits = visits.validated.len();
+
+    let expected = scope.iter().copied().collect::<BTreeSet<_>>();
+    // The first export creates the new file without a preimage to decode.
+    let decoded = visits
+        .decoded
+        .into_iter()
+        .chain(new_file)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(decoded, expected, "{phase:?}");
+    let examined = visits.edges_examined.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(examined, expected, "{phase:?}");
+    let validated = visits.validated.into_iter().collect::<BTreeSet<_>>();
+    if phase.written == 0 {
+        // Imports validate the connected components before and after the change.
+        assert_eq!(validated, expected, "{phase:?}");
+    } else {
+        assert!(validated.is_subset(&expected), "{phase:?}");
+    }
+    phase
+}
+
 /// The phases of one exchange cycle over a shared folder of `size` tasks.
 fn measure(size: usize) -> [Phase; 5] {
-    let (exchange, peer) = Exchange::with_peer(size);
+    let mut exchange = Exchange::unborn(size);
+    // Each direction touches an unchanged prerequisite in SQLite. Neither
+    // prerequisite should require opening its file or reading its Git blob.
+    let ids = exchange.ids();
+    exchange.tree.tasks[0].prerequisites.push(ids[6]);
+    exchange.tree.tasks[10].prerequisites.push(ids[7]);
+    let exchange = exchange.publish();
+    let peer = exchange.new_peer();
+    exchange.enrol(&peer);
     let (a, b, tree, checkout) = (&exchange.a, &peer, &exchange.tree, &exchange.checkout);
     let data = || exchange.data();
     let commit = |subject: &str| exchange.commit(subject);
     let now = fixture_now;
-    let ids = exchange.ids();
 
     // A edits five tasks and adds one; its export writes those six files.
     a.rename(&ids[..5], "edited on A");
     let added = a.add("added on A");
-    reset();
+    start_phase();
     let receipt = a
         .service
         .export_task_sync_data_folder(&data(), &profile(), false, None, now())
         .unwrap();
-    let export = observed(receipt.route, receipt.written, receipt.removed);
+    let mut forward = ids[..5].to_vec();
+    forward.push(added);
+    let export = check_phase(
+        observed(receipt.route, receipt.written, receipt.removed),
+        &forward,
+        Some(added),
+    );
     commit("Publish the exact five edits and addition");
     let confirmation = a
         .service
@@ -776,12 +827,13 @@ fn measure(size: usize) -> [Phase; 5] {
     commit("Remove one task in the peer resolution");
 
     // B reads only the seven changed paths, then nothing on a repeat.
-    reset();
+    start_phase();
     let receipt = b
         .service
         .import_task_sync_data_folder(&data(), None, false, false, None, now())
         .unwrap();
-    let import = observed(receipt.route, 0, 0);
+    forward.extend([removed, ids[6]]);
+    let import = check_phase(observed(receipt.route, 0, 0), &forward, None);
     assert_eq!(
         b.title(ids[0]),
         format!("{} edited on A", tree.tasks[0].title)
@@ -795,31 +847,37 @@ fn measure(size: usize) -> [Phase; 5] {
             .lifecycle,
         WorkLifecycle::Cancelled
     );
-    reset();
+    start_phase();
     let receipt = b
         .service
         .import_task_sync_data_folder(&data(), None, false, false, None, now())
         .unwrap();
-    let repeat = observed(receipt.route, 0, 0);
+    let repeat = check_phase(observed(receipt.route, 0, 0), &[], None);
     a.service
         .import_task_sync_data_folder(&data(), None, false, false, None, now())
         .unwrap();
 
     // The reverse direction: B edits five other tasks and A takes them.
     b.rename(&ids[10..15], "edited on B");
-    reset();
+    start_phase();
     let receipt = b
         .service
         .export_task_sync_data_folder(&data(), &profile(), false, None, now())
         .unwrap();
-    let reverse_export = observed(receipt.route, receipt.written, receipt.removed);
+    let mut reverse = ids[10..15].to_vec();
+    let reverse_export = check_phase(
+        observed(receipt.route, receipt.written, receipt.removed),
+        &reverse,
+        None,
+    );
     commit("Edit five tasks on B");
-    reset();
+    start_phase();
     let receipt = a
         .service
         .import_task_sync_data_folder(&data(), None, false, false, None, now())
         .unwrap();
-    let reverse_import = observed(receipt.route, 0, 0);
+    reverse.push(ids[7]);
+    let reverse_import = check_phase(observed(receipt.route, 0, 0), &reverse, None);
     assert_eq!(
         a.title(ids[10]),
         format!("{} edited on B", tree.tasks[10].title)
@@ -876,6 +934,19 @@ fn assert_folder_route_counts(small_size: usize, large_size: usize) {
         );
     }
     for (small, large) in small.iter().zip(&large) {
+        assert_eq!(
+            (
+                small.task_decodes,
+                small.adjacency_visits,
+                small.validation_visits
+            ),
+            (
+                large.task_decodes,
+                large.adjacency_visits,
+                large.validation_visits
+            ),
+            "task or graph work changed with unrelated project size: {small:?} vs {large:?}"
+        );
         assert!(
             large.decodes <= small.decodes + 16,
             "{} decodes grew from {} at {small_size} tasks to {} at {large_size}",

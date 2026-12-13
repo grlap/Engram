@@ -678,6 +678,8 @@ fn validate_planning_graph_indexed(
     let mut ids = HashSet::with_capacity(items.len());
     let mut refs = HashSet::with_capacity(items.len());
     for item in items {
+        #[cfg(test)]
+        crate::task_sync::folder_counts::validate_node(item.work_id);
         count_graph_validation_work(1);
         if !ids.insert(item.work_id) {
             return Err(corrupt("duplicate work id"));

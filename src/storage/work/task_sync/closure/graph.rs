@@ -105,6 +105,8 @@ fn edges(kind: &str, scope: &str, task: &TaskDocument) -> BTreeSet<Edge> {
 pub(in crate::storage::work::task_sync) fn document_edges(
     task: &TaskDocument,
 ) -> BTreeSet<(&'static str, WorkId)> {
+    #[cfg(test)]
+    crate::task_sync::folder_counts::examine_edges(task.id);
     task.parent_id
         .into_iter()
         .map(|id| ("parent", id))
