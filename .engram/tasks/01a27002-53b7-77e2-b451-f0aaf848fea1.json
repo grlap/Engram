@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1947d-b015-7fa2-b76c-dd205a1454a3",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Extended the ordinary folder exchange regression with test-only per-ID task deserialization, adjacency and graph validation counts. The measured operations were identical at 16, 36, 200 and 2,000 tasks. The unchanged repeat touched no task documents or graph nodes. The scale benchmark remains opt-in, with existing I/O assertions and durable behavior preserved.",
+    "completed_at": "2026-12-13T17:38:08.172903600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
