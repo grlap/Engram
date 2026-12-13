@@ -3,6 +3,7 @@ use crate::domain::{
     AcceptanceEvaluationMode, AcceptanceEvaluationPolicy, MechanicalBasis, ProvenanceLink,
     ProvenanceRelation,
 };
+use crate::storage::{control_policy_version_load_count, reset_control_policy_version_load_count};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +168,7 @@ fn policy_receipts_replay_after_restart_and_later_heads_and_doctor_names_corrupt
             )
             .unwrap();
         let changed_id = receipt_id(&changed, "active_policy");
+        reset_control_policy_version_load_count();
         let noop = selection
             .apply(
                 &mut store,
@@ -178,6 +180,10 @@ fn policy_receipts_replay_after_restart_and_later_heads_and_doctor_names_corrupt
             )
             .unwrap();
         assert_eq!(noop["changed"], false);
+        assert_eq!(noop["active_policy"], changed["active_policy"]);
+        assert_eq!(noop["previous_policy"], changed["previous_policy"]);
+        // Verify each of the two epochs once, without reloading the active version.
+        assert_eq!(control_policy_version_load_count(), 2);
         drop(store);
         let mut store = SqliteStore::open(&database).unwrap();
         selection

@@ -75,7 +75,7 @@ impl SqliteStore {
             transaction.commit()?;
             return Ok(receipt);
         }
-        let current = Self::verify_control_policy_history(&transaction)?;
+        let (current, active_policy) = Self::load_verified_control_policy(&transaction)?;
         if let Some(expected) = expected_policy
             && expected != &current.policy_id
         {
@@ -84,20 +84,14 @@ impl SqliteStore {
                 current: current.policy_id,
             });
         }
-        let (active_policy, _) =
-            Self::load_control_policy_version(&transaction, &current.policy_id)?;
-        let current_rule_set = current.obligation_rule_set.clone();
-        let current_bytes = Self::load_control_object_bytes(
-            &transaction,
-            &current_rule_set,
-            "obligation_rule_set",
-        )?;
-        if current_bytes == requested.bytes() {
-            let (policy, _) = Self::load_control_policy_version(&transaction, &current.policy_id)?;
+        let current_rule_set = current.obligation_rule_set;
+        let current_object =
+            Self::load_control_object(&transaction, &current_rule_set, "obligation_rule_set")?;
+        if current_object.bytes() == requested.bytes() {
             let receipt = ObligationRuleSetUpdateReceipt {
                 changed: false,
                 active_policy: current.policy_id,
-                previous_policy: policy.previous_policy,
+                previous_policy: active_policy.previous_policy,
                 authority: current.authority_id,
                 policy_epoch: current.epoch,
                 previous_rule_set: Some(current_rule_set.clone()),
@@ -299,7 +293,7 @@ impl SqliteStore {
             transaction.commit()?;
             return Ok(receipt);
         }
-        let current = Self::verify_control_policy_history(&transaction)?;
+        let (current, active_policy) = Self::load_verified_control_policy(&transaction)?;
         if let Some(expected) = expected_policy
             && expected != &current.policy_id
         {
@@ -308,8 +302,6 @@ impl SqliteStore {
                 current: current.policy_id,
             });
         }
-        let (active_policy, _) =
-            Self::load_control_policy_version(&transaction, &current.policy_id)?;
         let previous_acceptance_evaluation = active_policy.acceptance_evaluation.normalized();
         if previous_acceptance_evaluation == acceptance_evaluation {
             let receipt = crate::storage::AcceptanceEvaluationPolicyUpdateReceipt {

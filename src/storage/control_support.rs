@@ -63,16 +63,23 @@ impl SqliteStore {
     pub(super) fn verify_control_policy_history(
         connection: &Connection,
     ) -> Result<ControlPolicyProjection, StoreError> {
+        Self::load_verified_control_policy(connection).map(|(projection, _)| projection)
+    }
+
+    /// Return the active policy from the same snapshot as its verified history.
+    pub(super) fn load_verified_control_policy(
+        connection: &Connection,
+    ) -> Result<(ControlPolicyProjection, ControlPolicy), StoreError> {
         work::on_one_snapshot(connection, |connection| {
             let (projection, active_policy, active_authority) =
-                Self::load_control_policy_head(connection)?;
+                Self::load_control_policy_head_on_snapshot(connection)?;
             Self::verify_control_policy_chain(
                 connection,
                 &projection.policy_id,
                 &active_policy,
                 active_authority,
             )?;
-            Ok(projection)
+            Ok((projection, active_policy))
         })
     }
 
@@ -180,14 +187,13 @@ impl SqliteStore {
                     "control policy version {policy_id} is missing"
                 ))
             })?;
-        let policy_bytes =
-            Self::load_control_object_bytes(connection, policy_id, "control_policy")?;
-        if policy_bytes != projected_json {
+        let policy_object = Self::load_control_object(connection, policy_id, "control_policy")?;
+        if policy_object.bytes() != projected_json.as_slice() {
             return Err(StoreError::InvalidControlProjection(format!(
                 "control policy {policy_id} projection bytes do not match the canonical object"
             )));
         }
-        let policy: ControlPolicy = CanonicalObject::stored(policy_id, policy_bytes)?.decode()?;
+        let policy: ControlPolicy = policy_object.decode()?;
         let stored_authority = ObjectId::from_stored(authority_id.clone())
             .ok_or(StoreError::InvalidStoredKey(authority_id))?;
         if policy.policy_epoch.0 != projected_epoch || policy.authority != stored_authority {
@@ -196,14 +202,13 @@ impl SqliteStore {
             )));
         }
         Self::validate_control_policy_shape(&policy)?;
-        let authority_bytes = Self::load_control_object_bytes(
+        let authority_object = Self::load_control_object(
             connection,
             &policy.authority,
             "project_policy_authority_decision",
         )?;
-        let authority: ProjectPolicyAuthorityDecision =
-            CanonicalObject::stored(&policy.authority, authority_bytes.clone())?.decode()?;
-        if authority_bytes.len() > MAX_CONTROL_POLICY_AUTHORITY_BYTES {
+        let authority: ProjectPolicyAuthorityDecision = authority_object.decode()?;
+        if authority_object.bytes().len() > MAX_CONTROL_POLICY_AUTHORITY_BYTES {
             return Err(StoreError::InvalidControlProjection(format!(
                 "control policy {policy_id} authority exceeds its canonical byte limit"
             )));
@@ -225,11 +230,11 @@ impl SqliteStore {
         Ok((policy, authority))
     }
 
-    pub(super) fn load_control_object_bytes(
+    pub(super) fn load_control_object(
         connection: &Connection,
         record_id: &ObjectId,
         expected_kind: &str,
-    ) -> Result<Vec<u8>, StoreError> {
+    ) -> Result<CanonicalObject, StoreError> {
         let (stored_kind, bytes): (String, Vec<u8>) = connection
             .query_row(
                 "SELECT object_kind, canonical_json FROM objects WHERE object_id = ?1",
@@ -249,8 +254,7 @@ impl SqliteStore {
                 requested: expected_kind.into(),
             });
         }
-        CanonicalObject::stored(record_id, bytes.clone())?;
-        Ok(bytes)
+        CanonicalObject::stored(record_id, bytes)
     }
 
     pub(super) fn validate_control_policy_shape(policy: &ControlPolicy) -> Result<(), StoreError> {
