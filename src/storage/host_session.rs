@@ -38,16 +38,6 @@ fn scoped_key(project: &ProjectId, session: &SessionId, key: &str) -> Result<Str
     serde_json::to_string(&(project, session, key)).map_err(StoreError::Json)
 }
 
-pub(super) fn verify_work_receipt_on(
-    connection: &Connection,
-    operation: &str,
-    key: &str,
-    request_hash: &str,
-    bytes: &[u8],
-) -> Result<(), StoreError> {
-    verify_work_receipt_with_obligations_on(connection, operation, key, request_hash, bytes, None)
-}
-
 pub(super) fn verify_work_receipt_with_obligations_on(
     connection: &Connection,
     operation: &str,
@@ -152,8 +142,6 @@ impl HostSessionAuthority {
         };
         let operation = work_operation(operation)?;
         let key = scoped_key(project, session, key)?;
-        let bytes = serde_json::to_vec(&stored)?;
-        verify_work_receipt_on(tx, operation, &key, intent.key().as_str(), &bytes)?;
         work::persist_operation_result(tx, operation, &key, intent.key(), &stored)
     }
 
@@ -169,6 +157,12 @@ impl HostSessionAuthority {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostReplaySource {
+    LegacyControl,
+    WorkOperation,
+}
+
 impl SqliteStore {
     /// Read an exact preserved historical receipt or an ordinary work receipt.
     /// No historical operation is executed or settled by this lookup.
@@ -180,10 +174,22 @@ impl SqliteStore {
         key: &str,
         intent_hash: &ObjectId,
     ) -> Result<Option<T>, StoreError> {
+        Self::replay_host_operation_with_source(tx, project, session, operation, key, intent_hash)
+            .map(|replayed| replayed.map(|(receipt, _)| receipt))
+    }
+
+    pub(super) fn replay_host_operation_with_source<T: DeserializeOwned>(
+        tx: &Transaction<'_>,
+        project: &ProjectId,
+        session: &SessionId,
+        operation: &str,
+        key: &str,
+        intent_hash: &ObjectId,
+    ) -> Result<Option<(T, HostReplaySource)>, StoreError> {
         if let Some(receipt) =
             SqliteStore::replay_control_operation(tx, session, operation, key, intent_hash)?
         {
-            return Ok(Some(receipt));
+            return Ok(Some((receipt, HostReplaySource::LegacyControl)));
         }
         let work_operation = work_operation(operation)?;
         let original_key = key;
@@ -205,10 +211,18 @@ impl SqliteStore {
                 key: original_key.into(),
             });
         }
-        verify_work_receipt_on(tx, work_operation, &key, &hash, &bytes)?;
         let receipt: WorkHostReceipt = serde_json::from_slice(&bytes)?;
+        if receipt.project_id != *project
+            || receipt.session_id != *session
+            || receipt.operation != operation
+            || receipt.idempotency_key != original_key
+        {
+            return Err(StoreError::InvalidWorkProjection(
+                "ordinary host receipt scope or intent differs".into(),
+            ));
+        }
         serde_json::from_value(receipt.result)
-            .map(Some)
+            .map(|result| Some((result, HostReplaySource::WorkOperation)))
             .map_err(StoreError::Json)
     }
 
@@ -248,5 +262,175 @@ impl SqliteStore {
             rusqlite::params![session.0, token, now.timestamp_millis()],
         )?;
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_receipt_persist_and_replay_skip_doctor_crosscheck_while_preserving_scope_conflict_and_doctor()
+     {
+        let mut store = SqliteStore::open_in_memory().expect("in-memory store");
+        let project = ProjectId("project-host-session".into());
+        let session = SessionId(uuid::Uuid::now_v7().to_string());
+        let intent = CanonicalObject::freeze(&serde_json::json!({
+            "kind": "synthetic_intent",
+            "key": "op-1",
+        }))
+        .expect("intent");
+        let other_intent = CanonicalObject::freeze(&serde_json::json!({
+            "kind": "synthetic_intent",
+            "key": "op-2",
+        }))
+        .expect("other intent");
+        let missing_record = ObjectId::mint();
+        let receipt_value = serde_json::json!({ "event": missing_record.as_str() });
+        let now = Utc::now();
+
+        // Persist writes the receipt directly without invoking doctor cross-table checks
+        // against `objects` (the synthetic `event` object does not exist).
+        super::super::control_runtime::control_lifecycle_transaction(&mut store.connection, |tx| {
+            HostSessionAuthority::Work.persist(
+                tx,
+                &project,
+                &session,
+                "named_root_bind",
+                "k1",
+                &intent,
+                &receipt_value,
+                now,
+            )
+        })
+        .expect("persist without doctor self-check");
+
+        // Operational replay succeeds with a single decode and classifies as WorkOperation.
+        let replayed = super::super::control_runtime::control_lifecycle_transaction(
+            &mut store.connection,
+            |tx| {
+                SqliteStore::replay_host_operation_with_source::<serde_json::Value>(
+                    tx,
+                    &project,
+                    &session,
+                    "named_root_bind",
+                    "k1",
+                    intent.key(),
+                )
+            },
+        )
+        .expect("replay work receipt");
+        assert_eq!(
+            replayed,
+            Some((receipt_value.clone(), HostReplaySource::WorkOperation))
+        );
+
+        // Idempotency conflict detection remains enforced on request_hash mismatch.
+        let conflict = super::super::control_runtime::control_lifecycle_transaction(
+            &mut store.connection,
+            |tx| {
+                SqliteStore::replay_host_operation_with_source::<serde_json::Value>(
+                    tx,
+                    &project,
+                    &session,
+                    "named_root_bind",
+                    "k1",
+                    other_intent.key(),
+                )
+            },
+        );
+        assert!(matches!(
+            conflict,
+            Err(StoreError::ControlOperationIdempotencyConflict { ref operation, ref key })
+                if operation == "named_root_bind" && key == "k1"
+        ));
+
+        // Doctor still catches the missing canonical target object via verify_work_receipt_with_obligations_on.
+        let report = store.verify_all().expect("doctor report");
+        assert!(
+            !report.is_healthy()
+                && report
+                    .invalid_work_records
+                    .iter()
+                    .any(|entry| entry.contains("host_named_root_bind")),
+            "expected doctor to flag synthetic receipt with missing target object: {report:?}"
+        );
+
+        // Tampering an envelope scope field is rejected on replay.
+        let key = scoped_key(&project, &session, "k1").expect("scoped key");
+        let other_project = ProjectId("project-other".into());
+        let mismatched = WorkHostReceipt {
+            project_id: other_project,
+            session_id: session.clone(),
+            operation: "named_root_bind".into(),
+            idempotency_key: "k1".into(),
+            intent: serde_json::from_slice(intent.bytes()).expect("intent json"),
+            result: receipt_value,
+        };
+        store
+            .connection
+            .execute(
+                "UPDATE work_operation_results SET result_json = ?1
+                 WHERE operation = 'host_named_root_bind' AND idempotency_key = ?2",
+                params![serde_json::to_vec(&mismatched).expect("bytes"), key],
+            )
+            .expect("overwrite scope");
+        let scope_err = super::super::control_runtime::control_lifecycle_transaction(
+            &mut store.connection,
+            |tx| {
+                SqliteStore::replay_host_operation_with_source::<serde_json::Value>(
+                    tx,
+                    &project,
+                    &session,
+                    "named_root_bind",
+                    "k1",
+                    intent.key(),
+                )
+            },
+        );
+        assert!(matches!(
+            scope_err,
+            Err(StoreError::InvalidWorkProjection(ref message))
+                if message.contains("scope or intent differs")
+        ));
+    }
+
+    #[test]
+    fn replay_host_operation_classifies_legacy_control_rows() {
+        let mut store = SqliteStore::open_in_memory().expect("in-memory store");
+        let project = ProjectId("project-legacy".into());
+        let session = SessionId(uuid::Uuid::now_v7().to_string());
+        let intent =
+            CanonicalObject::freeze(&serde_json::json!({ "legacy": true })).expect("intent");
+        let payload = serde_json::json!({ "event": ObjectId::mint().as_str() });
+        store
+            .connection
+            .execute(
+                "INSERT INTO control_operation_results
+                 (session_id, operation, idempotency_key, intent_hash, intent_json, result_json, created_at_ms)
+                 VALUES (?1, 'named_root_bind', 'legacy-k1', ?2, ?3, ?4, 1790000000000)",
+                params![
+                    session.0,
+                    intent.key().as_str(),
+                    intent.bytes(),
+                    crate::canonical::canonical_bytes(&payload).expect("canonical payload"),
+                ],
+            )
+            .expect("seed legacy row");
+        let replayed = super::super::control_runtime::control_lifecycle_transaction(
+            &mut store.connection,
+            |tx| {
+                SqliteStore::replay_host_operation_with_source::<serde_json::Value>(
+                    tx,
+                    &project,
+                    &session,
+                    "named_root_bind",
+                    "legacy-k1",
+                    intent.key(),
+                )
+            },
+        )
+        .expect("replay legacy row");
+        assert_eq!(replayed, Some((payload, HostReplaySource::LegacyControl)));
     }
 }

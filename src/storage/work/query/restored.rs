@@ -297,9 +297,6 @@ impl VerifiedDurableEpisodeBounds {
 /// probes only the first and last `generation_index` entries on the
 /// `(work_id, generation_index)` primary key index, keeping SQLite VM steps
 /// constant regardless of how many restored generations a task accumulates.
-#[cfg(test)]
-pub(in crate::storage) const RESTORED_DENSE_COVERAGE_SQL: &str = RESTORED_DENSE_COVERAGE_SQL_INNER;
-
 const RESTORED_DENSE_COVERAGE_SQL_INNER: &str = "SELECT COALESCE(cov.row_count, 0),
             (SELECT r.generation_index
              FROM work_restored_records AS r
@@ -318,9 +315,6 @@ const RESTORED_DENSE_COVERAGE_SQL_INNER: &str = "SELECT COALESCE(cov.row_count, 
 
 /// O(1) head object-binding verification query using the
 /// `objects_work_restored_record_binding` covering index without reading BLOBs.
-#[cfg(test)]
-pub(in crate::storage) const RESTORED_HEAD_BINDING_SQL: &str = RESTORED_HEAD_BINDING_SQL_INNER;
-
 const RESTORED_HEAD_BINDING_SQL_INNER: &str =
     "SELECT EXISTS(
          SELECT 1
@@ -1274,4 +1268,256 @@ pub(super) fn restored_work_evidence_for_item(
             },
         )
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::work::test_support::{actor, at, claim, root_request};
+    use crate::storage::{SqliteStore, TaskSyncFolderApply};
+    use crate::task_sync::progress::ExportProfile;
+    use crate::task_sync::{SharedActor, SharedCompletion};
+    use crate::{DevelopmentNoopRedactor, ProjectId};
+
+    fn measure_coverage_steps(conn: &Connection, work_id: WorkId) -> (i32, i32) {
+        let mut stmt = conn.prepare(RESTORED_DENSE_COVERAGE_SQL_INNER).unwrap();
+        let (_count, _min_g, max_g, _valid): (i64, Option<i64>, Option<i64>, i64) = stmt
+            .query_row([work_id.0.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        let cov_vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        let cov_scan = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+        let head_id: String = conn
+            .query_row(
+                "SELECT record_id FROM work_restored_records
+                 WHERE work_id = ?1 AND generation_index = ?2",
+                params![work_id.0.to_string(), max_g.unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut head_stmt = conn.prepare(RESTORED_HEAD_BINDING_SQL_INNER).unwrap();
+        let head_ok: bool = head_stmt
+            .query_row(
+                params![work_id.0.to_string(), max_g.unwrap(), head_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(head_ok);
+        (
+            cov_vm + head_stmt.get_status(rusqlite::StatementStatus::VmStep),
+            cov_scan + head_stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+        )
+    }
+
+    #[test]
+    fn restored_dense_coverage_and_head_binding_stay_o1_with_covering_index() {
+        let project = ProjectId("restored-plan-check".into());
+        let profile = ExportProfile {
+            include_notes: false,
+            origin_machine: Some("host-plan".into()),
+        };
+
+        // Grow a restored task from 2 to 10 generations via supported folder applies.
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let item = store
+            .create_work(
+                &root_request(&project.0, "Constant O(1) restored plan check", 1),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let b0 = store.export_task_sync_folder(&project, &profile).unwrap();
+        let mut tree = b0.tree.clone();
+        tree.tasks[0].lifecycle = WorkLifecycle::Completed;
+        tree.tasks[0].completion = Some(SharedCompletion {
+            summary: "Corr-0".into(),
+            completed_at: at(2),
+            actor: SharedActor {
+                actor_id: "remote-plan".into(),
+                actor_kind: "agent".into(),
+            },
+        });
+        store
+            .apply_task_sync_folder(
+                TaskSyncFolderApply {
+                    project: &project,
+                    actor: &actor("importer"),
+                    tree: &tree,
+                    export_basis: &b0.export_basis,
+                    profile: &profile,
+                    complete: true,
+                    now: at(3),
+                },
+                "plan-corr-0",
+            )
+            .unwrap();
+
+        let mut vm_at_2 = None;
+        for step in 1..10_i64 {
+            let b = store.export_task_sync_folder(&project, &profile).unwrap();
+            let mut next = b.tree.clone();
+            next.tasks[0].completion.as_mut().unwrap().summary = format!("Corr-{step}");
+            store
+                .apply_task_sync_folder(
+                    TaskSyncFolderApply {
+                        project: &project,
+                        actor: &actor("importer"),
+                        tree: &next,
+                        export_basis: &b.export_basis,
+                        profile: &profile,
+                        complete: true,
+                        now: at(3 + step),
+                    },
+                    &format!("plan-corr-{step}"),
+                )
+                .unwrap();
+            if step == 1 {
+                let cov_plan: String = store
+                    .connection
+                    .prepare(&format!(
+                        "EXPLAIN QUERY PLAN {RESTORED_DENSE_COVERAGE_SQL_INNER}"
+                    ))
+                    .unwrap()
+                    .query_map([item.work_id.0.to_string()], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .join("\n");
+                assert!(
+                    cov_plan.contains("SEARCH cov USING PRIMARY KEY")
+                        && !cov_plan.contains("SCAN work_")
+                        && !cov_plan.contains("SCAN objects")
+                        && !cov_plan.contains("TEMP B-TREE"),
+                    "dense-coverage check must use work_restored_coverage by PK with no table scan:\n{cov_plan}"
+                );
+                let head_plan: String = store
+                    .connection
+                    .prepare(&format!(
+                        "EXPLAIN QUERY PLAN {RESTORED_HEAD_BINDING_SQL_INNER}"
+                    ))
+                    .unwrap()
+                    .query_map(params![item.work_id.0.to_string(), 1_i64, "dummy"], |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .join("\n");
+                assert!(
+                    head_plan.contains("USING COVERING INDEX objects_work_restored_record_binding"),
+                    "head object-binding check must use covering index without reading BLOBs:\n{head_plan}"
+                );
+                let (vm, scans) = measure_coverage_steps(&store.connection, item.work_id);
+                assert_eq!(scans, 0);
+                vm_at_2 = Some(vm);
+            }
+        }
+        let (vm_at_10, scans_at_10) = measure_coverage_steps(&store.connection, item.work_id);
+        assert_eq!(scans_at_10, 0);
+        assert_eq!(
+            vm_at_10,
+            vm_at_2.unwrap(),
+            "dense-coverage SQLite VM steps must remain O(1) as restored generations grow"
+        );
+
+        // Compare against a two-generation restored task carrying a large 60-note history payload
+        // in generation 0: SQLite VM steps must remain identical with zero BLOB reads.
+        let mut big_source = SqliteStore::open_in_memory().unwrap();
+        let big_item = big_source
+            .create_work(
+                &root_request(&project.0, "Large older restored history payload", 1),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let big_held = claim(&mut big_source, &big_item, "note-writer", "big-c", 2, 300);
+        let big_body = "x".repeat(2048);
+        for idx in 0..60 {
+            big_source
+                .record_work_note(
+                    &crate::domain::RecordWorkNoteRequest {
+                        status: false,
+                        work_id: big_item.work_id,
+                        run_id: big_held.run_id,
+                        expected_work_revision: big_item.revision,
+                        holder: big_held.holder.clone(),
+                        claim_id: big_held.claim_id,
+                        claim_fence: big_held.fence,
+                        summary: format!("note-{idx}: {big_body}"),
+                        refs: Vec::new(),
+                        actor: actor("note-writer"),
+                        idempotency_key: format!("big-note-{idx}"),
+                        recorded_at: at(2),
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap();
+        }
+        let snap0 = big_source
+            .save_work_graph_snapshot(
+                &project,
+                &actor("saver-0"),
+                None,
+                crate::WorkGraphSnapshotDestinationKind::Stdout,
+                at(3),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let mut stage = SqliteStore::open_in_memory().unwrap();
+        stage
+            .load_work_graph_snapshot(
+                &project,
+                &actor("loader-1"),
+                &serde_json::to_vec(&snap0.document).unwrap(),
+                false,
+                at(4),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let stage_item = stage.get_work_item(big_item.work_id).unwrap();
+        stage
+            .revise_work(
+                &crate::ReviseWorkRequest {
+                    work_id: big_item.work_id,
+                    expected_revision: stage_item.revision,
+                    patch: crate::WorkRevisionPatch {
+                        title: Some("Large restored payload rev 2".into()),
+                        ..Default::default()
+                    },
+                    authority: crate::WorkPlanningAuthority::Project,
+                    actor: actor("planner"),
+                    idempotency_key: "big-rev-1".into(),
+                    updated_at: at(5),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let snap1 = stage
+            .save_work_graph_snapshot(
+                &project,
+                &actor("saver-1"),
+                None,
+                crate::WorkGraphSnapshotDestinationKind::Stdout,
+                at(6),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let mut big_store = SqliteStore::open_in_memory().unwrap();
+        big_store
+            .load_work_graph_snapshot(
+                &project,
+                &actor("loader-2"),
+                &serde_json::to_vec(&snap1.document).unwrap(),
+                false,
+                at(7),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let (big_vm, big_scans) = measure_coverage_steps(&big_store.connection, big_item.work_id);
+        assert_eq!(big_scans, 0);
+        assert_eq!(
+            big_vm,
+            vm_at_2.unwrap(),
+            "dense-coverage SQLite VM steps must not depend on older restored history payload size"
+        );
+    }
 }

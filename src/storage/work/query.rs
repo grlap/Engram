@@ -29,6 +29,8 @@ pub(super) use execution_state::{
     active_run_snapshot, verify_retained_root_execution_reference_on,
     verify_root_execution_reference_on,
 };
+#[cfg(test)]
+pub(in crate::storage) use restored::RESTORED_RECORD_DECODES;
 pub(in crate::storage) use restored::{
     DurableEpisodeBounds, RestoredEpisodeStats, RestoredNextFreeEpisode,
     VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on, durable_episode_bounds,
@@ -36,10 +38,6 @@ pub(in crate::storage) use restored::{
     next_restored_episode_stats, record_durable_latest_lifecycle_event,
     record_projected_latest_lifecycle_event, upsert_durable_restored_episode_bounds,
     verify_restored_projection_dense_coverage,
-};
-#[cfg(test)]
-pub(in crate::storage) use restored::{
-    RESTORED_DENSE_COVERAGE_SQL, RESTORED_HEAD_BINDING_SQL, RESTORED_RECORD_DECODES,
 };
 #[cfg(test)]
 pub(in crate::storage) use restored::{

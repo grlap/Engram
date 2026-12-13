@@ -263,23 +263,27 @@ impl SqliteStore {
         control_lifecycle_transaction(&mut self.connection, |transaction| {
             authority.verify_on(transaction, project_id, session_id, connection_token)?;
             // A committed record replays before anything mutable is consulted.
-            if let Some(replay) = Self::replay_host_operation::<ExecutionObservationReceipt>(
-                transaction,
-                project_id,
-                session_id,
-                EXECUTION_OBSERVE_OPERATION,
-                &input.idempotency_key,
-                intent.key(),
-            )? {
-                let recorded: UnadmittedExecutionObservation = work::load_typed_work_object(
+            if let Some((replay, source)) =
+                Self::replay_host_operation_with_source::<ExecutionObservationReceipt>(
                     transaction,
-                    &replay.observation,
-                    "unadmitted_execution_observation",
-                )?;
-                if recorded.project_id != *project_id {
-                    return Err(StoreError::ExecutionObservationBasisMismatch(
-                        "observation retry belongs to another project".into(),
-                    ));
+                    project_id,
+                    session_id,
+                    EXECUTION_OBSERVE_OPERATION,
+                    &input.idempotency_key,
+                    intent.key(),
+                )?
+            {
+                if source == super::host_session::HostReplaySource::LegacyControl {
+                    let recorded: UnadmittedExecutionObservation = work::load_typed_work_object(
+                        transaction,
+                        &replay.observation,
+                        "unadmitted_execution_observation",
+                    )?;
+                    if recorded.project_id != *project_id {
+                        return Err(StoreError::ExecutionObservationBasisMismatch(
+                            "observation retry belongs to another project".into(),
+                        ));
+                    }
                 }
                 return Ok(replay);
             }

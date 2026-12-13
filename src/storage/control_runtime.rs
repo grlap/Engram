@@ -79,20 +79,27 @@ impl SqliteStore {
         control_lifecycle_transaction(&mut self.connection, |transaction| {
             work::require_work_schema_version(transaction, work_schema_version)?;
             authority.verify_on(transaction, project_id, session_id, connection_token)?;
-            if let Some(replay) = Self::replay_host_operation::<NamedRootBindingReceipt>(
-                transaction,
-                project_id,
-                session_id,
-                "named_root_bind",
-                idempotency_key,
-                intent.key(),
-            )? {
-                let event: NamedRootBindingEvent =
-                    work::load_typed_work_object(transaction, &replay.event, "named_root_binding")?;
-                if event.project_id != *project_id || event.session_id != *session_id {
-                    return Err(StoreError::NamedRootBindingRefused(
-                        "named-root retry belongs to another project or session".into(),
-                    ));
+            if let Some((replay, source)) =
+                Self::replay_host_operation_with_source::<NamedRootBindingReceipt>(
+                    transaction,
+                    project_id,
+                    session_id,
+                    "named_root_bind",
+                    idempotency_key,
+                    intent.key(),
+                )?
+            {
+                if source == super::host_session::HostReplaySource::LegacyControl {
+                    let event: NamedRootBindingEvent = work::load_typed_work_object(
+                        transaction,
+                        &replay.event,
+                        "named_root_binding",
+                    )?;
+                    if event.project_id != *project_id || event.session_id != *session_id {
+                        return Err(StoreError::NamedRootBindingRefused(
+                            "named-root retry belongs to another project or session".into(),
+                        ));
+                    }
                 }
                 return Ok(replay);
             }
