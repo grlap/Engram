@@ -98,9 +98,9 @@ fn path_policy_mismatch(message: &str) -> Option<(&str, &str)> {
 /// Hashes the exact normalized schema reference used by ordinary admission.
 ///
 /// # Errors
-/// Returns an error when the in-memory current schema cannot be constructed.
+/// Returns an error when the current schema reference cannot be frozen.
 pub fn running_schema_reference() -> Result<ObjectId, StoreError> {
-    Ok(CanonicalObject::freeze(&current_schema_reference()?)?
+    Ok(CanonicalObject::freeze(&current_schema_reference())?
         .key()
         .clone())
 }

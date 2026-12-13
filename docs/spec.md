@@ -399,10 +399,15 @@ acceptance policy (see [acceptance evaluation](features/acceptance-evaluation.md
 The project `ControlPolicy` selects the obligation rule set and the
 acceptance-evaluation policy. Initialization installs and selects a versioned
 built-in policy atomically in a new store. An existing store must match the
-complete current schema and policy chain exactly; missing, different-build,
-corrupt, or ambiguous state fails ordinary store open for every surface before
-DDL. `doctor --recover-policy` is a read-only diagnostics-only path: it
-exposes no service or mutation handle and never selects or rewrites policy. A
+complete current schema and its active control-policy head (selector, projected
+and canonical bytes, authority binding, structural shape, maximal epoch,
+epoch-1 transition, and selected obligation rule set) in `O(1)`; missing,
+different-build, corrupt, or ambiguous schema or active-head state fails
+ordinary store open for every surface before DDL. `readiness`, policy
+activation, projection maintenance, `doctor`, and `doctor --recover-policy`
+traverse and verify the complete authority-bound predecessor chain. `doctor --recover-policy` is a
+read-only diagnostics-only path: it exposes no service or mutation handle and
+never selects or rewrites policy. A
 new immutable version records a canonical `project_policy_admin`-shaped
 host/operator authority decision, recorded honestly as asserted context, not
 authenticated identity. Selecting the new policy and advancing the project

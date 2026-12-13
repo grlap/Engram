@@ -192,9 +192,15 @@ bytes on disk, and `engram doctor` checks that stored rows decode and agree.
 Executable records require the exact current schema; state changes mint new
 objects and never rewrite old ones.
 
-Normal open remains fail-closed when the active control-policy selector or its
-immutable history is corrupt. `engram doctor --recover-policy` is a distinct
-diagnostics-only path for that condition. It uses an existing-file,
+Normal open remains fail-closed when the active control-policy head (selector,
+projected and canonical bytes, authority binding, structural shape, maximal
+epoch, epoch-1 transition, or selected rule set) is corrupt. `readiness`,
+policy activation, projection maintenance (`doctor --repair-projections`,
+`--build-note-search-index`, and applicability-index maintenance), `doctor`,
+and `engram doctor --recover-policy` traverse and verify the complete immutable
+predecessor chain. `engram doctor --recover-policy` is a distinct
+diagnostics-only path for policy-head or policy-chain corruption. It uses an
+existing-file,
 read-only/query-only SQLite connection and returns a typed report rather than
 a `SqliteStore`, so no schema setup, host-path binding, service, grant, work,
 or mutation surface becomes reachable. It checks the active binding and every
@@ -300,8 +306,9 @@ has the wrong SQLite object type, open refuses before any DDL rather than
 recreating erased claims, feeds, authority, idempotency, or staged delivery state.
 Missing or malformed declared indexes, triggers, FTS tables, or derived tables
 also refuse ordinary open without mutation. `engram doctor --repair-projections` is the
-explicit operator path: it compares the live schema with a fresh in-memory
-schema created by the same running code, verifies control-policy bindings,
+explicit operator path: it compares the live schema with the compiled static
+schema reference (verified for exact equality against a fresh store in unit
+tests), verifies the full control-policy chain,
 recreates every declared rebuildable object, reconstructs project-memory state
 and work projection tables, recreates disposable project-memory advertisements
 empty, repopulates FTS from verified durable rows in one transaction using a

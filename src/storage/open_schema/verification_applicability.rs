@@ -19,7 +19,7 @@ impl SqliteStore {
     pub(in crate::storage) fn verification_applicability_available_on(
         connection: &Connection,
     ) -> Result<bool, StoreError> {
-        let reference = current_schema_reference()?;
+        let reference = current_schema_reference();
         let expected = reference
             .iter()
             .find(|d| d.name == VERIFICATION_APPLICABILITY_INDEX);

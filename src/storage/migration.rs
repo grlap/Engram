@@ -484,7 +484,7 @@ fn ordinary_table(connection: &Connection, name: String) -> Result<SourceTable, 
 /// data and is reported as left out, while an undeclared trigger is behaviour
 /// the imported store would not reproduce, so it is refused.
 fn non_table_objects(connection: &Connection) -> Result<Vec<LeftOut>, MigrationError> {
-    let declared = super::current_schema_reference()?;
+    let declared = super::current_schema_reference();
     let mut statement = connection.prepare(
         "SELECT type, name FROM sqlite_schema
          WHERE type IN ('index', 'trigger')

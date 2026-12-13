@@ -22,8 +22,11 @@ triggers or repeated reads solely to detect arbitrary manual edits.
   against its manifest digest during explicit `engram backup` (`push`,
   `status --check-target`, `fetch`, `restore`) and `engram restore` operations
   (never source/build/workspace inputs, executables, or ordinary files).)
-- No digest is pinned in source or tests; reference state is derived at runtime
-  from the same writer being checked.
+- No digest is pinned in source or tests. The current-schema reference is a
+  compiled static normalized SQL inventory verified for exact equality against a
+  freshly initialized in-memory store by a unit test (avoiding per-process
+  `:memory:` DDL compilation at runtime); all other reference state is derived
+  at runtime from the same writer being checked.
 - Established stores whose markers or durable shapes differ from the running
   build are refused before mutation; only explicitly rebuildable projections
   may be recreated from verified retained state.

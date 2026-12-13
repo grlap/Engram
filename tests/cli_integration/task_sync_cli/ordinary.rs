@@ -1,7 +1,8 @@
 use super::*;
+use std::sync::OnceLock;
 
 fn sync_runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -40,18 +41,25 @@ fn sync_task_file(host: &Host, id: engram::WorkId) -> Value {
 }
 
 fn sync_task_id(host: &Host, title: &str) -> engram::WorkId {
-    engram::task_sync::git::read_task_snapshot(
+    sync_task_ids(host, [title])[0]
+}
+
+fn sync_task_ids<const N: usize>(host: &Host, titles: [&str; N]) -> [engram::WorkId; N] {
+    let snapshot = engram::task_sync::git::read_task_snapshot(
         host.checkout(),
         &ProjectId(PROJECT.into()),
         &sync_head(host),
     )
-    .unwrap()
-    .tree
-    .tasks
-    .into_iter()
-    .find(|task| task.title == title)
-    .unwrap()
-    .id
+    .unwrap();
+    titles.map(|title| {
+        snapshot
+            .tree
+            .tasks
+            .iter()
+            .find(|task| task.title == title)
+            .unwrap()
+            .id
+    })
 }
 
 fn conflict_id_from_stderr(stderr: &str) -> String {
@@ -157,16 +165,100 @@ fn ordinary_sync_output(host: &Host, extra: &[&str]) -> Output {
         .unwrap()
 }
 
-fn enrolled_hosts(root: &Path, export_flags: &[&str]) -> (Host, Host, std::path::PathBuf) {
+type Hosts = (Host, Host, std::path::PathBuf);
+
+fn confirmed_hosts(root: &Path) -> Hosts {
+    static ENROLLED: OnceLock<test_support::DirSnapshot> = OnceLock::new();
+
+    let snapshot = ENROLLED.get_or_init(|| {
+        let seed = test_support::temp_home().unwrap();
+        let (local, peer, _) = new_hosts(seed.path());
+        local.work(&["add", "Shared task"]);
+        publish_seed(&local, &peer, false);
+        test_support::DirSnapshot::capture(seed.path())
+    });
+    restore_hosts(root, snapshot)
+}
+
+// Ordinary ref-only cases start at the exact commit already confirmed by
+// export/import. The first-publish and interrupted-export cases exercise
+// migration from an attached branch with no private ref.
+fn start_at_confirmed_head(host: &Host) {
+    host.git(&["update-ref", "refs/engram/data/engram-data", "HEAD"]);
+}
+
+fn enrolled_hosts(root: &Path) -> Hosts {
+    let (local, peer, remote) = confirmed_hosts(root);
+    start_at_confirmed_head(&local);
+    start_at_confirmed_head(&peer);
+    (local, peer, remote)
+}
+
+// Snapshots contain closed stores and repositories. Each test gets its own
+// homes, linked worktrees and bare remote, even when the task IDs are shared.
+fn restore_hosts(root: &Path, snapshot: &test_support::DirSnapshot) -> Hosts {
+    snapshot.materialize(root);
+    let local = Host::at(root, "local");
+    let peer = Host::at(root, "peer");
+    let remote = root.join("data.git");
+    for host in [&local, &peer] {
+        data_worktree::relink(host.checkout());
+        host.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+    }
+    (local, peer, remote)
+}
+
+fn new_hosts(root: &Path) -> Hosts {
     let local = Host::new(root, "local");
     let peer = Host::new(root, "peer");
     let remote = root.join("data.git");
     fs::create_dir(&remote).unwrap();
-    data_worktree::git(&remote, &["init", "--bare"]);
+    data_worktree::git(&remote, &["init", "--bare", "--template="]);
     for host in [&local, &peer] {
         host.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
     }
 
+    (local, peer, remote)
+}
+
+// Publish the confirmed folder directly for scenarios starting from a shared
+// history. Keep the first real sync to an empty remote in the cold cases.
+fn publish_seed(local: &Host, peer: &Host, include_memories: bool) {
+    let flags = memory_flags(include_memories);
+    assert_eq!(local.receipt("export", flags)["route"], "bootstrap");
+    local.commit("Seed shared tasks");
+    assert_eq!(local.receipt("import", flags)["route"], "unchanged");
+    push(local);
+    peer.merge_from(local);
+    if include_memories {
+        peer.receipt("import", &["--empty-basis", "--include-memories"]);
+    } else {
+        peer.receipt("import", &["--empty-basis"]);
+    }
+    assert_eq!(local.head(), peer.head());
+}
+
+fn memory_flags(enabled: bool) -> &'static [&'static str] {
+    if enabled {
+        &["--include-memories"]
+    } else {
+        &[]
+    }
+}
+
+// Only fixture preparation writes the attached peer branch. Confirm the
+// actual exported bytes before publishing them to the test's bare remote.
+fn publish_peer_edit(host: &Host, include_memories: bool, subject: &str) {
+    let flags = memory_flags(include_memories);
+    host.receipt("export", flags);
+    host.commit(subject);
+    assert_eq!(host.receipt("export", flags)["route"], "unchanged");
+    start_at_confirmed_head(host);
+    push(host);
+}
+
+fn first_publisher(root: &Path, export_flags: &[&str]) -> Hosts {
+    let (local, peer, remote) = new_hosts(root);
     local.work(&["add", "Shared task"]);
     assert_eq!(local.receipt("export", export_flags)["route"], "bootstrap");
     local.commit("Seed shared tasks");
@@ -217,35 +309,25 @@ fn remote_tip(remote: &Path) -> String {
     String::from_utf8(output).unwrap().trim().to_owned()
 }
 
-fn retained_planning_hosts(
-    root: &Path,
-    include_memories: bool,
-) -> (
+type PlanningHosts = (
     Host,
     Host,
     std::path::PathBuf,
     engram::WorkId,
     engram::WorkId,
-) {
-    let (local, peer, remote) = enrolled_hosts(root, &[]);
-    let parent = sync_task_id(&local, "Shared task").0.to_string();
-    local.work(&["add", "Held", "--under", &parent]);
+);
+
+fn prepare_peer_edit(root: &Path, include_memories: bool) -> PlanningHosts {
+    let (local, peer, remote) = new_hosts(root);
+    let parent = local.add_ref("Shared task");
+    let held_ref = local.add_ref_under("Held", Some(&parent));
     local.work(&["add", "Sibling", "--under", &parent]);
-    let flags: &[&str] = if include_memories {
-        &["--include-memories"]
-    } else {
-        &[]
-    };
-    assert_eq!(run_sync(&local, flags)["pushed"], true);
-    run_sync(&peer, &[]);
-    let held = sync_task_id(&local, "Held");
-    let sibling = sync_task_id(&local, "Sibling");
-    local.work(&["claim", &held.0.to_string()]);
-    // Share the claim's activity before the peer edits the task, so that
-    // receiving its edit fast-forwards the data branch to the held commit.
-    run_sync(&local, &[]);
-    run_sync(&peer, &[]);
-    assert_eq!(sync_head(&local), sync_head(&peer));
+    // Publish the claim activity with the children. Both hosts must start
+    // from the same commit so the peer's edit can fast-forward locally.
+    local.work(&["claim", &held_ref]);
+    publish_seed(&local, &peer, include_memories);
+    start_at_confirmed_head(&local);
+    let [held, sibling] = sync_task_ids(&local, ["Held", "Sibling"]);
     peer.work(&["update", &held.0.to_string(), "--title", "Held on peer"]);
     peer.work(&[
         "update",
@@ -253,7 +335,33 @@ fn retained_planning_hosts(
         "--after",
         &sibling.0.to_string(),
     ]);
-    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    publish_peer_edit(&peer, include_memories, "Edit held task on peer");
+    (local, peer, remote, held, sibling)
+}
+
+fn retained_planning_hosts(root: &Path, include_memories: bool) -> PlanningHosts {
+    static PEER_EDIT: OnceLock<(test_support::DirSnapshot, engram::WorkId, engram::WorkId)> =
+        OnceLock::new();
+
+    // Only callers overlapping the initial preparation share this publication.
+    // A later test must create a fresh claim instead of inheriting an aged one.
+    let (local, peer, remote, held, sibling) = if include_memories && PEER_EDIT.get().is_none() {
+        let (snapshot, held, sibling) = PEER_EDIT.get_or_init(|| {
+            let seed = test_support::temp_home().unwrap();
+            let (_, _, _, held, sibling) = prepare_peer_edit(seed.path(), true);
+            (
+                test_support::DirSnapshot::capture(seed.path()),
+                held,
+                sibling,
+            )
+        });
+        let (local, peer, remote) = restore_hosts(root, snapshot);
+        (local, peer, remote, *held, *sibling)
+    } else {
+        prepare_peer_edit(root, include_memories)
+    };
+
+    // Exercise the actual CLI refusal in every independent copy.
     let first = ordinary_sync_output(&local, &[]);
     let error = String::from_utf8_lossy(&first.stderr);
     assert!(
@@ -273,7 +381,7 @@ fn assert_retained_planning_preserved_while_advancing(no_push: bool, include_mem
     let held_ref = held.0.to_string();
     let held_file = format!(".engram/tasks/{held_ref}.json");
     let peer_task = peer.add_ref("Unrelated peer advance");
-    assert_eq!(run_sync(&peer, &[])["pushed"], true);
+    publish_peer_edit(&peer, include_memories, "Advance unrelated task on peer");
     let peer_tip = remote_tip(&remote);
     let held_bytes = sync_file(&local, &held_file);
     assert_eq!(held_bytes, sync_file(&peer, &held_file));
@@ -423,7 +531,7 @@ fn one_command_retries_a_rejected_partial_push_with_the_same_held_bytes() {
 #[test]
 fn one_command_opts_in_then_exchanges_memories_without_a_flag() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = enrolled_hosts(fixture.path(), &[]);
+    let (local, peer, remote) = enrolled_hosts(fixture.path());
     let seed = sync_head(&peer);
     peer.work(&["add", "Peer task before memory opt-in"]);
     assert_eq!(run_sync(&peer, &["--no-push"])["pushed"], false);
@@ -443,22 +551,25 @@ fn one_command_opts_in_then_exchanges_memories_without_a_flag() {
         parents.split_whitespace().collect::<Vec<_>>(),
         [task_only_tip.as_str(), enabled_tip.as_str()]
     );
-    let envelope: Value =
-        serde_json::from_slice(&sync_file(&peer, ".engram/project.json")).unwrap();
+    let envelope: Value = serde_json::from_slice(&data_worktree::git(
+        peer.checkout(),
+        &["show", &format!("{peer_merged}:.engram/project.json")],
+    ))
+    .unwrap();
     assert_eq!(
         envelope["memory_profile"],
         engram::task_sync::memories::FORMAT
     );
     assert_eq!(memory_body(&peer, "rule"), "First rule");
     assert_eq!(run_sync(&local, &[])["pushed"], false);
-    assert_eq!(sync_head(&peer), sync_head(&local));
+    assert_eq!(peer_merged, sync_head(&local));
 
     local.work(&["remember", "Revised rule", "--key", "rule", "--revise"]);
     let task = local.add_ref("Task with a memory edit");
     assert_eq!(run_sync(&local, &["--no-push"])["pushed"], false);
     let local_tip = sync_head(&local);
-    assert_eq!(remote_tip(&remote), sync_head(&peer));
-    assert_ne!(local_tip, sync_head(&peer));
+    assert_eq!(remote_tip(&remote), peer_merged);
+    assert_ne!(local_tip, peer_merged);
 
     peer.work(&["remember", "Peer rule", "--key", "peer-rule"]);
     assert_eq!(run_sync(&peer, &[])["pushed"], true);
@@ -479,8 +590,8 @@ fn one_command_opts_in_then_exchanges_memories_without_a_flag() {
     assert_eq!(run_sync(&peer, &[])["pushed"], false);
     assert_eq!(memory_body(&peer, "rule"), "Revised rule");
     assert_eq!(title_ref(&peer, &task), "Task with a memory edit");
-    assert_eq!(sync_head(&peer), sync_head(&local));
-    assert_eq!(remote_tip(&remote), sync_head(&local));
+    assert_eq!(sync_head(&peer), local_merged);
+    assert_eq!(remote_tip(&remote), local_merged);
 }
 
 fn conflict_with_memory_enablement(
@@ -494,7 +605,7 @@ fn conflict_with_memory_enablement(
     String,
     std::path::PathBuf,
 ) {
-    let (local, peer, remote) = enrolled_hosts(root, &[]);
+    let (local, peer, remote) = enrolled_hosts(root);
     let task = sync_task_id(&local, "Shared task");
     let task_ref = task.0.to_string();
     local.work(&["update", &task_ref, "--title", "Local change"]);
@@ -532,7 +643,7 @@ fn conflict_with_memory_enablement(
 #[test]
 fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, _) = enrolled_hosts(fixture.path(), &[]);
+    let (local, peer, _) = enrolled_hosts(fixture.path());
     let task = sync_task_id(&local, "Shared task");
     let task_ref = task.0.to_string();
     let path = format!(".engram/tasks/{task_ref}.json");
@@ -657,14 +768,27 @@ fn one_command_refuses_to_publish_a_merge_that_drops_the_memory_profile() {
     assert_eq!(sync_head(&local), local_parent);
 }
 
+// Both the conflicting revisions and process-count scenarios start after a
+// real memory-enabled push and fast-forward, ahead of the legacy branch.
+fn memory_hosts(root: &Path) -> Hosts {
+    static WARM: OnceLock<test_support::DirSnapshot> = OnceLock::new();
+    let snapshot = WARM.get_or_init(|| {
+        let seed = test_support::temp_home().unwrap();
+        let (local, peer, _) = enrolled_hosts(seed.path());
+        local.work(&["remember", "steady rule v1", "--key", "rule"]);
+        local.work(&["remember", "Temporary rule", "--key", "retiring-rule"]);
+        local.work(&["add", "Warmup task"]);
+        assert_eq!(run_sync(&local, &["--include-memories"])["pushed"], true);
+        assert_eq!(run_sync(&peer, &[])["pushed"], false);
+        test_support::DirSnapshot::capture(seed.path())
+    });
+    restore_hosts(root, snapshot)
+}
+
 #[test]
 fn one_command_stops_on_conflicting_memory_revisions_before_push() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = enrolled_hosts(fixture.path(), &[]);
-    local.work(&["remember", "Common rule", "--key", "rule"]);
-    local.work(&["remember", "Temporary rule", "--key", "retiring-rule"]);
-    run_sync(&local, &["--include-memories"]);
-    run_sync(&peer, &[]);
+    let (local, peer, remote) = memory_hosts(fixture.path());
 
     let project = ProjectId(PROJECT.into());
     let prior_revision = SqliteStore::open(project_database_path(&local.home, &project))
@@ -795,12 +919,13 @@ fn advance_remote_on_first_push(
 fn one_command_refetches_after_a_rejected_push() {
     let fixture = test_support::temp_home().unwrap();
     let root = fixture.path();
-    let (local, peer, remote) = enrolled_hosts(root, &[]);
+    let (local, peer, remote) = enrolled_hosts(root);
     let seed = sync_head(&local);
     peer.work(&["add", "Peer task"]);
     peer.work(&["remember", "Peer rule", "--key", "peer-rule"]);
     let prepared = run_sync(&peer, &["--no-push", "--include-memories"]);
     assert_eq!(prepared["pushed"], false);
+    assert_eq!(remote_tip(&remote), seed);
     let peer_tip = sync_head(&peer);
     assert_ne!(peer_tip, seed);
     advance_remote_on_first_push(root, &local, &peer, None);
@@ -857,7 +982,7 @@ fn one_command_refetches_after_a_rejected_push() {
 #[test]
 fn one_command_refuses_a_different_notes_profile_before_merging() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = enrolled_hosts(fixture.path(), &[]);
+    let (local, peer, remote) = enrolled_hosts(fixture.path());
     let seed = sync_head(&local);
     let peer_envelope = peer.folder().join("project.json");
     let mut basis: Value = serde_json::from_slice(&fs::read(&peer_envelope).unwrap()).unwrap();
@@ -890,7 +1015,7 @@ fn one_command_refuses_a_different_notes_profile_before_merging() {
 #[test]
 fn one_command_preserves_an_ignored_file_when_tips_diverge() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = enrolled_hosts(fixture.path(), &[]);
+    let (local, peer, remote) = first_publisher(fixture.path(), &[]);
     let policy_path = local.folder().join(".gitattributes");
     assert!(!policy_path.exists());
     fs::write(peer.folder().join(".gitattributes"), "# remote policy\n").unwrap();
@@ -923,7 +1048,7 @@ fn one_command_preserves_an_ignored_file_when_tips_diverge() {
 #[test]
 fn one_command_accepts_a_local_alias_after_a_notes_enabled_import() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, _) = enrolled_hosts(fixture.path(), &NOTES_A);
+    let (local, peer, _) = first_publisher(fixture.path(), &NOTES_A);
     let seed = sync_head(&peer);
     assert_eq!(seed, sync_head(&local));
 
@@ -955,22 +1080,7 @@ fn one_command_accepts_a_local_alias_after_a_notes_enabled_import() {
 fn one_command_resumes_a_committed_export_and_refuses_an_unenrolled_host() {
     for imported in [false, true] {
         let fixture = test_support::temp_home().unwrap();
-        let root = fixture.path();
-        let local = Host::new(root, "local");
-        let peer = Host::new(root, "peer");
-        let remote = root.join("data.git");
-        fs::create_dir(&remote).unwrap();
-        data_worktree::git(&remote, &["init", "--bare"]);
-        for host in [&local, &peer] {
-            host.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
-        }
-        local.work(&["add", "Shared task"]);
-        assert_eq!(local.receipt("export", &[])["route"], "bootstrap");
-        local.commit("Seed shared tasks");
-        assert_eq!(local.receipt("import", &[])["route"], "unchanged");
-        local.git(&["push", "origin", "HEAD:refs/heads/engram-data"]);
-        peer.merge_from(&local);
-        peer.receipt("import", &["--empty-basis"]);
+        let (local, peer, remote) = confirmed_hosts(fixture.path());
 
         let host = if imported { &peer } else { &local };
         host.work(&["add", "Next task"]);
@@ -1056,24 +1166,17 @@ fn ordinary_sync_git_root_starts(
 fn ordinary_sync_cli_git_process_count_is_bounded_and_independent_of_unrelated_repo_growth() {
     let fixture = test_support::temp_home().unwrap();
     let root = fixture.path();
-    let (local, peer, _remote) = enrolled_hosts(root, &[]);
-
-    // Enable memories and perform one steady-state sync cycle on both hosts so
-    // `refs/engram/data/engram-data` is established and ahead of the legacy ref
-    // before baseline vs grown-repo counts are compared.
-    local.work(&["remember", "steady rule v1", "--key", "sync-rule"]);
-    local.work(&["add", "Warmup task"]);
+    let (local, peer, _remote) = memory_hosts(root);
     let sync_args = ["--include-memories"];
-    assert_eq!(run_sync(&local, &sync_args)["pushed"], true);
     let warmup_tip = sync_head(&local);
-    let warmup_peer = run_sync(&peer, &sync_args);
-    assert_eq!(warmup_peer["pushed"], false);
+    assert_ne!(local.head(), warmup_tip);
+    assert_ne!(peer.head(), warmup_tip);
     assert_eq!(sync_head(&peer), warmup_tip);
     assert_eq!(
         peer.title(sync_task_id(&peer, "Warmup task")),
         "Warmup task"
     );
-    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v1");
+    assert_eq!(memory_body(&peer, "rule"), "steady rule v1");
 
     for host in [&local, &peer] {
         let code = host.checkout();
@@ -1125,72 +1228,48 @@ fn ordinary_sync_cli_git_process_count_is_bounded_and_independent_of_unrelated_r
         }
     };
 
-    // Baseline steady-state ordinary sync counts (before unrelated growth).
-    let (noop_receipt_before, noop_before) =
-        ordinary_sync_git_root_starts(&peer, &root.join("sync-noop-before.trace.json"), &sync_args);
-    assert_eq!(noop_receipt_before["pushed"], false);
-    assert_eq!(sync_head(&peer), warmup_tip);
+    // Compare the same task and memory change from the same data history.
+    // Only the code history grows. The two arms have separate Git remotes,
+    // stores and trace files, so neither needs to wait on the other's pushes.
+    let grown = test_support::temp_home().unwrap();
+    let (grown_local, grown_peer, _) =
+        restore_hosts(grown.path(), &test_support::DirSnapshot::capture(root));
+    let measure = |root: &Path, local: &Host, peer: &Host| {
+        assert_eq!(sync_head(local), warmup_tip);
+        let (noop, noop_starts) =
+            ordinary_sync_git_root_starts(peer, &root.join("sync-noop.trace.json"), &sync_args);
+        assert_eq!(noop["pushed"], false);
+        assert_eq!(sync_head(peer), warmup_tip);
 
-    local.work(&["add", "Tracked push before"]);
-    local.work(&[
-        "remember",
-        "steady rule v2",
-        "--key",
-        "sync-rule",
-        "--revise",
-    ]);
-    let (push_receipt_before, push_before) = ordinary_sync_git_root_starts(
-        &local,
-        &root.join("sync-push-before.trace.json"),
-        &sync_args,
-    );
-    assert_eq!(push_receipt_before["pushed"], true);
-    let pushed_tip_before = sync_head(&local);
-    assert_ne!(pushed_tip_before, warmup_tip);
+        local.work(&["add", "Tracked push"]);
+        local.work(&["remember", "steady rule v2", "--key", "rule", "--revise"]);
+        let (push, push_starts) =
+            ordinary_sync_git_root_starts(local, &root.join("sync-push.trace.json"), &sync_args);
+        assert_eq!(push["pushed"], true);
+        let pushed_tip = sync_head(local);
+        assert_ne!(pushed_tip, warmup_tip);
 
-    let (ff_receipt_before, ff_before) =
-        ordinary_sync_git_root_starts(&peer, &root.join("sync-ff-before.trace.json"), &sync_args);
-    assert_eq!(ff_receipt_before["pushed"], false);
-    assert_eq!(sync_head(&peer), pushed_tip_before);
-    assert_eq!(
-        peer.title(sync_task_id(&peer, "Tracked push before")),
-        "Tracked push before"
-    );
-    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v2");
+        let (ff, ff_starts) =
+            ordinary_sync_git_root_starts(peer, &root.join("sync-ff.trace.json"), &sync_args);
+        assert_eq!(ff["pushed"], false);
+        assert_eq!(sync_head(peer), pushed_tip);
+        assert_eq!(
+            peer.title(sync_task_id(peer, "Tracked push")),
+            "Tracked push"
+        );
+        assert_eq!(memory_body(peer, "rule"), "steady rule v2");
+        (noop_starts, push_starts, ff_starts)
+    };
 
-    // Grow both code checkouts with 120 unignored tracked/untracked files across 3 commits.
-    grow_unrelated(&local, 3, 40);
-    grow_unrelated(&peer, 3, 40);
-
-    // Repeat identical ordinary sync paths and assert zero growth plus tight ceilings.
-    let (noop_receipt_after, noop_after) =
-        ordinary_sync_git_root_starts(&peer, &root.join("sync-noop-after.trace.json"), &sync_args);
-    assert_eq!(noop_receipt_after["pushed"], false);
-    assert_eq!(sync_head(&peer), pushed_tip_before);
-
-    local.work(&["add", "Tracked push after"]);
-    local.work(&[
-        "remember",
-        "steady rule v3",
-        "--key",
-        "sync-rule",
-        "--revise",
-    ]);
-    let (push_receipt_after, push_after) =
-        ordinary_sync_git_root_starts(&local, &root.join("sync-push-after.trace.json"), &sync_args);
-    assert_eq!(push_receipt_after["pushed"], true);
-    let pushed_tip_after = sync_head(&local);
-    assert_ne!(pushed_tip_after, pushed_tip_before);
-
-    let (ff_receipt_after, ff_after) =
-        ordinary_sync_git_root_starts(&peer, &root.join("sync-ff-after.trace.json"), &sync_args);
-    assert_eq!(ff_receipt_after["pushed"], false);
-    assert_eq!(sync_head(&peer), pushed_tip_after);
-    assert_eq!(
-        peer.title(sync_task_id(&peer, "Tracked push after")),
-        "Tracked push after"
-    );
-    assert_eq!(memory_body(&peer, "sync-rule"), "steady rule v3");
+    let ((noop_before, push_before, ff_before), (noop_after, push_after, ff_after)) =
+        std::thread::scope(|scope| {
+            let before = scope.spawn(|| measure(root, &local, &peer));
+            // Grow both code checkouts by 120 tracked/untracked files over three commits.
+            grow_unrelated(&grown_local, 3, 40);
+            grow_unrelated(&grown_peer, 3, 40);
+            let after = measure(grown.path(), &grown_local, &grown_peer);
+            (before.join().unwrap(), after)
+        });
 
     assert_eq!(
         noop_after.len(),

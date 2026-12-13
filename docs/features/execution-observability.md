@@ -1008,10 +1008,13 @@ that later resembles established state.
 
 Policy history is ordered exclusively by `policy_epoch`. `activated_at` and
 authority `decided_at` are attribution timestamps; clock skew does not reorder
-the immutable chain or block activation. Store open, policy activation,
-`doctor`, and integrity verification traverse and verify the complete
-authority-bound predecessor chain. Every object must use the current
-supported schema.
+the immutable chain or block activation. Ordinary store open validates the
+active control-policy head in `O(1)` (selector, projected and canonical bytes,
+authority binding, structural shape, maximal epoch, epoch-1 transition, and
+selected obligation rule set). `readiness`, policy activation, projection
+maintenance, `doctor`, `doctor --recover-policy`, and integrity verification
+traverse and verify the complete authority-bound predecessor chain. Every object
+must use the current supported schema.
 
 The operator-only `engram control-policy set-obligation-rule-set` command may
 append an attributed successor under an epoch/id compare-and-swap. It accepts
@@ -1189,7 +1192,8 @@ Fields:
   reached. A phase not reached is left out, never shown as zero.
   - Startup phases: `starting` (from `main` until the command is known),
     `project_resolve`, `host_path_probe`, `connection_open`,
-    `schema_check`, `host_path_policy`, `policy_history_verify`,
+    `schema_check`, `host_path_policy`, `policy_history_verify` (retained trace
+    key for ordinary open's `O(1)` active-head policy preflight),
     `schema_init`, `connection_resume`. A startup that fails ends
     `incomplete`: with the store error's code when the store cannot open,
     otherwise `startup_failed` or `invalid_session_id`.

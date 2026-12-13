@@ -3,7 +3,7 @@ use super::super::*;
 
 #[test]
 fn declared_work_rebuildable_schema_pairs_match_runtime_reference() {
-    let reference = crate::storage::current_schema_reference().unwrap();
+    let reference = crate::storage::current_schema_reference();
     for &(object_type, name) in super::REBUILDABLE_WORK_SCHEMA_OBJECTS {
         assert!(
             reference.iter().any(|definition| {

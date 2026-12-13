@@ -14,18 +14,23 @@ struct Host {
 }
 
 impl Host {
+    fn at(root: &Path, name: &str) -> Self {
+        Self {
+            home: root.join(format!("home-{name}")),
+            marker: root.join(name).join(".engram-project"),
+        }
+    }
+
     fn new(root: &Path, name: &str) -> Self {
-        let checkout = root.join(name);
-        fs::create_dir(&checkout).unwrap();
-        let marker = checkout.join(".engram-project");
-        fs::write(&marker, format!("{PROJECT}\n")).unwrap();
-        data_worktree::initialize(&marker);
-        let home = root.join(format!("home-{name}"));
-        task_sync_opt_in::enable(&home, PROJECT);
-        let db = project_database_path(&home, &ProjectId(PROJECT.into()));
+        let host = Self::at(root, name);
+        fs::create_dir(host.checkout()).unwrap();
+        fs::write(&host.marker, format!("{PROJECT}\n")).unwrap();
+        data_worktree::initialize(&host.marker);
+        task_sync_opt_in::enable(&host.home, PROJECT);
+        let db = project_database_path(&host.home, &ProjectId(PROJECT.into()));
         fs::create_dir_all(db.parent().unwrap()).unwrap();
         drop(SqliteStore::open(&db).unwrap());
-        Self { home, marker }
+        host
     }
 
     fn verbs(&self) -> engram::verbs::AgentVerbs {
@@ -421,11 +426,16 @@ impl Host {
     }
 
     fn add_ref(&self, title: &str) -> String {
+        self.add_ref_under(title, None)
+    }
+
+    fn add_ref_under(&self, title: &str, parent: Option<&str>) -> String {
         let receipt = self
             .verbs()
             .add(
                 engram::verbs::AddInput {
                     title: title.into(),
+                    under: parent.map(str::to_owned),
                     ..engram::verbs::AddInput::default()
                 },
                 chrono::Utc::now(),

@@ -234,9 +234,9 @@ impl SqliteStore {
         let _warning = crate::operation_time::Warning::start("store readiness verification");
         let snapshot = store.connection.unchecked_transaction()?;
         Self::preflight_host_path_policy(&snapshot, host_path_policy)?;
-        let policy = Self::verify_control_policy_history(&snapshot)?;
+        let (policy, active_policy) = Self::load_verified_control_policy(&snapshot)?;
         Self::load_obligation_rule_set_on(&snapshot, &policy.obligation_rule_set)?;
-        let acceptance_evaluation = Self::load_acceptance_evaluation_policy_on(&snapshot)?;
+        let acceptance_evaluation = active_policy.acceptance_evaluation.normalized();
         let result = super::StoreReadiness {
             work_schema_version: work::schema_version(&snapshot)?,
             stored_host_path_policy: Self::stored_host_path_policy_on(&snapshot)?,
@@ -882,6 +882,8 @@ impl SqliteStore {
     }
 
     fn open_in_memory_cold(identity: Option<HostPathPolicy>) -> Result<Self, StoreError> {
+        #[cfg(test)]
+        super::IN_MEMORY_COLD_OPEN_COUNT.set(super::IN_MEMORY_COLD_OPEN_COUNT.get() + 1);
         let connection = Connection::open_in_memory()?;
         #[cfg(test)]
         super::work_cost::sqlite::install(&connection);
@@ -1685,7 +1687,22 @@ impl SqliteStore {
         .all(|column| columns.contains(*column)))
     }
 
-    fn preflight_control_policy_schema(connection: &Connection) -> Result<(), StoreError> {
+    pub(super) fn preflight_control_policy_schema(
+        connection: &Connection,
+    ) -> Result<(), StoreError> {
+        Self::preflight_control_policy_schema_inner(connection, false)
+    }
+
+    pub(super) fn preflight_control_policy_schema_with_full_history(
+        connection: &Connection,
+    ) -> Result<(), StoreError> {
+        Self::preflight_control_policy_schema_inner(connection, true)
+    }
+
+    fn preflight_control_policy_schema_inner(
+        connection: &Connection,
+        verify_history: bool,
+    ) -> Result<(), StoreError> {
         if !Self::sqlite_table_exists(connection, "control_policy_state")? {
             if Self::control_policy_family_exists(connection)?
                 || Self::canonical_control_policy_objects_exist(connection)?
@@ -1726,17 +1743,19 @@ impl SqliteStore {
             ));
         }
         // An open's probes already read one snapshot, which these reads join;
-        // a caller outside a transaction takes its own.
-        if !connection.is_autocommit() {
-            let policy = Self::verify_control_policy_history(connection)?;
-            Self::load_obligation_rule_set_on(connection, &policy.obligation_rule_set)?;
-            return Ok(());
+        // a caller outside a transaction takes its own. Steady-state opens load
+        // only the active head in O(1); projection maintenance, doctor,
+        // readiness, and policy admin walk the full history chain.
+        if verify_history {
+            work::on_one_snapshot(connection, |connection| {
+                let policy = Self::verify_control_policy_history(connection)?;
+                Self::load_obligation_rule_set_on(connection, &policy.obligation_rule_set)?;
+                Ok(())
+            })
+        } else {
+            Self::load_active_control_policy(connection)?;
+            Ok(())
         }
-        let snapshot = connection.unchecked_transaction()?;
-        let policy = Self::verify_control_policy_history(&snapshot)?;
-        Self::load_obligation_rule_set_on(&snapshot, &policy.obligation_rule_set)?;
-        snapshot.commit()?;
-        Ok(())
     }
 
     fn initialize_control_policy(
@@ -1748,7 +1767,7 @@ impl SqliteStore {
         }
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if Self::control_policy_row_exists(&transaction)? {
-            Self::verify_control_policy_history(&transaction)?;
+            Self::load_active_control_policy(&transaction)?;
         } else {
             Self::initialize_control_policy_on(&transaction)?;
         }

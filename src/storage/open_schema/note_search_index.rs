@@ -40,7 +40,7 @@ impl SqliteStore {
         work::preflight_schema(connection, false)?;
         Self::require_task_local_cursor_schema(connection)?;
         Self::preflight_host_path_policy(connection, None)?;
-        Self::preflight_control_policy_schema(connection)
+        Self::preflight_control_policy_schema_with_full_history(connection)
             .map_err(|error| Self::unreadable_active_rule_set_refusal(connection).unwrap_or(error))
     }
 

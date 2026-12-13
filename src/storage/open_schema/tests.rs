@@ -354,7 +354,7 @@ fn fts_schema_repair_preserves_owned_rebuild_paths() {
 
 #[test]
 fn declared_core_rebuildable_schema_pairs_match_runtime_reference() {
-    let reference = crate::storage::current_schema_reference().unwrap();
+    let reference = crate::storage::current_schema_reference();
     for &(object_type, name) in crate::storage::CORE_REBUILDABLE_SCHEMA_OBJECTS {
         assert!(
             reference.iter().any(|definition| {
@@ -371,7 +371,7 @@ fn rebuildable_schema_classification_requires_the_declared_object_type() {
         SchemaDurability, current_schema_reference, schema_object_matches_durability,
     };
 
-    for definition in current_schema_reference().unwrap() {
+    for definition in current_schema_reference() {
         if !schema_object_matches_durability(definition, SchemaDurability::Rebuildable) {
             continue;
         }
@@ -1373,5 +1373,196 @@ fn bundled_sqlite_disables_global_memstatus_and_memory_management_mutexes() {
     assert!(
         options.iter().any(|option| option == "THREADSAFE=1"),
         "expected THREADSAFE=1 in SQLite compile_options; got {options:?}"
+    );
+}
+
+#[test]
+fn static_schema_reference_matches_fresh_store_without_in_memory_open() {
+    let directory = crate::test_support::temp_home().expect("temp directory");
+    let database = directory.path().join("static-schema-ref.db");
+    drop(SqliteStore::open(&database).expect("initialize store"));
+
+    // Exercise the `OnceLock::get_or_init` initializer (`from_static`) directly
+    // so this assertion does not depend on process-wide cache initialization
+    // order, alongside warm on-disk opens.
+    crate::storage::reset_in_memory_cold_open_count();
+    let built = crate::storage::SchemaReference::from_static();
+    let current = crate::storage::current_schema_reference();
+    let running = crate::storage::running_schema_reference().expect("running schema reference");
+    drop(SqliteStore::open(&database).expect("reopen existing store"));
+    drop(SqliteStore::open_existing_read_only(&database).expect("reopen existing store read-only"));
+    assert_eq!(
+        crate::storage::in_memory_cold_open_count(),
+        0,
+        "static schema reference builder and existing-store opens must not compile an in-memory SQLite store"
+    );
+
+    let fresh = SqliteStore::open_in_memory_cold(None).expect("fresh in-memory store");
+    let actual = stored_schema_definitions(&fresh.connection).expect("fresh schema definitions");
+    if let Some((index, (expected, observed))) = built
+        .all
+        .iter()
+        .zip(actual.iter())
+        .enumerate()
+        .find(|(_, (expected, observed))| expected != observed)
+    {
+        panic!(
+            "CURRENT_SCHEMA_DEFINITIONS drifted at index {index}: expected ({:?}, {:?}), observed ({:?}, {:?})\nexpected sql: {}\nobserved sql: {}",
+            expected.object_type,
+            expected.name,
+            observed.object_type,
+            observed.name,
+            expected.sql,
+            observed.sql,
+        );
+    }
+    assert_eq!(
+        built.all.len(),
+        actual.len(),
+        "CURRENT_SCHEMA_DEFINITIONS count drifted from a freshly initialized store"
+    );
+    assert_eq!(
+        current,
+        actual.as_slice(),
+        "static CURRENT_SCHEMA_DEFINITIONS must match a freshly initialized store exactly"
+    );
+    assert_eq!(
+        running,
+        CanonicalObject::freeze(&actual)
+            .expect("freeze fresh schema")
+            .key()
+            .clone()
+    );
+}
+
+#[test]
+fn ordinary_open_loads_active_policy_head_in_o1_while_doctor_and_recovery_verify_full_history() {
+    let directory = crate::test_support::temp_home().expect("temp directory");
+    let database = directory.path().join("policy-open-o1.db");
+    let now = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+    let mut store = SqliteStore::open(&database).expect("initialize store");
+    let initial = store
+        .control_diagnostics()
+        .expect("initial diagnostics")
+        .active_policy;
+    let mut active = initial.clone();
+    for epoch in 2_i64..=6 {
+        let rules = if epoch % 2 == 0 {
+            crate::domain::ObligationRuleSet {
+                schema_version: crate::OBLIGATION_RULE_SET_SCHEMA_VERSION,
+                rules: Vec::new(),
+            }
+        } else {
+            crate::control::builtin_obligation_rule_set()
+        };
+        let receipt = store
+            .set_obligation_rule_set(
+                &rules,
+                &actor("open-o1-admin"),
+                &format!("open-o1-{epoch}"),
+                Some(&active),
+                now + chrono::TimeDelta::milliseconds(epoch),
+                &DevelopmentNoopRedactor,
+            )
+            .expect("advance policy epoch");
+        assert_eq!(
+            receipt.policy_epoch,
+            crate::domain::ProjectPolicyEpoch(epoch)
+        );
+        active = receipt.active_policy;
+    }
+    drop(store);
+
+    crate::storage::reset_control_policy_version_load_count();
+    let reopened = SqliteStore::open(&database).expect("ordinary reopen");
+    assert_eq!(
+        crate::storage::control_policy_version_load_count(),
+        1,
+        "ordinary SqliteStore::open must load only the active policy head"
+    );
+    drop(reopened);
+
+    crate::storage::reset_control_policy_version_load_count();
+    let reopened_ro = SqliteStore::open_existing_read_only(&database).expect("read-only reopen");
+    assert_eq!(
+        crate::storage::control_policy_version_load_count(),
+        1,
+        "read-only SqliteStore::open_existing_read_only must load only the active policy head"
+    );
+    drop(reopened_ro);
+
+    crate::storage::reset_control_policy_version_load_count();
+    let readiness = SqliteStore::readiness(&database, None).expect("readiness");
+    assert_eq!(readiness.control.policy, active);
+    assert_eq!(
+        crate::storage::control_policy_version_load_count(),
+        7,
+        "readiness loads head on open (1) plus full history chain (6)"
+    );
+
+    // Corrupting a historical predecessor epoch leaves steady-state open
+    // unaffected (O(1) head check) while doctor and --recover-policy still
+    // walk and flag the full history chain.
+    let raw = Connection::open(&database).expect("raw connection");
+    let updated = raw
+        .execute(
+            "UPDATE control_policy_versions SET policy_json = X'7B7D' WHERE policy_id = ?1",
+            [initial.as_str()],
+        )
+        .expect("corrupt historical policy epoch");
+    assert_eq!(updated, 1);
+    drop(raw);
+
+    crate::storage::reset_control_policy_version_load_count();
+    let open_with_broken_history =
+        SqliteStore::open(&database).expect("steady-state open validates only active head");
+    assert_eq!(crate::storage::control_policy_version_load_count(), 1);
+    let doctor = open_with_broken_history
+        .verify_all()
+        .expect("doctor full-history check");
+    assert!(
+        !doctor.is_healthy(),
+        "doctor must detect corrupted historical policy epoch"
+    );
+    assert!(
+        doctor
+            .invalid_control_records
+            .contains(&"control_policy_state:active".to_owned()),
+        "doctor full-chain verifier must flag the active chain: {:?}",
+        doctor.invalid_control_records
+    );
+    assert!(
+        doctor
+            .invalid_control_records
+            .contains(&format!("control_policy_version:{initial}")),
+        "doctor must flag the corrupted historical epoch: {:?}",
+        doctor.invalid_control_records
+    );
+    drop(open_with_broken_history);
+
+    let recovery =
+        SqliteStore::diagnose_control_policy_recovery(&database).expect("recover-policy diagnosis");
+    assert!(
+        recovery
+            .invalid_control_records
+            .iter()
+            .any(|finding| finding.record == "control_policy_state:active"),
+        "--recover-policy full-chain verifier must flag the active chain: {:?}",
+        recovery.invalid_control_records
+    );
+    assert!(
+        recovery
+            .invalid_control_records
+            .iter()
+            .any(|finding| finding.record == format!("control_policy_version:{initial}")),
+        "--recover-policy diagnosis must flag the corrupted historical epoch: {:?}",
+        recovery.invalid_control_records
+    );
+
+    let maintenance_refusal = SqliteStore::repair_rebuildable_projections(&database)
+        .expect_err("projection maintenance must refuse a store with a corrupt policy chain");
+    assert!(
+        matches!(maintenance_refusal, StoreError::InvalidControlProjection(_)),
+        "expected InvalidControlProjection from projection maintenance, got {maintenance_refusal:?}"
     );
 }

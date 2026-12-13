@@ -48,7 +48,7 @@ pub fn fingerprint(build: &BuildComponents) -> Result<ObjectId, StoreError> {
 /// The process's identity, latched once.
 static IDENTITY: Latch<BuildIdentity> = Latch::new();
 
-/// Latches the in-memory schema reference and build components once per process.
+/// Latches the static schema reference and build components once per process.
 /// Executables are never stamped at build time or read/hashed on disk.
 /// Long-lived MCP hosts call at startup; short-lived CLI words call only when
 /// emitting diagnostics. Diagnostic unavailability must never refuse a word.
@@ -58,7 +58,7 @@ pub fn current() -> &'static BuildIdentity {
 }
 
 /// [`current`], but waiting for its first latch only until `deadline`, which
-/// `None` leaves unbounded. The first latch computes the in-memory schema
+/// `None` leaves unbounded. The first latch freezes the static schema
 /// reference on a thread of its own and goes on after a wait gives up; a later
 /// call finds it latched. `None` means the identity was not read in time: the
 /// deadline passed first, no thread could be started to read it, or the

@@ -97,7 +97,7 @@ reason separately: a different fingerprint alone does not establish that
 restarting gains a behavior change or fix.
 
 An unavailable executable timestamp uses `executable_modified: null` and
-`executable: "unavailable"`; an unavailable in-memory schema reference uses
+`executable: "unavailable"`; an unavailable schema reference uses
 `schema_reference: null` and `schema: "unavailable"`. A canonicalization
 failure leaves `build_fingerprint: null`, rendered as `unavailable`. Diagnostic
 unavailability never refuses an agent word and must not be mistaken for proof
@@ -169,9 +169,10 @@ engram doctor
 # Fast read-only store/policy admission; not a full audit or execution authority.
 engram readiness --json
 
-# When ordinary open refuses a corrupt control-policy chain, inspect only that
-# immutable family. This mode is read-only, enables no service/mutation API,
-# and never selects or rewrites a policy head.
+# When ordinary open refuses a corrupt active control-policy head (or when
+# doctor/readiness reports historical policy-chain corruption), inspect only
+# that immutable family. This mode is read-only, enables no service/mutation
+# API, and never selects or rewrites a policy head.
 engram doctor --recover-policy [--json]
 
 # Explicitly rebuild declared projections and reset memory advertisements.
@@ -463,7 +464,7 @@ This is the contract a host builds its push trigger on.
   the store, the copy, which is the only time the push holds a read
   transaction on the store, the copy's full check and hash, and the
   compressed file prepared from it. On a process's first capture, reading
-  the build's identity computes the in-memory schema reference on a thread of
+  the build's identity freezes the static schema reference on a thread of
   its own (executables are never read or hashed on disk); the capture waits for
   it only until the deadline, and a deadline passed first fails the capture in
   its `space` step before any stage exists, while the reading goes on for a
@@ -1085,12 +1086,16 @@ then also states that control diagnostics are unavailable and that the
 report provides no enforcement assurance, beside the redactor warning, before
 the command exits nonzero.
 
-If normal open itself refuses because the active control-policy chain is
-corrupt, `engram doctor --recover-policy` uses a separate existing-file,
-read-only/query-only path. It verifies the active selector and every projected
+If normal open itself refuses because the active control-policy head is
+corrupt (or when `doctor`, `readiness`, or policy activation reports
+historical-chain corruption), `engram doctor --recover-policy` uses a separate
+existing-file, read-only/query-only path. It verifies the active selector and
+every projected
 policy version together with the canonical authority and selected rule-set
 objects, emits a typed finding for each invalid binding, and exits nonzero
-while the store remains unusable. `--json` reports
+while policy activation, `readiness`, projection maintenance, and `doctor`
+remain fail-closed (and ordinary open remains refused whenever the active head
+is corrupt). `--json` reports
 `mode: "control_policy_recovery"` and `mutation_enabled: false`. This mode
 cannot start MCP/control/work, issue grants, initialize schema, or repair/select a
 policy; its guidance is limited to restoring verified bytes or explicit

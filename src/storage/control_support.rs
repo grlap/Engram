@@ -19,25 +19,27 @@ use crate::TaskId;
 mod tests;
 
 impl SqliteStore {
-    /// Loads the active policy used by one control decision without walking
-    /// predecessor objects. Stored canonical object and projection bytes must
-    /// match, as must scalar projections; an indexed successor probe refuses
-    /// a selected version when a higher epoch exists in history. Open, activation,
-    /// and doctor use [`Self::verify_control_policy_history`] to walk the
-    /// audit chain and check contiguous epochs; no prior version participates
-    /// in a live grant decision.
+    /// Loads the active policy used by ordinary store open and control
+    /// decisions without walking predecessor objects. Stored canonical object
+    /// and projection bytes must match, as must scalar projections; an indexed
+    /// successor probe refuses a selected version when a higher epoch exists in
+    /// history. Readiness, policy activation, projection maintenance, and
+    /// doctor use [`Self::verify_control_policy_history`], and `--recover-policy`
+    /// walks the full chain via `diagnose_control_policy_records_on`, to check
+    /// contiguous epochs and authority-bound predecessors; no prior version
+    /// participates in a live grant decision or steady-state open.
     pub(super) fn load_active_control_policy(
         connection: &Connection,
     ) -> Result<ControlPolicyProjection, StoreError> {
-        let (projection, policy, _) = Self::load_control_policy_head(connection)?;
-        if projection.state_schema_version != CONTROL_POLICY_STATE_SCHEMA_VERSION {
-            return Err(StoreError::InvalidControlProjection(
-                "active control policy uses a non-current state schema".into(),
-            ));
-        }
-        Self::validate_control_policy_shape(&policy)?;
-        Self::load_obligation_rule_set_on(connection, &policy.obligation_rule_set)?;
-        Ok(projection)
+        work::on_one_snapshot(connection, |connection| {
+            let (projection, policy, authority) =
+                Self::load_control_policy_head_on_snapshot(connection)?;
+            if policy.previous_policy.is_none() {
+                Self::validate_control_policy_transition(None, &policy, &authority)?;
+            }
+            Self::load_obligation_rule_set_on(connection, &policy.obligation_rule_set)?;
+            Ok(projection)
+        })
     }
 
     /// The active acceptance-evaluation policy in canonical form; defaults to

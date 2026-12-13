@@ -70,6 +70,7 @@ pub(crate) use operation_deadline::OperationDeadlineScope;
 mod policy_admin;
 mod project_memory;
 mod schema_diagnostics;
+mod schema_reference;
 mod sqlite_path;
 pub use sqlite_path::{open_sqlite_file, validate_sqlite_file_path};
 mod registered_verification;
@@ -609,6 +610,18 @@ struct SchemaReference {
 }
 
 impl SchemaReference {
+    fn from_static() -> Self {
+        let all = schema_reference::CURRENT_SCHEMA_DEFINITIONS
+            .iter()
+            .map(|&(object_type, name, sql)| SchemaDefinition {
+                object_type: object_type.to_owned(),
+                name: name.to_owned(),
+                sql: sql.to_owned(),
+            })
+            .collect();
+        Self::from_definitions(all)
+    }
+
     fn from_definitions(all: Vec<SchemaDefinition>) -> Self {
         let partition = |owner, durability| {
             all.iter()
@@ -638,12 +651,15 @@ impl SchemaReference {
 
 static CURRENT_SCHEMA_REFERENCE: std::sync::OnceLock<SchemaReference> = std::sync::OnceLock::new();
 
+#[cfg(test)]
 std::thread_local! {
     static BUILDING_SCHEMA_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
 struct SchemaReferenceBuildGuard;
 
+#[cfg(test)]
 impl SchemaReferenceBuildGuard {
     fn enter() -> Result<Self, StoreError> {
         let already_building = BUILDING_SCHEMA_REFERENCE.with(|state| state.replace(true));
@@ -656,6 +672,7 @@ impl SchemaReferenceBuildGuard {
     }
 }
 
+#[cfg(test)]
 impl Drop for SchemaReferenceBuildGuard {
     fn drop(&mut self) {
         BUILDING_SCHEMA_REFERENCE.with(|state| state.set(false));
@@ -715,23 +732,12 @@ fn stored_schema_definitions(connection: &Connection) -> Result<Vec<SchemaDefini
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn schema_reference() -> Result<&'static SchemaReference, StoreError> {
-    if let Some(reference) = CURRENT_SCHEMA_REFERENCE.get() {
-        return Ok(reference);
-    }
-    let guard = SchemaReferenceBuildGuard::enter()?;
-    let store = SqliteStore::open_in_memory_with_host_path_identity(None)?;
-    let reference = stored_schema_definitions(&store.connection)?;
-    drop(store);
-    drop(guard);
-    let _ = CURRENT_SCHEMA_REFERENCE.set(SchemaReference::from_definitions(reference));
-    CURRENT_SCHEMA_REFERENCE.get().ok_or_else(|| {
-        StoreError::InvalidControlProjection("current-schema reference was not initialized".into())
-    })
+fn schema_reference() -> &'static SchemaReference {
+    CURRENT_SCHEMA_REFERENCE.get_or_init(SchemaReference::from_static)
 }
 
-fn current_schema_reference() -> Result<&'static [SchemaDefinition], StoreError> {
-    Ok(schema_reference()?.all.as_slice())
+fn current_schema_reference() -> &'static [SchemaDefinition] {
+    schema_reference().all.as_slice()
 }
 
 fn schema_object_matches_owner(definition: &SchemaDefinition, owner: SchemaOwner) -> bool {
@@ -820,7 +826,7 @@ enum SchemaComparison {
 impl SchemaComparison {
     fn read(connection: &Connection) -> Result<Self, StoreError> {
         let actual = stored_schema_definitions(connection)?;
-        let reference = schema_reference()?;
+        let reference = schema_reference();
         #[cfg(test)]
         SCHEMA_INVENTORY_COMPARISONS.set(SCHEMA_INVENTORY_COMPARISONS.get() + 1);
         Ok(if actual == reference.all {
@@ -1920,6 +1926,7 @@ const MAX_CONTROL_POLICY_IDEMPOTENCY_KEY_BYTES: usize = 512;
 #[cfg(test)]
 thread_local! {
     static CONTROL_POLICY_VERSION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+    static IN_MEMORY_COLD_OPEN_COUNT: Cell<usize> = const { Cell::new(0) };
     static SCHEMA_INVENTORY_READS: Cell<usize> = const { Cell::new(0) };
     static SCHEMA_INVENTORY_COMPARISONS: Cell<usize> = const { Cell::new(0) };
     static FAIL_COLD_SCHEMA_AFTER_DDL: Cell<bool> = const { Cell::new(false) };
@@ -2003,6 +2010,16 @@ fn reset_control_policy_version_load_count() {
 #[cfg(test)]
 fn control_policy_version_load_count() -> usize {
     CONTROL_POLICY_VERSION_LOAD_COUNT.get()
+}
+
+#[cfg(test)]
+fn reset_in_memory_cold_open_count() {
+    IN_MEMORY_COLD_OPEN_COUNT.set(0);
+}
+
+#[cfg(test)]
+fn in_memory_cold_open_count() -> usize {
+    IN_MEMORY_COLD_OPEN_COUNT.get()
 }
 
 #[cfg(test)]

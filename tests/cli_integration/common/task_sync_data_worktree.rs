@@ -9,12 +9,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-struct DataWorktreeTemplate {
-    snapshot: crate::test_support::DirSnapshot,
-    admin_name: String,
-}
-
-type TemplateCell = Arc<OnceLock<DataWorktreeTemplate>>;
+type TemplateCell = Arc<OnceLock<crate::test_support::DirSnapshot>>;
 type TemplateCache = Mutex<HashMap<Vec<u8>, TemplateCell>>;
 
 fn template_cell(marker_bytes: &[u8]) -> TemplateCell {
@@ -43,7 +38,7 @@ pub fn git_path(path: &Path) -> String {
     }
 }
 
-fn build_template(marker_bytes: &[u8]) -> DataWorktreeTemplate {
+fn build_template(marker_bytes: &[u8]) -> crate::test_support::DirSnapshot {
     let seed = crate::test_support::temp_home().unwrap();
     let code = seed.path();
     fs::write(code.join(".engram-project"), marker_bytes).unwrap();
@@ -88,17 +83,7 @@ fn build_template(marker_bytes: &[u8]) -> DataWorktreeTemplate {
     );
     git(&data, &["symbolic-ref", "HEAD", "refs/heads/engram-data"]);
     git(&data, &["read-tree", "--empty"]);
-    let gitfile = fs::read_to_string(data.join(".git")).unwrap();
-    let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let snapshot = crate::test_support::DirSnapshot::capture(code);
-    DataWorktreeTemplate {
-        snapshot,
-        admin_name,
-    }
+    crate::test_support::DirSnapshot::capture(code)
 }
 
 pub fn git(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -145,24 +130,32 @@ pub fn initialize(marker: &Path) -> PathBuf {
     let cell = template_cell(&marker_bytes);
     let template = cell.get_or_init(|| build_template(&marker_bytes));
     let code = marker.parent().unwrap();
-    template.snapshot.materialize(code);
+    template.materialize(code);
+    relink(code);
+    folder(marker)
+}
+
+/// Reconnect both sides of a copied Git worktree before running Git in it.
+pub fn relink(code: &Path) {
     let data = code.join(".engram-data");
+    let gitfile = fs::read_to_string(data.join(".git")).unwrap();
+    let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
     let code_path = git_path(code);
     let data_path = git_path(&data);
     fs::write(
         data.join(".git"),
-        format!(
-            "gitdir: {code_path}/.git/worktrees/{}\n",
-            template.admin_name
-        ),
+        format!("gitdir: {code_path}/.git/worktrees/{admin_name}\n"),
     )
     .unwrap();
     fs::write(
-        code.join(format!(".git/worktrees/{}/gitdir", template.admin_name)),
+        code.join(format!(".git/worktrees/{admin_name}/gitdir")),
         format!("{data_path}/.git\n"),
     )
     .unwrap();
-    data.join(".engram")
 }
 
 pub fn folder(marker: &Path) -> PathBuf {

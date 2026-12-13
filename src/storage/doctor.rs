@@ -1434,7 +1434,7 @@ impl SqliteStore {
     pub(super) fn diagnose_control_policy_records_on(
         connection: &Connection,
     ) -> Result<ControlPolicyRecoveryReport, StoreError> {
-        const GUIDANCE: &str = "ordinary Engram open remains fail-closed; restore a verified backup or inspect the named immutable bindings before an explicit operator-directed repair; this command did not select, rewrite, or activate a policy";
+        const GUIDANCE: &str = "ordinary Engram open remains fail-closed on active-head corruption, and readiness, doctor, projection maintenance, and policy activation refuse any corrupt policy chain; restore a verified backup or inspect the named immutable bindings before an explicit operator-directed repair; this command did not select, rewrite, or activate a policy";
         if connection.is_autocommit() {
             let snapshot = connection.unchecked_transaction()?;
             let report = Self::diagnose_control_policy_records_on(&snapshot)?;
