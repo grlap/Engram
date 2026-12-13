@@ -600,9 +600,10 @@ pub(super) use query::{
     on_one_snapshot, verified_work_identity,
 };
 pub(super) use schema::{
-    create_schema_on, initialize_schema, is_rebuildable_schema_object, is_rebuilt_projection_table,
-    owns_schema_object, preflight_schema, preflight_schema_with_definitions,
-    repair_rebuildable_schema_on, require_work_schema_version, schema_version,
+    create_schema_on, is_rebuildable_schema_object, is_rebuilt_projection_table,
+    owns_schema_object, preflight_schema, preflight_schema_with_comparison,
+    repair_rebuildable_schema_on, require_work_projections, require_work_schema_version,
+    schema_version, validate_existing_schema_on,
 };
 pub(in crate::storage) use unadmitted::{
     decide_accounting_on, open_unadmitted_obligations_on, opened_obligations_of_on,

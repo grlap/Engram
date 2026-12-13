@@ -1,6 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 
-use super::super::{SchemaDurability, SchemaOwner, StoreError};
+use super::super::{SchemaComparison, SchemaDurability, SchemaOwner, StoreError, schema_cookie};
 use super::CURRENT_WORK_SCHEMA_VERSION;
 use super::integrity::verify_work_catalog_projections;
 use crate::{CanonicalObject, ObjectId, RestoredRecord, RestoredWorkEvidence};
@@ -259,13 +259,13 @@ pub(in crate::storage) fn preflight_schema(
     connection: &Connection,
     allow_initialization: bool,
 ) -> Result<(), StoreError> {
-    preflight_schema_with_definitions(connection, allow_initialization, None)
+    preflight_schema_with_comparison(connection, allow_initialization, None)
 }
 
-pub(in crate::storage) fn preflight_schema_with_definitions(
+pub(in crate::storage) fn preflight_schema_with_comparison(
     connection: &Connection,
     allow_initialization: bool,
-    actual_definitions: Option<&[super::super::SchemaDefinition]>,
+    comparison: Option<&SchemaComparison>,
 ) -> Result<(), StoreError> {
     let metadata_exists = connection.query_row(
         "SELECT EXISTS(
@@ -289,12 +289,8 @@ pub(in crate::storage) fn preflight_schema_with_definitions(
         }
         return Err(super::super::different_build_store_error());
     }
-    let durable_issue = match actual_definitions {
-        Some(actual) => super::super::current_schema_definition_issue_for_definitions(
-            actual,
-            SchemaOwner::Work,
-            SchemaDurability::Durable,
-        )?,
+    let durable_issue = match comparison {
+        Some(actual) => actual.issue(SchemaOwner::Work, SchemaDurability::Durable),
         None => current_work_durable_schema_issue(connection)?,
     };
     if durable_issue.is_some() {
@@ -351,60 +347,38 @@ pub(in crate::storage) fn require_work_schema_version(
     super::super::require_current_schema_marker(version, expected_version)
 }
 
-pub(in crate::storage) fn initialize_schema(
-    connection: &mut Connection,
-    allow_initialization: bool,
+/// Cold opens create both schemas in the same write transaction. Only an
+/// established store reaches this second snapshot on the same connection.
+pub(in crate::storage) fn validate_existing_schema_on(
+    snapshot: &rusqlite::Transaction<'_>,
+    matched_cookie: Option<i64>,
 ) -> Result<i64, StoreError> {
-    // Validate durable schema, version marker, and rebuildable projections in
-    // one read snapshot so concurrent writers cannot split them across checks.
-    let snapshot = connection.unchecked_transaction()?;
-    let metadata_exists = snapshot.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master
-             WHERE type = 'table' AND name = 'work_schema_metadata'
-         )",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if metadata_exists {
-        let actual = super::super::stored_schema_definitions(&snapshot)?;
-        if super::super::current_schema_definition_issue_for_definitions(
-            &actual,
-            SchemaOwner::Work,
-            SchemaDurability::Durable,
-        )?
+    // A schema change between snapshots invalidates the earlier comparison.
+    // The work marker is ordinary row data, so always read it again here.
+    let comparison = if let Some(cookie) = matched_cookie
+        && schema_cookie(snapshot)? == cookie
+    {
+        SchemaComparison::Current
+    } else {
+        SchemaComparison::read(snapshot)?
+    };
+    preflight_schema_with_comparison(snapshot, false, Some(&comparison))?;
+    require_work_projections(&comparison)?;
+    Ok(CURRENT_WORK_SCHEMA_VERSION)
+}
+
+pub(in crate::storage) fn require_work_projections(
+    comparison: &SchemaComparison,
+) -> Result<(), StoreError> {
+    if comparison
+        .issue(SchemaOwner::Work, SchemaDurability::Rebuildable)
         .is_some()
-        {
-            return Err(super::super::different_build_store_error());
-        }
-        let version = snapshot.query_row(
-            "SELECT schema_version FROM work_schema_metadata WHERE singleton = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?;
-        super::super::require_current_schema_marker(version, CURRENT_WORK_SCHEMA_VERSION)?;
-        if super::super::current_schema_definition_issue_for_definitions(
-            &actual,
-            SchemaOwner::Work,
-            SchemaDurability::Rebuildable,
-        )?
-        .is_none()
-        {
-            snapshot.commit()?;
-            return Ok(version);
-        }
+    {
         return Err(StoreError::InvalidWorkProjection(
             super::super::schema_diagnostics::WORK_PROJECTION_REFUSAL.into(),
         ));
     }
-    preflight_schema(&snapshot, allow_initialization)?;
-    snapshot.commit()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    preflight_schema(&transaction, allow_initialization)?;
-    create_schema_on(&transaction)?;
-    let version = schema_version(&transaction)?;
-    transaction.commit()?;
-    Ok(version)
+    Ok(())
 }
 
 /// Creates the work schema and its marker inside the caller's write

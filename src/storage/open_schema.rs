@@ -7,11 +7,11 @@ use super::{
     MemoryHeadProjectionRow, MemoryStatus, MemoryVersion, OBLIGATION_RULE_SET_SCHEMA_VERSION,
     ObjectId, ObligationRuleSet, OpenWriteNeed, OptionalExtension, Path,
     ProjectPolicyAuthorityDecision, ProjectPolicyEpoch, ProjectPolicyOperation, SCHEMA_VERSION,
-    SchemaDurability, SchemaOwner, Scope, SqliteStore, StoreError, TransactionBehavior, Utc,
-    current_schema_definition_issue, current_schema_definition_issue_for_definitions,
+    SchemaComparison, SchemaDurability, SchemaOwner, Scope, SqliteStore, StoreError,
+    TransactionBehavior, Utc, current_schema_definition_issue,
     derived_project_memory_state_rows_on, describe_host_path_policy, different_build_store_error,
     drop_schema_object, enum_name, open_sqlite_file, params, publish_without_replacing,
-    remove_store_files, require_current_schema_marker, store_sidecars, stored_schema_definitions,
+    remove_store_files, require_current_schema_marker, schema_cookie, store_sidecars,
     unique_sibling_path, validate_keyed_project_memory_shape, work,
 };
 
@@ -1142,25 +1142,21 @@ impl SqliteStore {
             return Err(different_build_store_error());
         }
         let actual_schema = if core_store_exists {
-            Some(stored_schema_definitions(connection)?)
+            Some(SchemaComparison::read(connection)?)
         } else {
             None
         };
-        if let Some(actual) = actual_schema.as_deref()
-            && current_schema_definition_issue_for_definitions(
-                actual,
-                SchemaOwner::Core,
-                SchemaDurability::Durable,
-            )?
-            .is_some()
+        if let Some(actual) = &actual_schema
+            && actual
+                .issue(SchemaOwner::Core, SchemaDurability::Durable)
+                .is_some()
         {
             return Err(different_build_store_error());
         }
-        let allow_initialization = !store_has_schema;
-        work::preflight_schema_with_definitions(
+        work::preflight_schema_with_comparison(
             connection,
-            allow_initialization,
-            actual_schema.as_deref(),
+            !store_has_schema,
+            actual_schema.as_ref(),
         )?;
         if Self::sqlite_table_exists(connection, "control_changes")? {
             Self::require_task_local_cursor_schema(connection)?;
@@ -1171,14 +1167,9 @@ impl SqliteStore {
         Self::preflight_control_policy_schema(connection)?;
         let control_policy_preexisted = Self::control_policy_preexisted(connection)?;
         enter(ControlPhase::SchemaInit);
-        let core_rebuildable_issue = match actual_schema.as_deref() {
-            Some(actual) => current_schema_definition_issue_for_definitions(
-                actual,
-                SchemaOwner::Core,
-                SchemaDurability::Rebuildable,
-            )?,
-            None => None,
-        };
+        let core_rebuildable_issue = actual_schema
+            .as_ref()
+            .and_then(|actual| actual.issue(SchemaOwner::Core, SchemaDurability::Rebuildable));
         let core_schema_complete = if core_store_exists && core_rebuildable_issue.is_none() {
             connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM control_policy_state WHERE singleton = 1)",
@@ -1196,6 +1187,16 @@ impl SqliteStore {
                 super::schema_diagnostics::CORE_PROJECTION_REFUSAL_PREFIX
             )));
         }
+        // Refuse damaged projections before changing journal mode or binding
+        // a host. Only reuse an exact match from this attempt's snapshot.
+        let matched_cookie = match &actual_schema {
+            Some(SchemaComparison::Current) => Some(schema_cookie(connection)?),
+            Some(actual) => {
+                work::require_work_projections(actual)?;
+                None
+            }
+            None => None,
+        };
         // The snapshot ends before the connection settings, which do not
         // apply inside a transaction, and before any write lock.
         connection.execute_batch("COMMIT;")?;
@@ -1410,14 +1411,12 @@ impl SqliteStore {
         } else {
             protocol_retry::enter_phase(phase, OpenPhase::StoreSetup)?;
         }
-        if core_schema_complete {
-            Self::bind_host_path_policy(connection, host_path_policy)?;
-        } else if let Some(policy) = host_path_policy {
-            Self::bind_host_path_policy_on(connection, policy)?;
-        } else {
-            Self::preflight_host_path_policy(connection, None)?;
-        }
         if !core_schema_complete {
+            if let Some(policy) = host_path_policy {
+                Self::bind_host_path_policy_on(connection, policy)?;
+            } else {
+                Self::preflight_host_path_policy(connection, None)?;
+            }
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS memory_heads_work_scope
                  ON memory_heads(project_id, work_id, agent_id, status)",
@@ -1434,7 +1433,7 @@ impl SqliteStore {
         }
         let work_schema_version = if core_schema_complete {
             Self::initialize_control_policy(connection, control_policy_preexisted)?;
-            work::initialize_schema(connection, allow_initialization)?
+            Self::finish_existing_open(connection, host_path_policy, matched_cookie)?
         } else {
             work::task_sync::evidence::create_schema(connection)?;
             Self::initialize_control_policy_on(connection)?;
@@ -2317,10 +2316,14 @@ impl SqliteStore {
     fn preflight_host_path_policy(
         connection: &Connection,
         expected: Option<HostPathPolicy>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<OpenWriteNeed, StoreError> {
         let stored = Self::stored_host_path_policy_on(connection)?;
         let Some(stored) = stored else {
-            return Ok(());
+            return Ok(if expected.is_some() {
+                OpenWriteNeed::NeedsWrite
+            } else {
+                OpenWriteNeed::Current
+            });
         };
         // An unresolved opener asserts nothing and may read; only a resolved
         // opener that disagrees with the persisted identity is refused.
@@ -2344,43 +2347,34 @@ impl SqliteStore {
                 describe_host_path_policy(expected)
             )));
         }
-        Ok(())
+        Ok(OpenWriteNeed::Current)
     }
 
-    fn bind_host_path_policy(
+    fn finish_existing_open(
         connection: &mut Connection,
         expected: Option<HostPathPolicy>,
-    ) -> Result<(), StoreError> {
-        let Some(expected) = expected else {
-            Self::preflight_host_path_policy(connection, None)?;
-            return Ok(());
-        };
-        let snapshot = connection.unchecked_transaction()?;
-        let need = Self::host_path_policy_write_need_on(&snapshot, expected)?;
-        snapshot.commit()?;
-        if need == OpenWriteNeed::Current {
-            return Ok(());
-        }
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if Self::host_path_policy_write_need_on(&transaction, expected)?
-            == OpenWriteNeed::NeedsWrite
+        matched_cookie: Option<i64>,
+    ) -> Result<i64, StoreError> {
+        let snapshot = connection.transaction()?;
+        let need = Self::preflight_host_path_policy(&snapshot, expected)?;
+        if let Some(policy) = expected
+            && need == OpenWriteNeed::NeedsWrite
         {
-            Self::bind_host_path_policy_on(&transaction, expected)?;
+            snapshot.commit()?;
+            // Another opener may have bound the store or changed the schema
+            // while we waited. Check both under the lock before writing.
+            let binding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let need = Self::preflight_host_path_policy(&binding, expected)?;
+            let version = work::validate_existing_schema_on(&binding, matched_cookie)?;
+            if need == OpenWriteNeed::NeedsWrite {
+                Self::bind_host_path_policy_on(&binding, policy)?;
+            }
+            binding.commit()?;
+            return Ok(version);
         }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    fn host_path_policy_write_need_on(
-        connection: &Connection,
-        expected: HostPathPolicy,
-    ) -> Result<OpenWriteNeed, StoreError> {
-        Self::preflight_host_path_policy(connection, Some(expected))?;
-        Ok(if Self::stored_host_path_policy_on(connection)?.is_some() {
-            OpenWriteNeed::Current
-        } else {
-            OpenWriteNeed::NeedsWrite
-        })
+        let version = work::validate_existing_schema_on(&snapshot, matched_cookie)?;
+        snapshot.commit()?;
+        Ok(version)
     }
 
     fn bind_host_path_policy_on(

@@ -834,6 +834,13 @@ fn verify_backup_touches_nothing_and_backups_never_replace() {
     assert_eq!(leftovers, 0, "staged files never survive a refusal");
 }
 
+fn take_schema_inventory_counts() -> (usize, usize) {
+    (
+        crate::storage::SCHEMA_INVENTORY_READS.replace(0),
+        crate::storage::SCHEMA_INVENTORY_COMPARISONS.replace(0),
+    )
+}
+
 #[test]
 fn current_store_reopens_through_a_read_only_connection() {
     let directory = crate::test_support::temp_home().expect("temporary store directory");
@@ -842,8 +849,51 @@ fn current_store_reopens_through_a_read_only_connection() {
     let connection =
         Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open read-only SQLite connection");
+    take_schema_inventory_counts();
     SqliteStore::from_connection(connection, Some(HostPathPolicy::host_default()))
         .expect("current schema opens without a write transaction");
+    assert_eq!(take_schema_inventory_counts(), (1, 1));
+}
+
+#[test]
+fn work_schema_recheck_observes_marker_and_ddl_changes_between_snapshots() {
+    let mut store = SqliteStore::open_in_memory_with_host_path_identity(None).unwrap();
+    let connection = &mut store.connection;
+    let cookie = schema_cookie(connection).unwrap();
+    let version = crate::schema::WORK_SCHEMA_VERSION;
+    let policy = Some(HostPathPolicy::host_default());
+    let set_marker = |connection: &Connection, value: i64| {
+        connection
+            .execute(
+                "UPDATE work_schema_metadata SET schema_version = ?1 WHERE singleton = 1",
+                [value],
+            )
+            .unwrap();
+    };
+
+    set_marker(connection, version + 1);
+    assert_eq!(schema_cookie(connection).unwrap(), cookie);
+    assert!(matches!(
+        SqliteStore::finish_existing_open(connection, policy, Some(cookie)),
+        Err(StoreError::DifferentBuildSchema)
+    ));
+    assert_eq!(
+        SqliteStore::stored_host_path_policy_on(connection).unwrap(),
+        None
+    );
+
+    set_marker(connection, version);
+    connection
+        .execute_batch("DROP INDEX work_items_ready")
+        .unwrap();
+    assert!(matches!(
+        SqliteStore::finish_existing_open(connection, policy, Some(cookie)),
+        Err(StoreError::InvalidWorkProjection(_))
+    ));
+    assert_eq!(
+        SqliteStore::stored_host_path_policy_on(connection).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -1136,6 +1186,7 @@ fn warm_open_skips_the_writer_lock_but_a_needed_binding_escalates() {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("hold the SQLite writer slot");
     let current = Connection::open(&database).expect("open current-store connection");
+    take_schema_inventory_counts();
     drop(
         SqliteStore::from_connection_with_lock_wait(
             current,
@@ -1145,6 +1196,7 @@ fn warm_open_skips_the_writer_lock_but_a_needed_binding_escalates() {
         )
         .expect("a current warm open remains read-only while another writer is active"),
     );
+    assert_eq!(take_schema_inventory_counts(), (1, 1));
     blocking_transaction
         .rollback()
         .expect("release the SQLite writer slot");

@@ -695,6 +695,10 @@ pub(super) fn require_current_schema_marker(stored: i64, current: i64) -> Result
 }
 
 fn stored_schema_definitions(connection: &Connection) -> Result<Vec<SchemaDefinition>, StoreError> {
+    #[cfg(test)]
+    if !building_schema_reference() {
+        SCHEMA_INVENTORY_READS.set(SCHEMA_INVENTORY_READS.get() + 1);
+    }
     let mut statement = connection.prepare(
         "SELECT type, name, sql
          FROM sqlite_schema
@@ -800,23 +804,56 @@ pub(super) fn current_schema_definition_issue(
     owner: SchemaOwner,
     durability: SchemaDurability,
 ) -> Result<Option<String>, StoreError> {
-    let actual = stored_schema_definitions(connection)?;
-    current_schema_definition_issue_for_definitions(&actual, owner, durability)
+    Ok(SchemaComparison::read(connection)?.issue(owner, durability))
 }
 
-fn current_schema_definition_issue_for_definitions(
+/// Compare the whole inventory once. Keep the definitions only when a
+/// mismatch needs the individual owner and durability diagnostics.
+enum SchemaComparison {
+    Current,
+    Different {
+        actual: Vec<SchemaDefinition>,
+        reference: &'static SchemaReference,
+    },
+}
+
+impl SchemaComparison {
+    fn read(connection: &Connection) -> Result<Self, StoreError> {
+        let actual = stored_schema_definitions(connection)?;
+        let reference = schema_reference()?;
+        #[cfg(test)]
+        SCHEMA_INVENTORY_COMPARISONS.set(SCHEMA_INVENTORY_COMPARISONS.get() + 1);
+        Ok(if actual == reference.all {
+            Self::Current
+        } else {
+            Self::Different { actual, reference }
+        })
+    }
+
+    fn issue(&self, owner: SchemaOwner, durability: SchemaDurability) -> Option<String> {
+        match self {
+            Self::Current => None,
+            Self::Different { actual, reference } => {
+                schema_definition_issue(reference, actual, owner, durability)
+            }
+        }
+    }
+}
+
+fn schema_cookie(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.pragma_query_value(Some("main"), "schema_version", |row| row.get(0))
+}
+
+fn schema_definition_issue(
+    reference: &SchemaReference,
     actual: &[SchemaDefinition],
     owner: SchemaOwner,
     durability: SchemaDurability,
-) -> Result<Option<String>, StoreError> {
-    let reference = schema_reference()?;
-    if actual == reference.all.as_slice() {
-        return Ok(None);
-    }
+) -> Option<String> {
     if durability == SchemaDurability::Durable
         && let Some(issue) = orphan_fts_schema_issue(&reference.all, actual, owner)
     {
-        return Ok(Some(issue));
+        return Some(issue);
     }
     let expected = reference.expected(owner, durability);
     let mut matching_actual = actual
@@ -824,7 +861,7 @@ fn current_schema_definition_issue_for_definitions(
         .filter(|definition| schema_object_matches_owner(definition, owner))
         .filter(|definition| schema_object_matches_durability(definition, durability));
     if matching_actual.clone().eq(expected.iter()) {
-        return Ok(None);
+        return None;
     }
     let actual = matching_actual.by_ref().collect::<Vec<_>>();
 
@@ -835,16 +872,16 @@ fn current_schema_definition_issue_for_definitions(
             .find(|candidate| candidate.name == definition.name)
         {
             None => {
-                return Ok(Some(format!(
+                return Some(format!(
                     "missing required {} {}",
                     definition.object_type, definition.name
-                )));
+                ));
             }
             Some(candidate) if candidate != definition => {
-                return Ok(Some(format!(
+                return Some(format!(
                     "{} {} has a different definition",
                     definition.object_type, definition.name
-                )));
+                ));
             }
             Some(_) => {}
         }
@@ -858,14 +895,12 @@ fn current_schema_definition_issue_for_definitions(
         .copied()
         .find(|definition| !expected_names.contains(definition.name.as_str()))
     {
-        return Ok(Some(format!(
+        return Some(format!(
             "unexpected {} {}",
             unexpected.object_type, unexpected.name
-        )));
+        ));
     }
-    Ok(Some(
-        "schema definitions differ from the current build".into(),
-    ))
+    Some("schema definitions differ from the current build".into())
 }
 
 fn stored_schema_definition(
@@ -1885,6 +1920,8 @@ const MAX_CONTROL_POLICY_IDEMPOTENCY_KEY_BYTES: usize = 512;
 #[cfg(test)]
 thread_local! {
     static CONTROL_POLICY_VERSION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+    static SCHEMA_INVENTORY_READS: Cell<usize> = const { Cell::new(0) };
+    static SCHEMA_INVENTORY_COMPARISONS: Cell<usize> = const { Cell::new(0) };
     static FAIL_COLD_SCHEMA_AFTER_DDL: Cell<bool> = const { Cell::new(false) };
     static BEFORE_COLD_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };

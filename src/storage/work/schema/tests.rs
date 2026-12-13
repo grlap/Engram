@@ -160,7 +160,7 @@ fn current_schema_missing_state_tables_is_refused_before_repair_ddl() {
 fn explicit_projection_repair_rebuilds_missing_work_indexes_and_fts() {
     let directory = crate::test_support::temp_home().expect("temp directory");
     let database = directory.path().join("missing-indexes.sqlite3");
-    let mut store = SqliteStore::open(&database).expect("initialize current schema");
+    let mut store = SqliteStore::open_unresolved(&database).expect("initialize unbound store");
     let root = store
         .create_work(
             &root_request("missing-current-index", "root", 0),
@@ -199,6 +199,16 @@ fn explicit_projection_repair_rebuilds_missing_work_indexes_and_fts() {
         "ordinary open should direct the operator to explicit repair"
     );
     let refused = Connection::open(&database).expect("inspect refused repair fixture");
+    assert!(
+        !refused
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM control_host_path_policy)",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+        "a refused open must not choose the store's first path policy"
+    );
     assert_eq!(
         refused
             .query_row(
