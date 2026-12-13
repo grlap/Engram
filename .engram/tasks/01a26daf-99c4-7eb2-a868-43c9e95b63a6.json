@@ -19,12 +19,19 @@
   ],
   "assigned_to": "Codex::Astra6.3",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published and installed the Coder and Merger gate rules in d37876da. Both reviews and the committed-input Markdown link check passed. Independent post-landing acceptance passed all three criteria.",
+    "completed_at": "2026-12-13T05:10:26.068408100Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

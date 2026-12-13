@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Verified Windows B to Central synchronization on real TermAl data with the shared-disposition fix. The two original unsupported_fields refusals were reproduced and corrected (44/44 after the fix). The approved 4e4dd600 exchange applied all 25 Windows B tasks on Central, preserved the 89 Central plans and left zero outstanding holds or refusals. Repeat preview and apply changed nothing. The separate completion kept its native evidence on Windows B.",
+    "completed_at": "2026-12-13T07:32:11.733765900Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,30 @@
+{
+  "id": "01a26df3-38f3-7f42-b16d-ecc21b8c85de",
+  "external_ref": null,
+  "title": "Make independent review sufficient for Markdown-only changes in Engram",
+  "outcome": "Remove the mandatory link run and all FULL scheduling for ordinary Markdown-only candidates. Keep code coverage, review evidence, exact input identity, role limits and authority approval intact. Coordinate the same interpretation with TermAl.",
+  "acceptance": [
+    "The Coder and Merger paths consistently require independent review for regular Markdown-only changes, without requiring a focused run, a link-check receipt or FULL. Reviewers inspect changed links and anchors as part of the diff.",
+    "Other changes retain their own validation, including FULL where required. Carry, mixed batches, acceptance evidence and the exact authority comparison still bind the reviewed contribution to the final source and cannot grant new test-ref rights.",
+    "Publish the reviewed Engram instructions under the prior rules with both exact-wording concurrences, Greg's notice, a recorded final comparison, and verified publication. Record the TermAl handoff and the limits of the decision."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "authority-text",
+    "cross-project",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
