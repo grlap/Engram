@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Reused the exact schema comparison on established SQLite opens when the schema version still matches. Both writable and read-only opens now perform one inventory read and one full comparison, down from two and five by base trace. Recheck the work marker in every final snapshot, fall back after DDL and validate before first host binding. Stored formats are unchanged.",
+    "completed_at": "2026-12-13T07:59:22.915227600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published independent review as sufficient validation for ordinary Markdown-only changes. The two reviewers inspect affected links and incoming references. The Merger verifies final identity and carry coverage. Code and mixed inputs retain the required FULL and focused checks. No test-ref or other publication rights added. TermAl owns its separate adoption.",
+    "completed_at": "2026-12-13T08:05:01.823015800Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
