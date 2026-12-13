@@ -70,6 +70,10 @@ function fingerprint(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function fixtureDatabase(home) {
+  return join(home, "projects", fingerprint(projectId), "engram.db");
+}
+
 function executeSql(database, sql) {
   const helper = String.raw`
     import { DatabaseSync } from "node:sqlite";
@@ -605,12 +609,7 @@ test("doctor recovery reports a corrupt policy through a read-only surface", (t)
     );
     assert.equal(healthy.status, 0, healthy.stderr);
     const activePolicy = JSON.parse(healthy.stdout).control.policy;
-    const database = join(
-      engramHome,
-      "projects",
-      fingerprint(projectId),
-      "engram.db",
-    );
+    const database = fixtureDatabase(engramHome);
     executeSql(
       database,
       "UPDATE control_policy_versions SET policy_json = X'7B7D' " +
@@ -659,12 +658,7 @@ test("projection repair is explicit and ordinary doctor never mutates", (t) => {
       encoding: "utf8",
     });
     assert.equal(initialized.status, 0, initialized.stderr);
-    const database = join(
-      engramHome,
-      "projects",
-      fingerprint(projectId),
-      "engram.db",
-    );
+    const database = fixtureDatabase(engramHome);
     executeSql(
       database,
       "DROP INDEX memory_heads_scope; DROP TABLE work_catalog_fts;",
@@ -747,7 +741,8 @@ test("a deferred registered check satisfies an ordinary observation after a labe
     await observeSource({ request, policy, binding, key: "ordinary-mutation", source, changed: true });
     let focus = cliWorkFocus(home, actor, item.work.short_ref);
     assert.equal(focus.obligation_page.items.filter((row) => row.state === "open").length, 1);
-    const pending = await prepareRegisteredCheck({ request, binding, session: actor, key: "ordinary-check", source });
+    const pending = await prepareRegisteredCheck({ database: fixtureDatabase(home),
+      request, binding, session: actor, key: "ordinary-check", source });
     cliWork(home, actor, "update", { kind: "revise", patch: { add_labels: ["ready-to-land"] },
       idempotency_key: "ordinary-label" });
     const currentBinding = cliWorkFocus(home, actor, item.work.short_ref).control_binding;
@@ -806,7 +801,8 @@ test("deferred registered delivery distinguishes planning edits from contract an
         client = new ControlClient(home, actor);
         const request = async (frame) => ok(await client.request(frame));
         const source = { workspace_id: "pending-workspace", source_id: labelledSourceId("pending-input") };
-        const pending = await prepareRegisteredCheck({ request, binding, session: actor, key: "pending", source });
+        const pending = await prepareRegisteredCheck({ database: fixtureDatabase(home),
+          request, binding, session: actor, key: "pending", source });
         const revise = (patch, key) => update({ kind: "revise", patch }, key);
         switch (scenario) {
           case "title-and-priority":
@@ -908,7 +904,8 @@ test("evaluation admission causes survive the native CLI and host-recorded evide
         const workspace = sourceRoot && realpathSync.native(sourceRoot);
         if (bound) await ensureRoot({ request, binding, key: "admission", source: { workspace_id: workspace } });
         let sequence = 0;
-        const check = () => recordCheck({ request, binding, session, key: `admission-report-${++sequence}`,
+        const check = () => recordCheck({ database: fixtureDatabase(engramHome),
+          request, binding, session, key: `admission-report-${++sequence}`,
           source: { workspace_id: workspace, source_id: sourceId, source_root_generation: 1, source_root_state: "named" } });
         return { client, binding, check };
       };
@@ -1037,7 +1034,8 @@ test("committed input admission reads real Git through the native CLI", async (t
         source_root_generation: 1, source_root_state: "named" };
       await ensureRoot({ request, binding, key: "live-admission", source });
       const before = jsonWord("show", ref).evidence_basis;
-      const citation = (await recordCheck({ request, binding, session: actor, key: "live-admission", source }))
+      const citation = (await recordCheck({ database: fixtureDatabase(home),
+        request, binding, session: actor, key: "live-admission", source }))
         .verifications[0].record_id;
       const shown = jsonWord("show", ref);
       const evaluate = (cut) => word("evaluate", ref, "--mode", "same-session",
@@ -1098,7 +1096,8 @@ test("a host reads what satisfied each bound criterion and lists its candidates 
     assert.equal(ok(await client.request({ operation: "work_session_read" })).work_session, true);
     const source = { workspace_id: "binding-read-workspace", source_id: labelledSourceId("binding-read-R1"),
       source_root_generation: 1, source_root_state: "named" };
-    const checked = await recordCheck({ request: async (frame) => ok(await client.request(frame)),
+    const checked = await recordCheck({ database: fixtureDatabase(engramHome),
+      request: async (frame) => ok(await client.request(frame)),
       binding, session: actor, key: "binding-read-check", source });
     const verification = checked.verifications[0].record_id;
     const request = { operation: "acceptance_binding_read",       work_id: binding.work_id, expected_work_revision: revision, run_id: binding.run_id };
@@ -1458,7 +1457,7 @@ test("failed control startup answers one frame, exits, and never dispatches muta
     ensureEngramBuilt(root, binary);
     const initialized = spawnNative(["--home", home, "init"], { cwd: root, encoding: "utf8" });
     assert.equal(initialized.status, 0, initialized.stderr);
-    const database = join(home, "projects", fingerprint(projectId), "engram.db");
+    const database = fixtureDatabase(home);
     const { DatabaseSync } = await import("node:sqlite");
     const snapshot = () => {
       const connection = new DatabaseSync(database);

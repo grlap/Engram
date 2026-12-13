@@ -52,14 +52,31 @@ export async function ensureRoot({ request, binding, key, source }) {
 
 // A new registration states its input as a complete source_id; the commit
 // input is retired.
-export async function recordCheck({ request, binding, session, key, source, checkFingerprint }) {
-  const record = await prepareRegisteredCheck({ request, binding, session, key, source, checkFingerprint });
-  return request(record);
+export async function recordCheck(options) {
+  const record = await prepareRegisteredCheck(options);
+  return options.request(record);
 }
 
-export async function prepareRegisteredCheck({ request, binding, session, key, source, checkFingerprint }) {
+// On Windows, Node's wall clock can still show an earlier millisecond after
+// Engram acknowledges a binding. The control read exposes the host's named_at,
+// but registration is checked against the store's recorded_at for that event.
+async function registrationTime(database, event) {
+  const now = Date.now();
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    const row = db.prepare(`SELECT json_extract(CAST(canonical_json AS TEXT), '$.recorded_at') AS recorded_at
+      FROM objects WHERE object_id = ? AND object_kind = 'named_root_binding'`).get(event);
+    if (!row) throw new Error(`Missing fixture binding ${event}`);
+    return new Date(Math.max(now, Date.parse(row.recorded_at))).toISOString();
+  } finally {
+    db.close();
+  }
+}
+
+export async function prepareRegisteredCheck({ database, request, binding, session, key, source, checkFingerprint }) {
   const root = await ensureRoot({ request, binding, key, source });
-  const time = new Date().toISOString();
+  const time = await registrationTime(database, root.latest_event.event);
   const command = "fixture registered check";
   const hostRun = `test-${key}`;
   return {
