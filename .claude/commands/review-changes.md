@@ -1,13 +1,13 @@
 ---
 name: review-changes
-description: Run Engram quality gates, freeze the worktree, and obtain two independent reviews from different vendors (Codex and Claude, with at most one Kimi stand-in, for an unavailable Codex or Claude).
+description: Freeze the Engram candidate, run focused checks, and obtain two independent reviews from different vendors (Codex and Claude, with at most one Kimi stand-in, for an unavailable Codex or Claude).
 metadata:
   termal:
     title:
       strategy: default
 ---
 
-Run from the writable parent session on a clean candidate commit. **Never delegate `/review-changes` itself** — the parent owns gates, freeze, fan-in, consolidation, and tracker updates. Delegate only read-only `/review-code` leaves (`writePolicy: { kind: "readOnly" }`). Never commit, push, rebase, or sync without explicit authority under [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) or [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md).
+Run from the writable parent session on a clean candidate commit. **Never delegate `/review-changes` itself** — the Coder owns the freeze, focused checks, review pair, findings and tracker updates. The Merger owns the final landing gate. Delegate only read-only `/review-code` leaves (`writePolicy: { kind: "readOnly" }`). Never commit, push, rebase, or sync without explicit authority under [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git) or [remote test refs](../../.agents/skills/engram-integration/references/test-refs.md).
 
 ## 1. Confirm target
 
@@ -18,34 +18,34 @@ git diff --no-renames --name-only BASE COMMIT
 
 Stop if empty.
 
-## 2. Launch parent-owned gates (parallel with step 4; yield only in step 5)
+## 2. Launch focused checks for review
 
-The gate and review steps below apply to the Coder's candidate. For a Merger integrating reviewed packages, [section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry) governs review adoption, combined failures, split holds and restart recovery. The Merger retains eligible reviews of unchanged contributions and skips the fresh review cycle in this command.
+The Coder freezes the input in step 3 first. Launch the checks below on that commit, start both reviewers in step 4 and register the wait in step 5 before yielding. Focused checks need no Merger slot. Do not run `FULL` as part of a Coder review round.
 
-**Merger execution exception.** When a combined candidate requires a separate committed-input Markdown link check as well as `FULL`, run the link check first in the foreground. Only after an eligible `PASS` with matching admitted, before and after `source_id` values, launch `FULL` on that exact input in the same continuation using its normal completion channel. If either check fails or ends with `UNKNOWN`, follow section 6a and the [Merger procedure](../../.agents/skills/team-roles/references/merger.md#exact-input-gating-landing-and-post-push-completion).
+- **Code, tests, scripts, configuration or mixed changes.** Select [targeted checks](../../.agents/skills/coder-test-execution/SKILL.md) for the changed behavior. Run each with `node scripts/test-launcher.mjs focused --input commit -- COMMAND ARGS...`. Record what each check covers.
+- **Markdown only.** When every changed path ends in `.md`, run `node scripts/test-launcher.mjs focused --input commit -- node scripts/check-doc-links.mjs`. Both reviewers still inspect the whole change.
 
-Freeze the candidate identity (step 3) first, launch the gate here, then spawn the review pair (step 4) and register the fan-in wait (step 5) **before yielding**:
-- **Code / tests / scripts / config:** `node scripts/test-launcher.mjs full --input commit` (on Windows the launcher runs `scripts/test-rust.ps1`; full stages in [gates and review](../../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates)).
-- **Completion-driven execution (no polling):** In a TermAl root session, use `--detach` without `--notify` (the admitted worker registers the host test-run wait; retain `completion=host-test-run-wait`, run dir in a **new run-specific subdirectory** under `git rev-parse --path-format=absolute --git-path review-runs` — never overwrite an earlier run's evidence — and `input.json`; a PID alone is not a durable completion handle; never poll, mail yourself, or retry an ambiguous wait POST). Before yielding, checkpoint in the parent work status the exact runner command, execution owner, durable completion handle (including the host wait ID), and artifact paths so a resumed parent can recover the original runner without a duplicate launch. Reserve `--detach --notify RECIPIENT_SESSION` for a root worker notifying a different session; bounded delegation workers run foreground checks. On hosts without background execution or completion notification, run the gate after step 3 and before step 4 (or block-wait on the same runner with a timeout based on the last comparable run's duration).
-- **Bounded execution worker contract:** A bounded worker may run the logged gate batch once without becoming a reviewer or validation owner: no source/index edits, no duplicate runs or automatic retries, no tracker writes. The parent inspects results, records gates, and cites worker logs as attributed evidence (not parent-executed or host-attested).
-- **Interruption & invalidation:** After interruption, recover the existing runner before launching (never launch a second batch because the first is quiet; an unestablished outcome is an evidence gap, not a pass). A mismatched or unavailable `source_id` is an evidence gap; never claim raw-byte coverage for Git-normalized tracked files. A review finding that changes the input while a gate still runs voids that gate (do not record finished stages as passes for the corrected input).
-- **On failure:** A failed gate discards reviews of that input. Classify every failure (test/env vs in-scope product vs pre-existing out-of-scope), record the gate once (`engram work gate NAME --failed FAILURE --ref ...`), fix in-scope defects, and start a fresh round.
+In a TermAl root session, add `--detach` before the `--` separator and omit `--notify`. Do not retry an ambiguous wait registration. For each run retain `completion=host-test-run-wait`, the wait ID, the new run directory under `git rev-parse --path-format=absolute --git-path review-runs` and `input.json`. Checkpoint these with the exact command and execution owner in the parent work status before yielding. A PID alone cannot recover a result. Never overwrite another run, poll or mail yourself.
 
-### Documentation-only changesets
+Reserve `--detach --notify RECIPIENT_SESSION` for a root worker notifying a different session. A bounded execution worker may run the logged checks once in the foreground, without source, index or tracker writes, retries or review duties. The parent owns validation, inspects results and records worker logs as attributed evidence. On hosts without background execution or completion notification, run checks in the foreground between steps 3 and 4 or block on the same runner using the last comparable duration to set the timeout.
 
-If **every** changed path is `.md` (docs, `AGENTS.md`, `CLAUDE.md`, skills, commands), run the focused link check instead of the full gate — both reviewers still review it:
+After interruption, recover each existing run before launching another. Missing results or mismatched or unavailable `source_id` values leave an evidence gap. Never claim raw-byte coverage for Git-normalized files. Keep the reviewed input unchanged until the checks settle. Evidence from an earlier version cannot verify a changed input.
 
-```bash
-node scripts/test-launcher.mjs focused --input commit -- node scripts/check-doc-links.mjs
-```
+If a Coder check fails, discard reviews of that input. [Classify each failure](../../.agents/skills/engram-integration/references/gates-and-review.md#recording-gates-and-classifying-failures), record it once with `engram work gate NAME --failed FAILURE --ref ...`, fix in-scope defects and start a fresh round.
+
+### Merger integration only
+
+After `READY`, the Merger verifies [required landing validation](../../.agents/skills/engram-integration/references/gates-and-review.md#required-landing-validation-by-changed-surface) on the exact final commit. Markdown-only candidates need just the committed-input link check. Reuse an eligible pass on that exact input. Only the Merger queues `FULL` for other candidates, standalone or combined. [Section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry) governs review adoption, combined failures, split holds and restart recovery. Retain eligible reviews of unchanged contributions and skip the fresh review cycle in this command.
+
+When a combined candidate requires a separate committed-input Markdown link check as well as `FULL`, run the link check first in the foreground. Only after an eligible `PASS` with matching admitted, before and after `source_id` values, launch `FULL` on that exact input in the same continuation using its normal completion channel. If either check fails or ends with `UNKNOWN`, follow section 6a and the [Merger procedure](../../.agents/skills/team-roles/references/merger.md#exact-input-gating-landing-and-post-push-completion).
 
 ## 3. Freeze the review input
 
 Independent reviews and landing gates run on clean candidate commits (staged inputs are for focused/pre-commit checks only). Reuse the launcher's complete admitted `source_id`, or capture it with `engram source --root ABSOLUTE_WORKTREE --json`. Record the locator, root, base commit, and changed paths (`git diff --no-renames --name-only`) on the Engram item and keep source/index unchanged through validation and review.
 
-Reviewers cite that record locator at start and end, read the whole diff from base to commit (including added files), and verify via read-only Git checks that `HEAD` equals the commit and the checkout is clean. The parent compares those boundary checks against the launcher's admitted, before, and after `source_id` values on the same unchanged input. A known intervening edit invalidates the result; where correctness depends on a property Git normalizes (such as line endings), check that property directly. Candidate commits follow [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#candidate-commits), remote landing gates follow [test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review carry follows [section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry).
+Reviewers cite that record locator at start and end, read the whole diff from base to commit (including added files), and use read-only Git checks to verify that the commit and tree match the supplied `source_id`, the sole parent equals the base and the checkout is clean. The parent compares those boundary checks against the launcher's admitted, before, and after `source_id` values on the same unchanged input. A known intervening edit invalidates the result; where correctness depends on a property Git normalizes (such as line endings), check that property directly. Candidate commits follow [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#candidate-commits), remote landing gates follow [test refs](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs), and review carry follows [section 6a](../../.agents/skills/engram-integration/references/review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry).
 
-## 4. Spawn the review pair (parallel with gate)
+## 4. Spawn the review pair
 
 Include the round number and any prior scope decision in the brief. For an
 excluded premise, give the one-sentence reason and ask for a new supported
@@ -68,13 +68,13 @@ Use `termal_spawn_session` once per reviewer (`mode: "reviewer"`, `writePolicy: 
 
 ## 5. Wait through TermAl fan-in and yield
 
-Call `termal_resume_after_delegations` on the pair's delegation IDs (`mode: "all"`), report the wait ID and child session IDs, and end the turn. Whenever two review delegations cannot be established (whether an initial spawn fails for a non-qualifying reason, a qualifying Kimi stand-in also fails, or the one stand-in has already been used), retain and wait on every created reviewer and report the missing member as unavailable. (An optional third Kimi review gets its own separate wait.) Gate completion may resume the parent before the pair — handle gate failure under step 2 (discarding/cancelling running reviews); otherwise wait until TermAl resumes the parent with the pair's fan-in.
+Call `termal_resume_after_delegations` on the pair's delegation IDs (`mode: "all"`), report the wait ID and child session IDs, and end the turn. Whenever two review delegations cannot be established (whether an initial spawn fails for a non-qualifying reason, a qualifying Kimi stand-in also fails, or the one stand-in has already been used), retain and wait on every created reviewer and report the missing member as unavailable. (An optional third Kimi review gets its own separate wait.) A focused check may finish before the pair. On failure follow step 2 and cancel outstanding reviews. Otherwise wait for both reviews and all focused checks, in either order.
 
 ## 6. Verify freeze and collect results
 
-1. Verify both reviewers cited the parent `source_id` locator with matching start/end Git boundary checks. For local landing gates, verify equal admitted, before and after `source_id` values from the launcher.
-   - For a candidate with a deferred in-scope Medium, use the local gate on the exact standalone commit. The Merger cannot publish it under `refs/heads/test/`.
-   - For a remote landing gate, apply all [integration test-ref conditions](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs) before pushing, including the review requirements. After an eligible push, run the remote full gate on that same complete `source_id` and verify all three observations.
+1. Verify both reviewers cited the parent `source_id` locator with matching start/end Git boundary checks. Require a passing result for every focused check with matching admitted, before and after `source_id` values. Include commands, coverage, results and artifact locators in `READY`.
+   - After handoff the Merger verifies the same three identities for each landing gate on the final input. For a deferred in-scope Medium the Merger must gate the exact standalone commit locally and cannot publish it under `refs/heads/test/`.
+   - For a remote landing gate, the Merger applies all [integration test-ref conditions](../../.agents/skills/engram-integration/references/test-refs.md#test-refs-for-remote-runs) before pushing, including the review requirements. After an eligible push, the Merger runs the remote full gate on that same complete `source_id` and verifies all three observations.
 2. Fetch both structured results (and any commissioned optional third Kimi review once returned) via `termal_get_session_result` — never infer clean from prose. If a required reviewer's submission is missing or failed due to a usage limit/outage and no stand-in has been used in that pair, record the refusal text, spawn Kimi on the same freeze, and re-wait through step 5; otherwise report the reviewer as unavailable without respawning. Before landing, any optional third review must have returned, failed, or been cancelled (parent may cancel to land).
 3. Deduplicate findings and present:
    - `## Codex /review-code` (Status, Findings, Changed files, Commands run)

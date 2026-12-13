@@ -4,9 +4,11 @@ These rules govern verification and review; they grant no commit, push, install,
 
 ## Required Quality Gates
 
-Two launcher modes ([launcher usage](../../../../docs/development.md#test-launcher)):
-- **Full landing validation:** `node scripts/test-launcher.mjs full --input commit` — runs the full sequence below on a clean candidate commit with complete `source_id` verified at admission, before, and after execution.
-- **Focused check:** `node scripts/test-launcher.mjs focused -- COMMAND ARGS...` — fast iteration check (never substitutes for full landing validation on non-Markdown changes).
+Before `READY`, the Coder selects [focused checks](../../coder-test-execution/SKILL.md) for the changed behavior. The Merger owns [landing validation](#required-landing-validation-by-changed-surface) on the final candidate. Only the Merger queues `FULL`, including for a single package.
+
+Use the [launcher](../../../../docs/development.md#test-launcher) on the clean commit for each stage.
+- **Merger landing gate:** `node scripts/test-launcher.mjs full --input commit` — runs the full sequence below on a clean candidate commit with complete `source_id` verified at admission, before, and after execution.
+- **Coder review check:** `node scripts/test-launcher.mjs focused --input commit -- COMMAND ARGS...` runs a targeted check. For Markdown-only changes, use the link check below.
 
 Full gate sequence (Windows replaces `scripts/test-rust.sh` with `pwsh -NoProfile -File scripts/test-rust.ps1`):
 ```bash
@@ -55,7 +57,7 @@ Apply the [adopted coordination rules](../../../../docs/agent-pair-workflow.md#a
 
 ### Review scheduling
 
-- Run gate and review pair in parallel on the same frozen candidate commit (failed gate discards those reviews; `.md`-only runs the link check).
+- The Coder runs focused checks and the independent review pair in parallel on the same frozen commit, with the foreground fallback in `/review-changes` section 2. Markdown-only changes still need both reviews. A failed Coder check discards reviews of that input. Include passing results and review evidence in `READY` without waiting for a `FULL` slot.
 - Before coding a new mechanism or significant behavior change, run a read-only design review ([architecture lens](../../../../.claude/reviewers/architecture.md)) during the previous item's gate/review (including Kimi in a security-sensitive design review is case-by-case because TermAl cannot gate Kimi's network tools).
 - During a gate/review, do only non-mutating work on the next item (no worktree/index edits or focus changes); use a separate root session/worktree for parallel code items.
 - The Merger adopts clean Coder reviews on unchanged carries under [section 6a](review-special-cases.md#6a-adopt-a-completed-coder-review-after-a-clean-carry) without commissioning duplicate pairs.

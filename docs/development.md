@@ -141,9 +141,11 @@ commit/tree values are created at runtime under the caller's owned test root.
 
 ## Quality gates
 
-Run `node scripts/test-launcher.mjs full --input commit` on the clean landing
-candidate for a changeset with any non-`.md` path. For a Markdown-only candidate,
-run the committed-input link check in [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
+The Coder runs focused checks on the committed input before handing the
+reviewed package to the Merger. The Merger queues
+`node scripts/test-launcher.mjs full --input commit` on a clean landing
+candidate with any non-`.md` path. Markdown-only changes use the
+committed-input link check in [Required Quality Gates](../.agents/skills/engram-integration/references/gates-and-review.md#required-quality-gates).
 Full mode preserves these gates in order:
 
 ```bash
@@ -680,19 +682,22 @@ durable registration. An ambiguous registration reply stays unconfirmed even
 if the host indexes the run later. Registration, indexing, completion delivery
 and host check credit are separate; a registration receipt promises no credit.
 
-For a TermAl root session starting its own run:
+For a TermAl root session starting its own run, the first example runs a
+Coder's focused check and the second runs the Merger's queued landing gate.
 
 ```bash
-node scripts/test-launcher.mjs full --detach
-node scripts/test-launcher.mjs focused --detach -- node --test scripts/test-launcher.test.mjs
+node scripts/test-launcher.mjs focused --input commit --detach -- node --test scripts/test-launcher.test.mjs
+node scripts/test-launcher.mjs full --input commit --detach
 ```
 
 The worker confirms registration, then registers exactly one wait through
 `POST /api/sessions/{TERMAL_SESSION_ID}/test-run-waits` before announcing
 readiness or running stages. It saves the acknowledgement as `results.json`
 `hostWait`. Both indexed and registration-only runs use this route. The
-receipt says `completion=host-test-run-wait` and names the wait. End the turn;
-the host resumes the initiating session with the result. Do not also call
+receipt says `completion=host-test-run-wait` and names the wait. During
+[/review-changes](../.claude/commands/review-changes.md#2-launch-focused-checks-for-review),
+register the independent review pair's wait as well before ending the turn.
+The host resumes the initiating session with the result. Do not also call
 `termal_resume_after_test_runs`, mail yourself, relay through a peer, or poll.
 Pending waits survive host restart; Stop and archive still consume them.
 This route requires the genuine inherited `TERMAL_SESSION_ID` and
@@ -710,10 +715,10 @@ have no deduplication contract: do not retry them automatically or rerun tests
 to repair delivery. Retain the original run and report the uncertain outcome.
 `summary`, `recover` and `notify` never register another wait.
 
-For an existing root worker delivering completion to a different coordinator:
+An existing root worker can deliver a focused check to another session.
 
 ```bash
-node scripts/test-launcher.mjs full --detach --notify COORDINATOR_SESSION_ID
+node scripts/test-launcher.mjs focused --input commit --detach --notify COORDINATOR_SESSION_ID -- node --test scripts/test-launcher.test.mjs
 ```
 
 The worker must inherit its genuine `TERMAL_SESSION_ID`, `TERMAL_CLI` and host

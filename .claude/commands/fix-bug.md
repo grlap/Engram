@@ -24,14 +24,15 @@ Fix the Engram work item whose ref is supplied in `$ARGUMENTS`.
 6. Reuse an existing behavioral test if it fails before the fix and passes
    afterward. For a gap in coverage, follow [test discipline](../../.agents/skills/test-discipline/SKILL.md)
    and extend the smallest suitable case or add one that exposes the bug.
-7. Invoke `/review-changes` for the required gates and both reviews on the
-   input identified by the parent's complete `source_id`.
+7. Invoke `/review-changes` for focused checks and both reviews on the
+   frozen commit. For Markdown-only changes use the committed-input link check.
 8. Apply the [review findings rules](../../.agents/skills/engram-integration/references/gates-and-review.md#review-findings).
    Fix outstanding in-scope Medium or higher findings and start a new
-   round on the changed input with the gate and both reviewers in parallel.
-9. `engram work note` the validation evidence, then `engram work done` with
-   what was delivered; it tells you if anything is still owed. Never commit,
-   push, or sync without explicit authority: Greg's word or, for commit,
+   round on the changed input with focused checks and both reviewers.
+9. Record the evidence in `READY` and hand it to the Merger for final landing
+   validation. After landing and any required acceptance evaluation, record
+   what was delivered with `engram work done`. Never commit, push, or sync
+   without explicit authority. This requires Greg's word or, for commit,
    push and install only, the standing approval in
    [landing authority](../../.agents/skills/engram-integration/references/landing-authority.md#authority-and-git),
    or, for a candidate commit only, its candidate-commits bullet, or, for a
