@@ -1,0 +1,31 @@
+{
+  "id": "01a26da4-03fb-7ae2-be78-52655dc6eb25",
+  "external_ref": null,
+  "title": "Verify the Windows B task-sync import on Central after shared disposal reconciliation",
+  "outcome": "Resolve the reported Windows B to Central import using real task data after 42b0dae6. Recover the original IDs, exchanged revisions and observed refusals. Preserve native history and host-local evidence while verifying arrival of the independent completion.",
+  "acceptance": [
+    "Identify the real source exchange and Central receiving state from host records, including the two disposition conflicts, unrelated completion, data heads and any differences from the synthetic regression case.",
+    "Use the supported import with the current fix, retaining both hosts’ independent planning changes and native history. Show the outcome for each affected task on Central and verify the original completion remains native on Windows B.",
+    "Record the exact commits and import receipts, including remaining holds or refusals. Verify repeat exchange is stable for the affected tasks. Report a concrete remaining blocker explicitly if the original evidence is unavailable."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "task-sync",
+    "windows-b"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
