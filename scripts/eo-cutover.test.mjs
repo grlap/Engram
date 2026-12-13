@@ -6,31 +6,35 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fixtureHome } from "./test-temp.mjs";
 import { executePlan, recover } from "./eo-cutover.mjs";
-import { CutoverError, retiredTables, retiredColumns } from "./eo-cutover-values.mjs";
+import { CutoverError, retiredTables, retiredColumns, taskSyncBackfillColumns } from "./eo-cutover-values.mjs";
 
 const digest = text => createHash("sha256").update(text).digest("hex");
 const store = (home, project) => path.join(home, "projects", digest(project.id), "engram.db");
 const packetSuffixes = ["", "-wal", "-shm", "-journal"];
-const encode = rows => {
+const encode = (rows, emptyTables = []) => {
   const grouped = new Map();
   for (const { table, values } of rows) { if (!grouped.has(table)) grouped.set(table, []); grouped.get(table).push(values); }
-  return JSON.stringify({ engram_export: { format: "engram-json-export", tables: [...grouped].map(([name, values]) => ({ name, columns: Object.keys(values[0]), rows: values.length })), sequences: {}, left_out: [] } }) + "\n"
+  const tables = [...grouped].map(([name, values]) => ({ name, columns: Object.keys(values[0]), rows: values.length }));
+  return JSON.stringify({ engram_export: { format: "engram-json-export", tables: [...tables, ...emptyTables], sequences: {}, left_out: [] } }) + "\n"
     + rows.map(row => JSON.stringify({ row })).join("\n") + "\n" + JSON.stringify({ end: { rows: rows.length } }) + "\n";
 };
-function converted(text) {
+function converted(text, finalMarker) {
   const lines = text.trim().split("\n").map(line => JSON.parse(line));
   const header = lines[0].engram_export;
   const rows = lines.slice(1, -1).map(item => item.row).filter(row => !retiredTables.includes(row.table));
   for (const row of rows) if (row.table === "control_policy_state") for (const column of retiredColumns) delete row.values[column];
-  const report = { checked_objects: 1, checked_control_records: 1, checked_work_records: 1, checked_pending_deliveries: 0, left_out: [] };
+  rows.find(row => row.table === "work_schema_metadata").values = finalMarker;
+  const backfills = [...taskSyncBackfillColumns].map(([name, columns]) => ({ name, columns, rows: 0 }));
+  const report = { checked_objects: 1, checked_control_records: 1, checked_work_records: 1, checked_pending_deliveries: 0,
+    left_out: [], backfilled_tables: Object.fromEntries(backfills.map(({ name }) => [name, 0])) };
   for (const table of header.tables) {
     if (retiredTables.includes(table.name)) report.left_out.push({ name: table.name, rows: table.rows, reason: "retired turn-admission table" });
     if (table.name === "control_policy_state") for (const column of retiredColumns) report.left_out.push({ name: `${table.name}.${column}`, rows: table.rows, reason: "retired turn-admission column" });
     if (table.name === "work_schema_metadata") report.left_out.push({ name: table.name, rows: table.rows, reason: "format marker; the new store keeps its own" });
   }
-  return { text: encode(rows), report };
+  return { text: encode(rows, backfills), report };
 }
-async function fixture(t, count = 2) {
+async function fixture(t, count = 2, finalMarker = { singleton: 1, schema_version: 1, task_sync_durable_format: 1 }) {
   const root = fixtureHome("cutover-", t);
   const home = path.join(root, "source");
   const projects = Array.from({ length: count }, (_, index) => ({ name: `Project${index}`, id: `example/project-${index}`, host_path_policy: "case_fold" }));
@@ -67,7 +71,7 @@ async function fixture(t, count = 2) {
       }
       if (args[1] === "export") { await fs.copyFile(value("--database"), value("--out")); return { code: 0, stdout: "{}" }; }
       if (args[1] === "import") {
-        const result = converted(await fs.readFile(value("--file"), "utf8"));
+        const result = converted(await fs.readFile(value("--file"), "utf8"), finalMarker);
         await fs.writeFile(value("--out"), result.text);
         return { code: 0, stdout: JSON.stringify(result.report) };
       }
@@ -101,6 +105,16 @@ test("six-store preparation, activation and idempotent rollback preserve every o
   const recovery = { rollback: true, emit: f.options.emit, guard: f.options.guard };
   assert.equal((await recover(result.journal, recovery)).state, "rolled_back");
   assert.equal((await recover(result.journal, recovery)).state, "rolled_back");
+  await f.unchanged();
+});
+
+test("a destination still emitting the legacy marker is refused before prepared readiness or activation", async t => {
+  const f = await fixture(t, 1, { singleton: 1, schema_version: 1 });
+  await assert.rejects(executePlan(f.plan, f.options), { code: "format_marker_invalid", stage: "compare" });
+  const imported = f.calls.findIndex(args => args[1] === "import");
+  assert.ok(imported >= 0);
+  assert.equal(f.calls.slice(imported).some(args => args.includes("readiness")), false);
+  assert.equal(f.events.some(event => event.stage === "prepared"), false);
   await f.unchanged();
 });
 

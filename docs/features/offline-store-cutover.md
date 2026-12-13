@@ -125,12 +125,28 @@ failure returns or activation begins. Import itself performs its full
 integrity, control, work and pending-delivery checks; the offline path does not
 run a duplicate doctor. The script exports each new file and compares every
 surviving column, row, value, storage class, blob representation, row order and
-sequence high-water mark. It checks named retirement counts and reasons, the
-new format marker, and readiness with the exact final artifact. Allowed new
-task-sync tables must be empty when absent from the old export. The source
-packets and installed binary must still match their captured `size:mtimeNs`
-metadata stamps (no on-disk file hashing is used; same-size timestamp-preserving
-rewrites are outside this check, so consumers must remain stopped throughout).
+sequence high-water mark. It checks named retirement counts and reasons
+and verifies readiness with the exact final artifact.
+
+Both exports must contain a single `work_schema_metadata` row. The new export
+must have exactly `singleton`, `schema_version` and `task_sync_durable_format`,
+each set to the integer `1`. The old export may use the same format or the
+legacy two-column marker without `task_sync_durable_format`.
+
+With a legacy marker, the old export must omit `work_task_sync_planning_members`,
+`work_task_sync_admitted_notes` and `work_completion_episode_bounds`. Import
+reconstructs these three tables from retained history. The script checks
+their column names in the new export and matches each row count, including
+zero, against `ImportReport.backfilled_tables`. With a current marker, the
+usual preservation checks apply to all three tables.
+
+The only other permitted additions are `work_task_sync_import_heads` and
+`work_task_sync_reconciliation_holds`, which must be empty when newly added.
+
+The source packets and installed binary must still match their captured
+`size:mtimeNs` metadata stamps. This check uses no on-disk file hashing
+and cannot detect same-size rewrites that preserve timestamps, so consumers
+must remain stopped throughout.
 
 Console output contains fixed stages, public aliases, counts, artifact
 identities and timings. Child stdout/stderr, SQL, row bodies and arbitrary

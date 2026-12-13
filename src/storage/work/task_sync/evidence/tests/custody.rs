@@ -11,7 +11,7 @@ struct Fixture {
     pack: EvidencePack,
     event: RecordEnvelope,
     custody: Vec<ObjectId>,
-    required: Vec<ObjectId>,
+    required: [ObjectId; 3],
 }
 
 fn fixture(superseded: bool) -> Fixture {
@@ -92,7 +92,7 @@ fn fixture(superseded: bool) -> Fixture {
     }
     // These are actual native context objects, selected independently of the
     // collector's traversal; omitting any of them must fail the negative case.
-    let required = vec![root, checkpoint, note];
+    let required = [root, checkpoint, note];
     for id in &required {
         assert!(records.contains_key(id), "required context {id}");
     }
@@ -184,6 +184,46 @@ fn custody_events_round_trip_originals_without_importing_local_custody_authority
         assert_eq!(snapshot(&a), after);
         healthy(&a);
         healthy(&b);
+    }
+}
+
+#[test]
+fn custody_events_resolve_retained_execution_context_without_reading_origin_custody() {
+    for superseded in [false, true] {
+        let fixture = fixture(superseded);
+        let partial = pack(
+            fixture.pack.publishing_origin(),
+            vec![fixture.event.clone()],
+        );
+        let mut requested = Vec::new();
+        let plan = plan_batch(&[partial], |id| {
+            assert!(
+                !fixture.custody.contains(id),
+                "looked up origin custody {id}"
+            );
+            requested.push(id.clone());
+            Ok(fixture
+                .pack
+                .records()
+                .iter()
+                .find(|record| record.object_id() == id && id != fixture.event.object_id())
+                .cloned())
+        })
+        .unwrap();
+
+        let [root, checkpoint, _] = &fixture.required;
+        assert!(requested.contains(root));
+        assert!(requested.contains(checkpoint));
+        assert_eq!(plan.components.len(), 1);
+        let component = &plan.components[0];
+        assert_eq!(
+            component.objects.as_slice(),
+            std::slice::from_ref(fixture.event.object_id())
+        );
+        assert_eq!(
+            component.canonical_bytes,
+            fixture.event.canonical_bytes().len()
+        );
     }
 }
 
