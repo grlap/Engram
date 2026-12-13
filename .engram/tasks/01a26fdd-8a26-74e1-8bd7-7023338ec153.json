@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-8a26-74e1-8bd7-7023338ec153",
+  "external_ref": null,
+  "title": "Remove operational objects cross-checks, json_each partition probes, and O(M)/O(P+B) re-hashing on hot work paths",
+  "outcome": "Remove operational canonical-vs-projection cross-checks, secondary json_each partition anti-tamper probes, and O(M)/O(P+B) re-hashing from hot work reads and writes, keeping exhaustive verification in doctor and aligning sqlite-store.md with security-and-trust.md.",
+  "acceptance": [
+    "Simplify operational load_work_item, work run/claim queries, root_state::projected_with_head, and planning/relations reads/appends to trust local projections operationally without 17-column SQL json_extract, secondary canonical WorkEvent/RestoredRecord decodes, O(M) double-decoded member re-hashing/checksums, or O(P+B) historical edge-event decodes.",
+    "Remove the secondary 3-table join + json_each anti-tamper query from require_native / is_imported_only on native typed object loads while preserving the primary-key partition check.",
+    "Keep exhaustive canonical-vs-projection cross-checks in doctor/verify_all, align docs/features/sqlite-store.md:349-351, 491-495 with docs/features/security-and-trust.md, and cover operational reads, writes, doctor, and rebuild with deterministic focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

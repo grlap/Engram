@@ -1,0 +1,37 @@
+{
+  "id": "01a27001-9b39-7740-9878-1d172f23a31e",
+  "external_ref": null,
+  "title": "Assess TLA+ coverage of the Engram to TermAl handoff and automatic continuation",
+  "outcome": "Assess the communication protocol and the suitability of TLA+ against the observed silent stop on a reassigned root. No product landing.",
+  "acceptance": [
+    "Identify what the existing communication models cover and map the actual handoff and wake gap to host evidence.",
+    "Provide a reproducible bounded check of the handoff, distinguishing progress from delivery and testing a proposed safeguard with a negative control.",
+    "Prioritize improvements and state assumptions and remaining limits for the shared Coordinator and Greg."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "coordination",
+    "cross-project",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Assessed communication after a same-root handoff. TLC reproduced a missing continuation, exposed an insufficient enqueue-only change and checked the two-stage adopter model in 140 states. All 3 criteria passed independent evaluation. Shared Coordinator confirmed TermAl P0 ownership. Research only, no production landing.",
+    "completed_at": "2026-12-13T15:38:12.672638Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

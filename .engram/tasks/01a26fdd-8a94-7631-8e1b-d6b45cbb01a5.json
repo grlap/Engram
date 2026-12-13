@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-8a94-7631-8e1b-d6b45cbb01a5",
+  "external_ref": null,
+  "title": "Clarify uncertain Engram SQLite audit items (waiver ancestry proof, ReadBudget repeat-read, work schema marker)",
+  "outcome": "Resolve the three uncertain (clarify) SQLite audit items in Engram — live waiver delta-chain ancestry proof (E-RW-09h), ReadBudget::admit repeat-read checks (E-RW-10c), and require_work_schema_version per-write PK check (E-RW-12) — with explicit keep or simplify/remove decisions before any code or doc change.",
+  "acceptance": [
+    "Record an explicit keep-or-narrow decision for live required-child waiver delta-chain ancestry proof (E-RW-09h, docs/features/sqlite-store.md:47-55, commit 02314067), including whether sqlite-store.md should be amended if narrowed.",
+    "Record an explicit decision for ReadBudget::admit repeat-read checks (E-RW-10c, ledger/view/read.rs:25-85) and for require_work_schema_version per-write PK checks (E-RW-12, given no in-place upgrader currently exists).",
+    "File concrete follow-up implementation tasks only for items explicitly approved to change, leaving keep decisions documented on this research item."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

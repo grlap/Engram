@@ -1,0 +1,38 @@
+{
+  "id": "01a26fde-4f69-7431-8944-77ce2b716929",
+  "external_ref": null,
+  "title": "Avoid the redundant lookup before inserting a new canonical SQLite object",
+  "outcome": "Implement the object-insertion part of the parent’s third criterion. Use the SQLite object ID constraint to detect a possible replay. Avoid a preceding read on a new insert while preserving all conflict and error outcomes.",
+  "acceptance": [
+    "A fresh canonical object write through SqliteStore::insert_object uses a single SQL statement on the objects table without a preliminary lookup. Establish the before and after statement counts independently of elapsed time.",
+    "Identical replays leave the stored object unchanged. Same-byte kind mismatches and different-byte collisions retain their distinct errors and precedence. Unrelated constraints including project-memory uniqueness and storage errors still propagate to their existing handlers.",
+    "Verify new, repeated and conflicting insertions and project-memory handling on the committed input with focused tests and independent reviews. Keep the persisted format and transaction boundaries unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "performance",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed 740ce82ee1ef7d153127f2f695f18916b55868dc on origin/master and installed build ddc1d5bbe8289b21398b39ceba9fcec89e492b69dff1333682afa0118d557e37 (7 Central stores ready). Eliminated preliminary SELECT before INSERT INTO objects in SqliteStore::insert_object (2->1 SQL statements on fresh insert verified deterministically via SQLITE_TRACE_STMT) while preserving identical-replay idempotency, ObjectKindMismatch vs ImmutableCollision precedence, project-memory uniqueness handling, and unrelated constraint/storage error propagation. Verified by focused run test-b99c2c59 (94 passed, 0 failed), Round 1 independent reviews (Codex + Claude, 0 Medium+, 3 Low filed as w-cf0848ba6f3a), Central FULL test-7559b375 (10/10 PASS, CARGO_BUILD_JOBS=2), and passing independent acceptance evaluation (3/3 PASS).",
+    "completed_at": "2026-12-13T16:25:20.095087Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-8a4b-78c0-afd9-1d916c54fec5",
+  "external_ref": null,
+  "title": "Simplify task_sync hot-path cross-checks and retire redundant shadow tables and reconciliation triggers",
+  "outcome": "Simplify task_sync hot-path dual-table cross-checks and import-time global origin verification, and retire redundant reconciliation triggers and rebuildable task-sync shadow tables while keeping full verification in doctor.",
+  "acceptance": [
+    "Drop redundant dual-table double-JSON decodes in task_sync/shared.rs (lines 442, 597, 6001, 7048) and per-read SHA-256 leaf() recomputation in baseline::entries, and simplify redundant projection re-verification in producing_origin::view::load and closure/component.rs.",
+    "Scope origin::verify_origins out of unrelated cross-project scans on every import (validating incoming items operationally while keeping global origin-graph audits in doctor) and amend docs/features/task-planning-text.md:1449-1451 to align with docs/features/security-and-trust.md.",
+    "Retire work_reconciliation_active_{no_update,guard_delete} triggers (already enforced in Rust resolve_on) and redundant rebuildable shadow tables (work_task_sync_note_first_admissions, work_native_completion_counts, work_project_feed_coverage), updating doctor/rebuild paths and verifying with focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

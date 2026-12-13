@@ -21,7 +21,7 @@
     "performance",
     "sync"
   ],
-  "assigned_to": null,
+  "assigned_to": "greg/codex",
   "deferred_until": null,
   "lifecycle": "open",
   "parent_id": "01a122fa-cad6-7fb1-9287-c5d58ec64202",

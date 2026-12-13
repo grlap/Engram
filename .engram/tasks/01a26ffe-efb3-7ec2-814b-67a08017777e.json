@@ -1,0 +1,37 @@
+{
+  "id": "01a26ffe-efb3-7ec2-814b-67a08017777e",
+  "external_ref": null,
+  "title": "Identify practical ways to reduce Engram test time without losing coverage",
+  "outcome": "Inspect the current Engram test suite and recent reliable gate evidence. Locate recurring costs and recommend concrete speedups with an estimate of achievable savings and constraints.",
+  "acceptance": [
+    "Distinguish compilation, setup, test execution and contention using available run records or targeted measurements, with revision, platform and evidence locators. Clearly identify any measurement gaps.",
+    "Prioritize actionable test improvements by attributable recurring cost and coverage retained. Identify affected tests, proposed validation and existing work or duplicates, especially the SQLite audit and separate benchmark work. If no material speedup is supported, explain why.",
+    "Record findings and deliver a concise recommendation for the next changes. Keep timing thresholds out of tests and use existing project verification rules."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 1,
+  "labels": [
+    "area-testing",
+    "greg-directed",
+    "performance"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Completed read-only Engram test-runtime investigation at HEAD 35c98c67a2226bfbfcc214d31918fc1b5ab73989 (Central Windows + cross-platform DL560 Linux / WinB retained FULL evidence). Separated compilation (542s, 25.6%, dominated by 251s monolithic engram lib test unit), ordinary Rust execution (1105.6s, 52.2%, 86.6% lib and 95.2% CLI in task_sync), isolated Windows HTTPS (183.7s -> 69.1s directly measured at --test-threads=5), Node freeze/parity (159.6s serial spawnSync), rust-scale (74.4s), and measured 1.54x-3.2x host-contention amplification correlated with Central's 15:38:42Z RAM squeeze. Delivered prioritized coverage-preserving recommendations (without timing thresholds in tests, excluding w-5251f0fc92d7/SQLite audit and w-750438964855, respecting Codex::Astra1's w-dd205a1454a3/w-f0aaf848fea1 task_sync boundary, and correcting Node freeze/parity to OS-process file sharding / async spawn while keeping all 29 commit-input.mjs cases) to Codex::Astra6.3 (session-25654). Independent evaluation b41ef9c5187a4f6ea9fb8a0a892977f6 passed 3/3. No landing.",
+    "completed_at": "2026-12-13T16:43:25.958525400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

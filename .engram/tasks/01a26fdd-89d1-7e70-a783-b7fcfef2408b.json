@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-89d1-7e70-a783-b7fcfef2408b",
+  "external_ref": null,
+  "title": "Eliminate per-process :memory: schema build and O(E) policy-history walk in SqliteStore::open",
+  "outcome": "Eliminate per-CLI-process :memory: SQLite database construction (~175 DDL objects) in schema_reference() and the O(E) full policy-history chain walk during steady-state SqliteStore::open, keeping full history verification in doctor/--recover-policy and preserving conditional IMMEDIATE host-path policy rebind.",
+  "acceptance": [
+    "Replace per-process :memory: SQLite DDL compilation in schema_reference() with a static normalized schema reference so CLI opens do not build a ~175-object in-memory database on each process start.",
+    "Load only the active control policy head in O(1) during ordinary SqliteStore::open instead of walking the full O(E) policy history chain, while preserving full verify_control_policy_history validation in doctor and --recover-policy.",
+    "Preserve conditional IMMEDIATE host-path policy rebind when control_host_path_policy is empty (open_schema.rs:2350-2411) and all existing open/read-only/schema-refusal semantics with deterministic focused tests (no wall-clock timing tests)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
