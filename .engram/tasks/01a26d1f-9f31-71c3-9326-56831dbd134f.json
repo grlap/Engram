@@ -1,0 +1,29 @@
+{
+  "id": "01a26d1f-9f31-71c3-9326-56831dbd134f",
+  "external_ref": null,
+  "title": "Resolve early root refusals in the Central control deferred-delivery scenarios",
+  "outcome": "Identify why an unchanged named root appears newer than registration in the Central control suite, and restore correct validation of planning and acceptance edits.",
+  "acceptance": [
+    "The existing control scenarios deliver the original passing check after a title and priority edit, refuse reverted acceptance with work_revision and preserve the claim and root movement refusals.",
+    "Record the cause and a focused control result on Windows without weakening verification, dropping assertions or adding sleeps."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-host-integration",
+    "autonomy-p0",
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

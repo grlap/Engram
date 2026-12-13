@@ -1,0 +1,33 @@
+{
+  "id": "01a26cf0-904b-7571-a816-8540538a190f",
+  "external_ref": null,
+  "title": "Audit SQLite checks and tests for assumptions about manual edits in Engram, then TermAl",
+  "outcome": "First follow-up after the Central upgrade. Identify code and tests whose only purpose is detecting unsupported edits to local storage. Start with SQLite across the current Engram tree, then cover TermAl. Rank recurring read and write costs first, extra state and schema upkeep second, and test costs third. Limit this work to an audit using existing evidence. Keep code, schema and live databases unchanged. Skip FULL and new CI gates.",
+  "acceptance": [
+    "Each project report identifies its revision and coverage. Trace tests and helpers that change stored state through their assertions to production checks. Independently review tables, triggers, migrations, extra reads and repeated validation, including code without tests or the word tamper.",
+    "For each behavior, trace writers, consumers and Git history to identify the supported operation or promised check that would break if the mechanism disappeared. Account for concurrent and interrupted writes, input validation, import, sync, migration, restore, doctor and projection rebuild. Distinguish fixture shortcuts from product guarantees.",
+    "Each report has one entry per behavior with file and function or schema object, purpose, caller, recurring cost, remaining protection and a reason to keep, simplify, remove or clarify. Separate measurements from code-based estimates. Mark uncertain cases for clarification and state explicitly if no cases are confirmed. Leave any implementation for a separate decision."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "audit",
+    "autonomy-p0",
+    "cross-project",
+    "greg-directed",
+    "storage",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

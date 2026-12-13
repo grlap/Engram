@@ -1,0 +1,35 @@
+{
+  "id": "01a26cf1-3202-7b43-8e25-7fe3d3d027fd",
+  "external_ref": null,
+  "title": "Share a test-discipline skill across Engram and TermAl and make reviewers accountable for recurring cost",
+  "outcome": "Give both projects a shared standard for choosing the cheapest reliable evidence, modelled on team-roles. Make it part of Coder, Reviewer and Evaluator instructions. Keep runner commands, deadlock safeguards and required FULL stages local to each project. Add no new gate.",
+  "acceptance": [
+    "The skill rates a missing test alone at most Low. Product defects are rated separately by impact and required acceptance evidence remains mandatory. Before requesting a test, name the observable failure, expected result and gap in existing coverage. Prefer an extra assertion or data variant in an existing fixture.",
+    "Keep load, stress and scale experiments outside the regular unit suite. Use operation counts for algorithmic cost, controlled clocks and explicit synchronization for concurrency. Cover a boundary with N and N+1 or a small controlled limit. Use real Git, processes, networks or large databases when their behavior is part of the contract. Keep independent logic in process.",
+    "Reviewers identify redundant tests, repeated setup and oversized fixtures, propose cheaper equivalents and show which assertion still protects the behavior. The proposed Medium rating requires demonstrated unjustified cost. Slow elapsed time on a busy runner alone is insufficient. Evaluators check whether an existing result already proves the criterion.",
+    "Both projects reference the same seven principles from review and test selection guidance. Give a worked example of multiple tasks referring to one document and counting the actual reads or decodes, including SQLite JSON work that a Rust counter could miss."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "autonomy-p0",
+    "cross-project",
+    "greg-directed",
+    "review",
+    "test-discipline",
+    "testing",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

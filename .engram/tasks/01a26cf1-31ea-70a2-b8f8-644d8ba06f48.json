@@ -1,0 +1,33 @@
+{
+  "id": "01a26cf1-31ea-70a2-b8f8-644d8ba06f48",
+  "external_ref": null,
+  "title": "Define the local database trust boundary in Engram and TermAl review instructions",
+  "outcome": "Stop review loops about arbitrary manual database edits. Give authors and reviewers the same short rule in both projects and include the scope decision in the existing review handoff. Keep diagnostics and ordinary operations distinct.",
+  "acceptance": [
+    "Before rating a finding, a reviewer identifies a supported operation, the observable failure and expected behavior, or the exact documented guarantee and where it fails. A trace through code can establish the case. Authors reject a scenario based solely on an external SQLite edit with no applicable guarantee. Such a scenario warrants no extra table, trigger, read or test.",
+    "The guidance preserves checks for application writes, races, interruption, input validation, import, sync, migration, restore, doctor and projection rebuild. It allows SQL fixtures for reachable states and documented diagnostics. Examples distinguish an interrupted import from a doctor-only check and an unsupported manual edit.",
+    "The author carries a one-sentence reason for excluding a repeated premise in the next review brief. Reopen it only with a newly identified product path or explicit requirement. Repetition alone creates no extra round, work item or schema change. The review instructions and trust documentation agree across both projects."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "autonomy-p0",
+    "cross-project",
+    "greg-directed",
+    "review",
+    "storage",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
