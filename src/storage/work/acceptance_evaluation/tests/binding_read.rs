@@ -1741,10 +1741,13 @@ mod candidates {
     }
 
     /// The records one damage case may break: the candidate, its producer and
-    /// environment, and the root execution they name.
+    /// environment, its run feed positions, and the root execution they name.
     struct Damaged {
+        run_id: WorkRunId,
         verification: ObjectId,
         producer: ObjectId,
+        producer_run_position: i64,
+        verification_run_position: i64,
         environment: ObjectId,
         root: String,
     }
@@ -1779,9 +1782,30 @@ mod candidates {
             None,
         );
         let record = stored(&fixture.store, &verification);
+        let run_feed_position = |object_id: &ObjectId| -> i64 {
+            fixture
+                .store
+                .connection
+                .query_row(
+                    "SELECT position FROM work_feed_entries
+                     WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
+                    rusqlite::params![claim.run_id.0.to_string(), object_id.as_str()],
+                    |row| row.get(0),
+                )
+                .expect("run_execution feed position")
+        };
+        let producer_run_position = run_feed_position(&record.producer_observation);
+        let verification_run_position = run_feed_position(&verification);
+        assert!(
+            producer_run_position < verification_run_position,
+            "expected producer ({producer_run_position}) before verification ({verification_run_position})"
+        );
         let damaged = Damaged {
+            run_id: claim.run_id,
             verification,
             producer: record.producer_observation,
+            producer_run_position,
+            verification_run_position,
             environment: record.environment.expect("the check's environment"),
             root: serde_json::to_value(record.binding.root_execution_id)
                 .expect("root id")
@@ -1844,8 +1868,17 @@ mod candidates {
             }),
             ("producer-after", &|d| {
                 format!(
-                    "UPDATE work_feed_entries SET position = position + 1000 WHERE object_id = '{}'",
-                    d.producer
+                    "UPDATE work_feed_entries SET position = -1
+                     WHERE feed_kind = 'run_execution' AND feed_id = '{run}' AND object_id = '{producer}';
+                     UPDATE work_feed_entries SET position = {producer_pos}
+                     WHERE feed_kind = 'run_execution' AND feed_id = '{run}' AND object_id = '{verification}';
+                     UPDATE work_feed_entries SET position = {verification_pos}
+                     WHERE feed_kind = 'run_execution' AND feed_id = '{run}' AND object_id = '{producer}'",
+                    run = d.run_id.0,
+                    producer = d.producer,
+                    verification = d.verification,
+                    producer_pos = d.producer_run_position,
+                    verification_pos = d.verification_run_position,
                 )
             }),
             ("root", &|d| {
@@ -1899,13 +1932,20 @@ mod candidates {
                     );
                 }
                 "producer-after" => {
+                    let expected = format!("work_feed_order:run_execution:{}", damaged.run_id.0);
                     assert!(
-                        report.invalid_work_records.iter().any(|record| {
-                            record.starts_with(
-                                "work_project_feed_coverage:project-verification-read-producer-after:",
-                            )
-                        }),
-                        "{case}: expected work_project_feed_coverage finding, got {report:?}"
+                        report
+                            .invalid_work_records
+                            .iter()
+                            .any(|record| record == &expected),
+                        "{case}: expected {expected}, got {report:?}"
+                    );
+                    assert!(
+                        !report
+                            .invalid_work_records
+                            .iter()
+                            .any(|record| record.starts_with("work_project_feed_coverage:")),
+                        "{case}: expected no work_project_feed_coverage finding, got {report:?}"
                     );
                 }
                 _ => {}
