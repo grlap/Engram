@@ -170,10 +170,13 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
         // `unexpected_work_id_binding` (or invalid base) before any fallible
         // typed validation runs.
         if !allows_projected_work_id(&entry_kind) && projected_work_id.is_some() {
-            if validate_feed_object_base(&mut object_lookup, &stored_hash, &entry_kind)?.is_none() {
-                invalid.push(label);
-            } else {
+            let valid_base =
+                validate_feed_object_base(&mut object_lookup, &stored_hash, &entry_kind)?
+                    .is_some_and(|(hash, bytes)| CanonicalObject::stored(&hash, bytes).is_ok());
+            if valid_base {
                 invalid.push(format!("{label}:unexpected_work_id_binding"));
+            } else {
+                invalid.push(label);
             }
             continue;
         }
@@ -378,7 +381,7 @@ fn validate_feed_object_base(
     object_lookup: &mut rusqlite::Statement<'_>,
     stored_hash: &str,
     entry_kind: &str,
-) -> Result<Option<(ObjectId, CanonicalObject)>, StoreError> {
+) -> Result<Option<(ObjectId, Vec<u8>)>, StoreError> {
     let Some(hash) = ObjectId::from_stored(stored_hash.to_owned()) else {
         return Ok(None);
     };
@@ -388,13 +391,10 @@ fn validate_feed_object_base(
     let Some((object_kind, bytes)) = stored else {
         return Ok(None);
     };
-    let Ok(object) = CanonicalObject::stored(&hash, bytes) else {
-        return Ok(None);
-    };
     if object_kind != entry_kind {
         return Ok(None);
     }
-    Ok(Some((hash, object)))
+    Ok(Some((hash, bytes)))
 }
 
 fn allows_projected_work_id(entry_kind: &str) -> bool {
@@ -417,7 +417,7 @@ fn validate_shared_disposal_feed_entry(
     batch_tracker: &mut super::super::task_sync::shared_disposal::SharedDisposalBatchTracker,
 ) -> Result<CachedFeedObject, StoreError> {
     let entry_kind = super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND;
-    let Some((hash, object)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
+    let Some((hash, bytes)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
     else {
         if feed_kind == "project" {
             batch_tracker.invalidate_position(feed_id, position);
@@ -425,12 +425,15 @@ fn validate_shared_disposal_feed_entry(
         }
         return Ok(CachedFeedObject::InvalidBase);
     };
-    let Ok(admission) = object
-        .decode::<super::super::task_sync::shared_disposal::TaskSyncSharedDisposalAdmission>(
-    ) else {
+    let Ok(admission) = CanonicalObject::decode_bytes::<
+        super::super::task_sync::shared_disposal::TaskSyncSharedDisposalAdmission,
+    >(&bytes) else {
         if feed_kind == "project" {
             batch_tracker.invalidate_position(feed_id, position);
             batch_tracker.record_raw_invalid_work(feed_id, projected_work_id, position);
+        }
+        if CanonicalObject::stored(&hash, bytes).is_err() {
+            return Ok(CachedFeedObject::InvalidBase);
         }
         return Ok(CachedFeedObject::SharedDisposalInvalid { work_id: None });
     };
@@ -476,70 +479,82 @@ fn validate_feed_object_once(
     stored_hash: &str,
     entry_kind: &str,
 ) -> Result<CachedFeedObject, StoreError> {
-    let Some((hash, object)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
+    let Some((hash, bytes)) = validate_feed_object_base(object_lookup, stored_hash, entry_kind)?
     else {
         return Ok(CachedFeedObject::InvalidBase);
     };
     if entry_kind == "work_event" {
-        return Ok(match object.decode::<WorkEvent>() {
+        return Ok(match CanonicalObject::decode_bytes::<WorkEvent>(&bytes) {
             Ok(event) => CachedFeedObject::Valid {
                 work_event_work_id: Some(event.work_id.0.to_string()),
                 expected: expected_work_feeds(&event.project_id.0, event.root_id, event.run_id),
             },
-            Err(_) => CachedFeedObject::WorkEventDecodeFailed,
+            Err(_) => {
+                if CanonicalObject::stored(&hash, bytes).is_err() {
+                    CachedFeedObject::InvalidBase
+                } else {
+                    CachedFeedObject::WorkEventDecodeFailed
+                }
+            }
         });
     }
     let expected = match entry_kind {
-        crate::task_sync::origin::recovery::RECOVERY_KIND => object
-            .decode::<crate::task_sync::origin::recovery::RecoveryRecord>()
-            .ok()
-            .filter(|record| record.validate().is_ok())
-            .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
-        crate::task_sync::origin::PRODUCING_ORIGIN_KIND => object
-            .decode::<crate::task_sync::origin::Enrollment>()
-            .ok()
-            .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
-        "task_sync_reconciliation_hold" => object
-            .decode::<crate::task_sync::reconciliation::ReconciliationHold>()
-            .ok()
-            .map(|hold| HashSet::from([format!("project:{}", hold.project_id.0)])),
-        "task_sync_shared_import_version" => object
-            .decode::<crate::task_sync::reconciliation::SharedImportVersion>()
-            .ok()
-            .map(|version| HashSet::from([format!("project:{}", version.project_id.0)])),
-        "registered_host_run" => object
-            .decode::<crate::domain::RegisteredHostRun>()
-            .ok()
-            .filter(|producer| {
-                producer.schema_version == SCHEMA_VERSION
-                    && producer.session_id == producer.request.registration.initiating_session_id
-                    && producer.actor.session_id.as_ref() == Some(&producer.session_id)
-                    && producer.actor.run_id.as_deref()
-                        == Some(
-                            producer
-                                .request
-                                .registration
-                                .binding
-                                .run_id
-                                .0
-                                .to_string()
-                                .as_str(),
+        crate::task_sync::origin::recovery::RECOVERY_KIND => CanonicalObject::decode_bytes::<
+            crate::task_sync::origin::recovery::RecoveryRecord,
+        >(&bytes)
+        .ok()
+        .filter(|record| record.validate().is_ok())
+        .map(|record| HashSet::from([format!("project:{}", record.project_id.0)])),
+        crate::task_sync::origin::PRODUCING_ORIGIN_KIND => {
+            CanonicalObject::decode_bytes::<crate::task_sync::origin::Enrollment>(&bytes)
+                .ok()
+                .map(|record| HashSet::from([format!("project:{}", record.project_id.0)]))
+        }
+        "task_sync_reconciliation_hold" => CanonicalObject::decode_bytes::<
+            crate::task_sync::reconciliation::ReconciliationHold,
+        >(&bytes)
+        .ok()
+        .map(|hold| HashSet::from([format!("project:{}", hold.project_id.0)])),
+        "task_sync_shared_import_version" => CanonicalObject::decode_bytes::<
+            crate::task_sync::reconciliation::SharedImportVersion,
+        >(&bytes)
+        .ok()
+        .map(|version| HashSet::from([format!("project:{}", version.project_id.0)])),
+        "registered_host_run" => {
+            CanonicalObject::decode_bytes::<crate::domain::RegisteredHostRun>(&bytes)
+                .ok()
+                .filter(|producer| {
+                    producer.schema_version == SCHEMA_VERSION
+                        && producer.session_id
+                            == producer.request.registration.initiating_session_id
+                        && producer.actor.session_id.as_ref() == Some(&producer.session_id)
+                        && producer.actor.run_id.as_deref()
+                            == Some(
+                                producer
+                                    .request
+                                    .registration
+                                    .binding
+                                    .run_id
+                                    .0
+                                    .to_string()
+                                    .as_str(),
+                            )
+                        && crate::storage::work::registered_verification::validate_stored_request(
+                            &producer.request,
+                            producer.recorded_at,
                         )
-                    && crate::storage::work::registered_verification::validate_stored_request(
-                        &producer.request,
-                        producer.recorded_at,
+                        .is_ok()
+                })
+                .and_then(|producer| {
+                    expected_feeds_for_work(
+                        work_items,
+                        producer.request.registration.binding.work_id,
+                        Some(producer.request.registration.binding.run_id),
                     )
-                    .is_ok()
-            })
-            .and_then(|producer| {
-                expected_feeds_for_work(
-                    work_items,
-                    producer.request.registration.binding.work_id,
-                    Some(producer.request.registration.binding.run_id),
-                )
-            }),
+                })
+        }
         crate::domain::REMOTE_TERMINAL_ORIGIN_KIND => {
-            match object.decode::<crate::domain::RemoteTerminalOrigin>() {
+            match CanonicalObject::decode_bytes::<crate::domain::RemoteTerminalOrigin>(&bytes) {
                 Ok(origin)
                     if crate::storage::work::remote_verification::origin_is_consistent_on(
                         connection, &hash, &origin,
@@ -551,7 +566,9 @@ fn validate_feed_object_once(
             }
         }
         crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND => {
-            match object.decode::<crate::domain::RemoteVerificationAssociationRecord>() {
+            match CanonicalObject::decode_bytes::<crate::domain::RemoteVerificationAssociationRecord>(
+                &bytes,
+            ) {
                 Ok(record) => {
                     if let Some(problem) =
                         crate::storage::work::remote_verification::association_problem_on(
@@ -576,65 +593,70 @@ fn validate_feed_object_once(
                 Err(_) => None,
             }
         }
-        "work_checkpoint" => object
-            .decode::<WorkCheckpoint>()
+        "work_checkpoint" => CanonicalObject::decode_bytes::<WorkCheckpoint>(&bytes)
             .ok()
             .and_then(|checkpoint| {
                 expected_feeds_for_work(work_items, checkpoint.work_id, Some(checkpoint.run_id))
             }),
-        "work_evidence" => object.decode::<WorkEvidence>().ok().and_then(|evidence| {
-            expected_feeds_for_work(work_items, evidence.work_id, Some(evidence.run_id))
-        }),
-        "work_restored_evidence" => object
-            .decode::<RestoredWorkEvidence>()
+        "work_evidence" => CanonicalObject::decode_bytes::<WorkEvidence>(&bytes)
+            .ok()
+            .and_then(|evidence| {
+                expected_feeds_for_work(work_items, evidence.work_id, Some(evidence.run_id))
+            }),
+        "work_restored_evidence" => CanonicalObject::decode_bytes::<RestoredWorkEvidence>(&bytes)
             .ok()
             .and_then(|evidence| expected_feeds_for_work(work_items, evidence.work_id, None)),
-        "work_observation" => object
-            .decode::<crate::domain::WorkObservation>()
-            .ok()
-            .and_then(|observation| expected_feeds_for_work(work_items, observation.work_id, None)),
-        "acceptance_evaluation" => object
-            .decode::<crate::domain::AcceptanceEvaluation>()
-            .ok()
-            .filter(|evaluation| {
-                super::super::acceptance_evaluation::validate_evaluation_input_witness_on(
-                    connection, evaluation,
-                )
-                .is_ok()
-            })
-            .and_then(|evaluation| {
-                expected_feeds_for_work(work_items, evaluation.work_id, Some(evaluation.run_id))
-            }),
-        "work_source_proposal" => object
-            .decode::<crate::domain::WorkSourceProposal>()
-            .ok()
-            .and_then(|proposal| {
-                crate::storage::work::query::load_work_item(connection, proposal.work_id)
-                    .ok()
-                    .filter(|item| {
-                        crate::storage::work::import::validate_proposal_on(
-                            connection, item, &proposal,
-                        )
-                        .is_ok()
-                    })
-                    .and_then(|_| expected_feeds_for_work(work_items, proposal.work_id, None))
-            }),
-        "execution_observation" => object
-            .decode::<ExecutionObservation>()
+        "work_observation" => {
+            CanonicalObject::decode_bytes::<crate::domain::WorkObservation>(&bytes)
+                .ok()
+                .and_then(|observation| {
+                    expected_feeds_for_work(work_items, observation.work_id, None)
+                })
+        }
+        "acceptance_evaluation" => {
+            CanonicalObject::decode_bytes::<crate::domain::AcceptanceEvaluation>(&bytes)
+                .ok()
+                .filter(|evaluation| {
+                    super::super::acceptance_evaluation::validate_evaluation_input_witness_on(
+                        connection, evaluation,
+                    )
+                    .is_ok()
+                })
+                .and_then(|evaluation| {
+                    expected_feeds_for_work(work_items, evaluation.work_id, Some(evaluation.run_id))
+                })
+        }
+        "work_source_proposal" => {
+            CanonicalObject::decode_bytes::<crate::domain::WorkSourceProposal>(&bytes)
+                .ok()
+                .and_then(|proposal| {
+                    crate::storage::work::query::load_work_item(connection, proposal.work_id)
+                        .ok()
+                        .filter(|item| {
+                            crate::storage::work::import::validate_proposal_on(
+                                connection, item, &proposal,
+                            )
+                            .is_ok()
+                        })
+                        .and_then(|_| expected_feeds_for_work(work_items, proposal.work_id, None))
+                })
+        }
+        "execution_observation" => CanonicalObject::decode_bytes::<ExecutionObservation>(&bytes)
             .ok()
             .map(|observation| {
                 expected_execution_observation_feeds(connection, work_items, &observation)
             })
             .transpose()?
             .flatten(),
-        "named_root_binding" => object
-            .decode::<NamedRootBindingEvent>()
+        "named_root_binding" => CanonicalObject::decode_bytes::<NamedRootBindingEvent>(&bytes)
             .ok()
             .map(|event| expected_named_root_binding_feeds(connection, work_items, &event))
             .transpose()?
             .flatten(),
         crate::storage::work::UNADMITTED_OBSERVATION_KIND => {
-            match object.decode::<crate::domain::UnadmittedExecutionObservation>() {
+            match CanonicalObject::decode_bytes::<crate::domain::UnadmittedExecutionObservation>(
+                &bytes,
+            ) {
                 Ok(observation) => {
                     let consistent = if let Some(&cached) = precomputed_unadmitted.get(&hash) {
                         cached
@@ -659,10 +681,19 @@ fn validate_feed_object_once(
             }
         }
         "imported_evidence_consumption" => {
-            let evidence =
-                super::super::task_sync::evidence::consumption::load_on(connection, &hash)?;
-            super::super::task_sync::evidence::consumption::expected_projection_on(
-                connection, &hash,
+            let evidence = match super::super::task_sync::evidence::consumption::load_bytes_on(
+                connection, &hash, &bytes,
+            ) {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    if CanonicalObject::stored(&hash, bytes).is_err() {
+                        return Ok(CachedFeedObject::InvalidBase);
+                    }
+                    return Err(error);
+                }
+            };
+            super::super::task_sync::evidence::consumption::expected_projection_for_record_on(
+                connection, &evidence,
             )?;
             expected_feeds_for_work(
                 work_items,
@@ -670,8 +701,7 @@ fn validate_feed_object_once(
                 Some(evidence.request.binding.run_id),
             )
         }
-        "verification_evidence" => object
-            .decode::<VerificationEvidence>()
+        "verification_evidence" => CanonicalObject::decode_bytes::<VerificationEvidence>(&bytes)
             .ok()
             .and_then(|evidence| {
                 expected_verification_projection(connection, &hash)
@@ -685,8 +715,7 @@ fn validate_feed_object_once(
                     Some(evidence.binding.run_id),
                 )
             }),
-        "environment_evidence" => object
-            .decode::<EnvironmentEvidence>()
+        "environment_evidence" => CanonicalObject::decode_bytes::<EnvironmentEvidence>(&bytes)
             .ok()
             .and_then(|evidence| {
                 expected_environment_projection(connection, &hash)
@@ -700,8 +729,7 @@ fn validate_feed_object_once(
                     Some(evidence.binding.run_id),
                 )
             }),
-        "work_obligation" => object
-            .decode::<WorkObligation>()
+        "work_obligation" => CanonicalObject::decode_bytes::<WorkObligation>(&bytes)
             .ok()
             .and_then(|obligation| {
                 obligations
@@ -717,20 +745,20 @@ fn validate_feed_object_once(
                     Some(obligation.run_id),
                 )
             }),
-        "work_obligation_resolution" => object
-            .decode::<WorkObligationResolutionEvent>()
-            .ok()
-            .and_then(|event| {
-                obligations
-                    .binding(event.obligation_id)
-                    .ok()
-                    .filter(|record| record.resolution.as_ref() == Some(&hash))
-            })
-            .map(|obligation| {
-                expected_work_feeds(&obligation.project.0, obligation.root, Some(obligation.run))
-            }),
-        "memory_version" => object
-            .decode::<MemoryVersion>()
+        "work_obligation_resolution" => CanonicalObject::decode_bytes::<
+            WorkObligationResolutionEvent,
+        >(&bytes)
+        .ok()
+        .and_then(|event| {
+            obligations
+                .binding(event.obligation_id)
+                .ok()
+                .filter(|record| record.resolution.as_ref() == Some(&hash))
+        })
+        .map(|obligation| {
+            expected_work_feeds(&obligation.project.0, obligation.root, Some(obligation.run))
+        }),
+        "memory_version" => CanonicalObject::decode_bytes::<MemoryVersion>(&bytes)
             .ok()
             .map(|version| {
                 expected_work_memory_feeds(
@@ -743,8 +771,7 @@ fn validate_feed_object_once(
             })
             .transpose()?
             .flatten(),
-        "memory_assertion_event" => object
-            .decode::<MemoryAssertionEvent>()
+        "memory_assertion_event" => CanonicalObject::decode_bytes::<MemoryAssertionEvent>(&bytes)
             .ok()
             .and_then(|assertion| {
                 load_typed_work_object::<MemoryVersion>(
@@ -767,7 +794,7 @@ fn validate_feed_object_once(
             .transpose()?
             .flatten(),
         crate::storage::work::task_sync::folder::IMPORT_PLANNING_KIND => {
-            crate::storage::work::task_sync::folder::planning_project(&object)
+            crate::storage::work::task_sync::folder::planning_project_bytes(&bytes)
                 .map(|project| HashSet::from([format!("project:{}", project.0)]))
         }
         _ => None,
@@ -777,9 +804,15 @@ fn validate_feed_object_once(
             work_event_work_id: None,
             expected,
         },
-        None => CachedFeedObject::UnsupportedOrUnbound {
-            work_event_work_id: None,
-        },
+        None => {
+            if CanonicalObject::stored(&hash, bytes).is_err() {
+                CachedFeedObject::InvalidBase
+            } else {
+                CachedFeedObject::UnsupportedOrUnbound {
+                    work_event_work_id: None,
+                }
+            }
+        }
     })
 }
 

@@ -1665,9 +1665,7 @@ impl SqliteStore {
             )
             .optional()?;
         let Some(event) = bytes.and_then(|bytes| {
-            CanonicalObject::stored(&receipt.event, bytes)
-                .and_then(|object| object.decode::<crate::domain::NamedRootBindingEvent>())
-                .ok()
+            CanonicalObject::decode_bytes::<crate::domain::NamedRootBindingEvent>(&bytes).ok()
         }) else {
             return Ok(false);
         };

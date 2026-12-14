@@ -190,12 +190,28 @@ impl Rows {
 }
 
 fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
+    derive_bytes(kind, object.key(), object.bytes(), false)
+}
+
+fn derive_bytes(
+    kind: &str,
+    object_id: &ObjectId,
+    bytes: &[u8],
+    syntax_first: bool,
+) -> Result<Rows, StoreError> {
+    let decode = |bytes: &[u8]| {
+        if syntax_first {
+            CanonicalObject::decode_bytes_syntax_first::<ImportOrigin>(object_id, bytes)
+        } else {
+            CanonicalObject::decode_bytes(bytes)
+        }
+    };
     let mut rows = Rows::default();
     match kind {
         ORIGIN_KIND => {
-            let origin: ImportOrigin = object.decode()?;
+            let origin: ImportOrigin = decode(bytes)?;
             rows.member(
-                object.key(),
+                object_id,
                 &origin.project_id,
                 origin.task.id,
                 "/task",
@@ -203,9 +219,13 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
             )?;
         }
         SHARED_VERSION_KIND => {
-            let version: SharedImportVersion = object.decode()?;
+            let version: SharedImportVersion = if syntax_first {
+                CanonicalObject::decode_bytes_syntax_first(object_id, bytes)?
+            } else {
+                CanonicalObject::decode_bytes(bytes)?
+            };
             rows.member(
-                object.key(),
+                object_id,
                 &version.project_id,
                 version.task.id,
                 "/task",
@@ -213,11 +233,15 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
             )?;
         }
         IMPORT_PLANNING_KIND => {
-            let planning: TaskSyncImportPlanning = object.decode()?;
+            let planning: TaskSyncImportPlanning = if syntax_first {
+                CanonicalObject::decode_bytes_syntax_first(object_id, bytes)?
+            } else {
+                CanonicalObject::decode_bytes(bytes)?
+            };
             planning.validate(&planning.project_id)?;
             for (work, document) in &planning.changes {
                 rows.member(
-                    object.key(),
+                    object_id,
                     &planning.project_id,
                     *work,
                     &format!("/changes/{}", work.0),
@@ -226,7 +250,11 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
             }
         }
         EVENT_KIND => {
-            let event: Event = object.decode()?;
+            let event: Event = if syntax_first {
+                CanonicalObject::decode_bytes_syntax_first(object_id, bytes)?
+            } else {
+                CanonicalObject::decode_bytes(bytes)?
+            };
             let delta = match &event.transition {
                 Transition::DeltaPrepared { intent, payload } => {
                     Some((intent.as_ref(), payload.as_ref()))
@@ -240,7 +268,7 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
                 payload.validate_historical_declared(intent)?;
                 for (work, document) in &payload.documents {
                     rows.member(
-                        object.key(),
+                        object_id,
                         &payload.project_id,
                         *work,
                         &format!("/transition/payload/documents/{}", work.0),
@@ -264,7 +292,7 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
                     for (work, member) in members {
                         if let BootstrapMember::Document { task } = member {
                             rows.member(
-                                object.key(),
+                                object_id,
                                 project,
                                 *work,
                                 &format!(
@@ -279,6 +307,7 @@ fn derive(kind: &str, object: &CanonicalObject) -> Result<Rows, StoreError> {
             }
         }
         _ => {
+            CanonicalObject::stored(object_id, bytes.to_vec())?;
             return Err(StoreError::InvalidWorkProjection(
                 "unsupported embedded document record kind".into(),
             ));
@@ -294,7 +323,16 @@ pub(in crate::storage::work::task_sync) fn canonical_members(
     object: &CanonicalObject,
     project: &ProjectId,
 ) -> Result<std::collections::BTreeMap<WorkId, TaskDocument>, StoreError> {
-    let rows = derive(kind, object)?;
+    canonical_members_bytes(kind, object.key(), object.bytes(), project)
+}
+
+pub(in crate::storage::work::task_sync) fn canonical_members_bytes(
+    kind: &str,
+    object_id: &ObjectId,
+    bytes: &[u8],
+    project: &ProjectId,
+) -> Result<std::collections::BTreeMap<WorkId, TaskDocument>, StoreError> {
+    let rows = derive_bytes(kind, object_id, bytes, false)?;
     let mut members = std::collections::BTreeMap::new();
     for member in rows.members {
         if member.project != project.0 {
@@ -334,8 +372,7 @@ fn expected(
             .ok_or_else(|| {
                 StoreError::InvalidWorkProjection("invalid embedded document record id".into())
             })
-            .and_then(|id| CanonicalObject::stored(&id, bytes))
-            .and_then(|object| derive(kind, &object));
+            .and_then(|id| derive_bytes(kind, &id, &bytes, true));
         match derived {
             Ok(derived) => {
                 rows.members.extend(derived.members);

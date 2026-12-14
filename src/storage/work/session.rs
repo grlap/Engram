@@ -525,9 +525,9 @@ fn stored_work_protocol_attempt_on(
     });
     let stored_basis = match (&stored.basis_hash, &stored.basis_json) {
         (Some(stored_hash), Some(bytes)) => {
-            let hash = ObjectId::from_stored(stored_hash.clone())
+            let _hash = ObjectId::from_stored(stored_hash.clone())
                 .ok_or_else(|| StoreError::InvalidStoredKey(stored_hash.clone()))?;
-            Some(CanonicalObject::stored(&hash, bytes.clone())?.decode()?)
+            Some(CanonicalObject::decode_bytes(bytes)?)
         }
         (_, None) if stored.result_id.is_some() && stored.result_json.is_some() => None,
         _ => {

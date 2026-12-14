@@ -17,7 +17,9 @@ use crate::{CanonicalObject, ObjectId, ProjectId, SessionId};
 mod history;
 mod projections;
 mod selection;
-pub(in crate::storage::work) use projections::expected_projection_on;
+pub(in crate::storage::work) use projections::{
+    expected_projection_for_record_on, expected_projection_on,
+};
 pub(crate) use projections::{rebuild, verify};
 pub(crate) use selection::{
     LiveUses, ProofSelection, SelectedUses, measure_selected_on, reselect_on,
@@ -220,16 +222,12 @@ fn receipt(request: &ConsumptionRequest, replayed: bool) -> ConsumptionReceipt {
     }
 }
 
-pub(crate) fn load_on(
+pub(in crate::storage::work) fn load_bytes_on(
     connection: &Connection,
     id: &ObjectId,
+    bytes: &[u8],
 ) -> Result<ImportedEvidenceConsumption> {
-    let (kind, bytes) =
-        object_on(connection, id)?.ok_or_else(|| invalid("imported consumption is unavailable"))?;
-    if kind != CONSUMPTION_KIND {
-        return Err(invalid("object is not an imported consumption"));
-    }
-    let record: ImportedEvidenceConsumption = serde_json::from_slice(&bytes)?;
+    let record: ImportedEvidenceConsumption = CanonicalObject::decode_bytes(bytes)?;
     if record.schema_version != SCHEMA_VERSION
         || record.request.consumption != *id
         || record.actor.session_id.as_ref() != Some(&record.session_id)
@@ -247,6 +245,18 @@ pub(crate) fn load_on(
     }
     history::validate_on(connection, &record)?;
     Ok(record)
+}
+
+pub(crate) fn load_on(
+    connection: &Connection,
+    id: &ObjectId,
+) -> Result<ImportedEvidenceConsumption> {
+    let (kind, bytes) =
+        object_on(connection, id)?.ok_or_else(|| invalid("imported consumption is unavailable"))?;
+    if kind != CONSUMPTION_KIND {
+        return Err(invalid("object is not an imported consumption"));
+    }
+    load_bytes_on(connection, id, &bytes)
 }
 
 /// Local currency alone may retire implicit satisfaction. Structural/history

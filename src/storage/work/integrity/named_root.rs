@@ -65,8 +65,7 @@ pub(in crate::storage::work) fn verify_named_root_history(
                 claim
             };
             let event = ObjectId::from_stored(stored_id.clone())
-                .and_then(|id| CanonicalObject::stored(&id, bytes).ok())
-                .and_then(|object| object.decode::<NamedRootBindingEvent>().ok());
+                .and_then(|_| CanonicalObject::decode_bytes::<NamedRootBindingEvent>(&bytes).ok());
             let valid = event.is_some_and(|event| {
                 let claim = event.claim_id.0.to_string();
                 event.schema_version == SCHEMA_VERSION

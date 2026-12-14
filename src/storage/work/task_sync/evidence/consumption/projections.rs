@@ -7,11 +7,10 @@ use crate::domain::{NamedRootBindingEvent, SCHEMA_VERSION};
 use crate::storage::work::EvidenceProjectionRow;
 use crate::task_sync::evidence::consumption::CONSUMPTION_KIND;
 
-pub(in crate::storage::work) fn expected_projection_on(
+pub(in crate::storage::work) fn expected_projection_for_record_on(
     connection: &Connection,
-    id: &ObjectId,
+    record: &ImportedEvidenceConsumption,
 ) -> Result<EvidenceProjectionRow> {
-    let record = load_on(connection, id)?;
     let (_, bytes) = super::object_on(connection, &record.named_root)?
         .filter(|(kind, _)| kind == "named_root_binding")
         .ok_or_else(|| invalid("consumption named-root original is missing"))?;
@@ -31,7 +30,7 @@ pub(in crate::storage::work) fn expected_projection_on(
         evidence_kind: "imported".into(),
         workspace_id: Some(root.workspace_id),
         source_revision: None,
-        producer_session_id: Some(record.session_id.0),
+        producer_session_id: Some(record.session_id.0.clone()),
         producer_observation_id: None,
         check_fingerprint: None,
         verification_result: None,
@@ -40,6 +39,14 @@ pub(in crate::storage::work) fn expected_projection_on(
         environment_evidence_id: None,
         components_json: None,
     })
+}
+
+pub(in crate::storage::work) fn expected_projection_on(
+    connection: &Connection,
+    id: &ObjectId,
+) -> Result<EvidenceProjectionRow> {
+    let record = load_on(connection, id)?;
+    expected_projection_for_record_on(connection, &record)
 }
 
 pub(super) fn record_consumed_on(
@@ -134,7 +141,7 @@ pub(crate) fn verify(
     let uses = native_uses(connection, inventory)?;
     let mut expected = std::collections::BTreeMap::new();
     for (id, record) in &uses {
-        expected_projection_on(connection, id)?;
+        expected_projection_for_record_on(connection, record)?;
         if matches!(record.proof, ConsumedProof::Verification { .. }) {
             expected
                 .entry(record.request.decision.clone())

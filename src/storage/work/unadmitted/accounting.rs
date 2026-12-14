@@ -93,9 +93,9 @@ fn claim_epoch_is_latest_on(
             )
             .optional()?
             .map(|(stored, bytes)| {
-                let id = ObjectId::from_stored(stored.clone())
+                let _id = ObjectId::from_stored(stored.clone())
                     .ok_or(StoreError::InvalidStoredKey(stored))?;
-                CanonicalObject::stored(&id, bytes)?.decode::<WorkEvent>()
+                CanonicalObject::decode_bytes::<WorkEvent>(&bytes)
             })
             .transpose()
     };

@@ -1290,3 +1290,42 @@ fn work_observation_inventory_matches_sql_for_imported_non_utf8_and_utf16_stores
         "UTF-16le store must fall back to SQL and preserve exact unsorted observation finding order"
     );
 }
+
+#[test]
+fn doctor_reports_malformed_imported_evidence_consumption_feed_row_as_invalid_base() {
+    let dir = crate::test_support::temp_home().expect("create temp dir");
+    let store = SqliteStore::open(dir.path().join("engram.db")).expect("open store");
+    let corrupt_id = ObjectId::mint();
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json, created_at)
+             VALUES (?1, 'imported_evidence_consumption', ?2, '2026-12-14T00:00:00Z')",
+            params![corrupt_id.as_str(), b"{not-json".as_slice()],
+        )
+        .expect("insert corrupt imported_evidence_consumption object");
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_feed_heads (feed_kind, feed_id, position)
+             VALUES ('project', 'test-project', 1)",
+            [],
+        )
+        .expect("insert work_feed_heads row for corrupt imported_evidence_consumption");
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_feed_entries (feed_kind, feed_id, position, object_kind, object_id)
+             VALUES ('project', 'test-project', 1, 'imported_evidence_consumption', ?1)",
+            params![corrupt_id.as_str()],
+        )
+        .expect("insert work_feed_entries row for corrupt imported_evidence_consumption");
+
+    let (_, invalid_work) = store
+        .verify_work_projections()
+        .expect("malformed imported_evidence_consumption must produce an InvalidBase finding instead of aborting doctor");
+    assert!(
+        invalid_work.contains(&"work_feed:project:test-project:1".to_owned()),
+        "expected InvalidBase feed finding, got {invalid_work:?}"
+    );
+}

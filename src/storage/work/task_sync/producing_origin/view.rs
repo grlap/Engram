@@ -59,13 +59,13 @@ fn id(value: String) -> Result<ObjectId, StoreError> {
     ObjectId::from_stored(value.clone()).ok_or(StoreError::InvalidStoredKey(value))
 }
 
-fn decode(object: &CanonicalObject) -> Result<Enrollment, StoreError> {
+fn decode(origin: &ObjectId, bytes: &[u8]) -> Result<Enrollment, StoreError> {
     #[cfg(test)]
     DECODES.with(|count| count.set(count.get() + 1));
-    if object.bytes().len() > MAX_RECORD_BYTES {
+    if bytes.len() > MAX_RECORD_BYTES {
         return Err(invalid("origin enrollment record exceeds its byte bound"));
     }
-    let record: Enrollment = object.decode()?;
+    let record: Enrollment = CanonicalObject::decode_bytes_syntax_first(origin, bytes)?;
     if record.project_id.0.trim().is_empty()
         || record.enrollment_operation_id.is_nil()
         || record.actor.actor_id.trim().is_empty()
@@ -181,7 +181,7 @@ pub(super) fn load(
         .flatten();
     let bytes =
         bytes.ok_or_else(|| invalid("origin enrollment canonical record missing or oversized"))?;
-    let record = decode(&CanonicalObject::stored(&origin, bytes)?)?;
+    let record = decode(&origin, &bytes)?;
     let expected = Member::from_record(&record, position(connection, &origin, project)?);
     if record.project_id != *project
         || Member::read(connection, &origin)?.as_ref() != Some(&expected)
@@ -273,10 +273,12 @@ fn derive(
             ));
         }
         let origin = id(raw_id)?;
-        let record = decode(&CanonicalObject::stored(
+        let record = decode(
             &origin,
-            bytes.ok_or_else(|| invalid("origin enrollment record exceeds its byte bound"))?,
-        )?)?;
+            bytes
+                .as_deref()
+                .ok_or_else(|| invalid("origin enrollment record exceeds its byte bound"))?,
+        )?;
         if !operations.insert(record.enrollment_operation_id) {
             return Err(invalid("invalid or duplicate origin enrollment operation"));
         }

@@ -380,8 +380,7 @@ pub(in crate::storage::work) fn verify_restored_evidence_rows(
             invalid.push(label);
             continue;
         };
-        let evidence = CanonicalObject::stored(&hash, bytes)
-            .and_then(|object| object.decode::<RestoredWorkEvidence>());
+        let evidence = CanonicalObject::decode_bytes::<RestoredWorkEvidence>(&bytes);
         let item = item_json
             .as_deref()
             .map(serde_json::from_slice::<WorkItem>)

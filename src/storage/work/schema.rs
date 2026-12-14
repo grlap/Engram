@@ -1365,17 +1365,17 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
             continue;
         };
         let bytes: Vec<u8> = fetch_restored_stmt.query_row([hash.as_str()], |row| row.get(0))?;
-        let record: RestoredRecord =
-            match CanonicalObject::stored(&hash, bytes).and_then(|object| object.decode()) {
-                Ok(record) => record,
-                Err(error) => {
-                    findings.push(crate::storage::decode_failure_label(
-                        format!("{label}:decode"),
-                        &error,
-                    ));
-                    continue;
-                }
-            };
+        let record: RestoredRecord = match CanonicalObject::decode_bytes_syntax_first(&hash, &bytes)
+        {
+            Ok(record) => record,
+            Err(error) => {
+                findings.push(crate::storage::decode_failure_label(
+                    format!("{label}:decode"),
+                    &error,
+                ));
+                continue;
+            }
+        };
         let Ok(generation) = i64::try_from(record.generation_index) else {
             findings.push(format!("{label}:generation_out_of_range"));
             continue;
@@ -1545,7 +1545,7 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
             continue;
         };
         let evidence: RestoredWorkEvidence =
-            match CanonicalObject::stored(&hash, bytes).and_then(|object| object.decode()) {
+            match CanonicalObject::decode_bytes_syntax_first(&hash, &bytes) {
                 Ok(evidence) => evidence,
                 Err(error) => {
                     findings.push(crate::storage::decode_failure_label(
@@ -2063,10 +2063,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         }
         let decoded = crate::ObjectId::from_stored(object_id.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(object_id.clone()))
-            .and_then(|id| {
-                crate::CanonicalObject::stored(&id, bytes)
-                    .and_then(|object| object.decode::<crate::WorkEvent>())
-            });
+            .and_then(|_| crate::CanonicalObject::decode_bytes::<crate::WorkEvent>(&bytes));
         if decoded.is_err() {
             findings.push(format!(
                 "work_native_completion_counts:{object_id}:invalid_event"
@@ -2153,10 +2150,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         }
         let decoded = crate::ObjectId::from_stored(object_id.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(object_id.clone()))
-            .and_then(|id| {
-                crate::CanonicalObject::stored(&id, bytes)
-                    .and_then(|object| object.decode::<crate::WorkEvent>())
-            });
+            .and_then(|_| crate::CanonicalObject::decode_bytes::<crate::WorkEvent>(&bytes));
         let Ok(event) = decoded else {
             findings.push(format!(
                 "work_native_completion_counts:{object_id}:invalid_event"

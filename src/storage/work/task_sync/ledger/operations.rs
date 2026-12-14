@@ -414,6 +414,15 @@ pub(super) fn store_event(
     ledger: &mut Ledger,
     object: &CanonicalObject,
 ) -> Result<(), StoreError> {
+    store_event_with_origins(connection, ledger, object, None)
+}
+
+fn store_event_with_origins(
+    connection: &rusqlite::Connection,
+    ledger: &mut Ledger,
+    object: &CanonicalObject,
+    known_origins: Option<&super::VerifiedOrigins>,
+) -> Result<(), StoreError> {
     let event: Event = object.decode()?;
     let binding = ledger
         .bindings
@@ -421,7 +430,7 @@ pub(super) fn store_event(
         .ok_or_else(|| invalid("exchange binding is missing"))?
         .clone();
     ledger.capacity(&[object])?;
-    write_event(connection, &binding, object, &event)?;
+    write_event(connection, &binding, object, &event, known_origins)?;
     ledger.bytes += object.bytes().len();
     ledger.events.insert(object.key().clone(), event);
     Ok(())
@@ -437,7 +446,7 @@ pub(super) fn store_event_keyed(
 ) -> Result<Event, StoreError> {
     let event: Event = object.decode()?;
     super::capacity::require_on(connection, &[object])?;
-    write_event(connection, binding, object, &event)?;
+    write_event(connection, binding, object, &event, None)?;
     Ok(event)
 }
 
@@ -446,6 +455,7 @@ fn write_event(
     binding: &Binding,
     object: &CanonicalObject,
     event: &Event,
+    known_origins: Option<&super::VerifiedOrigins>,
 ) -> Result<(), StoreError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id = ?1)",
@@ -461,7 +471,8 @@ fn write_event(
         "origin recovery quarantined this exchange; preserve predecessor history",
     )?;
     super::recovery::require_scope_on(connection, binding)?;
-    let proposed = super::view::append::propose(connection, binding, object)?;
+    let proposed =
+        super::view::append::propose_with_origins(connection, binding, object, known_origins)?;
     let created_at = event.recorded_at.format("%Y-%m-%d %H:%M:%S").to_string();
     connection.execute("INSERT INTO objects (object_id, object_kind, canonical_json, created_at) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![object.key().as_str(), EVENT_KIND, object.bytes(), created_at])?;
@@ -553,14 +564,20 @@ fn apply_on(
         imported.changed == (retained.disposition == ImportDisposition::Created),
         "planned import disposition changed",
     )?;
-    plan::verify_effect(transaction, &retained)?;
+    let verified_origins = plan::verify_effect(transaction, &retained)?;
     let mut tasks = Vec::new();
     for task in &input.tree.tasks {
-        let item = query::load_work_item(transaction, task.id)?;
-        let origin_id = origin_reference(&item.created_by)?;
-        let origin: ImportOrigin =
-            SqliteStore::get_typed_object_on(transaction, &origin_id, ORIGIN_KIND)?
-                .ok_or_else(|| invalid("import origin missing before receipt"))?;
+        let (origin_id, record_id) =
+            if let Some((origin_id, origin)) = verified_origins.get(&task.id) {
+                (origin_id.clone(), origin.record_id.clone())
+            } else {
+                let item = query::load_work_item(transaction, task.id)?;
+                let origin_id = origin_reference(&item.created_by)?;
+                let origin: ImportOrigin =
+                    SqliteStore::get_typed_object_on(transaction, &origin_id, ORIGIN_KIND)?
+                        .ok_or_else(|| invalid("import origin missing before receipt"))?;
+                (origin_id, origin.record_id)
+            };
         let after = CanonicalObject::freeze(task)?.key().clone();
         tasks.push(ImportedTask {
             task: task.id,
@@ -571,7 +588,7 @@ fn apply_on(
                 Some(after.clone())
             },
             after_basis: after,
-            local_record_ids: vec![origin_id, origin.record_id],
+            local_record_ids: vec![origin_id, record_id],
             disposition: if imported.changed {
                 ImportDisposition::Created
             } else {
@@ -595,9 +612,14 @@ fn apply_on(
         receipt == plan::receipt(input, &retained)?,
         "applied receipt differs from original import plan",
     )?;
-    super::verify_receipt_content(transaction, &input.binding, &receipt)?;
+    super::verify_receipt_content(
+        transaction,
+        &input.binding,
+        &receipt,
+        Some(&verified_origins),
+    )?;
     let object = plan::receipt_object(input, &retained)?;
-    store_event(transaction, ledger, &object)?;
+    store_event_with_origins(transaction, ledger, &object, Some(&verified_origins))?;
     Ok((object.key().clone(), receipt))
 }
 

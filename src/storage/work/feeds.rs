@@ -380,7 +380,7 @@ pub(in crate::storage) fn load_control_execution_observation_on(
     if kind != "execution_observation" {
         return Ok(None);
     }
-    Ok(Some(CanonicalObject::stored(hash, bytes)?.decode()?))
+    Ok(Some(CanonicalObject::decode_bytes(&bytes)?))
 }
 
 pub(super) fn verify_anchored_memory_feeds(
@@ -444,19 +444,15 @@ pub(super) fn verify_anchored_memory_feeds(
             invalid.push(label);
             continue;
         };
-        let Ok(object) = CanonicalObject::stored(&hash, bytes) else {
+        let Ok(value) = CanonicalObject::decode_unique_value(&bytes) else {
             invalid.push(label);
             continue;
         };
         // Objects retained under another schema are never activated or fed;
         // only the current schema carries feed expectations.
-        let current_schema = serde_json::from_slice::<serde_json::Value>(object.bytes())
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("schema_version")
-                    .and_then(serde_json::Value::as_u64)
-            })
+        let current_schema = value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
             == Some(u64::from(SCHEMA_VERSION));
         if !current_schema {
             continue;
@@ -464,7 +460,7 @@ pub(super) fn verify_anchored_memory_feeds(
         let anchor = if let Ok(crate::domain::MemoryVersion {
             scope: crate::domain::Scope::Work { project, work },
             ..
-        }) = object.decode::<crate::domain::MemoryVersion>()
+        }) = serde_json::from_value::<crate::domain::MemoryVersion>(value)
         {
             let Ok((_, root)) = verified_work_identity(connection, work) else {
                 invalid.push(label);
@@ -603,7 +599,7 @@ pub(super) fn latest_named_root_binding_on(
         .map(|(position, stored_id, bytes)| {
             let id = ObjectId::from_stored(stored_id.clone())
                 .ok_or(StoreError::InvalidStoredKey(stored_id))?;
-            let event = CanonicalObject::stored(&id, bytes)?.decode()?;
+            let event = CanonicalObject::decode_bytes(&bytes)?;
             Ok((
                 FeedPosition {
                     feed: FeedId::RunExecution(run_id),
@@ -683,7 +679,7 @@ pub(in crate::storage) fn latest_named_root_event_record_on(
         .map(|(position, stored_id, bytes)| {
             let id = ObjectId::from_stored(stored_id.clone())
                 .ok_or(StoreError::InvalidStoredKey(stored_id))?;
-            let event = CanonicalObject::stored(&id, bytes)?.decode()?;
+            let event = CanonicalObject::decode_bytes(&bytes)?;
             Ok((position, id, event))
         })
         .transpose()
@@ -853,19 +849,23 @@ pub(in crate::storage) fn source_observation_if_accounted_on(
         .ok_or_else(|| {
             StoreError::InvalidWorkProjection(format!("source record {record} is missing"))
         })?;
-    let object = CanonicalObject::stored(record, bytes)?;
     match kind.as_str() {
         "execution_observation" => Ok(Some(SourceObservation::admitted(
             record.clone(),
-            &object.decode::<ExecutionObservation>()?,
+            &CanonicalObject::decode_bytes::<ExecutionObservation>(&bytes)?,
         ))),
         super::UNADMITTED_OBSERVATION_KIND => Ok(SourceObservation::unadmitted(
             record.clone(),
-            &object.decode::<crate::domain::UnadmittedExecutionObservation>()?,
+            &CanonicalObject::decode_bytes::<crate::domain::UnadmittedExecutionObservation>(
+                &bytes,
+            )?,
         )),
-        other => Err(StoreError::InvalidWorkProjection(format!(
-            "record {record} of kind {other} is not a source record"
-        ))),
+        other => {
+            CanonicalObject::stored(record, bytes)?;
+            Err(StoreError::InvalidWorkProjection(format!(
+                "record {record} of kind {other} is not a source record"
+            )))
+        }
     }
 }
 
@@ -1323,7 +1323,7 @@ pub(in crate::storage) fn load_typed_work_object<T: DeserializeOwned>(
             requested: object_kind.into(),
         });
     }
-    let decoded = CanonicalObject::stored(hash, bytes)?.decode()?;
+    let decoded = CanonicalObject::decode_bytes_syntax_first(hash, &bytes)?;
     #[cfg(test)]
     super::cost::typed_work_object_decoded(object_kind);
     Ok(decoded)

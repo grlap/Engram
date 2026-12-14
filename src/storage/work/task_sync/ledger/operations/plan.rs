@@ -52,21 +52,26 @@ pub(super) fn create(
         .ok_or_else(|| invalid("exchange activation missing before plan"))?;
     let mut tasks = Vec::new();
     for (task, snapshot) in input.tree.tasks.iter().zip(input.tree.snapshots()?) {
-        let (item, restored, origin) = if repeat {
+        let (item, restored_id, restored_fingerprint, origin_id, origin_fingerprint) = if repeat {
             let item = query::load_work_item(connection, task.id)?;
             let origin_id = origin_reference(&item.created_by)?;
-            let imported: ImportOrigin =
-                SqliteStore::get_typed_object_on(connection, &origin_id, ORIGIN_KIND)?
+            let origin_bytes =
+                SqliteStore::get_object_bytes_on(connection, &origin_id, ORIGIN_KIND)?
                     .ok_or_else(|| invalid("original import origin missing"))?;
+            let imported: ImportOrigin = CanonicalObject::decode_bytes(&origin_bytes)?;
             let restored = SqliteStore::get_canonical_object_on(
                 connection,
                 &imported.record_id,
                 "work_restored_record",
             )?
             .ok_or_else(|| invalid("original restored record missing"))?;
-            let origin = SqliteStore::get_canonical_object_on(connection, &origin_id, ORIGIN_KIND)?
-                .ok_or_else(|| invalid("original import origin missing"))?;
-            (item, restored, origin)
+            (
+                item,
+                restored.key().clone(),
+                ObjectId::from_canonical_bytes(restored.bytes()),
+                origin_id,
+                ObjectId::from_canonical_bytes(&origin_bytes),
+            )
         } else {
             let constructed = super::super::super::construct_task(
                 &input.tree.project,
@@ -79,16 +84,18 @@ pub(super) fn create(
             )?;
             (
                 constructed.item,
-                constructed.object,
-                constructed.origin_object,
+                constructed.object.key().clone(),
+                ObjectId::from_canonical_bytes(constructed.object.bytes()),
+                constructed.origin_object.key().clone(),
+                ObjectId::from_canonical_bytes(constructed.origin_object.bytes()),
             )
         };
         tasks.push(PlannedImportTask {
             task: task.id,
-            restored_id: restored.key().clone(),
-            origin_id: origin.key().clone(),
-            restored_fingerprint: ObjectId::from_canonical_bytes(restored.bytes()),
-            origin_fingerprint: ObjectId::from_canonical_bytes(origin.bytes()),
+            restored_id,
+            origin_id,
+            restored_fingerprint,
+            origin_fingerprint,
             item_fingerprint: CanonicalObject::freeze(&item)?.key().clone(),
         });
     }
@@ -314,7 +321,9 @@ pub(super) fn receipt_object(
 pub(super) fn verify_effect(
     connection: &rusqlite::Connection,
     plan: &ImportPlan,
-) -> Result<(), StoreError> {
+) -> Result<std::collections::BTreeMap<crate::domain::WorkId, (ObjectId, ImportOrigin)>, StoreError>
+{
+    let mut verified_origins = std::collections::BTreeMap::new();
     for planned in &plan.tasks {
         let item = query::load_work_item(connection, planned.task)?;
         require(
@@ -327,15 +336,35 @@ pub(super) fn verify_effect(
             "work_restored_record",
         )?
         .ok_or_else(|| invalid("planned restored record missing"))?;
-        let origin =
-            SqliteStore::get_canonical_object_on(connection, &planned.origin_id, ORIGIN_KIND)?
+        let origin_bytes =
+            SqliteStore::get_object_bytes_on(connection, &planned.origin_id, ORIGIN_KIND)?
                 .ok_or_else(|| invalid("planned origin record missing"))?;
-        require(
-            ObjectId::from_canonical_bytes(restored.bytes()) == planned.restored_fingerprint
-                && ObjectId::from_canonical_bytes(origin.bytes()) == planned.origin_fingerprint
-                && CanonicalObject::freeze(&item)?.key() == &planned.item_fingerprint,
-            "same planned identity has different canonical bytes; reconcile",
-        )?;
+        let origin = match CanonicalObject::decode_bytes::<ImportOrigin>(&origin_bytes) {
+            Ok(origin) => {
+                require(
+                    ObjectId::from_canonical_bytes(restored.bytes())
+                        == planned.restored_fingerprint
+                        && ObjectId::from_canonical_bytes(&origin_bytes)
+                            == planned.origin_fingerprint
+                        && CanonicalObject::freeze(&item)?.key() == &planned.item_fingerprint,
+                    "same planned identity has different canonical bytes; reconcile",
+                )?;
+                origin
+            }
+            Err(decode_error) => {
+                CanonicalObject::stored(&planned.origin_id, origin_bytes.clone())?;
+                require(
+                    ObjectId::from_canonical_bytes(restored.bytes())
+                        == planned.restored_fingerprint
+                        && ObjectId::from_canonical_bytes(&origin_bytes)
+                            == planned.origin_fingerprint
+                        && CanonicalObject::freeze(&item)?.key() == &planned.item_fingerprint,
+                    "same planned identity has different canonical bytes; reconcile",
+                )?;
+                return Err(decode_error);
+            }
+        };
+        verified_origins.insert(planned.task, (planned.origin_id.clone(), origin));
     }
-    Ok(())
+    Ok(verified_origins)
 }

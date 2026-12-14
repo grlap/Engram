@@ -133,9 +133,11 @@ impl SqliteStore {
                         "named-root end has no recorded bound generation".into(),
                     )
                 })?;
-                let id = ObjectId::from_stored(stored_id.clone())
+                let _id = ObjectId::from_stored(stored_id.clone())
                     .ok_or(StoreError::InvalidStoredKey(stored_id))?;
-                Some(CanonicalObject::stored(&id, bytes)?.decode::<NamedRootBindingEvent>()?)
+                Some(CanonicalObject::decode_bytes::<NamedRootBindingEvent>(
+                    &bytes,
+                )?)
             } else {
                 None
             };

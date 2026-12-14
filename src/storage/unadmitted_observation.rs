@@ -132,8 +132,7 @@ pub(super) fn execution_observe_row_matches_with_obligations(
     let Some((bytes, position)) = stored else {
         return Ok(false);
     };
-    let Ok(observation) = CanonicalObject::stored(&receipt.observation, bytes)
-        .and_then(|object| object.decode::<UnadmittedExecutionObservation>())
+    let Ok(observation) = CanonicalObject::decode_bytes::<UnadmittedExecutionObservation>(&bytes)
     else {
         return Ok(false);
     };

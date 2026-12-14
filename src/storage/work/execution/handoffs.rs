@@ -89,9 +89,9 @@ pub(in crate::storage::work) fn latest_canonical_handoff_offer(
             "handoff offer {offer_id} is bound to a non-event canonical object"
         )));
     }
-    let hash = ObjectId::from_stored(stored_hash.clone())
+    let _hash = ObjectId::from_stored(stored_hash.clone())
         .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-    let event: WorkEvent = CanonicalObject::stored(&hash, bytes)?.decode()?;
+    let event: WorkEvent = CanonicalObject::decode_bytes(&bytes)?;
     if event
         .handoff_offer
         .as_ref()

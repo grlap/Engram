@@ -273,9 +273,31 @@ fn row_from_object(
     object_kind: &str,
     object: &CanonicalObject,
 ) -> Result<Option<OpenParticipationRow>, StoreError> {
+    row_from_bytes(
+        project,
+        position,
+        object_kind,
+        object.key(),
+        object.bytes(),
+        false,
+    )
+}
+
+fn row_from_bytes(
+    project: &str,
+    position: i64,
+    object_kind: &str,
+    object_id: &ObjectId,
+    bytes: &[u8],
+    validate_unchecked_json: bool,
+) -> Result<Option<OpenParticipationRow>, StoreError> {
     match object_kind {
         "work_evidence" | "work_observation" | "work_restored_evidence" => {
-            let subject: ParticipationSubject = serde_json::from_slice(object.bytes())?;
+            let subject: ParticipationSubject = if validate_unchecked_json {
+                CanonicalObject::decode_bytes_syntax_first(object_id, bytes)?
+            } else {
+                CanonicalObject::decode_bytes(bytes)?
+            };
             let (session_id, actor_id, actor_kind) = classify_actor(&subject.actor);
             if session_id.is_none() && actor_id.is_none() {
                 return Ok(None);
@@ -289,7 +311,7 @@ fn row_from_object(
             Ok(Some(OpenParticipationRow {
                 project_id: project.to_owned(),
                 work_id: subject.work_id.0.to_string(),
-                object_id: object.key().as_str().to_owned(),
+                object_id: object_id.as_str().to_owned(),
                 object_kind: object_kind.to_owned(),
                 family: family.to_owned(),
                 project_position: position,
@@ -300,14 +322,20 @@ fn row_from_object(
         }
         "work_event" => {
             // Fast prefilter before deserializing every non-handoff WorkEvent.
-            if !object
-                .bytes()
+            if !bytes
                 .windows(b"handoff_offered".len())
                 .any(|window| window == b"handoff_offered")
             {
+                if validate_unchecked_json {
+                    CanonicalObject::stored(object_id, bytes.to_vec())?;
+                }
                 return Ok(None);
             }
-            let event: HandoffEventSubject = serde_json::from_slice(object.bytes())?;
+            let event: HandoffEventSubject = if validate_unchecked_json {
+                CanonicalObject::decode_bytes_syntax_first(object_id, bytes)?
+            } else {
+                CanonicalObject::decode_bytes(bytes)?
+            };
             if !matches!(event.transition, WorkTransition::HandoffOffered { .. }) {
                 return Ok(None);
             }
@@ -317,7 +345,7 @@ fn row_from_object(
             Ok(Some(OpenParticipationRow {
                 project_id: project.to_owned(),
                 work_id: event.work_id.0.to_string(),
-                object_id: object.key().as_str().to_owned(),
+                object_id: object_id.as_str().to_owned(),
                 object_kind: object_kind.to_owned(),
                 family: "handoff".to_owned(),
                 project_position: position,
@@ -326,7 +354,12 @@ fn row_from_object(
                 actor_kind: None,
             }))
         }
-        _ => Ok(None),
+        _ => {
+            if validate_unchecked_json {
+                CanonicalObject::stored(object_id, bytes.to_vec())?;
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -427,17 +460,14 @@ fn collect_derived(
             findings.push(format!("work_open_participation:{stored_id}:invalid_id"));
             continue;
         };
-        let object = match CanonicalObject::stored(&object_id, bytes) {
-            Ok(object) => object,
-            Err(error) => {
-                findings.push(crate::storage::decode_failure_label(
-                    format!("work_open_participation:{stored_id}"),
-                    &error,
-                ));
-                continue;
-            }
-        };
-        match row_from_object(&project_id, position, &object_kind, &object) {
+        match row_from_bytes(
+            &project_id,
+            position,
+            &object_kind,
+            &object_id,
+            &bytes,
+            true,
+        ) {
             Ok(Some(derived))
                 if derived.work_id == work_id && derived.family == expected_family =>
             {

@@ -314,9 +314,9 @@ fn claim_transitions_on(
     })?;
     rows.map(|row| {
         let (stored, bytes) = row?;
-        let id = crate::ObjectId::from_stored(stored.clone())
+        let _id = crate::ObjectId::from_stored(stored.clone())
             .ok_or(StoreError::InvalidStoredKey(stored))?;
-        CanonicalObject::stored(&id, bytes)?.decode()
+        CanonicalObject::decode_bytes(&bytes)
     })
     .collect()
 }

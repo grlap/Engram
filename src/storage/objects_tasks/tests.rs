@@ -540,12 +540,14 @@ fn typed_and_raw_object_loads_decode_once_and_preserve_kind_and_json_errors() {
     let object = CanonicalObject::mint(&payload).expect("mint object");
     SqliteStore::insert_object(&store.connection, "report", &object).expect("insert report");
 
-    // Byte-only lookup performs zero JSON decodes and still enforces object_kind.
+    // Byte-only lookup performs zero JSON decodes/parses and still enforces object_kind.
     crate::canonical::reset_canonical_decode_count();
+    crate::canonical::reset_canonical_parse_count();
     let raw = SqliteStore::get_object_bytes_on(&store.connection, object.key(), "report")
         .expect("raw lookup")
         .expect("present");
     assert_eq!(crate::canonical::canonical_decode_count(), 0);
+    assert_eq!(crate::canonical::canonical_parse_count(), 0);
     assert_eq!(raw, object.bytes());
     assert!(matches!(
         SqliteStore::get_object_bytes_on(&store.connection, object.key(), "memory_version"),
@@ -554,6 +556,7 @@ fn typed_and_raw_object_loads_decode_once_and_preserve_kind_and_json_errors() {
 
     // Typed loads decode directly in one pass without an IgnoredAny pre-parse.
     crate::canonical::reset_canonical_decode_count();
+    crate::canonical::reset_canonical_parse_count();
     let typed = SqliteStore::get_typed_object_on::<serde_json::Value>(
         &store.connection,
         object.key(),
@@ -562,14 +565,17 @@ fn typed_and_raw_object_loads_decode_once_and_preserve_kind_and_json_errors() {
     .expect("typed lookup")
     .expect("present");
     assert_eq!(crate::canonical::canonical_decode_count(), 1);
+    assert_eq!(crate::canonical::canonical_parse_count(), 1);
     assert_eq!(typed, payload);
 
     crate::canonical::reset_canonical_decode_count();
+    crate::canonical::reset_canonical_parse_count();
     let direct = store
         .get::<serde_json::Value>(object.key())
         .expect("direct get")
         .expect("present");
     assert_eq!(crate::canonical::canonical_decode_count(), 1);
+    assert_eq!(crate::canonical::canonical_parse_count(), 1);
     assert_eq!(direct, payload);
 
     // Invalid JSON bytes still fail typed decoding cleanly.

@@ -109,7 +109,8 @@ pub(in crate::storage) fn historical_claim_epoch_on(
         let stored_id: String = row.get(0)?;
         let id = ObjectId::from_stored(stored_id.clone())
             .ok_or(StoreError::InvalidStoredKey(stored_id))?;
-        let event: WorkEvent = CanonicalObject::stored(&id, row.get(1)?)?.decode()?;
+        let bytes: Vec<u8> = row.get(1)?;
+        let event: WorkEvent = CanonicalObject::decode_bytes(&bytes)?;
         if records_claim_epoch(&event, project_id, binding) {
             return Ok(id);
         }
@@ -360,11 +361,7 @@ pub(in crate::storage) fn unadmitted_observation_is_consistent_on(
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?
-        .and_then(|bytes| {
-            CanonicalObject::stored(&observation.claim_epoch_event, bytes)
-                .and_then(|object| object.decode::<WorkEvent>())
-                .ok()
-        })
+        .and_then(|bytes| CanonicalObject::decode_bytes::<WorkEvent>(&bytes).ok())
         .is_some_and(|event| records_claim_epoch(&event, &observation.project_id, binding));
     if !epoch_holds {
         return Ok(false);

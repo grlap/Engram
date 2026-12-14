@@ -389,7 +389,7 @@ pub(super) fn rebuild(connection: &Connection) -> Result<Vec<String>, StoreError
         let projected = (|| -> Result<(), StoreError> {
             let observation_id = parse_record_id(stored_id.clone())?;
             let value: WorkObservation =
-                CanonicalObject::stored(&observation_id, bytes)?.decode()?;
+                CanonicalObject::decode_bytes_syntax_first(&observation_id, &bytes)?;
             validate(connection, &value)?;
             insert_projection(connection, &observation_id, &value)
         })();

@@ -81,7 +81,7 @@ pub(in crate::storage::work::task_sync) fn object<T: serde::de::DeserializeOwned
     budget.admit(id, &stored_kind, bytes.len())?;
     #[cfg(test)]
     super::READS.with(|count| count.set(count.get() + 1));
-    CanonicalObject::stored(id, bytes)?.decode()
+    CanonicalObject::decode_bytes(&bytes)
 }
 
 fn identities(

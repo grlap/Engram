@@ -1389,7 +1389,7 @@ fn check_committed_enrollment_on(
             params![PRODUCING_ORIGIN_KIND, witness.origin.as_str()],
             |row| row.get(0),
         )?;
-        let predecessor: Enrollment = CanonicalObject::stored(&witness.origin, bytes)?.decode()?;
+        let predecessor: Enrollment = CanonicalObject::decode_bytes(&bytes)?;
         if predecessor.project_id != *project
             || predecessor.enrollment_operation_id != witness.enrollment_operation
             || witness.pending_exchange.is_some()

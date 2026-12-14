@@ -513,7 +513,7 @@ pub(in crate::storage::work) fn claim_transfer_refusal_on(
         return Ok(None);
     };
     let id = crate::ObjectId::from_stored(id.clone()).ok_or(StoreError::InvalidStoredKey(id))?;
-    let event: WorkEvent = crate::CanonicalObject::stored(&id, bytes)?.decode()?;
+    let event: WorkEvent = crate::CanonicalObject::decode_bytes(&bytes)?;
     if event.actor.source_tool.as_deref() != Some(CLAIM_TRANSFER_SOURCE_TOOL) {
         return Ok(None);
     }

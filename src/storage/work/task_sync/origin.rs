@@ -421,10 +421,10 @@ pub(super) fn canonical_witness_document(
             "historical witness record is missing from canonical objects".into(),
         )
     })?;
-    let canonical = crate::CanonicalObject::stored(record_id, canonical_bytes)?;
-    let members = std::rc::Rc::new(super::closure::documents::canonical_members(
+    let members = std::rc::Rc::new(super::closure::documents::canonical_members_bytes(
         &object_kind,
-        &canonical,
+        record_id,
+        &canonical_bytes,
         project,
     )?);
     let doc = members.get(&work_id).cloned();
@@ -562,13 +562,8 @@ pub(in crate::storage::work) fn original_acceptance_bindings(
         return Ok(Vec::new());
     };
     if &origin.record_id != record_id {
-        let record: Option<RestoredRecord> = super::SqliteStore::get_canonical_object_on(
-            connection,
-            record_id,
-            "work_restored_record",
-        )?
-        .map(|object| object.decode())
-        .transpose()?;
+        let record: Option<RestoredRecord> =
+            super::SqliteStore::get_typed_object_on(connection, record_id, "work_restored_record")?;
         let valid_correction = match record {
             Some(record) if record.work_id == item.work_id => {
                 super::reported::is_linked_correction_proof(connection, &record)?
@@ -780,9 +775,8 @@ fn read_origin(connection: &Connection, id: &str) -> Result<ImportOrigin, StoreE
     #[cfg(test)]
     DECODES.with(|count| count.set(count.get() + 1));
     let key = ObjectId::from_stored(id.to_owned()).ok_or_else(|| invalid(ORIGIN_ID_INVALID))?;
-    SqliteStore::get_canonical_object_on(connection, &key, ORIGIN_KIND)?
-        .ok_or_else(|| invalid(ORIGIN_MISSING))?
-        .decode()
+    SqliteStore::get_typed_object_on(connection, &key, ORIGIN_KIND)?
+        .ok_or_else(|| invalid(ORIGIN_MISSING))
 }
 
 pub(super) fn validate_record(
@@ -793,13 +787,9 @@ pub(super) fn validate_record(
         .actor
         .validate_attribution_context()
         .map_err(invalid)?;
-    let record: RestoredRecord = SqliteStore::get_canonical_object_on(
-        connection,
-        &origin.record_id,
-        "work_restored_record",
-    )?
-    .ok_or_else(|| invalid(RECORD_MISSING))?
-    .decode()?;
+    let record: RestoredRecord =
+        SqliteStore::get_typed_object_on(connection, &origin.record_id, "work_restored_record")?
+            .ok_or_else(|| invalid(RECORD_MISSING))?;
     if record.schema_version != crate::WORK_GRAPH_SNAPSHOT_SCHEMA_VERSION
         || origin
             .actor

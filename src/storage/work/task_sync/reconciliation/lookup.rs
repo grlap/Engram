@@ -44,7 +44,7 @@ pub(super) fn decode_rows<T: serde::de::DeserializeOwned>(
             result.len() < MAX_RECORDS && total <= MAX_BYTES && bytes.len() <= MAX_RECORD_BYTES,
             "scoped reconciliation records exceed supported bounds; preserve them",
         )?;
-        let value = CanonicalObject::stored(&id, bytes)?.decode()?;
+        let value = CanonicalObject::decode_bytes(&bytes)?;
         result.push((id, value));
     }
     Ok(result)

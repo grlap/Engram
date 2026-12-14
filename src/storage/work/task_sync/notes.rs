@@ -126,9 +126,8 @@ fn capture_inner(
         let id = ObjectId::from_stored(raw_id)
             .ok_or_else(|| invalid("invalid restored note record id"))?;
         let record: RestoredRecord =
-            SqliteStore::get_canonical_object_on(connection, &id, "work_restored_record")?
-                .ok_or_else(|| invalid("restored note record missing"))?
-                .decode()?;
+            SqliteStore::get_typed_object_on(connection, &id, "work_restored_record")?
+                .ok_or_else(|| invalid("restored note record missing"))?;
         if record.work_id != item.work_id
             || i64::try_from(record.history.notes.len()).ok() != Some(projected_note_count)
         {
@@ -356,8 +355,7 @@ pub(super) fn validate_native_echo(
                     &item.project_id,
                     &incoming.id,
                     &kind,
-                )?
-                .decode()?;
+                )?;
                 (
                     note.work_id,
                     note.summary,
@@ -372,8 +370,7 @@ pub(super) fn validate_native_echo(
                     &item.project_id,
                     &incoming.id,
                     &kind,
-                )?
-                .decode()?;
+                )?;
                 (
                     note.work_id,
                     note.summary,
@@ -388,8 +385,7 @@ pub(super) fn validate_native_echo(
                     &item.project_id,
                     &incoming.id,
                     &kind,
-                )?
-                .decode()?;
+                )?;
                 (
                     note.work_id,
                     note.summary,
@@ -505,10 +501,8 @@ pub(super) fn refuse_known_changes(
     for id in ids {
         let id = ObjectId::from_stored(id)
             .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_ID_INVALID))?;
-        let origin: ImportOrigin =
-            SqliteStore::get_canonical_object_on(connection, &id, ORIGIN_KIND)?
-                .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?
-                .decode()?;
+        let origin: ImportOrigin = SqliteStore::get_typed_object_on(connection, &id, ORIGIN_KIND)?
+            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?;
         for note in &origin.task.notes {
             if let Some((task, incoming)) = candidate.get(&note.id)
                 && (origin.project_id != tree.project.project_id

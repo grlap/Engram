@@ -166,8 +166,7 @@ impl SqliteStore {
         for (stored_hash, bytes) in assertions {
             let assertion_id = ObjectId::from_stored(stored_hash.clone())
                 .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-            let assertion_object = CanonicalObject::stored(&assertion_id, bytes)?;
-            let value: serde_json::Value = serde_json::from_slice(assertion_object.bytes())?;
+            let value = CanonicalObject::decode_unique_value(&bytes)?;
             if value
                 .get("schema_version")
                 .and_then(serde_json::Value::as_u64)
@@ -175,7 +174,8 @@ impl SqliteStore {
             {
                 continue;
             }
-            let assertion: MemoryAssertionEvent = assertion_object.decode()?;
+            let assertion: MemoryAssertionEvent =
+                CanonicalObject::decode_from_unique_value(value, &bytes)?;
             let version_bytes: Option<Vec<u8>> = transaction
                 .query_row(
                     "SELECT canonical_json FROM objects
@@ -190,8 +190,7 @@ impl SqliteStore {
                     assertion.version
                 )));
             };
-            let version_object = CanonicalObject::stored(&assertion.version, version_bytes)?;
-            let version_value: serde_json::Value = serde_json::from_slice(version_object.bytes())?;
+            let version_value = CanonicalObject::decode_unique_value(&version_bytes)?;
             if version_value
                 .get("schema_version")
                 .and_then(serde_json::Value::as_u64)
@@ -199,7 +198,8 @@ impl SqliteStore {
             {
                 continue;
             }
-            let version: MemoryVersion = version_object.decode()?;
+            let version: MemoryVersion =
+                CanonicalObject::decode_from_unique_value(version_value, &version_bytes)?;
             if let (Some(key), Scope::Project { project }) = (&version.project_key, &version.scope)
             {
                 let identity = (project.clone(), key.clone());

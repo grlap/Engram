@@ -186,12 +186,12 @@ impl SqliteStore {
             // An id of any other kind, such as a note or gate locator, is no
             // evaluation of this item: answered as absent, never as a store
             // fault that would name what the id is.
-            let object = match SqliteStore::get_canonical_object_on(connection, evaluation, KIND) {
-                Ok(Some(object)) => object,
-                Ok(None) | Err(StoreError::ObjectKindMismatch { .. }) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let record: AcceptanceEvaluation = object.decode()?;
+            let record: AcceptanceEvaluation =
+                match SqliteStore::get_typed_object_on(connection, evaluation, KIND) {
+                    Ok(Some(record)) => record,
+                    Ok(None) | Err(StoreError::ObjectKindMismatch { .. }) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
             if record.work_id != work_id {
                 return Ok(None);
             }

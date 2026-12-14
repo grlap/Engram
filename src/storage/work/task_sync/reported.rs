@@ -433,9 +433,7 @@ pub(in crate::storage::work) fn linked_correction_proof_planning_id(
     let plan =
         super::origin::planning_record_cached_or_direct(connection, &planning, &record.project_id)?;
     let Some(before): Option<RestoredRecord> =
-        SqliteStore::get_canonical_object_on(connection, &previous, "work_restored_record")?
-            .map(|object| object.decode())
-            .transpose()?
+        SqliteStore::get_typed_object_on(connection, &previous, "work_restored_record")?
     else {
         return Err(StoreError::InvalidWorkProjection(
             "locally linked shared completion proof is missing its predecessor record".into(),

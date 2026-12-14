@@ -32,6 +32,7 @@ pub(crate) fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreE
 #[cfg(test)]
 thread_local! {
     static CANONICAL_DECODE_COUNT: Cell<usize> = const { Cell::new(0) };
+    static CANONICAL_PARSE_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -42,6 +43,16 @@ pub(crate) fn reset_canonical_decode_count() {
 #[cfg(test)]
 pub(crate) fn canonical_decode_count() -> usize {
     CANONICAL_DECODE_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_canonical_parse_count() {
+    CANONICAL_PARSE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn canonical_parse_count() -> usize {
+    CANONICAL_PARSE_COUNT.with(Cell::get)
 }
 
 /// A record id or a content fingerprint, as lowercase hex.
@@ -178,6 +189,8 @@ impl CanonicalObject {
     ///
     /// Returns [`StoreError`] when the bytes are not valid JSON.
     pub fn stored(id: &ObjectId, bytes: Vec<u8>) -> Result<Self, StoreError> {
+        #[cfg(test)]
+        CANONICAL_PARSE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)?;
         Ok(Self {
             key: id.clone(),
@@ -211,8 +224,165 @@ impl CanonicalObject {
     /// Decodes stored JSON without inventing a record id or a checksum for it.
     pub(crate) fn decode_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
         #[cfg(test)]
-        CANONICAL_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        {
+            CANONICAL_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+            CANONICAL_PARSE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        }
         Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// Decodes stored JSON in a single pass on valid input, and on failure
+    /// checks raw JSON syntax first so malformed/truncated JSON keeps its exact
+    /// syntax diagnostic even when typed deserialization stops on an earlier
+    /// field error.
+    pub(crate) fn decode_bytes_syntax_first<T: DeserializeOwned>(
+        id: &ObjectId,
+        bytes: &[u8],
+    ) -> Result<T, StoreError> {
+        match Self::decode_bytes(bytes) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                Self::stored(id, bytes.to_vec())?;
+                Err(error)
+            }
+        }
+    }
+
+    fn decode_unique_value_raw(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+        #[cfg(test)]
+        {
+            CANONICAL_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+            CANONICAL_PARSE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        }
+        serde_json::from_slice::<UniqueKeyValue>(bytes).map(|value| value.0)
+    }
+
+    /// Decodes stored JSON into a [`serde_json::Value`] in a single pass while
+    /// rejecting duplicate object keys at every nesting level and preserving
+    /// raw JSON syntax errors ahead of duplicate-key or range errors.
+    pub(crate) fn decode_unique_value(bytes: &[u8]) -> Result<serde_json::Value, StoreError> {
+        match Self::decode_unique_value_raw(bytes) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                serde_json::from_slice::<serde::de::IgnoredAny>(bytes)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Deserializes `T` from a [`serde_json::Value`] already decoded via
+    /// [`Self::decode_unique_value`], falling back to positioned slice decoding
+    /// only on failure so [`StoreError::Json`] keeps the exact source line and
+    /// column.
+    pub(crate) fn decode_from_unique_value<T: DeserializeOwned>(
+        value: serde_json::Value,
+        bytes: &[u8],
+    ) -> Result<T, StoreError> {
+        match serde_json::from_value(value) {
+            Ok(typed) => Ok(typed),
+            Err(_) => Self::decode_bytes(bytes),
+        }
+    }
+
+    /// Decodes stored JSON into both its raw [`serde_json::Value`] and typed
+    /// `T` in a single byte parse on valid input, rejecting duplicate object
+    /// keys and preserving exact syntax-first and typed error diagnostics on
+    /// failure with at most one syntax scan.
+    pub(crate) fn decode_unique_value_and_typed<T: DeserializeOwned>(
+        bytes: &[u8],
+    ) -> Result<(serde_json::Value, T), StoreError> {
+        let value = match Self::decode_unique_value_raw(bytes) {
+            Ok(value) => value,
+            Err(unique_error) => {
+                serde_json::from_slice::<serde::de::IgnoredAny>(bytes)?;
+                return match Self::decode_bytes::<T>(bytes) {
+                    Ok(_) => Err(unique_error.into()),
+                    Err(typed_error) => Err(typed_error),
+                };
+            }
+        };
+        let typed = Self::decode_from_unique_value(value.clone(), bytes)?;
+        Ok((value, typed))
+    }
+}
+
+struct UniqueKeyValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = serde_json::Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(value.into())
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(value.into())
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(serde_json::Number::from_f64(value)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(value))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<UniqueKeyValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(serde_json::Value::Array(vec))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<UniqueKeyValue>()?;
+                    values.insert(key, value.0);
+                }
+                Ok(serde_json::Value::Object(values))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor).map(Self)
     }
 }
 
@@ -273,5 +443,184 @@ mod tests {
             serde_json::from_str::<ObjectId>(&format!(r#""{minted}""#)).unwrap(),
             minted
         );
+    }
+
+    #[test]
+    fn decode_bytes_syntax_first_parses_once_and_preserves_syntax_errors() {
+        #[derive(Debug, Deserialize, Eq, PartialEq)]
+        struct Sample {
+            schema_version: u32,
+        }
+
+        let id = ObjectId::mint();
+        reset_canonical_parse_count();
+        let ok: Sample =
+            CanonicalObject::decode_bytes_syntax_first(&id, br#"{"schema_version":1}"#).unwrap();
+        assert_eq!(ok, Sample { schema_version: 1 });
+        assert_eq!(canonical_parse_count(), 1);
+
+        // Truncated JSON with an earlier field type error still reports EOF/syntax.
+        let err = CanonicalObject::decode_bytes_syntax_first::<Sample>(
+            &id,
+            br#"{"schema_version":"bad","#,
+        )
+        .unwrap_err();
+        match err {
+            StoreError::Json(json_err) => assert!(json_err.is_eof(), "{json_err}"),
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Valid JSON with wrong field type reports data error.
+        let err = CanonicalObject::decode_bytes_syntax_first::<Sample>(
+            &id,
+            br#"{"schema_version":"bad"}"#,
+        )
+        .unwrap_err();
+        match err {
+            StoreError::Json(json_err) => assert!(json_err.is_data(), "{json_err}"),
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_unique_value_and_typed_rejects_duplicate_keys_and_preserves_error_positions() {
+        #[derive(Debug, Deserialize, Eq, PartialEq)]
+        struct Inner {
+            revision: u32,
+        }
+        #[derive(Debug, Deserialize, Eq, PartialEq)]
+        struct Outer {
+            schema_version: u32,
+            work: Inner,
+        }
+        #[derive(Debug, Deserialize)]
+        struct WithMap {
+            #[allow(dead_code)]
+            extra: std::collections::BTreeMap<String, u32>,
+        }
+
+        reset_canonical_parse_count();
+        let (value, typed): (serde_json::Value, Outer) =
+            CanonicalObject::decode_unique_value_and_typed(
+                br#"{"schema_version":1,"work":{"revision":2}}"#,
+            )
+            .unwrap();
+        assert_eq!(canonical_parse_count(), 1);
+        assert_eq!(value["work"]["revision"], 2);
+        assert_eq!(
+            typed,
+            Outer {
+                schema_version: 1,
+                work: Inner { revision: 2 },
+            }
+        );
+
+        // Duplicate top-level and nested object keys are rejected.
+        let top_dup = CanonicalObject::decode_unique_value_and_typed::<Outer>(
+            br#"{"schema_version":1,"schema_version":2,"work":{"revision":2}}"#,
+        )
+        .unwrap_err();
+        match top_dup {
+            StoreError::Json(err) => {
+                assert!(err.is_data(), "{err}");
+                assert!(err.line() > 0 && err.column() > 0, "{err}");
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+        let nested_dup = CanonicalObject::decode_unique_value_and_typed::<Outer>(
+            br#"{"schema_version":1,"work":{"revision":1,"revision":2}}"#,
+        )
+        .unwrap_err();
+        match nested_dup {
+            StoreError::Json(err) => {
+                assert!(err.is_data(), "{err}");
+                assert!(err.line() > 0 && err.column() > 0, "{err}");
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Duplicate key followed by truncated JSON preserves the EOF syntax error.
+        let dup_eof = CanonicalObject::decode_unique_value_and_typed::<Outer>(
+            br#"{"schema_version":1,"schema_version":2,"#,
+        )
+        .unwrap_err();
+        match dup_eof {
+            StoreError::Json(err) => assert!(err.is_eof(), "{err}"),
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Valid JSON with a typed field mismatch preserves exact non-zero line/column.
+        let bad_type = CanonicalObject::decode_unique_value_and_typed::<Outer>(
+            b"{\n  \"schema_version\": 1,\n  \"work\": {\"revision\": \"bad\"}\n}",
+        )
+        .unwrap_err();
+        match bad_type {
+            StoreError::Json(err) => {
+                assert!(err.is_data(), "{err}");
+                assert_eq!(err.line(), 3, "{err}");
+                assert!(err.column() > 0, "{err}");
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Truncated JSON with an earlier field type error still reports EOF.
+        let truncated =
+            CanonicalObject::decode_unique_value_and_typed::<Outer>(br#"{"schema_version":"bad","#)
+                .unwrap_err();
+        match truncated {
+            StoreError::Json(err) => assert!(err.is_eof(), "{err}"),
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Multiline duplicate key reports the key's line/column (matching direct typed decode).
+        let multiline_dup = b"{\n  \"schema_version\": 1,\n  \"work\": {\n    \"revision\": 1,\n    \"revision\":\n      2\n  }\n}";
+        let direct_err = serde_json::from_slice::<Outer>(multiline_dup).unwrap_err();
+        let unique_err =
+            CanonicalObject::decode_unique_value_and_typed::<Outer>(multiline_dup).unwrap_err();
+        match unique_err {
+            StoreError::Json(err) => {
+                assert_eq!(err.line(), direct_err.line(), "{err} vs {direct_err}");
+                assert_eq!(err.column(), direct_err.column(), "{err} vs {direct_err}");
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Earlier typed error ahead of a later duplicate key preserves the earlier typed error.
+        let earlier_type_then_dup =
+            br#"{"schema_version":"bad","work":{"revision":1,"revision":2}}"#;
+        let direct_type_err = serde_json::from_slice::<Outer>(earlier_type_then_dup).unwrap_err();
+        let unique_type_err =
+            CanonicalObject::decode_unique_value_and_typed::<Outer>(earlier_type_then_dup)
+                .unwrap_err();
+        match unique_type_err {
+            StoreError::Json(err) => {
+                assert_eq!(err.line(), direct_type_err.line(), "{err}");
+                assert_eq!(err.column(), direct_type_err.column(), "{err}");
+                assert_eq!(err.to_string(), direct_type_err.to_string());
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Out-of-range number followed by truncated JSON preserves the EOF syntax error.
+        let overflow_eof = CanonicalObject::decode_unique_value_and_typed::<Outer>(
+            br#"{"schema_version":"bad","work":{"revision":1e400,"#,
+        )
+        .unwrap_err();
+        match overflow_eof {
+            StoreError::Json(err) => assert!(err.is_eof(), "{err}"),
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
+
+        // Duplicate key inside a map that typed serde would accept is still refused at the key.
+        let map_dup = b"{\n  \"extra\": {\n    \"k\": 1,\n    \"k\":\n      2\n  }\n}";
+        let map_dup_err =
+            CanonicalObject::decode_unique_value_and_typed::<WithMap>(map_dup).unwrap_err();
+        match map_dup_err {
+            StoreError::Json(err) => {
+                assert!(err.is_data(), "{err}");
+                assert_eq!(err.line(), 4, "{err}");
+            }
+            other => panic!("expected StoreError::Json, got {other:?}"),
+        }
     }
 }

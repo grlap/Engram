@@ -564,8 +564,7 @@ pub(in crate::storage) fn backfill_planning_members_on(
         let position = entry.get::<_, i64>(1)?;
         let object_id = parse_record(entry.get::<_, String>(2)?)?;
         let bytes = entry.get::<_, Vec<u8>>(3)?;
-        let planning =
-            CanonicalObject::stored(&object_id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+        let planning = CanonicalObject::decode_bytes::<TaskSyncImportPlanning>(&bytes)?;
         if planning.project_id.0 != project {
             return Err(invalid("task folder planning belongs to another project"));
         }
@@ -612,8 +611,7 @@ pub(in crate::storage) fn backfill_admitted_notes_on(
         let _position = entry.get::<_, i64>(1)?;
         let object_id = parse_record(entry.get::<_, String>(2)?)?;
         let bytes = entry.get::<_, Vec<u8>>(3)?;
-        let planning =
-            CanonicalObject::stored(&object_id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+        let planning = CanonicalObject::decode_bytes::<TaskSyncImportPlanning>(&bytes)?;
         if planning.project_id.0 != project {
             return Err(invalid("task folder planning belongs to another project"));
         }
@@ -847,7 +845,7 @@ fn verify_durable_planning_tables(
         let bytes = entry.get::<_, Vec<u8>>(3)?;
         let decoded = parse_record(object_id.clone()).and_then(|id| {
             let planning =
-                CanonicalObject::stored(&id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+                CanonicalObject::decode_bytes_syntax_first::<TaskSyncImportPlanning>(&id, &bytes)?;
             Ok((id, planning))
         });
         let (id, planning) = match decoded {
@@ -1533,7 +1531,7 @@ fn derive(connection: &Connection) -> Result<(MemoryView, Vec<String>), StoreErr
         let bytes = entry.get::<_, Vec<u8>>(3)?;
         let applied = parse_record(object_id.clone()).and_then(|id| {
             let planning =
-                CanonicalObject::stored(&id, bytes)?.decode::<TaskSyncImportPlanning>()?;
+                CanonicalObject::decode_bytes_syntax_first::<TaskSyncImportPlanning>(&id, &bytes)?;
             apply(&mut view, &project, position, &id, &planning)
         });
         match applied {

@@ -699,10 +699,9 @@ fn load_work_evidence_selection_rows_on(
                     "run evidence projection names missing canonical bytes {hash}"
                 ))
             })?;
-            let object = CanonicalObject::stored(&hash, bytes)?;
             let (kind, environment, canonical_work, canonical_run) = match object_kind.as_str() {
                 "work_evidence" => {
-                    let evidence: WorkEvidence = object.decode()?;
+                    let evidence: WorkEvidence = CanonicalObject::decode_bytes(&bytes)?;
                     if evidence.schema_version != SCHEMA_VERSION {
                         return Err(StoreError::InvalidWorkProjection(format!(
                             "generic evidence {hash} has an unsupported schema"
@@ -716,7 +715,7 @@ fn load_work_evidence_selection_rows_on(
                     )
                 }
                 "verification_evidence" => {
-                    let evidence: VerificationEvidence = object.decode()?;
+                    let evidence: VerificationEvidence = CanonicalObject::decode_bytes(&bytes)?;
                     if evidence.schema_version != SCHEMA_VERSION {
                         return Err(StoreError::InvalidWorkProjection(format!(
                             "verification evidence {hash} has an unsupported schema"
@@ -730,7 +729,7 @@ fn load_work_evidence_selection_rows_on(
                     )
                 }
                 "imported_evidence_consumption" => {
-                    let evidence: crate::task_sync::evidence::consumption::ImportedEvidenceConsumption = object.decode()?;
+                    let evidence: crate::task_sync::evidence::consumption::ImportedEvidenceConsumption = CanonicalObject::decode_bytes(&bytes)?;
                     (
                         WorkEvidenceKind::Imported,
                         None,
@@ -739,7 +738,7 @@ fn load_work_evidence_selection_rows_on(
                     )
                 }
                 "environment_evidence" => {
-                    let evidence: EnvironmentEvidence = object.decode()?;
+                    let evidence: EnvironmentEvidence = CanonicalObject::decode_bytes(&bytes)?;
                     if evidence.schema_version != SCHEMA_VERSION {
                         return Err(StoreError::InvalidWorkProjection(format!(
                             "environment evidence {hash} has an unsupported schema"
@@ -753,6 +752,7 @@ fn load_work_evidence_selection_rows_on(
                     )
                 }
                 other => {
+                    CanonicalObject::stored(&hash, bytes)?;
                     return Err(StoreError::InvalidWorkProjection(format!(
                         "run evidence object {hash} has unsupported kind {other:?}"
                     )));

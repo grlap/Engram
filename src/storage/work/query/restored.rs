@@ -759,7 +759,7 @@ pub(in crate::storage) fn backfill_completion_episode_bounds_on(
         connection.prepare_cached("SELECT canonical_json FROM objects WHERE object_id = ?1")?;
     for (meta_work_id, meta_gen, id) in restored_keys {
         let bytes: Vec<u8> = fetch_stmt.query_row([id.as_str()], |row| row.get(0))?;
-        let record: RestoredRecord = crate::CanonicalObject::stored(&id, bytes)?.decode()?;
+        let record: RestoredRecord = crate::CanonicalObject::decode_bytes(&bytes)?;
         let gen_idx = record.generation_index;
         let gen_i64 = i64::try_from(gen_idx).map_err(|_| {
             StoreError::InvalidWorkProjection("restored generation exceeds SQLite range".into())

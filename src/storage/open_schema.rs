@@ -1869,8 +1869,10 @@ impl SqliteStore {
         connection: &Connection,
         rule_set_id: &ObjectId,
     ) -> Result<ObligationRuleSet, StoreError> {
+        let rule_set_bytes =
+            Self::load_control_object_bytes(connection, rule_set_id, "obligation_rule_set")?;
         let rule_set: ObligationRuleSet =
-            Self::load_control_object(connection, rule_set_id, "obligation_rule_set")?.decode()?;
+            CanonicalObject::decode_bytes_syntax_first(rule_set_id, &rule_set_bytes)?;
         Self::validate_obligation_rule_set(&rule_set)?;
         Ok(rule_set)
     }

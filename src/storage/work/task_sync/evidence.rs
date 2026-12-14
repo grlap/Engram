@@ -336,12 +336,12 @@ impl WitnessProgress {
 
 /// Read an admitted foreign original for inert shared-member comparison only.
 /// This does not associate it with native execution or change its partition.
-pub(super) fn shared_original_on(
+pub(super) fn shared_original_on<T: serde::de::DeserializeOwned>(
     connection: &Connection,
     project: &ProjectId,
     id: &ObjectId,
     object_kind: &str,
-) -> std::result::Result<CanonicalObject, StoreError> {
+) -> std::result::Result<T, StoreError> {
     if !is_imported_only(connection, id)? {
         return Err(StoreError::InvalidWorkProjection(
             "shared foreign comparison requires an admitted original".into(),
@@ -367,5 +367,5 @@ pub(super) fn shared_original_on(
             requested: object_kind.into(),
         });
     }
-    CanonicalObject::stored(id, bytes)
+    CanonicalObject::decode_bytes(&bytes)
 }

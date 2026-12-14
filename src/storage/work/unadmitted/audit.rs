@@ -749,21 +749,18 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
             if object_kind.as_deref() != Some(entry_kind.as_str()) {
                 break;
             }
-            let Ok(object) = CanonicalObject::stored(&id, bytes) else {
-                break;
-            };
-            if !json_wire::depth_within_sqlite_limit(object.bytes())
-                || json_wire::has_non_rfc_or_nul_escape(object.bytes())
+            if !json_wire::depth_within_sqlite_limit(&bytes)
+                || json_wire::has_non_rfc_or_nul_escape(&bytes)
             {
                 break;
             }
             match entry_kind.as_str() {
                 "work_event" => {
-                    let Ok(event) = object.decode::<WorkEvent>() else {
+                    let Ok(event) = CanonicalObject::decode_bytes::<WorkEvent>(&bytes) else {
                         break;
                     };
                     if !json_wire::raw_i64_equals(
-                        object.bytes(),
+                        &bytes,
                         &["work", "revision"],
                         event.work.revision,
                     ) {
@@ -772,17 +769,17 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                     match &event.claim {
                         Some(claim_ref) => {
                             let claim_is_object = matches!(
-                                json_wire::first_path_raw_slice(object.bytes(), &["claim"]),
+                                json_wire::first_path_raw_slice(&bytes, &["claim"]),
                                 Ok(Some(raw)) if raw.first() == Some(&b'{')
                             );
                             if !claim_is_object
                                 || !claim_id_field_is_canonical(
-                                    object.bytes(),
+                                    &bytes,
                                     &["claim", "claim_id"],
                                     claim_ref.claim_id,
                                 )
                                 || !json_wire::raw_i64_equals(
-                                    object.bytes(),
+                                    &bytes,
                                     &["claim", "fence"],
                                     claim_ref.fence,
                                 )
@@ -792,7 +789,7 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         }
                         None => {
                             if !matches!(
-                                json_wire::first_path_raw_slice(object.bytes(), &["claim"]),
+                                json_wire::first_path_raw_slice(&bytes, &["claim"]),
                                 Ok(None | Some(b"null"))
                             ) {
                                 break;
@@ -800,7 +797,7 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         }
                     }
                     let Ok(first_kind_raw) =
-                        json_wire::first_path_raw_slice(object.bytes(), &["transition", "kind"])
+                        json_wire::first_path_raw_slice(&bytes, &["transition", "kind"])
                     else {
                         break;
                     };
@@ -818,7 +815,7 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                     }
                     if let WorkTransition::Released { claim_id, .. } = event.transition {
                         if !claim_id_field_is_canonical(
-                            object.bytes(),
+                            &bytes,
                             &["transition", "claim_id"],
                             claim_id,
                         ) {
@@ -856,22 +853,19 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                     history.latest_work_event = Some(event);
                 }
                 "named_root_binding" => {
-                    let Ok(event) = object.decode::<NamedRootBindingEvent>() else {
+                    let Ok(event) = CanonicalObject::decode_bytes::<NamedRootBindingEvent>(&bytes)
+                    else {
                         break;
                     };
                     let kind_wire = match event.kind {
                         NamedRootBindingKind::Bound => "bound",
                         NamedRootBindingKind::Ended => "ended",
                     };
-                    if !claim_id_field_is_canonical(object.bytes(), &["claim_id"], event.claim_id)
-                        || !json_wire::raw_i64_equals(
-                            object.bytes(),
-                            &["generation"],
-                            event.generation,
-                        )
-                        || !json_wire::raw_string_equals(object.bytes(), &["kind"], kind_wire)
+                    if !claim_id_field_is_canonical(&bytes, &["claim_id"], event.claim_id)
+                        || !json_wire::raw_i64_equals(&bytes, &["generation"], event.generation)
+                        || !json_wire::raw_string_equals(&bytes, &["kind"], kind_wire)
                         || !json_wire::raw_decoded_string_equals(
-                            object.bytes(),
+                            &bytes,
                             &["workspace_id"],
                             &event.workspace_id,
                         )
@@ -889,11 +883,13 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         .push((position, id, event));
                 }
                 "execution_observation" => {
-                    let Ok(observation) = object.decode::<ExecutionObservation>() else {
+                    let Ok(observation) =
+                        CanonicalObject::decode_bytes::<ExecutionObservation>(&bytes)
+                    else {
                         break;
                     };
                     if !json_wire::raw_bool_equals(
-                        object.bytes(),
+                        &bytes,
                         &["source_changed"],
                         observation.source_changed,
                     ) {
@@ -902,17 +898,14 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                     let source_obs = SourceObservation::admitted(id, &observation);
                     match source_obs.source_basis.as_ref() {
                         Some(basis) => {
-                            if !source_basis_fields_are_canonical(
-                                object.bytes(),
-                                &["source_basis"],
-                                basis,
-                            ) {
+                            if !source_basis_fields_are_canonical(&bytes, &["source_basis"], basis)
+                            {
                                 break;
                             }
                         }
                         None => {
                             if !matches!(
-                                json_wire::first_path_raw_slice(object.bytes(), &["source_basis"]),
+                                json_wire::first_path_raw_slice(&bytes, &["source_basis"]),
                                 Ok(None | Some(b"null"))
                             ) {
                                 break;
@@ -927,12 +920,12 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                     }
                 }
                 "environment_evidence" => {
-                    let Ok(evidence) = object.decode::<EnvironmentEvidence>() else {
+                    let Ok(evidence) = CanonicalObject::decode_bytes::<EnvironmentEvidence>(&bytes)
+                    else {
                         break;
                     };
                     let basis: VerificationSourceBasis = evidence.source_basis.clone().into();
-                    if !source_basis_fields_are_canonical(object.bytes(), &["source_basis"], &basis)
-                    {
+                    if !source_basis_fields_are_canonical(&bytes, &["source_basis"], &basis) {
                         break;
                     }
                     if !history
@@ -947,19 +940,21 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         results.remove(&id);
                         break;
                     }
-                    let Ok(observation) = object.decode::<UnadmittedExecutionObservation>() else {
+                    let Ok(observation) =
+                        CanonicalObject::decode_bytes::<UnadmittedExecutionObservation>(&bytes)
+                    else {
                         break;
                     };
                     if !claim_id_field_is_canonical(
-                        object.bytes(),
+                        &bytes,
                         &["binding", "claim_id"],
                         observation.binding.claim_id,
                     ) || !json_wire::raw_string_equals(
-                        object.bytes(),
+                        &bytes,
                         &["accounting", "kind"],
                         accounting_kind_wire(&observation.accounting),
                     ) || !json_wire::raw_string_equals(
-                        object.bytes(),
+                        &bytes,
                         &["occurrence", "kind"],
                         occurrence_kind_wire(&observation.occurrence),
                     ) {
@@ -982,13 +977,7 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         match obs.source_basis.as_ref() {
                             Some(basis) => {
                                 if unadmitted_source_basis_path(&observation.occurrence).is_none_or(
-                                    |path| {
-                                        !source_basis_fields_are_canonical(
-                                            object.bytes(),
-                                            path,
-                                            basis,
-                                        )
-                                    },
+                                    |path| !source_basis_fields_are_canonical(&bytes, path, basis),
                                 ) {
                                     break;
                                 }
@@ -997,7 +986,7 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                                 if let Some(path) =
                                     unadmitted_source_basis_path(&observation.occurrence)
                                     && !matches!(
-                                        json_wire::first_path_raw_slice(object.bytes(), path),
+                                        json_wire::first_path_raw_slice(&bytes, path),
                                         Ok(None | Some(b"null"))
                                     )
                                 {
@@ -1024,7 +1013,11 @@ pub(in crate::storage::work) fn verify_unadmitted_observations_for_runs(
                         break;
                     }
                 }
-                _ => {}
+                _ => {
+                    if CanonicalObject::stored(&id, bytes).is_err() {
+                        break;
+                    }
+                }
             }
         }
     }

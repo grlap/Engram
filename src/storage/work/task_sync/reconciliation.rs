@@ -186,11 +186,14 @@ impl Records {
                 count <= MAX_RECORDS && total <= MAX_BYTES && bytes.len() <= MAX_RECORD_BYTES,
                 "reconciliation records exceed supported bounds; preserve them",
             )?;
-            let object = CanonicalObject::stored(&id, bytes.to_vec())?;
             if kind == HOLD_KIND {
-                records.holds.insert(id, object.decode()?);
+                records
+                    .holds
+                    .insert(id, CanonicalObject::decode_bytes(bytes)?);
             } else {
-                records.versions.insert(id, object.decode()?);
+                records
+                    .versions
+                    .insert(id, CanonicalObject::decode_bytes(bytes)?);
             }
             Ok(())
         };

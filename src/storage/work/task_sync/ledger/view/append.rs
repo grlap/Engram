@@ -112,6 +112,15 @@ pub(in crate::storage::work::task_sync::ledger) fn propose(
     binding: &Binding,
     object: &CanonicalObject,
 ) -> Result<ChainView, StoreError> {
+    propose_with_origins(connection, binding, object, None)
+}
+
+pub(in crate::storage::work::task_sync::ledger) fn propose_with_origins(
+    connection: &Connection,
+    binding: &Binding,
+    object: &CanonicalObject,
+    known_origins: Option<&super::super::VerifiedOrigins>,
+) -> Result<ChainView, StoreError> {
     let event: Event = object.decode()?;
     super::super::audit::retained::validate_checkpoint_on(connection, object.key(), &event)?;
     if let Transition::DeltaImportApplied { receipt, .. }
@@ -170,7 +179,7 @@ pub(in crate::storage::work::task_sync::ledger) fn propose(
         .map(|(id, event)| (id, event))
         .collect::<Vec<_>>();
     chain.push((object.key(), &event));
-    let mut result = reduce::continued(connection, binding, &chain)?;
+    let mut result = reduce::continued(connection, binding, &chain, known_origins)?;
     if result.head.last_incoming.is_none() {
         result.head.last_incoming = head.last_incoming;
     }

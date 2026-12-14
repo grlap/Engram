@@ -155,19 +155,14 @@ impl SqliteStore {
                 invalid.push(label);
                 continue;
             }
-            let event = CanonicalObject::stored(&hash, bytes).and_then(|object| {
-                Ok((
-                    object.decode::<WorkEvent>()?,
-                    object.decode::<serde_json::Value>()?,
-                ))
-            });
-            let (event, mut event_json) = match event {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    invalid.push(crate::storage::decode_failure_label(label, &error));
-                    continue;
-                }
-            };
+            let (mut event_json, event) =
+                match CanonicalObject::decode_unique_value_and_typed::<WorkEvent>(&bytes) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        invalid.push(crate::storage::decode_failure_label(label, &error));
+                        continue;
+                    }
+                };
             let internally_bound = event.schema_version == SCHEMA_VERSION
                 && event.project_id.0 == feed_id
                 && event.work_id == event.work.work_id
@@ -787,11 +782,10 @@ fn seed_restored_projection_expectations(
             invalid.push(label);
             continue;
         };
-        let record = hash.as_ref().ok().and_then(|hash| {
-            CanonicalObject::stored(hash, bytes)
-                .and_then(|object| object.decode::<RestoredRecord>())
-                .ok()
-        });
+        let record = hash
+            .as_ref()
+            .ok()
+            .and_then(|_| CanonicalObject::decode_bytes::<RestoredRecord>(&bytes).ok());
         let (Ok(work_id), Ok(hash), Some(record)) = (parsed, hash, record) else {
             invalid.push(label);
             continue;

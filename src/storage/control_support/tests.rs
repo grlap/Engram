@@ -62,6 +62,7 @@ fn policy_operation_result_enforces_the_canonical_byte_limit() {
         ["at-result-limit"],
         &at_limit,
     );
+    crate::canonical::reset_canonical_parse_count();
     let replayed = SqliteStore::replay_control_policy_operation::<String>(
         &store.connection,
         "set_obligation_rule_set",
@@ -70,6 +71,11 @@ fn policy_operation_result_enforces_the_canonical_byte_limit() {
     )
     .expect("exact limit is replayable");
     assert_eq!(replayed, Some(at_limit));
+    assert_eq!(
+        crate::canonical::canonical_parse_count(),
+        1,
+        "matching replay must parse only result_json without pre-parsing intent_json"
+    );
 
     // Simulate an oversized stored result to exercise the read-side guard
     // independently of the write-side refusal above.
@@ -98,8 +104,27 @@ fn policy_operation_result_enforces_the_canonical_byte_limit() {
                 && message.ends_with(" exceeds its canonical byte limit")
     ));
 
-    // Differing stored intent bytes return ControlOperationIdempotencyConflict
-    // via direct byte comparison without running a redundant JSON pre-parse.
+    // Differing valid intent returns ControlOperationIdempotencyConflict.
+    let other_intent = CanonicalObject::freeze(&serde_json::json!({
+        "operation": "set_obligation_rule_set",
+        "key": "different",
+    }))
+    .unwrap();
+    let conflict = SqliteStore::replay_control_policy_operation::<String>(
+        &store.connection,
+        "set_obligation_rule_set",
+        "at-result-limit",
+        &other_intent,
+    )
+    .expect_err("differing valid intent must report idempotency conflict");
+    assert!(matches!(
+        conflict,
+        StoreError::ControlOperationIdempotencyConflict { operation, key }
+            if operation == "set_obligation_rule_set" && key == "at-result-limit"
+    ));
+
+    // Malformed stored intent JSON still fails with StoreError::Json ahead of
+    // ControlOperationIdempotencyConflict, preserving exact refusal ordering.
     store
         .connection
         .execute(
@@ -108,18 +133,14 @@ fn policy_operation_result_enforces_the_canonical_byte_limit() {
             ["at-result-limit"],
         )
         .unwrap();
-    let conflict = SqliteStore::replay_control_policy_operation::<String>(
+    let malformed = SqliteStore::replay_control_policy_operation::<String>(
         &store.connection,
         "set_obligation_rule_set",
         "at-result-limit",
         &intent,
     )
-    .expect_err("differing stored intent bytes must conflict directly");
-    assert!(matches!(
-        conflict,
-        StoreError::ControlOperationIdempotencyConflict { operation, key }
-            if operation == "set_obligation_rule_set" && key == "at-result-limit"
-    ));
+    .expect_err("malformed stored intent JSON must fail with Json before conflict");
+    assert!(matches!(malformed, StoreError::Json(_)));
 }
 
 #[test]

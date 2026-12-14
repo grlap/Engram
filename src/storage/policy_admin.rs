@@ -85,9 +85,12 @@ impl SqliteStore {
             });
         }
         let current_rule_set = current.obligation_rule_set;
-        let current_object =
-            Self::load_control_object(&transaction, &current_rule_set, "obligation_rule_set")?;
-        if current_object.bytes() == requested.bytes() {
+        let current_bytes = Self::load_control_object_bytes(
+            &transaction,
+            &current_rule_set,
+            "obligation_rule_set",
+        )?;
+        if current_bytes == requested.bytes() {
             let receipt = ObligationRuleSetUpdateReceipt {
                 changed: false,
                 active_policy: current.policy_id,
@@ -109,6 +112,7 @@ impl SqliteStore {
             transaction.commit()?;
             return Ok(receipt);
         }
+        CanonicalObject::stored(&current_rule_set, current_bytes)?;
 
         // Returning to a rule set an earlier policy named reuses that record;
         // equal content is found by comparing the stored bytes.

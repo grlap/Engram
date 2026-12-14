@@ -462,10 +462,8 @@ pub(super) fn refuse_known_changes(
     for id in ids {
         let id = ObjectId::from_stored(id)
             .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_ID_INVALID))?;
-        let origin: ImportOrigin =
-            SqliteStore::get_canonical_object_on(connection, &id, ORIGIN_KIND)?
-                .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?
-                .decode()?;
+        let origin: ImportOrigin = SqliteStore::get_typed_object_on(connection, &id, ORIGIN_KIND)?
+            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?;
         for (machine, entries) in &origin.task.activity {
             for (id, notice) in entries {
                 if let Some(candidate) = incoming.get(&(machine, id))

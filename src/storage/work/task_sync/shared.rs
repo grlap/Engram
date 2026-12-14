@@ -5393,14 +5393,14 @@ fn completion_episodes_with_reserved(
             }
             Err(error) => return Err(error),
         };
-        let records = crate::storage::graph_snapshot::restored_records_on(connection, id)?;
+        let records = crate::storage::graph_snapshot::restored_records_typed_on(connection, id)?;
         let durable_bounds = super::super::query::durable_episode_bounds(connection, id)?;
         let durable_head = durable_bounds
             .as_ref()
             .and_then(super::super::query::DurableEpisodeBounds::latest_restored_head);
         let projected_head = records
             .last()
-            .map(|(record_id, _, record)| {
+            .map(|(record_id, record)| {
                 i64::try_from(record.generation_index)
                     .map(|g| (g, record_id))
                     .map_err(|_| {
@@ -5440,7 +5440,7 @@ fn completion_episodes_with_reserved(
             reopen_positions.get(idx).copied()
         };
         let record_ids: std::collections::HashSet<&ObjectId> =
-            records.iter().map(|(record_id, _, _)| record_id).collect();
+            records.iter().map(|(record_id, _)| record_id).collect();
         for (pos, _, event) in &lifecycle_events {
             if let crate::WorkTransition::CompletionReported { record } = &event.transition {
                 if !record_ids.contains(record) {
@@ -5454,7 +5454,7 @@ fn completion_episodes_with_reserved(
         }
         let restored_refs: Vec<(&ObjectId, &crate::RestoredRecord)> = records
             .iter()
-            .map(|(record_id, _, record)| (record_id, record))
+            .map(|(record_id, record)| (record_id, record))
             .collect();
         let RestoredEpisodeReplay {
             mut episodes,
@@ -5472,7 +5472,7 @@ fn completion_episodes_with_reserved(
             .enumerate()
             .map(|(idx, ep)| ep.episode_id(idx))
             .collect();
-        for (_, _, record) in &records {
+        for (_, record) in &records {
             if let Some(ep) = record
                 .history
                 .completion
@@ -5496,7 +5496,7 @@ fn completion_episodes_with_reserved(
             };
             local_work = local_work.saturating_add(1);
             if let Some(completion) =
-                crate::storage::graph_snapshot::original_completion_from_events(
+                crate::storage::graph_snapshot::original_completion_from_events_typed(
                     connection,
                     &event.work,
                     std::slice::from_ref(event),
@@ -6839,8 +6839,7 @@ fn validate_native_echoes(
                             &item.project_id,
                             id,
                             "work_event",
-                        )?
-                        .decode()?;
+                        )?;
                         if event.project_id != item.project_id || event.work_id != item.work_id {
                             return Err(TaskSyncRefusal::IdCollision
                                 .invalid("activity start names a foreign event for another task"));

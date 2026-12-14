@@ -7,7 +7,7 @@ use crate::task_sync::{
     progress::{ExportCapture, ExportCut, ExportProfile, FeedAnchor, TaskChangeCapture},
 };
 use crate::{
-    ProjectId, RestoredWorkEvidence, WorkEvent, WorkEvidence, WorkId,
+    CanonicalObject, ProjectId, RestoredWorkEvidence, WorkEvent, WorkEvidence, WorkId,
     domain::{FeedId, WorkObservation},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -318,15 +318,16 @@ impl SqliteStore {
             if active {
                 return Ok(false);
             }
-            let Some(record) =
-                SqliteStore::get_canonical_object_on(&store.connection, id, FOLDER_HEAD_KIND)?
+            let Some(bytes) =
+                SqliteStore::get_object_bytes_on(&store.connection, id, FOLDER_HEAD_KIND)?
             else {
                 return Ok(false);
             };
-            Ok(
-                crate::ObjectId::from_canonical_bytes(record.bytes()).as_str() == fingerprint
-                    && record.decode::<FolderHead>()?.project_id == *project,
-            )
+            if crate::ObjectId::from_canonical_bytes(&bytes).as_str() != fingerprint {
+                CanonicalObject::stored(id, bytes)?;
+                return Ok(false);
+            }
+            Ok(CanonicalObject::decode_bytes::<FolderHead>(&bytes)?.project_id == *project)
         })
     }
 
@@ -795,7 +796,7 @@ fn continuity(
             // Decode canonical families to validate continuity, including rows
             // without work_id. The complete inventory decides byte reuse and
             // also detects imports that add no project-feed row at all.
-            let object = SqliteStore::get_canonical_object_on(
+            let bytes = SqliteStore::get_object_bytes_on(
                 &store.connection,
                 &entry.object_id,
                 &entry.object_kind,
@@ -805,25 +806,29 @@ fn continuity(
             match entry.object_kind.as_str() {
                 crate::task_sync::origin::recovery::RECOVERY_KIND => {
                     let recovery: crate::task_sync::origin::recovery::RecoveryRecord =
-                        object.decode().map_err(Err)?;
+                        CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                     recovery.validate().map_err(Err)?;
                 }
                 crate::task_sync::origin::PRODUCING_ORIGIN_KIND => {
-                    let _: crate::task_sync::origin::Enrollment = object.decode().map_err(Err)?;
+                    let _: crate::task_sync::origin::Enrollment =
+                        CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                 }
                 "work_event" => {
-                    let _: WorkEvent = object.decode().map_err(Err)?;
+                    let _: WorkEvent = CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                 }
                 "work_evidence" => {
-                    let _: WorkEvidence = object.decode().map_err(Err)?;
+                    let _: WorkEvidence = CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                 }
                 "work_restored_evidence" => {
-                    let _: RestoredWorkEvidence = object.decode().map_err(Err)?;
+                    let _: RestoredWorkEvidence =
+                        CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                 }
                 "work_observation" => {
-                    let _: WorkObservation = object.decode().map_err(Err)?;
+                    let _: WorkObservation = CanonicalObject::decode_bytes(&bytes).map_err(Err)?;
                 }
-                _ => {}
+                _ => {
+                    CanonicalObject::stored(&entry.object_id, bytes).map_err(Err)?;
+                }
             }
         }
         cursor = through;

@@ -21,9 +21,9 @@ pub(in crate::storage) fn canonical_imported_object_ids_on(
         Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
     })? {
         let (raw_id, bytes) = row?;
-        let id = ObjectId::from_stored(raw_id.clone())
+        let _id = ObjectId::from_stored(raw_id.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(raw_id))?;
-        let admission: Admission = crate::CanonicalObject::stored(&id, bytes)?.decode()?;
+        let admission: Admission = crate::CanonicalObject::decode_bytes(&bytes)?;
         imported.extend(admission.imported_objects);
     }
     Ok(imported)
@@ -143,7 +143,7 @@ fn verify_batch_and_optionally_cache_admission(
 ) -> std::result::Result<Option<std::rc::Rc<std::collections::HashSet<ObjectId>>>, StoreError> {
     #[cfg(test)]
     EVIDENCE_ADMISSION_DECODES.with(|count| count.set(count.get().saturating_add(1)));
-    let parsed_admission_id = ObjectId::from_stored(admission_id.to_owned())
+    let _parsed_admission_id = ObjectId::from_stored(admission_id.to_owned())
         .ok_or_else(|| StoreError::InvalidStoredKey(admission_id.to_owned()))?;
     let Some(bytes): Option<Vec<u8>> = connection
         .prepare_cached(
@@ -157,8 +157,7 @@ fn verify_batch_and_optionally_cache_admission(
                 .into(),
         ));
     };
-    let admission: Admission =
-        crate::CanonicalObject::stored(&parsed_admission_id, bytes)?.decode()?;
+    let admission: Admission = crate::CanonicalObject::decode_bytes(&bytes)?;
     if admission.imported_objects.len() > EVIDENCE_ADMISSION_CACHE_MEMBER_CAP {
         let mut remaining: std::collections::HashSet<&ObjectId> = object_ids.iter().collect();
         for member in &admission.imported_objects {

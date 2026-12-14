@@ -362,9 +362,9 @@ pub(super) fn decode_canonical_work_event(
     #[cfg(test)]
     WORK_EVENT_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
     let (stored_hash, bytes) = stored;
-    let hash = ObjectId::from_stored(stored_hash.clone())
+    let _hash = ObjectId::from_stored(stored_hash.clone())
         .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-    CanonicalObject::stored(&hash, bytes)?.decode()
+    CanonicalObject::decode_bytes(&bytes)
 }
 
 pub(in crate::storage::work) fn load_work_item_projection(
@@ -422,7 +422,7 @@ pub(super) fn native_work_event_optional(
     if kind != "work_event" {
         return Ok(None);
     }
-    Ok(Some(CanonicalObject::stored(hash, bytes)?.decode()?))
+    Ok(Some(CanonicalObject::decode_bytes(&bytes)?))
 }
 
 pub(in crate::storage) fn verified_work_identity(
@@ -443,4 +443,84 @@ pub(in crate::storage::work) fn load_work_items_query(
         .query_map([work_id.0.to_string()], |row| row.get::<_, Vec<u8>>(0))?
         .map(|row| serde_json::from_slice(&row?).map_err(StoreError::from))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::domain::{
+        ActorContext, AssuranceLevel, ChildRequirement, CreateWorkRequest, ProjectId, SessionId,
+        WorkItemKind, WorkOrigin,
+    };
+    use crate::memory::DevelopmentNoopRedactor;
+    use crate::storage::SqliteStore;
+
+    #[test]
+    fn native_work_event_optional_and_decode_work_event_parse_json_once() {
+        let mut store = SqliteStore::open_in_memory().expect("open store");
+        let item = store
+            .create_work(
+                &CreateWorkRequest {
+                    external_ref: None,
+                    notes: Vec::new(),
+                    project_id: ProjectId("single-parse-work".into()),
+                    parent_id: None,
+                    child_requirement: ChildRequirement::Required,
+                    title: "Single-parse work event".into(),
+                    outcome: "Verify single JSON parse".into(),
+                    acceptance: Vec::new(),
+                    acceptance_bindings: Vec::new(),
+                    kind: WorkItemKind::Task,
+                    priority: 1,
+                    labels: Vec::new(),
+                    assigned_to: None,
+                    deferred_until: None,
+                    evaluation_mode: None,
+                    origin: WorkOrigin::Local,
+                    source_snapshot_id: None,
+                    actor: ActorContext {
+                        actor_id: "tester".into(),
+                        actor_kind: "agent".into(),
+                        assurance: AssuranceLevel::Asserted,
+                        run_id: None,
+                        session_id: Some(SessionId("session-single-parse".into())),
+                        source_tool: None,
+                        source_skill: None,
+                        provenance_chain: Vec::new(),
+                        reason: "single-parse test".into(),
+                    },
+                    idempotency_key: "single-parse-create".into(),
+                    created_at: Utc::now(),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .expect("create work");
+        let (stored_id, bytes): (String, Vec<u8>) = store
+            .connection
+            .query_row(
+                "SELECT object_id, canonical_json FROM objects WHERE object_kind = 'work_event' LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("work event row");
+        let event_id = ObjectId::from_stored(stored_id.clone()).expect("valid event id");
+
+        crate::canonical::reset_canonical_decode_count();
+        crate::canonical::reset_canonical_parse_count();
+        let loaded = native_work_event_optional(&store.connection, &event_id)
+            .expect("native work event lookup")
+            .expect("present");
+        assert_eq!(loaded.work.work_id, item.work_id);
+        assert_eq!(crate::canonical::canonical_decode_count(), 1);
+        assert_eq!(crate::canonical::canonical_parse_count(), 1);
+
+        crate::canonical::reset_canonical_decode_count();
+        crate::canonical::reset_canonical_parse_count();
+        let decoded = decode_canonical_work_event((stored_id, bytes)).expect("decode work event");
+        assert_eq!(decoded.work.work_id, item.work_id);
+        assert_eq!(crate::canonical::canonical_decode_count(), 1);
+        assert_eq!(crate::canonical::canonical_parse_count(), 1);
+    }
 }

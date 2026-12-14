@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, BTreeSet, Binding, Connection, Direction, Event, ObjectId, PublicationObservation,
-    StoreError, Transition, oid, require, validate_receipt,
+    StoreError, Transition, VerifiedOrigins, oid, require, validate_receipt_with_origins,
 };
 use crate::task_sync::{
     delta::{DeltaCommitSelection, DeltaIntent, PlanningSuccessorRecipe},
@@ -160,14 +160,14 @@ pub(super) fn reduce(
     binding: &Binding,
     chain: &[(&ObjectId, &Event)],
 ) -> Result<ChainView, StoreError> {
-    reduce_inner(connection, binding, chain, true, None)
+    reduce_inner(connection, binding, chain, true, None, None)
 }
 
 pub(super) fn operation(
     binding: &Binding,
     chain: &[(&ObjectId, &Event)],
 ) -> Result<ChainView, StoreError> {
-    reduce_inner(None, binding, chain, false, None)
+    reduce_inner(None, binding, chain, false, None, None)
 }
 
 /// A new operation starts from an independently checked settled head. The same
@@ -182,15 +182,16 @@ pub(super) fn next(
         head.stage == Stage::Settled && head.pending.is_none(),
         "new exchange bypasses unresolved operation",
     )?;
-    reduce_inner(Some(connection), binding, chain, false, Some(head))
+    reduce_inner(Some(connection), binding, chain, false, Some(head), None)
 }
 
 pub(super) fn continued(
     connection: &Connection,
     binding: &Binding,
     chain: &[(&ObjectId, &Event)],
+    known_origins: Option<&VerifiedOrigins>,
 ) -> Result<ChainView, StoreError> {
-    reduce_inner(Some(connection), binding, chain, false, None)
+    reduce_inner(Some(connection), binding, chain, false, None, known_origins)
 }
 
 fn reduce_inner(
@@ -199,6 +200,7 @@ fn reduce_inner(
     chain: &[(&ObjectId, &Event)],
     activation: bool,
     seed: Option<&Head>,
+    known_origins: Option<&VerifiedOrigins>,
 ) -> Result<ChainView, StoreError> {
     let mut rows = BTreeMap::new();
     let mut last_incoming = seed.and_then(|head| head.last_incoming.clone());
@@ -441,7 +443,12 @@ fn reduce_inner(
                                 "import receipt differs from intent",
                             )?;
                             if let Some(connection) = connection {
-                                validate_receipt(connection, binding, receipt)?;
+                                validate_receipt_with_origins(
+                                    connection,
+                                    binding,
+                                    receipt,
+                                    known_origins,
+                                )?;
                             }
                             Stage::Settled
                         }

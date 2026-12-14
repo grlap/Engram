@@ -1165,8 +1165,8 @@ pub(super) fn record_complete_baseline_for_test(
     Ok(())
 }
 
-pub(in crate::storage::work) fn planning_project(object: &CanonicalObject) -> Option<ProjectId> {
-    let planning = object.decode::<TaskSyncImportPlanning>().ok()?;
+pub(in crate::storage::work) fn planning_project_bytes(bytes: &[u8]) -> Option<ProjectId> {
+    let planning = CanonicalObject::decode_bytes::<TaskSyncImportPlanning>(bytes).ok()?;
     planning
         .validate(&planning.project_id)
         .is_ok()

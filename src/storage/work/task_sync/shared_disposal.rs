@@ -968,19 +968,18 @@ fn derive_projection_rows(
             ));
             continue;
         }
-        let Ok(object) = CanonicalObject::stored(&object_id, bytes) else {
+        let Ok(admission) =
+            CanonicalObject::decode_bytes::<TaskSyncSharedDisposalAdmission>(&bytes)
+        else {
             batch_tracker.invalidate_position(&project_id, position);
             batch_tracker.record_task_verdict(&project_id, work_id, position, false);
+            let reason = if CanonicalObject::stored(&object_id, bytes).is_err() {
+                "corrupt_object"
+            } else {
+                "invalid"
+            };
             findings.push(format!(
-                "work_task_sync_shared_disposals:{project_id}:{work_id_str}:{position}:corrupt_object"
-            ));
-            continue;
-        };
-        let Ok(admission) = object.decode::<TaskSyncSharedDisposalAdmission>() else {
-            batch_tracker.invalidate_position(&project_id, position);
-            batch_tracker.record_task_verdict(&project_id, work_id, position, false);
-            findings.push(format!(
-                "work_task_sync_shared_disposals:{project_id}:{work_id_str}:{position}:invalid"
+                "work_task_sync_shared_disposals:{project_id}:{work_id_str}:{position}:{reason}"
             ));
             continue;
         };

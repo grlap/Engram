@@ -241,12 +241,7 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
         let bytes = entry.get::<_, Option<Vec<u8>>>(5)?;
         let classified = ObjectId::from_stored(object_id.clone())
             .ok_or_else(|| invalid("project feed names an invalid object id"))
-            .and_then(|id| {
-                bytes
-                    .map(|bytes| CanonicalObject::stored(&id, bytes))
-                    .transpose()
-            })
-            .and_then(|object| affected(&kind, object.as_ref(), work_id.as_deref()));
+            .and_then(|id| affected_bytes(&kind, Some(&id), bytes.as_deref(), work_id.as_deref()));
         match classified {
             Ok(affected) => {
                 let is_planning = i64::from(kind == IMPORT_PLANNING_KIND);
@@ -278,46 +273,75 @@ struct Subject {
     work_id: WorkId,
 }
 
-fn subject(object: &CanonicalObject) -> Result<WorkId, StoreError> {
-    Ok(serde_json::from_slice::<Subject>(object.bytes())?.work_id)
-}
-
-/// The tasks one ordinary project-feed object may change. Execution,
-/// verification, obligation, evaluation, source and memory records are no
-/// part of a shared task document, and a checkpoint reaches one only through
-/// the completion event that selects it. A kind with no classification here
-/// is refused, so a new feed family cannot be silently left out of change
-/// discovery.
 fn affected(
     object_kind: &str,
     object: Option<&CanonicalObject>,
     work_id: Option<&str>,
 ) -> Result<BTreeSet<String>, StoreError> {
+    affected_bytes(
+        object_kind,
+        None,
+        object.map(CanonicalObject::bytes),
+        work_id,
+    )
+}
+
+fn affected_bytes(
+    object_kind: &str,
+    unchecked_id: Option<&ObjectId>,
+    bytes: Option<&[u8]>,
+    work_id: Option<&str>,
+) -> Result<BTreeSet<String>, StoreError> {
     let one = |id: WorkId| Ok(BTreeSet::from([id.0.to_string()]));
     let content = || {
-        object.ok_or_else(|| {
+        bytes.ok_or_else(|| {
             invalid(format!(
                 "a {object_kind} feed entry was classified without its record"
             ))
         })
     };
+    let validate_unchecked = || -> Result<(), StoreError> {
+        if let (Some(id), Some(raw)) = (unchecked_id, bytes) {
+            CanonicalObject::stored(id, raw.to_vec())?;
+        }
+        Ok(())
+    };
     match object_kind {
-        "work_event" => work_id
-            .map(|id| BTreeSet::from([id.to_owned()]))
-            .ok_or_else(|| invalid("a work-event feed entry has no work id")),
-        super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND => work_id
-            .map(|id| BTreeSet::from([id.to_owned()]))
-            .ok_or_else(|| invalid("a shared-disposal admission feed entry has no work id")),
+        "work_event" => {
+            validate_unchecked()?;
+            work_id
+                .map(|id| BTreeSet::from([id.to_owned()]))
+                .ok_or_else(|| invalid("a work-event feed entry has no work id"))
+        }
+        super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND => {
+            validate_unchecked()?;
+            work_id
+                .map(|id| BTreeSet::from([id.to_owned()]))
+                .ok_or_else(|| invalid("a shared-disposal admission feed entry has no work id"))
+        }
         "work_evidence" | "work_restored_evidence" | "work_observation" => {
-            one(subject(content()?)?)
+            let raw = content()?;
+            let decoded: Subject = if let Some(id) = unchecked_id {
+                CanonicalObject::decode_bytes_syntax_first(id, raw)?
+            } else {
+                CanonicalObject::decode_bytes(raw)?
+            };
+            one(decoded.work_id)
         }
         // A baseline lists exactly the tasks that joined, changed or left.
-        IMPORT_PLANNING_KIND => Ok(content()?
-            .decode::<TaskSyncImportPlanning>()?
-            .changes
-            .into_keys()
-            .map(|id| id.0.to_string())
-            .collect()),
+        IMPORT_PLANNING_KIND => {
+            let raw = content()?;
+            let planning: TaskSyncImportPlanning = if let Some(id) = unchecked_id {
+                CanonicalObject::decode_bytes_syntax_first(id, raw)?
+            } else {
+                CanonicalObject::decode_bytes(raw)?
+            };
+            Ok(planning
+                .changes
+                .into_keys()
+                .map(|id| id.0.to_string())
+                .collect())
+        }
         "work_checkpoint"
         | "acceptance_evaluation"
         | "work_source_proposal"
@@ -339,10 +363,16 @@ fn affected(
         | crate::task_sync::origin::PRODUCING_ORIGIN_KIND
         | crate::task_sync::origin::recovery::RECOVERY_KIND
         | "task_sync_reconciliation_hold"
-        | "task_sync_shared_import_version" => Ok(BTreeSet::new()),
-        other => Err(invalid(format!(
-            "project feed object kind {other} has no task-sync change classification"
-        ))),
+        | "task_sync_shared_import_version" => {
+            validate_unchecked()?;
+            Ok(BTreeSet::new())
+        }
+        other => {
+            validate_unchecked()?;
+            Err(invalid(format!(
+                "project feed object kind {other} has no task-sync change classification"
+            )))
+        }
     }
 }
 

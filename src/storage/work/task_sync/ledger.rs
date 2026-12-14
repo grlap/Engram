@@ -375,13 +375,12 @@ impl Ledger {
                 count <= limits.records && total <= limits.bytes && bytes.len() <= MAX_RECORD_BYTES,
                 "exchange discovery exceeds supported bound; preserve all records",
             )?;
-            let object = CanonicalObject::stored(&id, bytes.to_vec())?;
             if kind == BINDING_KIND {
-                let binding: Binding = object.decode()?;
+                let binding: Binding = CanonicalObject::decode_bytes_syntax_first(&id, bytes)?;
                 binding.validate()?;
                 ledger.bindings.insert(id, binding);
             } else {
-                let event: Event = object.decode()?;
+                let event: Event = CanonicalObject::decode_bytes_syntax_first(&id, bytes)?;
                 require(
                     event.schema_version == 1,
                     "unsupported exchange event schema",
@@ -1045,12 +1044,23 @@ pub(super) fn matches_origin_recovery_on(
     Ok(&origin_request(action, &binding, id, intent, progress.as_ref())? == request)
 }
 
+pub(super) type VerifiedOrigins = BTreeMap<crate::domain::WorkId, (ObjectId, super::ImportOrigin)>;
+
 /// Structural checks only: ids, paths, dispositions and provenance links.
 /// Content fingerprints are compared on the write path, never here.
 pub(super) fn validate_receipt(
     connection: &Connection,
     binding: &Binding,
     receipt: &ImportReceipt,
+) -> Result<(), StoreError> {
+    validate_receipt_with_origins(connection, binding, receipt, None)
+}
+
+pub(super) fn validate_receipt_with_origins(
+    connection: &Connection,
+    binding: &Binding,
+    receipt: &ImportReceipt,
+    known_origins: Option<&VerifiedOrigins>,
 ) -> Result<(), StoreError> {
     oid(&receipt.source_commit)?;
     oid(&receipt.source_tree)?;
@@ -1075,12 +1085,21 @@ pub(super) fn validate_receipt(
             task.local_record_ids.len() == 2,
             "receipt requires original origin and restored record",
         )?;
-        let origin: super::ImportOrigin = crate::storage::SqliteStore::get_typed_object_on(
-            connection,
-            &task.local_record_ids[0],
-            super::ORIGIN_KIND,
-        )?
-        .ok_or_else(|| super::invalid("receipt import origin is missing"))?;
+        let loaded;
+        let origin = if let Some((known_id, known_origin)) =
+            known_origins.and_then(|map| map.get(&task.task))
+            && *known_id == task.local_record_ids[0]
+        {
+            known_origin
+        } else {
+            loaded = crate::storage::SqliteStore::get_typed_object_on(
+                connection,
+                &task.local_record_ids[0],
+                super::ORIGIN_KIND,
+            )?
+            .ok_or_else(|| super::invalid("receipt import origin is missing"))?;
+            &loaded
+        };
         require(
             origin.project_id == binding.project
                 && origin.task.id == task.task
@@ -1103,23 +1122,32 @@ pub(super) fn verify_receipt_content(
     connection: &Connection,
     binding: &Binding,
     receipt: &ImportReceipt,
+    known_origins: Option<&VerifiedOrigins>,
 ) -> Result<(), StoreError> {
     // The structural checks run first, so every task names exactly its two
     // record ids before they are read here.
-    validate_receipt(connection, binding, receipt)?;
+    validate_receipt_with_origins(connection, binding, receipt, known_origins)?;
     let mut tasks = Vec::new();
     for task in &receipt.tasks {
-        let origin: super::ImportOrigin = crate::storage::SqliteStore::get_typed_object_on(
-            connection,
-            &task.local_record_ids[0],
-            super::ORIGIN_KIND,
-        )?
-        .ok_or_else(|| super::invalid("receipt import origin is missing"))?;
+        let task_doc = if let Some((known_id, known_origin)) =
+            known_origins.and_then(|map| map.get(&task.task))
+            && *known_id == task.local_record_ids[0]
+        {
+            known_origin.task.clone()
+        } else {
+            let origin: super::ImportOrigin = crate::storage::SqliteStore::get_typed_object_on(
+                connection,
+                &task.local_record_ids[0],
+                super::ORIGIN_KIND,
+            )?
+            .ok_or_else(|| super::invalid("receipt import origin is missing"))?;
+            origin.task
+        };
         require(
-            CanonicalObject::freeze(&origin.task)?.key() == &task.after_basis,
+            CanonicalObject::freeze(&task_doc)?.key() == &task.after_basis,
             "receipt task basis differs from original import",
         )?;
-        tasks.push(origin.task);
+        tasks.push(task_doc);
     }
     let tree = crate::task_sync::TaskTree {
         project: crate::task_sync::ProjectDocument {

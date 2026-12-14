@@ -395,7 +395,7 @@ fn expected(
     let mut view = View::default();
     let mut process_origin = |raw_id: String, bytes: Vec<u8>| -> Result<(), StoreError> {
         let id = parse_id(raw_id)?;
-        let original: ImportOrigin = CanonicalObject::stored(&id, bytes)?.decode()?;
+        let original: ImportOrigin = CanonicalObject::decode_bytes_syntax_first(&id, &bytes)?;
         let root = origin::validate_record(connection, &original)?;
         let node = node(
             "origin",
@@ -443,8 +443,9 @@ fn expected(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let id = parse_id(row.get(0)?)?;
+        let bytes: Vec<u8> = row.get(1)?;
         let planning: TaskSyncImportPlanning =
-            CanonicalObject::stored(&id, row.get(1)?)?.decode()?;
+            CanonicalObject::decode_bytes_syntax_first(&id, &bytes)?;
         planning.validate(&planning.project_id)?;
         for (work, document) in &planning.changes {
             let key = (

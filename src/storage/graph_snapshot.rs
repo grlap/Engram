@@ -140,10 +140,9 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
             .map(|(stored_hash, bytes)| {
-                let hash = ObjectId::from_stored(stored_hash.clone())
+                let _hash = ObjectId::from_stored(stored_hash.clone())
                     .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-                let event: WorkGraphSnapshotSavedEvent =
-                    CanonicalObject::stored(&hash, bytes)?.decode()?;
+                let event: WorkGraphSnapshotSavedEvent = CanonicalObject::decode_bytes(&bytes)?;
                 validate_saved_event(&event, Some(project_id))?;
                 Ok(event)
             })
@@ -191,10 +190,9 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|(stored_hash, bytes)| {
-                let hash = ObjectId::from_stored(stored_hash.clone())
+                let _hash = ObjectId::from_stored(stored_hash.clone())
                     .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-                let event: WorkGraphSnapshotSavedEvent =
-                    CanonicalObject::stored(&hash, bytes)?.decode()?;
+                let event: WorkGraphSnapshotSavedEvent = CanonicalObject::decode_bytes(&bytes)?;
                 validate_saved_event(&event, Some(project_id))?;
                 Ok(event)
             })
@@ -249,10 +247,9 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|(stored_hash, bytes)| {
-                let hash = ObjectId::from_stored(stored_hash.clone())
+                let _hash = ObjectId::from_stored(stored_hash.clone())
                     .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-                let event: WorkGraphSnapshotLoadedEvent =
-                    CanonicalObject::stored(&hash, bytes)?.decode()?;
+                let event: WorkGraphSnapshotLoadedEvent = CanonicalObject::decode_bytes(&bytes)?;
                 validate_loaded_event(&event, Some(project_id))?;
                 Ok(event)
             })
@@ -292,8 +289,7 @@ pub(super) fn verify_work_graph_snapshot_saved_events_with_inventory_on(
         checked += 1;
         let valid = ObjectId::from_stored(stored_hash.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_hash.clone()))
-            .and_then(|hash| CanonicalObject::stored(&hash, bytes))
-            .and_then(|object| object.decode::<WorkGraphSnapshotSavedEvent>())
+            .and_then(|_| CanonicalObject::decode_bytes::<WorkGraphSnapshotSavedEvent>(&bytes))
             .and_then(|event| {
                 validate_saved_event(&event, None)?;
                 if !attempt_ids.insert(event.attempt_id) {
@@ -334,8 +330,7 @@ pub(super) fn verify_work_graph_snapshot_saved_events_with_inventory_on(
         checked += 1;
         let valid = ObjectId::from_stored(stored_hash.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_hash.clone()))
-            .and_then(|hash| CanonicalObject::stored(&hash, bytes))
-            .and_then(|object| object.decode::<WorkGraphSnapshotLoadedEvent>())
+            .and_then(|_| CanonicalObject::decode_bytes::<WorkGraphSnapshotLoadedEvent>(&bytes))
             .and_then(|event| {
                 validate_loaded_event(&event, None)?;
                 if !load_attempt_ids.insert(event.attempt_id) {
@@ -435,9 +430,9 @@ pub(in crate::storage) fn work_graph_snapshot_load_origin_on(
             project_id.0
         ))
     })?;
-    let hash = ObjectId::from_stored(stored_hash.clone())
+    let _hash = ObjectId::from_stored(stored_hash.clone())
         .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-    let event: WorkGraphSnapshotLoadedEvent = CanonicalObject::stored(&hash, bytes)?.decode()?;
+    let event: WorkGraphSnapshotLoadedEvent = CanonicalObject::decode_bytes(&bytes)?;
     validate_loaded_event(&event, Some(project_id))?;
     Ok(event)
 }
@@ -1174,11 +1169,10 @@ fn decode_restored_record_only(
     })?;
     let hash = ObjectId::from_stored(stored_hash.clone())
         .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-    let object = SqliteStore::get_canonical_object_on(connection, &hash, "work_restored_record")?
-        .ok_or_else(|| {
-        StoreError::InvalidWorkProjection("restored record is missing".into())
-    })?;
-    let record: RestoredRecord = object.decode()?;
+    let record: RestoredRecord =
+        SqliteStore::get_typed_object_on(connection, &hash, "work_restored_record")?.ok_or_else(
+            || StoreError::InvalidWorkProjection("restored record is missing".into()),
+        )?;
     if record.work_id != work_id || record.generation_index != expected {
         return Err(StoreError::InvalidWorkProjection(format!(
             "restored history for {work_id:?} differs from its projection binding"
@@ -1260,6 +1254,45 @@ fn latest_restored_completion_on(
     Ok(None)
 }
 
+pub(in crate::storage) fn restored_records_typed_on(
+    connection: &Connection,
+    work_id: WorkId,
+) -> Result<Vec<(ObjectId, RestoredRecord)>, StoreError> {
+    let rows = connection
+        .prepare(
+            "SELECT generation_index, record_id FROM work_restored_records
+             WHERE work_id = ?1 ORDER BY generation_index",
+        )?
+        .query_map([work_id.0.to_string()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (expected, (generation_index, stored_hash)) in rows.into_iter().enumerate() {
+        #[cfg(test)]
+        super::work::RESTORED_RECORD_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+        if i64::try_from(expected).ok() != Some(generation_index) {
+            return Err(StoreError::InvalidWorkProjection(format!(
+                "restored history for {work_id:?} is not dense"
+            )));
+        }
+        let hash = ObjectId::from_stored(stored_hash.clone())
+            .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
+        let record: RestoredRecord =
+            SqliteStore::get_typed_object_on(connection, &hash, "work_restored_record")?
+                .ok_or_else(|| {
+                    StoreError::InvalidWorkProjection("restored record is missing".into())
+                })?;
+        if record.work_id != work_id || record.generation_index != expected {
+            return Err(StoreError::InvalidWorkProjection(format!(
+                "restored history for {work_id:?} differs from its projection binding"
+            )));
+        }
+        records.push((hash, record));
+    }
+    Ok(records)
+}
+
 pub(in crate::storage) fn restored_records_on(
     connection: &Connection,
     work_id: WorkId,
@@ -1284,13 +1317,12 @@ pub(in crate::storage) fn restored_records_on(
         }
         let hash = ObjectId::from_stored(stored_hash.clone())
             .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-        let object =
-            SqliteStore::get_canonical_object_on(connection, &hash, "work_restored_record")?
-                .ok_or_else(|| {
-                    StoreError::InvalidWorkProjection("restored record is missing".into())
-                })?;
-        let record: RestoredRecord = object.decode()?;
-        let canonical_json = object.decode()?;
+        let bytes = SqliteStore::get_object_bytes_on(connection, &hash, "work_restored_record")?
+            .ok_or_else(|| {
+                StoreError::InvalidWorkProjection("restored record is missing".into())
+            })?;
+        let (canonical_json, record): (Value, RestoredRecord) =
+            CanonicalObject::decode_unique_value_and_typed(&bytes)?;
         if record.work_id != work_id || record.generation_index != expected {
             return Err(StoreError::InvalidWorkProjection(format!(
                 "restored history for {work_id:?} differs from its projection binding"
@@ -1333,7 +1365,7 @@ fn load_verified_value_on(
             requested: required_kind.into(),
         });
     }
-    CanonicalObject::stored(hash, stored.1)?.decode()
+    CanonicalObject::decode_unique_value(&stored.1)
 }
 
 fn notes_for_item_on(
@@ -1405,7 +1437,7 @@ fn notes_for_item_on(
                 requested: "work_restored_evidence".into(),
             });
         }
-        let evidence: RestoredWorkEvidence = CanonicalObject::stored(&hash, bytes)?.decode()?;
+        let evidence: RestoredWorkEvidence = CanonicalObject::decode_bytes(&bytes)?;
         let projection_matches = evidence.work_id == work_id
             && evidence.restored_record.as_str() == record_id
             && evidence.gate.as_ref().map(|gate| gate.name.as_str()) == gate_name.as_deref()
@@ -1486,10 +1518,9 @@ fn snapshot_note_from_row(
     let (stored_kind, stored_hash, object_kind, bytes) = row;
     let hash = ObjectId::from_stored(stored_hash.clone())
         .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-    let object = CanonicalObject::stored(&hash, bytes)?;
     let (note, expected_kind) = match object_kind.as_str() {
         "work_evidence" => {
-            let evidence: WorkEvidence = object.decode()?;
+            let evidence: WorkEvidence = CanonicalObject::decode_bytes(&bytes)?;
             if evidence.work_id != work_id {
                 return Err(StoreError::InvalidWorkProjection(
                     "snapshot note crosses its work binding".into(),
@@ -1514,7 +1545,7 @@ fn snapshot_note_from_row(
             )
         }
         "verification_evidence" => {
-            let evidence: VerificationEvidence = object.decode()?;
+            let evidence: VerificationEvidence = CanonicalObject::decode_bytes(&bytes)?;
             if evidence.binding.work_id != work_id {
                 return Err(StoreError::InvalidWorkProjection(
                     "snapshot verification crosses its work binding".into(),
@@ -1534,7 +1565,7 @@ fn snapshot_note_from_row(
         }
         "imported_evidence_consumption" => {
             let evidence: crate::task_sync::evidence::consumption::ImportedEvidenceConsumption =
-                object.decode()?;
+                CanonicalObject::decode_bytes(&bytes)?;
             if evidence.request.binding.work_id != work_id {
                 return Err(StoreError::InvalidWorkProjection(
                     "snapshot imported use crosses its work binding".into(),
@@ -1556,7 +1587,7 @@ fn snapshot_note_from_row(
             )
         }
         "environment_evidence" => {
-            let evidence: EnvironmentEvidence = object.decode()?;
+            let evidence: EnvironmentEvidence = CanonicalObject::decode_bytes(&bytes)?;
             if evidence.binding.work_id != work_id {
                 return Err(StoreError::InvalidWorkProjection(
                     "snapshot environment evidence crosses its work binding".into(),
@@ -1575,6 +1606,7 @@ fn snapshot_note_from_row(
             )
         }
         _ => {
+            CanonicalObject::stored(&hash, bytes)?;
             return Err(StoreError::InvalidWorkProjection(format!(
                 "run evidence {hash} has unsupported kind {object_kind:?}"
             )));
@@ -1616,6 +1648,24 @@ pub(in crate::storage) fn original_completion_from_events_indexed(
 ) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
     original_completion_from_events_with(connection, item, events, || {
         latest_restored_completion_on(connection, item.work_id)
+    })
+}
+
+pub(in crate::storage) fn original_completion_from_events_typed(
+    connection: &Connection,
+    item: &crate::WorkItem,
+    events: &[crate::WorkEvent],
+    restored_records: &[(ObjectId, RestoredRecord)],
+) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
+    original_completion_from_events_with(connection, item, events, || {
+        Ok(restored_records
+            .iter()
+            .rev()
+            .find_map(|(_, record)| record.history.completion.clone())
+            .map(|mut comp| {
+                comp.shared_text_revision = false;
+                comp
+            }))
     })
 }
 
