@@ -309,6 +309,7 @@ const because = (reason, error) => Object.assign(error, { reason });
 
 const positiveIntText = /^\+?[0-9]+$/u;
 const signedIntText = /^[+-]?[0-9]+$/u;
+const negativeCanonicalIntText = /^-[1-9][0-9]*$/u;
 const maxInt32 = 0x7fffffff;
 const windowsDefaultBuildJobs = 2;
 const windowsDefaultTestThreads = 8;
@@ -330,46 +331,243 @@ function setEnvCaseInsensitive(env, canonicalName, value) {
   if (value !== undefined) env[canonicalName] = value;
 }
 
-function parsePositiveIntEnv(name, raw) {
-  if (!positiveIntText.test(raw)) {
-    throw because("preflight-failed", new Error(`${name} must be a positive integer; got '${raw}'`));
-  }
+function parsePositiveIntValue(raw) {
+  if (typeof raw !== "string" || !positiveIntText.test(raw)) return null;
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maxInt32) {
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maxInt32) return null;
+  return parsed;
+}
+
+function parsePositiveIntEnv(name, raw) {
+  const parsed = parsePositiveIntValue(raw);
+  if (parsed === null) {
     throw because("preflight-failed", new Error(`${name} must be a positive integer; got '${raw}'`));
   }
   return parsed;
 }
 
-function parseCargoBuildJobsEnv(raw) {
+function parseCargoBuildJobsValue(raw) {
   if (raw === "default") return "default";
-  if (!signedIntText.test(raw)) {
-    throw because("preflight-failed", new Error(`CARGO_BUILD_JOBS must be a non-zero integer or 'default'; got '${raw}'`));
-  }
+  if (typeof raw !== "string" || !signedIntText.test(raw)) return null;
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed === 0 || parsed < -maxInt32 || parsed > maxInt32) {
+  if (!Number.isSafeInteger(parsed) || parsed === 0 || parsed < -maxInt32 || parsed > maxInt32) return null;
+  return parsed;
+}
+
+function parseCargoBuildJobsEnv(raw) {
+  const parsed = parseCargoBuildJobsValue(raw);
+  if (parsed === null) {
     throw because("preflight-failed", new Error(`CARGO_BUILD_JOBS must be a non-zero integer or 'default'; got '${raw}'`));
   }
   return parsed;
+}
+
+function resolveEffectiveBuildJobs(setting, available) {
+  if (setting === "default") return available;
+  if (setting < 0) return Math.max(1, available + setting);
+  return setting;
+}
+
+function validBuildJobsDirective(directive) {
+  if (directive === "default") return true;
+  if (typeof directive !== "string" || !negativeCanonicalIntText.test(directive)) return false;
+  const parsed = Number(directive);
+  return Number.isSafeInteger(parsed) && parsed < 0 && parsed >= -maxInt32;
+}
+
+const cargoBuildSubcommands = new Set(["test", "check", "clippy", "build", "bench", "doc", "run", "rustc", "rustdoc"]);
+const cargoBuiltInAliases = new Map([["b", "build"], ["c", "check"], ["d", "doc"], ["r", "run"], ["t", "test"]]);
+const cargoCliValueFlags = new Set([
+  "-p", "--package", "-F", "--features", "--target", "--target-dir",
+  "--manifest-path", "--color", "--message-format", "--profile",
+  "--config", "-Z", "-C", "--artifact-dir", "--lockfile-path", "--exclude",
+]);
+const libtestCliValueFlags = new Set(["--format", "--color", "--logfile", "--skip", "-Z"]);
+const psWrapperValueFlags = new Set([
+  "-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd",
+  "-configurationname", "-settingsfile", "-inputformat", "-outputformat", "-custompipename",
+]);
+
+function isWindowsRustWrapperScript(pathText) {
+  if (typeof pathText !== "string") return false;
+  return pathText.split(/[\\/]/u).at(-1).toLowerCase() === "test-rust.ps1";
+}
+
+function extractCargoParallelismArgs(stages) {
+  if (!Array.isArray(stages) || stages.length !== 1) return null;
+  const stage = stages[0];
+  if (!stage || typeof stage.command !== "string" || !Array.isArray(stage.args)
+      || !stage.args.every((arg) => typeof arg === "string")) {
+    return null;
+  }
+  const name = runnerName(stage.command);
+  if (name === "cargo") {
+    const args = stage.args;
+    let index = args[0]?.startsWith("+") ? 1 : 0;
+    let subcommand = null;
+    for (; index < args.length; index += 1) {
+      const arg = args[index];
+      if (arg === "--") return null;
+      if (!arg.startsWith("-")) {
+        subcommand = arg;
+        index += 1;
+        break;
+      }
+      if (arg.startsWith("--")) {
+        if (cargoGlobalExitLong.has(optionName(arg))) return null;
+        if (cargoGlobalLongValued.has(arg)) index += 1;
+        continue;
+      }
+      const cluster = inspectShortCluster(arg, cargoGlobalShortValued, cargoExitShort);
+      if (cluster.kind === "exit") return null;
+      if (cluster.kind === "attached" && cluster.flag === "Z" && cluster.value === "help") return null;
+      if (cluster.kind === "consumes-next") {
+        if (cluster.flag === "Z" && args[index + 1] === "help") return null;
+        index += 1;
+      }
+    }
+    const canonicalSubcommand = cargoBuiltInAliases.get(subcommand) ?? subcommand;
+    if (!cargoBuildSubcommands.has(canonicalSubcommand)) return null;
+    return { args: args.slice(index), supportsLibtest: canonicalSubcommand === "test" };
+  }
+  if (name === "pwsh" || name === "powershell") {
+    const args = stage.args;
+    let wrapperArgs = null;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      const lower = arg.toLowerCase();
+      if (lower === "-file" || lower === "-f") {
+        if (i + 1 >= args.length || !isWindowsRustWrapperScript(args[i + 1])) return null;
+        wrapperArgs = args.slice(i + 2);
+        break;
+      }
+      if (lower.startsWith("-file:") || lower.startsWith("-f:")) {
+        const script = arg.slice(arg.indexOf(":") + 1);
+        if (!isWindowsRustWrapperScript(script)) return null;
+        wrapperArgs = args.slice(i + 1);
+        break;
+      }
+      if (lower === "-command" || lower === "-c" || lower === "-encodedcommand" || lower === "-ec") return null;
+      if (psWrapperValueFlags.has(lower)) {
+        i += 1;
+        continue;
+      }
+      if (!arg.startsWith("-")) {
+        if (!isWindowsRustWrapperScript(arg)) return null;
+        wrapperArgs = args.slice(i + 1);
+        break;
+      }
+    }
+    if (!wrapperArgs || wrapperArgs[0] === "--phase") return null;
+    return { args: wrapperArgs, supportsLibtest: true };
+  }
+  return null;
+}
+
+function scanCargoCliParallelismOverrides(extracted, available) {
+  if (!extracted) return {};
+  const { args, supportsLibtest } = extracted;
+  let inLibtest = false;
+  let cliBuildJobsCount = 0;
+  let cliBuildJobs = "";
+  let cliTestThreadsCount = 0;
+  let cliTestThreads = "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!inLibtest) {
+      if (arg === "--") {
+        if (!supportsLibtest) break;
+        inLibtest = true;
+        continue;
+      }
+      if (arg === "--jobs" || /^-[vqr]*j$/u.test(arg)) {
+        cliBuildJobsCount += 1;
+        cliBuildJobs = i + 1 < args.length ? args[++i] : "";
+        continue;
+      }
+      if (arg.startsWith("--jobs=")) {
+        cliBuildJobsCount += 1;
+        cliBuildJobs = arg.slice("--jobs=".length);
+        continue;
+      }
+      const shortJobs = /^-[vqr]*j=?([\s\S]+)$/u.exec(arg);
+      if (shortJobs) {
+        cliBuildJobsCount += 1;
+        cliBuildJobs = shortJobs[1];
+        continue;
+      }
+      if (cargoCliValueFlags.has(arg)) {
+        if (i + 1 < args.length) i += 1;
+        continue;
+      }
+    } else {
+      if (arg === "--") break;
+      if (arg === "--test-threads") {
+        cliTestThreadsCount += 1;
+        cliTestThreads = i + 1 < args.length ? args[++i] : "";
+        continue;
+      }
+      if (arg.startsWith("--test-threads=")) {
+        cliTestThreadsCount += 1;
+        cliTestThreads = arg.slice("--test-threads=".length);
+        continue;
+      }
+      if (libtestCliValueFlags.has(arg)) {
+        if (i + 1 < args.length) i += 1;
+        continue;
+      }
+    }
+  }
+  const overrides = {};
+  if (cliBuildJobsCount > 1) {
+    overrides.buildJobs = "invalid";
+    overrides.buildJobsDirective = undefined;
+    overrides.buildJobsSource = "--jobs";
+  } else if (cliBuildJobsCount === 1) {
+    const parsed = parseCargoBuildJobsValue(cliBuildJobs);
+    if (parsed !== null) {
+      overrides.buildJobs = resolveEffectiveBuildJobs(parsed, available);
+      overrides.buildJobsDirective = (parsed === "default" || parsed < 0) ? String(parsed) : undefined;
+    } else {
+      overrides.buildJobs = "invalid";
+      overrides.buildJobsDirective = undefined;
+    }
+    overrides.buildJobsSource = "--jobs";
+  }
+  if (cliTestThreadsCount > 1) {
+    overrides.testThreads = "invalid";
+    overrides.testThreadsSource = "--test-threads";
+  } else if (cliTestThreadsCount === 1) {
+    const parsed = parsePositiveIntValue(cliTestThreads);
+    overrides.testThreads = parsed !== null ? parsed : "invalid";
+    overrides.testThreadsSource = "--test-threads";
+  }
+  return overrides;
 }
 
 // Cap Cargo compilation and test-runner concurrency conservatively on Windows
 // so default FULL runs do not exhaust commit memory on high-core hosts.
 // Non-Windows platforms are returned untouched unless explicitly opted in.
-export function resolveWindowsParallelism(env, { platform = process.platform, cpus = availableParallelism() } = {}) {
+export function resolveWindowsParallelism(env, { platform = process.platform, cpus = availableParallelism(), stages = null } = {}) {
   if (platform !== "win32") return { env, windowsParallelism: null };
   const available = Number.isSafeInteger(cpus) && cpus > 0 ? cpus : 1;
   const nextEnv = { ...env };
   const rawBuildJobs = lookupEnvCaseInsensitive(env, "CARGO_BUILD_JOBS");
-  let buildJobs, buildJobsSource;
+  let buildJobs, buildJobsDirective, buildJobsSource, forwardedBuildJobs;
   if (rawBuildJobs !== undefined && rawBuildJobs !== "") {
-    buildJobs = parseCargoBuildJobsEnv(rawBuildJobs);
+    const parsedBuildJobs = parseCargoBuildJobsEnv(rawBuildJobs);
+    forwardedBuildJobs = String(parsedBuildJobs);
+    buildJobs = resolveEffectiveBuildJobs(parsedBuildJobs, available);
+    if (parsedBuildJobs === "default" || parsedBuildJobs < 0) {
+      buildJobsDirective = forwardedBuildJobs;
+    }
     buildJobsSource = "CARGO_BUILD_JOBS";
   } else {
     buildJobs = Math.max(1, Math.min(windowsDefaultBuildJobs, available));
+    forwardedBuildJobs = String(buildJobs);
     buildJobsSource = "default";
   }
-  setEnvCaseInsensitive(nextEnv, "CARGO_BUILD_JOBS", String(buildJobs));
+  setEnvCaseInsensitive(nextEnv, "CARGO_BUILD_JOBS", forwardedBuildJobs);
 
   const rawEngramThreads = lookupEnvCaseInsensitive(env, "ENGRAM_TEST_THREADS");
   const rawRustThreads = lookupEnvCaseInsensitive(env, "RUST_TEST_THREADS");
@@ -390,9 +588,29 @@ export function resolveWindowsParallelism(env, { platform = process.platform, cp
     setEnvCaseInsensitive(nextEnv, "ENGRAM_TEST_THREADS", String(testThreads));
     setEnvCaseInsensitive(nextEnv, "RUST_TEST_THREADS", String(testThreads));
   }
+
+  // Reflect CLI overrides on a focused Cargo or test-rust.ps1 command in the
+  // reported metadata while keeping the forwarded environment and argv intact.
+  const cliOverrides = scanCargoCliParallelismOverrides(extractCargoParallelismArgs(stages), available);
+  if (cliOverrides.buildJobsSource) {
+    buildJobs = cliOverrides.buildJobs;
+    buildJobsDirective = cliOverrides.buildJobsDirective;
+    buildJobsSource = cliOverrides.buildJobsSource;
+  }
+  if (cliOverrides.testThreadsSource) {
+    testThreads = cliOverrides.testThreads;
+    testThreadsSource = cliOverrides.testThreadsSource;
+  }
+
   return {
     env: nextEnv,
-    windowsParallelism: { buildJobs, buildJobsSource, testThreads, testThreadsSource },
+    windowsParallelism: {
+      buildJobs,
+      ...(buildJobsDirective !== undefined ? { buildJobsDirective } : {}),
+      buildJobsSource,
+      testThreads,
+      testThreadsSource,
+    },
   };
 }
 
@@ -434,16 +652,35 @@ function validPeakCommitSource(source) {
 
 function formatWindowsParallelismLine(wp) {
   if (!wp || typeof wp !== "object") return null;
-  const { buildJobs, buildJobsSource, testThreads, testThreadsSource } = wp;
-  const validBuildJobs = buildJobs === "default"
-    || (Number.isSafeInteger(buildJobs) && buildJobs !== 0 && buildJobs >= -maxInt32 && buildJobs <= maxInt32);
-  if (!validBuildJobs
-      || !["default", "CARGO_BUILD_JOBS"].includes(buildJobsSource)
-      || !Number.isSafeInteger(testThreads) || testThreads <= 0 || testThreads > maxInt32
-      || !["default", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(testThreadsSource)) {
+  const { buildJobs, buildJobsDirective, buildJobsSource, testThreads, testThreadsSource } = wp;
+  const validTestThreads = testThreads === "invalid"
+    ? testThreadsSource === "--test-threads"
+    : (Number.isSafeInteger(testThreads) && testThreads > 0 && testThreads <= maxInt32
+        && ["default", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS", "--test-threads"].includes(testThreadsSource));
+  if (!validTestThreads) return null;
+
+  let buildJobsText;
+  if (Number.isSafeInteger(buildJobs) && buildJobs > 0 && buildJobs <= maxInt32
+      && ["default", "CARGO_BUILD_JOBS", "--jobs"].includes(buildJobsSource)) {
+    if (buildJobsDirective !== undefined) {
+      if ((buildJobsSource !== "CARGO_BUILD_JOBS" && buildJobsSource !== "--jobs")
+          || !validBuildJobsDirective(buildJobsDirective)) {
+        return null;
+      }
+      buildJobsText = `${buildJobs} (${buildJobsSource}=${buildJobsDirective})`;
+    } else {
+      buildJobsText = `${buildJobs} (${buildJobsSource})`;
+    }
+  } else if (buildJobs === "invalid" && buildJobsSource === "--jobs" && buildJobsDirective === undefined) {
+    buildJobsText = "invalid (--jobs)";
+  } else if (buildJobsDirective === undefined && buildJobsSource === "CARGO_BUILD_JOBS"
+      && (buildJobs === "default" || (Number.isSafeInteger(buildJobs) && buildJobs < 0 && buildJobs >= -maxInt32))) {
+    // Historical retained records stored the raw Cargo directive in buildJobs without an effective count.
+    buildJobsText = `unknown (CARGO_BUILD_JOBS=${buildJobs})`;
+  } else {
     return null;
   }
-  return `windows-parallelism: build_jobs=${buildJobs} (${buildJobsSource}) test_threads=${testThreads} (${testThreadsSource})`;
+  return `windows-parallelism: build_jobs=${buildJobsText} test_threads=${testThreads} (${testThreadsSource})`;
 }
 
 function formatPeakCommitLine(pc) {
@@ -1737,7 +1974,7 @@ export async function executeRun(runDir, env = process.env, ready = () => {}, { 
     }
     await ready();
     control?.check();
-    const parallelism = resolveWindowsParallelism(childEnv);
+    const parallelism = resolveWindowsParallelism(childEnv, { stages: request.stages });
     childEnv = parallelism.env;
     if (parallelism.windowsParallelism) {
       result.windowsParallelism = parallelism.windowsParallelism;

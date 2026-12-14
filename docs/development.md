@@ -255,8 +255,11 @@ both `scripts/test-launcher.mjs` and `scripts/test-rust.ps1` also cap
 invocations stay within commit memory limits; set the `CARGO_BUILD_JOBS`
 environment variable explicitly (a non-zero integer or `default`) to override
 (Cargo config `build.jobs` is superseded by the env var). Windows launcher runs
-record effective parallelism caps in `results.json`, `timings.json`, and the
-run summary, and job-supervised `full --detach` runs additionally record
+record the resolved effective numeric parallelism counts (including Cargo's
+`default` and negative `-N` directives alongside the forwarded directive, plus
+focused Cargo/`test-rust.ps1` CLI overrides) in `results.json`, `timings.json`,
+and the run summary, and `scripts/test-rust.ps1` prints the same effective
+counts in its banner; job-supervised `full --detach` runs additionally record
 kernel-measured peak commit. Linux and macOS defaults remain unchanged.
 
 The shell entry point tries to raise the file-descriptor soft limit to 16384,

@@ -22,6 +22,24 @@ if ($cargoArgs.Count -gt 0) {
 }
 $previousBuildJobs = $env:CARGO_BUILD_JOBS
 $previousTestThreads = $env:RUST_TEST_THREADS
+$processorCount = [Math]::Max(1, [Environment]::ProcessorCount)
+
+function Format-EffectiveBuildJobs {
+    param(
+        [Parameter(Mandatory = $true)][string]$Setting,
+        [Parameter(Mandatory = $true)][string]$DirectiveOrigin,
+        [Parameter(Mandatory = $true)][int]$CpuCount
+    )
+    if ($Setting -ceq "default") {
+        return "$CpuCount ($DirectiveOrigin=default)"
+    }
+    $parsed = [int]$Setting
+    if ($parsed -lt 0) {
+        $effective = [Math]::Max(1L, [long]$CpuCount + [long]$parsed)
+        return "$effective ($DirectiveOrigin=$parsed)"
+    }
+    return [string]$parsed
+}
 
 # Cap Cargo build jobs conservatively on Windows so parallel rustc/link.exe
 # invocations stay within commit memory limits unless the caller overrides
@@ -29,7 +47,7 @@ $previousTestThreads = $env:RUST_TEST_THREADS
 $buildJobs = if ($env:CARGO_BUILD_JOBS) {
     $env:CARGO_BUILD_JOBS
 } else {
-    [string][Math]::Max(1, [Math]::Min(2, [Environment]::ProcessorCount))
+    [string][Math]::Max(1, [Math]::Min(2, $processorCount))
 }
 
 if ($buildJobs -cne "default") {
@@ -50,7 +68,7 @@ $testThreads = if ($env:ENGRAM_TEST_THREADS) {
     $testThreadsVar = "RUST_TEST_THREADS"
     $env:RUST_TEST_THREADS
 } else {
-    [string][Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount))
+    [string][Math]::Max(1, [Math]::Min(8, $processorCount))
 }
 
 $parsedTestThreads = 0
@@ -63,7 +81,7 @@ $testThreads = [string]$parsedTestThreads
 # Reflect explicit passthrough Cargo (--jobs/-j before --) and libtest
 # (--test-threads after --) flags in the banner so logged counts match what
 # Cargo and libtest actually use.
-$bannerBuildJobs = $buildJobs
+$bannerBuildJobs = Format-EffectiveBuildJobs -Setting $buildJobs -DirectiveOrigin "CARGO_BUILD_JOBS" -CpuCount $processorCount
 $bannerTestThreads = $testThreads
 if ($cargoArgs.Count -gt 0) {
     $cargoValueFlags = @(
@@ -73,7 +91,7 @@ if ($cargoArgs.Count -gt 0) {
     )
     $libtestValueFlags = @("--format", "--color", "--logfile", "--skip", "-Z")
     $inLibtest = $false
-    $cliBuildJobsSupplied = $false
+    $cliBuildJobsCount = 0
     $cliBuildJobs = $null
     $cliTestThreadsCount = 0
     $cliTestThreads = $null
@@ -85,7 +103,7 @@ if ($cargoArgs.Count -gt 0) {
                 continue
             }
             if ($arg -ceq "--jobs" -or $arg -cmatch '^-[vqr]*j\z') {
-                $cliBuildJobsSupplied = $true
+                $cliBuildJobsCount++
                 if ($i + 1 -lt $cargoArgs.Count) {
                     $cliBuildJobs = [string]$cargoArgs[$i + 1]
                     $i++
@@ -94,13 +112,13 @@ if ($cargoArgs.Count -gt 0) {
                 }
                 continue
             }
-            if ($arg -cmatch '^--jobs=(.*)\z') {
-                $cliBuildJobsSupplied = $true
+            if ($arg -cmatch '(?s)^--jobs=(.*)\z') {
+                $cliBuildJobsCount++
                 $cliBuildJobs = $Matches[1]
                 continue
             }
-            if ($arg -cmatch '^-[vqr]*j=?(.+)\z') {
-                $cliBuildJobsSupplied = $true
+            if ($arg -cmatch '(?s)^-[vqr]*j=?(.+)\z') {
+                $cliBuildJobsCount++
                 $cliBuildJobs = $Matches[1]
                 continue
             }
@@ -122,7 +140,7 @@ if ($cargoArgs.Count -gt 0) {
                 }
                 continue
             }
-            if ($arg -cmatch '^--test-threads=(.*)\z') {
+            if ($arg -cmatch '(?s)^--test-threads=(.*)\z') {
                 $cliTestThreadsCount++
                 $cliTestThreads = $Matches[1]
                 continue
@@ -134,12 +152,14 @@ if ($cargoArgs.Count -gt 0) {
         }
     }
 
-    if ($cliBuildJobsSupplied) {
+    if ($cliBuildJobsCount -gt 1) {
+        $bannerBuildJobs = "invalid"
+    } elseif ($cliBuildJobsCount -eq 1) {
         $parsedCliJobs = 0
         if ($cliBuildJobs -ceq "default") {
-            $bannerBuildJobs = "default"
+            $bannerBuildJobs = Format-EffectiveBuildJobs -Setting "default" -DirectiveOrigin "--jobs" -CpuCount $processorCount
         } elseif ($cliBuildJobs -cmatch '^[+-]?[0-9]+\z' -and [int]::TryParse($cliBuildJobs, [ref]$parsedCliJobs) -and $parsedCliJobs -ne 0 -and $parsedCliJobs -ne [int]::MinValue) {
-            $bannerBuildJobs = [string]$parsedCliJobs
+            $bannerBuildJobs = Format-EffectiveBuildJobs -Setting ([string]$parsedCliJobs) -DirectiveOrigin "--jobs" -CpuCount $processorCount
         } else {
             $bannerBuildJobs = "invalid"
         }

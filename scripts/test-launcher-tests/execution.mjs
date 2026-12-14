@@ -324,17 +324,115 @@ test("Windows parallelism defaults cap Cargo build jobs and test threads while l
 
   const negativeJobs = resolveWindowsParallelism({ CARGO_BUILD_JOBS: "-01", RUST_TEST_THREADS: "08" }, { platform: "win32", cpus: 24 });
   assert.deepEqual(negativeJobs.windowsParallelism, {
-    buildJobs: -1, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "RUST_TEST_THREADS",
+    buildJobs: 23, buildJobsDirective: "-1", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "RUST_TEST_THREADS",
   });
   assert.equal(negativeJobs.env.CARGO_BUILD_JOBS, "-1");
   assert.equal(negativeJobs.env.RUST_TEST_THREADS, "8");
   assert.equal(negativeJobs.env.ENGRAM_TEST_THREADS, undefined);
 
+  const clampedNegativeJobs = resolveWindowsParallelism({ CARGO_BUILD_JOBS: "-999" }, { platform: "win32", cpus: 24 });
+  assert.deepEqual(clampedNegativeJobs.windowsParallelism, {
+    buildJobs: 1, buildJobsDirective: "-999", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default",
+  });
+  assert.equal(clampedNegativeJobs.env.CARGO_BUILD_JOBS, "-999");
+
   const defaultTokenJobs = resolveWindowsParallelism({ CARGO_BUILD_JOBS: "default" }, { platform: "win32", cpus: 24 });
   assert.deepEqual(defaultTokenJobs.windowsParallelism, {
-    buildJobs: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default",
+    buildJobs: 24, buildJobsDirective: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default",
   });
   assert.equal(defaultTokenJobs.env.CARGO_BUILD_JOBS, "default");
+
+  const focusedCargoCli = resolveWindowsParallelism(
+    { PATH: "C:\\Windows" },
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "test", command: "cargo", args: ["test", "--jobs=-999", "--lib", "--", "--test-threads=3"] }],
+    },
+  );
+  assert.deepEqual(focusedCargoCli.windowsParallelism, {
+    buildJobs: 1, buildJobsDirective: "-999", buildJobsSource: "--jobs", testThreads: 3, testThreadsSource: "--test-threads",
+  });
+  assert.equal(focusedCargoCli.env.CARGO_BUILD_JOBS, "2");
+  assert.equal(focusedCargoCli.env.RUST_TEST_THREADS, "8");
+
+  const focusedWrapperCli = resolveWindowsParallelism(
+    { CARGO_BUILD_JOBS: "4", ENGRAM_TEST_THREADS: "6" },
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "other", command: "pwsh", args: ["-NoProfile", "-File", "scripts/test-rust.ps1", "-rj", "-1", "--", "--test-threads=02"] }],
+    },
+  );
+  assert.deepEqual(focusedWrapperCli.windowsParallelism, {
+    buildJobs: 23, buildJobsDirective: "-1", buildJobsSource: "--jobs", testThreads: 2, testThreadsSource: "--test-threads",
+  });
+  assert.equal(focusedWrapperCli.env.CARGO_BUILD_JOBS, "4");
+  assert.equal(focusedWrapperCli.env.ENGRAM_TEST_THREADS, "6");
+
+  const focusedWrapperPhase = resolveWindowsParallelism(
+    {},
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "other", command: "pwsh", args: ["-NoProfile", "-File", "scripts/test-rust.ps1", "--phase", "ordinary"] }],
+    },
+  );
+  assert.deepEqual(focusedWrapperPhase.windowsParallelism, {
+    buildJobs: 2, buildJobsSource: "default", testThreads: 8, testThreadsSource: "default",
+  });
+
+  const focusedCargoAlias = resolveWindowsParallelism(
+    { PATH: "C:\\Windows" },
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "other", command: "cargo", args: ["t", "--jobs=-999", "--lib", "--", "--test-threads=3"] }],
+    },
+  );
+  assert.deepEqual(focusedCargoAlias.windowsParallelism, {
+    buildJobs: 1, buildJobsDirective: "-999", buildJobsSource: "--jobs", testThreads: 3, testThreadsSource: "--test-threads",
+  });
+  assert.equal(focusedCargoAlias.env.CARGO_BUILD_JOBS, "2");
+  assert.equal(focusedCargoAlias.env.RUST_TEST_THREADS, "8");
+
+  const focusedCheckAlias = resolveWindowsParallelism(
+    {},
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "other", command: "cargo", args: ["c", "--jobs=-1", "--", "--test-threads=3"] }],
+    },
+  );
+  assert.deepEqual(focusedCheckAlias.windowsParallelism, {
+    buildJobs: 23, buildJobsDirective: "-1", buildJobsSource: "--jobs", testThreads: 8, testThreadsSource: "default",
+  });
+
+  const focusedDuplicateJobsCli = resolveWindowsParallelism(
+    {},
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "test", command: "cargo", args: ["test", "--jobs=-999", "--jobs=default"] }],
+    },
+  );
+  assert.deepEqual(focusedDuplicateJobsCli.windowsParallelism, {
+    buildJobs: "invalid", buildJobsSource: "--jobs", testThreads: 8, testThreadsSource: "default",
+  });
+
+  const focusedInvalidCli = resolveWindowsParallelism(
+    {},
+    {
+      platform: "win32",
+      cpus: 24,
+      stages: [{ name: "focused", kind: "test", command: "cargo", args: ["+stable", "test", "--jobs=-1\n", "--", "--test-threads=2", "--test-threads=3"] }],
+    },
+  );
+  assert.deepEqual(focusedInvalidCli.windowsParallelism, {
+    buildJobs: "invalid", buildJobsSource: "--jobs", testThreads: "invalid", testThreadsSource: "--test-threads",
+  });
+  assert.equal(focusedInvalidCli.env.CARGO_BUILD_JOBS, "2");
+  assert.equal(focusedInvalidCli.env.RUST_TEST_THREADS, "8");
 
   for (const invalid of [
     { CARGO_BUILD_JOBS: "0" },
@@ -364,8 +462,11 @@ test("Windows Rust wrapper applies default build-job and test-thread caps, honou
       const cleanEnv = Object.fromEntries(Object.entries(fixture.env)
         .filter(([key]) => !["CARGO_BUILD_JOBS", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(key.toUpperCase())));
       cleanEnv.PHASE_RECORD_BUILD_JOBS = "1";
-      const expectedJobs = String(Math.max(1, Math.min(2, availableParallelism())));
-      const expectedThreads = String(Math.max(1, Math.min(8, availableParallelism())));
+      const cpus = Math.max(1, availableParallelism());
+      const expectedJobs = String(Math.max(1, Math.min(2, cpus)));
+      const expectedThreads = String(Math.max(1, Math.min(8, cpus)));
+      const expectedMinusOneJobs = String(Math.max(1, cpus - 1));
+      const expectedDefaultJobs = String(cpus);
       const assertBanner = (stdout, jobs, threads, context) => {
         const lines = stdout.split(/\r?\n/u);
         const expectedLine = `Rust test gate: fd soft limit=n/a (Windows), build jobs=${jobs}, test threads=${threads}`;
@@ -380,18 +481,19 @@ test("Windows Rust wrapper applies default build-job and test-thread caps, honou
         { args: rustPhaseArgs[2], cwd: root, threads: expectedThreads, buildJobs: expectedJobs },
       ]);
 
-      for (const [overrideEnv, expectedBuild, expectedThread] of [
-        [{ CARGO_BUILD_JOBS: "+03", ENGRAM_TEST_THREADS: "04" }, "3", "4"],
-        [{ CARGO_BUILD_JOBS: "-1", RUST_TEST_THREADS: "+06" }, "-1", "6"],
-        [{ CARGO_BUILD_JOBS: "default", ENGRAM_TEST_THREADS: "2" }, "default", "2"],
+      for (const [overrideEnv, expectedBannerBuild, expectedEnvBuild, expectedThread] of [
+        [{ CARGO_BUILD_JOBS: "+03", ENGRAM_TEST_THREADS: "04" }, "3", "3", "4"],
+        [{ CARGO_BUILD_JOBS: "-1", RUST_TEST_THREADS: "+06" }, `${expectedMinusOneJobs} (CARGO_BUILD_JOBS=-1)`, "-1", "6"],
+        [{ CARGO_BUILD_JOBS: "-999", ENGRAM_TEST_THREADS: "2" }, "1 (CARGO_BUILD_JOBS=-999)", "-999", "2"],
+        [{ CARGO_BUILD_JOBS: "default", ENGRAM_TEST_THREADS: "2" }, `${expectedDefaultJobs} (CARGO_BUILD_JOBS=default)`, "default", "2"],
       ]) {
         unlinkSync(fixture.callsPath);
         const overrideRun = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
           { cwd: root, env: { ...cleanEnv, ...overrideEnv }, encoding: "utf8", windowsHide: true });
         assert.equal(overrideRun.status, 0, overrideRun.stderr);
-        assertBanner(overrideRun.stdout, expectedBuild, expectedThread, JSON.stringify(overrideEnv));
+        assertBanner(overrideRun.stdout, expectedBannerBuild, expectedThread, JSON.stringify(overrideEnv));
         assert.deepEqual(json(fixture.callsPath), [
-          { args: rustPhaseArgs[2], cwd: root, threads: expectedThread, buildJobs: expectedBuild },
+          { args: rustPhaseArgs[2], cwd: root, threads: expectedThread, buildJobs: expectedEnvBuild },
         ]);
       }
 
@@ -403,9 +505,15 @@ test("Windows Rust wrapper applies default build-job and test-thread caps, honou
         [["-vrj", "5", "--lib"], {}, "5", expectedThreads, expectedJobs, expectedThreads],
         [["--timings", "--jobs=4", "--", "--test-threads=3"], {}, "4", "3", expectedJobs, expectedThreads],
         [["--timings", "--", "--test-threads=3"], {}, expectedJobs, "3", expectedJobs, expectedThreads],
-        [["--jobs=default", "--", "--test-threads=04"], {}, "default", "4", expectedJobs, expectedThreads],
+        [["--jobs=-1", "--lib"], {}, `${expectedMinusOneJobs} (--jobs=-1)`, expectedThreads, expectedJobs, expectedThreads],
+        [["-j", "-999", "--lib"], {}, "1 (--jobs=-999)", expectedThreads, expectedJobs, expectedThreads],
+        [["-j-1", "--lib"], {}, `${expectedMinusOneJobs} (--jobs=-1)`, expectedThreads, expectedJobs, expectedThreads],
+        [["--jobs=default", "--", "--test-threads=04"], {}, `${expectedDefaultJobs} (--jobs=default)`, "4", expectedJobs, expectedThreads],
         [["--jobs=+7", "--", "--test-threads=1"], { CARGO_BUILD_JOBS: "3", ENGRAM_TEST_THREADS: "4" }, "7", "1", "3", "4"],
         [["-p", "engram", "--", "--skip", "--test-threads", "--jobs=9"], {}, expectedJobs, expectedThreads, expectedJobs, expectedThreads],
+        [["--jobs=-1\n2", "--lib"], {}, "invalid", expectedThreads, expectedJobs, expectedThreads],
+        [["--jobs=-999", "--jobs=default", "--lib"], {}, "invalid", expectedThreads, expectedJobs, expectedThreads],
+        [["--", "--test-threads=3\n2"], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
         [["--", "--test-threads="], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
         [["--", "--test-threads=0"], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
         [["--", "--test-threads=2", "--test-threads=3"], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
@@ -456,19 +564,19 @@ test("completion summary and timings render validated parallelism and per-peak c
 
     const distinctSourcesResult = {
       ...base,
-      windowsParallelism: { buildJobs: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      windowsParallelism: { buildJobs: 24, buildJobsDirective: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
       peakCommit: {
         peakJobCommitBytes: 1024 * 1024 * 800, peakJobSource: { kind: "stage", name: "check" },
         peakProcessCommitBytes: 1024 * 1024 * 500, peakProcessSource: { kind: "stage", name: "rust" },
       },
     };
     const windowsSummary = await summarize(runDir, { request, result: distinctSourcesResult });
-    assert.match(windowsSummary, /^windows-parallelism: build_jobs=default \(CARGO_BUILD_JOBS\) test_threads=8 \(default\)$/mu);
+    assert.match(windowsSummary, /^windows-parallelism: build_jobs=24 \(CARGO_BUILD_JOBS=default\) test_threads=8 \(default\)$/mu);
     assert.match(windowsSummary, /^peak-commit: job=800\.0MiB \(838860800B\) \[stage:check\] process=500\.0MiB \(524288000B\) \[stage:rust\]$/mu);
 
     writeFileSync(join(runDir, "timings.json"), JSON.stringify({
       runId: basename(runDir), state: "passed", totalMs: 1000, slowThresholdMs: 30000,
-      windowsParallelism: { buildJobs: -1, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      windowsParallelism: { buildJobs: 23, buildJobsDirective: "-1", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
       peakCommit: {
         peakJobCommitBytes: null, peakJobSource: null,
         peakProcessCommitBytes: 1024 * 1024 * 128, peakProcessSource: { kind: "stage", name: "rust" },
@@ -477,8 +585,53 @@ test("completion summary and timings render validated parallelism and per-peak c
       slowestBinaries: [], slowestTests: [], overThresholdCount: 0,
     }));
     const processOnlyTimings = await formatRunTimings(runDir);
-    assert.match(processOnlyTimings, /^  windows-parallelism: build_jobs=-1 \(CARGO_BUILD_JOBS\) test_threads=8 \(default\)$/mu);
+    assert.match(processOnlyTimings, /^  windows-parallelism: build_jobs=23 \(CARGO_BUILD_JOBS=-1\) test_threads=8 \(default\)$/mu);
     assert.match(processOnlyTimings, /^  peak-commit: job=unknown process=128\.0MiB \(134217728B\) \[stage:rust\]$/mu);
+
+    const poisonedDirectiveSummary = await summarize(runDir, {
+      request,
+      result: {
+        ...base,
+        windowsParallelism: { buildJobs: 23, buildJobsDirective: "INJECTED\n", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      },
+    });
+    assert.doesNotMatch(poisonedDirectiveSummary, /INJECTED/u);
+    assert.doesNotMatch(poisonedDirectiveSummary, /^windows-parallelism:/mu);
+
+    const cliOverrideSummary = await summarize(runDir, {
+      request,
+      result: {
+        ...base,
+        windowsParallelism: { buildJobs: 1, buildJobsDirective: "-999", buildJobsSource: "--jobs", testThreads: 3, testThreadsSource: "--test-threads" },
+      },
+    });
+    assert.match(cliOverrideSummary, /^windows-parallelism: build_jobs=1 \(--jobs=-999\) test_threads=3 \(--test-threads\)$/mu);
+
+    const cliInvalidSummary = await summarize(runDir, {
+      request,
+      result: {
+        ...base,
+        windowsParallelism: { buildJobs: "invalid", buildJobsSource: "--jobs", testThreads: "invalid", testThreadsSource: "--test-threads" },
+      },
+    });
+    assert.match(cliInvalidSummary, /^windows-parallelism: build_jobs=invalid \(--jobs\) test_threads=invalid \(--test-threads\)$/mu);
+
+    const historicalDirectiveSummary = await summarize(runDir, {
+      request,
+      result: {
+        ...base,
+        windowsParallelism: { buildJobs: "default", buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      },
+    });
+    assert.match(historicalDirectiveSummary, /^windows-parallelism: build_jobs=unknown \(CARGO_BUILD_JOBS=default\) test_threads=8 \(default\)$/mu);
+
+    writeFileSync(join(runDir, "timings.json"), JSON.stringify({
+      runId: basename(runDir), state: "passed", totalMs: 1000, slowThresholdMs: 30000,
+      windowsParallelism: { buildJobs: -1, buildJobsSource: "CARGO_BUILD_JOBS", testThreads: 8, testThreadsSource: "default" },
+      stages: [], slowestBinaries: [], slowestTests: [], overThresholdCount: 0,
+    }));
+    const historicalTimings = await formatRunTimings(runDir);
+    assert.match(historicalTimings, /^  windows-parallelism: build_jobs=unknown \(CARGO_BUILD_JOBS=-1\) test_threads=8 \(default\)$/mu);
 
     const poisoned = {
       ...base,
@@ -511,6 +664,37 @@ test("completion summary and timings render validated parallelism and per-peak c
       assert.equal(invalidResult.state, "failed");
       assert.equal(invalidResult.reason, "preflight-failed");
       assert.equal(invalidResult.stages[0].state, "unrun");
+
+      const fixture = rustWrapperFixture(root, "win32");
+      const wrapperEnv = Object.fromEntries(Object.entries(fixture.env)
+        .filter(([key]) => !["CARGO_BUILD_JOBS", "ENGRAM_TEST_THREADS", "RUST_TEST_THREADS"].includes(key.toUpperCase())));
+      wrapperEnv.PHASE_RECORD_BUILD_JOBS = "1";
+      const cliArgs = ["--jobs=-999", "--lib", "--", "--test-threads=3"];
+      const cliRunDir = await createRun({
+        root,
+        stages: [{ name: "focused", kind: "other", command: fixture.command, args: [...fixture.args, ...cliArgs] }],
+      }, wrapperEnv);
+      const cliResult = await executeRun(cliRunDir, wrapperEnv);
+      assert.equal(cliResult.state, "passed");
+      const savedCliResults = json(join(cliRunDir, "results.json"));
+      const savedCliTimings = json(join(cliRunDir, "timings.json"));
+      const expectedCliParallelism = {
+        buildJobs: 1, buildJobsDirective: "-999", buildJobsSource: "--jobs",
+        testThreads: 3, testThreadsSource: "--test-threads",
+      };
+      assert.deepEqual(savedCliResults.windowsParallelism, expectedCliParallelism);
+      assert.deepEqual(savedCliTimings.windowsParallelism, expectedCliParallelism);
+      assert.match(await summarize(cliRunDir), /^windows-parallelism: build_jobs=1 \(--jobs=-999\) test_threads=3 \(--test-threads\)$/mu);
+      assert.match(await formatRunTimings(cliRunDir), /^  windows-parallelism: build_jobs=1 \(--jobs=-999\) test_threads=3 \(--test-threads\)$/mu);
+      const stageLog = readFileSync(logPath(cliRunDir, savedCliResults.stages[0]), "utf8");
+      assert.ok(stageLog.split(/\r?\n/u).includes("Rust test gate: fd soft limit=n/a (Windows), build jobs=1 (--jobs=-999), test threads=3"));
+      const cpus = Math.max(1, availableParallelism());
+      assert.deepEqual(json(fixture.callsPath), [{
+        args: ["--", "cargo", "test", ...cliArgs],
+        cwd: root,
+        threads: String(Math.max(1, Math.min(8, cpus))),
+        buildJobs: String(Math.max(1, Math.min(2, cpus))),
+      }]);
     }
   });
 });
