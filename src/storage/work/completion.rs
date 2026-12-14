@@ -27,8 +27,8 @@ use super::planning::{
     add_root_contribution, apply_work_relation_transition, assert_actor_session, assert_revision,
     encode_state, expect_root_contributor, first_unaccounted_root_contributor, normalize_text,
     persist_claim, persist_operation_result, persist_root_execution, persist_work_item,
-    persist_work_run, unique_hashes, validate_live_claim_on, validated_current_work_relation_basis,
-    waive_root_contributor, work_relation_fingerprint,
+    persist_work_run, unique_hashes, validate_live_claim_on, waive_root_contributor,
+    work_relation_fingerprint,
 };
 use super::query::{
     active_root_execution, active_root_execution_optional, completion_recovery_snapshot_on,
@@ -267,8 +267,12 @@ impl SqliteStore {
                 "completion cannot terminalize a run with an offered handoff".into(),
             ));
         }
-        let relation_basis = validated_current_work_relation_basis(&transaction, item.work_id)?;
-        if !relation_basis.active_blockers.is_empty() {
+        let has_active_blockers: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_blockers WHERE work_id = ?1 AND state = 'active')",
+            [item.work_id.0.to_string()],
+            |row| row.get(0),
+        )?;
+        if has_active_blockers {
             return Err(StoreError::WorkCompletionRefused {
                 work: item.work_id,
                 reason: "one or more explicit blockers remain active".into(),

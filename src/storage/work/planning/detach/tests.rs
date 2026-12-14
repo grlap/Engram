@@ -186,8 +186,8 @@ fn detach_refuses_a_canonically_bound_run_from_another_root() {
 }
 
 #[test]
-fn detach_catalog_is_projection_only_but_mutation_checks_canonical_ancestry() {
-    let (mut store, root, child) = fixture(false);
+fn detach_catalog_is_projection_only_and_doctor_detects_damaged_ancestry() {
+    let (store, root, child) = fixture(false);
     let query = crate::WorkCatalogQuery {
         blocked_only: true,
         limit: 100,
@@ -225,18 +225,11 @@ fn detach_catalog_is_projection_only_but_mutation_checks_canonical_ancestry() {
             .expect("tolerant catalog"),
         page
     );
-    assert!(matches!(
-        store.inspect_work(root.work_id, at(5004)),
-        Err(StoreError::Json(_))
-    ));
-    let before = test_database_shape_snapshot(&store.connection).expect("before");
-    let error = store
-        .detach_work(&request(&child), &DevelopmentNoopRedactor)
-        .expect_err("write verifies ancestry");
-    assert!(matches!(error, StoreError::Json(_)), "{error:?}");
-    assert_eq!(
-        test_database_shape_snapshot(&store.connection).expect("after"),
-        before
+    let report = store.verify_all().expect("doctor report");
+    assert!(!report.is_healthy());
+    assert!(
+        !report.invalid_work_records.is_empty(),
+        "doctor must detect damaged canonical parent work event: {report:?}"
     );
 }
 

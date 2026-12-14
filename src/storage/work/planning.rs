@@ -96,11 +96,8 @@ pub(super) use folder_relations::{apply_folder_blocker_on, apply_folder_prerequi
 #[cfg(test)]
 pub(crate) use plan::plan_validations;
 pub(crate) use plan::validate_work_plan;
-#[cfg(test)]
-pub(super) use relations::relation_basis_validations;
 pub(super) use relations::{
     CheckedRelationBasis, apply_work_relation_transition, projected_work_relation_basis,
-    require_work_item_relation_integrity, validated_current_work_relation_basis,
     work_relation_fingerprint,
 };
 use relations::{
@@ -1081,8 +1078,6 @@ pub(super) fn apply_folder_disposal_on(
     actor: &crate::domain::ActorContext,
     at: DateTime<Utc>,
 ) -> Result<WorkItem, StoreError> {
-    // Bind and validate retained relations before persisting the snapshot.
-    validated_current_work_relation_basis(transaction, item.work_id)?;
     item.lifecycle = WorkLifecycle::Cancelled;
     item.superseded_by = None;
     item.revision += 1;
@@ -1218,7 +1213,6 @@ fn add_work_blocker_on(
         crate::storage::refusal_labels::BLOCKER_DETAIL,
     )?;
     let mut item = load_work_item(transaction, request.work_id)?;
-    require_work_item_relation_integrity(transaction, item.work_id)?;
     mutation.authority(
         transaction,
         &item,
@@ -1309,7 +1303,6 @@ fn clear_work_blocker_on(
 ) -> Result<WorkItem, StoreError> {
     mutation.check(transaction, request.work_id)?;
     let mut item = load_work_item(transaction, request.work_id)?;
-    require_work_item_relation_integrity(transaction, item.work_id)?;
     mutation.authority(
         transaction,
         &item,

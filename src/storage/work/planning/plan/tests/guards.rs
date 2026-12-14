@@ -19,7 +19,7 @@ fn atomic_plan_relation_basis_rejects_wrong_owner_and_immediate_mode_without_wri
         let item = load_work_item(&tx, work_id).expect("item");
         let mut basis = PlanRelationBasis {
             work_id: if wrong_owner { other_id } else { work_id },
-            basis: validated_current_work_relation_basis(&tx, work_id).expect("basis"),
+            basis: projected_work_relation_basis(&tx, work_id).expect("basis"),
         };
         let error = change_work_prerequisite_with_validation_on(
             &tx,
@@ -73,7 +73,7 @@ fn atomic_plan_event_basis_rejects_other_transition_kinds_without_writes() {
         authority: WorkPlanningAuthority::Project,
     };
     draft.created_at = at(1);
-    let basis = validated_current_work_relation_basis(&tx, root.work_id).expect("basis");
+    let basis = projected_work_relation_basis(&tx, root.work_id).expect("basis");
     let error = feeds::append_planned_prerequisite_event(&tx, &draft, &basis)
         .expect_err("wrong transition");
     assert!(matches!(error, StoreError::InvalidWorkProjection(reason)

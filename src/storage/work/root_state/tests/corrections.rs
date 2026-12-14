@@ -200,16 +200,17 @@ fn root_delta_identifier_parser_names_root_execution() {
     assert!(!error.to_string().contains("invalid work id"));
 }
 
-fn refuse_header_equality(store: &SqliteStore, id: RootExecutionId, label: &str) {
+fn assert_doctor_detects_root_header_drift(store: &SqliteStore, label: &str) {
     let before = test_database_shape_snapshot(&store.connection).unwrap();
-    let error = projected(&store.connection, id).unwrap_err();
+    let report = store.verify_all().unwrap();
+    assert!(!report.is_healthy(), "{label}: doctor missed drift");
     assert!(
-        matches!(
-            error,
-            StoreError::InvalidWorkProjection(ref reason)
-                if reason == "root state: header differs from canonical head"
-        ),
-        "{label}: {error}"
+        report
+            .invalid_work_records
+            .iter()
+            .any(|finding| finding.contains("work_root")),
+        "{label}: expected work_root doctor finding, got {:?}",
+        report.invalid_work_records
     );
     assert_eq!(
         test_database_shape_snapshot(&store.connection).unwrap(),
@@ -219,9 +220,8 @@ fn refuse_header_equality(store: &SqliteStore, id: RootExecutionId, label: &str)
 }
 
 #[test]
-fn root_projection_scalar_column_drift_refuses_header_equality() {
+fn doctor_detects_root_projection_scalar_column_drift() {
     // root_execution_id is the lookup key, so it is not mutated here.
-    // created_at_ms/updated_at_ms are compared by doctor, not this read-time guard.
     for sql in [
         "UPDATE work_root_executions SET revision = revision + 1 WHERE root_execution_id = ?1",
         "UPDATE work_root_executions SET generation = generation + 1 WHERE root_execution_id = ?1",
@@ -229,8 +229,9 @@ fn root_projection_scalar_column_drift_refuses_header_equality() {
         "UPDATE work_root_executions SET state = 'completed' WHERE root_execution_id = ?1",
     ] {
         let (store, _, id) = fixture();
+        assert!(store.verify_all().unwrap().is_healthy());
         store.connection.execute(sql, [id.0.to_string()]).unwrap();
-        refuse_header_equality(&store, id, sql);
+        assert_doctor_detects_root_header_drift(&store, sql);
     }
 
     // Active root_id is unique, so the FK-valid drift target is a child item
@@ -259,6 +260,7 @@ fn root_projection_scalar_column_drift_refuses_header_equality() {
         .into_iter()
         .next()
         .expect("child");
+    assert!(store.verify_all().unwrap().is_healthy());
     store
         .connection
         .execute(
@@ -266,12 +268,13 @@ fn root_projection_scalar_column_drift_refuses_header_equality() {
             rusqlite::params![other.work_id.0.to_string(), id.0.to_string()],
         )
         .unwrap();
-    refuse_header_equality(&store, id, "root_id");
+    assert_doctor_detects_root_header_drift(&store, "root_id");
 }
 
 #[test]
-fn root_projection_extra_header_field_refuses_unknown_fields() {
+fn doctor_detects_root_projection_extra_header_field() {
     let (store, _, id) = fixture();
+    assert!(store.verify_all().unwrap().is_healthy());
     let bytes: Vec<u8> = store
         .connection
         .query_row(
@@ -292,18 +295,5 @@ fn root_projection_extra_header_field_refuses_unknown_fields() {
             rusqlite::params![serde_json::to_vec(&header).unwrap(), id.0.to_string()],
         )
         .unwrap();
-    let before = test_database_shape_snapshot(&store.connection).unwrap();
-    let error = projected(&store.connection, id).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            StoreError::InvalidWorkProjection(ref reason)
-                if reason == "root state: unexpected header fields"
-        ),
-        "{error}"
-    );
-    assert_eq!(
-        test_database_shape_snapshot(&store.connection).unwrap(),
-        before
-    );
+    assert_doctor_detects_root_header_drift(&store, "unexpected header field");
 }

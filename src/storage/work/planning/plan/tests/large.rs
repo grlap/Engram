@@ -37,26 +37,46 @@ fn atomic_plan_admission_decodes_stay_bounded_for_sparse_and_dense_plans() {
 }
 
 #[test]
-fn atomic_plan_final_relation_audit_refuses_corrupt_edge_proofs_and_projection() {
-    for corruption in [
-        "UPDATE work_prerequisites SET event_id = (SELECT latest_event_id FROM work_items WHERE work_id = NEW.prerequisite_id) WHERE work_id = NEW.work_id AND prerequisite_id = NEW.prerequisite_id;",
-        "DELETE FROM work_prerequisites WHERE work_id = NEW.work_id AND prerequisite_id = NEW.prerequisite_id;",
+fn doctor_detects_corrupt_atomic_plan_prerequisite_proofs_and_projection() {
+    for (label, sql) in [
+        (
+            "wrong_event_id",
+            "UPDATE work_prerequisites SET event_id = (SELECT latest_event_id FROM work_items WHERE work_id = ?2) WHERE work_id = ?1 AND prerequisite_id = ?2",
+        ),
+        (
+            "deleted_edge",
+            "DELETE FROM work_prerequisites WHERE work_id = ?1 AND prerequisite_id = ?2",
+        ),
     ] {
         let mut store = SqliteStore::open_in_memory().expect("store");
-        store.connection.execute_batch(&format!("CREATE TEMP TRIGGER damage_plan_edge AFTER INSERT ON work_prerequisites BEGIN {corruption} END;")).expect("inject corruption");
-        let before = test_database_shape_snapshot(&store.connection).expect("before");
-        let mut input = large_request(80);
+        let mut input = large_request(3);
         input.plan.prerequisites.push(WorkPlanPrerequisite {
             work_key: "task0".into(),
             prerequisite: WorkPlanDependency::Local("task1".into()),
         });
-        assert!(matches!(
-            store.propose_work_plan(&input, &DevelopmentNoopRedactor),
-            Err(StoreError::InvalidWorkProjection(_))
-        ));
-        assert_eq!(
-            test_database_shape_snapshot(&store.connection).expect("after"),
-            before
+        let receipt = store
+            .propose_work_plan(&input, &DevelopmentNoopRedactor)
+            .expect("admit");
+        assert!(store.verify_all().expect("healthy baseline").is_healthy());
+        store
+            .connection
+            .execute(
+                sql,
+                rusqlite::params![
+                    receipt.tasks[0].work_id.0.to_string(),
+                    receipt.tasks[1].work_id.0.to_string()
+                ],
+            )
+            .expect("inject corruption");
+        let report = store.verify_all().expect("doctor report");
+        assert!(!report.is_healthy(), "doctor missed {label}");
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|record| record.contains("prerequisite") || record.starts_with("work_item:")),
+            "doctor must flag {label}: {:?}",
+            report.invalid_work_records
         );
     }
 }
@@ -76,7 +96,7 @@ fn atomic_plan_relation_fingerprints_match_immediate_transitions() {
             .expect("savepoint");
         let mut basis = PlanRelationBasis {
             work_id,
-            basis: validated_current_work_relation_basis(&transaction, work_id).expect("basis"),
+            basis: projected_work_relation_basis(&transaction, work_id).expect("basis"),
         };
         let mut actual = Vec::new();
         for target in &receipt.tasks[1..] {
@@ -108,7 +128,11 @@ fn atomic_plan_relation_fingerprints_match_immediate_transitions() {
             .expect("event");
             actual.push(event.relation_fingerprint);
         }
-        require_work_item_relation_integrity(&transaction, work_id).expect("final audit");
+        let final_projected = work_relation_fingerprint(
+            &projected_work_relation_basis(&transaction, work_id).expect("final basis"),
+        )
+        .expect("final fingerprint");
+        assert_eq!(actual.last(), Some(&final_projected));
         fingerprints.push(actual);
         transaction
             .execute_batch("ROLLBACK TO compare_edges; RELEASE compare_edges")
@@ -118,7 +142,7 @@ fn atomic_plan_relation_fingerprints_match_immediate_transitions() {
 }
 
 #[test]
-fn atomic_plan_existing_prerequisite_retains_canonical_relation_validation() {
+fn doctor_detects_corrupt_existing_prerequisite_edge_proof_on_plan_target() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let mut seed = large_request(3);
     seed.plan.prerequisites.push(WorkPlanPrerequisite {
@@ -128,7 +152,7 @@ fn atomic_plan_existing_prerequisite_retains_canonical_relation_validation() {
     let existing = store
         .propose_work_plan(&seed, &DevelopmentNoopRedactor)
         .expect("existing graph");
-    let mut input = large_request(80);
+    let mut input = large_request(10);
     input.plan.idempotency_key = "healthy-existing".into();
     input.plan.prerequisites.push(WorkPlanPrerequisite {
         work_key: "task0".into(),
@@ -137,16 +161,17 @@ fn atomic_plan_existing_prerequisite_retains_canonical_relation_validation() {
     store
         .propose_work_plan(&input, &DevelopmentNoopRedactor)
         .expect("healthy external prerequisite");
+    assert!(store.verify_all().expect("healthy baseline").is_healthy());
     store.connection.execute("UPDATE work_prerequisites SET event_id = (SELECT latest_event_id FROM work_items WHERE work_id = ?1) WHERE work_id = ?2", rusqlite::params![existing.tasks[2].work_id.0.to_string(), existing.tasks[0].work_id.0.to_string()]).expect("corrupt existing edge proof");
-    let before = test_database_shape_snapshot(&store.connection).expect("before");
-    input.plan.idempotency_key = "corrupt-existing".into();
-    assert!(matches!(
-        store.propose_work_plan(&input, &DevelopmentNoopRedactor),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
-    assert_eq!(
-        test_database_shape_snapshot(&store.connection).expect("after"),
-        before
+    let report = store.verify_all().expect("doctor report");
+    assert!(!report.is_healthy());
+    assert!(
+        report
+            .invalid_work_records
+            .iter()
+            .any(|record| record.contains("prerequisite") || record.starts_with("work_item:")),
+        "doctor must flag corrupt existing edge proof: {:?}",
+        report.invalid_work_records
     );
 }
 

@@ -731,6 +731,7 @@ fn seed_restored_projection_expectations(
         .collect::<Result<Vec<_>, _>>()?;
     let projected_record_ids: HashSet<String> = rows.iter().map(|row| row.2.clone()).collect();
     let mut latest = HashMap::<WorkId, (i64, ObjectId, RestoredRecord)>::new();
+    let mut latest_correction = HashMap::<WorkId, (i64, ObjectId, RestoredRecord)>::new();
     // Reports made after native execution are history layers, not the
     // initial relation cut from which that execution's events replay.
     let reported =
@@ -885,6 +886,8 @@ fn seed_restored_projection_expectations(
         );
         if !reported.contains(hash.as_str()) && !correction && !proof_failed {
             latest.insert(work_id, (generation, hash, record));
+        } else if correction && !proof_failed {
+            latest_correction.insert(work_id, (generation, hash, record));
         }
     }
 
@@ -917,7 +920,8 @@ fn seed_restored_projection_expectations(
         invalid.push(format!("work_restored_record:{hash}:missing_projection"));
     }
 
-    for (work_id, (_, anchor, record)) in latest {
+    let mut load_origins = HashMap::<String, Option<crate::WorkGraphSnapshotLoadedEvent>>::new();
+    for (work_id, (generation, anchor, record)) in latest {
         let stored_item = connection
             .query_row(
                 "SELECT item_json FROM work_items WHERE work_id = ?1",
@@ -935,15 +939,78 @@ fn seed_restored_projection_expectations(
         };
         let has_native_history =
             latest_canonical_work_event_for_item_optional(connection, work_id)?.is_some();
-        if !has_native_history
-            && (!crate::graph_snapshot::restored_item_basis_matches(
-                &record.item,
-                &record.project_id,
-                &item,
-            ) || record.item.prerequisites != record.relations.prerequisites)
-        {
-            invalid.push(format!("work_restored_record:{work_id:?}:item_binding"));
-            continue;
+        if !has_native_history {
+            if item.schema_version != SCHEMA_VERSION
+                || !crate::graph_snapshot::restored_item_basis_matches(
+                    &record.item,
+                    &record.project_id,
+                    &item,
+                )
+                || record.item.prerequisites != record.relations.prerequisites
+            {
+                invalid.push(format!("work_restored_record:{work_id:?}:item_binding"));
+                continue;
+            }
+            if item.created_by.source_tool.as_deref() == Some(super::super::task_sync::IMPORT_TOOL)
+            {
+                let (origin_anchor, origin_record) = match latest_correction.get(&work_id) {
+                    Some((corr_gen, corr_hash, corr_record)) if *corr_gen > generation => {
+                        (corr_hash, corr_record)
+                    }
+                    _ => (&anchor, &record),
+                };
+                match super::super::task_sync::validate_item_origin(
+                    connection,
+                    origin_anchor,
+                    origin_record,
+                    &item,
+                ) {
+                    Ok(true) => {}
+                    Ok(false)
+                    | Err(
+                        StoreError::InvalidWork(_)
+                        | StoreError::InvalidWorkProjection(_)
+                        | StoreError::InvalidStoredKey(_)
+                        | StoreError::ObjectKindMismatch { .. }
+                        | StoreError::Json(_),
+                    ) => {
+                        invalid.push(format!("work_restored_record:{work_id:?}:import_origin"));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let load = match load_origins.entry(item.project_id.0.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let loaded = match super::super::super::graph_snapshot::work_graph_snapshot_load_origin_on(
+                            connection,
+                            &item.project_id,
+                        ) {
+                            Ok(origin) => Some(origin),
+                            Err(
+                                StoreError::InvalidWork(_)
+                                | StoreError::InvalidWorkProjection(_)
+                                | StoreError::InvalidStoredKey(_)
+                                | StoreError::ObjectKindMismatch { .. }
+                                | StoreError::Json(_),
+                            ) => None,
+                            Err(error) => return Err(error),
+                        };
+                        entry.insert(loaded)
+                    }
+                };
+                let matches_load = load.as_ref().is_some_and(|load| {
+                    item.created_by == load.actor
+                        && item.created_at == load.loaded_at
+                        && item.updated_at == load.loaded_at
+                        && item.acceptance_bindings.is_empty()
+                });
+                if !matches_load {
+                    invalid.push(format!("work_restored_record:{work_id:?}:load_attribution"));
+                    continue;
+                }
+            }
         }
         work_items.insert(work_id.0.to_string(), serde_json::to_value(&item)?);
 

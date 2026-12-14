@@ -490,36 +490,45 @@ fn criterion_disclosure_composes_child_diagnostic_failure_with_available_or_unav
 }
 
 #[test]
-fn done_retains_success_when_real_child_diagnostics_find_damaged_canonical_data() {
+fn done_retains_success_when_real_child_diagnostics_find_damaged_projection_data() {
     let (_directory, verbs, path, project) = fixture();
     let parent = add(&verbs, "Parent", None, false, 0);
     let child = add(&verbs, "Optional child", Some(&parent), true, 1);
+    let mut store = SqliteStore::open(&path).unwrap();
+    let child_item = store.resolve_work_ref(&project, &child).unwrap();
+    store
+        .add_work_blocker(
+            &crate::AddWorkBlockerRequest {
+                work_id: child_item.work_id,
+                expected_work_revision: child_item.revision,
+                kind: crate::domain::WorkBlockerKind::Manual,
+                detail: "optional child blocker".into(),
+                authority: crate::WorkPlanningAuthority::Project,
+                actor: child_item.created_by.clone(),
+                idempotency_key: "optional-child-blocker".into(),
+                blocked_at: at(1),
+            },
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
     claim_for_completion(&verbs, &parent, 2);
-    let store = SqliteStore::open(&path).unwrap();
-    let parent_id = store.resolve_work_ref(&project, &parent).unwrap().work_id;
-    let child_id = store.resolve_work_ref(&project, &child).unwrap().work_id;
     let connection = rusqlite::Connection::open(&path).unwrap();
-    let (hash, original): (String, Vec<u8>) = connection
+    let (blocker_id, original): (String, Vec<u8>) = connection
         .query_row(
-            "SELECT object.object_id, object.canonical_json
-         FROM work_feed_entries entry JOIN objects object USING (object_id)
-         WHERE entry.feed_kind = 'project' AND entry.work_id = ?1
-           AND entry.object_kind = 'work_event' ORDER BY entry.position DESC LIMIT 1",
-            [child_id.0.to_string()],
+            "SELECT blocker_id, blocker_json FROM work_blockers WHERE work_id = ?1",
+            [child_item.work_id.0.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     // The fixture is healthy through admission. Inject the storage fault only
-    // once the parent's completed row is persisted, after seal validation;
-    // the existing child projection still decodes in the refreshed parent.
-    // Both interpolated identifiers are runtime-derived trusted UUID/hash data.
+    // once the parent's completion commits, after seal validation; the child's
+    // active blocker row is read only during post-completion child diagnostics.
     connection
         .execute_batch(&format!(
-            "CREATE TRIGGER damage_optional_event AFTER UPDATE ON work_items
-         WHEN NEW.work_id = '{}' AND NEW.lifecycle = 'completed'
-         BEGIN UPDATE objects SET canonical_json = CAST('{{}}' AS BLOB)
-         WHERE object_id = '{hash}'; END;",
-            parent_id.0,
+            "CREATE TRIGGER damage_optional_blocker AFTER INSERT ON work_operation_results
+         WHEN NEW.operation = 'complete_work'
+         BEGIN UPDATE work_blockers SET blocker_json = CAST('{{}}' AS BLOB)
+         WHERE blocker_id = '{blocker_id}'; END;",
         ))
         .unwrap();
     let receipt = finish(&verbs, &parent, 3);
@@ -531,11 +540,11 @@ fn done_retains_success_when_real_child_diagnostics_find_damaged_canonical_data(
     assert!(receipt.value.get("child_obligations").is_none());
     assert!(receipt.value.get("seal").is_some());
     assert!(!receipt.text().contains("--detach"));
-    assert!(!receipt.text().contains(&hash));
+    assert!(!receipt.text().contains(&blocker_id));
     let damaged: Vec<u8> = connection
         .query_row(
-            "SELECT canonical_json FROM objects WHERE object_id = ?1",
-            [&hash],
+            "SELECT blocker_json FROM work_blockers WHERE blocker_id = ?1",
+            [&blocker_id],
             |row| row.get(0),
         )
         .unwrap();
@@ -547,12 +556,12 @@ fn done_retains_success_when_real_child_diagnostics_find_damaged_canonical_data(
     // Restore only the test-injected fault, then prove the completion itself
     // has a healthy seal and did not dispose the optional child.
     connection
-        .execute_batch("DROP TRIGGER damage_optional_event")
+        .execute_batch("DROP TRIGGER damage_optional_blocker")
         .unwrap();
     connection
         .execute(
-            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
-            rusqlite::params![original, hash],
+            "UPDATE work_blockers SET blocker_json = ?1 WHERE blocker_id = ?2",
+            rusqlite::params![original, blocker_id],
         )
         .unwrap();
     assert_eq!(

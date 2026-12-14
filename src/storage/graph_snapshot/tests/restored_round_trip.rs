@@ -190,6 +190,55 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
     assert_eq!(history.notes[0].refs, ["review:open-item"]);
     let bytes = serde_json::to_vec_pretty(&saved.document).expect("serialize snapshot");
 
+    // Operational reads stay projection-only, while graph save refuses a
+    // divergent native work_items projection before writing any artifact or
+    // save audit.
+    let native_root = source.get_work_item(root.work_id).expect("native root");
+    let native_root_json = serde_json::to_vec(&native_root).expect("serialize native root");
+    let mut native_tamper = native_root.clone();
+    native_tamper.title = "native-projection-tamper".into();
+    source
+        .connection
+        .execute(
+            "UPDATE work_items SET item_json = ?2 WHERE work_id = ?1",
+            rusqlite::params![
+                root.work_id.0.to_string(),
+                serde_json::to_vec(&native_tamper).expect("serialize native tamper")
+            ],
+        )
+        .expect("tamper native projection");
+    assert_eq!(
+        source
+            .get_work_item(root.work_id)
+            .expect("projection-only native read")
+            .title,
+        "native-projection-tamper"
+    );
+    assert!(matches!(
+        source.save_work_graph_snapshot(
+            &project,
+            &actor("save-session"),
+            None,
+            WorkGraphSnapshotDestinationKind::Stdout,
+            at(3),
+            &DevelopmentNoopRedactor,
+        ),
+        Err(StoreError::InvalidWorkProjection(_))
+    ));
+    source
+        .connection
+        .execute(
+            "UPDATE work_items SET item_json = ?2 WHERE work_id = ?1",
+            rusqlite::params![root.work_id.0.to_string(), &native_root_json],
+        )
+        .expect("restore native projection");
+    assert!(
+        source
+            .verify_all()
+            .expect("native source healthy after restore")
+            .is_healthy()
+    );
+
     let mut restored = SqliteStore::open_in_memory().expect("restored store");
     let preview = restored
         .load_work_graph_snapshot(
@@ -252,7 +301,21 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
     assert!(ready.work.active_run_id.is_none());
     assert_eq!(ready.availability, crate::WorkAvailability::Blocked);
     assert_eq!(ready.blocked_by, vec![prerequisite.work_id]);
+    assert!(
+        restored
+            .verify_all()
+            .expect("healthy baseline")
+            .is_healthy()
+    );
     let original_item_json = serde_json::to_vec(&ready.work).expect("serialize restored item");
+    let assert_doctor_detects = |store: &SqliteStore, label: &str| {
+        let report = store.verify_all().expect("doctor report");
+        assert!(!report.is_healthy(), "doctor missed {label}");
+        assert!(
+            !report.invalid_work_records.is_empty(),
+            "doctor must report invalid work record for {label}: {report:?}"
+        );
+    };
     let mut tampered_item = ready.work.clone();
     tampered_item.title = "projection-only tamper".into();
     restored
@@ -265,11 +328,25 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
             ],
         )
         .expect("tamper restored projection");
+    assert_eq!(
+        restored
+            .get_work_item(root.work_id)
+            .expect("projection-only restored read")
+            .title,
+        "projection-only tamper"
+    );
     assert!(matches!(
-        restored.get_work_item(root.work_id),
-        Err(StoreError::InvalidWorkProjection(message))
-            if message.contains("canonical restored record")
+        restored.save_work_graph_snapshot(
+            &project,
+            &actor("save-session"),
+            None,
+            WorkGraphSnapshotDestinationKind::Stdout,
+            at(6),
+            &DevelopmentNoopRedactor,
+        ),
+        Err(StoreError::InvalidWorkProjection(_))
     ));
+    assert_doctor_detects(&restored, "title tamper");
     restored
         .connection
         .execute(
@@ -277,25 +354,6 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
             rusqlite::params![root.work_id.0.to_string(), &original_item_json],
         )
         .expect("restore projected item");
-    let assert_claim_refuses_projection = |store: &mut SqliteStore, key: &str| {
-        assert!(matches!(
-            store.claim_work(
-                &ClaimWorkRequest {
-                    work_id: root.work_id,
-                    expected_work_revision: 1,
-                    expected_run_id: None,
-                    holder: crate::SessionId("tamper-session".into()),
-                    ttl_seconds: 300,
-                    recovery_reason: None,
-                    actor: actor("tamper-session"),
-                    idempotency_key: key.into(),
-                    claimed_at: at(6),
-                },
-                &DevelopmentNoopRedactor,
-            ),
-            Err(StoreError::InvalidWorkProjection(_))
-        ));
-    };
     let mut schema_tamper = ready.work.clone();
     schema_tamper.schema_version += 1;
     restored
@@ -308,7 +366,28 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
             ],
         )
         .expect("tamper restored schema");
-    assert_claim_refuses_projection(&mut restored, "claim-schema-tamper");
+    assert_doctor_detects(&restored, "schema tamper");
+    let mut binding_tamper = ready.work.clone();
+    binding_tamper
+        .acceptance_bindings
+        .push(crate::domain::AcceptanceBinding {
+            criterion: 1,
+            requirement: crate::domain::VerificationRequirement {
+                check_kind: crate::domain::VerificationKind::Test,
+                check_fingerprint: None,
+            },
+        });
+    restored
+        .connection
+        .execute(
+            "UPDATE work_items SET item_json = ?2 WHERE work_id = ?1",
+            rusqlite::params![
+                root.work_id.0.to_string(),
+                serde_json::to_vec(&binding_tamper).expect("serialize binding tamper")
+            ],
+        )
+        .expect("tamper restored bindings");
+    assert_doctor_detects(&restored, "acceptance binding tamper");
     let mut attribution_tamper = ready.work.clone();
     attribution_tamper.created_by = actor("invented-loader");
     restored
@@ -321,7 +400,7 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
             ],
         )
         .expect("tamper restored attribution");
-    assert_claim_refuses_projection(&mut restored, "claim-attribution-tamper");
+    assert_doctor_detects(&restored, "attribution tamper");
     for (name, created_at, updated_at) in [
         ("created-at", at(4), ready.work.updated_at),
         ("updated-at", ready.work.created_at, at(7)),
@@ -342,7 +421,7 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
                 ],
             )
             .expect("tamper both timestamp projections consistently");
-        assert_claim_refuses_projection(&mut restored, name);
+        assert_doctor_detects(&restored, name);
     }
     restored
         .connection
@@ -379,7 +458,7 @@ fn save_load_save_recreates_inert_work_and_preserves_restored_records() {
             ],
         )
         .expect("tamper restored relation projection");
-    assert_claim_refuses_projection(&mut restored, "claim-relation-tamper");
+    assert_doctor_detects(&restored, "relation tamper");
     restored
         .connection
         .execute(

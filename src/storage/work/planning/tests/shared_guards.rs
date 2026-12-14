@@ -199,8 +199,7 @@ fn shared_prerequisite_guards_refuse_self_add_and_remove_before_writes() {
         ));
         let mut basis = PlanRelationBasis {
             work_id: root.work_id,
-            basis: validated_current_work_relation_basis(&transaction, root.work_id)
-                .expect("basis"),
+            basis: projected_work_relation_basis(&transaction, root.work_id).expect("basis"),
         };
         let before_basis = serde_json::to_value(&basis.basis).expect("before basis");
         assert!(matches!(

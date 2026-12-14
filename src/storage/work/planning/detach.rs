@@ -10,8 +10,7 @@ use super::{
     WorkOrigin, WorkRunState, WorkTransition, append_work_event, assert_revision, create_root_on,
     inspect_work_request, load_active_blocker_projections, load_work_claim_optional,
     load_work_item, load_work_run, normalize_text, persist_operation_result, persist_work_item,
-    persist_work_run, replay_operation, request_object, require_work_item_relation_integrity,
-    short_ref,
+    persist_work_run, replay_operation, request_object, short_ref,
 };
 use super::{persist_root_execution, waive_root_contributor};
 use crate::RootExecutionState;
@@ -272,7 +271,6 @@ fn validate_detach_on(
             ));
         }
     }
-    require_work_item_relation_integrity(connection, item.work_id)?;
     let blockers = load_active_blocker_projections(connection, item.work_id)?;
     if !blockers.is_empty() {
         return Err(refuse(

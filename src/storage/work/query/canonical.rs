@@ -2,8 +2,7 @@
 
 use super::{
     CanonicalObject, Connection, ObjectId, OptionalExtension, StoreError, WorkEvent, WorkId,
-    WorkItem, latest_canonical_work_event_for_item_optional, latest_restored_record,
-    load_work_item, params, query_row_with_cost,
+    WorkItem, load_work_item, params, query_row_with_cost,
 };
 
 #[cfg(test)]
@@ -372,70 +371,21 @@ pub(in crate::storage::work) fn load_work_item_projection(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<WorkItem, StoreError> {
-    let row: Option<(Vec<u8>, bool)> = query_row_with_cost(connection, "work_item_projection",
-            "SELECT item_json,
-                    work_id = json_extract(item_json, '$.work_id') AND
-                    project_id = json_extract(item_json, '$.project_id') AND
-                    short_ref = json_extract(item_json, '$.short_ref') AND
-                    root_id = json_extract(item_json, '$.root_id') AND
-                    COALESCE(parent_id, '') = COALESCE(json_extract(item_json, '$.parent_id'), '') AND
-                    child_requirement = json_extract(item_json, '$.child_requirement') AND
-                    lifecycle = json_extract(item_json, '$.lifecycle') AND
-                    priority = json_extract(item_json, '$.priority') AND
-                    COALESCE(assigned_to, '') = COALESCE(json_extract(item_json, '$.assigned_to'), '') AND
-                    COALESCE(deferred_until_ms, -1) = COALESCE(
-                        CAST(strftime('%s', json_extract(item_json, '$.deferred_until')) AS INTEGER) * 1000
-                        + CASE WHEN instr(json_extract(item_json, '$.deferred_until'), '.') > 0
-                            THEN CAST(substr(
-                                substr(
-                                    json_extract(item_json, '$.deferred_until'),
-                                    instr(json_extract(item_json, '$.deferred_until'), '.') + 1,
-                                    instr(json_extract(item_json, '$.deferred_until'), 'Z')
-                                        - instr(json_extract(item_json, '$.deferred_until'), '.') - 1
-                                ) || '000', 1, 3
-                            ) AS INTEGER)
-                            ELSE 0 END, -1) AND
-                    revision = json_extract(item_json, '$.revision') AND
-                    COALESCE(active_run_id, '') = COALESCE(json_extract(item_json, '$.active_run_id'), '') AND
-                    COALESCE(superseded_by, '') = COALESCE(json_extract(item_json, '$.superseded_by'), '') AND
-                    COALESCE(source_snapshot_id, '') = COALESCE(json_extract(item_json, '$.source_snapshot_id'), '') AND
-                    created_at_ms = CAST(strftime('%s', json_extract(item_json, '$.created_at')) AS INTEGER) * 1000
-                        + CASE WHEN instr(json_extract(item_json, '$.created_at'), '.') > 0
-                            THEN CAST(substr(
-                                substr(
-                                    json_extract(item_json, '$.created_at'),
-                                    instr(json_extract(item_json, '$.created_at'), '.') + 1,
-                                    instr(json_extract(item_json, '$.created_at'), 'Z')
-                                        - instr(json_extract(item_json, '$.created_at'), '.') - 1
-                                ) || '000', 1, 3
-                            ) AS INTEGER)
-                            ELSE 0 END AND
-                    updated_at_ms = CAST(strftime('%s', json_extract(item_json, '$.updated_at')) AS INTEGER) * 1000
-                        + CASE WHEN instr(json_extract(item_json, '$.updated_at'), '.') > 0
-                            THEN CAST(substr(
-                                substr(
-                                    json_extract(item_json, '$.updated_at'),
-                                    instr(json_extract(item_json, '$.updated_at'), '.') + 1,
-                                    instr(json_extract(item_json, '$.updated_at'), 'Z')
-                                        - instr(json_extract(item_json, '$.updated_at'), '.') - 1
-                                ) || '000', 1, 3
-                            ) AS INTEGER)
-                            ELSE 0 END
-             FROM work_items WHERE work_id = ?1",
-            [work_id.0.to_string()],
-            |row| Ok((super::super::search_budget::blob(connection, row, 0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (bytes, scalar_bound) = row.ok_or(StoreError::WorkNotFound(work_id))?;
+    let row: Option<Vec<u8>> = query_row_with_cost(
+        connection,
+        "work_item_projection",
+        "SELECT item_json FROM work_items WHERE work_id = ?1",
+        [work_id.0.to_string()],
+        |row| super::super::search_budget::blob(connection, row, 0),
+    )
+    .optional()?;
+    let bytes = row.ok_or(StoreError::WorkNotFound(work_id))?;
     #[cfg(test)]
     WORK_ITEM_PROJECTION_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
     let item: WorkItem = serde_json::from_slice(&bytes)?;
-    if !scalar_bound
-        || item.work_id != work_id
-        || item.schema_version != crate::schema::SCHEMA_VERSION
-    {
+    if item.work_id != work_id || item.schema_version != crate::schema::SCHEMA_VERSION {
         return Err(StoreError::InvalidWorkProjection(format!(
-            "work item {work_id:?} differs from its scalar projection binding"
+            "work item {work_id:?} differs from its projection binding"
         )));
     }
     Ok(item)
@@ -445,46 +395,7 @@ pub(super) fn load_work_item_on_snapshot(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<WorkItem, StoreError> {
-    let item = load_work_item_projection(connection, work_id)?;
-    if let Some(event) = latest_canonical_work_event_for_item_optional(connection, work_id)? {
-        super::super::task_sync::reported::validate_on(connection, &event)?;
-        if event.work != item {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "work item {work_id:?} differs from its latest canonical event"
-            )));
-        }
-    } else {
-        let Some((record_id, record)) = latest_restored_record(connection, work_id)? else {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "work item {work_id:?} has neither canonical native nor restored history"
-            )));
-        };
-        if !crate::graph_snapshot::restored_item_basis_matches(
-            &record.item,
-            &record.project_id,
-            &item,
-        ) {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "work item {work_id:?} differs from its canonical restored record"
-            )));
-        }
-        if !super::super::task_sync::validate_item_origin(connection, &record_id, &record, &item)? {
-            let load = super::super::super::graph_snapshot::work_graph_snapshot_load_origin_on(
-                connection,
-                &item.project_id,
-            )?;
-            if item.created_by != load.actor
-                || item.created_at != load.loaded_at
-                || item.updated_at != load.loaded_at
-            {
-                return Err(StoreError::InvalidWorkProjection(format!(
-                    "work item {work_id:?} differs from its canonical load attribution"
-                )));
-            }
-        }
-        super::super::planning::validated_current_work_relation_basis(connection, work_id)?;
-    }
-    Ok(item)
+    load_work_item_projection(connection, work_id)
 }
 
 pub(super) fn native_work_event_optional(

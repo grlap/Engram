@@ -7,7 +7,6 @@ use super::{
     SqliteStore, StoreError, Transaction, Utc, WorkBlocker, WorkEventDraft, WorkId, WorkItem,
     WorkLifecycle, WorkPlanningAuthority, WorkTransition, active_run_snapshot, append_work_event,
     load_work_item, params, persist_work_item, refresh_work_catalog_projection,
-    require_work_item_relation_integrity,
 };
 
 fn admitted_item(transaction: &Transaction<'_>, id: WorkId) -> Result<WorkItem, StoreError> {
@@ -67,7 +66,6 @@ pub(in crate::storage::work) fn apply_folder_blocker_on(
     at: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let mut item = admitted_item(transaction, id)?;
-    require_work_item_relation_integrity(transaction, id)?;
     let blocker = if let Some(incoming) = added {
         if incoming.blocker_id != blocker_id {
             return Err(StoreError::InvalidWorkProjection(

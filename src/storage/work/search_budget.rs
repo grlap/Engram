@@ -442,15 +442,6 @@ pub(crate) fn record_row(connection: &Connection, row: &Row<'_>) -> rusqlite::Re
     Ok(())
 }
 
-/// Retain a JSON projection and its SQL binding check after charging its row.
-pub(crate) fn bound_json_row(
-    connection: &Connection,
-    row: &Row<'_>,
-) -> rusqlite::Result<(Vec<u8>, bool)> {
-    record_row(connection, row)?;
-    Ok((row.get(0)?, row.get(1)?))
-}
-
 /// Check length and charge bytes before cloning the SQLite-owned blob.
 pub(crate) fn blob(
     connection: &Connection,

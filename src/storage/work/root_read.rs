@@ -117,7 +117,11 @@ impl RootReadScope<'_> {
         id: RootExecutionId,
     ) -> Result<Rc<RootExecution>, StoreError> {
         let root = self.projected(id)?;
-        query::verify_root_execution_reference_on(self.connection, &root.address)?;
+        root_state::require_latest_generation(
+            self.connection,
+            root.value.root_id,
+            root.value.generation,
+        )?;
         Ok(Rc::clone(&root.value))
     }
 
@@ -139,7 +143,6 @@ impl RootReadScope<'_> {
                 "active root execution differs from its root binding".into(),
             ));
         }
-        query::verify_root_execution_reference_on(self.connection, &root.address)?;
         Ok(Some(Rc::clone(&root.value)))
     }
 
@@ -148,11 +151,6 @@ impl RootReadScope<'_> {
         id: RootExecutionId,
     ) -> Result<Rc<RootExecution>, StoreError> {
         let root = self.projected(id)?;
-        query::verify_retained_root_execution_reference_on(
-            self.connection,
-            &root.value,
-            &root.address,
-        )?;
         Ok(Rc::clone(&root.value))
     }
 }

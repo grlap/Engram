@@ -20,7 +20,7 @@ fn canonical_work_events_reject_blank_asserted_identity() {
 }
 
 #[test]
-fn indexed_feed_work_identity_is_fail_closed_and_doctor_visible() {
+fn indexed_feed_work_identity_drift_is_doctor_visible() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let root = store
         .create_work(
@@ -51,10 +51,12 @@ fn indexed_feed_work_identity_is_fail_closed_and_doctor_visible() {
         )
         .expect("corrupt indexed work identity");
 
-    assert!(matches!(
-        store.get_work_item(root.work_id),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
+    // Operational reads trust the work_items projection without scanning
+    // work_feed_entries; engram doctor (verify_all) catches the feed drift.
+    let operational = store
+        .get_work_item(root.work_id)
+        .expect("operational read trusts work_items projection");
+    assert_eq!(operational.work_id, root.work_id);
     let report = store.verify_all().expect("feed identity report");
     assert!(
         report

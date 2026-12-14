@@ -101,11 +101,6 @@ fn disarm(store: &SqliteStore, before: &'static [&'static str]) {
     }
 }
 
-/// The statement every canonical feed-head lookup runs: the latest event on
-/// one feed that carries a given snapshot (run, claim or root execution).
-pub(crate) const FEED_SNAPSHOT_HEAD: &[&str] =
-    &["json_type(object.canonical_json, ?3) IS NOT NULL"];
-
 /// The statement that reads one item's latest canonical event on the
 /// project feed.
 pub(crate) const ITEM_FEED_HEAD: &[&str] = &[

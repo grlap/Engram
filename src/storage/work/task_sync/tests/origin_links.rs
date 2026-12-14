@@ -101,9 +101,8 @@ fn task_sync_primary_key_lookup_refuses_wrong_missing_and_duplicate_links() {
                 ],
             )
             .unwrap();
-        assert!(store.get_work_item(item.work_id).is_err(), "{case}");
-        // Export reaches the same binding refusal through its origin checks
-        // and reports it as an origin mismatch.
+        // Export reaches the binding refusal through its origin checks
+        // and reports it as an origin mismatch, and doctor flags the graph.
         let error = store
             .export_task_tree(&tree.project.project_id)
             .unwrap_err();
@@ -217,15 +216,64 @@ fn task_sync_misordered_scope_drop_cannot_remove_a_fresh_transaction_scope() {
     let stale = origin::enter_origin_scope(&second.connection).unwrap();
     drop(outer);
     first.connection.execute_batch("ROLLBACK; BEGIN").unwrap();
+    let item = first.get_work_item(tree.tasks[0].id).unwrap();
     let fresh = origin::enter_origin_scope(&first.connection).unwrap();
     origin::DECODES.with(|count| count.set(0));
-    first.get_work_item(tree.tasks[0].id).unwrap();
+    origin::for_item(&first.connection, &item).unwrap();
     drop(stale);
-    first.get_work_item(tree.tasks[0].id).unwrap();
+    origin::for_item(&first.connection, &item).unwrap();
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 1);
     drop(fresh);
     first.connection.execute_batch("ROLLBACK").unwrap();
     second.connection.execute_batch("ROLLBACK").unwrap();
     // Requiring a real transaction stays enforced after misordered cleanup.
     assert!(origin::enter_origin_scope(&first.connection).is_err());
+}
+
+#[test]
+fn doctor_detects_imported_item_timestamp_and_acceptance_binding_drift() {
+    for case in ["submillisecond_timestamp", "acceptance_bindings"] {
+        let tree = candidate();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        import(&mut store, &tree);
+        assert!(store.verify_all().unwrap().is_healthy(), "{case}");
+        let work_id = tree.tasks[0].id;
+        let mut item = store.get_work_item(work_id).unwrap();
+        match case {
+            "submillisecond_timestamp" => {
+                // Shift sub-millisecond nanoseconds so created_at_ms stays equal
+                // while item.created_at disagrees with origin.imported_at.
+                item.created_at += chrono::Duration::nanoseconds(123);
+            }
+            "acceptance_bindings" => {
+                item.acceptance_bindings
+                    .push(crate::domain::AcceptanceBinding {
+                        criterion: 1,
+                        requirement: crate::domain::VerificationRequirement {
+                            check_kind: crate::domain::VerificationKind::Test,
+                            check_fingerprint: None,
+                        },
+                    });
+            }
+            _ => unreachable!(),
+        }
+        let mutated = serde_json::to_vec(&item).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE work_items SET item_json = ?2 WHERE work_id = ?1",
+                rusqlite::params![work_id.0.to_string(), mutated],
+            )
+            .unwrap();
+        let report = store.verify_all().unwrap();
+        assert!(!report.is_healthy(), "{case}");
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|entry| entry == &format!("work_restored_record:{work_id:?}:import_origin")),
+            "{case}: expected import_origin finding, got {:?}",
+            report.invalid_work_records
+        );
+    }
 }

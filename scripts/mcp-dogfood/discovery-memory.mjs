@@ -1572,12 +1572,9 @@ test("stranded descendant remedies and unavailable diagnostics agree on CLI and 
     assert.equal(projectDirectory.length, 1);
     const {DatabaseSync} = await import("node:sqlite");
     database = new DatabaseSync(join(engramHome, "projects", projectDirectory[0].name, "engram.db"));
-    const event = database.prepare(`SELECT object_id, canonical_json FROM work_feed_entries
-      JOIN objects USING(object_id) JOIN work_items USING(work_id)
-      WHERE feed_kind = 'project' AND short_ref = ? AND work_feed_entries.object_kind = 'work_event'
-      ORDER BY position DESC LIMIT 1`).get(child);
-    assert.ok(event);
-    database.prepare("UPDATE objects SET canonical_json = ? WHERE object_id = ?").run(Buffer.from("{}"), event.object_id);
+    const item = database.prepare("SELECT work_id, item_json FROM work_items WHERE short_ref = ?").get(child);
+    assert.ok(item);
+    database.prepare("UPDATE work_items SET item_json = ? WHERE work_id = ?").run(Buffer.from("{}"), item.work_id);
     await check(true);
     const contextArguments = ["--peek", "--context-generation", `stranded-unavailable-${Date.now()}`];
     const contextNudge = cliWord(engramHome, "participant", "next", ...contextArguments);
@@ -1587,9 +1584,12 @@ test("stranded descendant remedies and unavailable diagnostics agree on CLI and 
     assert.ok(contextNudge.stdout.includes(focus));
     assert.ok(contextNudge.stdout.includes(ready));
     const refused = await client.call("update", {work_ref: child, action: "detach", reason: "Must remain strict"});
-    assert.equal(refused.isError, true);
-    assert.notEqual(cliWord(engramHome, "participant", "update", child, "--detach", "Must remain strict").status, 0);
-    database.prepare("UPDATE objects SET canonical_json = ? WHERE object_id = ?").run(event.canonical_json, event.object_id);
+    const refusedError = structuredError(refused, "engram_store_error");
+    assert.match(refusedError.message, /failed to parse JSON:/);
+    const cliRefused = cliWord(engramHome, "participant", "update", child, "--detach", "Must remain strict");
+    assert.notEqual(cliRefused.status, 0);
+    assert.match(cliRefused.stderr, /failed to parse JSON:/);
+    database.prepare("UPDATE work_items SET item_json = ? WHERE work_id = ?").run(item.item_json, item.work_id);
     database.close();
     database = undefined;
     assert.deepEqual(cliJson(engramHome, "writer", "show", child).status, childBefore.status);

@@ -608,11 +608,9 @@ fn advisory_child_readiness_requires_execution_seal_membership() {
 }
 
 #[test]
-fn advisory_entrypoints_refuse_projection_only_waiver_drift() {
-    // Expect load_root_execution/active_root_execution_optional's exact
-    // canonical-binding refusals, after each member's own hash is valid.
-    // The two current_waiver_guards_* tests exercise the new helper branches.
+fn doctor_detects_projection_only_waiver_drift() {
     let fixture = Fixture::new();
+    assert!(fixture.store.verify_all().unwrap().is_healthy());
     for (path, value) in [
         ("$.value.work_revision", serde_json::json!(0)),
         ("$.value.reason", serde_json::json!("")),
@@ -675,25 +673,16 @@ fn advisory_entrypoints_refuse_projection_only_waiver_drift() {
                 1
             );
         }
-        let readiness_error = fixture
-            .store
-            .work_completion_readiness(fixture.root.work_id, &fixture.claim.holder, at(32))
-            .expect_err("readiness refuses unbound execution");
-        let waiver_error = fixture
-            .store
-            .waivable_required_children(&fixture.root, 8)
-            .expect_err("waiver listing refuses unbound execution");
-        for error in [readiness_error, waiver_error] {
-            let expected = if path == "$.project_id" {
-                "root state: head identity or generation mismatch"
-            } else {
-                "root state: current members differ from full-state checksum"
-            };
-            assert!(
-                matches!(&error, StoreError::InvalidWorkProjection(reason) if reason == expected),
-                "{error:?}"
-            );
-        }
+        let report = fixture.store.verify_all().unwrap();
+        assert!(!report.is_healthy(), "doctor missed drift at {path}");
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|finding| finding.contains("work_root")),
+            "doctor must flag work_root drift for {path}: {:?}",
+            report.invalid_work_records
+        );
         restore_savepoint(&fixture.store);
     }
 }

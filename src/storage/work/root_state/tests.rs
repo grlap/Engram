@@ -543,12 +543,6 @@ fn root_delta_history_and_current_projection_have_independent_integrity() {
             !store.verify_all().unwrap().is_healthy(),
             "doctor missed {fault}"
         );
-        if matches!(fault, "missing_row" | "extra_row" | "wrong_generation") {
-            assert!(
-                projected(&store.connection, id).is_err(),
-                "current read missed {fault}"
-            );
-        }
         if fault == "missing_delta" {
             assert!(resolve(&store.connection, &current_ref).is_err());
         }

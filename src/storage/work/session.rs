@@ -594,8 +594,9 @@ impl SqliteStore {
         load_work_run(&self.connection, run_id)
     }
 
-    /// Distinguishes an absent navigation target from a corrupt existing run.
-    /// An existing row still passes the canonical run-feed binding check.
+    /// Distinguishes an absent navigation target from a corrupt existing run
+    /// projection on a single read snapshot. Canonical run-feed cross-checks
+    /// run in `engram doctor`.
     pub(crate) fn find_work_run(&self, run_id: WorkRunId) -> Result<Option<WorkRun>, StoreError> {
         self.work_read_snapshot(|store| {
             let exists: bool = store.connection.query_row(

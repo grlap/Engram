@@ -866,7 +866,7 @@ fn criterion_disclosure_zero_criteria_emit_nothing_and_omissions_merge_exactly()
 }
 
 #[test]
-fn criterion_disclosure_damaged_native_run_refuses_without_writes() {
+fn criterion_disclosure_damaged_native_run_degrades_without_writes() {
     let (_directory, verbs, path, project) = fixture();
     let reference = claimed(&verbs, vec!["delivered".into()]);
     verbs
@@ -883,7 +883,7 @@ fn criterion_disclosure_damaged_native_run_refuses_without_writes() {
         .unwrap();
     let store = SqliteStore::open(&path).unwrap();
     let work = store.resolve_work_ref(&project, &reference).unwrap();
-    let run = store.latest_work_run(work.work_id).unwrap().unwrap();
+    assert!(store.verify_all().unwrap().is_healthy());
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection.execute(
         "UPDATE work_runs SET completion_seal_id = NULL, run_json = CAST(json_set(run_json, '$.completion_seal', NULL) AS BLOB) WHERE work_id = ?1",
@@ -897,16 +897,22 @@ fn criterion_disclosure_damaged_native_run_refuses_without_writes() {
             ..crate::verbs::ShowInput::default()
         },
     ] {
-        let error = verbs.show_records(&reference, &input, at(3)).unwrap_err();
-        let expected = format!(
-            "work run {:?} differs from its scalar or canonical event binding",
-            run.run_id
-        );
-        assert!(
-            matches!(error.error, StoreError::InvalidWorkProjection(ref reason) if reason == &expected),
-            "unexpected refusal: {error:?}"
+        let receipt = verbs.show_records(&reference, &input, at(3)).unwrap();
+        assert_eq!(
+            receipt.value["acceptance_evidence_error_class"],
+            "work_projection_invalid"
         );
     }
+    let report = store.verify_all().unwrap();
+    assert!(!report.is_healthy());
+    assert!(
+        report
+            .invalid_work_records
+            .iter()
+            .any(|finding| finding.starts_with("work_run:")),
+        "doctor must flag damaged work_runs completion_seal: {:?}",
+        report.invalid_work_records
+    );
     assert_eq!(
         crate::storage::test_database_shape_snapshot(&connection).unwrap(),
         before

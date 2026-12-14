@@ -43,8 +43,10 @@ incremental heads. A `WorkEvent` carries the root identity, generation and
 head address, not a copy of every root collection. `work_root_executions`
 stores fixed metadata and that address; `work_root_members` stores individual
 typed facts. A mutation inserts/deletes only changed members and updates the
-fixed header. The complete assembled state must match the head's checksum.
-The checksum is not a stored-object address. Live completion uses a narrower
+fixed header, computing the full-state checksum on write for the new canonical
+delta head. Operational reads decode the local projection rows directly without
+re-hashing members or re-checking canonical event heads. The checksum is not a
+stored-object address. Live completion uses a narrower
 waiver fact proof: one fully checked current state, exact ancestor additions,
 and no later removal, including remove/re-add. It checks the canonical delta
 chain but not its historical full-state checksums. Doctor and graph export
@@ -353,9 +355,14 @@ compare-and-swap over the confirmed cursor, absence of another pending page,
 focused work id, and bound task. The current schema also requires verified
 work-id and relation-fingerprint bindings on every work-event feed entry,
 normalized catalog projections, typed verification/environment evidence, and
-obligation state. Operational reads
-verify the item head, relation fingerprint, and active projection rows before decoding
-them. Every work mutation rechecks inside its write transaction that durable
+obligation state. Operational work reads trust atomically maintained local
+projections (`work_items`, `work_runs`, `work_claims`, `work_root_executions`,
+`work_root_members`, `work_prerequisites`, `work_blockers`, and the
+`work_task_sync_evidence_imported` partition key) directly without secondary
+canonical `objects` cross-checks, while `engram doctor` verifies every item,
+run, claim, root, partition, and relation projection against canonical history
+(see [local database trust boundary](security-and-trust.md#local-database-trust-boundary)).
+Every work mutation rechecks inside its write transaction that durable
 schema metadata still names the generation understood by that opener.
 
 Projection blobs have an explicit per-column convention. Mutable
@@ -495,11 +502,13 @@ known members are refused before a `Value` could collapse them. Hash, kind, rela
 and authority bindings are still verified independently; neither verification
 nor repair rewrites canonical objects to fill those defaults.
 
-Ordinary lifecycle mutations validate the exact canonical item/run/root/claim,
-handoff, authority, and relation basis they consume under the write lock. A
-corrupt target projection therefore cannot be promoted into fresh canonical
-history, while unrelated project history does not make every mutation slower.
-The exhaustive reconstruction remains an operator `doctor` and recovery check.
+Ordinary lifecycle mutations update canonical history and local item/run/root/claim
+and relation projections atomically under the write lock, trusting local
+projections operationally without re-verifying historical canonical objects on
+hot reads and writes (see
+[local database trust boundary](security-and-trust.md#local-database-trust-boundary)).
+Exhaustive canonical-vs-projection reconstruction remains an explicit `doctor`
+and recovery check.
 
 Completed `work_protocol_attempts` retain their request fingerprint and exact bounded
 caller-visible response, but discard the inferred basis. The doctor decodes

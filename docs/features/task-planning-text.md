@@ -1445,11 +1445,13 @@ graph-load records and origins keep their bytes and interpretation. The new
 origin is distinct from a graph-load audit; import creates no fabricated load
 receipt and no new table, column or index.
 The local task's import attribution holds the minted origin id as a derived
-provenance link. Reads fetch that origin by primary key and validate its restored
-record back-reference. Doctor, import admission and graph-save integrity audits
-enumerate all origins for duplicate and graph checks; ordinary reads, planning
-export and ordinary mutations use primary-key lookup. This local link never
-enters the shared task text.
+provenance link. Ordinary operational reads and mutations trust the local task
+projection under the
+[local database trust boundary](security-and-trust.md#local-database-trust-boundary),
+while planning export looks up the origin by primary key and validates its
+restored-record back-reference, and doctor, import admission, and graph-save
+integrity audits enumerate and verify all origins for duplicate, projection, and
+graph checks. This local link never enters the shared task text.
 
 Historical actor storage requires a session-shaped binding. Shared blocker and
 completion attribution uses the fixed `task-sync-reported` marker locally to

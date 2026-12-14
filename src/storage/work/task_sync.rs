@@ -41,7 +41,7 @@ pub(in crate::storage) use ledger::verify_exchange;
 pub(crate) use origin::OriginScopeGuard;
 pub(in crate::storage) use origin::enter_origin_scope;
 pub(super) use origin::original_acceptance_bindings;
-pub(super) use origin::validate_item_origin;
+pub(in crate::storage::work) use origin::validate_item_origin;
 pub(in crate::storage) use origin::verify_origins;
 pub(in crate::storage) use origin::with_origin_scope;
 
@@ -49,7 +49,7 @@ pub(in crate::storage) use origin::with_origin_scope;
 mod tests;
 
 pub(in crate::storage::work::task_sync) const ORIGIN_KIND: &str = "task_sync_import_origin";
-pub(in crate::storage::work::task_sync) const IMPORT_TOOL: &str = "task-sync:import";
+pub(in crate::storage::work) const IMPORT_TOOL: &str = "task-sync:import";
 
 fn linked_actor(actor: &ActorContext, origin_id: &ObjectId) -> ActorContext {
     let mut actor = actor.clone();

@@ -5,8 +5,6 @@
 
 use super::*;
 use crate::domain::WorkBlockerKind;
-use crate::storage::concurrent_commit::FEED_SNAPSHOT_HEAD;
-use crate::storage::work::planning::validated_current_work_relation_basis;
 use crate::test_support::TempHome;
 use crate::{AcceptWorkHandoffRequest, CancelWorkHandoffRequest};
 
@@ -110,68 +108,7 @@ fn checkpoint_by_holder(
 }
 
 #[test]
-fn a_run_read_compares_its_row_and_run_feed_event_from_one_commit() {
-    let Claimed {
-        _directory,
-        writer,
-        reader,
-        work,
-        held,
-    } = claimed("race-run");
-    let before = load_work_run(&reader.connection, held.run_id).expect("run before");
-    let read = read_across_a_concurrent_commit(
-        &reader,
-        |reader| load_work_run(&reader.connection, held.run_id),
-        FEED_SNAPSHOT_HEAD,
-        checkpoint_by_holder(writer, &work, held.clone()),
-    );
-    assert_eq!(read.expect("one commit state, no false corruption"), before);
-    let after = load_work_run(&reader.connection, held.run_id).expect("run after");
-    assert_ne!(after, before, "the checkpoint changed the run");
-}
-
-#[test]
-fn a_claim_read_compares_its_row_and_run_feed_event_from_one_commit() {
-    let Claimed {
-        _directory,
-        mut writer,
-        reader,
-        work,
-        held,
-    } = claimed("race-claim");
-    let before = load_work_claim_optional(&reader.connection, held.run_id).expect("claim before");
-    let renew_for = work.clone();
-    let read = read_across_a_concurrent_commit(
-        &reader,
-        |reader| load_work_claim_optional(&reader.connection, held.run_id),
-        FEED_SNAPSHOT_HEAD,
-        move || {
-            writer
-                .claim_work(
-                    &ClaimWorkRequest {
-                        work_id: renew_for.work_id,
-                        expected_work_revision: renew_for.revision,
-                        expected_run_id: renew_for.active_run_id,
-                        holder: SessionId("holder".into()),
-                        ttl_seconds: 7_200,
-                        recovery_reason: None,
-                        actor: actor("holder"),
-                        idempotency_key: "concurrent-renewal".into(),
-                        claimed_at: at(50),
-                    },
-                    &DevelopmentNoopRedactor,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        },
-    );
-    assert_eq!(read.expect("one commit state, no false corruption"), before);
-    let after = load_work_claim_optional(&reader.connection, held.run_id).expect("claim after");
-    assert_ne!(after, before, "the renewal changed the claim");
-}
-
-#[test]
-fn an_active_root_execution_read_compares_its_state_and_root_feed_event_from_one_commit() {
+fn an_active_root_execution_read_reads_header_and_members_from_one_commit() {
     let Claimed {
         _directory,
         writer,
@@ -186,7 +123,7 @@ fn an_active_root_execution_read_compares_its_state_and_root_feed_event_from_one
     let read = read_across_a_concurrent_commit(
         &reader,
         |reader| active_root_execution_optional(&reader.connection, root_id),
-        FEED_SNAPSHOT_HEAD,
+        &["FROM work_root_members"],
         checkpoint_by_holder(writer, &work, held),
     );
     assert_eq!(
@@ -200,7 +137,7 @@ fn an_active_root_execution_read_compares_its_state_and_root_feed_event_from_one
 }
 
 #[test]
-fn a_root_execution_read_by_id_compares_its_state_and_root_feed_event_from_one_commit() {
+fn a_root_execution_read_by_id_reads_header_and_members_from_one_commit() {
     let Claimed {
         _directory,
         writer,
@@ -214,7 +151,7 @@ fn a_root_execution_read_by_id_compares_its_state_and_root_feed_event_from_one_c
     let read = read_across_a_concurrent_commit(
         &reader,
         |reader| load_root_execution_with_ref(&reader.connection, run.root_execution_id),
-        FEED_SNAPSHOT_HEAD,
+        &["FROM work_root_members"],
         checkpoint_by_holder(writer, &work, held),
     );
     assert_eq!(read.expect("one commit state, no false corruption"), before);
@@ -224,7 +161,7 @@ fn a_root_execution_read_by_id_compares_its_state_and_root_feed_event_from_one_c
 }
 
 #[test]
-fn a_retained_root_execution_read_compares_its_state_and_generation_event_from_one_commit() {
+fn a_retained_root_execution_read_reads_header_and_members_from_one_commit() {
     let Claimed {
         _directory,
         writer,
@@ -238,7 +175,7 @@ fn a_retained_root_execution_read_compares_its_state_and_generation_event_from_o
     let read = read_across_a_concurrent_commit(
         &reader,
         |reader| load_retained_root_execution(&reader.connection, run.root_execution_id),
-        &["$.root_execution.generation"],
+        &["FROM work_root_members"],
         checkpoint_by_holder(writer, &work, held),
     );
     assert_eq!(read.expect("one commit state, no false corruption"), before);
@@ -346,31 +283,6 @@ fn an_obligation_read_compares_its_rows_and_source_changes_from_one_commit() {
     assert!(
         after.len() > before.len(),
         "the source change opened an obligation"
-    );
-}
-
-#[test]
-fn a_relation_basis_read_compares_its_relations_and_event_fingerprint_from_one_commit() {
-    let (_directory, writer, reader, work) = unclaimed("race-relations");
-    let before =
-        validated_current_work_relation_basis(&reader.connection, work.work_id).expect("before");
-    let read = read_across_a_concurrent_commit(
-        &reader,
-        |reader| validated_current_work_relation_basis(&reader.connection, work.work_id),
-        ITEM_FEED_HEAD,
-        block_by_planner(writer, work.clone()),
-    );
-    let basis = |value| serde_json::to_value(value).expect("relation basis");
-    assert_eq!(
-        basis(read.expect("one commit state, no false corruption")),
-        basis(before.clone())
-    );
-    let after =
-        validated_current_work_relation_basis(&reader.connection, work.work_id).expect("after");
-    assert_ne!(
-        basis(after),
-        basis(before),
-        "the blocker changed the relations"
     );
 }
 

@@ -184,19 +184,22 @@ but need not increase. Predecessor addresses, root-state sequences, revisions,
 and dense feed positions carry the relevant order; claim expiry is separate.
 
 Current storage keeps a fixed header/head row and separate member rows.
-Readers assemble these rows and check the complete state checksum, including
-missing or extra members. Historical reads follow the addressed generation
-back to its origin, check consecutive deltas and every intermediate result,
-and never substitute the current head. Doctor replays each generation once,
-as described below; it also checks historical event references in feed order
-and rejects unbound delta objects. These checks do not authorize repair of
-runtime state. See [SQLite storage](sqlite-store.md).
+Operational readers decode these projected rows directly under the
+[local database trust boundary](security-and-trust.md#local-database-trust-boundary);
+writers compute and record the complete state checksum on every delta append,
+and `engram doctor` verifies the full checksum, head binding, and missing or
+extra members. Historical reads follow the addressed generation back to its
+origin, check consecutive deltas and every intermediate result, and never
+substitute the current head. Doctor replays each generation once, as described
+below; it also checks historical event references in feed order and rejects
+unbound delta objects. These checks do not authorize repair of runtime state.
+See [SQLite storage](sqlite-store.md).
 
-This bounds the bytes written for a fixed-size new root fact, not the CPU
-cost of reading or hashing the aggregate. Current validation remains linear
-in current membership. Evidence and checkpoint writers reuse the validated
-member map and pass a transaction-bound head proof to event append. A stale
-proof refuses; it never reloads a different state as a fallback.
+This bounds the bytes written for a fixed-size new root fact; computing the
+canonical state checksum on writes remains linear in current membership.
+Evidence and checkpoint writers reuse the loaded member map and pass a
+transaction-bound head proof to event append. A stale proof refuses; it never
+reloads a different state as a fallback.
 Live completion now uses a narrower validation contract for required-child
 waivers. It fully checks the current root state, then follows that head's
 predecessors to the empty origin. Each cited waiver must be an exact addition
@@ -1007,20 +1010,20 @@ revision and idempotency key.
   invalidates stale work-bound authority.
 
 Every admitted change appends a canonical `WorkEvent`. New events bind the
-complete post-transition prerequisite and active-blocker basis by hash, so a
-claim-validated mutation can verify the current relation projection without
-replaying the item's whole history. Project, root-work, and run-execution
-feeds each allocate a dense per-feed position in the event transaction; their
+complete post-transition prerequisite and active-blocker basis by hash directly
+from the local relation projection. Project, root-work, and run-execution feeds
+each allocate a dense per-feed position in the event transaction; their
 work-event entries carry a verified item id for bounded exact-item lookup. The
-item projection also retains the latest event id; operational reads require
-it to equal the newest indexed feed entry, and a schema trigger prevents any
-work-event append without an item id. Delivery pages have their own dense
-per-session sequence. A position is always carried with its feed kind and id.
-A delivery position is separate from the vector of source-feed positions
-represented by that delivery. A global database row id is not a cursor. Object
-hashes reproduce content but never order changes. `engram doctor` and recovery
-still replay all retained history and compare it with
-those bindings. The serial scale regression covers claim, evidence,
+item projection also retains the latest event id, and a schema trigger prevents
+any work-event append without an item id. Operational reads and mutations trust
+these local projections under the
+[local database trust boundary](security-and-trust.md#local-database-trust-boundary).
+Delivery pages have their own dense per-session sequence. A position is always
+carried with its feed kind and id. A delivery position is separate from the
+vector of source-feed positions represented by that delivery. A global database
+row id is not a cursor. Object hashes reproduce content but never order changes.
+`engram doctor` and recovery replay all retained history and compare it with
+those `latest_event_id`, feed-head, and relation-fingerprint bindings. The serial scale regression covers claim, evidence,
 checkpoint, revision, block/unblock, handoff, completion, and `work_next` over
 500 items and 5,000 events, including one 500-event item, with a fixed
 canonical-decode budget.

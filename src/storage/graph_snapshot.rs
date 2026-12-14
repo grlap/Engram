@@ -699,6 +699,34 @@ fn work_sections_on(
         }
         let restored_records = restored_records_on(connection, work_id)?;
         let events = super::work::canonical_work_events_for_item(connection, work_id)?;
+        // `build_snapshot_body_on` already ran `verify_work_projections_on` on
+        // this same read transaction. Check the loaded item against the
+        // already-fetched history here so `work_sections_on` never copies a
+        // divergent projection into a recovery artifact.
+        if let Some(latest_event) = events.last() {
+            if latest_event.work != item {
+                return Err(StoreError::InvalidWorkProjection(format!(
+                    "snapshot item {:?} differs from its latest canonical event",
+                    item.work_id
+                )));
+            }
+        } else if let Some((_, _, latest_record)) = restored_records.last() {
+            if !crate::graph_snapshot::restored_item_basis_matches(
+                &latest_record.item,
+                &latest_record.project_id,
+                &item,
+            ) {
+                return Err(StoreError::InvalidWorkProjection(format!(
+                    "snapshot item {:?} differs from its canonical restored record",
+                    item.work_id
+                )));
+            }
+        } else {
+            return Err(StoreError::InvalidWorkProjection(format!(
+                "snapshot item {:?} has neither canonical native nor restored history",
+                item.work_id
+            )));
+        }
         let prerequisites = super::work::load_prerequisite_projection_ids(connection, work_id)?;
         let snapshot = snapshot_item(&item, prerequisites, &events, &restored_records)?;
         items.push(snapshot.clone());

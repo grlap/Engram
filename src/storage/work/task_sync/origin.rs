@@ -611,6 +611,8 @@ pub(super) fn selected_addition_on(
     Ok(false)
 }
 
+/// Doctor-only verification of a restored imported item projection against its
+/// canonical `task_sync_import_origin` record (including linked-correction proofs).
 pub(in crate::storage::work) fn validate_item_origin(
     connection: &Connection,
     record_id: &ObjectId,

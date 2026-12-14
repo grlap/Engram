@@ -1,5 +1,7 @@
 //! Whole-plan admission shares the ordinary planning transitions and one commit.
 
+#[cfg(test)]
+use super::work_relation_fingerprint;
 use super::{
     CanonicalObject, ChangeWorkPrerequisiteRequest, CreateWorkRequest, DecomposeWorkRequest,
     HashMap, HashSet, MAX_OPEN_WORK_DESCENDANTS, MAX_WORK_DEPTH, PlanRelationBasis,
@@ -8,8 +10,7 @@ use super::{
     change_work_prerequisite_with_validation_on, combined_graph_is_acyclic,
     create_root_with_validation_on, decompose_work_with_validation_on, inspect_work_request,
     new_root_open_descendant_count, normalize_optional, normalize_strings, normalize_text,
-    persist_operation_result, replay_operation, require_work_item_relation_integrity,
-    validated_current_work_relation_basis,
+    persist_operation_result, projected_work_relation_basis, replay_operation,
 };
 use crate::domain::{
     ChildRequirement, ChildWorkDraft, MAX_WORK_PLAN_BYTES, MAX_WORK_PLAN_EDGES,
@@ -245,7 +246,6 @@ fn validate_existing_on(
         if item.lifecycle != WorkLifecycle::Open {
             return Err(StoreError::WorkNotOpen(item.work_id));
         }
-        require_work_item_relation_integrity(transaction, item.work_id)?;
         if !distinct.insert((&edge.work_key, item.work_id)) {
             return Err(StoreError::InvalidWork(
                 "plan has duplicate resolved prerequisite edges".into(),
@@ -621,7 +621,7 @@ fn admit_plan_on<R: Redactor>(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(PlanRelationBasis {
                 work_id: item.work_id,
-                basis: validated_current_work_relation_basis(transaction, item.work_id)?,
+                basis: projected_work_relation_basis(transaction, item.work_id)?,
             }),
         };
         let changed = change_work_prerequisite_with_validation_on(
@@ -640,12 +640,6 @@ fn admit_plan_on<R: Redactor>(
             Some(basis),
         )?;
         items[*work] = Some(changed);
-    }
-    // Validate every final edge's canonical proof and the complete relation
-    // fingerprint once per touched item. The transaction-local bases above
-    // cannot escape this call or substitute for the final stored-state audit.
-    for work_id in relations.keys() {
-        require_work_item_relation_integrity(transaction, *work_id)?;
     }
     let tasks = plan
         .drafts

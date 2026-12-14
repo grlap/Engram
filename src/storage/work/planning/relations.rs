@@ -293,11 +293,11 @@ pub(in crate::storage::work) fn work_relation_fingerprint(
     Ok(CanonicalObject::freeze(basis)?.key().clone())
 }
 
-/// An item's relation basis, validated against its latest canonical
-/// fingerprint inside the caller's transaction, for that item's one
-/// prerequisite append to reuse instead of validating again. Its fields are
+/// An item's projected relation basis loaded inside the caller's transaction
+/// for that item's prerequisite append to reuse directly. Its fields are
 /// private, so only [`checked_work_relation_basis`] builds one, and the
-/// append it is handed to refuses it for any other item.
+/// append it is handed to refuses it for any other item. Canonical relation
+/// fingerprint cross-checks run in `engram doctor`.
 pub(in crate::storage::work) struct CheckedRelationBasis {
     work_id: WorkId,
     basis: WorkRelationBasis,
@@ -310,93 +310,15 @@ impl CheckedRelationBasis {
     }
 }
 
-/// Validates `work_id`'s relations once, keeping the result for its append.
+/// Loads `work_id`'s projected relation basis once, keeping the result for its append.
 pub(in crate::storage::work) fn checked_work_relation_basis(
     transaction: &Transaction<'_>,
     work_id: WorkId,
 ) -> Result<CheckedRelationBasis, StoreError> {
     Ok(CheckedRelationBasis {
         work_id,
-        basis: validated_current_work_relation_basis(transaction, work_id)?,
+        basis: projected_work_relation_basis(transaction, work_id)?,
     })
-}
-
-#[cfg(test)]
-thread_local! {
-    static RELATION_BASIS_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many relation-basis validations ran on this thread.
-#[cfg(test)]
-pub(in crate::storage::work) fn relation_basis_validations() -> usize {
-    RELATION_BASIS_VALIDATIONS.with(std::cell::Cell::get)
-}
-
-/// The projected relations and the latest event's relation fingerprint are
-/// compared, so outside a transaction they are read from one commit.
-pub(in crate::storage::work) fn validated_current_work_relation_basis(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<WorkRelationBasis, StoreError> {
-    super::super::query::on_one_snapshot(connection, |connection| {
-        validated_relation_basis_on_snapshot(connection, work_id)
-    })
-}
-
-fn validated_relation_basis_on_snapshot(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<WorkRelationBasis, StoreError> {
-    #[cfg(test)]
-    RELATION_BASIS_VALIDATIONS.with(|count| count.set(count.get() + 1));
-    let basis = projected_work_relation_basis(connection, work_id)?;
-    let actual = work_relation_fingerprint(&basis)?;
-    let expected = if let Some(latest) =
-        super::super::query::latest_canonical_work_event_for_item_optional(connection, work_id)?
-    {
-        latest.relation_fingerprint
-    } else {
-        let (_, restored) = super::super::query::latest_restored_record(connection, work_id)?
-            .ok_or_else(|| {
-                StoreError::InvalidWorkProjection(format!(
-                    "relations for {work_id:?} have no canonical history anchor"
-                ))
-            })?;
-        let mut restored_basis = WorkRelationBasis {
-            schema_version: SCHEMA_VERSION,
-            prerequisite_ids: restored.relations.prerequisites,
-            active_blockers: restored
-                .relations
-                .blockers
-                .into_iter()
-                .map(|blocker| {
-                    let blocker = WorkBlocker {
-                        blocker_id: blocker.blocker_id,
-                        work_id: blocker.work_id,
-                        kind: blocker.kind,
-                        detail: blocker.detail,
-                        created_by: blocker.created_by,
-                        created_at: blocker.created_at,
-                    };
-                    Ok(WorkRelationBlockerBasis {
-                        blocker_id: blocker.blocker_id.clone(),
-                        blocker_hash: CanonicalObject::freeze(&blocker)?.key().clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>, StoreError>>()?,
-        };
-        restored_basis.prerequisite_ids.sort_by_key(|id| id.0);
-        restored_basis
-            .active_blockers
-            .sort_by(|left, right| left.blocker_id.cmp(&right.blocker_id));
-        work_relation_fingerprint(&restored_basis)?
-    };
-    if actual != expected {
-        return Err(StoreError::InvalidWorkProjection(format!(
-            "relations for {work_id:?} differ from the latest canonical fingerprint"
-        )));
-    }
-    Ok(basis)
 }
 
 pub(in crate::storage::work) fn apply_work_relation_transition(
@@ -475,13 +397,5 @@ pub(in crate::storage::work) fn apply_work_relation_transition(
         }
         _ => {}
     }
-    Ok(())
-}
-
-pub(in crate::storage::work) fn require_work_item_relation_integrity(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<(), StoreError> {
-    validated_current_work_relation_basis(connection, work_id)?;
     Ok(())
 }

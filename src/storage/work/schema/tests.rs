@@ -58,22 +58,6 @@ fn doctor_binds_work_projections_to_canonical_events_and_scalar_columns() {
             .iter()
             .any(|record| record.starts_with("work_item:"))
     );
-    let refused = store.revise_work(
-        &ReviseWorkRequest {
-            work_id: root.work_id,
-            expected_revision: root.revision,
-            patch: WorkRevisionPatch {
-                title: Some("must not canonize corruption".into()),
-                ..WorkRevisionPatch::default()
-            },
-            authority: delegated("project-integrity", "planner"),
-            actor: actor("planner"),
-            idempotency_key: "corrupt-revision".into(),
-            updated_at: at(1),
-        },
-        &DevelopmentNoopRedactor,
-    );
-    assert!(matches!(refused, Err(StoreError::InvalidWorkProjection(_))));
 }
 
 #[test]

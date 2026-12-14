@@ -162,62 +162,6 @@ fn a_latest_event_read_in_autocommit_sees_one_commit_state_across_a_concurrent_c
     assert_eq!(after.work_id, work.work_id);
 }
 
-/// The same read across a commit that revises the item itself, landing
-/// after the reader has read the item's row but before it reads the item's
-/// latest event. The row and the event must still come from one commit, or
-/// the old row would be compared with the new revision's event.
-#[test]
-fn a_work_item_read_in_autocommit_compares_its_row_and_event_from_one_commit() {
-    let directory = crate::test_support::temp_home().expect("directory");
-    let path = directory.path().join("engram.sqlite3");
-    let mut writer = SqliteStore::open(&path).expect("writer store");
-    let work = writer
-        .create_work(
-            &root_request("race-revision-project", "root", 0),
-            &DevelopmentNoopRedactor,
-        )
-        .expect("root");
-    let reader = SqliteStore::open(&path).expect("reader store");
-
-    let revised_from = work.clone();
-    let read = read_across_a_concurrent_commit(
-        &reader,
-        |reader| reader.get_work_item(work.work_id),
-        &["SELECT latest_event_id FROM work_items WHERE work_id = ?1"],
-        move || {
-            writer
-                .revise_work(
-                    &ReviseWorkRequest {
-                        work_id: revised_from.work_id,
-                        expected_revision: revised_from.revision,
-                        patch: WorkRevisionPatch {
-                            title: Some("revised between the reader's statements".into()),
-                            ..WorkRevisionPatch::default()
-                        },
-                        authority: delegated(&revised_from.project_id.0, "planner"),
-                        actor: actor("planner"),
-                        idempotency_key: "concurrent-revision".into(),
-                        updated_at: at(2),
-                    },
-                    &DevelopmentNoopRedactor,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        },
-    );
-    assert_eq!(
-        read.expect("one commit state, no false corruption"),
-        work,
-        "the read reports the item as it was when it started"
-    );
-    // A fresh read sees the revision.
-    let after = reader
-        .get_work_item(work.work_id)
-        .expect("read after the commit");
-    assert_eq!(after.revision, work.revision + 1);
-    assert_eq!(after.title, "revised between the reader's statements");
-}
-
 /// The claim-epoch lookup bind's history check uses reads the item's event
 /// index newest first without a sort or full scan, and stops at the newest
 /// event, so its steps and decodes stay the same as the claim's history
@@ -974,4 +918,148 @@ fn a_work_memory_search_with_nothing_to_search_for_finds_nothing() {
     for query in ["_", "___", "--", "::"] {
         assert_eq!(found(query), 0, "{query:?} has nothing to search for");
     }
+}
+
+#[test]
+fn operational_hot_reads_avoid_canonical_decodes_and_root_rehashing() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STATEMENT_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let root = store
+        .create_work(
+            &root_request("hot-reads-project", "root", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("root");
+    let decomposed = store
+        .decompose_work(
+            &DecomposeWorkRequest {
+                parent_id: root.work_id,
+                expected_parent_revision: root.revision,
+                children: vec![
+                    child("first", ChildRequirement::Required, "First"),
+                    child("second", ChildRequirement::Required, "Second"),
+                ],
+                prerequisites: vec![ChildWorkPrerequisite {
+                    work_key: "second".into(),
+                    prerequisite: WorkDependencyRef::Proposed("first".into()),
+                }],
+                authority: delegated(&root.project_id.0, "planner"),
+                actor: actor("planner"),
+                idempotency_key: "hot-reads-decompose".into(),
+                created_at: at(1),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("decompose");
+    let first = &decomposed.children[0];
+    let second = &decomposed.children[1];
+    store
+        .add_work_blocker(
+            &AddWorkBlockerRequest {
+                work_id: second.work_id,
+                expected_work_revision: second.revision,
+                kind: crate::domain::WorkBlockerKind::Manual,
+                detail: "active blocker".into(),
+                authority: delegated(&root.project_id.0, "planner"),
+                actor: actor("planner"),
+                idempotency_key: "hot-reads-blocker".into(),
+                blocked_at: at(2),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("blocker");
+    let held = claim(&mut store, first, "holder", "hot-reads-claim", 3, 3_600);
+    let run = load_work_run(&store.connection, held.run_id).expect("run");
+
+    // Open a read snapshot so `on_one_snapshot` does not emit BEGIN/COMMIT
+    // statements around each single-query operational read.
+    store
+        .connection
+        .execute_batch("BEGIN DEFERRED")
+        .expect("begin");
+    store.connection.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if matches!(event, rusqlite::trace::TraceEvent::Stmt(_, _)) {
+                STATEMENT_COUNT.with(|count| count.set(count.get() + 1));
+            }
+        }),
+    );
+
+    crate::canonical::reset_canonical_decode_count();
+    super::super::root_state::reset_cost();
+
+    STATEMENT_COUNT.with(|count| count.set(0));
+    let loaded_item = store.get_work_item(second.work_id).expect("item");
+    assert_eq!(loaded_item.work_id, second.work_id);
+    assert_eq!(
+        STATEMENT_COUNT.with(Cell::get),
+        1,
+        "get_work_item must execute a single projection query"
+    );
+
+    STATEMENT_COUNT.with(|count| count.set(0));
+    let loaded_run = load_work_run(&store.connection, held.run_id).expect("run");
+    assert_eq!(loaded_run.run_id, held.run_id);
+    assert_eq!(
+        STATEMENT_COUNT.with(Cell::get),
+        1,
+        "load_work_run must execute a single projection query"
+    );
+
+    STATEMENT_COUNT.with(|count| count.set(0));
+    let loaded_claim = load_work_claim_optional(&store.connection, held.run_id)
+        .expect("claim")
+        .expect("active claim");
+    assert_eq!(loaded_claim.claim_id, held.claim_id);
+    assert_eq!(
+        STATEMENT_COUNT.with(Cell::get),
+        1,
+        "load_work_claim_optional must execute a single projection query"
+    );
+
+    let inspected = store.inspect_work(second.work_id, at(5)).expect("inspect");
+    assert_eq!(inspected.work.work_id, second.work_id);
+
+    let loaded_root =
+        load_root_execution(&store.connection, run.root_execution_id).expect("root execution");
+    assert_eq!(loaded_root.root_execution_id, run.root_execution_id);
+
+    store
+        .connection
+        .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None);
+    store.connection.execute_batch("COMMIT").expect("commit");
+
+    assert_eq!(
+        crate::canonical::canonical_decode_count(),
+        0,
+        "operational hot reads must not decode canonical objects"
+    );
+    let root_cost = super::super::root_state::cost_snapshot();
+    assert!(
+        root_cost.projected_read_calls >= 1,
+        "expected at least one operational root read"
+    );
+    assert_eq!(
+        root_cost.member_hashes, 0,
+        "operational root reads must not re-hash members"
+    );
+    assert_eq!(
+        root_cost.checksums, 0,
+        "operational root reads must not recompute full-state checksums"
+    );
+    assert_eq!(
+        root_cost.head_loads, 0,
+        "operational root reads must not load canonical delta heads"
+    );
+    assert_eq!(
+        root_cost.generic_member_decodes, 0,
+        "operational root reads must decode members directly without generic Value round-trips"
+    );
+    assert!(store.verify_all().expect("doctor").is_healthy());
 }

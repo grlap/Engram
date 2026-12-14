@@ -86,13 +86,20 @@ fn show_child_summary_preserves_historical_execution_after_root_reopen() {
         );
         if with_waiver {
             let parent_id = store.resolve_work_ref(&project, &parent).unwrap().work_id;
-            assert_historical_binding_refuses_corruption(&verbs, &connection, &parent, parent_id);
+            assert_historical_binding_detected_by_doctor(
+                &store,
+                &verbs,
+                &connection,
+                &parent,
+                parent_id,
+            );
         }
         assert!(store.verify_all().unwrap().is_healthy());
     }
 }
 
-fn assert_historical_binding_refuses_corruption(
+fn assert_historical_binding_detected_by_doctor(
+    store: &SqliteStore,
     verbs: &AgentVerbs,
     connection: &rusqlite::Connection,
     parent: &str,
@@ -156,10 +163,15 @@ fn assert_historical_binding_refuses_corruption(
                 ],
             )
             .unwrap();
-        let error = verbs.show(parent, at(15)).unwrap_err();
+        let report = store.verify_all().unwrap();
+        assert!(!report.is_healthy(), "{fault}: doctor missed root drift");
         assert!(
-            matches!(error.error, StoreError::InvalidWorkProjection(_)),
-            "{fault}: {error:?}"
+            report
+                .invalid_work_records
+                .iter()
+                .any(|finding| finding.contains("work_root")),
+            "{fault}: expected work_root doctor finding, got {:?}",
+            report.invalid_work_records
         );
         connection.execute("UPDATE work_root_executions SET generation = ?1, header_json = ?2 WHERE root_execution_id = ?3",
             rusqlite::params![execution.generation, original, execution.root_execution_id.0.to_string()]).unwrap();

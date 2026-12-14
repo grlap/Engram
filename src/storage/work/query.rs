@@ -25,12 +25,10 @@ use execution_state::{
     active_root_execution_on_snapshot, load_retained_root_execution_on_snapshot,
     load_work_claim_on_snapshot, load_work_run_on_snapshot,
 };
-pub(super) use execution_state::{
-    active_run_snapshot, verify_retained_root_execution_reference_on,
-    verify_root_execution_reference_on,
-};
+pub(super) use execution_state::{active_run_snapshot, verify_root_execution_reference_on};
 #[cfg(test)]
 pub(in crate::storage) use restored::RESTORED_RECORD_DECODES;
+use restored::restored_work_evidence_for_item;
 pub(in crate::storage) use restored::{
     DurableEpisodeBounds, RestoredEpisodeStats, RestoredNextFreeEpisode,
     VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on, durable_episode_bounds,
@@ -48,7 +46,6 @@ pub(super) use restored::{
     restored_records_for_view, restored_records_with_id_for_item,
     restored_records_with_id_for_view, work_completed_by_restored_record_on,
 };
-use restored::{restored_record_binds_work, restored_work_evidence_for_item};
 mod references;
 #[cfg(test)]
 pub(in crate::storage) use activity::{
@@ -106,9 +103,7 @@ use super::execution::{
 };
 use super::feeds::{checkpoint_feed_end, load_handoff_offer_projection, load_typed_work_object};
 use super::integrity::{expected_environment_projection, expected_verification_projection};
-use super::planning::{
-    encode_state, normalize_work_catalog_key, require_work_item_relation_integrity,
-};
+use super::planning::{encode_state, normalize_work_catalog_key};
 use super::{CompletionRecoverySnapshot, WorkEvidenceProjectionSummary, WorkObligationRecord};
 use crate::{
     CanonicalObject, ObjectId, RestoredRecord, RestoredWorkEvidence,
@@ -1080,7 +1075,6 @@ pub(super) fn inspect_work_on(
     now: DateTime<Utc>,
 ) -> Result<ReadyWork, StoreError> {
     let work = load_work_item(connection, work_id)?;
-    require_work_item_relation_integrity(connection, work_id)?;
     let blockers = load_active_blocker_projections(connection, work_id)?;
     let prerequisites = classified_prerequisite_projections(connection, work_id)?;
     derive_projected_work_availability(connection, work, blockers, prerequisites, now)
@@ -1191,7 +1185,6 @@ pub(super) fn inspect_work_canonical_on(
     now: DateTime<Utc>,
 ) -> Result<ReadyWork, StoreError> {
     let work = load_work_item(connection, work_id)?;
-    require_work_item_relation_integrity(connection, work_id)?;
     let blockers = load_active_blocker_projections(connection, work_id)?;
     let prerequisites = classified_prerequisite_projections(connection, work_id)?;
     derive_work_availability(connection, work, blockers, prerequisites, now)
@@ -1456,8 +1449,8 @@ pub(super) fn latest_canonical_work_event_for_item_optional(
     })
 }
 
-/// The work item, checked against its latest canonical event or, for a
-/// restored item, its restored record. Every read is on one commit state.
+/// Reads the projected work item on a single read snapshot. Canonical event
+/// and restored-record cross-checks run in `engram doctor`.
 pub(in crate::storage) fn load_work_item(
     connection: &Connection,
     work_id: WorkId,
@@ -1467,8 +1460,8 @@ pub(in crate::storage) fn load_work_item(
     })
 }
 
-/// The run row and its latest run-feed event are compared, so they are read
-/// from one commit.
+/// Reads the projected work run on a single read snapshot. Canonical run-feed
+/// cross-checks run in `engram doctor`.
 pub(in crate::storage) fn load_work_run(
     connection: &Connection,
     run_id: WorkRunId,
@@ -1485,16 +1478,21 @@ pub(super) fn load_root_execution(
     load_root_execution_with_ref(connection, root_execution_id).map(|(execution, _)| execution)
 }
 
-/// The root state and its latest root-feed event are compared, so they are
-/// read from one commit.
+/// Reads the projected root header, members, and latest-generation check on
+/// one commit snapshot. Canonical delta and checksum verification run in
+/// `engram doctor`.
 pub(super) fn load_root_execution_with_ref(
     connection: &Connection,
     root_execution_id: RootExecutionId,
 ) -> Result<(RootExecution, crate::domain::RootExecutionRef), StoreError> {
     on_one_snapshot(connection, |connection| {
-        let (execution, address) = super::root_state::projected(connection, root_execution_id)?;
-        verify_root_execution_reference_on(connection, &address)?;
-        Ok((execution, address))
+        let (execution, reference) = super::root_state::projected(connection, root_execution_id)?;
+        super::root_state::require_latest_generation(
+            connection,
+            execution.root_id,
+            execution.generation,
+        )?;
+        Ok((execution, reference))
     })
 }
 
@@ -1519,8 +1517,8 @@ pub(super) fn active_root_execution(
     })
 }
 
-/// The active-execution row, the root state and the latest root-feed event
-/// are compared, so they are read from one commit.
+/// Reads the active-execution pointer and its projected root header and
+/// members on one commit snapshot.
 pub(super) fn active_root_execution_optional(
     connection: &Connection,
     root_id: WorkId,
@@ -1530,8 +1528,8 @@ pub(super) fn active_root_execution_optional(
     })
 }
 
-/// The claim row and its latest run-feed event are compared, so they are
-/// read from one commit.
+/// Reads the projected claim row on a single read snapshot. Canonical
+/// run-feed cross-checks run in `engram doctor`.
 pub(in crate::storage) fn load_work_claim_optional(
     connection: &Connection,
     run_id: WorkRunId,

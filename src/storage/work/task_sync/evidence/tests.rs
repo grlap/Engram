@@ -276,12 +276,14 @@ fn origin_lineage_gap_cycle_and_project_mismatch_refuse_without_retention() {
 }
 
 #[test]
-fn missing_or_forged_partition_never_grants_a_native_read_or_append() {
+fn doctor_and_rebuild_restore_missing_or_forged_evidence_partition() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let (id, origin) = origin(None);
     let fact = evidence(&id, "foreign");
     let input = pack(&id, vec![enrollment(&id, &origin), fact.clone()]);
     let result = retain(&mut store, &input);
+    healthy(&store);
+    assert!(require_native(&store.connection, fact.object_id()).is_err());
     store
         .connection
         .execute(
@@ -289,9 +291,18 @@ fn missing_or_forged_partition_never_grants_a_native_read_or_append() {
             [fact.object_id().as_str()],
         )
         .unwrap();
-    assert!(require_native(&store.connection, fact.object_id()).is_err());
-    assert!(!store.verify_all().unwrap().is_healthy());
+    let missing_report = store.verify_all().unwrap();
+    assert!(!missing_report.is_healthy());
+    assert!(
+        missing_report
+            .invalid_work_records
+            .iter()
+            .any(|finding| finding.contains("task_sync_evidence:")),
+        "{:?}",
+        missing_report.invalid_work_records
+    );
     schema::rebuild(&store.connection).unwrap();
+    assert!(require_native(&store.connection, fact.object_id()).is_err());
     let object =
         CanonicalObject::stored(fact.object_id(), fact.canonical_bytes().to_vec()).unwrap();
     let tx = store.connection.transaction().unwrap();
@@ -307,6 +318,7 @@ fn missing_or_forged_partition_never_grants_a_native_read_or_append() {
     drop(tx);
     let native = CanonicalObject::mint(&json!({"native":"never imported"})).unwrap();
     SqliteStore::insert_object(&store.connection, "native_fixture", &native).unwrap();
+    assert!(require_native(&store.connection, native.key()).is_ok());
     store
         .connection
         .execute(
@@ -315,9 +327,92 @@ fn missing_or_forged_partition_never_grants_a_native_read_or_append() {
         )
         .unwrap();
     assert!(require_native(&store.connection, native.key()).is_err());
+    let forged_report = store.verify_all().unwrap();
+    assert!(!forged_report.is_healthy());
     schema::rebuild(&store.connection).unwrap();
     assert!(!is_imported_only(&store.connection, native.key()).unwrap());
+    assert!(require_native(&store.connection, native.key()).is_ok());
     healthy(&store);
+}
+
+#[test]
+fn require_native_and_is_imported_only_use_single_pk_lookup() {
+    let mut small = SqliteStore::open_in_memory().unwrap();
+    let (small_id, small_origin) = origin(None);
+    let small_fact = evidence(&small_id, "foreign-small");
+    retain(
+        &mut small,
+        &pack(
+            &small_id,
+            vec![enrollment(&small_id, &small_origin), small_fact.clone()],
+        ),
+    );
+    let small_native = CanonicalObject::mint(&json!({"native": "single pk check small"})).unwrap();
+    SqliteStore::insert_object(&small.connection, "native_fixture", &small_native).unwrap();
+
+    let mut large = SqliteStore::open_in_memory().unwrap();
+    let (large_id, large_origin) = origin(None);
+    let mut large_items = Vec::with_capacity(65);
+    large_items.push(enrollment(&large_id, &large_origin));
+    for index in 0..64 {
+        large_items.push(evidence(&large_id, &format!("foreign-large-{index}")));
+    }
+    let large_fact = large_items.last().unwrap().clone();
+    retain(&mut large, &pack(&large_id, large_items));
+    let large_native = CanonicalObject::mint(&json!({"native": "single pk check large"})).unwrap();
+    SqliteStore::insert_object(&large.connection, "native_fixture", &large_native).unwrap();
+
+    let measure_native = |store: &SqliteStore, id: &ObjectId| {
+        crate::canonical::reset_canonical_decode_count();
+        let scope = crate::storage::work::cost::sqlite::start();
+        require_native(&store.connection, id).unwrap();
+        let metrics = scope.finish();
+        assert_eq!(crate::canonical::canonical_decode_count(), 0);
+        metrics.total
+    };
+    let measure_foreign = |store: &SqliteStore, id: &ObjectId| {
+        crate::canonical::reset_canonical_decode_count();
+        let scope = crate::storage::work::cost::sqlite::start();
+        assert!(is_imported_only(&store.connection, id).unwrap());
+        let metrics = scope.finish();
+        assert_eq!(crate::canonical::canonical_decode_count(), 0);
+        metrics.total
+    };
+
+    let small_native_cost = measure_native(&small, small_native.key());
+    let large_native_cost = measure_native(&large, large_native.key());
+    let small_foreign_cost = measure_foreign(&small, small_fact.object_id());
+    let large_foreign_cost = measure_foreign(&large, large_fact.object_id());
+
+    for (label, cost) in [
+        ("small native", small_native_cost),
+        ("large native", large_native_cost),
+        ("small foreign", small_foreign_cost),
+        ("large foreign", large_foreign_cost),
+    ] {
+        assert_eq!(
+            cost.statements, 1,
+            "{label} must execute a single statement"
+        );
+        assert_eq!(cost.fullscan_steps, 0, "{label} must not full-scan");
+        assert_eq!(cost.sorts, 0, "{label} must not sort");
+    }
+    assert!(
+        large_native_cost.vm_steps <= small_native_cost.vm_steps + 32,
+        "native partition lookup VM steps must stay independent of admission size: small={small_native_cost:?}, large={large_native_cost:?}"
+    );
+    assert!(
+        large_foreign_cost.vm_steps <= small_foreign_cost.vm_steps + 32,
+        "foreign partition lookup VM steps must stay independent of admission size: small={small_foreign_cost:?}, large={large_foreign_cost:?}"
+    );
+
+    crate::canonical::reset_canonical_decode_count();
+    let scope = crate::storage::work::cost::sqlite::start();
+    assert!(require_native(&large.connection, large_fact.object_id()).is_err());
+    let refusal_cost = scope.finish().total;
+    assert_eq!(refusal_cost.statements, 1);
+    assert_eq!(refusal_cost.fullscan_steps, 0);
+    assert_eq!(crate::canonical::canonical_decode_count(), 0);
 }
 
 #[test]

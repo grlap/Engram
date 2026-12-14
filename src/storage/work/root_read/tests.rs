@@ -114,8 +114,9 @@ fn root_read_scope_never_joins_or_survives_a_writer() {
 }
 
 #[test]
-fn root_read_scope_revalidates_corruption_under_an_unchanged_head() {
+fn doctor_detects_root_member_corruption_under_an_unchanged_head() {
     let (store, _, id) = fixture();
+    assert!(store.verify_all().unwrap().is_healthy());
     store
         .work_root_read_snapshot(|scope| scope.current(id).map(|_| ()))
         .unwrap();
@@ -137,12 +138,15 @@ fn root_read_scope_revalidates_corruption_under_an_unchanged_head() {
         )
         .unwrap();
     assert_eq!(after, head);
-    let error = store
-        .work_root_read_snapshot(|scope| scope.current(id).map(|_| ()))
-        .unwrap_err();
+    let report = store.verify_all().unwrap();
+    assert!(!report.is_healthy());
     assert!(
-        error.to_string().contains("unexpected member fields"),
-        "{error}"
+        report
+            .invalid_work_records
+            .iter()
+            .any(|finding| finding.contains("work_root")),
+        "doctor must flag root member extra-field corruption: {:?}",
+        report.invalid_work_records
     );
 }
 

@@ -383,20 +383,21 @@ fn stranded_advisory_canonical_failure_leaves_next_usable_without_partial_rows()
     let [(first_parent, first), (_, child)] = pairs;
     assert_eq!(first_parent.work_id.0.to_string(), first_in_query);
     assert!(child.active_run_id.is_some());
-    let fault_rows = [(false, "stored_json_invalid"), (true, "sqlite_error")];
+    let fault_rows = [
+        (false, "stored_json_invalid"),
+        (true, "stored_json_invalid"),
+    ];
     for (claim_fault, class) in fault_rows {
         let work_id = child.work_id;
         let select = if claim_fault {
             "SELECT run_id, claim_json FROM work_claims WHERE work_id = ?1"
         } else {
-            "SELECT object_id, canonical_json FROM work_feed_entries JOIN objects USING(object_id)
-                WHERE feed_kind = 'project' AND work_id = ?1 AND work_feed_entries.object_kind = 'work_event'
-                ORDER BY position DESC LIMIT 1"
+            "SELECT work_id, item_json FROM work_items WHERE work_id = ?1"
         };
         let update = if claim_fault {
             "UPDATE work_claims SET claim_json = ?1 WHERE run_id = ?2"
         } else {
-            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2"
+            "UPDATE work_items SET item_json = ?1 WHERE work_id = ?2"
         };
         let (id, original): (String, Vec<u8>) = connection
             .query_row(select, [work_id.0.to_string()], |row| {

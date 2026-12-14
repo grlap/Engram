@@ -720,14 +720,20 @@ fn detached_origin_requires_reciprocal_canonical_history() {
             rusqlite::params![b"{}".as_slice(), hash],
         )
         .expect("damage source proof");
-    // The damaged source event no longer decodes as a work event.
-    match store
-        .detached_work_origin(&successor)
-        .expect_err("must verify source")
-    {
-        StoreError::Json(_) => {}
-        error => panic!("unexpected refusal: {error}"),
-    }
+    // Without matching canonical disposal history, operational origin lookup
+    // degrades to None and doctor detects the damaged canonical source event.
+    assert_eq!(
+        store
+            .detached_work_origin(&successor)
+            .expect("degraded origin"),
+        None
+    );
+    let damaged_report = store.verify_all().expect("doctor");
+    assert!(!damaged_report.is_healthy());
+    assert!(
+        !damaged_report.invalid_work_records.is_empty(),
+        "doctor must flag damaged canonical source event: {damaged_report:?}"
+    );
     connection
         .execute(
             "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",

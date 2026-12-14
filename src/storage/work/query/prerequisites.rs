@@ -3,9 +3,8 @@
 
 use super::super::WorkPrerequisitePage;
 use super::{
-    Connection, ObjectId, StoreError, WorkId, WorkItem, WorkLifecycle, WorkPrerequisiteState,
-    WorkTransition, load_work_item, native_work_event_optional, parse_work_id,
-    require_work_item_relation_integrity, restored_record_binds_work,
+    Connection, StoreError, WorkId, WorkItem, WorkLifecycle, WorkPrerequisiteState, load_work_item,
+    parse_work_id,
 };
 
 pub(in crate::storage::work) fn classified_prerequisite_projections(
@@ -40,50 +39,17 @@ pub(in crate::storage) fn load_prerequisite_projection_ids(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<Vec<WorkId>, StoreError> {
-    let prerequisite_ids = {
-        let mut statement = connection.prepare(
-            "SELECT prerequisite_id, event_id FROM work_prerequisites
-             WHERE work_id = ?1 ORDER BY prerequisite_id",
-        )?;
-        statement
-            .query_map([work_id.0.to_string()], |row| {
-                super::super::search_budget::record_row(connection, row)?;
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .map(|row| {
-                let (prerequisite_id, event_id) = row?;
-                Ok((
-                    parse_work_id(&prerequisite_id)?,
-                    ObjectId::from_stored(event_id.clone())
-                        .ok_or(StoreError::InvalidStoredKey(event_id))?,
-                ))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?
-    };
-    let mut bound = Vec::with_capacity(prerequisite_ids.len());
-    for (prerequisite_id, event_id) in prerequisite_ids {
-        let event_binds_edge =
-            native_work_event_optional(connection, &event_id)?.is_some_and(|event| {
-                event.work_id == work_id
-                    && match &event.transition {
-                        WorkTransition::Created { prerequisites, .. } => {
-                            prerequisites.contains(&prerequisite_id)
-                        }
-                        WorkTransition::PrerequisiteAdded {
-                            prerequisite_id: added,
-                            ..
-                        } => *added == prerequisite_id,
-                        _ => false,
-                    }
-            }) || restored_record_binds_work(connection, &event_id, work_id)?;
-        if !event_binds_edge {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "prerequisite edge {work_id:?}->{prerequisite_id:?} differs from its event binding"
-            )));
-        }
-        bound.push(prerequisite_id);
-    }
-    Ok(bound)
+    let mut statement = connection.prepare(
+        "SELECT prerequisite_id FROM work_prerequisites
+         WHERE work_id = ?1 ORDER BY prerequisite_id",
+    )?;
+    statement
+        .query_map([work_id.0.to_string()], |row| {
+            super::super::search_budget::record_row(connection, row)?;
+            row.get::<_, String>(0)
+        })?
+        .map(|row| parse_work_id(&row?))
+        .collect()
 }
 
 pub(in crate::storage::work) fn bounded_prerequisite_projection_rows(
@@ -239,6 +205,5 @@ pub(super) fn incomplete_prerequisites(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<Vec<WorkId>, StoreError> {
-    require_work_item_relation_integrity(connection, work_id)?;
     incomplete_prerequisite_projections(connection, work_id)
 }

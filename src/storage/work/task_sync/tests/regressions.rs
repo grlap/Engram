@@ -141,7 +141,7 @@ fn task_sync_read_words_use_primary_keys_and_decode_only_requested_origins() {
     origin::DECODES.with(|c| c.set(0));
     store.get_work_item(tree.tasks[0].id).unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
-    assert_eq!(origin::DECODES.with(std::cell::Cell::get), 1);
+    assert_eq!(origin::DECODES.with(std::cell::Cell::get), 0);
     let verbs = crate::verbs::AgentVerbs::new(
         database.clone(),
         tree.project.project_id.clone(),
@@ -161,8 +161,7 @@ fn task_sync_read_words_use_primary_keys_and_decode_only_requested_origins() {
         )
         .unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
-    let decoded = origin::DECODES.with(std::cell::Cell::get);
-    assert!(decoded > 0 && decoded <= tree.tasks.len(), "{decoded}");
+    assert_eq!(origin::DECODES.with(std::cell::Cell::get), 0);
     origin::ENUMERATIONS.with(|c| c.set(0));
     origin::DECODES.with(|c| c.set(0));
     verbs
@@ -175,13 +174,13 @@ fn task_sync_read_words_use_primary_keys_and_decode_only_requested_origins() {
             at(6),
         )
         .unwrap();
-    // An ordinary catalog listing reads projections, without canonical origins.
+    // Ordinary catalog/list/next reads read projections without canonical origin decodes;
+    // `show` decodes only the requested item's origin to inspect acceptance bindings.
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 0);
     verbs.show(&tree.tasks[0].id.0.to_string(), at(6)).unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 1);
-    // Each new word opens a new snapshot and cannot reuse a previous word's cache.
     verbs.show(&tree.tasks[0].id.0.to_string(), at(7)).unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 2);
@@ -189,7 +188,7 @@ fn task_sync_read_words_use_primary_keys_and_decode_only_requested_origins() {
 }
 
 #[test]
-fn task_sync_held_service_read_shares_origins_across_distinct_store_calls() {
+fn task_sync_held_service_read_avoids_canonical_origin_decodes() {
     let directory = crate::test_support::temp_home().unwrap();
     let database = directory.path().join("held-service.db");
     let tree = many_tasks();
@@ -214,7 +213,7 @@ fn task_sync_held_service_read_shares_origins_across_distinct_store_calls() {
             }
         }
         assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
-        assert_eq!(origin::DECODES.with(std::cell::Cell::get), tree.tasks.len());
+        assert_eq!(origin::DECODES.with(std::cell::Cell::get), 0);
     });
     service.one_read_connection(|| {
         service
@@ -222,10 +221,7 @@ fn task_sync_held_service_read_shares_origins_across_distinct_store_calls() {
             .unwrap();
     });
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
-    assert_eq!(
-        origin::DECODES.with(std::cell::Cell::get),
-        tree.tasks.len() + 1
-    );
+    assert_eq!(origin::DECODES.with(std::cell::Cell::get), 0);
     assert_eq!(state(&store), before);
 }
 
@@ -256,9 +252,11 @@ fn task_sync_historical_import_actor_is_not_readmitted_as_a_live_session() {
             params![object.bytes(), id],
         )
         .unwrap();
-    let error = query::load_work_item(&store.connection, historical.task.id).unwrap_err();
-    // The canonical and projected import attribution must still match exactly.
-    assert!(error.to_string().contains("projection differs"));
+    let mismatch_report = store.verify_all().unwrap();
+    assert!(
+        !mismatch_report.is_healthy(),
+        "doctor must detect canonical vs projected import attribution mismatch: {mismatch_report:?}"
+    );
     let json: Vec<u8> = store
         .connection
         .query_row(
@@ -319,12 +317,13 @@ fn task_sync_held_read_unwind_and_own_write_discard_cached_origins() {
     let tree = many_tasks();
     let mut store = SqliteStore::open_in_memory().unwrap();
     import(&mut store, &tree);
+    let item = store.get_work_item(tree.tasks[0].id).unwrap();
     origin::ENUMERATIONS.with(|c| c.set(0));
     origin::DECODES.with(|c| c.set(0));
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _scope = store.begin_held_read().unwrap();
         for _ in 0..2 {
-            store.get_work_item(tree.tasks[0].id).unwrap();
+            origin::for_item(&store.connection, &item).unwrap();
         }
         assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
         assert_eq!(origin::DECODES.with(std::cell::Cell::get), 1);
@@ -333,12 +332,12 @@ fn task_sync_held_read_unwind_and_own_write_discard_cached_origins() {
     assert!(unwind.is_err());
     store.end_held_read().unwrap();
     let transaction = store.begin_work_mutation().unwrap();
-    query::load_work_item(&transaction, tree.tasks[0].id).unwrap();
+    origin::for_item(&transaction, &item).unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 2);
     let object = CanonicalObject::mint(&serde_json::json!({"value": "write"})).unwrap();
     SqliteStore::insert_object(&transaction, "test_unrelated", &object).unwrap();
-    query::load_work_item(&transaction, tree.tasks[0].id).unwrap();
+    origin::for_item(&transaction, &item).unwrap();
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(origin::DECODES.with(std::cell::Cell::get), 3);
     transaction.rollback().unwrap();
@@ -578,6 +577,9 @@ fn task_sync_integrity_refuses_decodable_mismatched_origin_and_missing_origin() 
         .connection
         .execute("DELETE FROM objects WHERE object_id = ?1", [&id])
         .unwrap();
-    let error = query::load_work_item(&store.connection, original.task.id).unwrap_err();
-    assert!(error.to_string().contains("task import origin missing"));
+    let missing_report = store.verify_all().unwrap();
+    assert!(
+        !missing_report.is_healthy(),
+        "doctor must detect deleted import origin object: {missing_report:?}"
+    );
 }

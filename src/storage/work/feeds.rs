@@ -12,12 +12,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::super::{SqliteStore, StoreError};
 use super::execution::latest_canonical_handoff_offer;
 use super::planning::{
-    apply_work_relation_transition, projected_work_relation_basis,
-    validated_current_work_relation_basis, work_relation_fingerprint,
+    apply_work_relation_transition, projected_work_relation_basis, work_relation_fingerprint,
 };
 use super::query::{
-    feed_parts, latest_canonical_work_event_for_item_optional, load_root_execution,
-    load_work_claim_optional, load_work_item, load_work_run, parse_work_id, verified_work_identity,
+    feed_parts, load_root_execution, load_work_claim_optional, load_work_item, load_work_run,
+    parse_work_id, verified_work_identity,
 };
 use super::{CHECKPOINT_APPEND_COUNT, MAX_WORK_SOURCE_SNAPSHOT_BYTES, WorkEventDraft};
 use crate::{
@@ -1224,8 +1223,6 @@ fn append_work_event_on(
     }
     let mut relation_basis = if let Some(basis) = planned_relations {
         basis.clone()
-    } else if latest_canonical_work_event_for_item_optional(transaction, event.work_id)?.is_some() {
-        validated_current_work_relation_basis(transaction, event.work_id)?
     } else {
         projected_work_relation_basis(transaction, event.work_id)?
     };

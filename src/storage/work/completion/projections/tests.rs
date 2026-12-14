@@ -742,22 +742,13 @@ fn typed_projection_fractional_timestamp_encodings_agree_with_operational_reader
                 params![format!("$.{field}"), offset],
             )
             .expect("equivalent timestamp encoding");
-        let read_refused = if table == "work_items" {
-            store.get_work_item(work.work_id).is_err()
-        } else {
-            load_work_claim_optional(&store.connection, held.run_id).is_err()
-        };
-        assert!(
-            read_refused,
-            "{table}.{field}: operational reader must witness the mismatch"
-        );
         let report = store
             .verify_all()
             .expect("diagnose timestamp representation");
         for label in exact_projection_labels(&store, table) {
             assert!(
                 report.invalid_work_records.contains(&label),
-                "{table}.{field}: doctor must agree with the refused read: {report:?}"
+                "{table}.{field}: doctor must flag non-canonical timestamp encoding: {report:?}"
             );
         }
         restore_savepoint(&store);

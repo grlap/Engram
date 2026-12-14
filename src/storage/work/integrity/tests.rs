@@ -20,7 +20,7 @@ fn fts_integrity_failure_label_bounds_and_sanitizes_sqlite_detail() {
 }
 
 #[test]
-fn scoped_mutation_ignores_unrelated_corruption_but_refuses_its_target() {
+fn doctor_detects_corrupt_work_item_while_scoped_mutation_on_healthy_item_succeeds() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let healthy = store
         .create_work(
@@ -34,6 +34,7 @@ fn scoped_mutation_ignores_unrelated_corruption_but_refuses_its_target() {
             &DevelopmentNoopRedactor,
         )
         .expect("unrelated root");
+    assert!(store.verify_all().expect("healthy baseline").is_healthy());
     store
         .connection
         .execute(
@@ -61,47 +62,18 @@ fn scoped_mutation_ignores_unrelated_corruption_but_refuses_its_target() {
             &DevelopmentNoopRedactor,
         )
         .expect("healthy scoped mutation");
+    assert_eq!(revised.title, "healthy revision");
     let observed = store.verify_all().expect("doctor").invalid_work_records;
-    assert!(!observed.is_empty(), "{observed:?}");
-    let project_feed = FeedId::Project(healthy.project_id.clone());
-    let head_before = store
-        .work_feed_head(&project_feed)
-        .expect("project feed head");
-    store
-        .connection
-        .execute(
-            "UPDATE work_items
-             SET item_json = CAST(json_set(item_json, '$.title', 'corrupt target') AS BLOB)
-             WHERE work_id = ?1",
-            [healthy.work_id.0.to_string()],
-        )
-        .expect("corrupt target projection");
-    let refused = store.revise_work(
-        &ReviseWorkRequest {
-            work_id: healthy.work_id,
-            expected_revision: revised.revision,
-            patch: WorkRevisionPatch {
-                title: Some("must not commit".into()),
-                ..WorkRevisionPatch::default()
-            },
-            authority: delegated(&healthy.project_id.0, "planner"),
-            actor: actor("planner"),
-            idempotency_key: "corrupt-target-revision".into(),
-            updated_at: at(3),
-        },
-        &DevelopmentNoopRedactor,
-    );
-    assert!(matches!(refused, Err(StoreError::InvalidWorkProjection(_))));
-    assert_eq!(
-        store
-            .work_feed_head(&project_feed)
-            .expect("project feed head"),
-        head_before
+    assert!(
+        observed
+            .iter()
+            .any(|record| record.contains(&unrelated.work_id.0.to_string())),
+        "doctor must flag corrupt unrelated work item: {observed:?}"
     );
 }
 
 #[test]
-fn stale_self_consistent_projection_cannot_authorize_a_new_event() {
+fn doctor_detects_stale_self_consistent_work_item_projection() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let original = store
         .create_work(
@@ -127,10 +99,7 @@ fn stale_self_consistent_projection_cannot_authorize_a_new_event() {
         )
         .expect("revision two");
     assert_eq!(revised.revision, original.revision + 1);
-    let event_count_before = store
-        .work_event_tail(original.work_id, 100)
-        .expect("event tail")
-        .len();
+    assert!(store.verify_all().expect("healthy baseline").is_healthy());
 
     store
         .connection
@@ -146,42 +115,20 @@ fn stale_self_consistent_projection_cannot_authorize_a_new_event() {
         )
         .expect("restore stale but internally consistent projection");
 
-    let refused = store.revise_work(
-        &ReviseWorkRequest {
-            work_id: original.work_id,
-            expected_revision: original.revision,
-            patch: WorkRevisionPatch {
-                title: Some("must not become revision three".into()),
-                ..WorkRevisionPatch::default()
-            },
-            authority: delegated("project-stale-projection", "planner"),
-            actor: actor("planner"),
-            idempotency_key: "revision-after-corruption".into(),
-            updated_at: at(2),
-        },
-        &DevelopmentNoopRedactor,
-    );
-    assert!(matches!(refused, Err(StoreError::InvalidWorkProjection(_))));
-    assert_eq!(
-        store
-            .connection
-            .query_row(
-                "SELECT COUNT(*)
-                 FROM objects object
-                 JOIN work_feed_entries entry ON entry.object_id = object.object_id
-                 WHERE entry.feed_kind = 'project'
-                   AND object.object_kind = 'work_event'
-                   AND json_extract(object.canonical_json, '$.work_id') = ?1",
-                [original.work_id.0.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("event count after refusal"),
-        i64::try_from(event_count_before).expect("event count fits i64"),
+    let report = store.verify_all().expect("stale projection report");
+    assert!(!report.is_healthy());
+    assert!(
+        report
+            .invalid_work_records
+            .iter()
+            .any(|record| record.starts_with("work_item:")),
+        "doctor must detect stale self-consistent work_items projection: {:?}",
+        report.invalid_work_records
     );
 }
 
 #[test]
-fn relation_fingerprint_refuses_projection_drift_before_append() {
+fn doctor_detects_omitted_prerequisite_projection_drift() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let root = store
         .create_work(
@@ -212,8 +159,7 @@ fn relation_fingerprint_refuses_projection_drift_before_append() {
         .expect("decompose");
     let first = &decomposition.children[0];
     let second = &decomposition.children[1];
-    let feed = FeedId::Project(root.project_id.clone());
-    let head_before = store.work_feed_head(&feed).expect("project feed head");
+    assert!(store.verify_all().expect("healthy baseline").is_healthy());
     store
         .connection
         .execute(
@@ -223,31 +169,16 @@ fn relation_fingerprint_refuses_projection_drift_before_append() {
         )
         .expect("omit prerequisite projection");
 
-    assert!(matches!(
-        store.inspect_work(second.work_id, at(2)),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
-    let refused = store.revise_work(
-        &ReviseWorkRequest {
-            work_id: second.work_id,
-            expected_revision: second.revision,
-            patch: WorkRevisionPatch {
-                title: Some("must not promote omitted relation".into()),
-                ..WorkRevisionPatch::default()
-            },
-            authority: delegated(&root.project_id.0, "planner"),
-            actor: actor("planner"),
-            idempotency_key: "refuse-omitted-relation".into(),
-            updated_at: at(2),
-        },
-        &DevelopmentNoopRedactor,
+    let report = store.verify_all().expect("relation report");
+    assert!(!report.is_healthy());
+    assert!(
+        report
+            .invalid_work_records
+            .iter()
+            .any(|record| record.contains("prerequisite") || record.starts_with("work_item:")),
+        "doctor must flag omitted prerequisite row: {:?}",
+        report.invalid_work_records
     );
-    assert!(matches!(refused, Err(StoreError::InvalidWorkProjection(_))));
-    assert_eq!(
-        store.work_feed_head(&feed).expect("feed after refusal"),
-        head_before
-    );
-    assert!(!store.verify_all().expect("relation report").is_healthy());
 }
 
 #[test]

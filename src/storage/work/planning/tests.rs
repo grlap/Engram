@@ -1495,17 +1495,15 @@ fn in_degree_refusal() -> String {
     )
 }
 
-/// Canonical decodes an ordinary add makes beyond its item's in-degree: the
-/// add verifies each retained edge's event binding once (one decode per
-/// edge) and a constant number of records besides.
+/// Constant canonical-decode slack for an ordinary prerequisite add: operational
+/// writes trust projected relation rows rather than decoding every retained edge.
 const PREREQUISITE_ADD_DECODE_SLACK: usize = 8;
 
-// Each ordinary add decodes one record per retained edge, so the per-add cost
-// grows with the in-degree and the total with its square; the per-item bound
-// caps that at the bound. This records the shape so the cap's purpose stays
-// measured, not asserted.
+// Operational prerequisite adds trust local projected relation rows and compute
+// the post-transition relation fingerprint directly, so canonical decodes stay
+// constant as in-degree grows up to the per-item bound.
 #[test]
-fn prerequisite_adds_decode_in_proportion_to_the_in_degree() {
+fn prerequisite_adds_stay_constant_cost_as_in_degree_grows() {
     let project = "project-in-degree-cost";
     let mut store = SqliteStore::open_in_memory().expect("store");
     let mut seconds = 0;
@@ -1543,13 +1541,11 @@ fn prerequisite_adds_decode_in_proportion_to_the_in_degree() {
     eprintln!("prerequisite adds: n={adds} canonical_decodes first={first} last={last}");
     for (index, decodes) in decodes_per_add.iter().enumerate() {
         assert!(
-            *decodes <= index + first + PREREQUISITE_ADD_DECODE_SLACK,
-            "add {index} decoded {decodes} records with {index} edges retained"
+            *decodes <= first + PREREQUISITE_ADD_DECODE_SLACK,
+            "add {index} decoded {decodes} records with {index} edges retained (first={first})"
         );
     }
-    // The growth is real: the last add decodes at least one record per edge
-    // beyond the constant part. The per-item bound is what keeps it finite.
-    assert!(last >= first + adds - 1 - PREREQUISITE_ADD_DECODE_SLACK);
+    assert!(last <= first + PREREQUISITE_ADD_DECODE_SLACK);
     assert!(store.verify_all().expect("doctor").is_healthy());
 }
 
@@ -2036,12 +2032,11 @@ fn decomposition_enforces_default_depth_budget() {
     ));
 }
 
-// An ordinary prerequisite change validates the item's prior relations once
-// and hands that basis to its own append. The fingerprint the event records
-// is the one an independent reading of the resulting edges gives. A no-op
-// change validates once and appends nothing.
+// An ordinary prerequisite change computes the post-transition relation
+// fingerprint from local projected edges without operational canonical replay.
+// A no-op change appends nothing, and doctor verifies the resulting history.
 #[test]
-fn an_ordinary_prerequisite_change_validates_its_relations_once() {
+fn an_ordinary_prerequisite_change_records_expected_relation_fingerprints() {
     let project = "project-prerequisite-once";
     let mut store = SqliteStore::open_in_memory().expect("store");
     let mut create = |key: &str, second: i64| {
@@ -2066,14 +2061,14 @@ fn an_ordinary_prerequisite_change_validates_its_relations_once() {
                 idempotency_key: key.into(),
                 changed_at: at(second),
             };
-            let before = super::relation_basis_validations();
+            crate::canonical::reset_canonical_decode_count();
             let changed = if add {
                 store.add_work_prerequisite(&request, &DevelopmentNoopRedactor)
             } else {
                 store.remove_work_prerequisite(&request, &DevelopmentNoopRedactor)
             }
             .expect("prerequisite change");
-            (changed, super::relation_basis_validations() - before)
+            (changed, crate::canonical::canonical_decode_count())
         };
     // The fingerprint built here from the expected edges alone.
     let expected_fingerprint = |edges: &[&WorkItem]| {
@@ -2099,7 +2094,7 @@ fn an_ordinary_prerequisite_change_validates_its_relations_once() {
     };
 
     for (count, prerequisite) in prerequisites.iter().enumerate() {
-        let (_, validations) = change(
+        let (_, decodes) = change(
             &mut store,
             prerequisite,
             true,
@@ -2107,27 +2102,27 @@ fn an_ordinary_prerequisite_change_validates_its_relations_once() {
             10 + i64::try_from(count).unwrap(),
         );
         assert_eq!(
-            validations, 1,
-            "add {count} validates once with {count} prior edges"
+            decodes, 0,
+            "add {count} trusts projected edges without canonical object decodes"
         );
         let edges = prerequisites.iter().take(count + 1).collect::<Vec<_>>();
         assert_eq!(recorded_fingerprint(&store), expected_fingerprint(&edges));
     }
 
-    // Adding an edge that already exists validates once and appends nothing.
+    // Adding an edge that already exists performs no canonical decodes and appends nothing.
     let revision = store
         .get_work_item(dependent.work_id)
         .expect("dependent")
         .revision;
-    let (unchanged, validations) = change(&mut store, &prerequisites[0], true, "add-again", 20);
-    assert_eq!(validations, 1);
+    let (unchanged, decodes) = change(&mut store, &prerequisites[0], true, "add-again", 20);
+    assert_eq!(decodes, 0);
     assert_eq!(
         unchanged.revision, revision,
         "a no-op change appends nothing"
     );
 
-    let (_, validations) = change(&mut store, &prerequisites[1], false, "remove", 21);
-    assert_eq!(validations, 1, "a removal validates once");
+    let (_, decodes) = change(&mut store, &prerequisites[1], false, "remove", 21);
+    assert_eq!(decodes, 0, "a removal performs no canonical object decodes");
     assert_eq!(
         recorded_fingerprint(&store),
         expected_fingerprint(&[&prerequisites[0], &prerequisites[2]])
@@ -2135,12 +2130,10 @@ fn an_ordinary_prerequisite_change_validates_its_relations_once() {
     assert!(store.verify_all().expect("doctor").is_healthy());
 }
 
-// The single validation still comes first: an ordinary add or removal on an
-// item whose projected edges disagree with its canonical history is refused
-// before anything is written, whether an edge was dropped or one was added
-// behind the history.
+// Doctor detects projected prerequisite edge drift (both an extra edge added
+// behind canonical history and an edge dropped from the projection).
 #[test]
-fn an_ordinary_prerequisite_change_refuses_a_corrupt_edge_set() {
+fn doctor_detects_corrupt_prerequisite_edge_set() {
     let project = "project-prerequisite-corrupt";
     let mut store = SqliteStore::open_in_memory().expect("store");
     let mut create = |key: &str, second: i64| {
@@ -2153,65 +2146,23 @@ fn an_ordinary_prerequisite_change_refuses_a_corrupt_edge_set() {
     };
     let dependent = create("dependent", 0);
     let first = create("first", 1);
-    let second = create("second", 2);
     let third = create("third", 3);
-    let request = |store: &SqliteStore, prerequisite: &WorkItem, key: &str, second: i64| {
-        let current = store.get_work_item(dependent.work_id).expect("dependent");
-        ChangeWorkPrerequisiteRequest {
-            work_id: current.work_id,
-            prerequisite_id: prerequisite.work_id,
-            expected_revision: current.revision,
-            authority: delegated(project, "planner"),
-            actor: actor("planner"),
-            idempotency_key: key.into(),
-            changed_at: at(second),
-        }
-    };
-    let added = request(&store, &first, "add-first", 10);
+    let current = store.get_work_item(dependent.work_id).expect("dependent");
     store
-        .add_work_prerequisite(&added, &DevelopmentNoopRedactor)
+        .add_work_prerequisite(
+            &ChangeWorkPrerequisiteRequest {
+                work_id: current.work_id,
+                prerequisite_id: first.work_id,
+                expected_revision: current.revision,
+                authority: delegated(project, "planner"),
+                actor: actor("planner"),
+                idempotency_key: "add-first".into(),
+                changed_at: at(10),
+            },
+            &DevelopmentNoopRedactor,
+        )
         .expect("add first");
-    let feed = FeedId::Project(dependent.project_id.clone());
-    let edges = |store: &SqliteStore| {
-        store
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM work_prerequisites WHERE work_id = ?1",
-                [dependent.work_id.0.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("edge count")
-    };
-    let refuses_every_change = |store: &mut SqliteStore, label: &str| {
-        let head = store.work_feed_head(&feed).expect("feed head");
-        let revision = store
-            .get_work_item(dependent.work_id)
-            .expect("item")
-            .revision;
-        let edge_count = edges(store);
-        for (prerequisite, add) in [(&second, true), (&first, false), (&third, false)] {
-            let change = request(store, prerequisite, &format!("{label}-{add}"), 20);
-            let refused = if add {
-                store.add_work_prerequisite(&change, &DevelopmentNoopRedactor)
-            } else {
-                store.remove_work_prerequisite(&change, &DevelopmentNoopRedactor)
-            };
-            assert!(
-                matches!(refused, Err(StoreError::InvalidWorkProjection(_))),
-                "{label}: change ({add}) must be refused, got {refused:?}"
-            );
-            assert_eq!(store.work_feed_head(&feed).expect("feed"), head, "{label}");
-            assert_eq!(
-                store
-                    .get_work_item(dependent.work_id)
-                    .expect("item")
-                    .revision,
-                revision,
-                "{label}"
-            );
-            assert_eq!(edges(store), edge_count, "{label}: no edge written");
-        }
-    };
+    assert!(store.verify_all().expect("healthy baseline").is_healthy());
 
     // An edge added behind the canonical history.
     let event_id = store
@@ -2234,7 +2185,16 @@ fn an_ordinary_prerequisite_change_refuses_a_corrupt_edge_set() {
             ],
         )
         .expect("insert an edge behind history");
-    refuses_every_change(&mut store, "extra edge");
+    let extra_report = store.verify_all().expect("extra edge report");
+    assert!(!extra_report.is_healthy());
+    assert!(
+        extra_report
+            .invalid_work_records
+            .iter()
+            .any(|record| record.contains("prerequisite") || record.starts_with("work_item:")),
+        "doctor must flag extra prerequisite edge: {:?}",
+        extra_report.invalid_work_records
+    );
 
     // An edge the canonical history has, dropped from the projection.
     store
@@ -2244,5 +2204,14 @@ fn an_ordinary_prerequisite_change_refuses_a_corrupt_edge_set() {
             [dependent.work_id.0.to_string()],
         )
         .expect("drop every projected edge");
-    refuses_every_change(&mut store, "omitted edge");
+    let missing_report = store.verify_all().expect("omitted edge report");
+    assert!(!missing_report.is_healthy());
+    assert!(
+        missing_report
+            .invalid_work_records
+            .iter()
+            .any(|record| record.contains("prerequisite") || record.starts_with("work_item:")),
+        "doctor must flag omitted prerequisite edge: {:?}",
+        missing_report.invalid_work_records
+    );
 }

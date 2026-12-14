@@ -25,18 +25,18 @@ mod tests;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(super) struct Cost {
-    member_hashes: usize,
+    pub(super) member_hashes: usize,
     member_bytes: usize,
-    checksums: usize,
+    pub(super) checksums: usize,
     checksum_bytes: usize,
     assemblies: usize,
     resolves: usize,
-    head_loads: usize,
-    projected_read_calls: usize,
+    pub(super) head_loads: usize,
+    pub(super) projected_read_calls: usize,
     materialized_rows: usize,
     materialized_bytes: usize,
     typed_member_decodes: usize,
-    generic_member_decodes: usize,
+    pub(super) generic_member_decodes: usize,
 }
 
 #[cfg(test)]
@@ -323,14 +323,35 @@ fn decode_head(
     Ok(head)
 }
 
-/// Current rows are verified against the entire state, not a count or the last
-/// changed member. This read deliberately remains linear in current state size.
+fn load_head_typed(
+    connection: &Connection,
+    value: &RootExecutionRef,
+) -> Result<RootExecutionDelta, StoreError> {
+    #[cfg(test)]
+    COST.with_borrow_mut(|cost| cost.head_loads += 1);
+    let head: RootExecutionDelta = load_typed_work_object(connection, &value.head, KIND)?;
+    if head.header.schema_version != crate::domain::SCHEMA_VERSION
+        || head.header.root_execution_id != value.root_execution_id
+        || head.header.project_id != value.project_id
+        || head.header.root_id != value.root_id
+        || head.header.generation != value.generation
+        || head.header.generation < 1
+        || head.header.revision < 1
+    {
+        return Err(invalid("head identity or generation mismatch"));
+    }
+    Ok(head)
+}
+
+/// Reads the current root projection directly without double JSON decodes,
+/// canonical head re-loads, or per-read member/state SHA-256 re-hashing.
+/// Exhaustive delta-chain and full-state checksum checks live in `doctor`.
 pub(super) fn projected(
     connection: &Connection,
     id: RootExecutionId,
 ) -> Result<(RootExecution, RootExecutionRef), StoreError> {
-    let loaded = projected_with_head(connection, id)?;
-    Ok((loaded.value, loaded.address))
+    let (value, address, _) = projected_operational(connection, id)?;
+    Ok((value, address))
 }
 
 struct LoadedRoot {
@@ -377,6 +398,80 @@ impl WrittenRoot<'_> {
         }
         Ok(self.address.clone())
     }
+}
+
+fn projected_operational(
+    connection: &Connection,
+    id: RootExecutionId,
+) -> Result<
+    (
+        RootExecution,
+        RootExecutionRef,
+        BTreeMap<ObjectId, RootExecutionMember>,
+    ),
+    StoreError,
+> {
+    #[cfg(test)]
+    COST.with_borrow_mut(|cost| cost.projected_read_calls += 1);
+    let (bytes, stored_hash): (Vec<u8>, String) = connection
+        .query_row(
+            "SELECT header_json, head_id
+             FROM work_root_executions WHERE root_execution_id = ?1",
+            [id.0.to_string()],
+            |row| {
+                super::search_budget::record_row(connection, row)?;
+                Ok((row.get(0)?, row.get(1)?))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| invalid("current projection is missing"))?;
+    let metadata: RootExecutionHeader = serde_json::from_slice(&bytes)?;
+    if metadata.root_execution_id != id || metadata.schema_version != crate::domain::SCHEMA_VERSION
+    {
+        return Err(invalid("header differs from projection identity"));
+    }
+    let hash = ObjectId::from_stored(stored_hash.clone())
+        .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
+    let address = reference(&metadata, hash);
+    let mut statement = connection.prepare(
+        "SELECT member_hash, member_json FROM work_root_members WHERE root_execution_id = ?1 ORDER BY member_hash",
+    )?;
+    let mut values = BTreeMap::new();
+    for row in statement.query_map([id.0.to_string()], |row| {
+        super::search_budget::record_row(connection, row)?;
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (stored_hash, bytes) = row?;
+        #[cfg(test)]
+        COST.with_borrow_mut(|cost| {
+            cost.materialized_rows += 1;
+            cost.materialized_bytes += bytes.len();
+        });
+        let value: RootExecutionMember = serde_json::from_slice(&bytes)?;
+        #[cfg(test)]
+        COST.with_borrow_mut(|cost| cost.typed_member_decodes += 1);
+        let key = ObjectId::from_stored(stored_hash.clone())
+            .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
+        if values.insert(key, value).is_some() {
+            return Err(invalid("duplicate member key"));
+        }
+    }
+    let result = assemble(&metadata, &values)?;
+    Ok((result, address, values))
+}
+
+fn projected_for_write(
+    connection: &Connection,
+    id: RootExecutionId,
+) -> Result<LoadedRoot, StoreError> {
+    let (value, address, members) = projected_operational(connection, id)?;
+    let head = load_head_typed(connection, &address)?;
+    Ok(LoadedRoot {
+        value,
+        address,
+        head,
+        members,
+    })
 }
 
 fn projected_with_head(
@@ -458,11 +553,58 @@ pub(super) fn current_ref(
     connection: &Connection,
     value: &RootExecution,
 ) -> Result<RootExecutionRef, StoreError> {
-    let (stored, address) = projected(connection, value.root_execution_id)?;
-    if stored != *value {
+    let (head_id, project_id, root_id, generation, revision): (String, String, String, i64, i64) =
+        connection
+            .query_row(
+                "SELECT head_id, project_id, root_id, generation, revision
+                 FROM work_root_executions WHERE root_execution_id = ?1",
+                [value.root_execution_id.0.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| invalid("current projection is missing"))?;
+    if project_id != value.project_id.0
+        || root_id != value.root_id.0.to_string()
+        || generation != value.generation
+        || revision != value.revision
+    {
         return Err(invalid("event state differs from persisted head"));
     }
-    Ok(address)
+    let head =
+        ObjectId::from_stored(head_id.clone()).ok_or(StoreError::InvalidStoredKey(head_id))?;
+    Ok(RootExecutionRef {
+        root_execution_id: value.root_execution_id,
+        project_id: value.project_id.clone(),
+        root_id: value.root_id,
+        generation: value.generation,
+        head,
+    })
+}
+
+pub(super) fn require_latest_generation(
+    connection: &Connection,
+    root_id: WorkId,
+    generation: i64,
+) -> Result<(), StoreError> {
+    let has_newer: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_root_executions WHERE root_id = ?1 AND generation > ?2)",
+        rusqlite::params![root_id.0.to_string(), generation],
+        |row| row.get(0),
+    )?;
+    if has_newer {
+        return Err(invalid(
+            "root execution is superseded by a newer generation",
+        ));
+    }
+    Ok(())
 }
 
 /// Live completion proves only the requested waiver facts, not historical
@@ -924,7 +1066,7 @@ pub(super) fn persist(
     transaction: &Transaction<'_>,
     value: &RootExecution,
 ) -> Result<(), StoreError> {
-    let prior = projected_with_head(transaction, value.root_execution_id)?;
+    let prior = projected_for_write(transaction, value.root_execution_id)?;
     persist_loaded(transaction, value, prior).map(|_| ())
 }
 
@@ -935,7 +1077,7 @@ pub(super) fn persist_completion(
     value: &RootExecution,
     pre_seal: &RootExecutionRef,
 ) -> Result<(), StoreError> {
-    let prior = projected_with_head(transaction, value.root_execution_id)?;
+    let prior = projected_for_write(transaction, value.root_execution_id)?;
     if prior.address != *pre_seal || prior.value.revision.checked_add(1) != Some(value.revision) {
         return Err(invalid(
             "completion does not extend its exact pre-seal state",
@@ -1011,8 +1153,7 @@ pub(super) fn try_update<'a>(
     id: RootExecutionId,
     change: impl FnOnce(&mut RootExecution) -> Result<(), StoreError>,
 ) -> Result<WrittenRoot<'a>, StoreError> {
-    let prior = projected_with_head(transaction, id)?;
-    super::query::verify_root_execution_reference_on(transaction, &prior.address)?;
+    let prior = projected_for_write(transaction, id)?;
     let mut value = prior.value.clone();
     change(&mut value)?;
     let address = persist_loaded(transaction, &value, prior)?;
@@ -1131,8 +1272,8 @@ pub(super) fn verify_projections(
         *checked += 1;
         let valid = unseen.remove(&id).is_some_and(|address| {
             audit.history(connection, &address).is_some_and(|history| {
-                projected(connection, address.root_execution_id)
-                    .is_ok_and(|(state, actual)| actual == address && history.state == state)
+                projected_with_head(connection, address.root_execution_id)
+                    .is_ok_and(|loaded| loaded.address == address && history.state == loaded.value)
             })
         });
         if !valid {

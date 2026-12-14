@@ -156,44 +156,19 @@ fn object_on(connection: &Connection, id: &ObjectId) -> Result<Option<(String, V
 
 /// Keyed native-reader boundary. Raw imported records are read only through
 /// the evidence owner, until a separate destination association is admitted.
+/// Operational reads trust the atomically maintained PK partition table;
+/// `doctor` and `schema::rebuild` verify and rebuild it against immutable
+/// admission receipts.
 pub(in crate::storage) fn is_imported_only(
     connection: &Connection,
     id: &ObjectId,
 ) -> std::result::Result<bool, StoreError> {
-    let indexed: Option<String> = connection
-        .query_row(
-            "SELECT admission_id FROM work_task_sync_evidence_imported WHERE object_id=?1",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(admission) = indexed {
-        let valid: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM objects receipt,json_each(receipt.canonical_json,'$.imported_objects') original
-             WHERE receipt.object_id=?1 AND receipt.object_kind=?2 AND original.value=?3)",
-            params![admission,ADMISSION_KIND,id.as_str()], |row| row.get(0))?;
-        if !valid {
-            return Err(StoreError::InvalidWorkProjection(
-                "imported evidence partition differs from its immutable admission".into(),
-            ));
-        }
-        return Ok(true);
-    }
-    let missing: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_task_sync_evidence_members member
-         JOIN work_task_sync_evidence_packs pack ON pack.pack_id=member.pack_id
-         JOIN objects receipt ON receipt.object_id=pack.admission_id,
-         json_each(receipt.canonical_json,'$.imported_objects') original
-         WHERE member.object_id=?1 AND receipt.object_kind=?2 AND original.value=?1)",
-        params![id.as_str(), ADMISSION_KIND],
+    let indexed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported WHERE object_id=?1)",
+        [id.as_str()],
         |row| row.get(0),
     )?;
-    if missing {
-        return Err(StoreError::InvalidWorkProjection(
-            "imported evidence partition is missing; repair projections explicitly".into(),
-        ));
-    }
-    Ok(false)
+    Ok(indexed)
 }
 
 /// Every original that an immutable admission receipt imported; `?2` binds
