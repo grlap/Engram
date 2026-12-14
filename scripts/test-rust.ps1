@@ -60,11 +60,107 @@ if ($testThreads -notmatch '^\+?[0-9]+\z' -or -not [int]::TryParse($testThreads,
 }
 $testThreads = [string]$parsedTestThreads
 
+# Reflect explicit passthrough Cargo (--jobs/-j before --) and libtest
+# (--test-threads after --) flags in the banner so logged counts match what
+# Cargo and libtest actually use.
+$bannerBuildJobs = $buildJobs
+$bannerTestThreads = $testThreads
+if ($cargoArgs.Count -gt 0) {
+    $cargoValueFlags = @(
+        "-p", "--package", "-F", "--features", "--target", "--target-dir",
+        "--manifest-path", "--color", "--message-format", "--profile",
+        "--config", "-Z", "-C", "--artifact-dir", "--lockfile-path", "--exclude"
+    )
+    $libtestValueFlags = @("--format", "--color", "--logfile", "--skip", "-Z")
+    $inLibtest = $false
+    $cliBuildJobsSupplied = $false
+    $cliBuildJobs = $null
+    $cliTestThreadsCount = 0
+    $cliTestThreads = $null
+    for ($i = 0; $i -lt $cargoArgs.Count; $i++) {
+        $arg = [string]$cargoArgs[$i]
+        if (-not $inLibtest) {
+            if ($arg -ceq "--") {
+                $inLibtest = $true
+                continue
+            }
+            if ($arg -ceq "--jobs" -or $arg -cmatch '^-[vqr]*j\z') {
+                $cliBuildJobsSupplied = $true
+                if ($i + 1 -lt $cargoArgs.Count) {
+                    $cliBuildJobs = [string]$cargoArgs[$i + 1]
+                    $i++
+                } else {
+                    $cliBuildJobs = ""
+                }
+                continue
+            }
+            if ($arg -cmatch '^--jobs=(.*)\z') {
+                $cliBuildJobsSupplied = $true
+                $cliBuildJobs = $Matches[1]
+                continue
+            }
+            if ($arg -cmatch '^-[vqr]*j=?(.+)\z') {
+                $cliBuildJobsSupplied = $true
+                $cliBuildJobs = $Matches[1]
+                continue
+            }
+            if ($arg -cin $cargoValueFlags) {
+                if ($i + 1 -lt $cargoArgs.Count) { $i++ }
+                continue
+            }
+        } else {
+            if ($arg -ceq "--") {
+                break
+            }
+            if ($arg -ceq "--test-threads") {
+                $cliTestThreadsCount++
+                if ($i + 1 -lt $cargoArgs.Count) {
+                    $cliTestThreads = [string]$cargoArgs[$i + 1]
+                    $i++
+                } else {
+                    $cliTestThreads = ""
+                }
+                continue
+            }
+            if ($arg -cmatch '^--test-threads=(.*)\z') {
+                $cliTestThreadsCount++
+                $cliTestThreads = $Matches[1]
+                continue
+            }
+            if ($arg -cin $libtestValueFlags) {
+                if ($i + 1 -lt $cargoArgs.Count) { $i++ }
+                continue
+            }
+        }
+    }
+
+    if ($cliBuildJobsSupplied) {
+        $parsedCliJobs = 0
+        if ($cliBuildJobs -ceq "default") {
+            $bannerBuildJobs = "default"
+        } elseif ($cliBuildJobs -cmatch '^[+-]?[0-9]+\z' -and [int]::TryParse($cliBuildJobs, [ref]$parsedCliJobs) -and $parsedCliJobs -ne 0 -and $parsedCliJobs -ne [int]::MinValue) {
+            $bannerBuildJobs = [string]$parsedCliJobs
+        } else {
+            $bannerBuildJobs = "invalid"
+        }
+    }
+    if ($cliTestThreadsCount -gt 1) {
+        $bannerTestThreads = "invalid"
+    } elseif ($cliTestThreadsCount -eq 1) {
+        $parsedCliThreads = 0
+        if ($cliTestThreads -cmatch '^\+?[0-9]+\z' -and [int]::TryParse($cliTestThreads, [ref]$parsedCliThreads) -and $parsedCliThreads -gt 0) {
+            $bannerTestThreads = [string]$parsedCliThreads
+        } else {
+            $bannerTestThreads = "invalid"
+        }
+    }
+}
+
 Push-Location $repoRoot
 try {
     $env:CARGO_BUILD_JOBS = $buildJobs
     $env:RUST_TEST_THREADS = $testThreads
-    Write-Output "Rust test gate: fd soft limit=n/a (Windows), build jobs=$buildJobs, test threads=$testThreads"
+    Write-Output "Rust test gate: fd soft limit=n/a (Windows), build jobs=$bannerBuildJobs, test threads=$bannerTestThreads"
 
     foreach ($phase in $phases) {
         switch ($phase) {

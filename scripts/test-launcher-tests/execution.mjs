@@ -366,11 +366,16 @@ test("Windows Rust wrapper applies default build-job and test-thread caps, honou
       cleanEnv.PHASE_RECORD_BUILD_JOBS = "1";
       const expectedJobs = String(Math.max(1, Math.min(2, availableParallelism())));
       const expectedThreads = String(Math.max(1, Math.min(8, availableParallelism())));
+      const assertBanner = (stdout, jobs, threads, context) => {
+        const lines = stdout.split(/\r?\n/u);
+        const expectedLine = `Rust test gate: fd soft limit=n/a (Windows), build jobs=${jobs}, test threads=${threads}`;
+        assert.ok(lines.includes(expectedLine), `${context}: expected ${JSON.stringify(expectedLine)} in ${JSON.stringify(stdout)}`);
+      };
 
       const defaultRun = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
         { cwd: root, env: cleanEnv, encoding: "utf8", windowsHide: true });
       assert.equal(defaultRun.status, 0, defaultRun.stderr);
-      assert.match(defaultRun.stdout, new RegExp(`build jobs=${expectedJobs}, test threads=${expectedThreads}`, "u"));
+      assertBanner(defaultRun.stdout, expectedJobs, expectedThreads, "default");
       assert.deepEqual(json(fixture.callsPath), [
         { args: rustPhaseArgs[2], cwd: root, threads: expectedThreads, buildJobs: expectedJobs },
       ]);
@@ -384,9 +389,34 @@ test("Windows Rust wrapper applies default build-job and test-thread caps, honou
         const overrideRun = spawnSync(fixture.command, [...fixture.args, "--phase", "scale-claims"],
           { cwd: root, env: { ...cleanEnv, ...overrideEnv }, encoding: "utf8", windowsHide: true });
         assert.equal(overrideRun.status, 0, overrideRun.stderr);
-        assert.match(overrideRun.stdout, new RegExp(`build jobs=${expectedBuild}, test threads=${expectedThread}`, "u"));
+        assertBanner(overrideRun.stdout, expectedBuild, expectedThread, JSON.stringify(overrideEnv));
         assert.deepEqual(json(fixture.callsPath), [
           { args: rustPhaseArgs[2], cwd: root, threads: expectedThread, buildJobs: expectedBuild },
+        ]);
+      }
+
+      for (const [cliArgs, extraEnv, expectedBannerJobs, expectedBannerThreads, expectedEnvJobs, expectedEnvThreads] of [
+        [["--jobs=4", "--", "--test-threads=3"], {}, "4", "3", expectedJobs, expectedThreads],
+        [["-j", "5", "--lib", "--", "--test-threads", "2"], {}, "5", "2", expectedJobs, expectedThreads],
+        [["-j6", "--lib"], {}, "6", expectedThreads, expectedJobs, expectedThreads],
+        [["-rj4", "--lib"], {}, "4", expectedThreads, expectedJobs, expectedThreads],
+        [["-vrj", "5", "--lib"], {}, "5", expectedThreads, expectedJobs, expectedThreads],
+        [["--timings", "--jobs=4", "--", "--test-threads=3"], {}, "4", "3", expectedJobs, expectedThreads],
+        [["--timings", "--", "--test-threads=3"], {}, expectedJobs, "3", expectedJobs, expectedThreads],
+        [["--jobs=default", "--", "--test-threads=04"], {}, "default", "4", expectedJobs, expectedThreads],
+        [["--jobs=+7", "--", "--test-threads=1"], { CARGO_BUILD_JOBS: "3", ENGRAM_TEST_THREADS: "4" }, "7", "1", "3", "4"],
+        [["-p", "engram", "--", "--skip", "--test-threads", "--jobs=9"], {}, expectedJobs, expectedThreads, expectedJobs, expectedThreads],
+        [["--", "--test-threads="], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
+        [["--", "--test-threads=0"], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
+        [["--", "--test-threads=2", "--test-threads=3"], {}, expectedJobs, "invalid", expectedJobs, expectedThreads],
+      ]) {
+        if (existsSync(fixture.callsPath)) unlinkSync(fixture.callsPath);
+        const flagRun = spawnSync(fixture.command, [...fixture.args, ...cliArgs],
+          { cwd: root, env: { ...cleanEnv, ...extraEnv }, encoding: "utf8", windowsHide: true });
+        assert.equal(flagRun.status, 0, `${JSON.stringify(cliArgs)}: ${flagRun.stderr}`);
+        assertBanner(flagRun.stdout, expectedBannerJobs, expectedBannerThreads, JSON.stringify(cliArgs));
+        assert.deepEqual(json(fixture.callsPath), [
+          { args: ["--", "cargo", "test", ...cliArgs], cwd: root, threads: expectedEnvThreads, buildJobs: expectedEnvJobs },
         ]);
       }
 
