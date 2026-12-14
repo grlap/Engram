@@ -3113,13 +3113,14 @@ fn export_with_memories(
     recovery: Option<&std::path::Path>,
 ) -> anyhow::Result<super::FolderExportReceipt> {
     let lock = crate::task_sync::memories::directory::publication_lock(data)?;
-    let basis = crate::task_sync::memories::directory::committed(data, &host.service.project_id)?;
+    let committed =
+        crate::task_sync::memories::directory::committed_basis(data, &host.service.project_id)?;
     let resolutions = BTreeMap::new();
     let mut admitted = None;
-    let export = super::FolderMemoryExport::publication(
+    let export = super::FolderMemoryExport::publication_with_basis(
         data,
         &host.service.project_id,
-        &basis,
+        &committed,
         &lock,
         &resolutions,
         recovery,
@@ -3222,8 +3223,35 @@ fn confirmed_memory_exchange() -> Exchange {
 fn memory_sync_recovery_refuses_moved_tip_missing_revision_and_crlf_bytes() {
     use crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged;
 
-    let exchange = confirmed_memory_exchange();
+    let exchange = Exchange::unborn(0);
+    exchange.a.add("shared task");
+    remember(&exchange.a, "rule", "shared rule");
+    export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
     let folder = exchange.checkout.join(".engram");
+    let revision = fs::read_dir(folder.join("memories").join("rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap() != "head.json")
+        .unwrap();
+    let mut non_writer_revision = fs::read(&revision).unwrap();
+    non_writer_revision.push(b'\n');
+    fs::write(&revision, &non_writer_revision).unwrap();
+    let saved_basis = exchange.root().join("saved-memory-basis.json");
+    fs::copy(folder.join("project.json"), &saved_basis).unwrap();
+    exchange.commit("Publish task planning and memories");
+    let basis = crate::task_sync::directory::DestinationBasis::Recorded(Box::new(
+        crate::task_sync::directory::read_folder_basis(&saved_basis).unwrap(),
+    ));
+    import_with_memories(
+        &exchange.a,
+        &exchange.data(),
+        Some(&basis),
+        false,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let confirmed = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap();
+    assert_eq!(confirmed.route, "unchanged");
     let retained = exchange.root().join("retained-memory-basis");
     copy_folder(&folder, &retained);
     let original = folder_snapshot(&folder);
@@ -3257,13 +3285,10 @@ fn memory_sync_recovery_refuses_moved_tip_missing_revision_and_crlf_bytes() {
     assert!(!pending.exists());
     assert_eq!(folder_snapshot(&folder), original);
 
-    // 2) A missing retained revision refuses without modifying the folder, and
-    // explicit memory-recovery-basis restores the exact committed bytes.
-    let revision = fs::read_dir(folder.join("memories").join("rule"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.file_name().unwrap() != "head.json")
-        .unwrap();
+    // 2) A missing retained revision refuses ordinary export without modifying
+    // the folder, and explicit memory-recovery-basis restores the exact
+    // committed bytes (including non-writer whitespace).
+    let revision_id = revision.file_stem().unwrap().to_str().unwrap().to_owned();
     fs::remove_file(&revision).unwrap();
 
     let before = folder_snapshot(&folder);
@@ -3284,6 +3309,7 @@ fn memory_sync_recovery_refuses_moved_tip_missing_revision_and_crlf_bytes() {
     let recovered =
         export_with_memories(&exchange.a, &exchange.data(), false, Some(&retained)).unwrap();
     assert_eq!(recovered.route, "unchanged");
+    assert_eq!(fs::read(&revision).unwrap(), non_writer_revision);
     assert_eq!(folder_snapshot(&folder), original);
     exchange.git(&["diff", "--exit-code", "HEAD", "--", ".engram"]);
 
@@ -3298,6 +3324,22 @@ fn memory_sync_recovery_refuses_moved_tip_missing_revision_and_crlf_bytes() {
     let refused = export_with_memories(&exchange.a, &exchange.data(), false, None).unwrap_err();
     assert_refused(&refused, MemoryExportComponentChanged, "CRLF");
     assert_eq!(folder_snapshot(&folder), before, "no task file was written");
+
+    // 4) An interrupted pending restore holding the non-writer committed bytes
+    // (including its trailing newline) validates and recovers cleanly under
+    // explicit rebuild recovery, removing the pending file and restoring the
+    // exact committed revision bytes.
+    fs::remove_file(&revision).unwrap();
+    let pending_revision = folder
+        .join("memories")
+        .join("rule")
+        .join(format!("revision-{revision_id}.pending"));
+    fs::write(&pending_revision, &non_writer_revision).unwrap();
+    let rebuilt =
+        export_with_memories(&exchange.a, &exchange.data(), true, Some(&retained)).unwrap();
+    assert_eq!(rebuilt.route, "rebuild");
+    assert!(!pending_revision.exists());
+    assert_eq!(fs::read(&revision).unwrap(), non_writer_revision);
 }
 
 #[test]

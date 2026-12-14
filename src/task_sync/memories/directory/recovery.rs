@@ -22,6 +22,7 @@ fn head_bytes(history: &KeyHistory) -> Result<Vec<u8>> {
 pub(super) fn validate(
     root: &PrivateDirectory,
     basis: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
     selected: &BTreeMap<String, KeyHistory>,
 ) -> Result<Vec<(String, String)>> {
     let memories = match root.child(Path::new("memories")) {
@@ -107,20 +108,31 @@ pub(super) fn validate(
             crate::task_sync::memories::validate_id(&id)?;
             let old_revision = old.and_then(|history| history.revisions.get(&id));
             let new_revision = new.revisions.get(&id);
-            let old_bytes = old_revision.map(serde_json::to_vec_pretty).transpose()?;
             let new_bytes = new_revision.map(serde_json::to_vec_pretty).transpose()?;
+            let committed_old = committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&format!("{id}.json")));
             if pending.is_some() {
-                ensure!(
+                let matches_pending = if let Some(committed) = committed_old {
+                    new_revision.is_some() && committed.starts_with(&bytes)
+                } else {
                     new_bytes
                         .as_ref()
-                        .is_some_and(|expected| expected.starts_with(&bytes)),
+                        .is_some_and(|expected| expected.starts_with(&bytes))
+                };
+                ensure!(
+                    matches_pending,
                     "pending revision differs from canonical recovery input"
                 );
                 cleanup.push((key.to_owned(), name.to_owned()));
-            } else if let Some(old) = &old_bytes {
-                ensure!(old == &bytes, "immutable selected revision bytes changed");
-                if let Some(new) = new_bytes {
-                    ensure!(old == &new, "recovery rewrites immutable UUID");
+            } else if let Some(old_rev) = old_revision {
+                let matches_old = match committed_old {
+                    Some(committed) => bytes == *committed,
+                    None => bytes == serde_json::to_vec_pretty(old_rev)?,
+                };
+                ensure!(matches_old, "immutable selected revision bytes changed");
+                if let Some(new_rev) = new_revision {
+                    ensure!(old_rev == new_rev, "recovery rewrites immutable UUID");
                 }
             } else {
                 let expected = new_bytes

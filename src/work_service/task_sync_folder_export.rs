@@ -205,8 +205,13 @@ impl<'a> FolderMemoryExport<'a> {
                     project,
                     None,
                 )?;
-                let files =
-                    memory_directory::publication_changes(data, basis, &complete, recovering)?;
+                let files = memory_directory::publication_changes_with_blobs(
+                    data,
+                    basis,
+                    committed_blobs,
+                    &complete,
+                    recovering,
+                )?;
                 if let Some(retained) = recovery {
                     directory::validate_memory_profile_staging_locked(selection, retained, held)?;
                 }

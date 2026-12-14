@@ -437,11 +437,18 @@ pub(crate) fn preflight_component_with_blobs(
         total = total
             .checked_add(head.len())
             .context("memory publication byte overflow")?;
-        for revision in history.revisions.values() {
-            let bytes = serde_json::to_vec_pretty(revision)?;
-            ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+        for (id, revision) in &history.revisions {
+            let name = format!("{id}.json");
+            let len = match committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&name))
+            {
+                Some(committed) => committed.len(),
+                None => serde_json::to_vec_pretty(revision)?.len(),
+            };
+            ensure!(len <= FILE_LIMIT, "memory revision exceeds 1 MiB");
             total = total
-                .checked_add(bytes.len())
+                .checked_add(len)
                 .context("memory publication byte overflow")?;
         }
     }
@@ -477,7 +484,7 @@ pub(crate) fn preflight_component_with_blobs(
     ensure_memory_policy(data, root.as_ref(), selected)?;
     match root {
         Some(root) if recovering => {
-            recovery::validate(&root, basis, selected)?;
+            recovery::validate(&root, basis, committed_blobs, selected)?;
         }
         Some(root) => {
             let on_disk = read_root_for_capability(&root, true).map_err(|error| -> anyhow::Error {
@@ -517,6 +524,16 @@ pub(crate) fn preflight_component_with_blobs(
 pub fn publication_changes(
     data: &DataWorktree,
     basis: &BTreeMap<String, KeyHistory>,
+    selected: &BTreeMap<String, KeyHistory>,
+    recovering: bool,
+) -> Result<BTreeMap<String, Option<String>>> {
+    publication_changes_with_blobs(data, basis, None, selected, recovering)
+}
+
+pub(crate) fn publication_changes_with_blobs(
+    data: &DataWorktree,
+    basis: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
     selected: &BTreeMap<String, KeyHistory>,
     recovering: bool,
 ) -> Result<BTreeMap<String, Option<String>>> {
@@ -568,10 +585,18 @@ pub fn publication_changes(
                 false
             };
             if is_new || restores_missing {
-                changes.insert(
-                    format!("memories/{key}/{name}"),
-                    Some(serde_json::to_string_pretty(revision)?),
-                );
+                let postimage = if restores_missing
+                    && let Some(committed) = committed_blobs
+                        .and_then(|blobs| blobs.get(key))
+                        .and_then(|files| files.get(&name))
+                {
+                    std::str::from_utf8(committed)
+                        .context("committed memory revision is not UTF-8")?
+                        .to_owned()
+                } else {
+                    serde_json::to_string_pretty(revision)?
+                };
+                changes.insert(format!("memories/{key}/{name}"), Some(postimage));
             }
         }
         if let Some(previous) = previous {
@@ -660,9 +685,10 @@ fn ensure_head_bytes(
     Ok(())
 }
 
-/// Each retained revision already on disk holds the exact writer-canonical
-/// bytes, and each retiring revision matches its exact committed Git blob so
-/// valid non-writer whitespace retires cleanly while loose edits still refuse.
+/// Each committed revision already on disk (whether retained or retiring)
+/// matches its exact committed Git blob when available (falling back to
+/// writer-canonical bytes otherwise), so valid non-writer whitespace in data
+/// HEAD exports and retires cleanly while uncommitted edits still refuse.
 fn ensure_revision_bytes(
     root: &PrivateDirectory,
     basis: &BTreeMap<String, KeyHistory>,
@@ -690,15 +716,29 @@ fn ensure_revision_bytes(
             let Some(existing) = directory.read_bounded(Path::new(&name), FILE_LIMIT)? else {
                 continue;
             };
-            if existing != serde_json::to_vec_pretty(revision)? {
+            let committed = committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&name));
+            let matches_expected = match committed {
+                Some(committed) => existing == *committed,
+                None => existing == serde_json::to_vec_pretty(revision)?,
+            };
+            if !matches_expected {
                 let eol = if existing.windows(2).any(|pair| pair == b"\r\n") {
                     " It holds CRLF line endings: keep `text eol=lf` in .engram/.gitattributes and check core.autocrlf, then restore the file from the data branch."
+                } else if committed.is_some() {
+                    " Preserve any loose edits, then restore it from the data branch."
                 } else {
-                    " Restore it from the data branch."
+                    " Preserve any loose edits, then restore the committed memory component from the data branch or remove the uncommitted revision file before retrying."
+                };
+                let expectation = if committed.is_some() {
+                    "the committed shared revision"
+                } else {
+                    "the shared revision it records"
                 };
                 return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
                     .invalid(format!(
-                        "memory_export_component_changed: memories/{key}/{name} is not byte for byte the shared revision it records, so nothing was written.{eol}"
+                        "memory_export_component_changed: memories/{key}/{name} differs byte for byte from {expectation}, so nothing was written.{eol}"
                     ))
                     .into());
             }
@@ -1138,11 +1178,18 @@ pub(crate) fn write_admitted_with_blobs(
         total = total
             .checked_add(head.len())
             .context("memory head byte overflow")?;
-        for revision in history.revisions.values() {
-            let bytes = serde_json::to_vec_pretty(revision)?;
-            ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+        for (id, revision) in &history.revisions {
+            let name = format!("{id}.json");
+            let len = match committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&name))
+            {
+                Some(committed) => committed.len(),
+                None => serde_json::to_vec_pretty(revision)?.len(),
+            };
+            ensure!(len <= FILE_LIMIT, "memory revision exceeds 1 MiB");
             total = total
-                .checked_add(bytes.len())
+                .checked_add(len)
                 .context("memory tree size overflow")?;
         }
     }
@@ -1161,7 +1208,7 @@ pub(crate) fn write_admitted_with_blobs(
         "combined task and memory tree exceeds 128 MiB"
     );
     let cleanup = if recovering {
-        match recovery::validate(&root, basis, selected) {
+        match recovery::validate(&root, basis, committed_blobs, selected) {
             Ok(cleanup) => cleanup,
             Err(error) => {
                 data.check_head()?;
@@ -1202,14 +1249,27 @@ pub(crate) fn write_admitted_with_blobs(
         };
         for (id, revision) in &history.revisions {
             let name = format!("{id}.json");
-            let bytes = serde_json::to_vec_pretty(revision)?;
-            ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+            let committed = committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&name));
             if let Some(existing) = directory.read_bounded(Path::new(&name), FILE_LIMIT)? {
-                ensure!(existing == bytes, "immutable shared revision bytes changed");
+                let matches_expected = match committed {
+                    Some(committed) => existing == *committed,
+                    None => existing == serde_json::to_vec_pretty(revision)?,
+                };
+                ensure!(matches_expected, "immutable shared revision bytes changed");
             } else {
+                let owned;
+                let bytes = if let Some(committed) = committed {
+                    committed.as_slice()
+                } else {
+                    owned = serde_json::to_vec_pretty(revision)?;
+                    owned.as_slice()
+                };
+                ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
                 let pending = format!("revision-{id}.pending");
                 let mut file = directory.open_file(Path::new(&pending), true, true)?;
-                file.write_all(&bytes)?;
+                file.write_all(bytes)?;
                 crate::durability::sync_file(&file)?;
                 drop(file);
                 directory

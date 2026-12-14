@@ -1433,9 +1433,9 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
 
     // Host A publishes memories and initial task, commits, and enrolls per the
     // documented manual procedure. Commit hand-formatted (trailing newline)
-    // `guide/head.json` and `retire-me` files before their first commit so
-    // committed revision bytes stay immutable while proving clean admission of
-    // non-writer head whitespace and clean retirement of non-writer revisions.
+    // `guide` (head and retained revision) and `retire-me` files before their
+    // first commit so committed revision bytes stay immutable while proving
+    // clean admission of non-writer whitespace on retained and retiring files.
     success(sync_output(
         &host_a,
         &marker,
@@ -1443,10 +1443,25 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         &folder,
         &export_args,
     ));
-    let guide_head_path = folder.join("memories/guide/head.json");
-    let mut guide_head = fs::read(&guide_head_path).unwrap();
-    guide_head.push(b'\n');
-    fs::write(&guide_head_path, &guide_head).unwrap();
+    let mut guide_rev_path = None;
+    let mut guide_rev_committed = Vec::new();
+    for entry in fs::read_dir(folder.join("memories/guide")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        if path.file_name().and_then(|n| n.to_str()) != Some("head.json") {
+            guide_rev_path = Some(path);
+            guide_rev_committed = bytes;
+        }
+    }
+    let guide_rev_path = guide_rev_path.expect("guide revision file");
+    let guide_rev_name = guide_rev_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     for entry in fs::read_dir(folder.join("memories/retire-me")).unwrap() {
         let path = entry.unwrap().path();
         let mut bytes = fs::read(&path).unwrap();
@@ -1630,6 +1645,26 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
     git(data, &["checkout", "--", ".engram/memories/rule/head.json"]);
     assert_eq!(fs::read(&head_path).unwrap(), original_head);
 
+    // 4b. Uncommitted formatting-only edit to a retained committed memory
+    // revision (which itself was committed with a trailing newline) refuses
+    // with a restore remedy, and restoring from the data branch restores the
+    // exact committed bytes so the clean export succeeds below.
+    let mut dirty_guide_rev = guide_rev_committed.clone();
+    dirty_guide_rev.push(b'\n');
+    fs::write(&guide_rev_path, &dirty_guide_rev).unwrap();
+    let guide_rev_rel = format!("memories/guide/{guide_rev_name}");
+    assert_refusal(
+        &export_args,
+        "memory_export_component_changed",
+        &guide_rev_rel,
+        "restore",
+    );
+    git(
+        data,
+        &["checkout", "--", &format!(".engram/{guide_rev_rel}")],
+    );
+    assert_eq!(fs::read(&guide_rev_path).unwrap(), guide_rev_committed);
+
     // 5. Uncommitted stray entries (both top-level under memories/ and nested
     // inside a key directory) refuse as structured refusals naming the deciding
     // check and restore remedy.
@@ -1704,6 +1739,11 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         0,
         "{receipt}"
     );
+    assert_eq!(
+        fs::read(&guide_rev_path).unwrap(),
+        guide_rev_committed,
+        "retained committed revision bytes must stay untouched"
+    );
     git(data, &["add", "-A", "--", ".engram"]);
     git(
         data,
@@ -1735,6 +1775,11 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         "{task_only_receipt}"
     );
     assert_eq!(task_only_receipt["written"], 1, "{task_only_receipt}");
+    assert_eq!(
+        fs::read(&guide_rev_path).unwrap(),
+        guide_rev_committed,
+        "retained committed revision bytes must stay untouched after task-only refresh"
+    );
     git(data, &["add", "-A", "--", ".engram"]);
     git(
         data,
@@ -1755,6 +1800,11 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
     ));
     let import_receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
     assert_eq!(import_receipt["route"], "enrol", "{import_receipt}");
+    assert_eq!(
+        fs::read(&guide_rev_path).unwrap(),
+        guide_rev_committed,
+        "retained committed revision bytes must stay untouched after peer import"
+    );
 
     let store_b = SqliteStore::open(project_database_path(&host_b, &project)).unwrap();
     let imported_initial = store_b.get_work_item(initial_id).unwrap();
