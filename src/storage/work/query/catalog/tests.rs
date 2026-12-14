@@ -291,8 +291,8 @@ fn phoenix_catalog_count_uses_the_same_filters_and_deduplicated_mine_union() {
     assert_eq!(page.items.len(), 2);
     assert_eq!(
         work_item_projection_decode_count(),
-        3,
-        "decode only page plus sentinel, not the count"
+        2,
+        "membership and lookahead must not decode item projections"
     );
     let (second, total, _) = store
         .query_work_catalog_listing(
@@ -927,19 +927,148 @@ fn ready_catalog_without_priority_flag_stays_work_id_order() {
         limit: 4,
         ..WorkCatalogQuery::default()
     };
-    let page = store
-        .query_work_catalog(&project, at(10), &query)
-        .expect("page");
     let mut expected = older;
     expected.push(later_high);
-    expected.sort_by_key(|work_id| work_id.0);
+    expected.sort_unstable();
+    let mut after = None;
+    let mut membership: Option<String> = None;
+    let mut statements = None;
+    for (limit, wanted) in [(1, &expected[..1]), (4, &expected[1..])] {
+        reset_work_item_projection_decode_count();
+        let trace = crate::storage::work::cost::sqlite::start();
+        let (page, total, preceding, holders, fingerprint, _) = store
+            .query_work_catalog_continuation(
+                &project,
+                at(10),
+                &WorkCatalogQuery {
+                    after,
+                    limit,
+                    ..query.clone()
+                },
+                membership
+                    .as_deref()
+                    .map(|fingerprint| ListingExpectation::Membership {
+                        observed_at: at(10),
+                        fingerprint,
+                    }),
+            )
+            .expect("unclaimed listing");
+        let cost = trace.finish();
+        println!("unclaimed catalog rows={}: {cost:?}", page.items.len());
+        // One snapshot, membership, selection and three page reads. All
+        // roots have active runs, including the ones without a claim row.
+        assert!((1..=7).contains(&cost.total.statements));
+        assert_eq!(
+            *statements.get_or_insert(cost.total.statements),
+            cost.total.statements
+        );
+        assert_eq!(work_item_projection_decode_count(), wanted.len());
+        assert_eq!(total, 4);
+        assert_eq!(preceding, usize::from(after.is_some()));
+        assert_eq!(holders, Vec::<WorkClaim>::new());
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|row| row.work.work_id)
+                .collect::<Vec<_>>(),
+            wanted
+        );
+        assert!(
+            page.items
+                .iter()
+                .all(|row| row.blockers.is_empty() && row.blocked_by.is_empty())
+        );
+        after = page.next_after;
+        membership = Some(fingerprint);
+    }
+    assert!(after.is_none());
+    check_held_catalog_edges(&mut store, later_high, &expected);
+}
+
+fn check_held_catalog_edges(store: &mut SqliteStore, id: WorkId, ids: &[WorkId]) {
+    let work = store.get_work_item(id).unwrap();
+    let held = claim(store, &work, "holder", "hold-later", 11, 300);
+    let authority = crate::WorkPlanningAuthority::Claim {
+        run_id: held.run_id,
+        holder: held.holder.clone(),
+        claim_id: held.claim_id,
+        claim_fence: held.fence,
+    };
+    let providers: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|key| *key != id)
+        .take(2)
+        .collect();
+    let mut blockers = Vec::new();
+    for &provider in providers.iter().rev() {
+        let current = store.get_work_item(id).unwrap();
+        let revised = store
+            .add_work_prerequisite(
+                &ChangeWorkPrerequisiteRequest {
+                    work_id: id,
+                    prerequisite_id: provider,
+                    expected_revision: current.revision,
+                    authority: authority.clone(),
+                    actor: actor("holder"),
+                    idempotency_key: format!("edge-{}", provider.0),
+                    changed_at: at(12),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        blockers.push(
+            store
+                .add_work_blocker(
+                    &AddWorkBlockerRequest {
+                        work_id: id,
+                        expected_work_revision: revised.revision,
+                        kind: crate::WorkBlockerKind::Manual,
+                        detail: format!("waiting for {}", provider.0),
+                        authority: authority.clone(),
+                        actor: actor("holder"),
+                        idempotency_key: format!("block-{}", provider.0),
+                        blocked_at: at(12),
+                    },
+                    &DevelopmentNoopRedactor,
+                )
+                .unwrap(),
+        );
+    }
+    blockers.sort_unstable_by(|a, b| a.blocker_id.cmp(&b.blocker_id));
+    let query = WorkCatalogQuery {
+        limit: 4,
+        ..WorkCatalogQuery::default()
+    };
+    let trace = crate::storage::work::cost::sqlite::start();
+    let (page, total, holders) = store
+        .query_work_catalog_listing(&work.project_id, at(13), &query)
+        .unwrap();
+    let cost = trace.finish();
+    println!("mixed catalog rows={}: {cost:?}", page.items.len());
+    assert!((1..=7).contains(&cost.total.statements));
+    assert_eq!(total, 4);
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders[0].claim_id, held.claim_id);
+    let row = page
+        .items
+        .iter()
+        .find(|row| row.work.work_id == id)
+        .unwrap();
+    assert_eq!(row.availability, WorkAvailability::Blocked);
     assert_eq!(
-        page.items
-            .iter()
-            .map(|item| item.work.work_id)
-            .collect::<Vec<_>>(),
-        expected
+        row.reason_codes,
+        [
+            crate::WorkReadinessReason::PrerequisiteIncomplete,
+            crate::WorkReadinessReason::TypedBlockerActive,
+        ]
     );
+    assert_eq!(row.blocked_by, providers);
+    assert_eq!(row.blockers, blockers);
+    let (_, _, expired) = store
+        .query_work_catalog_listing(&work.project_id, holders[0].expires_at, &query)
+        .unwrap();
+    assert_eq!(expired, Vec::<WorkClaim>::new());
 }
 
 #[test]

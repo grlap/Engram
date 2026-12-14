@@ -1,8 +1,7 @@
 use super::{
     Connection, DateTime, SqliteStore, StoreError, Utc, WorkCatalogPage, WorkCatalogQuery,
-    WorkClaim, WorkClaimState, current_work_priority, load_work_claim_optional,
-    normalize_work_catalog_key, params, ready_listing_order, ready_seek_key, work_catalog_page_on,
-    work_catalog_sql,
+    WorkClaim, current_work_priority, normalize_work_catalog_key, params, ready_listing_order,
+    ready_seek_key, work_catalog_page_on, work_catalog_sql,
 };
 use crate::domain::{FeedId, ProjectId, WorkCatalogReadCut};
 use crate::storage::work::search_budget;
@@ -140,18 +139,15 @@ impl SqliteStore {
                 }
                 #[cfg(test)]
                 super::tests::after_catalog_count();
-                let page =
-                    work_catalog_page_on(&store.connection, project, now, query, ids.as_deref())?;
                 let mut claims = Vec::new();
-                for item in &page.items {
-                    if let Some(run_id) = item.work.active_run_id
-                        && let Some(claim) = load_work_claim_optional(&store.connection, run_id)?
-                        && claim.state == WorkClaimState::Active
-                        && claim.expires_at > now
-                    {
-                        claims.push(claim);
-                    }
-                }
+                let page = work_catalog_page_on(
+                    &store.connection,
+                    project,
+                    now,
+                    query,
+                    ids.as_deref(),
+                    Some(&mut claims),
+                )?;
                 Ok((page, total, preceding, claims, fingerprint, matches))
             })
         })

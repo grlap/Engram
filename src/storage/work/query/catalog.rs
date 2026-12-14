@@ -1,9 +1,7 @@
 use super::{
     Connection, DateTime, ReadyWork, SqliteStore, StoreError, Utc, Value, WorkAvailability,
-    WorkBlocker, WorkCatalogPage, WorkCatalogQuery, WorkClaim, WorkClaimState, WorkId, WorkItem,
-    WorkLifecycle, WorkPrerequisiteState, derive_projected_work_availability, encode_state,
-    live_handoff_on, load_work_claim_optional, load_work_item_projection,
-    normalize_work_catalog_key, params, parse_work_id, projected_prerequisite_state,
+    WorkCatalogPage, WorkCatalogQuery, WorkClaim, WorkId, WorkItem, WorkLifecycle, encode_state,
+    live_handoff_on, normalize_work_catalog_key, params, parse_work_id,
 };
 use crate::storage::work::search_budget;
 use rusqlite::OptionalExtension;
@@ -13,6 +11,7 @@ mod tests;
 
 mod listing;
 mod note_search;
+mod page;
 pub(crate) use listing::ListingExpectation;
 pub(crate) use note_search::WorkNoteSearchMatch;
 
@@ -261,26 +260,23 @@ impl SqliteStore {
                       created_at_ms, work_id
              LIMIT ?3"
         );
-        let mut statement = self.connection.prepare(&sql)?;
-        let ids = statement
-            .query_map(
-                params![
-                    project_id.0.as_str(),
-                    now.timestamp_millis(),
-                    i64::from(limit.clamp(1, 1_000))
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .map(|row| parse_work_id(&row?))
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.into_iter()
-            .map(|id| inspect_work_catalog_on(&self.connection, id, now))
-            .filter_map(|result| match result {
-                Ok(view) if view.availability == WorkAvailability::Ready => Some(Ok(view)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+        self.work_read_snapshot(|store| {
+            let mut statement = store.connection.prepare(&sql)?;
+            let ids = statement
+                .query_map(
+                    params![
+                        project_id.0.as_str(),
+                        now.timestamp_millis(),
+                        i64::from(limit.clamp(1, 1_000))
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .map(|row| parse_work_id(&row?))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut ready = page::load(&store.connection, &ids, now, None)?;
+            ready.retain(|view| view.availability == WorkAvailability::Ready);
+            Ok(ready)
+        })
     }
 
     /// Queries every lifecycle/availability class without mutating focus.
@@ -298,7 +294,14 @@ impl SqliteStore {
             self.work_read_snapshot(|store| {
                 let matches = store.catalog_note_matches(project_id, now, query)?;
                 let ids = note_search::matching_ids(&matches)?;
-                work_catalog_page_on(&store.connection, project_id, now, query, ids.as_deref())
+                work_catalog_page_on(
+                    &store.connection,
+                    project_id,
+                    now,
+                    query,
+                    ids.as_deref(),
+                    None,
+                )
             })
         })
     }
@@ -383,6 +386,7 @@ fn work_catalog_page_on(
     now: DateTime<Utc>,
     query: &WorkCatalogQuery,
     note_matches: Option<&str>,
+    holders: Option<&mut Vec<WorkClaim>>,
 ) -> Result<WorkCatalogPage, StoreError> {
     let (sql, parameters) = work_catalog_sql(project_id, now, query, true, note_matches)?;
     #[cfg(test)]
@@ -396,12 +400,8 @@ fn work_catalog_page_on(
         .map(|row| parse_work_id(&row?))
         .collect::<Result<Vec<_>, StoreError>>()?;
     let limit = query.limit.clamp(1, 1_000) as usize;
-    let mut items = Vec::with_capacity(ids.len());
-    for work_id in ids {
-        items.push(inspect_work_catalog_on(connection, work_id, now)?);
-    }
-    let next_after = (items.len() > limit).then(|| items[limit - 1].work.work_id);
-    items.truncate(limit);
+    let next_after = (ids.len() > limit).then(|| ids[limit - 1]);
+    let items = page::load(connection, &ids[..limit.min(ids.len())], now, holders)?;
     Ok(WorkCatalogPage { items, next_after })
 }
 
@@ -634,87 +634,4 @@ fn work_catalog_sql(
         candidate_filters.join(" AND ")
     );
     Ok((sql, parameters))
-}
-
-fn inspect_work_catalog_on(
-    connection: &Connection,
-    work_id: WorkId,
-    now: DateTime<Utc>,
-) -> Result<ReadyWork, StoreError> {
-    let work = load_work_item_projection(connection, work_id)?;
-    let blockers = load_active_blocker_catalog_rows(connection, work_id)?;
-    let prerequisites = classified_prerequisite_catalog_rows(connection, work_id)?;
-    derive_projected_work_availability(connection, work, blockers, prerequisites, now)
-}
-
-fn load_active_blocker_catalog_rows(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<Vec<WorkBlocker>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT blocker_json,
-                blocker_id = json_extract(blocker_json, '$.blocker_id') AND
-                work_id = json_extract(blocker_json, '$.work_id')
-         FROM work_blockers
-         WHERE work_id = ?1 AND state = 'active'
-         ORDER BY blocker_id",
-    )?;
-    statement
-        .query_map([work_id.0.to_string()], |row| {
-            search_budget::record_row(connection, row)?;
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?))
-        })?
-        .map(|row| {
-            let (bytes, scalar_bound) = row?;
-            let blocker: WorkBlocker = serde_json::from_slice(&bytes)?;
-            if !scalar_bound || blocker.work_id != work_id {
-                return Err(StoreError::InvalidWorkProjection(format!(
-                    "active blocker {} differs from its scalar binding",
-                    blocker.blocker_id
-                )));
-            }
-            Ok(blocker)
-        })
-        .collect()
-}
-
-fn classified_prerequisite_catalog_rows(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<Vec<(WorkId, WorkPrerequisiteState)>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT edge.prerequisite_id, prerequisite.lifecycle, replacement.lifecycle
-         FROM work_prerequisites edge
-         LEFT JOIN work_items prerequisite
-           ON prerequisite.work_id = edge.prerequisite_id
-         LEFT JOIN work_items replacement
-           ON replacement.work_id = prerequisite.superseded_by
-         WHERE edge.work_id = ?1
-         ORDER BY edge.prerequisite_id",
-    )?;
-    statement
-        .query_map([work_id.0.to_string()], |row| {
-            search_budget::record_row(connection, row)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .map(|row| {
-            let (prerequisite_id, lifecycle, replacement_lifecycle) = row?;
-            let prerequisite_id = parse_work_id(&prerequisite_id)?;
-            let lifecycle = lifecycle.ok_or_else(|| {
-                StoreError::InvalidWorkProjection(format!(
-                    "prerequisite {prerequisite_id:?} is missing"
-                ))
-            })?;
-            let state = projected_prerequisite_state(
-                &lifecycle,
-                replacement_lifecycle.as_deref(),
-                prerequisite_id,
-            )?;
-            Ok((prerequisite_id, state))
-        })
-        .collect()
 }

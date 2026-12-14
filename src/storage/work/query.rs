@@ -1093,6 +1093,26 @@ fn derive_projected_work_availability(
     prerequisites: Vec<(WorkId, WorkPrerequisiteState)>,
     now: DateTime<Utc>,
 ) -> Result<ReadyWork, StoreError> {
+    derive_projected_availability_with_run(connection, work, blockers, prerequisites, now, None)
+}
+
+/// The catalog joins these scalar values once for the page. A single-item
+/// inspection still reads them lazily at the corresponding readiness step.
+struct ProjectedRun {
+    active_root: bool,
+    checkpoint: Option<String>,
+    claim_state: Option<String>,
+    expires_at_ms: Option<i64>,
+}
+
+fn derive_projected_availability_with_run(
+    connection: &Connection,
+    work: WorkItem,
+    blockers: Vec<WorkBlocker>,
+    prerequisites: Vec<(WorkId, WorkPrerequisiteState)>,
+    now: DateTime<Utc>,
+    run: Option<ProjectedRun>,
+) -> Result<ReadyWork, StoreError> {
     let (blocked_by, has_dead_prerequisite) = prerequisite_readiness(prerequisites);
     let mut why = Vec::new();
     let mut reason_codes = Vec::new();
@@ -1113,7 +1133,7 @@ fn derive_projected_work_availability(
         );
         WorkAvailability::Waiting
     } else if blocking_ancestor.is_some()
-        || !projected_run_uses_active_root_execution(connection, &work)?
+        || !projected_run_uses_active_root_execution(connection, &work, run.as_ref())?
     {
         reason_codes.push(WorkReadinessReason::ParentDisallowsExecution);
         parent_execution_guidance(
@@ -1145,7 +1165,7 @@ fn derive_projected_work_availability(
         }
         WorkAvailability::Blocked
     } else {
-        projected_claim_availability(connection, &work, now, &mut reason_codes, &mut why)?
+        projected_claim_availability(connection, &work, run, now, &mut reason_codes, &mut why)?
     };
     if availability == WorkAvailability::Ready {
         reason_codes.push(WorkReadinessReason::ReadyUnclaimed);
@@ -1311,7 +1331,11 @@ fn claim_availability(
 fn projected_run_uses_active_root_execution(
     connection: &Connection,
     item: &WorkItem,
+    run: Option<&ProjectedRun>,
 ) -> Result<bool, StoreError> {
+    if let Some(run) = run {
+        return Ok(run.active_root);
+    }
     if item.restored && item.active_run_id.is_none() {
         return Ok(true);
     }
@@ -1342,6 +1366,7 @@ fn projected_run_uses_active_root_execution(
 fn projected_claim_availability(
     connection: &Connection,
     work: &WorkItem,
+    run: Option<ProjectedRun>,
     now: DateTime<Utc>,
     reason_codes: &mut Vec<WorkReadinessReason>,
     why: &mut Vec<String>,
@@ -1352,21 +1377,28 @@ fn projected_claim_availability(
     let run_id = work.active_run_id.ok_or_else(|| {
         StoreError::InvalidWorkProjection(format!("open work {:?} has no active run", work.work_id))
     })?;
-    let row: Option<(Option<String>, Option<String>, Option<i64>)> = connection
-        .query_row(
-            "SELECT run.last_checkpoint_id, claim.state, claim.expires_at_ms
-             FROM work_runs run
-             LEFT JOIN work_claims claim ON claim.run_id = run.run_id
-             WHERE run.run_id = ?1 AND run.work_id = ?2",
-            params![run_id.0.to_string(), work.work_id.0.to_string()],
-            |row| {
-                super::search_budget::record_row(connection, row)?;
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            },
-        )
-        .optional()?;
-    let (checkpoint, claim_state, expires_at) =
-        row.ok_or_else(|| StoreError::InvalidWorkProjection(format!("run {run_id:?} is missing")))?;
+    let (checkpoint, claim_state, expires_at) = if let Some(run) = run {
+        // The joined item row already charged the scalar bytes.
+        super::search_budget::record(connection)?;
+        (run.checkpoint, run.claim_state, run.expires_at_ms)
+    } else {
+        connection
+            .query_row(
+                "SELECT run.last_checkpoint_id, claim.state, claim.expires_at_ms
+                 FROM work_runs run
+                 LEFT JOIN work_claims claim ON claim.run_id = run.run_id
+                 WHERE run.run_id = ?1 AND run.work_id = ?2",
+                params![run_id.0.to_string(), work.work_id.0.to_string()],
+                |row| {
+                    super::search_budget::record_row(connection, row)?;
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::InvalidWorkProjection(format!("run {run_id:?} is missing"))
+            })?
+    };
     if claim_state.as_deref() != Some("active")
         || expires_at.is_none_or(|expires_at| expires_at <= now.timestamp_millis())
     {
