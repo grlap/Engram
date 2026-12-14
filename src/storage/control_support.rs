@@ -197,7 +197,8 @@ impl SqliteStore {
                 "control policy {policy_id} projection bytes do not match the canonical object"
             )));
         }
-        let policy: ControlPolicy = CanonicalObject::decode_bytes(&policy_bytes)?;
+        let policy: ControlPolicy =
+            CanonicalObject::decode_bytes_syntax_first(policy_id, &policy_bytes)?;
         let stored_authority = ObjectId::from_stored(authority_id.clone())
             .ok_or(StoreError::InvalidStoredKey(authority_id))?;
         if policy.policy_epoch.0 != projected_epoch || policy.authority != stored_authority {
@@ -212,7 +213,7 @@ impl SqliteStore {
             "project_policy_authority_decision",
         )?;
         let authority: ProjectPolicyAuthorityDecision =
-            CanonicalObject::decode_bytes(&authority_bytes)?;
+            CanonicalObject::decode_bytes_syntax_first(&policy.authority, &authority_bytes)?;
         if authority_bytes.len() > MAX_CONTROL_POLICY_AUTHORITY_BYTES {
             return Err(StoreError::InvalidControlProjection(format!(
                 "control policy {policy_id} authority exceeds its canonical byte limit"
@@ -577,9 +578,9 @@ impl SqliteStore {
         stored_record_id: &str,
         bytes: &[u8],
     ) -> Result<T, StoreError> {
-        let _record_id = ObjectId::from_stored(stored_record_id.to_owned())
+        let record_id = ObjectId::from_stored(stored_record_id.to_owned())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_record_id.to_owned()))?;
-        CanonicalObject::decode_bytes(bytes)
+        CanonicalObject::decode_bytes_syntax_first(&record_id, bytes)
     }
 
     pub(super) fn decode_json_projection<T: DeserializeOwned>(

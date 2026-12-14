@@ -1777,14 +1777,17 @@ impl<'a> Reader<'a> {
         let policy = super::QueryStderrPolicy::RequireEmpty;
         let refuse: &dyn Fn(BatchRefusal<'_>) -> anyhow::Error = &|refusal| match refusal {
             BatchRefusal::Output | BatchRefusal::Total => {
-                anyhow::anyhow!("memory snapshot exceeds {} MiB", total / (1024 * 1024))
+                let max_mib = total / (1024 * 1024);
+                anyhow::anyhow!(
+                    "memory snapshot exceeds {max_mib} MiB; reduce the committed memory component on the data branch so it fits within {max_mib} MiB, commit the reduction, then retry"
+                )
             }
             BatchRefusal::Missing(path) => anyhow::anyhow!(
                 "the object of memory file {path} is not in the local repository: fetch the data branch completely"
             ),
-            BatchRefusal::File(path) => {
-                anyhow::anyhow!("memory file {path} exceeds the per-file limit of {per_file} bytes")
-            }
+            BatchRefusal::File(path) => anyhow::anyhow!(
+                "memory file {path} exceeds the per-file limit of {per_file} bytes; reduce or replace that committed memory document on the data branch (or restore a valid prior commit), commit the repair, then retry"
+            ),
         };
         self.check_sizes(wanted, per_file, total, policy, refuse)?;
         self.batch(wanted, per_file, total, policy, refuse)

@@ -166,20 +166,35 @@ fn read_memory_snapshot_inner(
             )
         )
     );
-    let bytes = reader.evidence_blob(&project_file.oid, 1024 * 1024)?;
+    let bytes = reader
+        .evidence_blob(&project_file.oid, 1024 * 1024)
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<super::QueryFailure>(),
+                Some(super::QueryFailure::OutputLimit)
+            ) {
+                error.context(format!(
+                    "Git admission output exceeded byte bound while reading committed .engram/project.json at {} (limit 1048576 bytes); reduce .engram/project.json on the data branch below 1 MiB and commit the repair before retrying",
+                    commit.oid
+                ))
+            } else {
+                error
+            }
+        })?;
     let (basis, capable) =
         crate::task_sync::directory::committed_memory_envelope(&bytes, &commit.oid)?;
     anyhow::ensure!(
         basis.project_id == *project,
-        TaskSyncRefusal::OriginMismatch
-            .invalid("task commit project differs from selected project")
+        TaskSyncRefusal::OriginMismatch.invalid(
+            "task commit project differs from selected project; select the matching Engram project or switch the data worktree to this project's data branch before retrying"
+        )
     );
     if children
         .iter()
         .any(|entry| entry.name == "tasks" && (entry.mode != "040000" || entry.kind != "tree"))
     {
         return Err(TaskSyncRefusal::DestinationNotDirectory
-            .invalid("task commit tasks entry must be a tree")
+            .invalid("task commit tasks entry must be a tree; replace .engram/tasks on the data branch with an ordinary directory tree, commit the repair, then retry")
             .into());
     }
     for entry in children {

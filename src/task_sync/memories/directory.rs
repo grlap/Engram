@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 const FILE_LIMIT: usize = 1024 * 1024;
 const TREE_LIMIT: usize = 128 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 100_000;
+const CHECK_IGNORE_CHUNK_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_KEYS: usize = ENTRY_LIMIT;
 pub(crate) const MAX_TREE_BYTES: usize = TREE_LIMIT;
 mod recovery;
@@ -231,27 +232,55 @@ fn ensure_memory_policy(
             crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyUncommitted.invalid("memory_ignore_policy_uncommitted: on-disk .engram/.gitignore differs from committed data HEAD; commit or restore the explicit memory policy block before export")
         );
     }
-    let mut input = Vec::new();
+    let mut paths = Vec::new();
     for (key, history) in selected {
         for name in std::iter::once("head.json".to_owned())
             .chain(history.revisions.keys().map(|id| format!("{id}.json")))
         {
-            input.extend_from_slice(format!(".engram/memories/{key}/{name}").as_bytes());
-            input.push(0);
+            paths.push(format!(".engram/memories/{key}/{name}"));
         }
     }
-    if !input.is_empty() {
+    for_each_nul_chunk(&paths, CHECK_IGNORE_CHUNK_BYTES, |bytes| {
         let ignored = git::query(
             &data.checkout,
             &["check-ignore", "--no-index", "-z", "--stdin"],
             true,
-            Some(&input),
+            Some(bytes),
             QUERY_BOUND,
+        )
+        .context(
+            "memory ignore-policy check (`git check-ignore`) failed; verify Git access in the data worktree and retry export",
         )?;
         ensure!(
             ignored.is_empty(),
             crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyExcludesTree.invalid("memory_ignore_policy_excludes_tree: git check-ignore excludes selected memory files; explicitly update and commit the .engram/.gitignore memory allowlist, then retry export (see the memory profile documentation)")
         );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn for_each_nul_chunk(
+    paths: &[String],
+    max_chunk_bytes: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut chunk = Vec::new();
+    for path in paths {
+        let entry_len = path.len().saturating_add(1);
+        ensure!(
+            entry_len <= max_chunk_bytes,
+            "memory path {path} exceeds the ignore-policy check limit ({max_chunk_bytes} bytes); shorten the key name before retrying export"
+        );
+        if !chunk.is_empty() && chunk.len() + entry_len > max_chunk_bytes {
+            visit(&chunk)?;
+            chunk.clear();
+        }
+        chunk.extend_from_slice(path.as_bytes());
+        chunk.push(0);
+    }
+    if !chunk.is_empty() {
+        visit(&chunk)?;
     }
     Ok(())
 }
@@ -292,18 +321,18 @@ pub(crate) fn preflight_component_in_memory(
 ) -> Result<u64> {
     ensure!(
         selected.len() <= MAX_KEYS,
-        "memory key count limit exceeded"
+        "memory key count limit exceeded (maximum {MAX_KEYS} keys); reduce the number of committed memory keys on the data branch before retrying export"
     );
     let mut total = 0_usize;
     for (key, history) in selected {
         history.validate()?;
         ensure!(
             key == &history.key && history.project_id == *project,
-            "memory publication project/key mismatch"
+            "memory publication project/key mismatch for key {key}; select the matching Engram project and data branch before retrying export"
         );
         ensure!(
             history.revisions.len().saturating_add(1) <= ENTRY_LIMIT,
-            "memory key file count limit exceeded"
+            "memory key file count limit exceeded for key {key} (maximum {ENTRY_LIMIT} files); use a new memory key or reduce revision files for key {key} on the data branch before retrying export"
         );
         let head = serde_json::to_vec_pretty(&HeadDocument {
             format: FORMAT.into(),
@@ -311,39 +340,59 @@ pub(crate) fn preflight_component_in_memory(
             key: key.clone(),
             head: history.head.clone(),
         })?;
-        ensure!(head.len() <= FILE_LIMIT, "memory head exceeds 1 MiB");
+        ensure!(
+            head.len() <= FILE_LIMIT,
+            "memory head exceeds 1 MiB for key {key}; shorten memory head metadata or use a new memory key before retrying export"
+        );
         total = total
             .checked_add(head.len())
             .context("memory publication byte overflow")?;
         for revision in history.revisions.values() {
             let bytes = serde_json::to_vec_pretty(revision)?;
-            ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+            ensure!(
+                bytes.len() <= FILE_LIMIT,
+                "memory revision exceeds 1 MiB for key {key}; shorten the memory body so each revision fits within 1 MiB before retrying export"
+            );
             total = total
                 .checked_add(bytes.len())
                 .context("memory publication byte overflow")?;
         }
     }
-    ensure!(total <= TREE_LIMIT, "memory component exceeds 128 MiB");
+    ensure!(
+        total <= TREE_LIMIT,
+        "memory component exceeds 128 MiB; reduce the memory component size on the data branch so it fits within 128 MiB before retrying export"
+    );
     if let Some(task_bytes) = task_bytes {
         ensure!(
             total
                 .checked_add(task_bytes)
                 .is_some_and(|combined| combined <= TREE_LIMIT),
-            "combined task and memory tree exceeds 128 MiB"
+            "combined task and memory tree exceeds 128 MiB; reduce tasks or memory data so the combined .engram tree fits within 128 MiB before retrying export"
         );
     }
     for (key, old) in basis {
         old.validate()?;
-        let new = selected
-            .get(key)
-            .context("memory export cannot omit a selected key")?;
-        ensure!(old.project_id == *project, "memory basis project mismatch");
+        let new = selected.get(key).with_context(|| {
+            format!(
+                "memory export cannot omit a selected key ({key}); keep all committed memory keys in the export selection or pass --retire-unseen {key} before retrying"
+            )
+        })?;
+        ensure!(
+            old.project_id == *project,
+            "memory basis project mismatch for key {key}; select the matching Engram project and data branch before retrying export"
+        );
         if matches!(old.head, Head::Tombstone { .. }) {
-            ensure!(old == new, "permanent tombstone cannot be replaced");
+            ensure!(
+                old == new,
+                "permanent tombstone cannot be replaced for key {key}; keep the retired tombstone unchanged or use a new memory key before retrying export"
+            );
         }
         for (id, revision) in &old.revisions {
             if let Some(value) = new.revisions.get(id) {
-                ensure!(value == revision, "immutable shared revision bytes changed");
+                ensure!(
+                    value == revision,
+                    "immutable shared revision bytes changed for key {key}; preserve any loose edits, restore the committed revision file from the data branch, and retry export"
+                );
             }
         }
     }
@@ -425,7 +474,7 @@ pub(crate) fn preflight_component_with_blobs(
         history.validate()?;
         ensure!(
             key == &history.key && history.project_id == *project,
-            "memory publication project/key mismatch"
+            "memory publication project/key mismatch for key {key}; select the matching Engram project and data branch before retrying export"
         );
         let head = serde_json::to_vec_pretty(&HeadDocument {
             format: FORMAT.into(),
@@ -433,7 +482,10 @@ pub(crate) fn preflight_component_with_blobs(
             key: key.clone(),
             head: history.head.clone(),
         })?;
-        ensure!(head.len() <= FILE_LIMIT, "memory head exceeds 1 MiB");
+        ensure!(
+            head.len() <= FILE_LIMIT,
+            "memory head exceeds 1 MiB for key {key}; shorten memory head metadata or use a new memory key before retrying export"
+        );
         total = total
             .checked_add(head.len())
             .context("memory publication byte overflow")?;
@@ -446,7 +498,10 @@ pub(crate) fn preflight_component_with_blobs(
                 Some(committed) => committed.len(),
                 None => serde_json::to_vec_pretty(revision)?.len(),
             };
-            ensure!(len <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+            ensure!(
+                len <= FILE_LIMIT,
+                "memory revision exceeds 1 MiB for key {key} ({name}); shorten the memory body so each revision fits within 1 MiB before retrying export"
+            );
             total = total
                 .checked_add(len)
                 .context("memory publication byte overflow")?;
@@ -457,21 +512,32 @@ pub(crate) fn preflight_component_with_blobs(
             total
                 .checked_add(task_bytes)
                 .is_some_and(|combined| combined <= TREE_LIMIT),
-            "combined task and memory tree exceeds 128 MiB"
+            "combined task and memory tree exceeds 128 MiB; reduce tasks or memory data so the combined .engram tree fits within 128 MiB before retrying export"
         );
     }
     for (key, old) in basis {
         old.validate()?;
-        let new = selected
-            .get(key)
-            .context("memory export cannot omit a selected key")?;
-        ensure!(old.project_id == *project, "memory basis project mismatch");
+        let new = selected.get(key).with_context(|| {
+            format!(
+                "memory export cannot omit a selected key ({key}); keep all committed memory keys in the export selection or pass --retire-unseen {key} before retrying"
+            )
+        })?;
+        ensure!(
+            old.project_id == *project,
+            "memory basis project mismatch for key {key}; select the matching Engram project and data branch before retrying export"
+        );
         if matches!(old.head, Head::Tombstone { .. }) {
-            ensure!(old == new, "permanent tombstone cannot be replaced");
+            ensure!(
+                old == new,
+                "permanent tombstone cannot be replaced for key {key}; keep the retired tombstone unchanged or use a new memory key before retrying export"
+            );
         }
         for (id, revision) in &old.revisions {
             if let Some(value) = new.revisions.get(id) {
-                ensure!(value == revision, "immutable shared revision bytes changed");
+                ensure!(
+                    value == revision,
+                    "immutable shared revision bytes changed for key {key}; preserve any loose edits, restore the committed revision file from the data branch, and retry export"
+                );
             }
         }
     }
@@ -940,13 +1006,30 @@ fn read_root_for_capability(
     Ok((result, total))
 }
 
+pub(super) fn augment_memory_store_error(
+    error: anyhow::Error,
+    augment: impl FnOnce(&str) -> String,
+) -> anyhow::Error {
+    if let Some(crate::storage::StoreError::InvalidProjectMemory(reason)) =
+        error.downcast_ref::<crate::storage::StoreError>()
+    {
+        return crate::storage::StoreError::InvalidProjectMemory(augment(reason)).into();
+    }
+    let detail = augment(&error.to_string());
+    error.context(detail)
+}
+
 pub(in crate::task_sync) fn decode_key(
     key: &str,
     documents: &BTreeMap<String, Vec<u8>>,
 ) -> Result<KeyHistory> {
     let (project_id, head) = decode_head(
         key,
-        documents.get("head.json").context("memory head missing")?,
+        documents.get("head.json").with_context(|| {
+            format!(
+                "memory head missing for .engram/memories/{key}/head.json; restore or repair the committed memory key on the data branch, commit the repair, then retry"
+            )
+        })?,
     )?;
     let mut revisions = BTreeMap::new();
     for (name, bytes) in documents {
@@ -955,13 +1038,26 @@ pub(in crate::task_sync) fn decode_key(
         }
         let id: ObjectId = name
             .strip_suffix(".json")
-            .context("unknown memory file")?
+            .with_context(|| {
+                format!(
+                    "unknown memory file .engram/memories/{key}/{name}; remove unrecognized files under .engram/memories/{key}/ on the data branch, commit the repair, then retry"
+                )
+            })?
             .parse()
-            .map_err(anyhow::Error::msg)?;
-        let revision: Revision = serde_json::from_slice(bytes)?;
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "invalid memory revision filename .engram/memories/{key}/{name}; restore or remove the invalid file under .engram/memories/{key}/ on the data branch, commit the repair, then retry"
+                )
+            })?;
+        let revision: Revision = serde_json::from_slice(bytes).with_context(|| {
+            format!(
+                "invalid memory revision JSON in .engram/memories/{key}/{name}; restore or repair the committed revision file on the data branch, commit the repair, then retry"
+            )
+        })?;
         ensure!(
             revision.provenance.revision_id == id,
-            "memory filename/id mismatch"
+            "memory filename/id mismatch in .engram/memories/{key}/{name}; restore or repair the committed revision file on the data branch, commit the repair, then retry"
         );
         revisions.insert(id, revision);
     }
@@ -972,7 +1068,13 @@ pub(in crate::task_sync) fn decode_key(
         head,
         revisions,
     };
-    history.validate()?;
+    history.validate().map_err(|error| {
+        augment_memory_store_error(error.into(), |reason| {
+            format!(
+                "{reason} (in committed memory key .engram/memories/{key}; restore or repair the committed memory key on the data branch, commit the repair, then retry)"
+            )
+        })
+    })?;
     Ok(history)
 }
 
@@ -980,11 +1082,21 @@ pub(in crate::task_sync) fn decode_head(
     key: &str,
     bytes: &[u8],
 ) -> Result<(crate::ProjectId, Head)> {
-    validate_key(key)?;
-    let head: HeadDocument = serde_json::from_slice(bytes)?;
+    validate_key(key).map_err(|error| {
+        augment_memory_store_error(error.into(), |reason| {
+            format!(
+                "{reason} (for committed memory key .engram/memories/{key}; rename or remove the invalid key directory on the data branch, commit the repair, then retry)"
+            )
+        })
+    })?;
+    let head: HeadDocument = serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "invalid memory head JSON in .engram/memories/{key}/head.json; restore or repair the committed head file on the data branch, commit the repair, then retry"
+        )
+    })?;
     ensure!(
         head.key == key && head.format == FORMAT,
-        "memory head format/key mismatch"
+        "memory head format/key mismatch in .engram/memories/{key}/head.json; restore or repair the committed head file on the data branch, commit the repair, then retry"
     );
     Ok((head.project_id, head.head))
 }
@@ -1157,24 +1269,35 @@ pub(crate) fn write_admitted_with_blobs(
     }
     for (key, old) in basis {
         old.validate()?;
-        let new = selected
-            .get(key)
-            .context("memory export cannot omit a selected key")?;
+        let new = selected.get(key).with_context(|| {
+            format!(
+                "memory export cannot omit a selected key ({key}); keep all committed memory keys in the export selection or pass --retire-unseen {key} before retrying"
+            )
+        })?;
         if matches!(old.head, Head::Tombstone { .. }) {
-            ensure!(old == new, "permanent tombstone cannot be replaced");
+            ensure!(
+                old == new,
+                "permanent tombstone cannot be replaced for key {key}; keep the retired tombstone unchanged or use a new memory key before retrying export"
+            );
         }
     }
     let mut total = 0usize;
     for (key, history) in selected {
         history.validate()?;
-        ensure!(key == &history.key, "memory map key mismatch");
+        ensure!(
+            key == &history.key,
+            "memory map key mismatch for key {key}; retry export after verifying the local memory selection"
+        );
         let head = serde_json::to_vec_pretty(&HeadDocument {
             format: FORMAT.into(),
             project_id: history.project_id.clone(),
             key: key.clone(),
             head: history.head.clone(),
         })?;
-        ensure!(head.len() <= FILE_LIMIT, "memory head exceeds 1 MiB");
+        ensure!(
+            head.len() <= FILE_LIMIT,
+            "memory head exceeds 1 MiB for key {key}; shorten memory head metadata or use a new memory key before retrying export"
+        );
         total = total
             .checked_add(head.len())
             .context("memory head byte overflow")?;
@@ -1187,25 +1310,31 @@ pub(crate) fn write_admitted_with_blobs(
                 Some(committed) => committed.len(),
                 None => serde_json::to_vec_pretty(revision)?.len(),
             };
-            ensure!(len <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+            ensure!(
+                len <= FILE_LIMIT,
+                "memory revision exceeds 1 MiB for key {key} ({name}); shorten the memory body so each revision fits within 1 MiB before retrying export"
+            );
             total = total
                 .checked_add(len)
                 .context("memory tree size overflow")?;
         }
     }
-    ensure!(total <= TREE_LIMIT, "memory tree exceeds 128 MiB");
+    ensure!(
+        total <= TREE_LIMIT,
+        "memory tree exceeds 128 MiB; reduce the memory component size on the data branch so it fits within 128 MiB before retrying export"
+    );
     ensure!(
         selected
             .values()
             .chain(basis.values())
             .all(|history| history.project_id == *project),
-        "memory publication belongs to another project"
+        "memory publication belongs to another project; select the matching Engram project and data branch before retrying export"
     );
     ensure!(
         total
             .checked_add(task_bytes)
             .is_some_and(|bytes| bytes <= TREE_LIMIT),
-        "combined task and memory tree exceeds 128 MiB"
+        "combined task and memory tree exceeds 128 MiB; reduce tasks or memory data so the combined .engram tree fits within 128 MiB before retrying export"
     );
     let cleanup = if recovering {
         match recovery::validate(&root, basis, committed_blobs, selected) {
@@ -1257,7 +1386,10 @@ pub(crate) fn write_admitted_with_blobs(
                     Some(committed) => existing == *committed,
                     None => existing == serde_json::to_vec_pretty(revision)?,
                 };
-                ensure!(matches_expected, "immutable shared revision bytes changed");
+                ensure!(
+                    matches_expected,
+                    "immutable shared revision bytes changed for key {key} ({name}); preserve any loose edits, restore the committed revision file from the data branch, and retry export"
+                );
             } else {
                 let owned;
                 let bytes = if let Some(committed) = committed {
@@ -1266,7 +1398,10 @@ pub(crate) fn write_admitted_with_blobs(
                     owned = serde_json::to_vec_pretty(revision)?;
                     owned.as_slice()
                 };
-                ensure!(bytes.len() <= FILE_LIMIT, "memory revision exceeds 1 MiB");
+                ensure!(
+                    bytes.len() <= FILE_LIMIT,
+                    "memory revision exceeds 1 MiB for key {key} ({name}); shorten the memory body so each revision fits within 1 MiB before retrying export"
+                );
                 let pending = format!("revision-{id}.pending");
                 let mut file = directory.open_file(Path::new(&pending), true, true)?;
                 file.write_all(bytes)?;
@@ -1310,7 +1445,39 @@ pub(crate) fn write_admitted_with_blobs(
     }
     ensure!(
         read_root(&root)? == *selected,
-        "memory publication did not match selected content"
+        "memory publication did not match selected content; preserve any loose edits outside .engram/memories/, restore the committed memory component from data HEAD, and retry export"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_chunking_splits_large_memory_policy_lists_on_path_boundaries() {
+        let paths: Vec<String> = (0..12)
+            .map(|i| format!(".engram/memories/key-{i:02}/head.json"))
+            .collect();
+        let mut chunks = Vec::new();
+        for_each_nul_chunk(&paths, 80, |chunk| {
+            assert!(chunk.len() <= 80);
+            assert_eq!(chunk.last(), Some(&0));
+            chunks.push(chunk.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert!(chunks.len() > 1);
+        let roundtrip: Vec<String> = chunks
+            .into_iter()
+            .flat_map(|chunk| {
+                chunk
+                    .split(|byte| *byte == 0)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| std::str::from_utf8(entry).unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(roundtrip, paths);
+    }
 }

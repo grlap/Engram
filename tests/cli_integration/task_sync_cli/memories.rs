@@ -2013,6 +2013,173 @@ fn memory_sync_cli_refresh_refuses_ignored_untracked_gitattributes() {
 }
 
 #[test]
+fn memory_sync_cli_export_refuses_oversized_committed_memory_blob_with_remedy() {
+    let (owned, marker, home) = setup();
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+
+    work(
+        &home,
+        &marker,
+        &["remember", "Initial rule", "--key", "rule"],
+    );
+    work(&home, &marker, &["add", "Initial task"]);
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Publish initial memory and task"]);
+
+    // Confirm the initial export so the next export takes the incremental refresh path.
+    let confirmed = success(sync_output(&home, &marker, "export", &folder, &export_args));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&confirmed.stdout).unwrap()["route"],
+        "unchanged"
+    );
+
+    // Commit an oversized (>1 MiB) blob under `.engram/memories/rule/` on the
+    // data branch and verify refresh export refuses with BOTH the deciding
+    // per-file limit check and a concrete recovery remedy without touching files.
+    let oversized_rel = ".engram/memories/rule/oversized.json";
+    let oversized_path = data.join(oversized_rel);
+    let oversized_body = vec![b'x'; 1024 * 1024 + 1];
+    fs::write(&oversized_path, &oversized_body).unwrap();
+    git(data, &["add", "--", oversized_rel]);
+    git(data, &["commit", "-m", "Commit oversized memory blob"]);
+
+    work(
+        &home,
+        &marker,
+        &["add", "Task change after oversized commit"],
+    );
+    let before_files = files(&folder);
+    let refused = sync_output(&home, &marker, "export", &folder, &["--include-memories"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(oversized_rel)
+            && stderr.contains("exceeds the per-file limit of 1048576 bytes")
+            && stderr
+                .contains("reduce or replace that committed memory document on the data branch")
+            && stderr.contains("commit the repair"),
+        "{stderr}"
+    );
+    assert_eq!(files(&folder), before_files);
+
+    // Restore clean committed state and verify two more reachable refusal paths:
+    // 1. JSON-mode export when committed `head.json` references a missing revision
+    //    preserves `memory_invalid` while carrying the key path and repair remedy.
+    git(data, &["reset", "--hard", "HEAD~1"]);
+    let rev_name = fs::read_dir(folder.join("memories/rule"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name != "head.json")
+        .unwrap();
+    let rev_rel = format!(".engram/memories/rule/{rev_name}");
+    fs::remove_file(data.join(&rev_rel)).unwrap();
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Remove revision referenced by head"],
+    );
+    let missing_rev_out = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!missing_rev_out.status.success());
+    let missing_rev_err: Value = serde_json::from_slice(&missing_rev_out.stderr).unwrap();
+    assert_eq!(missing_rev_err["error"]["code"], "memory_invalid");
+    let missing_rev_reason = missing_rev_err["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        missing_rev_reason.contains(".engram/memories/rule")
+            && missing_rev_reason.contains("commit the repair"),
+        "{missing_rev_reason}"
+    );
+
+    // 2. Explicit recovery (`--rebuild --include-memories --memory-recovery-basis`)
+    //    with a stale `head-<uuid>.pending` after revising local memory names the
+    //    staged file and concrete recovery action.
+    git(data, &["reset", "--hard", "HEAD~1"]);
+    let retained_basis = owned.path().join("retained-basis");
+    copy_tree(&folder, &retained_basis);
+    work(
+        &home,
+        &marker,
+        &["remember", "Updated rule", "--key", "rule", "--revise"],
+    );
+    let pending_name = format!("head-{}.pending", uuid::Uuid::new_v4());
+    let pending_rel = format!(".engram/memories/rule/{pending_name}");
+    fs::write(data.join(&pending_rel), b"{\"stale\":true}\n").unwrap();
+    let recovery_out = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--memory-recovery-basis",
+            retained_basis.to_str().unwrap(),
+        ],
+    );
+    assert!(!recovery_out.status.success());
+    let recovery_stderr = String::from_utf8_lossy(&recovery_out.stderr);
+    assert!(
+        recovery_stderr.contains(&pending_rel)
+            && recovery_stderr.contains("pending memory head differs from recovery selection")
+            && recovery_stderr.contains("restore the committed memory component from data HEAD"),
+        "{recovery_stderr}"
+    );
+
+    // 3. Explicit recovery with an oversized (>1 MiB) `head-<uuid>.pending`
+    //    names the staged file, byte limit, and preserve/restore remedy without
+    //    mutating `.engram/`.
+    fs::write(data.join(&pending_rel), &oversized_body).unwrap();
+    let before_oversized_pending = files(&folder);
+    let oversized_recovery_out = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--memory-recovery-basis",
+            retained_basis.to_str().unwrap(),
+        ],
+    );
+    assert!(!oversized_recovery_out.status.success());
+    let oversized_recovery_stderr = String::from_utf8_lossy(&oversized_recovery_out.stderr);
+    assert!(
+        oversized_recovery_stderr.contains(&pending_rel)
+            && oversized_recovery_stderr.contains("limit 1048576 bytes")
+            && oversized_recovery_stderr.contains("preserve the file outside .engram/memories/")
+            && oversized_recovery_stderr
+                .contains("restore the committed memory component from data HEAD"),
+        "{oversized_recovery_stderr}"
+    );
+    assert_eq!(files(&folder), before_oversized_pending);
+    fs::remove_file(data.join(&pending_rel)).unwrap();
+
+    // 4. Committed oversized `.engram/project.json` preserves the original
+    //    `Git admission output exceeded byte bound` wording (and does not switch
+    //    `--json` to `memory_export_basis_invalid`) while naming the envelope
+    //    path, limit, and repair remedy.
+    fs::write(data.join(".engram/project.json"), &oversized_body).unwrap();
+    git(data, &["add", "--", ".engram/project.json"]);
+    git(data, &["commit", "-m", "Commit oversized project envelope"]);
+    let envelope_out = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!envelope_out.status.success());
+    let envelope_stderr = String::from_utf8_lossy(&envelope_out.stderr);
+    assert!(
+        envelope_stderr.contains("Git admission output exceeded byte bound")
+            && envelope_stderr.contains(".engram/project.json")
+            && envelope_stderr.contains("1048576 bytes")
+            && envelope_stderr.contains("commit the repair")
+            && !envelope_stderr.contains("memory_export_basis_invalid"),
+        "{envelope_stderr}"
+    );
+}
+
+#[test]
 fn memory_sync_cli_committed_imports_preserve_git_memory_bodies() {
     let (owned, marker, source) = setup();
     let target = owned.path().join("second-home");

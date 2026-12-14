@@ -219,3 +219,69 @@ fn the_control_policy_head_reads_its_state_and_history_from_one_commit() {
     let (after, _, _) = SqliteStore::load_control_policy_head(&reader.connection).expect("after");
     assert_eq!(after.epoch, ProjectPolicyEpoch(before.epoch.0 + 1));
 }
+
+#[test]
+fn control_policy_version_load_reports_eof_ahead_of_field_type_error() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let active = store
+        .control_diagnostics()
+        .expect("initial diagnostics")
+        .active_policy;
+    crate::canonical::reset_canonical_parse_count();
+    let (policy, _authority) =
+        SqliteStore::load_control_policy_version(&store.connection, &active).expect("valid load");
+    assert_eq!(
+        crate::canonical::canonical_parse_count(),
+        2,
+        "valid policy version load parses policy and authority once each"
+    );
+
+    let truncated_wrong_type = br#"{"schema_version":"wrong","#;
+    let store_authority = SqliteStore::open_in_memory().expect("store");
+    let active_authority = store_authority
+        .control_diagnostics()
+        .expect("initial diagnostics")
+        .active_policy;
+    let (policy_for_authority, _) =
+        SqliteStore::load_control_policy_version(&store_authority.connection, &active_authority)
+            .expect("valid load");
+    store_authority
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            params![
+                truncated_wrong_type.as_slice(),
+                policy_for_authority.authority.as_str()
+            ],
+        )
+        .unwrap();
+    let authority_error =
+        SqliteStore::load_control_policy_version(&store_authority.connection, &active_authority)
+            .expect_err("truncated authority row must fail");
+    assert!(
+        matches!(authority_error, StoreError::Json(ref error) if error.is_eof()),
+        "expected syntax-first EOF for truncated authority row, got {authority_error:?}"
+    );
+
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            params![truncated_wrong_type.as_slice(), active.as_str()],
+        )
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE control_policy_versions SET policy_json = ?1 WHERE policy_id = ?2",
+            params![truncated_wrong_type.as_slice(), active.as_str()],
+        )
+        .unwrap();
+    let policy_error = SqliteStore::load_control_policy_version(&store.connection, &active)
+        .expect_err("truncated policy row must fail");
+    assert!(
+        matches!(policy_error, StoreError::Json(ref error) if error.is_eof()),
+        "expected syntax-first EOF for truncated policy row (authority {}), got {policy_error:?}",
+        policy.authority
+    );
+}

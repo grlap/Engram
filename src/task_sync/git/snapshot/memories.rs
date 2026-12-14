@@ -7,7 +7,26 @@ use super::super::delta::{Entry, Reader};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
-use crate::{ProjectId, task_sync::memories::KeyHistory};
+use crate::{
+    ProjectId,
+    storage::StoreError,
+    task_sync::{TaskSyncRefusal, memories::KeyHistory},
+};
+
+fn augment_memory_listing_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(StoreError::TaskSyncRefused {
+        refusal: TaskSyncRefusal::DestinationNonUtf8Name,
+        inner,
+    }) = error.downcast_ref::<StoreError>()
+    {
+        return TaskSyncRefusal::DestinationNonUtf8Name
+            .invalid(format!(
+                "{inner} while listing committed memory carrier .engram/memories; rename or remove the non-UTF-8 entry under .engram/memories/ on the data branch, commit the repair, then retry"
+            ))
+            .into();
+    }
+    error
+}
 
 const MAX_KEYS: usize = 100_000;
 const MAX_FILES_PER_KEY: usize = 100_000;
@@ -51,52 +70,63 @@ impl MemoryFiles {
     pub(in crate::task_sync::git) fn list(reader: &Reader<'_>, root: &Entry) -> Result<Self> {
         ensure!(
             root.mode == "040000" && root.kind == "tree",
-            "memory carrier must be an ordinary tree"
+            "memory carrier must be an ordinary tree; replace .engram/memories on the data branch with an ordinary directory tree, commit the repair, then retry"
         );
         // Each key with its files' names and object ids, in listing order. The
         // recursive listing names an entry by its path, so a malformed root entry
         // whose own name holds a slash would read as another key's file: the
         // root's own entries are listed alone first, and each must be a key tree.
         let mut keys: BTreeMap<String, Vec<MemoryFile>> = BTreeMap::new();
-        for entry in reader.entries(&root.oid, &[])? {
+        for entry in reader
+            .entries(&root.oid, &[])
+            .map_err(augment_memory_listing_error)?
+        {
             ensure!(
                 entry.mode == "040000" && entry.kind == "tree" && !entry.name.contains('/'),
-                "memory key must be an ordinary tree"
+                "memory key must be an ordinary tree; replace invalid entries under .engram/memories/ on the data branch with ordinary key directories, commit the repair, then retry"
             );
             keys.insert(entry.name, Vec::new());
-            ensure!(keys.len() <= MAX_KEYS, "memory key count limit exceeded");
+            ensure!(
+                keys.len() <= MAX_KEYS,
+                "memory key count limit exceeded (maximum {MAX_KEYS} keys); reduce the number of committed memory keys on the data branch, commit the reduction, then retry"
+            );
         }
         let mut total_bytes = 0_u64;
-        for entry in reader.recursive_entries(&root.oid)? {
+        for entry in reader
+            .recursive_entries(&root.oid)
+            .map_err(augment_memory_listing_error)?
+        {
             match entry.name.split_once('/') {
                 None => ensure!(
                     entry.mode == "040000"
                         && entry.kind == "tree"
                         && keys.contains_key(&entry.name),
-                    "memory key must be an ordinary tree"
+                    "memory key must be an ordinary tree; replace invalid entries under .engram/memories/ on the data branch with ordinary key directories, commit the repair, then retry"
                 ),
                 Some((key, file)) => {
                     ensure!(
                         !file.contains('/') && entry.mode == "100644" && entry.kind == "blob",
-                        "memory file must be an ordinary blob"
+                        "memory file must be an ordinary blob (.engram/memories/{key}/{file}); replace non-file or nested entries under .engram/memories/ on the data branch with ordinary files, commit the repair, then retry"
                     );
                     let path = format!(".engram/memories/{key}/{file}");
                     let size = entry
                         .size
-                        .context("memory file size missing from Git tree listing")?;
+                        .context("memory file size missing from Git tree listing; verify the data branch objects in Git and retry")?;
                     ensure!(
                         size <= MAX_FILE_BYTES,
-                        "memory file {path} exceeds the per-file limit of {MAX_FILE_BYTES} bytes"
+                        "memory file {path} exceeds the per-file limit of {MAX_FILE_BYTES} bytes; reduce or replace that committed memory document on the data branch (or restore a valid prior commit), commit the repair, then retry"
                     );
                     total_bytes = total_bytes.saturating_add(size);
+                    let max_mib = MAX_TOTAL_BYTES / (1024 * 1024);
                     ensure!(
                         total_bytes <= MAX_TOTAL_BYTES as u64,
-                        "memory snapshot exceeds {} MiB",
-                        MAX_TOTAL_BYTES / (1024 * 1024)
+                        "memory snapshot exceeds {max_mib} MiB; reduce the committed memory component on the data branch so it fits within {max_mib} MiB, commit the reduction, then retry"
                     );
-                    let files = keys
-                        .get_mut(key)
-                        .ok_or_else(|| anyhow::anyhow!("memory key must be an ordinary tree"))?;
+                    let files = keys.get_mut(key).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "memory key must be an ordinary tree; replace invalid entries under .engram/memories/ on the data branch with ordinary key directories, commit the repair, then retry"
+                        )
+                    })?;
                     files.push(MemoryFile {
                         name: file.to_owned(),
                         path,
@@ -104,7 +134,7 @@ impl MemoryFiles {
                     });
                     ensure!(
                         files.len() <= MAX_FILES_PER_KEY,
-                        "memory file count limit exceeded"
+                        "memory file count limit exceeded for key {key} (maximum {MAX_FILES_PER_KEY} files); reduce committed revision files under .engram/memories/{key}/ on the data branch, commit the reduction, then retry"
                     );
                 }
             }
@@ -150,15 +180,21 @@ impl MemoryFiles {
         for (key, files) in self.keys {
             let mut documents = BTreeMap::new();
             for file in files {
-                let body = bodies.next().context("memory blob batch ended early")?;
+                let body = bodies.next().context(
+                    "memory blob batch ended early; fetch the data branch completely and retry",
+                )?;
                 bytes += body.len();
-                ensure!(bytes <= MAX_TOTAL_BYTES, "memory snapshot exceeds 128 MiB");
+                let max_mib = MAX_TOTAL_BYTES / (1024 * 1024);
+                ensure!(
+                    bytes <= MAX_TOTAL_BYTES,
+                    "memory snapshot exceeds {max_mib} MiB; reduce the committed memory component on the data branch so it fits within {max_mib} MiB, commit the reduction, then retry"
+                );
                 documents.insert(file.name, body);
             }
             let selected = crate::task_sync::memories::directory::decode_key(&key, &documents)?;
             ensure!(
                 &selected.project_id == project,
-                "memory snapshot belongs to another project"
+                "memory snapshot belongs to another project; select the matching Engram project or switch the data worktree to this project's data branch before retrying"
             );
             if retain_blobs {
                 histories.insert(key.clone(), selected);
@@ -168,5 +204,33 @@ impl MemoryFiles {
             }
         }
         Ok((histories, blobs, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_memory_listing_preserves_refusal_code_with_carrier_remedy() {
+        let base: anyhow::Error = TaskSyncRefusal::DestinationNonUtf8Name
+            .invalid("Git task path is not UTF-8")
+            .into();
+        let augmented = augment_memory_listing_error(base);
+        let store = augmented.downcast_ref::<StoreError>().unwrap();
+        assert!(matches!(
+            store,
+            StoreError::TaskSyncRefused {
+                refusal: TaskSyncRefusal::DestinationNonUtf8Name,
+                ..
+            }
+        ));
+        let text = store.to_string();
+        assert!(
+            text.contains("Git task path is not UTF-8")
+                && text.contains(".engram/memories")
+                && text.contains("commit the repair"),
+            "{text}"
+        );
     }
 }
