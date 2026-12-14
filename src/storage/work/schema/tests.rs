@@ -576,3 +576,429 @@ fn doctor_reconstructs_safety_rows_and_typed_feed_membership() {
     restore_savepoint(&store);
     assert!(store.verify_all().expect("restored report").is_healthy());
 }
+
+fn seed_two_generation_restored_store(database: &std::path::Path) -> (crate::ProjectId, WorkId) {
+    let project = crate::ProjectId("restored-cov-retirement".into());
+    let mut source = SqliteStore::open_in_memory().expect("source store");
+    let item = source
+        .create_work(
+            &root_request(&project.0, "Restored task", 1),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("create work");
+    let snap0 = source
+        .save_work_graph_snapshot(
+            &project,
+            &actor("saver"),
+            None,
+            crate::WorkGraphSnapshotDestinationKind::Stdout,
+            at(1),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("save snapshot 0");
+    let snap0_bytes = serde_json::to_vec(&snap0.document).expect("encode snapshot 0");
+
+    let mut stage = SqliteStore::open_in_memory().expect("stage store");
+    stage
+        .load_work_graph_snapshot(
+            &project,
+            &actor("loader-0"),
+            &snap0_bytes,
+            false,
+            at(2),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("load snapshot 0 into stage");
+    let stage_item = stage.get_work_item(item.work_id).expect("stage item");
+    stage
+        .revise_work(
+            &ReviseWorkRequest {
+                work_id: item.work_id,
+                expected_revision: stage_item.revision,
+                patch: WorkRevisionPatch {
+                    title: Some("Restored task rev 2".into()),
+                    ..WorkRevisionPatch::default()
+                },
+                authority: delegated(&project.0, "saver"),
+                actor: actor("saver"),
+                idempotency_key: "revise-before-snap-1".into(),
+                updated_at: at(3),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .expect("revise work");
+    let snap1 = stage
+        .save_work_graph_snapshot(
+            &project,
+            &actor("saver"),
+            None,
+            crate::WorkGraphSnapshotDestinationKind::Stdout,
+            at(4),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("save snapshot 1");
+    let snap1_bytes = serde_json::to_vec(&snap1.document).expect("encode snapshot 1");
+
+    let mut store = SqliteStore::open(database).expect("open target store");
+    store
+        .load_work_graph_snapshot(
+            &project,
+            &actor("loader-1"),
+            &snap1_bytes,
+            false,
+            at(5),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("load snapshot 1");
+    assert!(
+        store
+            .verify_all()
+            .expect("healthy seeded store")
+            .is_healthy(),
+        "seeded two-generation restored store must start healthy"
+    );
+    (project, item.work_id)
+}
+
+#[test]
+fn retired_restored_coverage_objects_are_absent_and_dropped_by_projection_repair() {
+    let directory = crate::test_support::temp_home().expect("temp directory");
+    let database = directory.path().join("retired-restored-cov.sqlite3");
+    let (_project, work_id) = seed_two_generation_restored_store(&database);
+
+    let retired_names = [
+        "work_restored_coverage",
+        "work_restored_binding_state",
+        "work_restored_records_cov_insert",
+        "work_restored_records_cov_delete",
+        "work_restored_records_cov_update",
+        "work_restored_objects_cov_after_insert",
+        "work_restored_objects_cov_after_update",
+        "work_restored_objects_cov_after_delete",
+    ];
+    let count_retired = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE name IN (
+                 'work_restored_coverage',
+                 'work_restored_binding_state',
+                 'work_restored_records_cov_insert',
+                 'work_restored_records_cov_delete',
+                 'work_restored_records_cov_update',
+                 'work_restored_objects_cov_after_insert',
+                 'work_restored_objects_cov_after_update',
+                 'work_restored_objects_cov_after_delete'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count retired objects")
+    };
+    {
+        let conn = Connection::open(&database).expect("inspect fresh store");
+        assert_eq!(
+            count_retired(&conn),
+            0,
+            "fresh schema must not create retired restored-coverage tables or triggers"
+        );
+
+        // Simulate a pre-retirement store that still carries the retired tables (populated)
+        // and all 6 retired triggers.
+        let record_ids: Vec<(i64, String)> = conn
+            .prepare(
+                "SELECT generation_index, record_id FROM work_restored_records
+                 WHERE work_id = ?1 ORDER BY generation_index",
+            )
+            .expect("prepare restored records")
+            .query_map([work_id.0.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("query restored records")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect restored records");
+        assert_eq!(record_ids.len(), 2);
+        conn.execute_batch(
+            "CREATE TABLE work_restored_coverage (
+                 work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
+                 row_count INTEGER NOT NULL CHECK(row_count >= 0),
+                 valid_binding_count INTEGER NOT NULL CHECK(valid_binding_count >= 0)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE work_restored_binding_state (
+                 work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
+                 generation_index INTEGER NOT NULL CHECK(generation_index >= 0),
+                 record_id TEXT NOT NULL UNIQUE,
+                 is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
+                 PRIMARY KEY(work_id, generation_index)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TRIGGER work_restored_records_cov_insert AFTER INSERT ON work_restored_records BEGIN SELECT 1; END;
+             CREATE TRIGGER work_restored_records_cov_delete AFTER DELETE ON work_restored_records BEGIN SELECT 1; END;
+             CREATE TRIGGER work_restored_records_cov_update AFTER UPDATE ON work_restored_records BEGIN SELECT 1; END;
+             CREATE TRIGGER work_restored_objects_cov_after_insert AFTER INSERT ON objects BEGIN SELECT 1; END;
+             CREATE TRIGGER work_restored_objects_cov_after_update AFTER UPDATE ON objects BEGIN SELECT 1; END;
+             CREATE TRIGGER work_restored_objects_cov_after_delete AFTER DELETE ON objects BEGIN SELECT 1; END;",
+        )
+        .expect("inject legacy retired restored-coverage objects");
+        conn.execute(
+            "INSERT INTO work_restored_coverage(work_id, row_count, valid_binding_count)
+             VALUES (?1, 2, 2)",
+            [work_id.0.to_string()],
+        )
+        .expect("seed legacy work_restored_coverage row");
+        for (gen_idx, record_id) in &record_ids {
+            conn.execute(
+                "INSERT INTO work_restored_binding_state(work_id, generation_index, record_id, is_valid)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![work_id.0.to_string(), gen_idx, record_id],
+            )
+            .expect("seed legacy work_restored_binding_state row");
+        }
+        assert_eq!(
+            count_retired(&conn),
+            i64::try_from(retired_names.len()).expect("retired count fits i64")
+        );
+    }
+
+    let before = {
+        let conn = Connection::open(&database).expect("snapshot pre-repair store");
+        test_database_shape_snapshot(&conn).expect("snapshot")
+    };
+    let open_err = SqliteStore::open(&database)
+        .err()
+        .expect("ordinary open must refuse store with retired coverage objects");
+    assert!(
+        matches!(&open_err, StoreError::InvalidWorkProjection(msg) if msg.contains("--repair-projections")),
+        "expected projection-repair refusal on open, got: {open_err}"
+    );
+    let readiness_err = SqliteStore::readiness(&database, None)
+        .expect_err("readiness must refuse store with retired coverage objects");
+    assert!(
+        matches!(&readiness_err, StoreError::InvalidWorkProjection(msg) if msg.contains("--repair-projections")),
+        "expected projection-repair refusal on readiness, got: {readiness_err}"
+    );
+    {
+        let conn = Connection::open(&database).expect("verify unmutated after refusal");
+        assert_eq!(
+            test_database_shape_snapshot(&conn).expect("after snapshot"),
+            before,
+            "refused open/readiness must not mutate the database"
+        );
+    }
+
+    // Migration export/import must succeed directly from an unrepaired pre-retirement store.
+    let pre_repair_bundle = directory.path().join("pre-repair-migration.json");
+    let imported_from_legacy_db = directory.path().join("imported-from-legacy.sqlite3");
+    let legacy_export = crate::storage::migration::export_json(&database, &pre_repair_bundle)
+        .expect("migration export must accept pre-retirement tables and triggers");
+    for name in retired_names {
+        assert!(
+            legacy_export
+                .left_out
+                .iter()
+                .any(|entry| entry.name == name),
+            "pre-retirement export must classify {name} as left_out: {:?}",
+            legacy_export.left_out
+        );
+    }
+    crate::storage::migration::import_json(&pre_repair_bundle, &imported_from_legacy_db)
+        .expect("migration import must accept pre-retirement export bundle");
+    let imported_from_legacy =
+        SqliteStore::open(&imported_from_legacy_db).expect("open store imported from legacy");
+    assert_eq!(count_retired(&imported_from_legacy.connection), 0);
+    assert!(
+        imported_from_legacy
+            .verify_all()
+            .expect("doctor on store imported from legacy")
+            .is_healthy()
+    );
+    assert_eq!(
+        imported_from_legacy
+            .work_restored_records(work_id)
+            .expect("restored records imported from legacy")
+            .len(),
+        2
+    );
+    drop(imported_from_legacy);
+
+    // Migration import must also accept a bundle exported by the parent build where the retired
+    // tables appeared in `left_out` with the ordinary rebuilt-projection reason.
+    let parent_bundle = directory.path().join("parent-build-migration.json");
+    let raw_bundle = std::fs::read_to_string(&pre_repair_bundle).expect("read pre-repair bundle");
+    let (header_line, rest) = raw_bundle
+        .split_once('\n')
+        .expect("NDJSON migration bundle has header line");
+    let mut header_json: serde_json::Value =
+        serde_json::from_str(header_line).expect("parse migration export header");
+    if let Some(left_out) = header_json
+        .get_mut("engram_export")
+        .and_then(|header| header.get_mut("left_out"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        left_out.retain(|entry| {
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            !name.starts_with("work_restored_records_cov_")
+                && !name.starts_with("work_restored_objects_cov_")
+        });
+        for entry in left_out.iter_mut() {
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if name == "work_restored_coverage" || name == "work_restored_binding_state" {
+                entry["reason"] = serde_json::Value::String(
+                    "rebuilt projection; import starts it empty and repair derives it again".into(),
+                );
+            }
+        }
+    }
+    let parent_header =
+        serde_json::to_string(&header_json).expect("serialize parent-shaped header");
+    std::fs::write(&parent_bundle, format!("{parent_header}\n{rest}"))
+        .expect("write parent-shaped bundle");
+    let imported_from_parent_db = directory.path().join("imported-from-parent.sqlite3");
+    crate::storage::migration::import_json(&parent_bundle, &imported_from_parent_db)
+        .expect("migration import must accept parent-build export bundle");
+    let imported_from_parent =
+        SqliteStore::open(&imported_from_parent_db).expect("open store imported from parent");
+    assert_eq!(count_retired(&imported_from_parent.connection), 0);
+    assert!(
+        imported_from_parent
+            .verify_all()
+            .expect("doctor on store imported from parent")
+            .is_healthy()
+    );
+    assert_eq!(
+        imported_from_parent
+            .work_restored_records(work_id)
+            .expect("restored records imported from parent")
+            .len(),
+        2
+    );
+    drop(imported_from_parent);
+
+    // Explicit projection repair must drop all 8 retired objects and restore health.
+    let repaired = SqliteStore::repair_rebuildable_projections(&database)
+        .expect("projection repair must drop retired tables and triggers");
+    assert!(repaired.is_healthy(), "{repaired:?}");
+    SqliteStore::readiness(&database, None).expect("repaired store must be ready");
+
+    let reopened = SqliteStore::open(&database).expect("open repaired store");
+    assert_eq!(count_retired(&reopened.connection), 0);
+    assert!(reopened.verify_all().expect("reopened doctor").is_healthy());
+    assert_eq!(
+        reopened
+            .work_restored_records(work_id)
+            .expect("rebuilt restored records")
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn doctor_verifies_work_restored_records_against_objects_and_projection_repair_rebuilds() {
+    let directory = crate::test_support::temp_home().expect("temp directory");
+    let database = directory.path().join("restored-doctor-repair.sqlite3");
+    let (project, work_id) = seed_two_generation_restored_store(&database);
+
+    // Case 1: Delete generation 0 from work_restored_records (creating a generation gap).
+    {
+        let store = SqliteStore::open(&database).expect("open store");
+        assert_eq!(
+            store
+                .connection
+                .execute(
+                    "DELETE FROM work_restored_records WHERE work_id = ?1 AND generation_index = 0",
+                    [work_id.0.to_string()],
+                )
+                .expect("delete generation 0"),
+            1
+        );
+        let report = store.verify_all().expect("doctor gap report");
+        assert!(
+            !report.is_healthy(),
+            "doctor must catch deleted generation 0"
+        );
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|entry| entry.starts_with("work_restored_record:")),
+            "expected work_restored_record finding on gap, got: {:?}",
+            report.invalid_work_records
+        );
+    }
+    let repaired = SqliteStore::repair_rebuildable_projections(&database)
+        .expect("repair deleted generation 0");
+    assert!(repaired.is_healthy(), "{repaired:?}");
+
+    // Case 2: Point generation 0 at a non-restored canonical object id in objects.
+    {
+        let store = SqliteStore::open(&database).expect("open repaired store");
+        assert_eq!(
+            store
+                .work_restored_records(work_id)
+                .expect("restored records after gap repair")
+                .len(),
+            2
+        );
+        let non_restored_id: String = store
+            .connection
+            .query_row(
+                "SELECT object_id FROM objects WHERE object_kind != 'work_restored_record' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("find non-restored object");
+        assert_eq!(
+            store
+                .connection
+                .execute(
+                    "UPDATE work_restored_records SET record_id = ?1
+                     WHERE work_id = ?2 AND generation_index = 0",
+                    params![non_restored_id, work_id.0.to_string()],
+                )
+                .expect("corrupt record_id binding"),
+            1
+        );
+        let report = store.verify_all().expect("doctor bad-binding report");
+        assert!(
+            !report.is_healthy(),
+            "doctor must catch work_restored_records row bound to non-restored object"
+        );
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|entry| entry.starts_with("work_restored_record:")),
+            "expected work_restored_record finding on bad binding, got: {:?}",
+            report.invalid_work_records
+        );
+    }
+    let repaired = SqliteStore::repair_rebuildable_projections(&database)
+        .expect("repair mismatched record_id binding");
+    assert!(repaired.is_healthy(), "{repaired:?}");
+
+    let reopened = SqliteStore::open(&database).expect("reopen after binding repair");
+    assert!(reopened.verify_all().expect("final doctor").is_healthy());
+    assert_eq!(
+        reopened
+            .work_restored_records(work_id)
+            .expect("restored records after binding repair")
+            .len(),
+        2
+    );
+    let exported = reopened
+        .export_task_sync_folder(
+            &project,
+            &crate::task_sync::progress::ExportProfile {
+                include_notes: false,
+                origin_machine: None,
+            },
+        )
+        .expect("folder capture succeeds without coverage shadow tables");
+    assert_eq!(exported.tree.tasks.len(), 1);
+    assert_eq!(exported.tree.tasks[0].id, work_id);
+    assert_eq!(exported.tree.tasks[0].title, "Restored task rev 2");
+}

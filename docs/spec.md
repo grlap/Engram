@@ -474,8 +474,6 @@ backup. `engram doctor --repair-projections` rebuilds declared indexes, triggers
 FTS5 content, project-memory state (`project_memory_state`), and the work
 projection tables (`work_restored_records` including its cumulative
 `max_explicit_episode` and `untagged_episode_slots` bounds,
-`work_restored_coverage` and `work_restored_binding_state` holding
-trigger-maintained per-work row and valid-binding state verified by `engram doctor`,
 `work_native_completion_counts` (including its `native_lifecycle_count`,
 `latest_lifecycle_position`, and `latest_lifecycle_event_id` mirror), `work_observations`, and
 `work_restored_evidence`) from verified retained state. Rebuildable task-sync

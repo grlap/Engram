@@ -132,8 +132,6 @@ pub(in crate::storage::work) fn capture_document_on(
         &lifecycle_events,
     )
     .map_err(origin::classify_binding)?;
-    let verified_durable_bounds = query::verify_restored_projection_dense_coverage(connection, id)
-        .map_err(origin::classify_binding)?;
     let event_records: Vec<(crate::ObjectId, crate::WorkEvent)> = positioned_events
         .into_iter()
         .map(|(_, object_id, event)| (object_id, event))
@@ -165,17 +163,12 @@ pub(in crate::storage::work) fn capture_document_on(
         } else {
             (item.lifecycle, item.superseded_by, native_disposal_reason)
         };
-    let completion = graph_snapshot::completion_from_events_indexed(
-        connection,
-        &item,
-        &events,
-        &verified_durable_bounds,
-    )?
-    .map(|completion| SharedCompletion {
-        summary: completion.summary,
-        completed_at: completion.completed_at,
-        actor: SharedActor::from_actor(&completion.actor),
-    });
+    let completion = graph_snapshot::completion_from_events_indexed(connection, &item, &events)?
+        .map(|completion| SharedCompletion {
+            summary: completion.summary,
+            completed_at: completion.completed_at,
+            actor: SharedActor::from_actor(&completion.actor),
+        });
     let mut blockers = query::load_active_blocker_projections(connection, id)?
         .into_iter()
         .map(|blocker| SharedBlocker {

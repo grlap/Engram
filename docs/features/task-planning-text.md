@@ -1464,7 +1464,7 @@ principal, so unrelated reported authors have distinct actor labels.
 Doctor validates new origins, restored bindings, durable planning membership,
 admitted notes, completion-episode bounds, and graph closure. Projection repair
 retains imported task state and canonical bytes and rebuilds disposable views
-(including `work_restored_coverage`). Full-store migration export/import
+(including `work_restored_records`). Full-store migration export/import
 preserves new object ids and links through the existing generic row format.
 This storage contract adds the `work_schema_metadata.task_sync_durable_format`
 fence and three durable tables (`work_task_sync_planning_members`,

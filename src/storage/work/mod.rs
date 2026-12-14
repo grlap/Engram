@@ -74,8 +74,8 @@ pub(crate) use query::{
     CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation, WorkNoteSearchMatch,
 };
 pub(in crate::storage) use query::{
-    RestoredEpisodeStats, VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on,
-    next_restored_episode_stats, resolve_work_ref_on, upsert_durable_restored_episode_bounds,
+    RestoredEpisodeStats, backfill_completion_episode_bounds_on, next_restored_episode_stats,
+    resolve_work_ref_on, upsert_durable_restored_episode_bounds,
 };
 mod receipts;
 mod record_windows;
@@ -590,9 +590,9 @@ pub(super) use query::{
 };
 pub(super) use schema::{
     create_schema_on, is_rebuildable_schema_object, is_rebuilt_projection_table,
-    owns_schema_object, preflight_schema, preflight_schema_with_comparison,
-    repair_rebuildable_schema_on, require_work_projections, require_work_schema_version,
-    schema_version, validate_existing_schema_on,
+    is_retired_rebuildable_schema_object, owns_schema_object, preflight_schema,
+    preflight_schema_with_comparison, repair_rebuildable_schema_on, require_work_projections,
+    require_work_schema_version, schema_version, validate_existing_schema_on,
 };
 pub(in crate::storage) use unadmitted::{
     decide_accounting_on, open_unadmitted_obligations_on, opened_obligations_of_on,
