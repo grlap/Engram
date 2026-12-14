@@ -31,7 +31,7 @@ fn memory_sync_windows_unsafe_keys_refuse_before_filesystem_access() {
         "rule.", "rule ",
     ] {
         assert!(validate_key(key).is_err(), "{key}");
-        assert!(directory::decode_key(key, BTreeMap::new()).is_err());
+        assert!(directory::decode_key(key, &BTreeMap::new()).is_err());
     }
     for key in ["console", "com10", "lpt0", "rule.name"] {
         validate_key(key).unwrap();

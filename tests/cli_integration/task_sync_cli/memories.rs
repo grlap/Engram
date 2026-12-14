@@ -1380,8 +1380,415 @@ fn memory_sync_cli_concurrent_publication_refuses_before_task_writes() {
         &["--include-memories", "--json"],
     );
     assert!(!refused.status.success());
+    let error = refusal_json(&refused);
+    assert_eq!(error["error"]["code"], "task_sync_folder_busy");
+    let reason = error["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("memory publication lock") && reason.contains("retry"),
+        "{reason}"
+    );
     assert_eq!(files(&folder), before);
     drop(held);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one two-host fixture exercises refresh export, peer import, and self-explaining worktree refusals"
+)]
+fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
+    let (owned, marker, host_a) = setup();
+    let host_b = owned.path().join("host-b");
+    let project = ProjectId("memory-cli-fixture".into());
+    task_sync_opt_in::enable(&host_b, &project.0);
+    success(command(&host_b, &marker).arg("init").output().unwrap());
+
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+
+    let created = super::work(&host_a, &marker, &["add", "Initial task", "--json"]);
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let initial_ref = created["work"]["short_ref"].as_str().unwrap().to_owned();
+    let initial_id = SqliteStore::open(project_database_path(&host_a, &project))
+        .unwrap()
+        .resolve_work_ref(&project, &initial_ref)
+        .unwrap()
+        .work_id;
+    work(
+        &host_a,
+        &marker,
+        &["remember", "First shared rule", "--key", "rule"],
+    );
+    work(
+        &host_a,
+        &marker,
+        &["remember", "Shared guide", "--key", "guide"],
+    );
+    work(
+        &host_a,
+        &marker,
+        &["remember", "Temporary note", "--key", "retire-me"],
+    );
+
+    // Host A publishes memories and initial task, commits, and enrolls per the
+    // documented manual procedure. Commit hand-formatted (trailing newline)
+    // `guide/head.json` and `retire-me` files before their first commit so
+    // committed revision bytes stay immutable while proving clean admission of
+    // non-writer head whitespace and clean retirement of non-writer revisions.
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
+    let guide_head_path = folder.join("memories/guide/head.json");
+    let mut guide_head = fs::read(&guide_head_path).unwrap();
+    guide_head.push(b'\n');
+    fs::write(&guide_head_path, &guide_head).unwrap();
+    for entry in fs::read_dir(folder.join("memories/retire-me")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+    }
+    let saved_basis = owned.path().join("host-a-basis.json");
+    fs::copy(folder.join("project.json"), &saved_basis).unwrap();
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Publish initial memories and task"]);
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &[
+            "--rebuild",
+            "--basis",
+            saved_basis.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    ));
+
+    // Host A changes the existing task, adds a follow-up task, and updates memories.
+    work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Updated task on A",
+            "--outcome",
+            "Refreshed outcome on A",
+        ],
+    );
+    let followup = super::work(&host_a, &marker, &["add", "Follow-up task on A", "--json"]);
+    let followup: Value = serde_json::from_slice(&followup.stdout).unwrap();
+    let followup_ref = followup["work"]["short_ref"].as_str().unwrap().to_owned();
+    let followup_id = SqliteStore::open(project_database_path(&host_a, &project))
+        .unwrap()
+        .resolve_work_ref(&project, &followup_ref)
+        .unwrap()
+        .work_id;
+    work(
+        &host_a,
+        &marker,
+        &[
+            "remember",
+            "Revised shared rule",
+            "--key",
+            "rule",
+            "--revise",
+        ],
+    );
+    work(
+        &host_a,
+        &marker,
+        &["remember", "Extra shared rule", "--key", "extra"],
+    );
+    work(&host_a, &marker, &["forget", "retire-me"]);
+
+    let assert_refusal = |extra: &[&str], expected_code: &str, check: &str, remedy: &str| {
+        let before = files(&folder);
+        let refused = sync_output(&host_a, &marker, "export", &folder, extra);
+        assert!(!refused.status.success());
+        let error = refusal_json(&refused);
+        assert_eq!(error["error"]["code"], expected_code, "{error}");
+        let reason = error["error"]["details"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(check) && reason.contains(remedy),
+            "expected check `{check}` and remedy `{remedy}` in: {reason}"
+        );
+        assert_eq!(files(&folder), before, "refusal must not mutate .engram/");
+    };
+
+    // 1. Held publication lock refuses with named check and remedy.
+    let observed = DataWorktree::observe(marker.parent().unwrap(), data, "engram-data").unwrap();
+    let held_lock = engram::task_sync::memories::directory::publication_lock(&observed).unwrap();
+    assert_refusal(
+        &export_args,
+        "task_sync_folder_busy",
+        "memory publication lock",
+        "retry",
+    );
+    drop(held_lock);
+
+    // 2. Uncommitted edit to a task file refuses with named check and remedy.
+    let task_path = folder.join("tasks").join(format!("{}.json", initial_id.0));
+    let original_task = fs::read(&task_path).unwrap();
+    let mut dirty_task = original_task.clone();
+    dirty_task.push(b'\n');
+    fs::write(&task_path, &dirty_task).unwrap();
+    assert_refusal(
+        &export_args,
+        "task_sync_incremental_basis_unavailable",
+        "uncommitted changes",
+        "commit or restore",
+    );
+    fs::write(&task_path, &original_task).unwrap();
+
+    // 3. Uncommitted edit to project.json refuses with named check and remedy.
+    let project_path = folder.join("project.json");
+    let original_project = fs::read(&project_path).unwrap();
+    let mut dirty_project = original_project.clone();
+    dirty_project.push(b'\n');
+    fs::write(&project_path, &dirty_project).unwrap();
+    assert_refusal(
+        &export_args,
+        "task_sync_incremental_basis_unavailable",
+        "uncommitted changes",
+        "commit or restore",
+    );
+    fs::write(&project_path, &original_project).unwrap();
+
+    // 4. Uncommitted formatting-only edit and Git-normalized CRLF edit to
+    // memory head.json refuse on both ordinary refresh and --rebuild instead
+    // of silently overwriting the loose head.
+    let head_path = folder.join("memories/rule/head.json");
+    let original_head = fs::read(&head_path).unwrap();
+    let mut dirty_head = original_head.clone();
+    dirty_head.push(b'\n');
+    fs::write(&head_path, &dirty_head).unwrap();
+    assert_refusal(
+        &export_args,
+        "memory_export_component_changed",
+        "memories/rule/head.json",
+        "restore",
+    );
+    assert_refusal(
+        &["--rebuild", "--include-memories", "--json"],
+        "memory_export_component_changed",
+        "memories/rule/head.json",
+        "restore",
+    );
+    let crlf_head = String::from_utf8(original_head.clone())
+        .unwrap()
+        .replace('\n', "\r\n");
+    git(data, &["config", "core.autocrlf", "true"]);
+    fs::remove_file(&head_path).unwrap();
+    git(data, &["checkout", "--", ".engram/memories/rule/head.json"]);
+    assert_eq!(fs::read(&head_path).unwrap(), crlf_head.as_bytes());
+    let status = success(
+        Command::new("git")
+            .arg("-C")
+            .arg(data)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "--",
+                ".engram/memories/rule/head.json",
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", data.join("absent-config"))
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        status.stdout.is_empty(),
+        "expected core.autocrlf=true checkout to normalize CRLF in git status: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    assert_refusal(
+        &export_args,
+        "memory_export_component_changed",
+        "CRLF",
+        "restore",
+    );
+    assert_refusal(
+        &["--rebuild", "--include-memories", "--json"],
+        "memory_export_component_changed",
+        "CRLF",
+        "restore",
+    );
+    git(data, &["config", "core.autocrlf", "false"]);
+    fs::remove_file(&head_path).unwrap();
+    git(data, &["checkout", "--", ".engram/memories/rule/head.json"]);
+    assert_eq!(fs::read(&head_path).unwrap(), original_head);
+
+    // 5. Uncommitted stray entries (both top-level under memories/ and nested
+    // inside a key directory) refuse as structured refusals naming the deciding
+    // check and restore remedy.
+    let top_stray = folder.join("memories/top-stray.txt");
+    fs::write(&top_stray, b"uncommitted top-level stray file").unwrap();
+    assert_refusal(
+        &export_args,
+        "memory_export_component_changed",
+        ".engram/memories/top-stray.txt",
+        "restore",
+    );
+    fs::remove_file(&top_stray).unwrap();
+
+    let stray = folder.join("memories/rule/stray.txt");
+    fs::write(&stray, b"uncommitted stray file").unwrap();
+    assert_refusal(
+        &export_args,
+        "memory_export_component_changed",
+        "unknown memory directory entry",
+        "restore",
+    );
+    fs::remove_file(&stray).unwrap();
+
+    // 6. Uncommitted .engram/.gitignore refuses with named check and remedy.
+    let ignore_path = folder.join(".gitignore");
+    assert!(!ignore_path.exists());
+    fs::write(&ignore_path, b"# uncommitted policy edit\n").unwrap();
+    assert_refusal(
+        &export_args,
+        "memory_ignore_policy_uncommitted",
+        ".engram/.gitignore",
+        "commit or restore",
+    );
+    fs::remove_file(&ignore_path).unwrap();
+
+    // 7. Missing .engram folder while committed HEAD holds memories refuses
+    // with named check and remedy without recreating the directory.
+    let saved_folder = owned.path().join("saved-engram");
+    fs::rename(&folder, &saved_folder).unwrap();
+    let missing_refused = sync_output(&host_a, &marker, "export", &folder, &export_args);
+    assert!(!missing_refused.status.success());
+    let missing_error = refusal_json(&missing_refused);
+    assert_eq!(
+        missing_error["error"]["code"],
+        "memory_export_component_missing"
+    );
+    let missing_reason = missing_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        missing_reason.contains("committed data HEAD") && missing_reason.contains("restore"),
+        "{missing_reason}"
+    );
+    assert!(!folder.exists());
+    fs::rename(&saved_folder, &folder).unwrap();
+
+    // Clean refresh export succeeds under the publication lock, rewriting the
+    // changed task component and updating the memory component.
+    let refreshed = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
+    let receipt: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(receipt["route"], "incremental", "{receipt}");
+    assert_eq!(receipt["written"], 2, "{receipt}");
+    assert_eq!(receipt["memories"]["exported_keys"], 4, "{receipt}");
+    assert_eq!(
+        receipt["memories"]["withheld"].as_array().unwrap().len(),
+        0,
+        "{receipt}"
+    );
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Refresh changed tasks and memories"],
+    );
+
+    // A second refresh export after a task-only edit (with unchanged memories
+    // and without a separate confirmation pass) also succeeds cleanly.
+    work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &followup_ref,
+            "--title",
+            "Follow-up task refined on A",
+        ],
+    );
+    let task_only_refresh = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
+    let task_only_receipt: Value = serde_json::from_slice(&task_only_refresh.stdout).unwrap();
+    assert_eq!(
+        task_only_receipt["route"], "incremental",
+        "{task_only_receipt}"
+    );
+    assert_eq!(task_only_receipt["written"], 1, "{task_only_receipt}");
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &[
+            "commit",
+            "-m",
+            "Refresh follow-up task beside existing memories",
+        ],
+    );
+
+    // Host B imports and receives both the task changes and all memories.
+    let imported = success(sync_output(
+        &host_b,
+        &marker,
+        "import",
+        &folder,
+        &["--empty-basis", "--include-memories", "--json"],
+    ));
+    let import_receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(import_receipt["route"], "enrol", "{import_receipt}");
+
+    let store_b = SqliteStore::open(project_database_path(&host_b, &project)).unwrap();
+    let imported_initial = store_b.get_work_item(initial_id).unwrap();
+    assert_eq!(imported_initial.title, "Updated task on A");
+    assert_eq!(imported_initial.outcome, "Refreshed outcome on A");
+    let imported_followup = store_b.get_work_item(followup_id).unwrap();
+    assert_eq!(imported_followup.title, "Follow-up task refined on A");
+
+    let session = engram::SessionId("memory-session".into());
+    let actor = engram::ActorContext {
+        actor_id: "memory-fixture".into(),
+        actor_kind: "agent".into(),
+        assurance: engram::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(session.clone()),
+        source_tool: None,
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "Verify imported memories on host B".into(),
+    };
+    for (key, expected_body) in [
+        ("rule", "Revised shared rule"),
+        ("guide", "Shared guide"),
+        ("extra", "Extra shared rule"),
+    ] {
+        let memory = store_b
+            .project_memory_full(&project, &session, &actor, key, None)
+            .unwrap();
+        assert_eq!(memory.body, expected_body, "memory key `{key}`");
+    }
+    assert!(matches!(
+        store_b.project_memory_full(&project, &session, &actor, "retire-me", None),
+        Err(engram::storage::StoreError::ProjectMemoryRetired(ref key)) if key == "retire-me"
+    ));
 }
 
 #[test]

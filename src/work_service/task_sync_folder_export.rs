@@ -134,6 +134,56 @@ impl<'a> FolderMemoryExport<'a> {
         recovery: Option<&'a Path>,
         admitted: &'a mut Option<ExportOutcome>,
     ) -> Result<Self> {
+        Self::publication_inner(
+            selection,
+            project,
+            basis,
+            None,
+            held,
+            resolutions,
+            recovery,
+            admitted,
+        )
+    }
+
+    /// [`Self::publication`] reusing the exact committed memory file bytes read
+    /// in the same Git snapshot batch, so byte checks on heads and retiring
+    /// revisions need no per-key Git queries.
+    ///
+    /// # Errors
+    /// As [`Self::publication`].
+    pub fn publication_with_basis(
+        selection: &'a impl ReadSelection,
+        project: &'a ProjectId,
+        basis: &'a memory_directory::CommittedBasis,
+        held: &'a PublicationLock,
+        resolutions: &'a BTreeMap<String, ImportOptions>,
+        recovery: Option<&'a Path>,
+        admitted: &'a mut Option<ExportOutcome>,
+    ) -> Result<Self> {
+        Self::publication_inner(
+            selection,
+            project,
+            basis.histories(),
+            Some(basis.blobs()),
+            held,
+            resolutions,
+            recovery,
+            admitted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publication_inner(
+        selection: &'a impl ReadSelection,
+        project: &'a ProjectId,
+        basis: &'a BTreeMap<String, KeyHistory>,
+        committed_blobs: Option<&'a BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+        held: &'a PublicationLock,
+        resolutions: &'a BTreeMap<String, ImportOptions>,
+        recovery: Option<&'a Path>,
+        admitted: &'a mut Option<ExportOutcome>,
+    ) -> Result<Self> {
         let data = selection.worktree();
         let recovery_basis_matches = recovery
             .map(|retained| memory_directory::read_basis(retained).map(|keys| keys == *basis))
@@ -146,8 +196,14 @@ impl<'a> FolderMemoryExport<'a> {
                 let mut complete = basis.clone();
                 complete.extend(captured.keys.clone());
                 let recovering = recovery.is_some();
-                let bytes = memory_directory::preflight_component(
-                    selection, basis, &complete, recovering, project, None,
+                let bytes = memory_directory::preflight_component_with_blobs(
+                    selection,
+                    basis,
+                    committed_blobs,
+                    &complete,
+                    recovering,
+                    project,
+                    None,
                 )?;
                 let files =
                     memory_directory::publication_changes(data, basis, &complete, recovering)?;
@@ -165,9 +221,10 @@ impl<'a> FolderMemoryExport<'a> {
                         None => None,
                     },
                     publish: Box::new(move |task_bytes| {
-                        memory_directory::write_admitted(
+                        memory_directory::write_admitted_with_blobs(
                             data,
                             basis,
+                            committed_blobs,
                             &complete,
                             recovering,
                             held,
@@ -333,7 +390,7 @@ impl LocalWorkService {
                 return Err(write.restore_combined_export());
             }
             return Err(TaskSyncRefusal::MemoryExportBasisChanged
-                .invalid("recovery basis differs from data HEAD")
+                .invalid("recovery basis differs from committed data HEAD: supply the pre-export folder retained from data HEAD with --memory-recovery-basis, or restore the data branch to the matching commit before retrying")
                 .into());
         }
         let proof = confirmation.as_ref().map(|(proof, _)| proof);
@@ -379,6 +436,18 @@ impl LocalWorkService {
             };
         let (planned, parent_paths) = if plan.complete {
             let (route, mut files, tree, task_bytes) = self.complete(&plan, data, rebuild)?;
+            if memory_bytes.is_some()
+                && !recovering
+                && dirty
+                    .iter()
+                    .any(|path| path.starts_with(".engram/memories/"))
+            {
+                return Err(TaskSyncRefusal::MemoryExportComponentChanged
+                    .invalid(
+                        "memory_export_component_changed: on-disk memory tree has uncommitted edits differing from committed data HEAD. Preserve any loose memory edits, then restore the committed memory component and retry export.",
+                    )
+                    .into());
+            }
             if rebuild {
                 let kept = tree
                     .tasks
@@ -813,10 +882,10 @@ impl LocalWorkService {
             }
             if dirty
                 .iter()
-                .any(|path| !path.starts_with(".engram/memories/"))
+                .any(|path| !recovering || !path.starts_with(".engram/memories/"))
             {
                 return Err(changed_folder(
-                    "restore the loose planning files to the admitted commit before exporting again",
+                    "the data folder has uncommitted changes: restore or commit those files to the admitted commit before exporting again",
                 ));
             }
             self.finish_unchanged_export(
@@ -2083,6 +2152,11 @@ fn export_base(
     let folder = data.checkout.join(".engram");
     if let Some(write) = pending {
         if !same_parent(data, write) {
+            if !dirty.is_empty() && !recovering {
+                return Err(changed_folder(
+                    "the data folder has uncommitted changes: commit or restore them before confirming the exported commit or exporting again",
+                ));
+            }
             return Err(moved());
         }
         for (relative, bytes) in &write.files {
@@ -2114,7 +2188,7 @@ fn export_base(
         FolderDisk::Committed { commit } if data.head_commit() == Some(commit.as_str()) => {
             if dirty.iter().any(|path| {
                 path.strip_prefix(".engram/")
-                    .is_none_or(|relative| !memory_files.contains_key(relative))
+                    .is_none_or(|relative| !recovering || !memory_files.contains_key(relative))
             }) {
                 if recovering {
                     return Err(rebuild_combined_export());

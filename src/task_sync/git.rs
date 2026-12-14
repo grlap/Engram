@@ -50,6 +50,7 @@ pub(crate) use query::{
 };
 pub(crate) use snapshot::observe_commit;
 pub use snapshot::read_memory_snapshot;
+pub(crate) use snapshot::read_memory_snapshot_with_blobs;
 pub use snapshot::{CommitObject, CommitTaskSnapshot, read_task_snapshot};
 pub(crate) use snapshot::{
     read_folder_snapshot_bounded, read_task_snapshot_bounded, validate_evidence_at,

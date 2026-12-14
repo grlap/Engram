@@ -38,11 +38,23 @@ pub(crate) fn require_no_pending_publication(data: &DataWorktree) -> Result<()> 
         return Ok(());
     }
     let root = PrivateDirectory::open(&folder)?;
+    match root.dir().symlink_metadata("memories") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+                .invalid(
+                    "memory_export_component_changed: .engram/memories is not an ordinary directory. Preserve any loose memory edits, then restore the committed memory component from data HEAD and retry.",
+                )
+                .into());
+        }
+        Ok(_) => {}
+    }
     let Some(memories) = optional_child(&root, Path::new("memories"))? else {
         return Ok(());
     };
     for key in memories.names(ENTRY_LIMIT)? {
-        let directory = memories.child(Path::new(&key))?;
+        let directory = open_memory_key_dir(&memories, &key)?;
         if directory.names(ENTRY_LIMIT)?.iter().any(|name| {
             name.to_str().is_some_and(|name| {
                 name.ends_with(".pending")
@@ -55,6 +67,22 @@ pub(crate) fn require_no_pending_publication(data: &DataWorktree) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn open_memory_key_dir(
+    memories: &PrivateDirectory,
+    key: &std::ffi::OsStr,
+) -> Result<PrivateDirectory> {
+    let meta = memories.dir().symlink_metadata(key)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+            .invalid(format!(
+                "memory_export_component_changed: unexpected entry .engram/memories/{} is not an ordinary memory key directory. Preserve any loose memory edits, then restore the committed memory component from data HEAD and retry.",
+                key.to_string_lossy()
+            ))
+            .into());
+    }
+    memories.child(Path::new(key))
 }
 
 /// Reads every selected key without following links. Import refuses unresolved
@@ -98,6 +126,60 @@ pub fn read_locked_with_bytes(
     Ok((result, u64::try_from(bytes)?))
 }
 
+/// Committed memory histories alongside the exact raw Git blob bytes read in
+/// the same single batch, so preflight verifies on-disk head and retiring
+/// revision bytes without spawning per-key Git processes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CommittedBasis {
+    histories: BTreeMap<String, KeyHistory>,
+    blobs: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+}
+
+impl CommittedBasis {
+    /// Decoded committed memory histories keyed by memory key.
+    #[must_use]
+    pub fn histories(&self) -> &BTreeMap<String, KeyHistory> {
+        &self.histories
+    }
+
+    /// Whether the committed data HEAD holds no memory keys.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.histories.is_empty()
+    }
+
+    pub(crate) fn blobs(&self) -> &BTreeMap<String, BTreeMap<String, Vec<u8>>> {
+        &self.blobs
+    }
+}
+
+/// Captures the data worktree HEAD component together with its exact committed
+/// raw file bytes in one bounded Git batch read, or an empty unborn basis.
+///
+/// # Errors
+/// Refuses malformed committed memories or missing history. Standalone
+/// selections also refuse worktree drift.
+pub fn committed_basis(
+    selection: &impl ReadSelection,
+    project: &crate::ProjectId,
+) -> Result<CommittedBasis> {
+    let data = selection.worktree();
+    selection.check_read()?;
+    let (histories, blobs) = match &data.head {
+        Some(head) => {
+            let (histories, blobs, _) = crate::task_sync::git::read_memory_snapshot_with_blobs(
+                &data.checkout,
+                project,
+                head,
+            )?;
+            (histories, blobs)
+        }
+        None => (BTreeMap::new(), BTreeMap::new()),
+    };
+    selection.check_read()?;
+    Ok(CommittedBasis { histories, blobs })
+}
+
 /// Captures the data worktree HEAD component, or an unborn bootstrap basis.
 /// A command reads the immutable objects at its admitted HEAD. Its write
 /// owners check the selection again before acting.
@@ -109,14 +191,7 @@ pub fn committed(
     selection: &impl ReadSelection,
     project: &crate::ProjectId,
 ) -> Result<BTreeMap<String, KeyHistory>> {
-    let data = selection.worktree();
-    selection.check_read()?;
-    let result = match &data.head {
-        Some(head) => crate::task_sync::git::read_memory_snapshot(&data.checkout, project, head)?,
-        None => BTreeMap::new(),
-    };
-    selection.check_read()?;
-    Ok(result)
+    Ok(committed_basis(selection, project)?.histories)
 }
 
 fn ensure_memory_policy(
@@ -138,7 +213,7 @@ fn ensure_memory_policy(
         } else {
             ensure!(
                 entry.starts_with(b"100644 blob "),
-                crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyUncommitted.invalid("memory_ignore_policy_uncommitted: ignore policy must be an ordinary committed file")
+                crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyUncommitted.invalid("memory_ignore_policy_uncommitted: committed .engram/.gitignore is not an ordinary file; replace it with an ordinary file, commit the policy, and retry export")
             );
             Some(git::query(
                 &data.checkout,
@@ -153,7 +228,7 @@ fn ensure_memory_policy(
                 .transpose()?
                 .flatten()
                 == committed,
-            crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyUncommitted.invalid("memory_ignore_policy_uncommitted: commit the explicit memory policy block before export")
+            crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyUncommitted.invalid("memory_ignore_policy_uncommitted: on-disk .engram/.gitignore differs from committed data HEAD; commit or restore the explicit memory policy block before export")
         );
     }
     let mut input = Vec::new();
@@ -175,7 +250,7 @@ fn ensure_memory_policy(
         )?;
         ensure!(
             ignored.is_empty(),
-            crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyExcludesTree.invalid("memory_ignore_policy_excludes_tree: explicitly update and commit the .engram/.gitignore memory allowlist; see the memory profile documentation")
+            crate::task_sync::TaskSyncRefusal::MemoryIgnorePolicyExcludesTree.invalid("memory_ignore_policy_excludes_tree: git check-ignore excludes selected memory files; explicitly update and commit the .engram/.gitignore memory allowlist, then retry export (see the memory profile documentation)")
         );
     }
     Ok(())
@@ -329,6 +404,20 @@ pub fn preflight_component(
     project: &crate::ProjectId,
     task_bytes: Option<usize>,
 ) -> Result<u64> {
+    preflight_component_with_blobs(
+        selection, basis, None, selected, recovering, project, task_bytes,
+    )
+}
+
+pub(crate) fn preflight_component_with_blobs(
+    selection: &impl ReadSelection,
+    basis: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+    selected: &BTreeMap<String, KeyHistory>,
+    recovering: bool,
+    project: &crate::ProjectId,
+    task_bytes: Option<usize>,
+) -> Result<u64> {
     let data = selection.worktree();
     selection.check_read()?;
     let mut total = 0_usize;
@@ -391,17 +480,29 @@ pub fn preflight_component(
             recovery::validate(&root, basis, selected)?;
         }
         Some(root) => {
+            let on_disk = read_root_for_capability(&root, true).map_err(|error| -> anyhow::Error {
+                if error.is::<crate::storage::StoreError>() || error.is::<std::io::Error>() {
+                    error
+                } else {
+                    crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+                        .invalid(format!(
+                            "memory_export_component_changed: on-disk memory tree could not be admitted against the committed basis ({error:#}). Preserve any loose memory edits, then restore the committed memory component and retry export."
+                        ))
+                        .into()
+                }
+            })?;
             ensure!(
-                read_root_for_capability(&root, true)?.0 == *basis,
+                on_disk.0 == *basis,
                 crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged.invalid(
                     "memory_export_component_changed: on-disk memory tree differs from the committed basis. Preserve any loose memory edits, then restore the committed memory component and retry export."
                 )
             );
-            ensure_revision_bytes(&root, selected)?;
+            ensure_head_bytes(&root, basis, committed_blobs)?;
+            ensure_revision_bytes(&root, basis, selected, committed_blobs)?;
         }
         None => ensure!(
             basis.is_empty(),
-            crate::task_sync::TaskSyncRefusal::MemoryExportComponentMissing.invalid("memory_export_component_missing: restore the committed memory component before export")
+            crate::task_sync::TaskSyncRefusal::MemoryExportComponentMissing.invalid("memory_export_component_missing: data folder is missing while committed data HEAD holds a memory component; restore the committed .engram folder from data HEAD and retry export")
         ),
     }
     selection.check_read()?;
@@ -498,12 +599,75 @@ fn optional_child(root: &PrivateDirectory, name: &Path) -> Result<Option<Private
     }
 }
 
-/// Each selected revision already on disk holds exactly the bytes the writer
-/// would publish for it. The writer refuses anything else after the task
-/// files are written, so it is refused here, before any write.
+/// Each committed memory head already on disk holds exact committed bytes,
+/// catching Git-normalized line-ending or formatting edits that `git status`
+/// does not report without spawning per-key Git processes.
+fn ensure_head_bytes(
+    root: &PrivateDirectory,
+    basis: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+) -> Result<()> {
+    if basis.is_empty() {
+        return Ok(());
+    }
+    let absent = |error: &anyhow::Error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let memories = match root.child(Path::new("memories")) {
+        Ok(child) => child,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for (key, history) in basis {
+        let directory = match memories.child(Path::new(key)) {
+            Ok(child) => child,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(existing) = directory.read_bounded(Path::new("head.json"), FILE_LIMIT)? else {
+            continue;
+        };
+        let expected_matches = if let Some(committed) = committed_blobs
+            .and_then(|blobs| blobs.get(key))
+            .and_then(|files| files.get("head.json"))
+        {
+            existing == *committed
+        } else {
+            let canonical = serde_json::to_vec_pretty(&HeadDocument {
+                format: FORMAT.into(),
+                project_id: history.project_id.clone(),
+                key: key.clone(),
+                head: history.head.clone(),
+            })?;
+            existing == canonical
+        };
+        if expected_matches {
+            continue;
+        }
+        let eol = if existing.windows(2).any(|pair| pair == b"\r\n") {
+            " It holds CRLF line endings: keep `text eol=lf` in .engram/.gitattributes and check core.autocrlf, then restore the file from the data branch."
+        } else {
+            " Preserve any loose edits, then restore it from the data branch."
+        };
+        return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+            .invalid(format!(
+                "memory_export_component_changed: memories/{key}/head.json differs byte for byte from the committed memory head, so nothing was written.{eol}"
+            ))
+            .into());
+    }
+    Ok(())
+}
+
+/// Each retained revision already on disk holds the exact writer-canonical
+/// bytes, and each retiring revision matches its exact committed Git blob so
+/// valid non-writer whitespace retires cleanly while loose edits still refuse.
 fn ensure_revision_bytes(
     root: &PrivateDirectory,
+    basis: &BTreeMap<String, KeyHistory>,
     selected: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<()> {
     let absent = |error: &anyhow::Error| {
         error
@@ -535,6 +699,44 @@ fn ensure_revision_bytes(
                 return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
                     .invalid(format!(
                         "memory_export_component_changed: memories/{key}/{name} is not byte for byte the shared revision it records, so nothing was written.{eol}"
+                    ))
+                    .into());
+            }
+        }
+    }
+    for (key, history) in basis {
+        let directory = match memories.child(Path::new(key)) {
+            Ok(child) => child,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        for (id, revision) in &history.revisions {
+            if selected
+                .get(key)
+                .is_some_and(|next| next.revisions.contains_key(id))
+            {
+                continue;
+            }
+            let name = format!("{id}.json");
+            let Some(existing) = directory.read_bounded(Path::new(&name), FILE_LIMIT)? else {
+                continue;
+            };
+            let matches_committed = match committed_blobs
+                .and_then(|blobs| blobs.get(key))
+                .and_then(|files| files.get(&name))
+            {
+                Some(committed) => existing == *committed,
+                None => existing == serde_json::to_vec_pretty(revision)?,
+            };
+            if !matches_committed {
+                let eol = if existing.windows(2).any(|pair| pair == b"\r\n") {
+                    " It holds CRLF line endings: keep `text eol=lf` in .engram/.gitattributes and check core.autocrlf, then restore the file from the data branch."
+                } else {
+                    " Preserve any loose edits, then restore it from the data branch."
+                };
+                return Err(crate::task_sync::TaskSyncRefusal::MemoryExportComponentChanged
+                    .invalid(format!(
+                        "memory_export_component_changed: memories/{key}/{name} differs byte for byte from the committed revision being retired, so nothing was written.{eol}"
                     ))
                     .into());
             }
@@ -606,6 +808,9 @@ fn read_root_for_capability(
     match root.dir().symlink_metadata("memories") {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeMap::new(), 0)),
         Err(e) => return Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            anyhow::bail!(".engram/memories is not an ordinary directory");
+        }
         Ok(_) => {}
     }
     let memories = root.child(Path::new("memories"))?;
@@ -630,6 +835,12 @@ fn read_root_for_capability(
     let mut result = BTreeMap::new();
     let mut total = 0usize;
     for name in memories.names(ENTRY_LIMIT)? {
+        let meta = memories.dir().symlink_metadata(&name)?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "unexpected entry .engram/memories/{} is not an ordinary memory key directory",
+            name.to_string_lossy()
+        );
         let key = name.to_str().context("non-UTF8 memory key")?;
         validate_key(key)?;
         let directory = memories.child(Path::new(key))?;
@@ -691,7 +902,7 @@ fn read_root_for_capability(
 
 pub(in crate::task_sync) fn decode_key(
     key: &str,
-    documents: BTreeMap<String, Vec<u8>>,
+    documents: &BTreeMap<String, Vec<u8>>,
 ) -> Result<KeyHistory> {
     let (project_id, head) = decode_head(
         key,
@@ -707,7 +918,7 @@ pub(in crate::task_sync) fn decode_key(
             .context("unknown memory file")?
             .parse()
             .map_err(anyhow::Error::msg)?;
-        let revision: Revision = serde_json::from_slice(&bytes)?;
+        let revision: Revision = serde_json::from_slice(bytes)?;
         ensure!(
             revision.provenance.revision_id == id,
             "memory filename/id mismatch"
@@ -801,8 +1012,21 @@ pub fn publication_lock(data: &DataWorktree) -> Result<PublicationLock> {
             admin.open_file(Path::new("memory-sync.lock"), true, true)?
         }
     };
+    let held = crate::task_sync::file_lock::HeldLock::try_acquire(lock).map_err(
+        |error| -> anyhow::Error {
+            match error {
+                std::fs::TryLockError::WouldBlock => crate::task_sync::TaskSyncRefusal::FolderBusy
+                    .invalid(
+                        "memory publication lock is held by another task-sync export or import on this data worktree; wait for it to finish and retry",
+                    )
+                    .into(),
+                std::fs::TryLockError::Error(error) => anyhow::Error::from(error)
+                    .context("locking the data worktree's memory publication fence"),
+            }
+        },
+    )?;
     Ok(PublicationLock {
-        _held: crate::task_sync::file_lock::HeldLock::try_acquire(lock)?,
+        _held: held,
         git_directory: data.git_directory.clone(),
     })
 }
@@ -860,12 +1084,29 @@ pub fn write_admitted(
     project: &crate::ProjectId,
     task_bytes: usize,
 ) -> Result<()> {
+    write_admitted_with_blobs(
+        data, basis, None, selected, recovering, fence, project, task_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_admitted_with_blobs(
+    data: &DataWorktree,
+    basis: &BTreeMap<String, KeyHistory>,
+    committed_blobs: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+    selected: &BTreeMap<String, KeyHistory>,
+    recovering: bool,
+    fence: &PublicationLock,
+    project: &crate::ProjectId,
+    task_bytes: usize,
+) -> Result<()> {
     fence.validate(data)?;
     let root =
         PrivateDirectory::open(&data.select_admitted_folder(&data.checkout.join(".engram"))?)?;
-    if let Err(error) = preflight_component(
+    if let Err(error) = preflight_component_with_blobs(
         &AdmittedRead(data),
         basis,
+        committed_blobs,
         selected,
         recovering,
         project,

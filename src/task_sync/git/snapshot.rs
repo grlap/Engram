@@ -108,18 +108,44 @@ pub(crate) fn read_memory_snapshot_with_bytes(
     BTreeMap<String, crate::task_sync::memories::KeyHistory>,
     usize,
 )> {
+    let (histories, _, bytes) = read_memory_snapshot_inner(repository, project, commit, false)?;
+    Ok((histories, bytes))
+}
+
+pub(crate) fn read_memory_snapshot_with_blobs(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+) -> Result<(
+    BTreeMap<String, crate::task_sync::memories::KeyHistory>,
+    memories::CommittedMemoryBlobs,
+    usize,
+)> {
+    read_memory_snapshot_inner(repository, project, commit, true)
+}
+
+fn read_memory_snapshot_inner(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    retain_blobs: bool,
+) -> Result<(
+    BTreeMap<String, crate::task_sync::memories::KeyHistory>,
+    memories::CommittedMemoryBlobs,
+    usize,
+)> {
     let reader = Reader::new(repository, project)?;
     let commit = reader.commit_object(commit, "memory export basis")?;
     let roots = reader.entries(&commit.tree, &[".engram"])?;
     let Some(root) = roots.first() else {
-        return Ok((BTreeMap::default(), 0));
+        return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     };
     if root.kind != "tree" || root.mode != "040000" {
-        return Ok((BTreeMap::default(), 0));
+        return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     }
     let children = reader.entries(&root.oid, &[])?;
     if !children.iter().any(|entry| entry.name == "memories") {
-        return Ok((BTreeMap::default(), 0));
+        return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     }
     let project_file = children
         .iter()
@@ -165,10 +191,14 @@ pub(crate) fn read_memory_snapshot_with_bytes(
                     "memories exist but memory_profile capability is absent or null"
                 )
             );
-            return memories::read(&reader, &entry, project);
+            if retain_blobs {
+                return memories::read_with_blobs(&reader, &entry, project);
+            }
+            let (histories, bytes) = memories::read(&reader, &entry, project)?;
+            return Ok((histories, BTreeMap::default(), bytes));
         }
     }
-    Ok((BTreeMap::default(), 0))
+    Ok((BTreeMap::default(), BTreeMap::default(), 0))
 }
 
 pub(super) fn read_with_limit(

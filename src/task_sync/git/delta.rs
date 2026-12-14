@@ -912,7 +912,10 @@ fn admit_memory_publication(
             (Head::Active { .. }, Head::Tombstone { .. }) => {
                 let mut selected = revisions.remove(key).unwrap_or_default();
                 selected.insert("head.json".to_owned(), prior_bytes.clone());
-                retired.insert(key.to_owned(), memory_directory::decode_key(key, selected)?);
+                retired.insert(
+                    key.to_owned(),
+                    memory_directory::decode_key(key, &selected)?,
+                );
             }
             _ => {}
         }
@@ -1037,7 +1040,10 @@ pub(crate) fn divergent_memory_retirements(
     for (key, prior_bytes) in retired_heads {
         let mut selected = revisions.remove(key).unwrap_or_default();
         selected.insert("head.json".to_owned(), prior_bytes);
-        retired.insert(key.to_owned(), memory_directory::decode_key(key, selected)?);
+        retired.insert(
+            key.to_owned(),
+            memory_directory::decode_key(key, &selected)?,
+        );
     }
     Ok(retired)
 }

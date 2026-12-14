@@ -25,6 +25,8 @@ struct MemoryFile {
     oid: String,
 }
 
+pub(in crate::task_sync) type CommittedMemoryBlobs = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+
 pub(super) fn read(
     reader: &Reader<'_>,
     root: &Entry,
@@ -33,6 +35,16 @@ pub(super) fn read(
     let files = MemoryFiles::list(reader, root)?;
     let bodies = reader.memory_blobs(&files.wanted(), MAX_FILE_BYTES, MAX_TOTAL_BYTES)?;
     files.decode(bodies, project)
+}
+
+pub(super) fn read_with_blobs(
+    reader: &Reader<'_>,
+    root: &Entry,
+    project: &ProjectId,
+) -> Result<(BTreeMap<String, KeyHistory>, CommittedMemoryBlobs, usize)> {
+    let files = MemoryFiles::list(reader, root)?;
+    let bodies = reader.memory_blobs(&files.wanted(), MAX_FILE_BYTES, MAX_TOTAL_BYTES)?;
+    files.decode_with_blobs(bodies, project)
 }
 
 impl MemoryFiles {
@@ -113,9 +125,28 @@ impl MemoryFiles {
         bodies: impl IntoIterator<Item = Vec<u8>>,
         project: &ProjectId,
     ) -> Result<(BTreeMap<String, KeyHistory>, usize)> {
+        let (histories, _, bytes) = self.decode_inner(bodies, project, false)?;
+        Ok((histories, bytes))
+    }
+
+    pub(in crate::task_sync::git) fn decode_with_blobs(
+        self,
+        bodies: impl IntoIterator<Item = Vec<u8>>,
+        project: &ProjectId,
+    ) -> Result<(BTreeMap<String, KeyHistory>, CommittedMemoryBlobs, usize)> {
+        self.decode_inner(bodies, project, true)
+    }
+
+    fn decode_inner(
+        self,
+        bodies: impl IntoIterator<Item = Vec<u8>>,
+        project: &ProjectId,
+        retain_blobs: bool,
+    ) -> Result<(BTreeMap<String, KeyHistory>, CommittedMemoryBlobs, usize)> {
         let mut bodies = bodies.into_iter();
         let mut bytes = 0usize;
         let mut histories = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
         for (key, files) in self.keys {
             let mut documents = BTreeMap::new();
             for file in files {
@@ -124,13 +155,18 @@ impl MemoryFiles {
                 ensure!(bytes <= MAX_TOTAL_BYTES, "memory snapshot exceeds 128 MiB");
                 documents.insert(file.name, body);
             }
-            let selected = crate::task_sync::memories::directory::decode_key(&key, documents)?;
+            let selected = crate::task_sync::memories::directory::decode_key(&key, &documents)?;
             ensure!(
                 &selected.project_id == project,
                 "memory snapshot belongs to another project"
             );
-            histories.insert(key, selected);
+            if retain_blobs {
+                histories.insert(key.clone(), selected);
+                blobs.insert(key, documents);
+            } else {
+                histories.insert(key, selected);
+            }
         }
-        Ok((histories, bytes))
+        Ok((histories, blobs, bytes))
     }
 }

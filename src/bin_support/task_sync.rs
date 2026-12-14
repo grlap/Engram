@@ -881,18 +881,19 @@ fn run_folder_exchange(
                     .then(|| engram::task_sync::memories::directory::publication_lock(data))
                     .transpose()?;
                 let memory_basis = if include_memories {
-                    let committed = engram::task_sync::memories::directory::committed(
+                    let committed = engram::task_sync::memories::directory::committed_basis(
                         &selection,
                         selected_project,
                     )?;
                     anyhow::ensure!(
                         path.exists() || committed.is_empty(),
-                        engram::task_sync::TaskSyncRefusal::MemoryExportComponentMissing
-                            .invalid("restore the committed memory component before export")
+                        engram::task_sync::TaskSyncRefusal::MemoryExportComponentMissing.invalid(
+                            "memory_export_component_missing: data folder is missing while committed data HEAD holds a memory component; restore the committed .engram folder from data HEAD and retry export"
+                        )
                     );
                     committed
                 } else {
-                    BTreeMap::default()
+                    engram::task_sync::memories::directory::CommittedBasis::default()
                 };
                 let mut resolutions = match memory_resolution {
                     Some(path) => engram::task_sync::memories::directory::read_options(&path)?,
@@ -912,7 +913,7 @@ fn run_folder_exchange(
                 let memory_export = memory_lock
                     .as_ref()
                     .map(|held| {
-                        engram::work_service::FolderMemoryExport::publication(
+                        engram::work_service::FolderMemoryExport::publication_with_basis(
                             &selection,
                             selected_project,
                             &memory_basis,
