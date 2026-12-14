@@ -1232,9 +1232,31 @@ fn data_init_creates_the_fixed_locked_orphan_and_repeats_without_sqlite_or_code_
         &fixture.code,
         &["worktree", "remove", fixture.root.to_str().unwrap()],
     );
+    fs::write(
+        fixture.code.join(".gitattributes"),
+        b"*.md text eol=lf\n.engram/config.json text eol=crlf\n",
+    )
+    .unwrap();
     let index = fs::read(fixture.common.join("index")).unwrap();
     let head = git(&fixture.code, &["rev-parse", "HEAD"]);
     let ignore = fs::read(fixture.code.join(".gitignore")).unwrap();
+    let code_attributes = fs::read(fixture.code.join(".gitattributes")).unwrap();
+    let code_attr_before = git(
+        &fixture.code,
+        &[
+            "check-attr",
+            "-z",
+            "text",
+            "eol",
+            "--",
+            "unrelated.txt",
+            ".engram/config.json",
+        ],
+    );
+    assert_eq!(
+        code_attr_before,
+        b"unrelated.txt\0text\0unspecified\0unrelated.txt\0eol\0unspecified\0.engram/config.json\0text\0set\0.engram/config.json\0eol\0crlf\0"
+    );
     let run = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
         isolate_git(&mut command, &fixture.global_config);
@@ -1266,11 +1288,1434 @@ fn data_init_creates_the_fixed_locked_orphan_and_repeats_without_sqlite_or_code_
     .unwrap();
     assert!(selected.head.is_none());
     assert!(selected.git_directory.join("locked").is_file());
+    assert!(
+        !fixture.common.join("info/attributes").exists(),
+        "data-init must scope attributes to the data worktree instead of common info/attributes"
+    );
+    let data_attrs = git(
+        &fixture.root,
+        &[
+            "check-attr",
+            "-z",
+            "text",
+            "eol",
+            "--",
+            ".engram/project.json",
+            ".engram/memories/rule/head.json",
+        ],
+    );
+    assert_eq!(
+        data_attrs,
+        b".engram/project.json\0text\0set\0.engram/project.json\0eol\0lf\0.engram/memories/rule/head.json\0text\0set\0.engram/memories/rule/head.json\0eol\0lf\0"
+    );
+    let data_info_attributes = selected.git_directory.join("info/attributes");
+    let info_attributes_first = fs::read_to_string(&data_info_attributes).unwrap();
+    assert_eq!(
+        info_attributes_first
+            .lines()
+            .filter(|line| {
+                *line == ".engram/** text eol=lf -filter diff merge -working-tree-encoding -ident"
+            })
+            .count(),
+        1,
+        "{info_attributes_first}"
+    );
     assert_eq!(run()["created"], false);
+    assert_eq!(
+        fs::read_to_string(&data_info_attributes).unwrap(),
+        info_attributes_first
+    );
+    // Trailing narrower CRLF overrides must still be overridden by appending
+    // the durable `.engram/** text eol=lf` rule even when the baseline probes
+    // pass.
+    fs::write(
+        &data_info_attributes,
+        format!("{info_attributes_first}.engram/memories/shared/** eol=crlf\n"),
+    )
+    .unwrap();
+    assert_eq!(run()["created"], false);
+    let shared_attrs = git(
+        &fixture.root,
+        &[
+            "check-attr",
+            "-z",
+            "text",
+            "eol",
+            "--",
+            ".engram/memories/shared/head.json",
+        ],
+    );
+    assert_eq!(
+        shared_attrs,
+        b".engram/memories/shared/head.json\0text\0set\0.engram/memories/shared/head.json\0eol\0lf\0"
+    );
     assert_eq!(fs::read(fixture.common.join("index")).unwrap(), index);
     assert_eq!(git(&fixture.code, &["rev-parse", "HEAD"]), head);
     assert_eq!(fs::read(fixture.code.join(".gitignore")).unwrap(), ignore);
+    assert_eq!(
+        fs::read(fixture.code.join(".gitattributes")).unwrap(),
+        code_attributes
+    );
+    assert_eq!(
+        git(
+            &fixture.code,
+            &[
+                "check-attr",
+                "-z",
+                "text",
+                "eol",
+                "--",
+                "unrelated.txt",
+                ".engram/config.json",
+            ],
+        ),
+        code_attr_before
+    );
     task_sync_opt_in::assert_no_database(&fixture.home);
+}
+
+fn run_engram_raw(home: &Path, code: &Path, global: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
+    isolate_git(&mut command, global);
+    command
+        .env("TOKIO_WORKER_THREADS", "1")
+        .current_dir(code)
+        .arg("--home")
+        .arg(home)
+        .arg("--project-file")
+        .arg(code.join(".engram-project"))
+        .args(args);
+    command.output().unwrap()
+}
+
+fn run_engram_json(home: &Path, code: &Path, global: &Path, args: &[&str]) -> Value {
+    let output = run_engram_raw(home, code, global, args);
+    assert!(
+        output.status.success(),
+        "engram {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+    }
+}
+
+fn assert_all_lf_files(dir: &Path) {
+    fn walk(current: &Path, seen: &mut usize) {
+        for entry in fs::read_dir(current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, seen);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(2).any(|pair| pair == b"\r\n"),
+                    "expected LF-only bytes under .engram/, found CRLF in {}",
+                    path.display()
+                );
+                *seen += 1;
+            }
+        }
+    }
+    let mut seen = 0usize;
+    walk(dir, &mut seen);
+    assert!(
+        seen >= 4,
+        "expected project, task, head, and revision files; saw {seen}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn data_init_lf_attributes_survive_autocrlf_fast_forward_and_memory_export() {
+    let owned = test_support::temp_home().unwrap();
+    let global_config = owned.path().join(".gitconfig");
+    fs::write(&global_config, "[core]\n\tattributesFile =\n").unwrap();
+    let remote = owned.path().join("origin.git");
+    fs::create_dir(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--template=", "--initial-branch=main"],
+    );
+
+    // Host 1 creates the project repository, initializes the data worktree, and
+    // publishes tasks and memories on engram-data (with no .engram/.gitattributes).
+    let host1_home = owned.path().join("host1-home");
+    let host1_code = owned.path().join("host1-code");
+    fs::create_dir(&host1_code).unwrap();
+    git(
+        &host1_code,
+        &["init", "--template=", "--initial-branch=main"],
+    );
+    git(&host1_code, &["config", "user.name", "Host One"]);
+    git(&host1_code, &["config", "user.email", "host1@example.test"]);
+    git(&host1_code, &["config", "core.autocrlf", "false"]);
+    git(
+        &host1_code,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    fs::write(host1_code.join(".engram-project"), "autocrlf-fixture\n").unwrap();
+    fs::write(
+        host1_code.join(".gitattributes"),
+        b"*.md text eol=lf\n.engram/config.json text eol=crlf\n",
+    )
+    .unwrap();
+    fs::create_dir(host1_code.join(".engram")).unwrap();
+    fs::write(host1_code.join(".engram/config.json"), b"{\"code\":true}\n").unwrap();
+    fs::write(host1_code.join("README.md"), b"project docs\n").unwrap();
+    fs::write(host1_code.join("code.txt"), b"ordinary code line\n").unwrap();
+    git(&host1_code, &["add", "."]);
+    git(&host1_code, &["commit", "-m", "Initial code"]);
+    git(&host1_code, &["push", "-u", "origin", "main"]);
+
+    run_engram_json(&host1_home, &host1_code, &global_config, &["init"]);
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "enable",
+            "--user-instruction",
+            "Enable task sync for host 1 autocrlf fixture",
+            "--json",
+        ],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &["work", "add", "Task from host 1", "--json"],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "work",
+            "remember",
+            "Shared rule from host 1",
+            "--key",
+            "rule",
+            "--json",
+        ],
+    );
+    let host1_data = host1_code.join(".engram-data");
+    let host1_folder = host1_data.join(".engram");
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "export",
+            host1_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    assert!(!host1_folder.join(".gitattributes").exists());
+    git(&host1_data, &["add", "--", ".engram"]);
+    git(
+        &host1_data,
+        &["commit", "-m", "Publish initial tasks and memories"],
+    );
+    git(&host1_data, &["push", "origin", "engram-data"]);
+
+    // Host 2 clones the repository with core.autocrlf=true enabled in both its
+    // global and repository Git config, enables task sync, and runs data-init.
+    let host2_root = owned.path().join("host2");
+    fs::create_dir(&host2_root).unwrap();
+    let host2_global = host2_root.join(".gitconfig");
+    fs::write(
+        &host2_global,
+        "[core]\n\tattributesFile =\n\tautocrlf = true\n",
+    )
+    .unwrap();
+    let host2_home = host2_root.join("home");
+    let host2_code = host2_root.join("code");
+    git(
+        &host2_root,
+        &[
+            "clone",
+            remote.to_str().unwrap(),
+            host2_code.to_str().unwrap(),
+        ],
+    );
+    git(&host2_code, &["config", "user.name", "Host Two"]);
+    git(&host2_code, &["config", "user.email", "host2@example.test"]);
+    git(&host2_code, &["config", "core.autocrlf", "true"]);
+    assert_eq!(
+        fs::read(host2_code.join("code.txt")).unwrap(),
+        b"ordinary code line\r\n",
+        "expected core.autocrlf=true to convert ordinary code checkout files to CRLF"
+    );
+
+    let code_attrs_file_before = fs::read(host2_code.join(".gitattributes")).unwrap();
+    let code_check_before = git(
+        &host2_code,
+        &[
+            "check-attr",
+            "-z",
+            "text",
+            "eol",
+            "--",
+            "README.md",
+            "code.txt",
+            ".engram-project",
+            ".engram/config.json",
+        ],
+    );
+    assert!(
+        code_check_before
+            .ends_with(b".engram/config.json\0text\0set\0.engram/config.json\0eol\0crlf\0"),
+        "{}",
+        String::from_utf8_lossy(&code_check_before)
+    );
+
+    run_engram_json(&host2_home, &host2_code, &host2_global, &["init"]);
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "enable",
+            "--user-instruction",
+            "Enable task sync for host 2 autocrlf fixture",
+            "--json",
+        ],
+    );
+    let init_receipt = run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert_eq!(init_receipt["created"], true);
+    assert_eq!(init_receipt["locked"], true);
+
+    // Code checkout attributes and tracked .gitattributes are untouched,
+    // including same-path tracked `.engram/config.json`.
+    assert_eq!(
+        fs::read(host2_code.join(".gitattributes")).unwrap(),
+        code_attrs_file_before
+    );
+    assert_eq!(
+        git(
+            &host2_code,
+            &[
+                "check-attr",
+                "-z",
+                "text",
+                "eol",
+                "--",
+                "README.md",
+                "code.txt",
+                ".engram-project",
+                ".engram/config.json",
+            ],
+        ),
+        code_check_before
+    );
+
+    // Host 2 fetches and fast-forwards its orphan data worktree to Host 1's
+    // commit, checks all checked-out .engram/ files stay LF, and enrolls.
+    let host2_data = host2_code.join(".engram-data");
+    let host2_folder = host2_data.join(".engram");
+    assert_eq!(
+        git(&host2_data, &["config", "--get", "core.autocrlf"]),
+        b"true\n"
+    );
+    git(&host2_data, &["fetch", "origin", "engram-data"]);
+    git(&host2_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    assert_all_lf_files(&host2_folder);
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "import",
+            host2_folder.to_str().unwrap(),
+            "--empty-basis",
+            "--include-memories",
+            "--json",
+        ],
+    );
+
+    // Host 1 publishes a second commit that also introduces a tracked
+    // `.engram/.gitattributes` attempting to force `eol=crlf`; Host 2's
+    // worktree-scoped `attr.tree` keeps the data worktree's LF policy effective
+    // during fast-forward under core.autocrlf=true, so import, local edits, and
+    // incremental export succeed cleanly while code-checkout attributes stay
+    // unchanged.
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &["work", "add", "Second task from host 1", "--json"],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "work",
+            "remember",
+            "Revised shared rule from host 1",
+            "--key",
+            "rule",
+            "--revise",
+            "--json",
+        ],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "export",
+            host1_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    fs::write(host1_folder.join(".gitattributes"), b"* text eol=crlf\n").unwrap();
+    git(&host1_data, &["add", "-A", "--", ".engram"]);
+    git(
+        &host1_data,
+        &[
+            "commit",
+            "-m",
+            "Publish second host 1 update with hostile gitattributes",
+        ],
+    );
+    git(&host1_data, &["push", "origin", "engram-data"]);
+
+    git(&host2_data, &["fetch", "origin", "engram-data"]);
+    git(&host2_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    assert_all_lf_files(&host2_folder);
+    assert_eq!(
+        git(
+            &host2_data,
+            &[
+                "check-attr",
+                "-z",
+                "text",
+                "eol",
+                "--",
+                ".engram/.gitattributes",
+                ".engram/memories/shared/head.json",
+            ],
+        ),
+        b".engram/.gitattributes\0text\0set\0.engram/.gitattributes\0eol\0lf\0.engram/memories/shared/head.json\0text\0set\0.engram/memories/shared/head.json\0eol\0lf\0"
+    );
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "import",
+            host2_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["work", "add", "Task from host 2", "--json"],
+    );
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "work",
+            "remember",
+            "Rule from host 2",
+            "--key",
+            "host2",
+            "--json",
+        ],
+    );
+    let export_receipt = run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "export",
+            host2_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    assert_eq!(export_receipt["route"], "incremental", "{export_receipt}");
+    assert_eq!(export_receipt["written"], 1, "{export_receipt}");
+    assert_eq!(
+        export_receipt["memories"]["exported_keys"], 2,
+        "{export_receipt}"
+    );
+    assert_all_lf_files(&host2_folder);
+    assert_eq!(
+        git(
+            &host2_code,
+            &[
+                "check-attr",
+                "-z",
+                "text",
+                "eol",
+                "--",
+                "README.md",
+                "code.txt",
+                ".engram-project",
+                ".engram/config.json",
+            ],
+        ),
+        code_check_before
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn data_init_detects_existing_crlf_checkout_and_unblocks_export_after_restore() {
+    let owned = test_support::temp_home().unwrap();
+    let global_config = owned.path().join(".gitconfig");
+    fs::write(&global_config, "[core]\n\tattributesFile =\n").unwrap();
+    let remote = owned.path().join("origin.git");
+    fs::create_dir(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--template=", "--initial-branch=main"],
+    );
+
+    let host1_home = owned.path().join("host1-home");
+    let host1_code = owned.path().join("host1-code");
+    fs::create_dir(&host1_code).unwrap();
+    git(
+        &host1_code,
+        &["init", "--template=", "--initial-branch=main"],
+    );
+    git(&host1_code, &["config", "user.name", "Host One"]);
+    git(&host1_code, &["config", "user.email", "host1@example.test"]);
+    git(&host1_code, &["config", "core.autocrlf", "false"]);
+    git(
+        &host1_code,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    fs::write(host1_code.join(".engram-project"), "upgrade-crlf-fixture\n").unwrap();
+    fs::write(host1_code.join("README.md"), b"project docs\n").unwrap();
+    git(&host1_code, &["add", "."]);
+    git(&host1_code, &["commit", "-m", "Initial code"]);
+    git(&host1_code, &["push", "-u", "origin", "main"]);
+
+    run_engram_json(&host1_home, &host1_code, &global_config, &["init"]);
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "enable",
+            "--user-instruction",
+            "Enable task sync for upgrade CRLF fixture",
+            "--json",
+        ],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    for title in ["Initial task", "Second task", "Third task", "Fourth task"] {
+        run_engram_json(
+            &host1_home,
+            &host1_code,
+            &global_config,
+            &["work", "add", title, "--json"],
+        );
+    }
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "work",
+            "remember",
+            "Retained rule",
+            "--key",
+            "rule",
+            "--json",
+        ],
+    );
+    let host1_data = host1_code.join(".engram-data");
+    let host1_folder = host1_data.join(".engram");
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "export",
+            host1_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    git(&host1_data, &["add", "--", ".engram"]);
+    git(&host1_data, &["commit", "-m", "Initial data commit"]);
+    git(&host1_data, &["push", "origin", "engram-data"]);
+
+    // Host 2 simulates an existing admitted `.engram-data` worktree created
+    // before LF attribute installation under core.autocrlf=true: the checked-out
+    // memory head holds CRLF bytes on disk while HEAD's blob is LF-only.
+    let host2_root = owned.path().join("host2");
+    fs::create_dir(&host2_root).unwrap();
+    let host2_global = host2_root.join(".gitconfig");
+    fs::write(
+        &host2_global,
+        "[core]\n\tattributesFile =\n\tautocrlf = true\n",
+    )
+    .unwrap();
+    let host2_home = host2_root.join("home");
+    let host2_code = host2_root.join("code");
+    git(
+        &host2_root,
+        &[
+            "clone",
+            remote.to_str().unwrap(),
+            host2_code.to_str().unwrap(),
+        ],
+    );
+    git(&host2_code, &["config", "user.name", "Host Two"]);
+    git(&host2_code, &["config", "user.email", "host2@example.test"]);
+    git(&host2_code, &["config", "core.autocrlf", "true"]);
+    let host2_data = host2_code.join(".engram-data");
+    fs::create_dir_all(host2_code.join(".git/info")).unwrap();
+    fs::write(host2_code.join(".git/info/exclude"), b"/.engram-data/\n").unwrap();
+    git(&host2_code, &["fetch", "origin", "engram-data"]);
+    git(
+        &host2_code,
+        &[
+            "worktree",
+            "add",
+            "--lock",
+            "-b",
+            "engram-data",
+            host2_data.to_str().unwrap(),
+            "FETCH_HEAD",
+        ],
+    );
+    let head_path = host2_data.join(".engram/memories/rule/head.json");
+    let original_crlf = fs::read(&head_path).unwrap();
+    assert!(
+        original_crlf.windows(2).any(|pair| pair == b"\r\n"),
+        "expected pre-fix autocrlf checkout to produce CRLF bytes"
+    );
+    run_engram_json(&host2_home, &host2_code, &host2_global, &["init"]);
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "enable",
+            "--user-instruction",
+            "Enable task sync on upgraded host 2",
+            "--json",
+        ],
+    );
+    let host2_folder = host2_data.join(".engram");
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "import",
+            host2_folder.to_str().unwrap(),
+            "--empty-basis",
+            "--include-memories",
+            "--json",
+        ],
+    );
+
+    // If a CRLF file also has a local edit, data-init installs the LF policy
+    // and refuses without modifying any `.engram/` file, preserving the edit.
+    let edited_crlf = [original_crlf.as_slice(), b"// local edit\r\n"].concat();
+    fs::write(&head_path, &edited_crlf).unwrap();
+    let edited_out = run_engram_raw(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert!(!edited_out.status.success());
+    let edited_err = String::from_utf8_lossy(&edited_out.stderr);
+    assert!(
+        edited_err.contains("locally modified, mode-changed, or staged CRLF files"),
+        "{edited_err}"
+    );
+    assert_eq!(fs::read(&head_path).unwrap(), edited_crlf);
+
+    // A staged filemode change on an otherwise unmodified CRLF file is also
+    // classified as modified/mode-changed/staged rather than safe to remove.
+    fs::write(&head_path, &original_crlf).unwrap();
+    git(
+        &host2_data,
+        &[
+            "update-index",
+            "--chmod=+x",
+            "--",
+            ".engram/memories/rule/head.json",
+        ],
+    );
+    let chmod_out = run_engram_raw(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert!(!chmod_out.status.success());
+    let chmod_err = String::from_utf8_lossy(&chmod_out.stderr);
+    assert!(
+        chmod_err.contains("locally modified, mode-changed, or staged CRLF files"),
+        "{chmod_err}"
+    );
+    git(
+        &host2_data,
+        &[
+            "update-index",
+            "--chmod=-x",
+            "--",
+            ".engram/memories/rule/head.json",
+        ],
+    );
+
+    // Multi-file (>5) CRLF tree with mixed local work: an assume-unchanged LF
+    // tracked edit, a CRLF-HEAD file with a staged LF edit, and an untracked
+    // local note coexist alongside >5 unmodified CRLF files. data-init must
+    // write ONLY the exact verified unmodified CRLF paths to
+    // `<data_admin>/engram-crlf-restore-paths.nul` and recover them in 1 pass
+    // without touching any other working-tree file or staged index entry.
+    assert_mixed_multipath_surgical_crlf_restore(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &host2_data,
+        &host2_folder,
+        &head_path,
+        &original_crlf,
+    );
+
+    // After cleaning up the test-only assume-unchanged and CRLF-HEAD state,
+    // verify the clean checkout has all LF files, empty git status, empty
+    // cached diff, and repeat data-init succeeds with no restore list left.
+    assert_all_lf_files(&host2_folder);
+    let status = git(&host2_data, &["status", "--porcelain=v1"]);
+    assert!(
+        status.is_empty(),
+        "restored LF checkout should remain clean in git status, got:\n{}",
+        String::from_utf8_lossy(&status)
+    );
+    let cached_diff = git(&host2_data, &["diff", "--cached", "--name-only"]);
+    assert!(
+        cached_diff.is_empty(),
+        "restored LF checkout should stage zero changes, got:\n{}",
+        String::from_utf8_lossy(&cached_diff)
+    );
+    let rerun = run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert_eq!(rerun["created"], false);
+
+    // A valid >1 MiB LF evidence pack in an existing data checkout must not
+    // fail repeat data-init against the 1 MiB task-file cap.
+    let evidence_rel = ".engram/evidence/00000000000000000000000000000001/00/00000000000000000000000000000001.json";
+    let evidence_path = host2_data.join(evidence_rel);
+    fs::create_dir_all(evidence_path.parent().unwrap()).unwrap();
+    let big_lf_pack = vec![b'a'; 1_200_000];
+    fs::write(&evidence_path, &big_lf_pack).unwrap();
+    git(&host2_data, &["add", "--", evidence_rel]);
+    git(
+        &host2_data,
+        &["commit", "-m", "Add >1 MiB LF evidence pack"],
+    );
+    let rerun_with_pack = run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert_eq!(rerun_with_pack["created"], false);
+    git(&host2_data, &["reset", "--hard", "HEAD~1"]);
+
+    // Host 1 now publishes a task-only commit (memory blob unchanged); Host 2
+    // fast-forwards, imports, edits a task, and exports --include-memories cleanly.
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &["work", "add", "Task-only update from host 1", "--json"],
+    );
+    run_engram_json(
+        &host1_home,
+        &host1_code,
+        &global_config,
+        &[
+            "task-sync",
+            "export",
+            host1_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    git(&host1_data, &["add", "-A", "--", ".engram"]);
+    git(&host1_data, &["commit", "-m", "Task-only remote update"]);
+    git(&host1_data, &["push", "origin", "engram-data"]);
+
+    git(&host2_data, &["fetch", "origin", "engram-data"]);
+    git(&host2_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    assert_all_lf_files(&host2_folder);
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "import",
+            host2_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &["work", "add", "Task from upgraded host 2", "--json"],
+    );
+    let receipt = run_engram_json(
+        &host2_home,
+        &host2_code,
+        &host2_global,
+        &[
+            "task-sync",
+            "export",
+            host2_folder.to_str().unwrap(),
+            "--include-memories",
+            "--json",
+        ],
+    );
+    assert_eq!(receipt["route"], "incremental", "{receipt}");
+    assert_all_lf_files(&host2_folder);
+}
+
+fn assert_mixed_multipath_surgical_crlf_restore(
+    host2_home: &Path,
+    host2_code: &Path,
+    host2_global: &Path,
+    host2_data: &Path,
+    host2_folder: &Path,
+    head_path: &Path,
+    original_crlf: &[u8],
+) {
+    // Seed four kinds of unrelated local work alongside >5 unmodified CRLF
+    // files (including a glob-metacharacter filename `.engram/[a].json`):
+    // 1. An untracked file inside `.engram/`.
+    // 2. An LF-only tracked edit marked `--assume-unchanged` (invisible to
+    //    `git status --porcelain`).
+    // 3. A tracked file whose HEAD blob holds CRLF and whose index holds a
+    //    staged LF edit (which `ls-files --eol` would report as `i/lf w/crlf`).
+    // 4. A tracked `.engram/a.json` with BOTH staged and unstaged LF edits
+    //    alongside an unmodified CRLF `.engram/[a].json`, proving literal
+    //    pathspec restore cannot glob-match `.engram/a.json`.
+    let crlf_head_rel = ".engram/legacy-crlf-head.json";
+    let crlf_head_path = host2_data.join(crlf_head_rel);
+    let legacy_crlf_bytes = b"{\"legacy\":true}\r\n";
+    let staged_lf_bytes = b"{\"legacy\":true,\"staged\":1}\n";
+    fs::write(&crlf_head_path, legacy_crlf_bytes).unwrap();
+    git(
+        host2_data,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.attributesFile=",
+            "add",
+            "--",
+            crlf_head_rel,
+        ],
+    );
+    let glob_crlf_rel = ".engram/[a].json";
+    let glob_crlf_path = host2_data.join(glob_crlf_rel);
+    let glob_lf_bytes = b"{\"bracket\":true}\n";
+    let glob_crlf_bytes = b"{\"bracket\":true}\r\n";
+    let target_a_rel = ".engram/a.json";
+    let target_a_path = host2_data.join(target_a_rel);
+    let target_a_head = b"{\"a\":0}\n";
+    let target_a_staged = b"{\"a\":1}\n";
+    let target_a_unstaged = b"{\"a\":2}\n";
+    fs::write(&glob_crlf_path, glob_lf_bytes).unwrap();
+    fs::write(&target_a_path, target_a_head).unwrap();
+    git(
+        host2_data,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            glob_crlf_rel,
+            target_a_rel,
+        ],
+    );
+    git(
+        host2_data,
+        &[
+            "commit",
+            "-m",
+            "Add legacy CRLF HEAD and bracketed fixtures",
+        ],
+    );
+    assert_eq!(
+        git(host2_data, &["show", &format!("HEAD:{crlf_head_rel}")]),
+        legacy_crlf_bytes,
+        "HEAD fixture must retain literal CRLF bytes without using git hash-object"
+    );
+    // Re-write `.engram/[a].json` as unmodified CRLF on disk, and give
+    // `.engram/a.json` distinct staged and unstaged LF edits.
+    fs::write(&glob_crlf_path, glob_crlf_bytes).unwrap();
+    fs::write(&target_a_path, target_a_staged).unwrap();
+    git(host2_data, &["add", "--", target_a_rel]);
+    fs::write(&target_a_path, target_a_unstaged).unwrap();
+    // Stage an LF edit for `legacy-crlf-head.json`, then put CRLF bytes back on
+    // disk so the index holds LF while HEAD and working tree hold CRLF.
+    fs::write(&crlf_head_path, staged_lf_bytes).unwrap();
+    git(host2_data, &["add", "--", crlf_head_rel]);
+    fs::write(&crlf_head_path, legacy_crlf_bytes).unwrap();
+
+    let untracked_note = host2_folder.join("local-scratch.txt");
+    fs::write(&untracked_note, b"keep my local note\n").unwrap();
+    let project_path = host2_folder.join("project.json");
+    let original_project = fs::read(&project_path).unwrap();
+    let edited_project_lf: Vec<u8> = original_project
+        .iter()
+        .copied()
+        .filter(|byte| *byte != b'\r')
+        .chain(b"\n".iter().copied())
+        .collect();
+    fs::write(&project_path, &edited_project_lf).unwrap();
+    git(
+        host2_data,
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "--",
+            ".engram/project.json",
+        ],
+    );
+
+    let mixed_out = run_engram_raw(
+        host2_home,
+        host2_code,
+        host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert!(!mixed_out.status.success());
+    let mixed_err = String::from_utf8_lossy(&mixed_out.stderr);
+    assert!(
+        mixed_err.contains("engram-crlf-restore-paths.nul")
+            && mixed_err.contains("git --literal-pathspecs -C")
+            && mixed_err.contains("--pathspec-from-file=")
+            && mixed_err.contains("--pathspec-file-nul"),
+        "{mixed_err}"
+    );
+    assert!(
+        !mixed_err.contains("remove the unmodified .engram directory")
+            && !mixed_err.contains("ls-files --eol"),
+        "{mixed_err}"
+    );
+    assert_eq!(
+        fs::read(head_path).unwrap(),
+        original_crlf,
+        "data-init must not mutate working-tree CRLF files on refusal"
+    );
+
+    // Read the exact verified path list written inside `<data_admin>` and
+    // verify it contains ONLY the >5 unmodified CRLF files (never the
+    // assume-unchanged LF edit, never the CRLF-HEAD + staged-LF file, and never
+    // the untracked note).
+    let selected = engram::task_sync::data_worktree::DataWorktree::observe(
+        host2_code,
+        host2_data,
+        "engram-data",
+    )
+    .unwrap();
+    let list_path = selected.git_directory.join("engram-crlf-restore-paths.nul");
+    let list_bytes = fs::read(&list_path).unwrap();
+    let verified_paths: Vec<String> = list_bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| std::str::from_utf8(entry).unwrap().to_owned())
+        .collect();
+    assert!(
+        verified_paths.len() > 5,
+        "expected >5 verified unmodified CRLF files, got {verified_paths:?}"
+    );
+    assert!(
+        verified_paths
+            .iter()
+            .any(|path| path == ".engram/memories/rule/head.json"),
+        "{verified_paths:?}"
+    );
+    assert!(
+        verified_paths.iter().any(|path| path == glob_crlf_rel),
+        "verified restore list must include bracketed unmodified CRLF file: {verified_paths:?}"
+    );
+    assert!(
+        !verified_paths.iter().any(|path| {
+            path == ".engram/project.json"
+                || path == crlf_head_rel
+                || path == target_a_rel
+                || path == ".engram/local-scratch.txt"
+        }),
+        "verified restore list must exclude non-unmodified paths: {verified_paths:?}"
+    );
+
+    // Remove ONLY the verified paths and restore them in one pass via the
+    // isolated `git` helper using `--literal-pathspecs` + `--pathspec-from-file`
+    // + `--pathspec-file-nul`.
+    for rel in &verified_paths {
+        fs::remove_file(host2_data.join(rel)).unwrap();
+    }
+    let list_arg = format!(
+        "--pathspec-from-file={}",
+        engram::task_sync::git::plain_path(&list_path)
+            .unwrap()
+            .display()
+    );
+    git(
+        host2_data,
+        &[
+            "--literal-pathspecs",
+            "checkout",
+            "HEAD",
+            &list_arg,
+            "--pathspec-file-nul",
+        ],
+    );
+    assert_eq!(fs::read(&glob_crlf_path).unwrap(), glob_lf_bytes);
+    assert_eq!(
+        fs::read(&target_a_path).unwrap(),
+        target_a_unstaged,
+        "literal pathspec restore for `.engram/[a].json` must not overwrite `.engram/a.json` worktree edit"
+    );
+    assert_eq!(
+        git(host2_data, &["show", &format!(":{target_a_rel}")]),
+        target_a_staged,
+        "literal pathspec restore for `.engram/[a].json` must not overwrite `.engram/a.json` index edit"
+    );
+    assert_eq!(fs::read(&untracked_note).unwrap(), b"keep my local note\n");
+    assert_eq!(fs::read(&project_path).unwrap(), edited_project_lf);
+    assert_eq!(fs::read(&crlf_head_path).unwrap(), legacy_crlf_bytes);
+    assert_eq!(
+        git(host2_data, &["show", &format!(":{crlf_head_rel}")]),
+        staged_lf_bytes,
+        "staged LF edit on CRLF-HEAD file must remain intact in the index"
+    );
+    let rerun_surgical = run_engram_json(
+        host2_home,
+        host2_code,
+        host2_global,
+        &["task-sync", "data-init", "--branch", "engram-data"],
+    );
+    assert_eq!(rerun_surgical["created"], false);
+    assert!(
+        !list_path.exists(),
+        "successful repeat data-init must clean up engram-crlf-restore-paths.nul"
+    );
+
+    // Restore clean HEAD state before continuing the fixture.
+    git(
+        host2_data,
+        &[
+            "update-index",
+            "--no-assume-unchanged",
+            "--",
+            ".engram/project.json",
+        ],
+    );
+    fs::remove_file(&untracked_note).unwrap();
+    git(host2_data, &["reset", "--hard", "HEAD~1"]);
+}
+
+#[test]
+fn data_init_then_setup_prepare_and_setup_materialize_succeed_on_same_worktree() {
+    use engram::{
+        ProjectId, WorkId, WorkItemKind, WorkLifecycle, project_database_path,
+        task_sync::{
+            self, ProjectDocument, TaskDocument, TaskTree,
+            notes::NoteOmissions,
+            progress::{ExportCapture, ExportCut, ExportProfile},
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let fixture = Fixture::new(false);
+    git(
+        &fixture.code,
+        &["worktree", "remove", fixture.root.to_str().unwrap()],
+    );
+    git(&fixture.code, &["branch", "-D", "ordinary"]);
+    fs::write(
+        fixture.code.join(".gitattributes"),
+        b"*.md text eol=lf\n.engram/config.json text eol=crlf\n",
+    )
+    .unwrap();
+    let code_attrs_before = git(
+        &fixture.code,
+        &[
+            "check-attr",
+            "-z",
+            "text",
+            "eol",
+            "--",
+            ".engram/config.json",
+        ],
+    );
+
+    // 1. Run `task-sync data-init` on the code checkout.
+    let init_out = run_engram_json(
+        &fixture.home,
+        &fixture.code,
+        &fixture.global_config,
+        &["task-sync", "data-init", "--branch", "ordinary"],
+    );
+    assert_eq!(init_out["created"], true);
+    git(
+        &fixture.root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Start metadata history",
+        ],
+    );
+
+    // 2. Run `task-sync setup-prepare` on the initialized data worktree.
+    let prepared_setup = fixture.prepare();
+    assert!(
+        prepared_setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared_setup.stderr)
+    );
+    let setup_json: Value = serde_json::from_slice(&prepared_setup.stdout).unwrap();
+    let setup_operation = setup_json["operation"].as_str().unwrap().to_owned();
+
+    // 3. Prepare a valid task-sync candidate and run `task-sync setup-materialize`
+    //    on the same `data-init`-initialized data worktree.
+    let project = ProjectId("fixture-project".into());
+    let store = project_database_path(&fixture.home, &project);
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::write(&store, b"source must not be opened as SQLite").unwrap();
+    let progress = fixture.owned.path().join("progress");
+    let candidate = fixture.owned.path().join("candidate");
+    let tree = TaskTree {
+        project: ProjectDocument {
+            format: task_sync::FORMAT.into(),
+            project_id: project.clone(),
+            notes_included: false,
+        },
+        tasks: vec![TaskDocument {
+            id: WorkId::new(),
+            external_ref: None,
+            title: "Shared task".into(),
+            outcome: "Deliver it".into(),
+            acceptance: vec!["Implemented".into()],
+            acceptance_bindings: Vec::new(),
+            evaluation_mode: None,
+            kind: WorkItemKind::Task,
+            priority: 2,
+            labels: Vec::new(),
+            assigned_to: None,
+            deferred_until: None,
+            lifecycle: WorkLifecycle::Open,
+            parent_id: None,
+            child_requirement: engram::ChildRequirement::Required,
+            prerequisites: Vec::new(),
+            blockers: Vec::new(),
+            superseded_by: None,
+            disposal_reason: None,
+            completion: None,
+            notes: Vec::new(),
+            activity: BTreeMap::new(),
+        }],
+    };
+    let prepared_op = task_sync::progress::prepare(
+        &candidate,
+        &progress,
+        &store,
+        &project,
+        &ExportProfile {
+            include_notes: false,
+            origin_machine: None,
+        },
+        false,
+        |_| {
+            Ok(ExportCapture {
+                tree,
+                omissions: NoteOmissions::default(),
+                activity_omissions: NoteOmissions::default(),
+                cut: ExportCut {
+                    position: 0,
+                    anchor: None,
+                },
+                full_reason: None,
+            })
+        },
+    )
+    .unwrap()
+    .operation
+    .to_string();
+
+    let mut materialize = Command::new(env!("CARGO_BIN_EXE_engram"));
+    isolate_git(&mut materialize, &fixture.global_config);
+    let materialize_out = materialize
+        .env("TOKIO_WORKER_THREADS", "1")
+        .current_dir(&fixture.root)
+        .arg("--home")
+        .arg(&fixture.home)
+        .arg("--project-file")
+        .arg(fixture.code.join(".engram-project"))
+        .args([
+            "task-sync",
+            "--actor-id",
+            "fixture-operator",
+            "--session-id",
+            "fixture-cli",
+            "setup-materialize",
+        ])
+        .arg(&fixture.root)
+        .args(["--setup-operation", &setup_operation])
+        .args(["--prepared-operation", &prepared_op])
+        .args(["--progress-directory", progress.to_str().unwrap()])
+        .args(["--candidate-directory", candidate.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        materialize_out.status.success(),
+        "setup-materialize failed on data-init worktree:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&materialize_out.stdout),
+        String::from_utf8_lossy(&materialize_out.stderr)
+    );
+    assert!(fixture.root.join(".engram/project.json").is_file());
+    assert!(fixture.root.join(".engram/.gitattributes").is_file());
+    assert_eq!(
+        git(
+            &fixture.code,
+            &[
+                "check-attr",
+                "-z",
+                "text",
+                "eol",
+                "--",
+                ".engram/config.json"
+            ],
+        ),
+        code_attrs_before
+    );
+}
+
+#[test]
+fn data_init_refuses_conflicting_worktree_config_and_common_info_attributes() {
+    // 1. Common-config core.worktree must be refused before changing config or
+    //    creating the data worktree.
+    let worktree_cfg = Fixture::new(false);
+    git(
+        &worktree_cfg.code,
+        &["worktree", "remove", worktree_cfg.root.to_str().unwrap()],
+    );
+    git(
+        &worktree_cfg.code,
+        &["config", "--local", "core.worktree", ".."],
+    );
+    let config_before = fs::read(worktree_cfg.common.join("config")).unwrap();
+    let out = run_engram_raw(
+        &worktree_cfg.home,
+        &worktree_cfg.code,
+        &worktree_cfg.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("core.worktree"), "{err}");
+    assert_eq!(
+        fs::read(worktree_cfg.common.join("config")).unwrap(),
+        config_before
+    );
+    assert!(!worktree_cfg.root.exists());
+
+    // 2. Unknown extensions.* under format version 0 must be refused before
+    //    upgrading core.repositoryformatversion to 1.
+    let unknown_ext = Fixture::new(false);
+    git(
+        &unknown_ext.code,
+        &["worktree", "remove", unknown_ext.root.to_str().unwrap()],
+    );
+    git(
+        &unknown_ext.code,
+        &["config", "--local", "extensions.customFlag", "true"],
+    );
+    let ext_config_before = fs::read(unknown_ext.common.join("config")).unwrap();
+    let out = run_engram_raw(
+        &unknown_ext.home,
+        &unknown_ext.code,
+        &unknown_ext.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("extensions.customflag"), "{err}");
+    assert_eq!(
+        fs::read(unknown_ext.common.join("config")).unwrap(),
+        ext_config_before
+    );
+    assert!(!unknown_ext.root.exists());
+
+    // 3. Pre-existing inactive `<common>/config.worktree` must be refused before
+    //    enabling `extensions.worktreeConfig`, so enabling the extension cannot
+    //    silently activate dormant code-checkout settings such as attributes.
+    let dormant_wt = Fixture::new(false);
+    git(
+        &dormant_wt.code,
+        &["worktree", "remove", dormant_wt.root.to_str().unwrap()],
+    );
+    let dormant_attrs = dormant_wt.common.join("dormant.gitattributes");
+    fs::write(&dormant_attrs, b"* text eol=crlf\n").unwrap();
+    let dormant_attrs_value = dormant_attrs.to_str().unwrap().replace('\\', "/");
+    fs::write(
+        dormant_wt.common.join("config.worktree"),
+        format!("[core]\n\tattributesFile = {dormant_attrs_value}\n"),
+    )
+    .unwrap();
+    let dormant_config_before = fs::read(dormant_wt.common.join("config")).unwrap();
+    let dormant_code_attr_before = git(
+        &dormant_wt.code,
+        &["check-attr", "-z", "text", "eol", "--", "README.md"],
+    );
+    let out = run_engram_raw(
+        &dormant_wt.home,
+        &dormant_wt.code,
+        &dormant_wt.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("inactive worktree config file"), "{err}");
+    assert_eq!(
+        fs::read(dormant_wt.common.join("config")).unwrap(),
+        dormant_config_before
+    );
+    assert!(!dormant_wt.root.exists());
+    assert_eq!(
+        git(
+            &dormant_wt.code,
+            &["check-attr", "-z", "text", "eol", "--", "README.md"],
+        ),
+        dormant_code_attr_before
+    );
+
+    // 4. Higher-priority common info/attributes overriding a specific .engram/
+    //    subtree (including with a leading UTF-8 BOM, even when baseline probes
+    //    pass) must be refused on fresh data-init; disjoint rules outside
+    //    `.engram/` are still allowed.
+    let common_attrs = Fixture::new(false);
+    git(
+        &common_attrs.code,
+        &["worktree", "remove", common_attrs.root.to_str().unwrap()],
+    );
+    fs::create_dir_all(common_attrs.common.join("info")).unwrap();
+    fs::write(
+        common_attrs.common.join("info/attributes"),
+        b"\xef\xbb\xbf.engram/memories/shared/** eol=crlf\n",
+    )
+    .unwrap();
+    let out = run_engram_raw(
+        &common_attrs.home,
+        &common_attrs.code,
+        &common_attrs.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("common Git info/attributes line 1"), "{err}");
+    assert!(!common_attrs.root.exists());
+
+    fs::write(
+        common_attrs.common.join("info/attributes"),
+        b".engram/** text eol=lf\n.engram/memories/shared/** eol=crlf\n",
+    )
+    .unwrap();
+    let out = run_engram_raw(
+        &common_attrs.home,
+        &common_attrs.code,
+        &common_attrs.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("common Git info/attributes line 2"), "{err}");
+    assert!(!common_attrs.root.exists());
+
+    fs::write(
+        common_attrs.common.join("info/attributes"),
+        b"\"\\056engram/**\" filter=lfs\n",
+    )
+    .unwrap();
+    let out = run_engram_raw(
+        &common_attrs.home,
+        &common_attrs.code,
+        &common_attrs.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("common Git info/attributes line 1"), "{err}");
+    assert!(!common_attrs.root.exists());
+
+    fs::write(
+        common_attrs.common.join("info/attributes"),
+        b"src/** eol=crlf\n*.png binary\n\"test data/**\" filter=lfs\n",
+    )
+    .unwrap();
+    let ok = run_engram_json(
+        &common_attrs.home,
+        &common_attrs.code,
+        &common_attrs.global_config,
+        &["task-sync", "data-init", "--branch", "fresh-data"],
+    );
+    assert_eq!(ok["created"], true);
 }
 
 #[cfg(windows)]

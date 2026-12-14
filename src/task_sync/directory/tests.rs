@@ -357,3 +357,51 @@ fn memories_beside_a_folder_count_the_envelope_that_will_advertise_them() {
     );
     admit_memories_beside(&path, limit - stored - 256, 0).unwrap();
 }
+
+#[test]
+fn admit_written_refusals_name_deciding_limit_and_remedy() {
+    let empty = BTreeMap::new();
+    let over_tasks = LIMITS.tasks as u64 + 1;
+    let task_err = admit_written(&empty, over_tasks, 0, 0).unwrap_err();
+    assert_eq!(refusal_code(&task_err), "task_sync_destination_task_limit");
+    let task_msg = format!("{task_err:#}");
+    assert!(
+        task_msg.contains(&over_tasks.to_string())
+            && task_msg.contains(&LIMITS.tasks.to_string())
+            && task_msg.contains("nothing was written")
+            && task_msg.contains("export again"),
+        "{task_msg}"
+    );
+
+    let mut oversized = BTreeMap::new();
+    let over_file = MAX_FILE_BYTES + 1;
+    oversized.insert(
+        "tasks/00000000-0000-7000-8000-000000000001.json".into(),
+        Some("a".repeat(usize::try_from(over_file).unwrap())),
+    );
+    let file_err = admit_written(&oversized, 1, over_file, 0).unwrap_err();
+    assert_eq!(refusal_code(&file_err), "task_sync_destination_file_limit");
+    let file_msg = format!("{file_err:#}");
+    assert!(
+        file_msg.contains("tasks/00000000-0000-7000-8000-000000000001.json")
+            && file_msg.contains(&over_file.to_string())
+            && file_msg.contains(&MAX_FILE_BYTES.to_string())
+            && file_msg.contains("nothing was written")
+            && file_msg.contains("Shorten or split"),
+        "{file_msg}"
+    );
+
+    let tree_limit = u64::try_from(LIMITS.tree_bytes).unwrap();
+    let over_tree = tree_limit + 1;
+    let tree_err = admit_written(&empty, 1, tree_limit - 10, 11).unwrap_err();
+    assert_eq!(refusal_code(&tree_err), "task_sync_destination_tree_limit");
+    let tree_msg = format!("{tree_err:#}");
+    assert!(
+        tree_msg.contains(&over_tree.to_string())
+            && tree_msg.contains(&tree_limit.to_string())
+            && tree_msg.contains("selected memory component")
+            && tree_msg.contains("nothing was written")
+            && tree_msg.contains("Select fewer memories"),
+        "{tree_msg}"
+    );
+}

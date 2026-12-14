@@ -330,7 +330,7 @@ impl LocalWorkService {
         if !rebuild {
             FolderWrite::require_no_unowned_journal(data)?;
         }
-        let dirty = data.folder_changes_admitted(true)?;
+        let dirty = data.folder_export_changes_admitted(true)?;
         let envelope = data.checkout.join(".engram").join("project.json");
         let recovery_basis_matches = memories
             .as_ref()
@@ -419,6 +419,18 @@ impl LocalWorkService {
                     memories.selected,
                     &mut captured,
                 )?;
+                if !plan.complete
+                    && !plan
+                        .head
+                        .as_ref()
+                        .is_some_and(|(_, head)| head.rebuild_needs_complete_import())
+                    && let Some(write) = pending.as_ref()
+                    && !same_parent(data, write)
+                    && !recovering
+                    && let Some(first_dirty) = dirty.iter().next()
+                {
+                    return Err(dirty_pending_confirmation_refusal(first_dirty));
+                }
                 let admitted = (memories.admit)(captured)?;
                 (
                     plan,
@@ -2125,6 +2137,12 @@ fn require_unoccupied(data: &DataWorktree, tree: &TaskTree, memories: bool) -> R
 
 /// Check the recorded parent and the scoped status without opening Git task
 /// bodies. A retained write at its parent may still be awaiting commit.
+fn dirty_pending_confirmation_refusal(first_dirty: &str) -> anyhow::Error {
+    changed_folder(&format!(
+        "the data folder has uncommitted changes (including {first_dirty}) while an exported commit awaits confirmation: set aside or restore those changes without creating another commit, then retry export to confirm the existing export commit"
+    ))
+}
+
 fn export_base(
     head: &FolderHead,
     data: &DataWorktree,
@@ -2157,10 +2175,10 @@ fn export_base(
     let folder = data.checkout.join(".engram");
     if let Some(write) = pending {
         if !same_parent(data, write) {
-            if !dirty.is_empty() && !recovering {
-                return Err(changed_folder(
-                    "the data folder has uncommitted changes: commit or restore them before confirming the exported commit or exporting again",
-                ));
+            if let Some(first_dirty) = dirty.iter().next()
+                && !recovering
+            {
+                return Err(dirty_pending_confirmation_refusal(first_dirty));
             }
             return Err(moved());
         }
@@ -2175,14 +2193,14 @@ fn export_base(
                 )));
             }
         }
-        if dirty.iter().any(|changed| {
+        if let Some(first_extra) = dirty.iter().find(|changed| {
             changed.strip_prefix(".engram/").is_none_or(|relative| {
                 !write.files.contains_key(relative) && !write.memory_files.contains_key(relative)
             })
         }) {
-            return Err(changed_folder(
-                "the data folder changed beyond the last export's own files: commit what it wrote first, then import any other host's changes before exporting",
-            ));
+            return Err(changed_folder(&format!(
+                "the data folder changed beyond the last export's own files (including {first_extra}): commit what it wrote first, then import any other host's changes before exporting"
+            )));
         }
         return Ok(match &head.disk {
             FolderDisk::Written { from, .. } => Some(from.clone()),
@@ -2191,16 +2209,16 @@ fn export_base(
     }
     match &head.disk {
         FolderDisk::Committed { commit } if data.head_commit() == Some(commit.as_str()) => {
-            if dirty.iter().any(|path| {
+            if let Some(first_dirty) = dirty.iter().find(|path| {
                 path.strip_prefix(".engram/")
                     .is_none_or(|relative| !recovering || !memory_files.contains_key(relative))
             }) {
                 if recovering {
                     return Err(rebuild_combined_export());
                 }
-                return Err(changed_folder(
-                    "the data folder has uncommitted changes: commit or restore them, then import any new changes before exporting",
-                ));
+                return Err(changed_folder(&format!(
+                    "the data folder has uncommitted changes (including {first_dirty}): commit or restore them (or remove an untracked file), then import any new changes before exporting"
+                )));
             }
             Ok(head.import_basis())
         }

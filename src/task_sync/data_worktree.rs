@@ -221,7 +221,8 @@ impl DataWorktree {
         if self.head.is_none() && !include_memories {
             return Ok((None, false));
         }
-        let (paths, ignored_memories) = self.folder_status(include_memories, include_memories)?;
+        let (paths, ignored_memories) =
+            self.folder_status(include_memories, include_memories, false)?;
         self.revalidate()?;
         let commit = if paths.is_empty() && !ignored_memories {
             self.head.clone()
@@ -258,13 +259,25 @@ impl DataWorktree {
         Ok(paths)
     }
 
-    /// Observe status under an existing admission. Combined exports include
-    /// memories alongside the task files and envelope.
+    /// Observe status under an existing admission for task/envelope (and
+    /// optionally memory) paths without folder policy files.
     pub(crate) fn folder_changes_admitted(
         &self,
         include_memories: bool,
     ) -> Result<std::collections::BTreeSet<String>> {
-        let (paths, _) = self.folder_status(include_memories, false)?;
+        let (paths, _) = self.folder_status(include_memories, false, false)?;
+        Ok(paths)
+    }
+
+    /// Observe status under an existing admission for export gating, including
+    /// tracked, modified, untracked, or ignored `.engram/.gitignore` and
+    /// `.engram/.gitattributes` policy files alongside task, envelope, and
+    /// optionally memory paths.
+    pub(crate) fn folder_export_changes_admitted(
+        &self,
+        include_memories: bool,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let (paths, _) = self.folder_status(include_memories, false, true)?;
         Ok(paths)
     }
 
@@ -272,6 +285,7 @@ impl DataWorktree {
         &self,
         include_memories: bool,
         include_ignored_memories: bool,
+        include_policy: bool,
     ) -> Result<(std::collections::BTreeSet<String>, bool)> {
         // The same bound as every other folder listing: a status over a folder
         // at its task limit on a slow disk must finish, not time out.
@@ -289,11 +303,13 @@ impl DataWorktree {
         };
         // Only Git's own change report is read: an index entry an operator
         // marked assume-unchanged or skip-worktree is trusted as marked.
-        let paths: &[&str] = if include_memories {
-            &[".engram/tasks", ".engram/project.json", ".engram/memories"]
-        } else {
-            &[".engram/tasks", ".engram/project.json"]
-        };
+        let mut selected = vec![".engram/tasks", ".engram/project.json"];
+        if include_policy {
+            selected.extend([".engram/.gitignore", ".engram/.gitattributes"]);
+        }
+        if include_memories {
+            selected.push(".engram/memories");
+        }
         let overrides = self.filter_overrides_within(Budget::PerQuery)?;
         let mut args = overrides.iter().map(String::as_str).collect::<Vec<_>>();
         args.extend([
@@ -303,14 +319,15 @@ impl DataWorktree {
             "--untracked-files=all",
             "--no-renames",
         ]);
-        if include_ignored_memories {
+        if include_ignored_memories || include_policy {
             args.push("--ignored=matching");
         }
         args.push("--");
-        args.extend_from_slice(paths);
+        args.extend_from_slice(&selected);
         let status = listing(args.as_slice())?;
         let mut paths = std::collections::BTreeSet::new();
         let mut ignored_memories = false;
+        let mut ignored_engram_root = false;
         for record in status
             .split(|byte| *byte == 0)
             .filter(|record| !record.is_empty())
@@ -321,12 +338,31 @@ impl DataWorktree {
             if record.starts_with(b"!! ") {
                 // Git can report an ignored ancestor of a selected pathspec.
                 let path = path.strip_suffix(b"/").unwrap_or(path);
-                ignored_memories |= path == b".engram"
-                    || path == b".engram/memories"
-                    || path.starts_with(b".engram/memories/");
+                if include_ignored_memories {
+                    ignored_memories |= path == b".engram"
+                        || path == b".engram/memories"
+                        || path.starts_with(b".engram/memories/");
+                }
+                if include_policy {
+                    if path == b".engram/.gitattributes" || path == b".engram/.gitignore" {
+                        paths.insert(String::from_utf8(path.to_vec())?);
+                    } else if path == b".engram" {
+                        ignored_engram_root = true;
+                    }
+                }
                 continue;
             }
             paths.insert(String::from_utf8(path.to_vec())?);
+        }
+        if include_policy && ignored_engram_root {
+            let root = PrivateDirectory::open(&self.checkout)?;
+            if let Ok(engram_dir) = root.child(Path::new(".engram")) {
+                for name in [".gitignore", ".gitattributes"] {
+                    if engram_dir.dir().symlink_metadata(Path::new(name)).is_ok() {
+                        paths.insert(format!(".engram/{name}"));
+                    }
+                }
+            }
         }
         Ok((paths, ignored_memories))
     }

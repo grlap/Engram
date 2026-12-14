@@ -1470,6 +1470,9 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
     }
     let saved_basis = owned.path().join("host-a-basis.json");
     fs::copy(folder.join("project.json"), &saved_basis).unwrap();
+    let gitattributes_path = folder.join(".gitattributes");
+    let original_gitattributes = b"# tracked task-sync attributes file\n".to_vec();
+    fs::write(&gitattributes_path, &original_gitattributes).unwrap();
     git(data, &["add", "--", ".engram"]);
     git(data, &["commit", "-m", "Publish initial memories and task"]);
     success(sync_output(
@@ -1577,6 +1580,19 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         "commit or restore",
     );
     fs::write(&project_path, &original_project).unwrap();
+
+    // 3b. Comment-only uncommitted edit to tracked .engram/.gitattributes
+    // refuses with named check and remedy.
+    let mut dirty_gitattributes = original_gitattributes.clone();
+    dirty_gitattributes.extend_from_slice(b"# uncommitted policy comment\n");
+    fs::write(&gitattributes_path, &dirty_gitattributes).unwrap();
+    assert_refusal(
+        &export_args,
+        "task_sync_incremental_basis_unavailable",
+        ".engram/.gitattributes",
+        "commit or restore",
+    );
+    fs::write(&gitattributes_path, &original_gitattributes).unwrap();
 
     // 4. Uncommitted formatting-only edit and Git-normalized CRLF edit to
     // memory head.json refuse on both ordinary refresh and --rebuild instead
@@ -1750,6 +1766,50 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         &["commit", "-m", "Refresh changed tasks and memories"],
     );
 
+    // Policy-only edits (both `.engram/.gitattributes` and `.engram/.gitignore`)
+    // while the committed export awaits confirmation must name the dirty policy
+    // file and advise setting aside or restoring it without creating another
+    // commit (so the existing export commit stays confirmable).
+    let mut pending_dirty_attrs = original_gitattributes.clone();
+    pending_dirty_attrs.extend_from_slice(b"# pending confirmation edit\n");
+    fs::write(&gitattributes_path, &pending_dirty_attrs).unwrap();
+    let pending_refused = sync_output(&host_a, &marker, "export", &folder, &export_args);
+    assert!(!pending_refused.status.success());
+    let pending_error = refusal_json(&pending_refused);
+    assert_eq!(
+        pending_error["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let pending_reason = pending_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pending_reason.contains(".engram/.gitattributes")
+            && pending_reason.contains("without creating another commit")
+            && !pending_reason.contains("commit or restore"),
+        "{pending_reason}"
+    );
+    fs::write(&gitattributes_path, &original_gitattributes).unwrap();
+
+    fs::write(&ignore_path, b"# pending confirmation ignore edit\n").unwrap();
+    let pending_ignore_refused = sync_output(&host_a, &marker, "export", &folder, &export_args);
+    assert!(!pending_ignore_refused.status.success());
+    let pending_ignore_error = refusal_json(&pending_ignore_refused);
+    assert_eq!(
+        pending_ignore_error["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let pending_ignore_reason = pending_ignore_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pending_ignore_reason.contains(".engram/.gitignore")
+            && pending_ignore_reason.contains("without creating another commit")
+            && !pending_ignore_reason.contains("commit or restore"),
+        "{pending_ignore_reason}"
+    );
+    fs::remove_file(&ignore_path).unwrap();
+
     // A second refresh export after a task-only edit (with unchanged memories
     // and without a separate confirmation pass) also succeeds cleanly.
     work(
@@ -1790,7 +1850,13 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         ],
     );
 
-    // Host B imports and receives both the task changes and all memories.
+    // Host B imports and receives both the task changes and all memories, even
+    // while tracked `.engram/.gitattributes` has an uncommitted comment edit
+    // (policy-only edits must not discard the committed import tip or push an
+    // empty store onto enrol-unbound).
+    let mut import_dirty_attrs = original_gitattributes.clone();
+    import_dirty_attrs.extend_from_slice(b"# policy-only comment during import\n");
+    fs::write(&gitattributes_path, &import_dirty_attrs).unwrap();
     let imported = success(sync_output(
         &host_b,
         &marker,
@@ -1800,6 +1866,20 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
     ));
     let import_receipt: Value = serde_json::from_slice(&imported.stdout).unwrap();
     assert_eq!(import_receipt["route"], "enrol", "{import_receipt}");
+    let reimport = success(sync_output(
+        &host_b,
+        &marker,
+        "import",
+        &folder,
+        &["--include-memories", "--json"],
+    ));
+    let reimport_receipt: Value = serde_json::from_slice(&reimport.stdout).unwrap();
+    assert_eq!(
+        reimport_receipt["route"], "incremental",
+        "{reimport_receipt}"
+    );
+    assert_eq!(reimport_receipt["changed"], false, "{reimport_receipt}");
+    fs::write(&gitattributes_path, &original_gitattributes).unwrap();
     assert_eq!(
         fs::read(&guide_rev_path).unwrap(),
         guide_rev_committed,
@@ -1839,6 +1919,97 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         store_b.project_memory_full(&project, &session, &actor, "retire-me", None),
         Err(engram::storage::StoreError::ProjectMemoryRetired(ref key)) if key == "retire-me"
     ));
+}
+
+#[test]
+fn memory_sync_cli_refresh_refuses_ignored_untracked_gitattributes() {
+    let (_owned, marker, home) = setup();
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+
+    work(&home, &marker, &["add", "Initial task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "Shared rule", "--key", "rule"],
+    );
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Initial export without gitattributes"],
+    );
+    let confirmed = success(sync_output(&home, &marker, "export", &folder, &export_args));
+    let confirmed_receipt: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(
+        confirmed_receipt["route"], "unchanged",
+        "{confirmed_receipt}"
+    );
+    // Commit a `.engram/.gitignore` allowlist that intentionally omits
+    // `!/.gitattributes`, keeping `.engram/.gitattributes` untracked, then
+    // advance the store's committed basis via ordinary import.
+    fs::write(
+        folder.join(".gitignore"),
+        "/*\n!/.gitignore\n!/project.json\n!/tasks/\n/tasks/*\n!/tasks/*.json\n!/memories/\n/memories/*\n!/memories/*/\n!/memories/*/*.json\n",
+    )
+    .unwrap();
+    git(data, &["add", "--", ".engram/.gitignore"]);
+    git(
+        data,
+        &["commit", "-m", "Add allowlist without gitattributes"],
+    );
+    success(sync_output(&home, &marker, "import", &folder, &export_args));
+
+    // Modify a task and place an ignored, untracked `.engram/.gitattributes`.
+    work(&home, &marker, &["add", "Second task"]);
+    let loose_attrs = folder.join(".gitattributes");
+    fs::write(&loose_attrs, b"* text eol=crlf\n").unwrap();
+    let ignored_status = success(
+        Command::new("git")
+            .arg("-C")
+            .arg(data)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+                "--",
+                ".engram/.gitattributes",
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", data.join("absent-config"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ignored_status.stdout).trim(),
+        "!! .engram/.gitattributes"
+    );
+
+    let before_files = files(&folder);
+    let refused = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!refused.status.success());
+    let error = refusal_json(&refused);
+    assert_eq!(
+        error["error"]["code"],
+        "task_sync_incremental_basis_unavailable"
+    );
+    let reason = error["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(".engram/.gitattributes") && reason.contains("commit or restore"),
+        "{reason}"
+    );
+    assert_eq!(files(&folder), before_files);
+
+    // Removing the ignored loose `.engram/.gitattributes` unblocks refresh.
+    fs::remove_file(&loose_attrs).unwrap();
+    let refreshed = success(sync_output(&home, &marker, "export", &folder, &export_args));
+    let receipt: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(receipt["route"], "incremental", "{receipt}");
+    assert_eq!(receipt["written"], 1, "{receipt}");
 }
 
 #[test]

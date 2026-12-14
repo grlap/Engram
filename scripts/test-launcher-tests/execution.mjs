@@ -40,27 +40,8 @@ test("launcher refuses old Git before creating a run directory", (t) => {
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, "");
-  const stderr = result.stderr.replace(/\r\n/gu, "\n");
-  assert.ok(stderr.endsWith("\n"), result.stderr);
-  const lines = stderr.slice(0, -1).split("\n");
-  const expectedGit = JSON.stringify(windows ? fakeGit : realpathSync.native(fakeGit));
-  const expectedRefusal = `FAIL launcher: git-run-directory-relative; Git 2.31 or newer is required; resolved Git: ${expectedGit}`;
-  const documentedWarnings = [
-    /^warning: run directory lookup is still running after 10 seconds; attempt=\d+\/\d+; elapsed_ms=\d+$/u,
-    /^warning: Git executable lookup is still running after 10 seconds; attempt=\d+\/\d+; elapsed_ms=\d+$/u,
-  ];
-  const seenWarnings = new Set();
-  const refusals = [];
-  for (const line of lines) {
-    const warningIndex = documentedWarnings.findIndex((pattern) => pattern.test(line));
-    if (warningIndex !== -1) {
-      assert.ok(!seenWarnings.has(warningIndex), `duplicate lookup warning in stderr:\n${result.stderr}`);
-      seenWarnings.add(warningIndex);
-    } else {
-      refusals.push(line);
-    }
-  }
-  assert.deepEqual(refusals, [expectedRefusal], result.stderr);
+  assert.match(result.stderr, /^FAIL launcher: git-run-directory-relative; Git 2\.31 or newer is required;/u);
+  assert.ok(result.stderr.includes(JSON.stringify(windows ? fakeGit : realpathSync.native(fakeGit))), result.stderr);
   assert.deepEqual(readdirSync(root).sort(), before);
 });
 

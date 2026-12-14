@@ -998,22 +998,37 @@ pub(crate) fn admit_written(
         .and_then(Option::as_ref)
         .map_or(0, String::len) as u64)
         .saturating_add(policy_bytes);
-    let refusal = if tasks > LIMITS.tasks as u64 {
-        TaskSyncRefusal::DestinationTaskLimit
-    } else if files
-        .values()
-        .flatten()
-        .any(|bytes| bytes.len() as u64 > LIMITS.file_bytes)
-    {
-        TaskSyncRefusal::DestinationFileLimit
-    } else if task_bytes.saturating_add(envelope) > LIMITS.tree_bytes as u64 {
-        TaskSyncRefusal::DestinationTreeLimit
-    } else {
-        return Ok(());
-    };
-    Err(refusal
-        .invalid("export exceeds the supported task candidate limits")
-        .into())
+    let total_bytes = task_bytes.saturating_add(envelope);
+    if tasks > LIMITS.tasks as u64 {
+        return Err(TaskSyncRefusal::DestinationTaskLimit
+            .invalid(format!(
+                "export holds {tasks} tasks, more than the {} a folder may hold; nothing was written. Archive, delete, or narrow tasks so the shared folder stays within the limit, then export again",
+                LIMITS.tasks
+            ))
+            .into());
+    }
+    if let Some((path, bytes)) = files.iter().find_map(|(path, bytes)| {
+        bytes
+            .as_ref()
+            .filter(|bytes| bytes.len() as u64 > LIMITS.file_bytes)
+            .map(|bytes| (path, bytes.len()))
+    }) {
+        return Err(TaskSyncRefusal::DestinationFileLimit
+            .invalid(format!(
+                "export file {path} holds {bytes} bytes, more than the {} a shared file may hold; nothing was written. Shorten or split that document to stay within the limit, then export again",
+                LIMITS.file_bytes
+            ))
+            .into());
+    }
+    if total_bytes > LIMITS.tree_bytes as u64 {
+        return Err(TaskSyncRefusal::DestinationTreeLimit
+            .invalid(format!(
+                "export folder files (tasks, envelope, policy, and any selected memory component) together hold {total_bytes} bytes, more than the {} a folder may hold; nothing was written. Select fewer memories, or remove or shorten tasks from the exchange, then export again",
+                LIMITS.tree_bytes
+            ))
+            .into());
+    }
+    Ok(())
 }
 
 /// The limits the complete folder reader enforces, for a folder whose task
