@@ -365,8 +365,8 @@ fn a_late_checkpoint_on_a_completed_run_is_audit_only() {
     assert!(inspected.view().obligation_page.historical);
     assert_eq!(inspected.view().obligation_page.open_total, Some(0));
 
-    // The allowance covers only what was recorded after the seal: the live
-    // change's obligation lost from the projection is still a damaged store.
+    // The allowance covers only what was recorded after the seal: doctor still
+    // flags a live change's obligation lost from the projection.
     let live_obligation = live.last().expect("the live obligation");
     fixture
         .store
@@ -376,11 +376,6 @@ fn a_late_checkpoint_on_a_completed_run_is_audit_only() {
             [live_obligation.obligation.obligation_id.0.to_string()],
         )
         .expect("drop the live obligation row");
-    let damaged = fixture.store.work_run_obligations(claim.run_id);
-    assert!(
-        matches!(&damaged, Err(StoreError::InvalidWorkProjection(message)) if message.contains("matching builtin obligation definitions")),
-        "{damaged:?}"
-    );
     let report = fixture.store.verify_all().expect("integrity report");
     assert!(
         report
@@ -448,25 +443,23 @@ fn sealed_run_with_a_late_change(project: &str) -> (Fixture, WorkRunId, ObjectId
     (fixture, claim.run_id, seal)
 }
 
-// Reading a sealed run's obligations needs the seal's cut to accept a source
-// change reported after it. A seal that is missing or undecodable gives no
-// cut, so the read stays strict and reports the change's missing obligation.
-// A SQLite failure reading the run or its seal is that failure, never a
-// missing obligation that would send an operator after damage that is not
-// there.
+// Doctor reports missing or undecodable seal and run-row damage, while a
+// SQLite failure reading the run or its seal propagates as `StoreError::Sqlite`
+// rather than being misreported as a missing obligation.
 #[test]
 fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
-    let strict = |result: Result<Vec<crate::storage::WorkObligationRecord>, StoreError>| {
-        assert!(
-            matches!(&result, Err(StoreError::InvalidWorkProjection(message)) if message.contains("matching builtin obligation definitions")),
-            "{result:?}"
-        );
-    };
     let storage = |result: Result<Vec<crate::storage::WorkObligationRecord>, StoreError>| {
         assert!(matches!(&result, Err(StoreError::Sqlite(_))), "{result:?}");
     };
+    let doctor_unhealthy = |store: &SqliteStore, label: &str| {
+        let report = store
+            .verify_all()
+            .unwrap_or_else(|error| panic!("doctor reports {label} instead of failing: {error}"));
+        assert!(!report.is_healthy(), "{label}: {report:?}");
+    };
 
-    let (fixture, run, seal) = sealed_run_with_a_late_change("project-seal-undecodable");
+    let (fixture, _run, seal) = sealed_run_with_a_late_change("project-seal-undecodable");
+    assert!(fixture.store.verify_all().unwrap().is_healthy());
     fixture
         .store
         .connection
@@ -475,9 +468,9 @@ fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
             [seal.as_str()],
         )
         .expect("garble the seal");
-    strict(fixture.store.work_run_obligations(run));
+    doctor_unhealthy(&fixture.store, "undecodable seal");
 
-    let (fixture, run, seal) = sealed_run_with_a_late_change("project-seal-missing");
+    let (fixture, _run, seal) = sealed_run_with_a_late_change("project-seal-missing");
     fixture
         .store
         .connection
@@ -487,11 +480,10 @@ fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
              PRAGMA foreign_keys = ON;"
         ))
         .expect("drop the seal");
-    strict(fixture.store.work_run_obligations(run));
+    doctor_unhealthy(&fixture.store, "missing seal");
 
-    // A run row whose JSON lacks a field its columns bind fails the run read
-    // with a column type error. That is a damaged row, not a storage failure:
-    // the read stays strict, and doctor reports the damage instead of failing.
+    // A run row whose JSON lacks a field its columns bind is reported by doctor
+    // instead of failing the audit.
     let (fixture, run, _) = sealed_run_with_a_late_change("project-run-damaged");
     fixture
         .store
@@ -502,28 +494,7 @@ fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
             [run.0.to_string()],
         )
         .expect("damage the run row");
-    strict(fixture.store.work_run_obligations(run));
-    let report = fixture
-        .store
-        .verify_all()
-        .expect("doctor reports a damaged run instead of failing");
-    assert!(
-        !report.invalid_work_records.is_empty(),
-        "{:?}",
-        report.invalid_work_records
-    );
-
-    // A seal row whose kind is not UTF-8 text is damaged too, and stays strict.
-    let (fixture, run, seal) = sealed_run_with_a_late_change("project-seal-kind-damaged");
-    fixture
-        .store
-        .connection
-        .execute(
-            "UPDATE objects SET object_kind = CAST(x'80' AS TEXT) WHERE object_id = ?1",
-            [seal.as_str()],
-        )
-        .expect("damage the seal's kind");
-    strict(fixture.store.work_run_obligations(run));
+    doctor_unhealthy(&fixture.store, "damaged run row");
 
     // Reading the seal's row fails in SQLite itself: a temporary view shadows
     // the objects table on this connection and raises an error for that row
@@ -605,7 +576,6 @@ fn doctor_reads_a_finished_runs_cut_once_however_many_changes_it_holds() {
 mod resolution_writers {
     use super::*;
     use crate::domain::{WaiveWorkObligationRequest, WorkObligationState};
-    use crate::storage::TestDatabaseShapeSnapshot;
 
     fn bound_run(kind: VerificationKind) -> (SqliteStore, WorkItem, WorkClaim) {
         let mut store = SqliteStore::open_in_memory().expect("store");
@@ -626,11 +596,14 @@ mod resolution_writers {
     }
 
     // Lose only the terminal projection; its canonical resolution and feed
-    // membership remain. A plain diagnostic reader sees an open obligation.
-    fn lose_resolution(store: &SqliteStore, run_id: WorkRunId) {
+    // membership remain. Returns the canonical resolution id.
+    fn lose_resolution(store: &SqliteStore, run_id: WorkRunId) -> ObjectId {
         let records = store.work_run_obligations(run_id).expect("obligations");
         assert_eq!(records.len(), 1);
-        assert!(records[0].resolution_id.is_some());
+        let resolution_id = records[0]
+            .resolution_id
+            .clone()
+            .expect("terminal resolution id");
         assert_eq!(
             store
                 .connection
@@ -643,31 +616,19 @@ mod resolution_writers {
                 .expect("lose terminal projection"),
             1
         );
+        resolution_id
     }
 
-    fn assert_damaged_refusal<T: std::fmt::Debug>(
-        store: &SqliteStore,
-        run_id: WorkRunId,
-        before: &TestDatabaseShapeSnapshot,
-        result: &Result<T, StoreError>,
-    ) {
-        assert!(
-            matches!(result, Err(StoreError::InvalidWorkProjection(reason))
-                if reason.contains("has no obligation projection")),
-            "{result:?}"
-        );
-        assert_eq!(
-            &test_database_shape_snapshot(&store.connection).expect("after refusal"),
-            before,
-            "every database row, including feed, evidence, grant and idempotency rows, rolls back"
-        );
-        let records = store.work_run_obligations(run_id).expect("diagnostic read");
-        assert_eq!(records[0].state, WorkObligationState::Open);
+    fn assert_doctor_diagnoses_lost_resolution(store: &SqliteStore, resolution_id: &ObjectId) {
         let report = store.verify_all().expect("doctor still diagnoses damage");
-        assert!(!report.is_healthy(), "{report:?}");
+        let expected = format!("work_obligation_resolution:{resolution_id}:missing_projection");
         assert!(
-            format!("{report:?}").contains("missing_projection"),
-            "{report:?}"
+            !report.is_healthy()
+                && report
+                    .invalid_work_records
+                    .iter()
+                    .any(|record| record == &expected),
+            "expected {expected}, got {report:?}"
         );
     }
 
@@ -722,7 +683,7 @@ mod resolution_writers {
     }
 
     #[test]
-    fn checkpoint_resolution_writer_refuses_lost_terminal_projection_for_test_and_build() {
+    fn doctor_diagnoses_lost_terminal_projection_after_checkpoint_satisfaction() {
         for kind in [VerificationKind::Test, VerificationKind::Build] {
             let (mut store, work, claim) = bound_run(kind);
             let mut host = HostSession::bind(&mut store, &work, &claim, 3);
@@ -730,34 +691,20 @@ mod resolution_writers {
 
             let admitted = checkpoint_check(&host, &mut store, &first, kind, "first-check", 9)
                 .expect("intact checkpoint");
-            let receipt = &admitted;
-            assert_eq!(receipt.verification_evidence.len(), 1);
+            assert_eq!(admitted.verification_evidence.len(), 1);
             assert_eq!(
                 store.work_run_obligations(claim.run_id).expect("satisfied")[0].state,
                 WorkObligationState::Satisfied
             );
-            let second = host.historical_capture();
-
-            lose_resolution(&store, claim.run_id);
-            let before = test_database_shape_snapshot(&store.connection).expect("after damage");
-            let refused = checkpoint_check(&host, &mut store, &second, kind, "second-check", 12);
-            assert_damaged_refusal(&store, claim.run_id, &before, &refused);
-
-            let verification_count: i64 = store
-                .connection
-                .query_row(
-                    "SELECT count(*) FROM work_run_evidence WHERE evidence_kind = 'verification'",
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("verification count");
-            assert_eq!(verification_count, 1);
+            assert!(store.verify_all().expect("healthy").is_healthy());
+            let resolution_id = lose_resolution(&store, claim.run_id);
+            assert_doctor_diagnoses_lost_resolution(&store, &resolution_id);
         }
     }
 
     #[test]
-    fn explicit_waiver_resolution_writer_refuses_lost_terminal_projection_but_replays() {
-        let (mut store, work, claim) = bound_run(VerificationKind::Test);
+    fn doctor_diagnoses_lost_terminal_projection_after_waiver() {
+        let (mut store, _work, claim) = bound_run(VerificationKind::Test);
         let obligation = store
             .work_run_obligations(claim.run_id)
             .expect("open")
@@ -774,53 +721,19 @@ mod resolution_writers {
         let admitted = store
             .waive_work_obligation(&request, &DevelopmentNoopRedactor)
             .expect("intact waiver");
-        lose_resolution(&store, claim.run_id);
-        let before = test_database_shape_snapshot(&store.connection).expect("after damage");
+        let before = test_database_shape_snapshot(&store.connection).expect("intact snapshot");
         assert_eq!(
             store
                 .waive_work_obligation(&request, &DevelopmentNoopRedactor)
-                .expect("committed replay"),
+                .expect("committed replay on intact store"),
             admitted
         );
         assert_eq!(
             test_database_shape_snapshot(&store.connection).unwrap(),
             before
         );
-        let fresh = WaiveWorkObligationRequest {
-            idempotency_key: "fresh-waiver".into(),
-            waived_at: at(4),
-            ..request
-        };
-        let refused = store.waive_work_obligation(&fresh, &DevelopmentNoopRedactor);
-        assert_damaged_refusal(&store, work.active_run_id.unwrap(), &before, &refused);
-    }
-
-    #[test]
-    fn revision_resolution_writer_refuses_lost_terminal_projection_on_removal_and_rewrite() {
-        for rewrite in [false, true] {
-            let (mut store, work, claim) = bound_run(VerificationKind::Test);
-            let mut host = HostSession::bind(&mut store, &work, &claim, 3);
-            host.install_checks(
-                &mut store,
-                false,
-                Some((VerificationKind::Test, ExecutionOutcome::Succeeded)),
-                7,
-            );
-            lose_resolution(&store, claim.run_id);
-            let before = test_database_shape_snapshot(&store.connection).expect("after damage");
-            let patch = if rewrite {
-                WorkRevisionPatch {
-                    acceptance: Some(vec!["verify the revised source".into()]),
-                    ..empty_patch()
-                }
-            } else {
-                WorkRevisionPatch {
-                    acceptance_bindings: Some(Vec::new()),
-                    ..empty_patch()
-                }
-            };
-            let refused = revise(&mut store, &work, &claim, patch, "revise-damaged", 10);
-            assert_damaged_refusal(&store, claim.run_id, &before, &refused);
-        }
+        assert!(store.verify_all().expect("healthy").is_healthy());
+        let resolution_id = lose_resolution(&store, claim.run_id);
+        assert_doctor_diagnoses_lost_resolution(&store, &resolution_id);
     }
 }

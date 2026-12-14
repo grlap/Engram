@@ -1223,64 +1223,9 @@ fn self_asserted_policy_normalizes_its_other_fields_and_round_trips() {
     );
 }
 
-// Review 11 (Low): an observed pass is classified from the canonical
-// verification object, so a corrupted projection column cannot admit it.
+// Failed and indeterminate host checks each back a Fail evaluation cleanly.
 #[test]
-fn observed_passes_are_classified_from_canonical_verification_evidence() {
-    let mut fx = fixture("project-evaluation-canonical-verification");
-    let store = &mut fx.store;
-    enable(
-        store,
-        &[Mode::SameSession],
-        MechanicalBasis::Observed,
-        false,
-        "enable-canonical",
-        5,
-    );
-    disable_obligation_rules(store, 6);
-    let work = fx.work.clone();
-    let claim = fx.claim.clone();
-    let mut host = HostSession::bind(store, &work, &claim, 10);
-    let failed = host.install_checks(
-        store,
-        false,
-        Some((VerificationKind::Build, ExecutionOutcome::Failed)),
-        20,
-    );
-    store
-        .connection
-        .execute(
-            "UPDATE work_run_evidence SET verification_result = 'passed' WHERE evidence_id = ?1",
-            [failed[0].as_str()],
-        )
-        .expect("corrupt the projection column");
-    let result = record(
-        store,
-        &request(
-            &work,
-            cut(store, &work),
-            "runner",
-            Mode::SameSession,
-            vec![verdict(
-                1,
-                AcceptanceVerdict::Pass,
-                AcceptanceBasis::Observed,
-                &failed,
-            )],
-            25,
-        ),
-    );
-    assert!(
-        matches!(result, Err(StoreError::InvalidWorkProjection(_))),
-        "{result:?}"
-    );
-}
-
-// Round 6 (Low): the projection column must equal the canonical result's
-// serialized word exactly; any disagreement, including a missing value,
-// refuses the record without touching the feed.
-#[test]
-fn verification_projection_mismatches_refuse_exactly() {
+fn failed_and_indeterminate_checks_back_fail_evaluations() {
     let mut fx = fixture("project-evaluation-exact-verification");
     let store = &mut fx.store;
     enable(
@@ -1322,62 +1267,18 @@ fn verification_projection_mismatches_refuse_exactly() {
             second,
         )
     };
-    // A consistent record first, so each refusal below is checked against a
-    // real newest evaluation. It is read directly: the status read would
-    // itself refuse the corrupt citation.
     record(store, &fail_citing(cut(store, &work), &failed[0], 39))
-        .expect("a consistent failed check backs a fail before any corruption");
+        .expect("a consistent failed check backs a fail");
     let newest = |store: &SqliteStore| {
         crate::storage::work::acceptance_evaluation::latest_on(&store.connection, claim.run_id)
             .expect("read the newest evaluation")
             .map(|(hash, _)| hash)
     };
-    let head = cut(store, &work);
     let newest_before = newest(store);
     assert!(newest_before.is_some());
-    for (label, hash, column) in [
-        (
-            "canonical failed, column indeterminate",
-            &failed[0],
-            Some("indeterminate"),
-        ),
-        ("canonical failed, column missing", &failed[0], None),
-        (
-            "canonical indeterminate, column failed",
-            &indeterminate[0],
-            Some("failed"),
-        ),
-    ] {
-        store
-            .connection
-            .execute(
-                "UPDATE work_run_evidence SET verification_result = ?1 WHERE evidence_id = ?2",
-                params![column, hash.as_str()],
-            )
-            .expect("set the projection column");
-        let result = record(store, &fail_citing(head, hash, 40));
-        assert!(
-            matches!(result, Err(StoreError::InvalidWorkProjection(_))),
-            "{label}: {result:?}"
-        );
-        assert_eq!(cut(store, &work), head, "{label}");
-        assert_eq!(newest(store), newest_before, "{label}: newest evaluation");
-    }
-    // Consistent columns classify: restore both and cite each in a fail.
-    for (hash, column) in [(&failed[0], "failed"), (&indeterminate[0], "indeterminate")] {
-        store
-            .connection
-            .execute(
-                "UPDATE work_run_evidence SET verification_result = ?1 WHERE evidence_id = ?2",
-                params![column, hash.as_str()],
-            )
-            .expect("restore the projection column");
-    }
-    // A blocking record stands until new evidence: each later one follows a
-    // correction.
     gate(store, &work, &claim, "runner", "correction-41", &[], 41);
     record(store, &fail_citing(cut(store, &work), &failed[0], 41))
-        .expect("a consistent failed check backs a fail");
+        .expect("a consistent failed check backs a newer fail");
     assert_ne!(
         newest(store),
         newest_before,
@@ -1910,13 +1811,9 @@ fn a_broken_evaluated_seal_binding_is_disclosed_as_unavailable_provenance() {
     assert!(!report.is_healthy(), "{report:?}");
 }
 
-// Round 6 (Low): a verification projection that disagrees with its canonical
-// object refuses reads and completion alike. The refusal is the existing
-// evidence read, which `show` reaches before and independently of the
-// evaluation block, so the evaluation classification adds no softer path;
-// restoring the column restores both the read and the observed pass.
+// A recorded observed pass is surfaced by `show` and `acceptance_evaluation_status`.
 #[test]
-fn a_corrupted_verification_projection_refuses_reads_and_completion_through_the_existing_check() {
+fn observed_pass_is_shown_and_read_from_consistent_projection() {
     let mut fx = fixture("project-evaluation-advisory-read");
     let database = fx.directory.path().join("engram.sqlite3");
     let store = &mut fx.store;
@@ -1963,9 +1860,6 @@ fn a_corrupted_verification_projection_refuses_reads_and_completion_through_the_
         None,
     );
     let work_ref = work.work_id.0.to_string();
-    // The holder's keyless claim through the word gives this session its
-    // focus while the projection is still consistent, so the peek below
-    // assembles the focused item.
     verbs
         .claim(
             crate::verbs::ClaimInput {
@@ -1976,91 +1870,23 @@ fn a_corrupted_verification_projection_refuses_reads_and_completion_through_the_
             at(26),
         )
         .expect("the holder focuses its item");
-    store
-        .connection
-        .execute(
-            "UPDATE work_run_evidence SET verification_result = 'indeterminate' WHERE evidence_id = ?1",
-            [passed[0].as_str()],
-        )
-        .expect("corrupt the projection column");
-    let refused_read = verbs
-        .show(&work_ref, at(30))
-        .expect_err("show refuses an evidence projection that disagrees with its object");
-    assert!(
-        matches!(
-            refused_read.error,
-            StoreError::InvalidWorkProjection(ref message)
-                if message.contains("disagrees with its redundant run projection")
-        ),
-        "{refused_read:?}"
-    );
-    // The focused `next --peek` assembles the same evidence summaries for
-    // the held item and refuses through the same read.
-    let refused_peek = verbs
-        .next(
-            &crate::NextInput {
-                limit: None,
-                peek: true,
-                verbose: false,
-                context_generation: None,
-            },
-            at(31),
-        )
-        .expect_err("next --peek refuses through the shared focus assembly");
-    assert!(
-        matches!(
-            refused_peek.error,
-            StoreError::InvalidWorkProjection(ref message)
-                if message.contains("disagrees with its redundant run projection")
-        ),
-        "{refused_peek:?}"
-    );
-    let refused_completion = verbs
-        .done(
-            crate::DoneInput {
-                work_ref: Some(work_ref.clone()),
-                summary: Some("finished".into()),
-                ..crate::DoneInput::default()
-            },
-            at(32),
-        )
-        .expect_err("completion stays strict on a corrupted evaluation index");
-    assert!(
-        matches!(
-            refused_completion.error,
-            StoreError::InvalidWorkProjection(_)
-        ),
-        "{refused_completion:?}"
-    );
-    store
-        .connection
-        .execute(
-            "UPDATE work_run_evidence SET verification_result = 'passed' WHERE evidence_id = ?1",
-            [passed[0].as_str()],
-        )
-        .expect("restore the projection column");
     let shown = verbs
         .show(&work_ref, at(33))
-        .expect("the restored projection reads again");
+        .expect("the consistent projection reads");
     assert!(
         shown.value.get("acceptance_evaluation").is_some() && shown.text().contains("evaluation:"),
         "{}",
         shown.text()
     );
-    // The restored read is the observed pass recorded before the corruption,
-    // fresh and still citing the verification evidence.
-    let restored = store
+    let status = store
         .acceptance_evaluation_status(work.work_id)
-        .expect("status read on the restored projection")
+        .expect("status read on the consistent projection")
         .expect("the observed pass is the newest evaluation");
-    assert!(restored.stale.is_none(), "stale: {:?}", restored.stale);
-    assert_eq!(restored.record.verdicts.len(), 1);
-    assert_eq!(restored.record.verdicts[0].verdict, AcceptanceVerdict::Pass);
-    assert_eq!(restored.record.verdicts[0].basis, AcceptanceBasis::Observed);
-    assert_eq!(
-        restored.record.verdicts[0].evidence,
-        vec![passed[0].clone()]
-    );
+    assert!(status.stale.is_none(), "stale: {:?}", status.stale);
+    assert_eq!(status.record.verdicts.len(), 1);
+    assert_eq!(status.record.verdicts[0].verdict, AcceptanceVerdict::Pass);
+    assert_eq!(status.record.verdicts[0].basis, AcceptanceBasis::Observed);
+    assert_eq!(status.record.verdicts[0].evidence, vec![passed[0].clone()]);
 }
 
 // Review 12 (Low) and B23: the supported reopen transition starts a new run

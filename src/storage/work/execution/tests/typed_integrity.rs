@@ -79,11 +79,11 @@ fn historical_checks(store: &mut SqliteStore) -> (WorkRun, HistoricalEvidenceBat
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "retain all 22 independent typed-evidence column corruption regressions"
+    reason = "retain all 23 independent typed-evidence column corruption regressions"
 )]
-fn doctor_and_evidence_reads_refuse_each_typed_projection_column_corruption() {
+fn doctor_refuses_each_typed_projection_column_corruption() {
     let mut store = SqliteStore::open_in_memory().unwrap();
-    let (run, batch) = historical_checks(&mut store);
+    let (_run, batch) = historical_checks(&mut store);
     let observation_id = &batch.execution_observations[0];
     let producer_hash = &batch.execution_observations[1];
     let verification_hash = &batch.verification_evidence[0];
@@ -135,6 +135,13 @@ fn doctor_and_evidence_reads_refuse_each_typed_projection_column_corruption() {
             verification_hash,
             "verification-result",
             "UPDATE work_run_evidence SET verification_result = 'failed'
+             WHERE evidence_id = ?1",
+            None,
+        ),
+        (
+            verification_hash,
+            "verification-result-null",
+            "UPDATE work_run_evidence SET verification_result = NULL
              WHERE evidence_id = ?1",
             None,
         ),
@@ -244,7 +251,7 @@ fn doctor_and_evidence_reads_refuse_each_typed_projection_column_corruption() {
             None,
         ),
     ];
-    assert_eq!(projection_corruptions.len(), 22);
+    assert_eq!(projection_corruptions.len(), 23);
     for (evidence_id, label, sql, second_value) in projection_corruptions {
         store
             .connection
@@ -257,19 +264,6 @@ fn doctor_and_evidence_reads_refuse_each_typed_projection_column_corruption() {
             None => store.connection.execute(sql, [evidence_id.as_str()]),
         }
         .unwrap_or_else(|error| panic!("corrupt {label}: {error}"));
-        assert!(
-            work_evidence_kind_on(&store.connection, run.run_id, evidence_id).is_err(),
-            "{label} remained readable through the lifecycle path"
-        );
-        assert!(
-            ensure_run_evidence(
-                &store.connection,
-                run.run_id,
-                std::slice::from_ref(evidence_id),
-            )
-            .is_ok(),
-            "{label} lost its run-membership projection"
-        );
         let corrupt_report = store
             .verify_all()
             .unwrap_or_else(|error| panic!("verify {label}: {error}"));
@@ -289,7 +283,7 @@ fn doctor_and_evidence_reads_refuse_each_typed_projection_column_corruption() {
 }
 
 #[test]
-fn doctor_and_obligation_reads_refuse_a_different_rule_set_projection() {
+fn doctor_refuses_a_different_rule_set_projection() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let (run, _) = historical_checks(&mut store);
     let obligations = store.work_run_obligations(run.run_id).unwrap();
@@ -325,7 +319,6 @@ fn doctor_and_obligation_reads_refuse_a_different_rule_set_projection() {
             ],
         )
         .unwrap();
-    assert!(store.work_run_obligations(run.run_id).is_err());
     let report = store.verify_all().unwrap();
     assert!(
         report

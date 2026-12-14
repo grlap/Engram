@@ -909,11 +909,11 @@ fn a_run_of_another_project_is_refused() {
     }
 }
 
-// A run whose feed exists but whose row is missing is a damaged store: the
-// read reports a storage error, never an unknown run and never a state.
+// Doctor reports a run whose feed exists but whose projection row is missing.
 #[test]
-fn a_run_missing_its_row_is_a_storage_error_not_an_unknown_run() {
-    let (fixture, _work, claim, host) = bound_host();
+fn doctor_detects_a_run_missing_its_row() {
+    let (fixture, _work, claim, _host) = bound_host();
+    assert!(fixture.store.verify_all().expect("healthy").is_healthy());
     fixture
         .store
         .connection
@@ -928,17 +928,11 @@ fn a_run_missing_its_row_is_a_storage_error_not_an_unknown_run() {
         )
         .expect("remove the run row");
     assert_eq!(removed, 1);
-    match read(
-        &fixture.store,
-        &Credentials::of(&host),
-        claim.run_id,
-        claim.claim_id,
-    ) {
-        Err(StoreError::InvalidWorkProjection(reason)) => {
-            assert!(reason.contains("has a run feed but no run row"), "{reason}");
-        }
-        other => panic!("expected a storage error, got {other:?}"),
-    }
+    let report = fixture.store.verify_all().expect("doctor");
+    assert!(
+        !report.is_healthy() && !report.invalid_work_records.is_empty(),
+        "{report:?}"
+    );
 }
 
 // A host's read of a named root's initial sighting agrees with recording:

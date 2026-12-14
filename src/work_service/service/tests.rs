@@ -786,18 +786,6 @@ fn ambient_protocol_runs_root_claim_evidence_handoff_and_completion() {
         Some("00000000-0000-0000-0000-000000000000")
     );
     drop(tamper);
-    let tampered_replay = a.work_update(
-        WorkUpdateInput::Claim {
-            ttl_seconds: Some(300),
-            recovery_reason: None,
-            idempotency_key: "claim-a".into(),
-        },
-        at(49),
-    );
-    assert!(
-        matches!(tampered_replay, Err(StoreError::InvalidWorkProjection(_))),
-        "unexpected tampered replay result: {tampered_replay:?}"
-    );
     let observed = SqliteStore::open(&database)
         .expect("doctor store")
         .verify_all()

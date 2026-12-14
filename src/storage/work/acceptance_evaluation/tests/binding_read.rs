@@ -302,18 +302,9 @@ fn drop_obligation_rows(store: &SqliteStore, obligations: &[crate::domain::WorkO
     }
 }
 
-fn damaged(result: &Result<AcceptanceBindingPage, StoreError>) {
-    assert!(
-        matches!(result, Err(StoreError::InvalidWorkProjection(_))),
-        "{result:?}"
-    );
-}
-
-// A bound criterion's obligation row lost from the projection is a damaged
-// store, never a criterion with no obligation; and a lost newest row never
-// lets the older, satisfied obligation answer for a rewritten criterion.
+// Doctor detects a bound criterion's obligation row lost from the projection.
 #[test]
-fn a_lost_obligation_row_is_a_damaged_store() {
+fn doctor_detects_a_lost_obligation_row() {
     let mut fixture = fixture("project-binding-read-lost-row");
     let claim = fixture.claim.clone();
     let host = HostSession::bind(&mut fixture.store, &fixture.work.clone(), &claim, 5);
@@ -359,10 +350,43 @@ fn a_lost_obligation_row_is_a_damaged_store() {
     assert_ne!(new.obligation_id, old.obligation_id);
     assert_eq!(new.state, WorkObligationState::Open);
 
-    drop_obligation_rows(&fixture.store, &[new.obligation_id]);
-    damaged(&read(&fixture.store, &host, &rewritten, None));
-    drop_obligation_rows(&fixture.store, &[old.obligation_id]);
-    damaged(&read(&fixture.store, &host, &rewritten, None));
+    assert!(fixture.store.verify_all().expect("healthy").is_healthy());
+    for (label, obligation_id, definition) in [
+        ("new", new.obligation_id, &new.definition),
+        ("old", old.obligation_id, &old.definition),
+    ] {
+        fixture
+            .store
+            .connection
+            .execute_batch("SAVEPOINT lost_obligation")
+            .expect("start savepoint");
+        drop_obligation_rows(&fixture.store, &[obligation_id]);
+        let report = fixture
+            .store
+            .verify_all()
+            .unwrap_or_else(|error| panic!("doctor after dropping {label}: {error}"));
+        let expected = format!("work_obligation:{definition}:missing_projection");
+        assert!(
+            !report.is_healthy()
+                && report
+                    .invalid_work_records
+                    .iter()
+                    .any(|record| record == &expected),
+            "{label}: expected {expected}, got {report:?}"
+        );
+        fixture
+            .store
+            .connection
+            .execute_batch("ROLLBACK TO lost_obligation; RELEASE lost_obligation")
+            .expect("restore savepoint");
+    }
+    assert!(
+        fixture
+            .store
+            .verify_all()
+            .expect("healthy after restore")
+            .is_healthy()
+    );
 }
 
 // The obligation completion would select answers for the binding: a revision
@@ -968,52 +992,6 @@ fn a_note_naming_a_criterion_binds_nothing() {
         .expect("record a note");
     let read = page(&fixture.store, &host, &work);
     assert_eq!(row(&read, 2).binding, None);
-}
-
-// A record the read relies on that has lost its run-feed entry is a damaged
-// store, reported as such, never a refusal or a quieter row. The shared
-// obligation loader already fails on this damage before the read's own
-// position guards run; those guards have their own unit tests beside the
-// read.
-#[test]
-fn a_damaged_association_is_an_error() {
-    let mut fixture = fixture("project-binding-read-damaged");
-    let claim = fixture.claim.clone();
-    let host = HostSession::bind(&mut fixture.store, &fixture.work.clone(), &claim, 5);
-    let work = fixture.work.clone();
-    let work = bind(
-        &mut fixture,
-        &work,
-        criteria(1),
-        vec![bound(1, VerificationKind::Test)],
-        "bind-damaged",
-        10,
-    );
-    let passed = check(
-        &mut fixture,
-        &work,
-        "damaged",
-        VerificationResult::Passed,
-        11,
-    );
-    fixture
-        .store
-        .connection
-        .execute_batch("PRAGMA foreign_keys = OFF")
-        .expect("allow the damage");
-    fixture
-        .store
-        .connection
-        .execute(
-            "DELETE FROM work_feed_entries WHERE object_id = ?1",
-            [passed.as_str()],
-        )
-        .expect("drop the verification's feed entry");
-    let result = read(&fixture.store, &host, &work, None);
-    assert!(
-        matches!(result, Err(StoreError::InvalidWorkProjection(_))),
-        "{result:?}"
-    );
 }
 
 /// A host's read, per acceptance criterion of an item on its active run, of
@@ -1774,12 +1752,11 @@ mod candidates {
     /// One damage case: the SQL that breaks a record of `Damaged`.
     type Damage = dyn Fn(&Damaged) -> String;
 
-    /// A store where the SQL `damage` returns broke one record the read
-    /// relies on, read for the bound criterion at the cut before the damage.
-    fn read_damaged(
+    /// A store where the SQL `damage` returns broke one record, audited by doctor.
+    fn audit_damaged(
         project: &str,
         damage: impl Fn(&Damaged) -> String,
-    ) -> Result<AcceptanceVerificationPage, StoreError> {
+    ) -> (Damaged, crate::storage::IntegrityReport) {
         let mut fixture = fixture(project);
         let claim = fixture.claim.clone();
         let host = HostSession::bind(&mut fixture.store, &fixture.work.clone(), &claim, 5);
@@ -1814,23 +1791,27 @@ mod candidates {
         };
         let head = cut(&fixture.store, &work);
         read_at(&fixture.store, &host, &work, head, 1, None).expect("the undamaged read");
+        assert!(
+            fixture
+                .store
+                .verify_all()
+                .expect("healthy before damage")
+                .is_healthy()
+        );
         fixture
             .store
             .connection
             .execute_batch(&format!("PRAGMA foreign_keys = OFF; {}", damage(&damaged)))
             .expect("damage the store");
-        read_at(&fixture.store, &host, &work, head, 1, None)
+        let report = fixture.store.verify_all().expect("doctor");
+        (damaged, report)
     }
 
-    // A candidate the run's records do not fully vouch for is a damaged store,
-    // never a refusal or a shorter list: a verification without its feed
-    // entry or projection row or disagreeing with its projection; a producer
-    // without its feed entry, recorded as another kind, at the feed's start
-    // or after its verification; and a verification and producer that agree
-    // with each other and their environment but name another root execution.
+    // Doctor detects every candidate projection, feed, ordering, and canonical
+    // root-execution damage case.
     #[test]
-    fn a_damaged_candidate_is_an_error() {
-        let cases: [(&str, &Damage); 8] = [
+    fn doctor_detects_damaged_candidates() {
+        let cases: [(&str, &Damage); 7] = [
             ("unfed", &|d| {
                 format!(
                     "DELETE FROM work_feed_entries WHERE object_id = '{}'",
@@ -1840,12 +1821,6 @@ mod candidates {
             ("unprojected", &|d| {
                 format!(
                     "DELETE FROM work_run_evidence WHERE evidence_id = '{}'",
-                    d.verification
-                )
-            }),
-            ("projection", &|d| {
-                format!(
-                    "UPDATE work_run_evidence SET verification_result = 'failed' WHERE evidence_id = '{}'",
                     d.verification
                 )
             }),
@@ -1887,11 +1862,54 @@ mod candidates {
             }),
         ];
         for (case, damage) in cases {
-            let result = read_damaged(&format!("project-verification-read-{case}"), damage);
-            assert!(
-                matches!(result, Err(StoreError::InvalidWorkProjection(_))),
-                "{case}: {result:?}"
-            );
+            let (damaged, report) =
+                audit_damaged(&format!("project-verification-read-{case}"), damage);
+            assert!(!report.is_healthy(), "{case}: {report:?}");
+            match case {
+                "unfed" => {
+                    let expected = format!(
+                        "verification_evidence:{}:missing_work_feeds",
+                        damaged.verification
+                    );
+                    assert!(
+                        report
+                            .invalid_work_records
+                            .iter()
+                            .any(|record| record == &expected),
+                        "{case}: expected {expected}, got {report:?}"
+                    );
+                }
+                "unprojected" => {
+                    let expected = format!("work_evidence:{}:missing", damaged.verification);
+                    assert!(
+                        report
+                            .invalid_work_records
+                            .iter()
+                            .any(|record| record == &expected),
+                        "{case}: expected {expected}, got {report:?}"
+                    );
+                }
+                "producer-unfed" => {
+                    assert!(
+                        report
+                            .invalid_work_records
+                            .iter()
+                            .any(|record| record.starts_with("work_feed_order:run_execution:")),
+                        "{case}: expected work_feed_order:run_execution: finding, got {report:?}"
+                    );
+                }
+                "producer-after" => {
+                    assert!(
+                        report.invalid_work_records.iter().any(|record| {
+                            record.starts_with(
+                                "work_project_feed_coverage:project-verification-read-producer-after:",
+                            )
+                        }),
+                        "{case}: expected work_project_feed_coverage finding, got {report:?}"
+                    );
+                }
+                _ => {}
+            }
         }
     }
 

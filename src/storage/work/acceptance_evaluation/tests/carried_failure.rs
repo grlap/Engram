@@ -4,11 +4,10 @@
 
 use super::*;
 
-// Every revision of an item with an active run lands on that run's feed, so
-// criteria that no revision there explains mean a damaged projection. Reading
-// nothing carried would silently lift the requirement to name the failure.
+// Every revision of an item with an active run lands on that run's feed;
+// doctor detects when a revision's run-feed entry is missing.
 #[test]
-fn criteria_no_revision_explains_are_a_damaged_projection() {
+fn doctor_detects_missing_revision_run_feed_entry() {
     let mut fixture = fixture("project-carried-damaged");
     let store = &mut fixture.store;
     enable(
@@ -52,28 +51,41 @@ fn criteria_no_revision_explains_are_a_damaged_projection() {
     )
     .expect("the holder rewords the failed criterion");
     // The revision's event stays the item's latest, but its entry on the run
-    // feed is lost.
+    // feed is lost; doctor reports the missing feed entry.
+    assert!(
+        store
+            .verify_all()
+            .expect("healthy before damage")
+            .is_healthy()
+    );
+    let revision_event_id: String = store
+        .connection
+        .query_row(
+            "SELECT object_id FROM work_feed_entries
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_kind = 'work_event'
+             ORDER BY position DESC LIMIT 1",
+            rusqlite::params![claim.run_id.0.to_string()],
+            |row| row.get(0),
+        )
+        .expect("locate revision event on run feed");
     let removed = store
         .connection
         .execute(
             "DELETE FROM work_feed_entries
-             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_kind = 'work_event'
-               AND position = (
-                   SELECT MAX(position) FROM work_feed_entries
-                   WHERE feed_kind = 'run_execution' AND feed_id = ?1
-                     AND object_kind = 'work_event')",
-            rusqlite::params![claim.run_id.0.to_string()],
+             WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
+            rusqlite::params![claim.run_id.0.to_string(), revision_event_id.as_str()],
         )
         .expect("lose the revision's run-feed entry");
     assert_eq!(removed, 1);
-    let status = store.acceptance_evaluation_status(work.work_id);
+    let report = store.verify_all().expect("doctor");
+    let expected = format!("work_feed_object:{revision_event_id}:occurrences");
     assert!(
-        matches!(
-            &status,
-            Err(StoreError::InvalidWorkProjection(message))
-                if message.contains("do not lead to the item's current criteria")
-        ),
-        "{status:?}"
+        !report.is_healthy()
+            && report
+                .invalid_work_records
+                .iter()
+                .any(|record| record == &expected),
+        "expected {expected}, got {report:?}"
     );
 }
 

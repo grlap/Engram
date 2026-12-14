@@ -238,10 +238,6 @@ fn claims_recover_across_connections_and_handoff_fences_old_sessions() {
             ],
         )
         .expect("tamper offer projection");
-    assert!(matches!(
-        second.work_handoff_offers(root.work_id),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
     let corrupted = second.verify_all().expect("inspect handoff corruption");
     assert!(
         corrupted

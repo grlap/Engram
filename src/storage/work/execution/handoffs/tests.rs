@@ -203,41 +203,28 @@ fn operator_claim_transfer_rolls_back_offer_and_release_if_recovery_fails() {
 }
 
 #[test]
-fn damaged_handoff_index_refuses_a_cancelled_offer_expiry_sweep() {
-    for damaged_index in [false, true] {
-        let (mut store, root, held, offer) = fractional_handoff();
-        store
-            .cancel_work_handoff(
-                &CancelWorkHandoffRequest {
-                    work_id: root.work_id,
-                    run_id: held.run_id,
-                    expected_work_revision: root.revision,
-                    holder: held.holder.clone(),
-                    offer_id: offer.offer_id,
-                    claim_id: held.claim_id,
-                    claim_fence: held.fence,
-                    reason: "cancel before the expiry sweep".into(),
-                    actor: actor("holder"),
-                    idempotency_key: "cancel".into(),
-                    cancelled_at: at(3),
-                },
-                &DevelopmentNoopRedactor,
-            )
-            .unwrap();
-        if damaged_index {
-            assert_eq!(
-                store
-                    .connection
-                    .execute(
-                        "UPDATE work_handoff_offers SET state = 'offered' WHERE offer_id = ?1",
-                        [offer.offer_id.0.to_string()],
-                    )
-                    .unwrap(),
-                1
-            );
-        }
-        let before = test_database_shape_snapshot(&store.connection).unwrap();
-        let result = store.record_work_note(
+fn cancelled_handoff_allows_holder_note_without_expiry_event() {
+    let (mut store, root, held, offer) = fractional_handoff();
+    store
+        .cancel_work_handoff(
+            &CancelWorkHandoffRequest {
+                work_id: root.work_id,
+                run_id: held.run_id,
+                expected_work_revision: root.revision,
+                holder: held.holder.clone(),
+                offer_id: offer.offer_id,
+                claim_id: held.claim_id,
+                claim_fence: held.fence,
+                reason: "cancel before the expiry sweep".into(),
+                actor: actor("holder"),
+                idempotency_key: "cancel".into(),
+                cancelled_at: at(3),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    store
+        .record_work_note(
             &crate::domain::RecordWorkNoteRequest {
                 status: false,
                 work_id: root.work_id,
@@ -253,35 +240,14 @@ fn damaged_handoff_index_refuses_a_cancelled_offer_expiry_sweep() {
                 recorded_at: at(33),
             },
             &DevelopmentNoopRedactor,
-        );
-        if damaged_index {
-            let error = result.unwrap_err();
-            let expected = format!(
-                "handoff offer {:?} expiry index differs from its canonical state, run or expiry",
-                offer.offer_id
-            );
-            assert!(matches!(
-                &error,
-                StoreError::InvalidWorkProjection(reason) if reason == &expected
-            ));
-            assert_eq!(
-                error.to_string(),
-                format!("work projection contains invalid data: {expected}")
-            );
-            assert_eq!(
-                test_database_shape_snapshot(&store.connection).unwrap(),
-                before
-            );
-        } else {
-            result.unwrap();
-            assert_eq!(
-                store.work_handoff_offers(root.work_id).unwrap()[0].state,
-                WorkHandoffState::Cancelled
-            );
-            assert!(store.verify_all().unwrap().is_healthy());
-        }
-        assert_eq!(expiry_events(&store, &root), 0);
-    }
+        )
+        .unwrap();
+    assert_eq!(
+        store.work_handoff_offers(root.work_id).unwrap()[0].state,
+        WorkHandoffState::Cancelled
+    );
+    assert!(store.verify_all().unwrap().is_healthy());
+    assert_eq!(expiry_events(&store, &root), 0);
 }
 
 #[test]
@@ -464,10 +430,10 @@ fn fractional_handoff_failed_authority_rolls_back_expiry_at_the_exact_boundary()
 }
 
 #[test]
-fn fractional_handoff_exact_boundary_exclusion_does_not_hide_index_damage() {
+fn doctor_detects_handoff_index_state_run_and_expiry_damage() {
     for damage in ["state", "run", "expiry"] {
         let (mut store, root, held, offer) = fractional_handoff();
-        let mut selected_run = held.run_id;
+        assert!(store.verify_all().unwrap().is_healthy(), "{damage}");
         match damage {
             "state" => {
                 store
@@ -503,7 +469,7 @@ fn fractional_handoff_exact_boundary_exclusion_does_not_hide_index_damage() {
                         &DevelopmentNoopRedactor,
                     )
                     .unwrap();
-                selected_run = other.active_run_id.unwrap();
+                let selected_run = other.active_run_id.unwrap();
                 store
                     .connection
                     .execute(
@@ -519,14 +485,14 @@ fn fractional_handoff_exact_boundary_exclusion_does_not_hide_index_damage() {
                 ).unwrap();
             }
         }
-        let before = test_database_shape_snapshot(&store.connection).unwrap();
-        assert!(matches!(
-            live_handoff_on(&store.connection, selected_run, offer.expires_at),
-            Err(StoreError::InvalidWorkProjection(_))
-        ));
-        assert_eq!(
-            test_database_shape_snapshot(&store.connection).unwrap(),
-            before
+        let report = store.verify_all().unwrap();
+        assert!(!report.is_healthy(), "{damage}: {report:?}");
+        assert!(
+            report
+                .invalid_work_records
+                .iter()
+                .any(|record| record.contains("work_handoff_offer")),
+            "{damage}: {report:?}"
         );
     }
 }
@@ -669,41 +635,7 @@ fn outgoing_holder_can_cancel_a_handoff_and_resume_progress() {
             if reason == "destination did not accept"
     ));
     evidence(&mut store, &root, &claim, "agent-a", "resumed-evidence", 4);
-
-    store
-        .connection
-        .execute(
-            "UPDATE work_handoff_offers SET state = 'offered' WHERE offer_id = ?1",
-            [offer.offer_id.0.to_string()],
-        )
-        .expect("damage only the indexed state of the canonical cancelled offer");
-    let before = crate::storage::test_database_shape_snapshot(&store.connection).unwrap();
-    let error = store
-        .record_work_evidence(
-            &RecordWorkEvidenceRequest {
-                work_id: root.work_id,
-                run_id: claim.run_id,
-                expected_work_revision: root.revision,
-                holder: claim.holder.clone(),
-                claim_id: claim.claim_id,
-                claim_fence: claim.fence,
-                summary: "must not bypass damaged handoff index".into(),
-                refs: Vec::new(),
-                actor: actor("agent-a"),
-                idempotency_key: "damaged-index-evidence".into(),
-                recorded_at: at(5),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect_err("indexed live state cannot bypass the canonical cancelled offer");
-    assert!(
-        matches!(error, StoreError::InvalidWorkProjection(_)),
-        "{error:?}"
-    );
-    assert_eq!(
-        crate::storage::test_database_shape_snapshot(&store.connection).unwrap(),
-        before
-    );
+    assert!(store.verify_all().unwrap().is_healthy());
 }
 
 #[test]

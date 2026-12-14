@@ -244,11 +244,9 @@ fn the_evidence_page_keeps_the_newest_records_and_each_verifications_environment
     assert_eq!(rendered.value["notes_omitted"], omitted.len());
 }
 
-// A projected evidence row with no run-feed entry has no position to order
-// by. It is refused, not silently left off the page, even when it is the
-// oldest row and newer ones fill the page.
+// Doctor detects a projected evidence row whose run-feed entry is missing.
 #[test]
-fn run_evidence_without_a_run_feed_position_is_refused() {
+fn doctor_detects_run_evidence_without_a_run_feed_position() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let work = store
         .create_work(
@@ -257,32 +255,35 @@ fn run_evidence_without_a_run_feed_position_is_refused() {
         )
         .expect("create work");
     let claim = claim(&mut store, &work, "runner", "claim", 1, 3_600);
-    let recorded = (0..=MAX_FOCUS_RELATIONS)
-        .map(|index| {
-            let current = store.get_work_item(work.work_id).expect("current item");
-            evidence(
-                &mut store,
-                &current,
-                &claim,
-                "runner",
-                &format!("evidence-{index}"),
-                2 + i64::try_from(index).expect("small index"),
-            )
-        })
-        .collect::<Vec<_>>();
+    let current = store.get_work_item(work.work_id).expect("current item");
+    let recorded = evidence(&mut store, &current, &claim, "runner", "evidence-0", 2);
     store
         .work_run_evidence_projection(claim.run_id, MAX_FOCUS_RELATIONS)
         .expect("an intact projection reads");
+    assert!(
+        store
+            .verify_all()
+            .expect("healthy before damage")
+            .is_healthy()
+    );
     store
         .connection
         .execute(
             "DELETE FROM work_feed_entries
              WHERE feed_kind = 'run_execution' AND feed_id = ?1 AND object_id = ?2",
-            params![claim.run_id.0.to_string(), recorded[0].as_str()],
+            params![claim.run_id.0.to_string(), recorded.as_str()],
         )
-        .expect("drop the oldest row's run-feed entry");
-    assert!(matches!(
-        store.work_run_evidence_projection(claim.run_id, MAX_FOCUS_RELATIONS),
-        Err(StoreError::InvalidWorkProjection(message)) if message.contains("run-execution feed")
-    ));
+        .expect("drop the row's run-feed entry");
+    let report = store
+        .verify_all()
+        .expect("doctor detects missing run-feed entry");
+    let expected = format!("work_feed_object:{recorded}:occurrences");
+    assert!(
+        !report.is_healthy()
+            && report
+                .invalid_work_records
+                .iter()
+                .any(|record| record == &expected),
+        "expected {expected}, got {report:?}"
+    );
 }

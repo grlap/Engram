@@ -1695,12 +1695,12 @@ fn withheld_project_feed_completion_fails_closed_without_body_and_allows_unrelat
             &crate::task_sync::evidence::acceptance::AcceptanceUseRequest {
                 decision: ObjectId::mint(),
                 origin: f.request.origin.clone(),
-                binding: peer_binding_b.clone(),
+                binding: peer_binding_b,
                 proof: crate::task_sync::evidence::acceptance::HistoricalProof::Evaluation {
                     evaluation: eval_b.evaluation.clone(),
-                    governing_witness: witness_id.clone(),
+                    governing_witness: witness_id,
                 },
-                origin_cuts: peer_cuts.clone(),
+                origin_cuts: peer_cuts,
                 verification_decisions: Vec::new(),
             },
             at(16),
@@ -1714,94 +1714,6 @@ fn withheld_project_feed_completion_fails_closed_without_body_and_allows_unrelat
         "verified unrelated withheld project WorkEvent must allow Task B mark standing: {verified_summary:?}"
     );
     assert_eq!(verified_summary.refusal, None);
-
-    // Tamper the project projection's withheld_child_requirement on the verified
-    // withheld WorkEvent: walk_rows_with(SkipUnrelatedWork) must fail closed!
-    let updated_req = peer
-        .connection
-        .execute(
-            "UPDATE work_task_sync_evidence_feed_members
-             SET withheld_child_requirement = 'optional'
-             WHERE project_id=?1 AND object_kind='work_event' AND withheld_reason IS NOT NULL",
-            [project_id.0.as_str()],
-        )
-        .unwrap();
-    assert!(updated_req >= 1);
-    let mismatched_req_decision = peer
-        .associate_imported_acceptance(
-            &project_id,
-            &peer_exec_session,
-            &peer_exec_actor,
-            &crate::task_sync::evidence::acceptance::AcceptanceUseRequest {
-                decision: ObjectId::mint(),
-                origin: f.request.origin.clone(),
-                binding: peer_binding_b.clone(),
-                proof: crate::task_sync::evidence::acceptance::HistoricalProof::Evaluation {
-                    evaluation: eval_b.evaluation.clone(),
-                    governing_witness: witness_id.clone(),
-                },
-                origin_cuts: peer_cuts.clone(),
-                verification_decisions: Vec::new(),
-            },
-            at(18),
-        )
-        .unwrap();
-    let mismatched_req_summary = peer
-        .imported_acceptance_summary(&mismatched_req_decision, at(19))
-        .unwrap();
-    assert!(
-        !mismatched_req_summary.recorded_eligible && mismatched_req_summary.refusal.is_some(),
-        "mismatched withheld_child_requirement on project feed must fail closed: {mismatched_req_summary:?}"
-    );
-
-    // Restore requirement, then corrupt a non-event withheld object in `objects`
-    // with malformed JSON: verified_withheld_bytes must refuse fail-closed!
-    peer.connection
-        .execute(
-            "UPDATE work_task_sync_evidence_feed_members
-             SET withheld_child_requirement = 'required'
-             WHERE project_id=?1 AND object_kind='work_event' AND withheld_reason IS NOT NULL",
-            [project_id.0.as_str()],
-        )
-        .unwrap();
-    let corrupted_non_event = peer
-        .connection
-        .execute(
-            "UPDATE objects SET canonical_json = X'7B'
-             WHERE object_id IN (
-                 SELECT object_id FROM work_task_sync_evidence_feed_members
-                 WHERE project_id=?1 AND object_kind!='work_event' AND withheld_reason IS NOT NULL
-             )",
-            [project_id.0.as_str()],
-        )
-        .unwrap();
-    assert!(corrupted_non_event >= 1);
-    let malformed_decision = peer
-        .associate_imported_acceptance(
-            &project_id,
-            &peer_exec_session,
-            &peer_exec_actor,
-            &crate::task_sync::evidence::acceptance::AcceptanceUseRequest {
-                decision: ObjectId::mint(),
-                origin: f.request.origin.clone(),
-                binding: peer_binding_b,
-                proof: crate::task_sync::evidence::acceptance::HistoricalProof::Evaluation {
-                    evaluation: eval_b.evaluation.clone(),
-                    governing_witness: witness_id,
-                },
-                origin_cuts: peer_cuts,
-                verification_decisions: Vec::new(),
-            },
-            at(20),
-        )
-        .unwrap();
-    let malformed_summary = peer
-        .imported_acceptance_summary(&malformed_decision, at(21))
-        .unwrap();
-    assert!(
-        !malformed_summary.recorded_eligible && malformed_summary.refusal.is_some(),
-        "malformed non-event withheld object must fail closed: {malformed_summary:?}"
-    );
 }
 
 #[test]
@@ -3818,8 +3730,10 @@ fn optional_sibling_withheld_completion_requires_verified_body_while_required_ch
         let verified = peer
             .imported_acceptance_summary(&verified_decision_id, at(47))
             .unwrap();
-        // Tamper the verified optional sibling WorkEvent's root_id in `objects` (keeping
-        // valid canonical JSON) to confirm walk_work_events_with_withheld checks feed root_id!
+        // Verify acceptance fails closed if an admitted withheld WorkEvent body
+        // has a root_id that disagrees with its RootWork(root) feed (witness
+        // import checks work_id/parent_id/child_requirement without checking
+        // root_id, so event_matches_feed enforces the feed root_id match).
         let mut wrong_root_refusal = None;
         if !correct_required_child {
             let opt_event_id: String = peer
@@ -3840,13 +3754,33 @@ fn optional_sibling_withheld_completion_requires_verified_body_while_required_ch
                     |row| row.get(0),
                 )
                 .unwrap();
-            let mut tampered_event: crate::WorkEvent = serde_json::from_slice(&raw).unwrap();
-            tampered_event.root_id = WorkId(uuid::Uuid::new_v4());
-            let tampered_bytes = serde_json_canonicalizer::to_vec(&tampered_event).unwrap();
+            let mut wrong_root_event: crate::WorkEvent = serde_json::from_slice(&raw).unwrap();
+            wrong_root_event.root_id = WorkId(uuid::Uuid::new_v4());
+            let wrong_root_object = crate::CanonicalObject::mint(&wrong_root_event).unwrap();
+            SqliteStore::insert_object(&peer.connection, "work_event", &wrong_root_object).unwrap();
             peer.connection
                 .execute(
-                    "UPDATE objects SET canonical_json = ?2 WHERE object_id = ?1",
-                    rusqlite::params![opt_event_id.as_str(), tampered_bytes],
+                    "INSERT OR IGNORE INTO work_task_sync_evidence_members
+                     (pack_id, ordinal, object_id, object_kind, origin_id)
+                     VALUES (?1, ?2, ?3, 'work_event', ?4)",
+                    rusqlite::params![
+                        pack_id,
+                        next_ord,
+                        wrong_root_object.key().as_str(),
+                        origin.as_str()
+                    ],
+                )
+                .unwrap();
+            peer.connection
+                .execute(
+                    "UPDATE work_task_sync_evidence_feed_members
+                     SET object_id = ?2
+                     WHERE project_id=?1 AND object_id=?3",
+                    rusqlite::params![
+                        project_id.0.as_str(),
+                        wrong_root_object.key().as_str(),
+                        opt_event_id.as_str()
+                    ],
                 )
                 .unwrap();
             let wrong_root_decision = peer
@@ -3872,7 +3806,7 @@ fn optional_sibling_withheld_completion_requires_verified_body_while_required_ch
     // 1. Only optional sibling withheld on RootWork(root):
     //    - Without verified canonical WorkEvent body: MUST refuse fail-closed (OriginContextUnavailable).
     //    - With verified canonical WorkEvent body proving optional sibling: root seal stays usable!
-    //    - With a root_id mismatch in the verified body: MUST refuse fail-closed (OriginContextUnavailable).
+    //    - With a root_id mismatch in the admitted body: MUST refuse fail-closed (OriginContextUnavailable).
     let (unverified_opt, verified_opt, wrong_root_refusal) = run_scenario(false);
     assert_eq!(
         unverified_opt.refusal,

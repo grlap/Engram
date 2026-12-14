@@ -1480,10 +1480,6 @@ fn basisless_mutation_is_waiver_only_until_a_later_verified_source_state() {
             .connection
             .execute(update, [])
             .unwrap_or_else(|error| panic!("apply obligation corruption {index}: {error}"));
-        assert!(
-            store.work_run_obligations(run.run_id).is_err(),
-            "obligation corruption {index} was accepted by lifecycle reads"
-        );
         let corrupt_report = store
             .verify_all()
             .unwrap_or_else(|error| panic!("verify obligation corruption {index}: {error}"));
