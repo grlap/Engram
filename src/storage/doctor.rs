@@ -1708,7 +1708,7 @@ impl SqliteStore {
         stored: &StoredControlOperation,
         opened_obligations: Option<&OpenedObligationsIndex>,
     ) -> Result<(), StoreError> {
-        let intent = Self::decode_canonical_value(&stored.intent_hash, stored.intent_json.clone())?;
+        let intent = Self::decode_canonical_value(&stored.intent_hash, &stored.intent_json)?;
         let result: serde_json::Value = Self::decode_json_projection(&stored.result_json)?;
         let row_matches = intent.get("session_id").and_then(serde_json::Value::as_str)
             == Some(stored.session_id.as_str())
@@ -1777,7 +1777,7 @@ impl SqliteStore {
                 stored.sequence
             )));
         }
-        let intent = Self::decode_canonical_value(&stored.intent_hash, stored.intent_json.clone())?;
+        let intent = Self::decode_canonical_value(&stored.intent_hash, &stored.intent_json)?;
         let row_matches = intent
             .get("fingerprint_schema_version")
             .and_then(serde_json::Value::as_u64)
@@ -1822,7 +1822,7 @@ impl SqliteStore {
 
     fn decode_canonical_value(
         stored_hash: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<serde_json::Value, StoreError> {
         Self::decode_canonical_projection(stored_hash, bytes)
     }

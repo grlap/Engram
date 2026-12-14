@@ -191,10 +191,10 @@ pub(super) fn historical(
             ),
             (&task.origin_id, ORIGIN_KIND, &task.origin_fingerprint),
         ] {
-            let object = SqliteStore::get_canonical_object_on(connection, id, kind)?
+            let bytes = SqliteStore::get_object_bytes_on(connection, id, kind)?
                 .ok_or_else(|| invalid("retained import plan canonical member missing"))?;
             require(
-                ObjectId::from_canonical_bytes(object.bytes()) == *expected,
+                ObjectId::from_canonical_bytes(&bytes) == *expected,
                 "retained import plan member differs from its canonical record",
             )?;
         }

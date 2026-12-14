@@ -185,7 +185,7 @@ impl SqliteStore {
             .optional()?;
 
         bytes
-            .map(|bytes| CanonicalObject::stored(hash, bytes)?.decode())
+            .map(|bytes| CanonicalObject::decode_bytes(&bytes))
             .transpose()
     }
 
@@ -203,8 +203,8 @@ impl SqliteStore {
         hash: &ObjectId,
         object_kind: &str,
     ) -> Result<Option<T>, StoreError> {
-        Self::get_canonical_object_on(connection, hash, object_kind)?
-            .map(|object| object.decode())
+        Self::get_object_bytes_on(connection, hash, object_kind)?
+            .map(|bytes| CanonicalObject::decode_bytes(&bytes))
             .transpose()
     }
 
@@ -213,6 +213,16 @@ impl SqliteStore {
         hash: &ObjectId,
         object_kind: &str,
     ) -> Result<Option<CanonicalObject>, StoreError> {
+        Self::get_object_bytes_on(connection, hash, object_kind)?
+            .map(|bytes| CanonicalObject::stored(hash, bytes))
+            .transpose()
+    }
+
+    pub(super) fn get_object_bytes_on(
+        connection: &Connection,
+        hash: &ObjectId,
+        object_kind: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         super::work::task_sync::evidence::require_native(connection, hash)?;
         let stored: Option<(String, Vec<u8>)> = connection
             .query_row(
@@ -234,7 +244,7 @@ impl SqliteStore {
                 requested: object_kind.into(),
             });
         }
-        CanonicalObject::stored(hash, bytes).map(Some)
+        Ok(Some(bytes))
     }
 
     pub(super) fn decode_memory_summary(

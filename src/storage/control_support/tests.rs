@@ -97,6 +97,29 @@ fn policy_operation_result_enforces_the_canonical_byte_limit() {
             if message.starts_with("control policy operation result ")
                 && message.ends_with(" exceeds its canonical byte limit")
     ));
+
+    // Differing stored intent bytes return ControlOperationIdempotencyConflict
+    // via direct byte comparison without running a redundant JSON pre-parse.
+    store
+        .connection
+        .execute(
+            "UPDATE control_policy_operation_results SET intent_json = CAST('not-json' AS BLOB)
+             WHERE operation = 'set_obligation_rule_set' AND idempotency_key = ?1",
+            ["at-result-limit"],
+        )
+        .unwrap();
+    let conflict = SqliteStore::replay_control_policy_operation::<String>(
+        &store.connection,
+        "set_obligation_rule_set",
+        "at-result-limit",
+        &intent,
+    )
+    .expect_err("differing stored intent bytes must conflict directly");
+    assert!(matches!(
+        conflict,
+        StoreError::ControlOperationIdempotencyConflict { operation, key }
+            if operation == "set_obligation_rule_set" && key == "at-result-limit"
+    ));
 }
 
 #[test]

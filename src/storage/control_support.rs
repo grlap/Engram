@@ -572,11 +572,11 @@ impl SqliteStore {
 
     pub(super) fn decode_canonical_projection<T: DeserializeOwned>(
         stored_record_id: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<T, StoreError> {
-        let record_id = ObjectId::from_stored(stored_record_id.to_owned())
+        let _record_id = ObjectId::from_stored(stored_record_id.to_owned())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_record_id.to_owned()))?;
-        CanonicalObject::stored(&record_id, bytes)?.decode()
+        CanonicalObject::decode_bytes(bytes)
     }
 
     pub(super) fn decode_json_projection<T: DeserializeOwned>(
@@ -640,7 +640,6 @@ impl SqliteStore {
         };
         let stored_intent = ObjectId::from_stored(stored_intent_hash.clone())
             .ok_or_else(|| StoreError::InvalidStoredKey(stored_intent_hash))?;
-        CanonicalObject::stored(&stored_intent, stored_intent_json.clone())?;
         if stored_intent != *intent.key() || stored_intent_json != intent.bytes() {
             return Err(StoreError::ControlOperationIdempotencyConflict {
                 operation: operation.into(),

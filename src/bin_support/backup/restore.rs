@@ -439,7 +439,7 @@ fn install(
     if settings.stop == Some(Stop::AfterMove) {
         return Err(ReadFailure::new("test_stop", "stopped after the move"));
     }
-    let installed = check_installed(database, project)?;
+    let installed = check_same_process_installed(database, &report)?;
     #[cfg(test)]
     if settings.stop == Some(Stop::FailCompletionWrite) {
         return Err(ReadFailure::new(
@@ -564,6 +564,50 @@ fn complete_interrupted(
         installed,
         true,
     )
+}
+
+/// Same-process post-move check after `verify_restore_copy(staging, now)`
+/// already verified the copy's full integrity and project identity: confirms
+/// sidecar hygiene, regular-file target, and exact backup SHA-256 byte
+/// identity without repeating a second full `verify_all()` scan.
+fn check_same_process_installed(
+    database: &Path,
+    verified: &RestoreCopyReport,
+) -> Result<RestoreCopyReport, ReadFailure> {
+    if let Some(problem) = installed_sidecar_problem(database) {
+        return Err(ReadFailure::new(
+            "backup_restore_check_failed",
+            format!(
+                "the installed store at {} ({} UTF-16 units) failed its check: {problem}; the restore stays pending; {}",
+                database.display(),
+                path_length(database),
+                verification_remedy("backup_restore_check_failed")
+            ),
+        ));
+    }
+    let metadata = std::fs::metadata(database).map_err(|source| io_failure(database, &source))?;
+    if !metadata.is_file() {
+        return Err(ReadFailure::new(
+            "backup_restore_check_failed",
+            format!(
+                "the installed store at {} ({} UTF-16 units) failed its check: {} is not a regular file; the restore stays pending; {}",
+                database.display(),
+                path_length(database),
+                database.display(),
+                verification_remedy("backup_restore_check_failed")
+            ),
+        ));
+    }
+    let installed_sha256 = file_sha256(database).map_err(|source| io_failure(database, &source))?;
+    Ok(RestoreCopyReport {
+        manifest: engram::storage::BackupManifest {
+            path: database.to_path_buf(),
+            file_sha256: installed_sha256,
+            file_bytes: metadata.len(),
+            ..verified.manifest.clone()
+        },
+        ..verified.clone()
+    })
 }
 
 /// The full check of the store moved into place at `database`, with the

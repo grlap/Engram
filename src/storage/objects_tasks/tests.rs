@@ -532,3 +532,66 @@ fn insert_project_memory_version_object_preserves_uniqueness_and_replay_preceden
         Err(StoreError::ProjectMemoryRetired(retired_key)) if retired_key == key
     ));
 }
+
+#[test]
+fn typed_and_raw_object_loads_decode_once_and_preserve_kind_and_json_errors() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let payload = serde_json::json!({ "kind": "sample", "value": 42 });
+    let object = CanonicalObject::mint(&payload).expect("mint object");
+    SqliteStore::insert_object(&store.connection, "report", &object).expect("insert report");
+
+    // Byte-only lookup performs zero JSON decodes and still enforces object_kind.
+    crate::canonical::reset_canonical_decode_count();
+    let raw = SqliteStore::get_object_bytes_on(&store.connection, object.key(), "report")
+        .expect("raw lookup")
+        .expect("present");
+    assert_eq!(crate::canonical::canonical_decode_count(), 0);
+    assert_eq!(raw, object.bytes());
+    assert!(matches!(
+        SqliteStore::get_object_bytes_on(&store.connection, object.key(), "memory_version"),
+        Err(StoreError::ObjectKindMismatch { .. })
+    ));
+
+    // Typed loads decode directly in one pass without an IgnoredAny pre-parse.
+    crate::canonical::reset_canonical_decode_count();
+    let typed = SqliteStore::get_typed_object_on::<serde_json::Value>(
+        &store.connection,
+        object.key(),
+        "report",
+    )
+    .expect("typed lookup")
+    .expect("present");
+    assert_eq!(crate::canonical::canonical_decode_count(), 1);
+    assert_eq!(typed, payload);
+
+    crate::canonical::reset_canonical_decode_count();
+    let direct = store
+        .get::<serde_json::Value>(object.key())
+        .expect("direct get")
+        .expect("present");
+    assert_eq!(crate::canonical::canonical_decode_count(), 1);
+    assert_eq!(direct, payload);
+
+    // Invalid JSON bytes still fail typed decoding cleanly.
+    let broken_id = ObjectId::mint();
+    store
+        .connection
+        .execute(
+            "INSERT INTO objects (object_id, object_kind, canonical_json)
+             VALUES (?1, 'report', CAST('not json' AS BLOB))",
+            [broken_id.as_str()],
+        )
+        .expect("insert malformed object");
+    assert!(matches!(
+        SqliteStore::get_typed_object_on::<serde_json::Value>(
+            &store.connection,
+            &broken_id,
+            "report"
+        ),
+        Err(StoreError::Json(_))
+    ));
+    assert!(matches!(
+        store.get::<serde_json::Value>(&broken_id),
+        Err(StoreError::Json(_))
+    ));
+}

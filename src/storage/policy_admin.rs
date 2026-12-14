@@ -173,6 +173,7 @@ impl SqliteStore {
             activated_at: now,
         };
         Self::validate_control_policy_shape(&policy)?;
+        Self::validate_control_policy_transition(Some(&active_policy), &policy, &authority)?;
         let policy_object = CanonicalObject::mint(&policy)?;
         Self::insert_object(&transaction, "control_policy", &policy_object)?;
         transaction.execute(
@@ -203,13 +204,6 @@ impl SqliteStore {
                 "obligation rule-set policy compare-and-swap matched no row".into(),
             ));
         }
-        let activated = Self::load_active_control_policy(&transaction)?;
-        if activated.policy_id != *policy_object.key() || activated.epoch != policy.policy_epoch {
-            return Err(StoreError::InvalidControlProjection(
-                "activated obligation rule-set policy failed post-CAS integrity validation".into(),
-            ));
-        }
-        Self::verify_control_policy_history(&transaction)?;
         let receipt = ObligationRuleSetUpdateReceipt {
             changed: true,
             active_policy: policy_object.key().clone(),
@@ -365,6 +359,7 @@ impl SqliteStore {
             activated_at: now,
         };
         Self::validate_control_policy_shape(&policy)?;
+        Self::validate_control_policy_transition(Some(&active_policy), &policy, &authority)?;
         let policy_object = CanonicalObject::mint(&policy)?;
         Self::insert_object(&transaction, "control_policy", &policy_object)?;
         transaction.execute(
@@ -395,14 +390,6 @@ impl SqliteStore {
                 "acceptance evaluation policy compare-and-swap matched no row".into(),
             ));
         }
-        let activated = Self::load_active_control_policy(&transaction)?;
-        if activated.policy_id != *policy_object.key() || activated.epoch != policy.policy_epoch {
-            return Err(StoreError::InvalidControlProjection(
-                "activated acceptance evaluation policy failed post-CAS integrity validation"
-                    .into(),
-            ));
-        }
-        Self::verify_control_policy_history(&transaction)?;
         let receipt = crate::storage::AcceptanceEvaluationPolicyUpdateReceipt {
             changed: true,
             active_policy: policy_object.key().clone(),

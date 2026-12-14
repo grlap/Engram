@@ -16,14 +16,14 @@ use engram::{
         },
         target::{PushLock, RECORD_FORMAT_VERSION, RecordPaths},
     },
-    storage::BackupManifest,
+    storage::{BackupManifest, installed_sidecar_problem},
 };
 
 #[cfg(test)]
 use super::Stop;
 use super::{
     AbandonPolicy, RestoreSettings, STAGING_PREFIX, STAGING_SUFFIX, abandonment_statement,
-    archive_pending, complete_record, move_without_replacing, occupied, owned_staging,
+    archive_pending, complete_record, file_sha256, move_without_replacing, occupied, owned_staging,
     publish_pending, switch_staging,
 };
 
@@ -97,7 +97,7 @@ pub(crate) fn restore_local(
         occurrence_id: uuid::Uuid::now_v7(),
         project: project.0.clone(),
         source,
-        sha256: manifest.file_sha256,
+        sha256: manifest.file_sha256.clone(),
         staging: staging
             .to_str()
             .context("restore staging path is not Unicode")?
@@ -117,8 +117,16 @@ pub(crate) fn restore_local(
     )
     .map_err(|failure| anyhow!(failure.message))?;
     let ways = record.source.ways_on();
-    install_and_finish(home, project, database, &lock, record, settings)
-        .map_err(|error| anyhow!("{error:#}; {ways}"))
+    install_and_finish(
+        home,
+        project,
+        database,
+        &lock,
+        record,
+        Some(manifest),
+        settings,
+    )
+    .map_err(|error| anyhow!("{error:#}; {ways}"))
 }
 
 fn stage(database: &Path, from: &Path, expected: &BackupManifest) -> Result<PathBuf> {
@@ -131,9 +139,9 @@ fn stage(database: &Path, from: &Path, expected: &BackupManifest) -> Result<Path
     let result = (|| {
         fs::copy(from, &staging)
             .with_context(|| format!("failed to stage {} beside the store", from.display()))?;
-        let staged = SqliteStore::verify_backup(&staging)
+        let staged_sha256 = file_sha256(&staging)
             .with_context(|| format!("staged copy {} failed verification", staging.display()))?;
-        if staged.file_sha256 != expected.file_sha256 {
+        if staged_sha256 != expected.file_sha256 {
             bail!("staged copy bytes differ from the backup");
         }
         Ok(())
@@ -165,13 +173,14 @@ fn retry(
     // its staging name disappears at installation.
     // Without replacement a successful hard-link fallback may leave staging.
     if database.exists() && (owned.is_none() || !replace) {
-        return finish(home, project, database, lock, record, settings);
+        return finish(home, project, database, lock, record, None, settings);
     }
-    if owned.is_some() {
+    let verified = if owned.is_some() {
         let staged = SqliteStore::verify_backup(staging)?;
         if staged.file_sha256 != record.sha256 {
             bail!("pending staging bytes changed; the restore stays pending");
         }
+        staged
     } else {
         let expected = SqliteStore::verify_backup(from).context(
             "the pending source cannot be verified for re-staging; the restore stays pending",
@@ -184,8 +193,17 @@ fn retry(
         let new_staging = stage(database, from, &expected)?;
         switch_staging(home, project, lock, &mut record, &new_staging, settings)
             .map_err(|failure| anyhow!(failure.message))?;
-    }
-    install_and_finish(home, project, database, lock, record, settings)
+        expected
+    };
+    install_and_finish(
+        home,
+        project,
+        database,
+        lock,
+        record,
+        Some(verified),
+        settings,
+    )
 }
 
 fn install_and_finish(
@@ -194,6 +212,7 @@ fn install_and_finish(
     database: &Path,
     lock: &PushLock,
     record: RestoreRecord,
+    verified: Option<BackupManifest>,
     settings: &RestoreSettings,
 ) -> Result<BackupManifest> {
     let replace = matches!(
@@ -235,7 +254,7 @@ fn install_and_finish(
     if settings.stop == Some(Stop::AfterMove) {
         bail!("stopped after the move; the restore stays pending");
     }
-    finish(home, project, database, lock, record, settings)
+    finish(home, project, database, lock, record, verified, settings)
 }
 
 fn finish(
@@ -244,18 +263,52 @@ fn finish(
     database: &Path,
     lock: &PushLock,
     record: RestoreRecord,
+    verified: Option<BackupManifest>,
     settings: &RestoreSettings,
 ) -> Result<BackupManifest> {
     #[cfg(not(test))]
     let _ = settings;
-    let installed = SqliteStore::verify_installed_restore(database, Utc::now())
-        .with_context(|| {
+    let installed = if let Some(verified) = verified {
+        if let Some(problem) = installed_sidecar_problem(database) {
+            bail!(
+                "restored store {} failed verification: {problem}; the restore stays pending",
+                database.display()
+            );
+        }
+        let metadata = fs::metadata(database).with_context(|| {
             format!(
                 "restored store {} failed verification; the restore stays pending",
                 database.display()
             )
-        })?
-        .manifest;
+        })?;
+        if !metadata.is_file() {
+            bail!(
+                "restored store {} failed verification: not a regular file; the restore stays pending",
+                database.display()
+            );
+        }
+        let installed_sha256 = file_sha256(database).with_context(|| {
+            format!(
+                "restored store {} failed verification; the restore stays pending",
+                database.display()
+            )
+        })?;
+        BackupManifest {
+            path: database.to_path_buf(),
+            file_sha256: installed_sha256,
+            file_bytes: metadata.len(),
+            ..verified
+        }
+    } else {
+        SqliteStore::verify_installed_restore(database, Utc::now())
+            .with_context(|| {
+                format!(
+                    "restored store {} failed verification; the restore stays pending",
+                    database.display()
+                )
+            })?
+            .manifest
+    };
     #[cfg(test)]
     if settings.stop == Some(Stop::FailCompletionWrite) {
         bail!("the completed record was not written; the restore stays pending");
