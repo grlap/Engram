@@ -68,10 +68,17 @@ rustix = { version = "1.1", features = ["fs"] }
 lto = "thin"
 strip = "symbols"
 
-# Build all third-party dependencies optimized in the dev/test profile so
-# SQLite, canonical JSON/serde, sha2, and async runtime overhead stay fast
-# during tests; Engram's own code keeps opt-level = 0 and full debug info for
-# fast incremental rebuilds. docs/development.md gives the context.
+# Test inherits dev. Omit debug information across the build to reduce
+# linker input while keeping debug assertions and overflow checks enabled.
+[profile.dev]
+debug = 0
+
+# Raise the codegen unit limit for Engram alone. Keep incremental defaults.
+[profile.dev.package.engram]
+opt-level = 0
+codegen-units = 1024
+
+# Reuse optimized dependencies, including bundled SQLite, across test runs.
 [profile.dev.package."*"]
 opt-level = 3
 

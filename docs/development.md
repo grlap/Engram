@@ -275,13 +275,18 @@ The gate's Node tests run the thread default and this step-down against
 stubbed hosts, so they need a POSIX `sh` on every host: on Windows the one
 installed with Git or, without one, one on `PATH`.
 
-The dev profile builds all third-party dependencies optimized
-(`[profile.dev.package."*"] opt-level = 3`); Engram's own code stays
-unoptimized (`opt-level = 0`), with full debug information and fast
-incremental rebuilds. Optimizing dependencies speeds up SQLite, canonical
-JSON/serde, `sha2` (canonical object and source-delta hashing; executables are
-never read or hashed on disk), and async runtime work across every test suite
-while caching dependency artifacts between runs.
+The test profile inherits the dev profile. Both omit debug information
+(`debug = 0`) for Engram and its dependencies to reduce linker input and
+artifact size. Debug assertions and overflow checks stay enabled. Engram
+keeps incremental compilation and `opt-level = 0`. Its `codegen-units = 1024`
+setting lets rustc split each crate into smaller units without changing
+the number of Cargo jobs or test threads.
+
+Cargo builds third-party dependencies with `opt-level = 3` and reuses
+their artifacts across runs. This includes `libsqlite3-sys`, which builds
+bundled SQLite through the `cc` crate. On MSVC, `cc` maps Cargo's
+`OPT_LEVEL=3` to `-O2`. The SQLite compile definitions in
+`.cargo/config.toml` still apply.
 
 The root-delta phase builds long-history fixtures, 500 steps by default. Each
 scale test prints the size it builds and where the size came from. Set
