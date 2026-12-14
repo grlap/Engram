@@ -218,6 +218,22 @@ fn verify_paths_with_override_arg(
     documents: &std::collections::BTreeMap<String, Vec<u8>>,
     override_arg: Option<&str>,
 ) -> Result<()> {
+    // Always verify in an isolated repository that Git can read the staged
+    // attributes file; otherwise higher-precedence info/attributes rules that
+    // supply all seven managed values would mask an unreadable file.
+    let probe_error = if let Some(staged_arg) = override_arg {
+        match git_can_read_staged_attributes(scratch_root, staged_arg) {
+            Ok(true) => None,
+            Ok(false) => {
+                return Err(anyhow::anyhow!(
+                    "staged task attribute policy file could not be read by Git ({staged_arg}): Git did not apply managed attributes from the staged policy file; verify the attributes file exists, is readable, and has a Git-supported path, then retry task-sync setup-materialize; no task publication approved"
+                ));
+            }
+            Err(error) => Some((staged_arg, error)),
+        }
+    } else {
+        None
+    };
     let paths: Vec<_> = documents
         .keys()
         .map(|path| format!(".engram/{path}"))
@@ -273,20 +289,10 @@ fn verify_paths_with_override_arg(
                 .find(|(_, value, expected_value)| value != expected_value)
             {
                 let path = &paths[path_index];
-                if let Some(staged_arg) = override_arg {
-                    match git_can_read_staged_attributes(scratch_root, staged_arg) {
-                        Ok(false) => {
-                            return Err(anyhow::anyhow!(
-                                "staged task attribute policy file could not be read by Git ({staged_arg}): Git did not apply managed attributes from the staged policy file; verify the attributes file exists, is readable, and has a Git-supported path, then retry task-sync setup-materialize; no task publication approved"
-                            ));
-                        }
-                        Ok(true) => {}
-                        Err(probe_error) => {
-                            return Err(probe_error.context(format!(
-                                "effective task attribute policy refused for {path}: {attribute}={value:?}; expected {expected_value:?}; staged policy readability probe also failed ({staged_arg}); resolve conflicting Git attribute overrides or verify the staged policy file, then retry task-sync setup-materialize; no task publication approved"
-                            )));
-                        }
-                    }
+                if let Some((staged_arg, probe_error)) = probe_error {
+                    return Err(probe_error.context(format!(
+                        "effective task attribute policy refused for {path}: {attribute}={value:?}; expected {expected_value:?}; staged policy readability probe also failed ({staged_arg}); resolve conflicting Git attribute overrides or verify the staged policy file, then retry task-sync setup-materialize; no task publication approved"
+                    )));
                 }
                 return Err(anyhow::anyhow!(
                     "effective task attribute policy refused for {path}: {attribute}={value:?}; expected {expected_value:?}; resolve conflicting Git attribute overrides, then retry task-sync setup-materialize; no task publication approved"
@@ -308,6 +314,11 @@ fn verify_paths_with_override_arg(
                 "shared task path is ignored; resolve policy before publication"
             );
         }
+    }
+    if let Some((staged_arg, probe_error)) = probe_error {
+        return Err(probe_error.context(format!(
+            "staged task attribute policy file readability probe failed ({staged_arg}); verify the attributes file exists, is readable, and has a Git-supported path, then retry task-sync setup-materialize; no task publication approved"
+        )));
     }
     Ok(())
 }
@@ -563,6 +574,7 @@ mod tests {
             b"* eol=crlf\n".as_slice(),
             b"*.txt !text !eol !filter !diff !merge !working-tree-encoding !ident\n".as_slice(),
             b"* -text eol=lf -filter diff merge -working-tree-encoding -ident\n".as_slice(),
+            b"* text eol=lf -filter diff merge -working-tree-encoding -ident\n".as_slice(),
         ] {
             fs::write(git_dir.join("info/attributes"), info_rule).unwrap();
             let err =
@@ -576,9 +588,26 @@ mod tests {
             assert!(!err.contains("text="), "{err}");
         }
 
-        // If the diagnostic probe scratch root is unavailable, retain the known
-        // attribute mismatch diagnostic alongside the probe error context.
+        // If the diagnostic probe scratch root is unavailable while the repo
+        // matches all seven attributes via info/attributes, refuse rather than
+        // approving an unverified staged attributes file.
         let readable_arg = format_staged_attributes_arg(&retained).unwrap();
+        let err = verify_paths_with_override_arg(
+            &repo,
+            &git_dir.join("missing-probe-root"),
+            &documents,
+            Some(&readable_arg),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("staged task attribute policy file readability probe failed"),
+            "{err}"
+        );
+
+        // If the diagnostic probe scratch root is unavailable alongside a real
+        // attribute mismatch, retain the known mismatch diagnostic alongside
+        // the probe error context.
         fs::write(
             git_dir.join("info/attributes"),
             b".engram/project.json !text\n",
