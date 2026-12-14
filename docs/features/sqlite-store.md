@@ -407,9 +407,8 @@ native completion counter `work_native_completion_counts` (including its
 independently maintained `native_lifecycle_count`, `latest_lifecycle_position`,
 and `latest_lifecycle_event_id` mirror), and the
 restored-history projections `work_restored_records` (including its cumulative
-`max_explicit_episode` and `untagged_episode_slots` bounds),
-`work_restored_coverage` and `work_restored_binding_state` (per-work row and
-valid-binding state maintained by `AFTER` triggers and verified by `engram doctor`), and
+`max_explicit_episode` and `untagged_episode_slots` bounds, verified directly
+against `objects` by `engram doctor`) and
 `work_restored_evidence` are disposable and
 rebuilt explicitly from verified durable rows and canonical objects.
 Task-sync projections follow the same rule: `work_project_feed_tasks`

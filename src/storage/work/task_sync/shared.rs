@@ -168,30 +168,11 @@ fn note_was_admitted_on(
 /// live correction (tagged or untagged) against the durable planning-member
 /// feed position in O(1) instead of replaying every prior scalar edit or
 /// correction layer.
-#[cfg(test)]
 pub(in crate::storage) fn revised_completion_text(
     connection: &Connection,
     item: &WorkItem,
     original: &crate::WorkGraphSnapshotCompletion,
 ) -> Result<Option<String>, StoreError> {
-    let verified_durable_bounds =
-        super::super::query::verify_restored_projection_dense_coverage(connection, item.work_id)?;
-    revised_completion_text_with_verified_bounds(
-        connection,
-        item,
-        original,
-        &verified_durable_bounds,
-    )
-}
-
-pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
-    connection: &Connection,
-    item: &WorkItem,
-    original: &crate::WorkGraphSnapshotCompletion,
-    verified_durable_bounds: &super::super::query::VerifiedDurableEpisodeBounds,
-) -> Result<Option<String>, StoreError> {
-    // Enforce the caller's verified-bounds token covers this work item.
-    let _ = verified_durable_bounds.bounds_for(item.work_id)?;
     if item.lifecycle != crate::WorkLifecycle::Completed {
         return Ok(None);
     }

@@ -95,14 +95,6 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_run_evidence_run"),
     ("index", "work_run_evidence_work"),
     ("index", "work_run_obligations_run"),
-    ("trigger", "work_restored_objects_cov_after_delete"),
-    ("trigger", "work_restored_objects_cov_after_update"),
-    ("trigger", "work_restored_objects_cov_after_insert"),
-    ("trigger", "work_restored_records_cov_delete"),
-    ("trigger", "work_restored_records_cov_update"),
-    ("trigger", "work_restored_records_cov_insert"),
-    ("table", "work_restored_binding_state"),
-    ("table", "work_restored_coverage"),
     ("index", "work_restored_records_with_notes"),
     ("table", "work_restored_records"),
     ("table", "work_native_completion_counts"),
@@ -147,10 +139,18 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_document_members"),
 ];
 
-/// Historical rebuildable shared-disposal projection objects retired from the
-/// current schema. Recognized only so `doctor --repair-projections` drops them
-/// cleanly during a projection repair; never recreated.
+/// Historical rebuildable projection objects retired from the current schema.
+/// Recognized only so `doctor --repair-projections` drops them cleanly during
+/// a projection repair; never recreated.
 const RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
+    ("trigger", "work_restored_objects_cov_after_delete"),
+    ("trigger", "work_restored_objects_cov_after_update"),
+    ("trigger", "work_restored_objects_cov_after_insert"),
+    ("trigger", "work_restored_records_cov_delete"),
+    ("trigger", "work_restored_records_cov_update"),
+    ("trigger", "work_restored_records_cov_insert"),
+    ("table", "work_restored_binding_state"),
+    ("table", "work_restored_coverage"),
     ("trigger", "work_feed_entries_shared_disposal_cov_delete"),
     ("trigger", "work_feed_entries_shared_disposal_cov_insert"),
     (
@@ -253,6 +253,17 @@ pub(in crate::storage) fn is_rebuildable_schema_object(object_type: &str, name: 
 /// are classified by SQLite's own kind wherever that matters.
 pub(in crate::storage) fn is_rebuilt_projection_table(name: &str) -> bool {
     REBUILDABLE_WORK_SCHEMA_OBJECTS.contains(&("table", name))
+}
+
+/// Historical rebuildable projection objects retired from the current schema
+/// (tables, indexes, and triggers). Used by projection repair and migration
+/// export/import so legacy stores and parent-build export bundles convert
+/// cleanly without recreating retired objects.
+pub(in crate::storage) fn is_retired_rebuildable_schema_object(
+    object_type: &str,
+    name: &str,
+) -> bool {
+    RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS.contains(&(object_type, name))
 }
 
 pub(in crate::storage) fn preflight_schema(
@@ -609,18 +620,6 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
          CREATE INDEX IF NOT EXISTS work_restored_records_with_notes
              ON work_restored_records(work_id, generation_index, record_id)
              WHERE note_count > 0;
-         CREATE TABLE IF NOT EXISTS work_restored_coverage (
-             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
-             row_count INTEGER NOT NULL CHECK(row_count >= 0),
-             valid_binding_count INTEGER NOT NULL CHECK(valid_binding_count >= 0)
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS work_restored_binding_state (
-             work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
-             generation_index INTEGER NOT NULL CHECK(generation_index >= 0),
-             record_id TEXT NOT NULL UNIQUE,
-             is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
-             PRIMARY KEY(work_id, generation_index)
-         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_native_completion_counts (
              work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
              native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
@@ -903,7 +902,6 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
          CREATE INDEX IF NOT EXISTS work_session_state_retention
              ON work_session_state(project_id, updated_at_ms, session_id);",
     )?;
-    connection.execute_batch(WORK_RESTORED_COVERAGE_TRIGGERS_SQL)?;
     super::observation::create_schema(connection)?;
     super::task_sync::evidence::create_schema(connection)?;
     super::task_sync::reconciliation::active::create_schema(connection)?;
@@ -998,18 +996,6 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
          CREATE INDEX IF NOT EXISTS work_restored_records_with_notes
              ON work_restored_records(work_id, generation_index, record_id)
              WHERE note_count > 0;
-         CREATE TABLE IF NOT EXISTS work_restored_coverage (
-             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
-             row_count INTEGER NOT NULL CHECK(row_count >= 0),
-             valid_binding_count INTEGER NOT NULL CHECK(valid_binding_count >= 0)
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS work_restored_binding_state (
-             work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
-             generation_index INTEGER NOT NULL CHECK(generation_index >= 0),
-             record_id TEXT NOT NULL UNIQUE,
-             is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
-             PRIMARY KEY(work_id, generation_index)
-         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_native_completion_counts (
              work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
              native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
@@ -1183,7 +1169,6 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              ON work_task_sync_planning_members(project_id, work_id, position)
              WHERE document_json IS NULL;",
     )?;
-    connection.execute_batch(WORK_RESTORED_COVERAGE_TRIGGERS_SQL)?;
     super::observation::create_schema(connection)?;
     super::task_sync::evidence::create_schema(connection)?;
     super::task_sync::reconciliation::active::create_schema(connection)?;
@@ -1579,416 +1564,6 @@ fn rebuild_restored_projections_on(connection: &Connection) -> Result<Vec<String
     }
     Ok(findings)
 }
-
-const WORK_RESTORED_COVERAGE_TRIGGERS_SQL: &str = "
-CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_insert
-    AFTER INSERT ON work_restored_records
-    BEGIN
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
-               ))
-         WHERE work_id = NEW.work_id
-           AND EXISTS (
-               SELECT 1 FROM work_restored_binding_state
-               WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index;
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE record_id = NEW.record_id
-               ))
-         WHERE work_id = (
-             SELECT work_id FROM work_restored_binding_state
-             WHERE record_id = NEW.record_id
-         );
-        DELETE FROM work_restored_coverage
-         WHERE row_count = 0
-           AND work_id = (
-               SELECT work_id FROM work_restored_binding_state
-               WHERE record_id = NEW.record_id
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE record_id = NEW.record_id;
-        INSERT INTO work_restored_binding_state(work_id, generation_index, record_id, is_valid)
-        VALUES (
-            NEW.work_id,
-            NEW.generation_index,
-            NEW.record_id,
-            EXISTS (
-                SELECT 1
-                FROM work_items AS wi
-                JOIN objects AS o INDEXED BY objects_work_restored_record_binding
-                  ON o.object_id = NEW.record_id
-                 AND o.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.work_id') END = NEW.work_id
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(o.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(o.canonical_json, '$.generation_index') END = NEW.generation_index
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.item.work_id') END = NEW.work_id
-                WHERE wi.work_id = NEW.work_id
-            )
-        );
-        INSERT INTO work_restored_coverage(work_id, row_count, valid_binding_count)
-        VALUES (
-            NEW.work_id,
-            1,
-            (SELECT is_valid FROM work_restored_binding_state
-             WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index)
-        )
-        ON CONFLICT(work_id) DO UPDATE SET
-            row_count = row_count + 1,
-            valid_binding_count = valid_binding_count + excluded.valid_binding_count;
-    END;
-CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_delete
-    AFTER DELETE ON work_restored_records
-    BEGIN
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
-               ))
-         WHERE work_id = OLD.work_id
-           AND EXISTS (
-               SELECT 1 FROM work_restored_binding_state
-               WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index;
-        DELETE FROM work_restored_coverage
-         WHERE work_id = OLD.work_id AND row_count = 0;
-    END;
-CREATE TRIGGER IF NOT EXISTS work_restored_records_cov_update
-    AFTER UPDATE OF work_id, generation_index, record_id ON work_restored_records
-    BEGIN
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
-               ))
-         WHERE work_id = OLD.work_id
-           AND EXISTS (
-               SELECT 1 FROM work_restored_binding_state
-               WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE work_id = OLD.work_id AND generation_index = OLD.generation_index;
-        DELETE FROM work_restored_coverage
-         WHERE work_id = OLD.work_id AND row_count = 0;
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
-               ))
-         WHERE work_id = NEW.work_id
-           AND EXISTS (
-               SELECT 1 FROM work_restored_binding_state
-               WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index;
-        UPDATE work_restored_coverage
-           SET row_count = MAX(0, row_count - 1),
-               valid_binding_count = MAX(0, valid_binding_count - (
-                   SELECT is_valid FROM work_restored_binding_state
-                   WHERE record_id = NEW.record_id
-               ))
-         WHERE work_id = (
-             SELECT work_id FROM work_restored_binding_state
-             WHERE record_id = NEW.record_id
-         );
-        DELETE FROM work_restored_coverage
-         WHERE row_count = 0
-           AND work_id = (
-               SELECT work_id FROM work_restored_binding_state
-               WHERE record_id = NEW.record_id
-           );
-        DELETE FROM work_restored_binding_state
-         WHERE record_id = NEW.record_id;
-        INSERT INTO work_restored_binding_state(work_id, generation_index, record_id, is_valid)
-        VALUES (
-            NEW.work_id,
-            NEW.generation_index,
-            NEW.record_id,
-            EXISTS (
-                SELECT 1
-                FROM work_items AS wi
-                JOIN objects AS o INDEXED BY objects_work_restored_record_binding
-                  ON o.object_id = NEW.record_id
-                 AND o.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.work_id') END = NEW.work_id
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(o.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(o.canonical_json, '$.generation_index') END = NEW.generation_index
-                 AND CASE WHEN json_valid(o.canonical_json) = 1
-                               AND json_type(o.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(o.canonical_json, '$.item.work_id') END = NEW.work_id
-                WHERE wi.work_id = NEW.work_id
-            )
-        );
-        INSERT INTO work_restored_coverage(work_id, row_count, valid_binding_count)
-        VALUES (
-            NEW.work_id,
-            1,
-            (SELECT is_valid FROM work_restored_binding_state
-             WHERE work_id = NEW.work_id AND generation_index = NEW.generation_index)
-        )
-        ON CONFLICT(work_id) DO UPDATE SET
-            row_count = row_count + 1,
-            valid_binding_count = valid_binding_count + excluded.valid_binding_count;
-    END;
-CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_insert
-    AFTER INSERT ON objects
-    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id = NEW.object_id)
-    BEGIN
-        UPDATE work_restored_coverage
-           SET valid_binding_count = valid_binding_count + 1
-         WHERE work_id = (
-             SELECT s.work_id
-             FROM work_restored_binding_state AS s
-             JOIN work_items AS wi ON wi.work_id = s.work_id
-             WHERE s.record_id = NEW.object_id
-               AND s.is_valid = 0
-               AND NEW.object_kind = 'work_restored_record'
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                             AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                        THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
-         );
-        UPDATE work_restored_binding_state
-           SET is_valid = 1
-         WHERE record_id = NEW.object_id
-           AND is_valid = 0
-           AND EXISTS (
-               SELECT 1
-               FROM work_items AS wi
-               WHERE wi.work_id = work_restored_binding_state.work_id
-                 AND NEW.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
-           );
-        UPDATE work_restored_coverage
-           SET valid_binding_count = MAX(0, valid_binding_count - 1)
-         WHERE work_id = (
-             SELECT s.work_id
-             FROM work_restored_binding_state AS s
-             WHERE s.record_id = NEW.object_id
-               AND s.is_valid = 1
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM work_items AS wi
-                   WHERE wi.work_id = s.work_id
-                     AND NEW.object_kind = 'work_restored_record'
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                                   AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                              THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
-               )
-         );
-        UPDATE work_restored_binding_state
-           SET is_valid = 0
-         WHERE record_id = NEW.object_id
-           AND is_valid = 1
-           AND NOT EXISTS (
-               SELECT 1
-               FROM work_items AS wi
-               WHERE wi.work_id = work_restored_binding_state.work_id
-                 AND NEW.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
-           );
-    END;
-CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_update
-    AFTER UPDATE OF object_id, object_kind, canonical_json ON objects
-    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id IN (OLD.object_id, NEW.object_id))
-    BEGIN
-        UPDATE work_restored_coverage
-           SET valid_binding_count = MAX(0, valid_binding_count - 1)
-         WHERE OLD.object_id != NEW.object_id
-           AND work_id = (
-               SELECT s.work_id
-               FROM work_restored_binding_state AS s
-               WHERE s.record_id = OLD.object_id AND s.is_valid = 1
-           );
-        UPDATE work_restored_binding_state
-           SET is_valid = 0
-         WHERE OLD.object_id != NEW.object_id
-           AND record_id = OLD.object_id
-           AND is_valid = 1;
-        UPDATE work_restored_coverage
-           SET valid_binding_count = valid_binding_count + 1
-         WHERE work_id = (
-             SELECT s.work_id
-             FROM work_restored_binding_state AS s
-             JOIN work_items AS wi ON wi.work_id = s.work_id
-             WHERE s.record_id = NEW.object_id
-               AND s.is_valid = 0
-               AND NEW.object_kind = 'work_restored_record'
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                             AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                        THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
-               AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                             AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                        THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
-         );
-        UPDATE work_restored_binding_state
-           SET is_valid = 1
-         WHERE record_id = NEW.object_id
-           AND is_valid = 0
-           AND EXISTS (
-               SELECT 1
-               FROM work_items AS wi
-               WHERE wi.work_id = work_restored_binding_state.work_id
-                 AND NEW.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
-           );
-        UPDATE work_restored_coverage
-           SET valid_binding_count = MAX(0, valid_binding_count - 1)
-         WHERE work_id = (
-             SELECT s.work_id
-             FROM work_restored_binding_state AS s
-             WHERE s.record_id = NEW.object_id
-               AND s.is_valid = 1
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM work_items AS wi
-                   WHERE wi.work_id = s.work_id
-                     AND NEW.object_kind = 'work_restored_record'
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.work_id') END = s.work_id
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                                   AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                              THEN json_extract(NEW.canonical_json, '$.generation_index') END = s.generation_index
-                     AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                                   AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                              THEN json_extract(NEW.canonical_json, '$.item.work_id') END = s.work_id
-               )
-         );
-        UPDATE work_restored_binding_state
-           SET is_valid = 0
-         WHERE record_id = NEW.object_id
-           AND is_valid = 1
-           AND NOT EXISTS (
-               SELECT 1
-               FROM work_items AS wi
-               WHERE wi.work_id = work_restored_binding_state.work_id
-                 AND NEW.object_kind = 'work_restored_record'
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.project_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.project_id') END = wi.project_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.work_id') END = work_restored_binding_state.work_id
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.generation_index') = 'integer'
-                               AND typeof(json_extract(NEW.canonical_json, '$.generation_index')) = 'integer'
-                          THEN json_extract(NEW.canonical_json, '$.generation_index') END = work_restored_binding_state.generation_index
-                 AND CASE WHEN json_valid(NEW.canonical_json) = 1
-                               AND json_type(NEW.canonical_json, '$.item.work_id') = 'text'
-                          THEN json_extract(NEW.canonical_json, '$.item.work_id') END = work_restored_binding_state.work_id
-           );
-    END;
-CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_delete
-    AFTER DELETE ON objects
-    WHEN EXISTS (SELECT 1 FROM work_restored_binding_state WHERE record_id = OLD.object_id)
-    BEGIN
-        UPDATE work_restored_coverage
-           SET valid_binding_count = MAX(0, valid_binding_count - 1)
-         WHERE work_id = (
-             SELECT s.work_id
-             FROM work_restored_binding_state AS s
-             WHERE s.record_id = OLD.object_id AND s.is_valid = 1
-         );
-        UPDATE work_restored_binding_state
-           SET is_valid = 0
-         WHERE record_id = OLD.object_id AND is_valid = 1;
-    END;";
 
 pub(in crate::storage) const REBUILD_NATIVE_COMPLETION_COUNTS_SQL: &str = "SELECT entry.feed_id,
             entry.work_id,

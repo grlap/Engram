@@ -750,7 +750,6 @@ fn seed_restored_projection_expectations(
                 .collect::<Result<HashSet<_>, _>>()?
         };
     let mut next_generation = HashMap::<WorkId, i64>::new();
-    let mut expected_binding_state = HashMap::<(String, i64), String>::new();
     let mut saw_local = HashSet::<WorkId>::new();
     let mut prev_episode_stats = HashMap::<
         WorkId,
@@ -827,10 +826,6 @@ fn seed_restored_projection_expectations(
             continue;
         };
         *expected_generation += 1;
-        expected_binding_state.insert(
-            (work_id.0.to_string(), generation),
-            hash.as_str().to_owned(),
-        );
         // Audit every inherited notice, including captures omitted by bounded
         // reads. No native proposal objects are created when history is restored.
         let source_audit = load_work_item(connection, work_id).and_then(|item| {
@@ -1052,83 +1047,6 @@ fn seed_restored_projection_expectations(
         relation_bases.insert(work_id, restored_basis);
     }
 
-    // Verify incrementally maintained `work_restored_coverage` against canonical counts.
-    let mut expected_coverage = HashMap::<String, i64>::new();
-    for (work_id, &count) in &next_generation {
-        if count > 0 {
-            expected_coverage.insert(work_id.0.to_string(), count);
-        }
-    }
-    let stored_coverage = connection
-        .prepare(
-            "SELECT work_id, row_count, valid_binding_count
-             FROM work_restored_coverage
-             ORDER BY work_id",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut seen_coverage = HashSet::with_capacity(stored_coverage.len());
-    for (work_id, row_count, valid_binding_count) in stored_coverage {
-        *checked += 1;
-        seen_coverage.insert(work_id.clone());
-        if expected_coverage.get(&work_id) != Some(&row_count) || valid_binding_count != row_count {
-            invalid.push(format!("work_restored_coverage:{work_id}"));
-        }
-    }
-    let mut missing_coverage: Vec<&String> = expected_coverage
-        .keys()
-        .filter(|work_id| !seen_coverage.contains(*work_id))
-        .collect();
-    missing_coverage.sort();
-    for work_id in missing_coverage {
-        *checked += 1;
-        invalid.push(format!("work_restored_coverage:{work_id}"));
-    }
-
-    // Verify incrementally maintained `work_restored_binding_state` against canonical rows.
-    let stored_binding_state = connection
-        .prepare(
-            "SELECT work_id, generation_index, record_id, is_valid
-             FROM work_restored_binding_state
-             ORDER BY work_id, generation_index",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut seen_binding_state = HashSet::with_capacity(stored_binding_state.len());
-    for (work_id, generation_index, record_id, is_valid) in stored_binding_state {
-        *checked += 1;
-        let key = (work_id.clone(), generation_index);
-        seen_binding_state.insert(key.clone());
-        if expected_binding_state.get(&key) != Some(&record_id) || is_valid != 1 {
-            invalid.push(format!(
-                "work_restored_binding_state:{work_id}:{generation_index}"
-            ));
-        }
-    }
-    let mut missing_binding_state: Vec<&(String, i64)> = expected_binding_state
-        .keys()
-        .filter(|key| !seen_binding_state.contains(*key))
-        .collect();
-    missing_binding_state.sort();
-    for (work_id, generation_index) in missing_binding_state {
-        *checked += 1;
-        invalid.push(format!(
-            "work_restored_binding_state:{work_id}:{generation_index}"
-        ));
-    }
     Ok(prev_episode_stats)
 }
 

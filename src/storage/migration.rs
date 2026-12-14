@@ -344,6 +344,10 @@ const UNDECLARED_INDEX: &str =
     "index this build does not declare; the new store has the current indexes";
 const REBUILT_PROJECTION: &str =
     "rebuilt projection; import starts it empty and repair derives it again";
+const RETIRED_REBUILT_PROJECTION: &str =
+    "retired rebuilt projection; import drops it without recreating it";
+const RETIRED_PROJECTION_OBJECT: &str =
+    "retired projection index or trigger; the new store no longer creates it";
 const DELIVERY_BOOKKEEPING: &str =
     "delivery bookkeeping; import starts it empty and each session re-announces once";
 
@@ -405,6 +409,12 @@ fn source_tables(
                 name: name.clone(),
                 reason: rebuilt_reason(name),
             }),
+            "table" if super::work::is_retired_rebuildable_schema_object("table", name) => {
+                rebuilt.push(DerivedTable {
+                    name: name.clone(),
+                    reason: RETIRED_REBUILT_PROJECTION,
+                });
+            }
             "table" => tables.push(ordinary_table(connection, name.clone())?),
             // A virtual table must be one of the search indexes by name. A name
             // that merely starts with one, such as `object_fts_extra`, is not.
@@ -502,6 +512,14 @@ fn non_table_objects(connection: &Connection) -> Result<Vec<LeftOut>, MigrationE
             .iter()
             .any(|declared| declared.object_type == kind && declared.name == name)
         {
+            continue;
+        }
+        if super::work::is_retired_rebuildable_schema_object(&kind, &name) {
+            left_out.push(LeftOut {
+                name,
+                rows: 0,
+                reason: RETIRED_PROJECTION_OBJECT.into(),
+            });
             continue;
         }
         if kind == "trigger" {
@@ -1244,6 +1262,19 @@ fn admit_left_out(
         Some(_) => false,
         None => {
             if entry.rows == 0 && entry.reason == UNDECLARED_INDEX {
+                return Ok(());
+            }
+            if super::work::is_retired_rebuildable_schema_object("table", name)
+                && (entry.reason == REBUILT_PROJECTION
+                    || entry.reason == RETIRED_REBUILT_PROJECTION)
+            {
+                return Ok(());
+            }
+            if entry.rows == 0
+                && (super::work::is_retired_rebuildable_schema_object("trigger", name)
+                    || super::work::is_retired_rebuildable_schema_object("index", name))
+                && (entry.reason == RETIRED_PROJECTION_OBJECT || entry.reason == UNDECLARED_INDEX)
+            {
                 return Ok(());
             }
             return Err(refused(format!(
