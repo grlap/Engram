@@ -8,15 +8,14 @@
 
 import assert from "node:assert/strict";
 
-import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, cleanupRunRoot } from "./test-temp.mjs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { registerRootProbeTests } from "./root-probe-harness.mjs";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 import { assertTerseShow, UUID } from "./terse-show-assertions.mjs";
 

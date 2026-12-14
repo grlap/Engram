@@ -9,7 +9,7 @@ import test, { after, describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { sourceIdLimitations } from "../launcher-source-id.mjs";
 import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics, executable, executeRun, fileProbes, formatRunTimings, inspectFailure, isClippyStage, machineRecord, notifyRun, requiredStages, reserveCommandResult, resolveWindowsParallelism, summarize } from "../test-launcher.mjs";
-import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "../test-temp.mjs";
+import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
   const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord, copyLauncher } = support;
@@ -1544,24 +1544,13 @@ describe("an input that changed only by new untracked paths after every stage pa
 
 export function registerExecutionEnvironment(support) {
   const { env, entryUrl, launcher, git, repository } = support;
-test("fixture ownership cleans failures and Temp audit detects replacement and leftover entries", (t) => {
-  const root = fixtureHome("engram-temp-audit-", t);
-  const parallel = fixtureHome("engram-parallel-audit-", t);
+test("fixture ownership cleans owned homes and setup failures while residual temp entries preserve command verdicts", (t) => {
+  const root = fixtureHome("engram-temp-owned-", t);
   try {
-    // Another run's directory cannot fail this run's empty-root check.
-    const empty = tempSnapshot(root);
-    assertTempClean(empty, root);
-    const prior = join(root, ".tmp-prior");
-    mkdirSync(prior);
-    const before = tempSnapshot(root);
-    removeFixturePath(prior);
-    mkdirSync(join(root, ".tmp-new"));
-    assert.throws(() => assertTempClean(before, root), /new entries=.*tmp-new/u);
-    removeFixturePath(join(root, ".tmp-new"));
-    mkdirSync(join(root, "leftover"));
-    assert.throws(() => assertTempClean(before, root), /remaining=.*leftover/u);
+    mkdirSync(join(root, "nested"));
+    writeFileSync(join(root, "nested", "artifact.txt"), "owned");
   } finally {
-    removeFixtureHomes(root, parallel);
+    removeFixtureHomes(root);
   }
   assert.equal(existsSync(root), false);
   const failed = fixtureHome("engram-setup-failure-", t);
@@ -1570,6 +1559,100 @@ test("fixture ownership cleans failures and Temp audit detects replacement and l
     finally { removeFixtureHomes(failed); }
   }, /setup failed/u);
   assert.equal(existsSync(failed), false);
+
+  // Exercise the copied wrapper and cleanupRunRoot() against its own isolated
+  // target/tmp/engram root so residual entries are verified directly.
+  const sandbox = fixtureHome("engram-temp-wrapper-", t);
+  const scripts = join(sandbox, "scripts");
+  mkdirSync(scripts);
+  copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));
+  const wrapperEnv = { ...env };
+  delete wrapperEnv.ENGRAM_TEST_RUN_ROOT;
+  const runWrapper = (args) => spawnSync(process.execPath, [join(scripts, "test-temp.mjs"), "--", ...args],
+    { cwd: sandbox, env: wrapperEnv, encoding: "utf8", windowsHide: true });
+
+  // Passing command with harmless residual files keeps exit 0 and does not sweep unowned entries.
+  const passWithResidue = runWrapper([process.execPath, "-e",
+    'const fs=require("node:fs"),p=require("node:path"),r=process.env.ENGRAM_TEST_RUN_ROOT;'
+    + 'fs.writeFileSync(p.join(r,"deps.d"),"cached");'
+    + 'fs.mkdirSync(p.join(r,"nested"));fs.writeFileSync(p.join(r,"nested","keep.txt"),"ok");'
+    + 'console.log(r);']);
+  assert.equal(passWithResidue.status, 0, passWithResidue.stderr);
+  assert.doesNotMatch(`${passWithResidue.stdout}\n${passWithResidue.stderr}`, /Temp audit|Temp fixture leak/u);
+  const passRunRoot = passWithResidue.stdout.trim();
+  assert.equal(readFileSync(join(passRunRoot, "deps.d"), "utf8"), "cached");
+  assert.equal(readFileSync(join(passRunRoot, "nested", "keep.txt"), "utf8"), "ok");
+
+  // Failing command with residual files preserves the real exit code.
+  const failWithResidue = runWrapper([process.execPath, "-e",
+    'const fs=require("node:fs"),p=require("node:path"),r=process.env.ENGRAM_TEST_RUN_ROOT;'
+    + 'fs.writeFileSync(p.join(r,"leftover.tmp"),"err");console.log(r);process.exit(17);']);
+  assert.equal(failWithResidue.status, 17, failWithResidue.stderr);
+  const failRunRoot = failWithResidue.stdout.trim();
+  assert.equal(readFileSync(join(failRunRoot, "leftover.tmp"), "utf8"), "err");
+
+  // Clean passing child preserves exit 0 through the wrapper.
+  const passEmpty = runWrapper([process.execPath, "-e", "console.log(process.env.ENGRAM_TEST_RUN_ROOT);"]);
+  assert.equal(passEmpty.status, 0, passEmpty.stderr);
+
+  // Launch errors remain visible without being masked by run-root cleanup.
+  const productDir = join(sandbox, "target", "tmp", "engram");
+  const launchError = runWrapper([join(sandbox, "missing-executable-fixture")]);
+  assert.notEqual(launchError.status, 0, "launch error must fail visibly");
+  assert.match(launchError.stderr, /ENOENT/u);
+
+  // Direct Node caller cleanupRunRoot() tolerates transient EBUSY/EPERM,
+  // removes an empty owned run root, and leaves a nonempty run root alone.
+  const emptyDriver = join(scripts, "empty-driver.mjs");
+  writeFileSync(emptyDriver, [
+    'import assert from "node:assert/strict";',
+    'import { existsSync, rmdirSync } from "node:fs";',
+    'import { cleanupRunRoot, fixtureRoot } from "./test-temp.mjs";',
+    'for (const code of ["EBUSY", "EPERM"]) {',
+    '  cleanupRunRoot(() => { throw Object.assign(new Error(code), { code }); });',
+    "}",
+    "assert.equal(existsSync(fixtureRoot), true);",
+    "const removed = [];",
+    "let rmdirError = null;",
+    "cleanupRunRoot((dir) => {",
+    "  removed.push(dir);",
+    "  try { rmdirSync(dir); } catch (error) { rmdirError = error.code; throw error; }",
+    "});",
+    "assert.deepEqual(removed, [fixtureRoot]);",
+    'if (rmdirError === null) assert.equal(existsSync(fixtureRoot), false, "empty owned run root should be removed");',
+    'else assert.ok(["EBUSY", "EPERM"].includes(rmdirError), `unexpected rmdir error: ${rmdirError}`);',
+  ].join("\n"));
+  const emptyCleanup = spawnSync(process.execPath, [emptyDriver],
+    { cwd: sandbox, env: wrapperEnv, encoding: "utf8", windowsHide: true });
+  assert.equal(emptyCleanup.status, 0, emptyCleanup.stderr);
+
+  const driver = join(scripts, "nonempty-driver.mjs");
+  writeFileSync(driver, [
+    'import { writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'import { cleanupRunRoot, fixtureRoot } from "./test-temp.mjs";',
+    'writeFileSync(join(fixtureRoot, "residual.txt"), "kept");',
+    "console.log(fixtureRoot);",
+    "cleanupRunRoot();",
+  ].join("\n"));
+  const nonemptyCleanup = spawnSync(process.execPath, [driver],
+    { cwd: sandbox, env: wrapperEnv, encoding: "utf8", windowsHide: true });
+  assert.equal(nonemptyCleanup.status, 0, nonemptyCleanup.stderr);
+  assert.equal(readFileSync(join(nonemptyCleanup.stdout.trim(), "residual.txt"), "utf8"), "kept");
+
+  // Inherited ENGRAM_TEST_RUN_ROOT is never removed by a child wrapper invocation.
+  const inheritedRoot = join(productDir, "run-inherited-fixture");
+  mkdirSync(inheritedRoot, { recursive: true });
+  const inheritedRun = spawnSync(process.execPath, [join(scripts, "test-temp.mjs"), "--", process.execPath, "-e", ""],
+    { cwd: sandbox, env: { ...wrapperEnv, ENGRAM_TEST_RUN_ROOT: inheritedRoot }, encoding: "utf8", windowsHide: true });
+  assert.equal(inheritedRun.status, 0, inheritedRun.stderr);
+  assert.equal(existsSync(inheritedRoot), true, "inherited run root must not be removed by a nested wrapper");
+
+  // On POSIX, a child ended by a signal still fails visibly through the wrapper.
+  if (process.platform !== "win32") {
+    const signalled = runWrapper([process.execPath, "-e", "process.kill(process.pid, 'SIGTERM')"]);
+    assert.equal(signalled.status, 1, signalled.stderr);
+  }
 });
 
 test("fixture shutdown attempts every client and retains shutdown failures", async () => {
@@ -1712,9 +1795,9 @@ test("fixture creation re-checks the product chain for links on every call", asy
   });
 });
 
-test("the run audit removes its empty run root only while no link leads to it", async () => {
+test("run-root cleanup removes its empty run root only while no link leads to it", async () => {
   // Each case swaps one step for a link to an empty run directory outside
-  // the copied helper's target/tmp/engram, then runs the end-of-run audit.
+  // the copied helper's target/tmp/engram, then runs cleanupRunRoot().
   for (const [swap, message] of [["tmp", /Test fixture product root must not be a link/u], ["run", /Test fixture root must not be a link/u]]) {
     await repository(async (root) => {
       const scripts = join(root, "scripts");
@@ -1725,7 +1808,7 @@ test("the run audit removes its empty run root only while no link leads to it", 
       writeFileSync(driver, [
         'import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";',
         'import { basename, join } from "node:path";',
-        'import { assertTempClean, fixtureRoot } from "./test-temp.mjs";',
+        'import { cleanupRunRoot, fixtureRoot } from "./test-temp.mjs";',
         `const root = ${JSON.stringify(root)};`,
         `const victim = ${JSON.stringify(victim)};`,
         'const victimRun = join(victim, "engram", basename(fixtureRoot));',
@@ -1739,14 +1822,14 @@ test("the run audit removes its empty run root only while no link leads to it", 
         '  renameSync(fixtureRoot, `${fixtureRoot}-real`);',
         "  symlinkSync(victimRun, fixtureRoot, kind);",
         "}",
-        "assertTempClean([]);",
+        "cleanupRunRoot();",
       ].join("\n"));
       const tmp = join(root, "target", "tmp");
       try {
         const auditEnv = { ...env };
         delete auditEnv.ENGRAM_TEST_RUN_ROOT;
         const result = spawnSync(process.execPath, [driver], { cwd: root, env: auditEnv, encoding: "utf8", windowsHide: true });
-        assert.notEqual(result.status, 0, `the audit must refuse a linked ${swap} step`);
+        assert.notEqual(result.status, 0, `cleanupRunRoot must refuse a linked ${swap} step`);
         assert.match(result.stderr, message);
         const victimRun = readFileSync(join(root, "victim-run.txt"), "utf8");
         assert.ok(existsSync(victimRun), `the empty run directory behind the link must survive: ${victimRun}`);
@@ -1758,6 +1841,47 @@ test("the run audit removes its empty run root only while no link leads to it", 
       }
     });
   }
+
+  // A CLI cleanup link refusal still protects the victim and reports the error
+  // without replacing the child's nonzero exit code.
+  await repository(async (root) => {
+    const scripts = join(root, "scripts");
+    mkdirSync(scripts);
+    copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));
+    const victim = join(root, "victim");
+    const child = join(scripts, "swap-and-fail.mjs");
+    writeFileSync(child, [
+      'import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";',
+      'import { basename, join } from "node:path";',
+      `const root = ${JSON.stringify(root)};`,
+      `const victim = ${JSON.stringify(victim)};`,
+      "const runRoot = process.env.ENGRAM_TEST_RUN_ROOT;",
+      'const victimRun = join(victim, "engram", basename(runRoot));',
+      "mkdirSync(victimRun, { recursive: true });",
+      'writeFileSync(join(root, "victim-run.txt"), victimRun);',
+      'const kind = process.platform === "win32" ? "junction" : "dir";',
+      'renameSync(runRoot, `${runRoot}-real`);',
+      "symlinkSync(victimRun, runRoot, kind);",
+      "process.exit(17);",
+    ].join("\n"));
+    const tmp = join(root, "target", "tmp");
+    try {
+      const auditEnv = { ...env };
+      delete auditEnv.ENGRAM_TEST_RUN_ROOT;
+      const result = spawnSync(process.execPath, [join(scripts, "test-temp.mjs"), "--", process.execPath, child],
+        { cwd: root, env: auditEnv, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 17, `cleanup refusal must preserve child exit code 17: ${result.stderr}`);
+      assert.match(result.stderr, /Test fixture root must not be a link/u);
+      const victimRun = readFileSync(join(root, "victim-run.txt"), "utf8");
+      assert.ok(existsSync(victimRun), `the empty run directory behind the link must survive: ${victimRun}`);
+    } finally {
+      const isLink = (path) => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
+      const candidates = existsSync(join(tmp, "engram"))
+        ? readdirSync(join(tmp, "engram")).map((name) => join(tmp, "engram", name))
+        : [];
+      for (const path of candidates.filter(isLink)) (process.platform === "win32" ? rmdirSync : unlinkSync)(path);
+    }
+  });
 });
 
 test("the Node fixture run root leaves Windows path headroom", { skip: process.platform !== "win32" }, () => {

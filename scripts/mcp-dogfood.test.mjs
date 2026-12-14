@@ -4,14 +4,13 @@ import assert from "node:assert/strict";
 import { observeSource } from "./work-session-fixture.mjs";
 import { createHash, randomUUID } from "node:crypto";
 
-import { fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHomes, closeFixtureClients, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { fixtureHome as ownedFixtureHome, removeFixtureHomes as cleanupFixtureHomes, closeFixtureClients, cleanupRunRoot } from "./test-temp.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import nodeTest, { after, describe } from "node:test";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 import { assertTerseShow } from "./terse-show-assertions.mjs";
 

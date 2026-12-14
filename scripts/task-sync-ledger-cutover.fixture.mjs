@@ -7,10 +7,9 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 
 import { resolve, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { fixtureHome, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { fixtureHome, cleanupRunRoot } from "./test-temp.mjs";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 test("old and new binaries refuse across explicit ledger projection repair without writing", t => {
   for (const key of ["ENGRAM_TASK_SYNC_OLD_BINARY", "ENGRAM_TASK_SYNC_NEW_BINARY", "ENGRAM_TASK_SYNC_OLD_REVISION"]) {

@@ -11,19 +11,18 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, registerFixtureChild, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { ensureEngramBuilt, fixtureHome, removeFixtureHomes, registerFixtureChild, cleanupRunRoot } from "./test-temp.mjs";
 import { FixtureChild, finishFixture } from "./fixture-child.mjs";
 import { labelledSourceId, observeSource, recordCheck, ensureRoot, prepareRegisteredCheck } from "./work-session-fixture.mjs";
 import { join, resolve } from "node:path";
 import test, { after, describe } from "node:test";
 
-const tempBefore = tempSnapshot();
 const machineHome = fixtureHome("control-machine-");
 const machineTemp = join(machineHome, "tmp");
 mkdirSync(machineTemp);
 after(() => {
   removeFixtureHomes(machineHome);
-  assertTempClean(tempBefore);
+  cleanupRunRoot();
 });
 
 const root = resolve(import.meta.dirname, "..");

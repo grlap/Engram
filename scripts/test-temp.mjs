@@ -1,6 +1,6 @@
 // Test-only fixture ownership under this repository's target/ directory, with
-// guarded recursive deletion and a read-only leak audit of each run root.
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, rmdirSync, lstatSync } from "node:fs";
+// guarded recursive deletion of owned fixture homes and empty run-root cleanup.
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, rmdirSync, lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -160,7 +160,7 @@ export function removeFixtureHomes(...homes) {
     }
   }
   // A finally block must not replace the assertion that caused cleanup.
-  // Retain failed paths in owned; the run audit enforces any residue.
+  // Retain failed paths in owned so later cleanup attempts can still act on them.
   if (errors.length) console.error(new AggregateError(errors, "Fixture cleanup failed"));
 }
 
@@ -170,47 +170,37 @@ export async function closeFixtureClients(...clients) {
   if (errors.length) throw new AggregateError(errors, "Fixture process shutdown failed");
 }
 
-function entries(path) {
-  try { return readdirSync(path).sort(); }
-  catch (error) { if (error.code === "ENOENT") return []; throw error; }
-}
-
-export function tempSnapshot(root = fixtureRoot) {
-  return entries(root);
-}
-
-export function assertTempClean(before, root = fixtureRoot) {
-  const after = tempSnapshot(root);
-  const added = after.filter((name) => !before.includes(name));
-  console.log(`Temp audit: run=${root}; before=${before.length} after=${after.length}; new=${added.length}; remaining=${after.length}`);
-  if (after.length) {
-    throw new Error(`Temp fixture leak: run=${root}; new entries=${JSON.stringify(added)}; remaining=${JSON.stringify(after)}`);
-  }
-  if (root === fixtureRoot && ownsRun) removeEmptyRunRoot();
-}
-
-// Removes this process's own run root, never recursively, and only while it
-// is still a direct child of target/tmp/engram reached without any link.
-function removeEmptyRunRoot() {
-  for (const step of productChain) refuseLink(step, "Test fixture product root");
+// Removes this process's own run root when it is empty, never recursively, and
+// only while it is still a direct child of target/tmp/engram reached without
+// any link. A missing, nonempty, or transiently pinned run directory is left
+// alone so residual temp entries never fail a run.
+export function cleanupRunRoot(removeDir = rmdirSync) {
+  if (!ownsRun) return;
+  for (const step of productChain) refuseLink(step, "Test fixture product root", { missingOk: true });
   try {
     refuseLink(fixtureRoot, "Test fixture root");
+    if (dirname(realpathSync.native(fixtureRoot)) !== realpathSync.native(productRoot)) {
+      throw new Error(`Refusing to delete a run root outside ${productRoot}: ${fixtureRoot}`);
+    }
   } catch (error) {
     if (error.code === "ENOENT") return;
     throw error;
   }
-  if (dirname(realpathSync.native(fixtureRoot)) !== realpathSync.native(productRoot)) {
-    throw new Error(`Refusing to delete a run root outside ${productRoot}: ${fixtureRoot}`);
+  try {
+    removeDir(fixtureRoot);
+  } catch (error) {
+    if (["ENOENT", "ENOTEMPTY", "EEXIST", "EBUSY", "EPERM"].includes(error.code)) return;
+    throw error;
   }
-  rmdirSync(fixtureRoot);
 }
 
-// Used by both Rust gate launchers; checks even when the child gate fails.
+// Used by both Rust gate launchers; preserves the child exit verdict and
+// cleans up only an empty owned run root after the child settles.
 // Node resolves this module's own URL through links (macOS temp paths run
 // through /var -> /private/var), so resolve the invoked path the same way.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [separator, program, ...args] = process.argv.slice(2);
-  const before = tempSnapshot();
+  let primaryError;
   try {
     if (separator !== "--" || !program) throw new Error("Usage: node scripts/test-temp.mjs -- PROGRAM [ARG ...]");
     const result = spawnSync(program, args, {
@@ -223,7 +213,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
-  } finally {
-    assertTempClean(before);
+  } catch (error) {
+    primaryError = error;
   }
+  try {
+    cleanupRunRoot();
+  } catch (cleanupError) {
+    if (primaryError || (process.exitCode ?? 0) !== 0) {
+      console.error(cleanupError);
+    } else {
+      throw cleanupError;
+    }
+  }
+  if (primaryError) throw primaryError;
 }

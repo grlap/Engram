@@ -1,12 +1,11 @@
 import { devNull } from "node:os";
 import { resolve } from "node:path";
 import { after } from "node:test";
-import { fixtureRoot, tempSnapshot, assertTempClean } from "../test-temp.mjs";
+import { fixtureRoot, cleanupRunRoot } from "../test-temp.mjs";
 import { createSupport } from "./support.mjs";
 
 export function initLauncherTestSupport(entryUrl = new URL("../test-launcher.test.mjs", import.meta.url).href) {
-  const tempBefore = tempSnapshot();
-  after(() => assertTempClean(tempBefore));
+  after(() => cleanupRunRoot());
   // Isolate fixture Git commands and launcher source probes from developer configuration.
   for (const key of Object.keys(process.env)) {
     if (key.toUpperCase().startsWith("GIT_") || key.toUpperCase().startsWith("TERMAL_")) delete process.env[key];

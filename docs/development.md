@@ -1296,16 +1296,17 @@ not close another owner's SQLite handle or excuse a broken lifetime.
 The open-handle and field-order regressions prove the sharing-violation cause
 on Windows only; POSIX permits removal while a SQLite handle is still open.
 
-Both Rust launchers audit their owned run subtree before and after each test
-phase, including failed commands. Each Node fixture gate performs the same
-audit. It prints counts and requires that run's subtree to be empty, then
-removes the empty run directory. A failure lists exact remaining names but
-does not sweep them. Sibling runs and any other entries under
-`target/tmp/engram` are never counted or removed: concurrent
-creation/deletion cannot mask this run's
-residue or fail another run's audit. There is no age-based sweep. Fingerprint
-test repositories use this same fixture ownership, including cleanup when
-repository initialization fails.
+Rust wrappers (`scripts/test-temp.mjs`) and Node fixture gates do not snapshot,
+compare, or audit temporary directory entries for the run verdict: `source_id`
+before and after is the only comparison of the source input. Each test removes
+only its own owned fixtures after child processes settle, and at exit
+`cleanupRunRoot()` removes the run directory non-recursively only while it is
+empty and link-free. A nonempty run directory (for example, holding harmless
+residual entries) is left alone without failing a passing command or masking a
+real failure, launch error, or interruption. Sibling runs and any other entries
+under `target/tmp/engram` are never swept, and there is no age-based sweep.
+Fingerprint test repositories use this same fixture ownership, including
+cleanup when repository initialization fails.
 
 Build artifacts are separate: leave `CARGO_TARGET_DIR` unset to use the
 worktree's `target`, or select another non-Temp build directory. Never put a

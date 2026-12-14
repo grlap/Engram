@@ -246,7 +246,7 @@ test("entry points run their main path when invoked through a directory link", a
     delete auditEnv.ENGRAM_TEST_RUN_ROOT;
     const audited = spawnSync(process.execPath, [join(linked, "test-temp.mjs")],
       { cwd: root, env: auditEnv, encoding: "utf8", windowsHide: true });
-    assert.equal(audited.status, 1, `temp audit skipped its main path: ${audited.stderr}`);
+    assert.equal(audited.status, 1, `test-temp skipped its main path: ${audited.stderr}`);
     assert.match(audited.stderr, /Usage: node scripts\/test-temp\.mjs -- PROGRAM/u);
   });
 });

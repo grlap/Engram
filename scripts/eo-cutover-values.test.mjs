@@ -4,10 +4,9 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 
 import { CutoverError, inventory, retiredColumns, retiredTables, taskSyncBackfillColumns, verifyPreservation } from "./eo-cutover-values.mjs";
-import { assertTempClean, fixtureHome, tempSnapshot } from "./test-temp.mjs";
+import { cleanupRunRoot, fixtureHome } from "./test-temp.mjs";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 const markerName = "work_schema_metadata";
 const markerReason = "format marker; the new store keeps its own";

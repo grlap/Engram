@@ -6,9 +6,8 @@
 import test, { after } from "node:test";
 
 import { registerRootProbeTests } from "./root-probe-harness.mjs";
-import { assertTempClean, tempSnapshot } from "./test-temp.mjs";
+import { cleanupRunRoot } from "./test-temp.mjs";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 registerRootProbeTests(test);

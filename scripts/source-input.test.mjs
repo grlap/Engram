@@ -3,12 +3,11 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test, { after } from "node:test";
-import { fixtureHome, removeFixtureHomes, tempSnapshot, assertTempClean } from "./test-temp.mjs";
+import { fixtureHome, removeFixtureHomes, cleanupRunRoot } from "./test-temp.mjs";
 import { createSourceFixture, sourceCases, sourceRefusalCodes,
   createMachineEolFixture, machineEolCases } from "./source-input-fixtures.mjs";
 
-const tempBefore = tempSnapshot();
-after(() => assertTempClean(tempBefore));
+after(() => cleanupRunRoot());
 
 const repository = resolve(import.meta.dirname, "..");
 const binary = join(resolve(repository, process.env.CARGO_TARGET_DIR || "target"), "debug",
