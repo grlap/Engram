@@ -31,7 +31,6 @@ pub(crate) use query::BEFORE_QUERY;
 pub(crate) use query::Failure as QueryFailure;
 pub(crate) use query::StderrPolicy as QueryStderrPolicy;
 pub(crate) use query::run as query;
-#[cfg(test)]
 pub(crate) use query::run_command as run_query_command;
 #[cfg(any(test, debug_assertions))]
 pub(crate) use query::run_command_unbounded as run_query_command_unbounded;

@@ -172,7 +172,6 @@ enum QueryDeadline {
 
 /// Run an already isolated local query with the same output and time bounds.
 /// The caller owns its Git configuration and fixed argument vector.
-#[cfg(test)]
 pub(crate) fn run_command(
     command: std::process::Command,
     command_name: &str,
