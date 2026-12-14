@@ -12,7 +12,7 @@ import { asOneOperation, namedIfSlow, warningSink, warnWhileRunning } from "../o
 import { createRun, executeRun, notifyRun, runStage, summarize } from "../test-launcher.mjs";
 
 export function registerRegistrationTests(support) {
-  const { env, stage, json, git, repository, copyLauncher } = support;
+  const { env, stage, json, git, scratch, repository, copyLauncher } = support;
   const localLoopbackLauncher = async (root) => {
     const local = copyLauncher(root, undefined, { disableRegistrationBudget: true });
     const launcher = await import(pathToFileURL(local).href);
@@ -65,7 +65,7 @@ test("registration confirms the canonical paths of a mixed-case checkout", async
 });
 
 test("registration distinguishes real case-sensitive roots and run directories", async (t) => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const parent = join(root, "case-sensitive");
     mkdirSync(parent);
     if (process.platform === "win32") {
@@ -222,7 +222,7 @@ test("registration fallback preserves stage execution, terminal results and noti
 });
 
 test("registration refuses malformed or unavailable context locally without a host call", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const request = { runId: randomUUID(), root, owner: "fixture-owner" };
     const forbidden = { fetch: () => assert.fail("no host call for unavailable context") };
     assert.equal((await registerTestRun(request, root, {}, forbidden)).state, "untracked");
@@ -357,7 +357,7 @@ test("registration preserves bounded POST refusal diagnostics in metadata and su
 });
 
 test("registration refusal bodies are bounded and never dumped as diagnostics", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const request = { runId: randomUUID(), root, owner: "fixture-owner" };
     for (const reply of [() => new Response(null, { status: 403 }),
       () => new Response("private raw body", { status: 403 }),
@@ -389,7 +389,7 @@ test("registration refusal bodies are bounded and never dumped as diagnostics", 
 });
 
 test("registration retains refusal status when its body exhausts the shared budget", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     let signal, calls = 0;
     const result = await registerTestRun({ runId: randomUUID(), root, owner: "fixture-owner" }, root, registrationEnv,
       { budgetMs: 10, fetch: async (_url, options) => {
@@ -408,7 +408,7 @@ test("registration retains refusal status when its body exhausts the shared budg
 // A host that answers only after ten seconds is still waited for, and the wait
 // says so once on stderr. The test owns the timers; no real ten seconds pass.
 test("a registration still unanswered after ten seconds warns once and still registers", async (t) => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const request = { runId: randomUUID(), root, owner: "fixture-owner", creatorPid: process.pid,
       started: new Date().toISOString(), detached: true, stages: [] };
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -436,7 +436,7 @@ test("a registration still unanswered after ten seconds warns once and still reg
 // silent; after eight seconds spent registering, the confirmation's third
 // second is the handshake's eleventh and warns. The test owns the timers.
 test("a detached confirmation continues the registration's one warning", async (t) => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const request = { runId: randomUUID(), root, owner: "fixture-owner", creatorPid: process.pid,
       started: new Date().toISOString(), detached: true, stages: [] };
     const answer = (options) => response(options.method === "POST" ? registrationAck(request) : registrationQuery(request, root));
@@ -911,7 +911,7 @@ test("a blocking call still running at its warning time is named once while it r
 });
 
 test("registration validates exact replies, retries only ambiguous transport, and bounds stalled requests and bodies", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const request = { runId: randomUUID(), root, owner: "fixture-owner", creatorPid: process.pid,
       started: new Date().toISOString(), detached: true, stages: [] };
     for (const reply of [() => response({}, 503), () => response({ ...registrationAck(request), runId: "other" }),

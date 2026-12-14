@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { completionMetadata, createRun, diagnostics, executeRun, extractStageTimings, formatRunTimings, heartbeatStaleAfterMs, inspectFailure, notifyRun, requiredStages, summarize, writeRunTimings } from "../test-launcher.mjs";
 
 export function registerCompletionDiagnostics(support) {
-  const { env, stage, git, repository } = support;
+  const { env, stage, git, scratch, repository } = support;
 test("warnings stay in artifacts without entering completion or converting success to failure", async () => {
   await repository(async (root) => {
     const runDir = await createRun({ root, stages: [stage("warning", "console.error('warning: fixture caution')")] }, env);
@@ -55,8 +55,8 @@ test("an error within a failed stage precedes that stage's long warning excerpt"
 });
 
 test("long logical-line continuations cannot become diagnostic or passing headers", async () => {
-  await repository(async (root) => {
-    const log = join(root, ".git", "long-line.log");
+  await scratch(async (root) => {
+    const log = join(root, "long-line.log");
     for (const ending of ["error: false fragment", "ok 2 - false fragment"]) {
       const output = `ok 1 - ${"x".repeat(30_000)}${ending}\nerror: actual next line\n  genuine context\n`;
       writeFileSync(log, output);
@@ -87,7 +87,7 @@ test("successful Node warning headers remain visible without passing names", asy
 }
 
 export function registerCompletionReceipts(support) {
-  const { env, entryUrl, launcher, launcherFixtureFiles, stage, json, git, repository, directoryBytes } = support;
+  const { env, entryUrl, launcher, launcherFixtureFiles, stage, json, git, scratch, repository, directoryBytes } = support;
 test("launch metadata validation refuses before any run is created", async () => {
   await repository(async (root) => {
     const runs = join(root, ".git", "review-runs");
@@ -761,8 +761,7 @@ test("self-send and changed notification sender are rejected before invoking tra
 });
 
 test("run timings extract Rust binary, HTTPS, slow-warning and Node per-test durations into timings.json", async () => {
-  await repository(async (root) => {
-    const runDir = await createRun({ root, stages: [stage("rust"), stage("mcp")] }, env);
+  await scratch(async (runDir) => {
     const rustLog = join(runDir, "rust.log");
     const mcpLog = join(runDir, "mcp.log");
     writeFileSync(rustLog, [
@@ -775,10 +774,17 @@ test("run timings extract Rust binary, HTTPS, slow-warning and Node per-test dur
       "  ✔ fast mcp test (145.2ms)",
       "  ✔ slow mcp test (15234.8ms)",
     ].join("\n"));
-    const result = json(join(runDir, "results.json"));
-    Object.assign(result, { state: "passed", ended: new Date().toISOString(), exitCode: 0 });
-    Object.assign(result.stages[0], { state: "passed", started: "2026-12-01T00:00:00.000Z", ended: "2026-12-01T00:00:15.000Z", log: rustLog });
-    Object.assign(result.stages[1], { state: "passed", started: "2026-12-01T00:00:15.000Z", ended: "2026-12-01T00:00:31.000Z", log: mcpLog });
+    const result = {
+      runId: `test-${randomUUID()}`,
+      state: "passed",
+      started: "2026-12-01T00:00:00.000Z",
+      ended: "2026-12-01T00:00:31.000Z",
+      exitCode: 0,
+      stages: [
+        { name: "rust", state: "passed", started: "2026-12-01T00:00:00.000Z", ended: "2026-12-01T00:00:15.000Z", log: rustLog },
+        { name: "mcp", state: "passed", started: "2026-12-01T00:00:15.000Z", ended: "2026-12-01T00:00:31.000Z", log: mcpLog },
+      ],
+    };
     writeFileSync(join(runDir, "results.json"), JSON.stringify(result));
     const extracted = await extractStageTimings(rustLog, "rust");
     assert.equal(extracted.binaries[0].ms, 12500);

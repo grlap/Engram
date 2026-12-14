@@ -64,6 +64,15 @@ function fixtureFailureSnapshot({ runDir, binary }) {
     + `executable: ${executableInfo}\nchild results: ${bounded(results, 4096)}\nmerged stdout/stderr (last 4096 bytes):\n${output}`;
 }
 
+async function scratch(callback, prefix = "engram-launcher-") {
+  const root = fixtureHome(prefix);
+  try {
+    await callback(root);
+  } finally {
+    removeFixtureHomes(root);
+  }
+}
+
 async function repository(callback, prefix = "engram-launcher-") {
   const root = fixtureHome(prefix);
   let lastChild;
@@ -285,5 +294,5 @@ function parkingBroker(t, root, { waitForReadyByte = false } = {}) {
 }
 
 
-  return { env, entryUrl, launcher, launcherSupportFiles, launcherFixtureFiles, stage, json, logPath, withPrependedPath, git, fixtureFailureSnapshot, repository, rustPhaseArgs, rustIsolatedArgs, rustPhaseCalls, rustWrapperFixture, copyLauncher, withoutIdentityTimeout, nodeFixtureExecutable, parseRecord, directoryBytes, rewriteResults, parkingBroker };
+  return { env, entryUrl, launcher, launcherSupportFiles, launcherFixtureFiles, stage, json, logPath, withPrependedPath, git, fixtureFailureSnapshot, scratch, repository, rustPhaseArgs, rustIsolatedArgs, rustPhaseCalls, rustWrapperFixture, copyLauncher, withoutIdentityTimeout, nodeFixtureExecutable, parseRecord, directoryBytes, rewriteResults, parkingBroker };
 }

@@ -12,7 +12,7 @@ import { clippyWarnings, commandKind, completionMetadata, createRun, diagnostics
 import { fixtureHome, fixtureRoot, removeFixturePath, removeFixtureHomes, closeFixtureClients } from "../test-temp.mjs";
 
 export function registerExecutionFixtures(support) {
-  const { env, entryUrl, launcher, stage, json, logPath, git, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord, copyLauncher } = support;
+  const { env, entryUrl, launcher, stage, json, logPath, git, scratch, repository, rustPhaseArgs, rustPhaseCalls, rustWrapperFixture, nodeFixtureExecutable, withPrependedPath, parseRecord, copyLauncher } = support;
 test("launcher refuses old Git before creating a run directory", (t) => {
   const root = fixtureHome("launcher-old-git-", t);
   const local = copyLauncher(root);
@@ -40,8 +40,12 @@ test("launcher refuses old Git before creating a run directory", (t) => {
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, "");
-  assert.match(result.stderr, /^FAIL launcher: git-run-directory-relative; Git 2\.31 or newer is required;/u);
-  assert.ok(result.stderr.includes(JSON.stringify(windows ? fakeGit : realpathSync.native(fakeGit))), result.stderr);
+  const nonWarningStderrLines = result.stderr
+    .split(/\r?\n/u)
+    .filter((line) => line.length > 0 && !/^warning: run directory lookup is still running after 10 seconds; /u.test(line));
+  assert.equal(nonWarningStderrLines.length, 1, result.stderr);
+  assert.match(nonWarningStderrLines[0], /^FAIL launcher: git-run-directory-relative; Git 2\.31 or newer is required;/u);
+  assert.ok(nonWarningStderrLines[0].includes(JSON.stringify(windows ? fakeGit : realpathSync.native(fakeGit))), result.stderr);
   assert.deepEqual(readdirSync(root).sort(), before);
 });
 
@@ -749,8 +753,8 @@ for (const failure of ["compile", "tool", "missing-tool"]) {
 }
 
 test("Clippy warning reports retain counts beyond bounded samples and disclose incomplete JSON", async () => {
-  await repository(async (root) => {
-    const log = join(root, ".git", "warnings.jsonl");
+  await scratch(async (root) => {
+    const log = join(root, "warnings.jsonl");
     const warning = { reason: "compiler-message", message: { level: "warning", code: { code: "clippy::fixture" },
       message: "a".repeat(900), spans: [{ is_primary: true, file_name: "src/lib.rs", line_start: 9, column_start: 2 }] } };
     const lines = Array.from({ length: 40 }, () => JSON.stringify(warning));
@@ -1543,7 +1547,7 @@ describe("an input that changed only by new untracked paths after every stage pa
 }
 
 export function registerExecutionEnvironment(support) {
-  const { env, entryUrl, launcher, git, repository } = support;
+  const { env, entryUrl, launcher, git, scratch } = support;
 test("fixture ownership cleans owned homes and setup failures while residual temp entries preserve command verdicts", (t) => {
   const root = fixtureHome("engram-temp-owned-", t);
   try {
@@ -1740,7 +1744,7 @@ test("fixture removal is anchored to this repository's target/tmp/engram", (t) =
 });
 
 test("a linked target/ is refused before anything is created at its destination", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const scripts = join(root, "scripts");
     mkdirSync(scripts);
     copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));
@@ -1763,7 +1767,7 @@ test("a linked target/ is refused before anything is created at its destination"
 });
 
 test("fixture creation re-checks the product chain for links on every call", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const scripts = join(root, "scripts");
     mkdirSync(scripts);
     copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));
@@ -1799,7 +1803,7 @@ test("run-root cleanup removes its empty run root only while no link leads to it
   // Each case swaps one step for a link to an empty run directory outside
   // the copied helper's target/tmp/engram, then runs cleanupRunRoot().
   for (const [swap, message] of [["tmp", /Test fixture product root must not be a link/u], ["run", /Test fixture root must not be a link/u]]) {
-    await repository(async (root) => {
+    await scratch(async (root) => {
       const scripts = join(root, "scripts");
       mkdirSync(scripts);
       copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));
@@ -1844,7 +1848,7 @@ test("run-root cleanup removes its empty run root only while no link leads to it
 
   // A CLI cleanup link refusal still protects the victim and reports the error
   // without replacing the child's nonzero exit code.
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const scripts = join(root, "scripts");
     mkdirSync(scripts);
     copyFileSync(fileURLToPath(new URL("test-temp.mjs", entryUrl)), join(scripts, "test-temp.mjs"));

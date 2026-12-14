@@ -9,7 +9,7 @@ import { captureCommitInputStatus } from "../launcher-source-id.mjs";
 import { commandKind, completionMetadata, countTests, createRun, diagnostics, executable, executeRun, inspectFailure, machineRecord, requiredStages, selectsTests, startDetached, summarize } from "../test-launcher.mjs";
 
 export function registerCountTests(support) {
-  const { env, entryUrl, launcher, launcherFixtureFiles, stage, json, git, repository, rustWrapperFixture, nodeFixtureExecutable, parseRecord, directoryBytes, copyLauncher } = support;
+  const { env, entryUrl, launcher, launcherFixtureFiles, stage, json, git, scratch, repository, rustWrapperFixture, nodeFixtureExecutable, parseRecord, directoryBytes, copyLauncher } = support;
 // The rule the host applies to a record, as agreed with it.
 const countsAsPassedTests = ({ state, stages }) => state === "passed"
   && stages.every((stage) => stage.state !== "failed" && stage.state !== "interrupted")
@@ -125,7 +125,7 @@ test("direct Cargo execution preserves frame refusals, doctests and failure outc
 });
 
 test("Cargo frames preserve outer counts beside killed children without summaries", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const outer = libtest(5, 0, 1, 0).replace("tests\n", "tests\nrunning 1 test\nrunning 1 test\n");
     for (const marker of ["     Running unittests src/lib.rs (target/debug/deps/fixture)",
       "     Running tests/contract.rs (C:\\build dir\\fixture.exe)"]) {
@@ -139,7 +139,7 @@ test("Cargo frames preserve outer counts beside killed children without summarie
 });
 
 test("Cargo Doc-tests count the captured mixed edition-2024 rustdoc runners", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const transcript = readFileSync(new URL("./fixtures/mixed-edition-doctests.txt", entryUrl), "utf8");
     assert.equal(transcript.match(/^\s*Doc-tests .+$/gmu).length, 1);
     assert.equal(transcript.match(/^running 1 test$/gmu).length, 2);
@@ -152,7 +152,7 @@ test("Cargo Doc-tests count the captured mixed edition-2024 rustdoc runners", as
 });
 
 test("Cargo Doc-tests accept sequential pairs, including zero runners and frame transitions", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const pairs = libtest(0, 0, 0, 2) + libtest(2, 0, 1, 3) + libtest(2, 0, 0, 4);
     const text = cargoFrame(pairs, "   Doc-tests fixture") + cargoFrame(libtest(1, 0, 0, 5));
     for (const styled of [text, `\x1b[32m${text.replaceAll("\n", "\r\n")}\x1b[0m`, text.trimEnd()]) {
@@ -164,7 +164,7 @@ test("Cargo Doc-tests accept sequential pairs, including zero runners and frame 
 });
 
 test("Cargo Doc-tests invalidate the whole frame for overlapping or unfinished pairs", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const pair = libtest(3, 0, 0, 0), summary = pair.split("\n")[1];
     const max = Number.MAX_SAFE_INTEGER;
     const cases = [
@@ -212,7 +212,7 @@ test("Cargo Doc-tests invalidate the whole frame for overlapping or unfinished p
 });
 
 test("Cargo frames refuse incomplete or ambiguous ownership and retain readable failures", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const outer = libtest(3, 0, 0, 0);
     const summary = outer.split("\n")[1];
     const cases = [
@@ -371,7 +371,7 @@ test("a focused command is a test only when the launcher starts the runner itsel
 });
 
 test("counts are sums over complete runner summaries, including runners that ran nothing", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     assert.deepEqual(await counted(root, `${libtest(1057, 0, 4, 0)}noise\n${libtest(3, 0, 0, 1066)}`
       + `   Doc-tests engram\n${libtest(0, 0, 0, 0)}`), complete(1060, 1060, 0, 4, 3, 1066));
     assert.deepEqual(await counted(root, libtest(2, 1, 0, 0)), complete(3, 2, 1, 0, 1, 0));
@@ -390,7 +390,7 @@ test("counts are sums over complete runner summaries, including runners that ran
 });
 
 test("nothing but a runner's own summary is read: no line is taken for a test or a failure", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     // What a log may hold beside the summaries: failed tests' own lines, a
     // reporter's list of them, cargo's closing lines, a compiler's or another
     // tool's complaint. The summaries count; none of these lines does.
@@ -410,7 +410,7 @@ test("nothing but a runner's own summary is read: no line is taken for a test or
 });
 
 test("a missing, partial, contradictory or unsupported summary makes the count unknown and says why", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     const unknown = async (text, why, runners, because, failures = 0) => {
       assert.deepEqual(await counted(root, text), { executed: "unknown", why, runners, filteredOut: 0, failures }, because);
     };
@@ -494,7 +494,7 @@ test("a missing, partial, contradictory or unsupported summary makes the count u
 });
 
 test("the counts agree with what Node's own runner prints, for each reporter", async () => {
-  await repository(async (root) => {
+  await scratch(async (root) => {
     // An independent runner, not a worker of the one running this file.
     const runnerEnv = { ...env };
     delete runnerEnv.NODE_TEST_CONTEXT;

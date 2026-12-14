@@ -8,7 +8,7 @@ import test from "node:test";
 import { createRun, executeRun, startDetached, summarize } from "../test-launcher.mjs";
 import { hostTransport, registerOwnRunWait, ownRunWaitLine } from "../test-run-registration.mjs";
 
-export function registerOwnRunWaitTests({ env, repository, stage, json, copyLauncher }) {
+export function registerOwnRunWaitTests({ env, scratch, repository, stage, json, copyLauncher }) {
   const response = (body, status = 201) => new Response(JSON.stringify(body), { status });
   const hostEnv = { ...env, TERMAL_BASE_URL: "http://127.0.0.1:1" };
   const registered = (request, directory, source = "index") => ({ source, run: {
@@ -26,7 +26,7 @@ export function registerOwnRunWaitTests({ env, repository, stage, json, copyLaun
     started: new Date().toISOString(), registration: { state: "registered", hostOrigin: hostEnv.TERMAL_BASE_URL } });
 
   test("own-run wait accepts indexed and registration-only runs with one exact POST", async () => {
-    await repository(async (root) => {
+    await scratch(async (root) => {
       for (const state of ["registered", "registered-but-not-indexed"]) {
         const request = intent(root);
         request.registration.state = state;
@@ -48,7 +48,7 @@ export function registerOwnRunWaitTests({ env, repository, stage, json, copyLaun
   });
 
   test("own-run wait refuses invalid acknowledgements without replaying the POST", async () => {
-    await repository(async (root) => {
+    await scratch(async (root) => {
       const request = intent(root);
       const invalid = [
         (ack) => { ack.runIds = ["another-run"]; }, (ack) => { ack.mode = "any"; },
@@ -78,7 +78,7 @@ export function registerOwnRunWaitTests({ env, repository, stage, json, copyLaun
   });
 
   test("own-run wait retains bounded refusal diagnostics and times out stalled transport and bodies", async () => {
-    await repository(async (root) => {
+    await scratch(async (root) => {
       const request = intent(root);
       for (const status of [307, 400, 404, 409]) {
         const result = await registerOwnRunWait(request, root, hostEnv,
@@ -109,7 +109,7 @@ export function registerOwnRunWaitTests({ env, repository, stage, json, copyLaun
   });
 
   test("own-run wait cannot use unavailable registration or a different host context", async () => {
-    await repository(async (root) => {
+    await scratch(async (root) => {
       for (const change of [{ registration: { state: "unconfirmed" } }, { detached: false }, { notifyTo: "other-session" }]) {
         const result = await registerOwnRunWait({ ...intent(root), ...change }, root, hostEnv,
           { fetch: () => assert.fail("unavailable intent must not POST") });
