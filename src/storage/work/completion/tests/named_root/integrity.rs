@@ -360,3 +360,132 @@ fn the_doctor_reports_a_bound_change_satisfied_while_unbound() {
         );
     }
 }
+
+/// Legacy `control_operation_results` rows for `named_root_bind` are keyed by
+/// `(session_id, operation, idempotency_key)` without `project_id`. Exact
+/// retries in the original project replay the stored receipt, while retries
+/// under another project are refused before reusing the legacy receipt.
+#[test]
+fn bind_named_root_legacy_replay_enforces_project_isolation() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let request = root_request("project-a", "named-root-legacy-guard", 1);
+    let work = store
+        .create_work(&request, &DevelopmentNoopRedactor)
+        .expect("work");
+    let claim = claim(&mut store, &work, "runner", "named-root-claim", 2, 300);
+    let host = open_work_host(&mut store, "runner", at(4));
+    let mut host_actor = actor("runner");
+    let original = store
+        .bind_named_root(
+            &work.project_id,
+            &host.session_id,
+            &host.connection_token,
+            crate::storage::HostSessionAuthority::Work,
+            claim.claim_id,
+            claim.fence,
+            "workspace-B",
+            9,
+            at(4),
+            NamedRootBindingKind::Bound,
+            None,
+            &mut host_actor,
+            "legacy-name-B",
+            at(4),
+        )
+        .expect("bind named root");
+
+    let scoped = serde_json::to_string(&(&work.project_id, &host.session_id, "legacy-name-B"))
+        .expect("scoped key");
+    let (request_hash, stored_envelope): (String, Vec<u8>) = store
+        .connection
+        .query_row(
+            "SELECT request_hash, result_json
+             FROM work_operation_results
+             WHERE operation = 'host_named_root_bind' AND idempotency_key = ?1",
+            [scoped.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("stored work receipt");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&stored_envelope).expect("receipt envelope JSON");
+    let intent_json =
+        crate::canonical::canonical_bytes(&envelope["intent"]).expect("canonical intent");
+    let result_json =
+        crate::canonical::canonical_bytes(&envelope["result"]).expect("canonical result");
+
+    let inserted = store
+        .connection
+        .execute(
+            "INSERT INTO control_operation_results
+             (session_id, operation, idempotency_key, intent_hash, intent_json, result_json, created_at_ms)
+             VALUES (?1, 'named_root_bind', 'legacy-name-B', ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                host.session_id.0,
+                request_hash,
+                intent_json,
+                result_json,
+                at(4).timestamp_millis(),
+            ],
+        )
+        .expect("seed legacy named_root_bind row");
+    assert_eq!(inserted, 1);
+    assert_eq!(
+        store
+            .connection
+            .execute(
+                "DELETE FROM work_operation_results
+                 WHERE operation = 'host_named_root_bind' AND idempotency_key = ?1",
+                [scoped.as_str()],
+            )
+            .expect("delete work receipt"),
+        1
+    );
+
+    let replayed = store
+        .bind_named_root(
+            &work.project_id,
+            &host.session_id,
+            &host.connection_token,
+            crate::storage::HostSessionAuthority::Work,
+            claim.claim_id,
+            claim.fence,
+            "workspace-B",
+            9,
+            at(4),
+            NamedRootBindingKind::Bound,
+            None,
+            &mut host_actor,
+            "legacy-name-B",
+            at(5),
+        )
+        .expect("same-project legacy replay");
+    assert_eq!(replayed, original);
+
+    let other_project = ProjectId("project-b".into());
+    let cross_project = store.bind_named_root(
+        &other_project,
+        &host.session_id,
+        &host.connection_token,
+        crate::storage::HostSessionAuthority::Work,
+        claim.claim_id,
+        claim.fence,
+        "workspace-B",
+        9,
+        at(4),
+        NamedRootBindingKind::Bound,
+        None,
+        &mut host_actor,
+        "legacy-name-B",
+        at(6),
+    );
+    assert!(
+        matches!(
+            cross_project,
+            Err(StoreError::NamedRootBindingRefused(ref message))
+                if message.contains("another project or session")
+        ),
+        "expected cross-project refusal, got {cross_project:?}"
+    );
+    let report = store.verify_all().expect("doctor");
+    assert!(report.is_healthy(), "{report:?}");
+}
