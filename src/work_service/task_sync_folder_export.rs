@@ -2687,6 +2687,7 @@ impl LocalWorkService {
     /// Plan an incremental ref-only export for `engram task-sync sync` directly
     /// against Git objects at `tip` on `sync_ref`, without touching any shared
     /// data worktree on disk.
+    #[cfg(test)]
     pub(super) fn plan_sync_ref_export(
         &self,
         repo: &Path,
@@ -2696,11 +2697,43 @@ impl LocalWorkService {
         include_memories: bool,
         now: DateTime<Utc>,
     ) -> Result<SyncRefExportPlan> {
+        self.plan_sync_ref_export_with_basis(
+            repo,
+            sync_ref,
+            tip,
+            profile,
+            include_memories,
+            None,
+            None,
+            now,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared ref-only export planner with optional cached basis and memories"
+    )]
+    pub(super) fn plan_sync_ref_export_with_basis(
+        &self,
+        repo: &Path,
+        sync_ref: &str,
+        tip: &str,
+        profile: &ExportProfile,
+        include_memories: bool,
+        known_basis: Option<&directory::FolderBasis>,
+        known_memories: Option<&BTreeMap<String, crate::task_sync::memories::KeyHistory>>,
+        now: DateTime<Utc>,
+    ) -> Result<SyncRefExportPlan> {
         self.require_task_sync_writer()?;
         self.require_task_sync_enabled()?;
         task_sync::data_worktree::check_ref_at(repo, sync_ref, tip)?;
-        let committed_basis = directory::committed_folder_basis_in(repo, tip)?
-            .context("the sync branch commit is missing .engram/project.json")?;
+        let committed_basis = match known_basis {
+            Some(basis) => std::borrow::Cow::Borrowed(basis),
+            None => std::borrow::Cow::Owned(
+                directory::committed_folder_basis_in(repo, tip)?
+                    .context("the sync branch commit is missing .engram/project.json")?,
+            ),
+        };
         if committed_basis.project_id != self.project_id {
             return Err(TaskSyncRefusal::OriginMismatch
                 .invalid("the sync branch belongs to a different project")
@@ -2728,8 +2761,14 @@ impl LocalWorkService {
         })?;
 
         let (plan, memory_bytes, memory_files, withheld) = if include_memories {
-            let committed_memories =
-                task_sync::git::read_memory_snapshot(repo, &self.project_id, tip)?;
+            let committed_memories = match known_memories {
+                Some(cached) => std::borrow::Cow::Borrowed(cached),
+                None => std::borrow::Cow::Owned(task_sync::git::read_memory_snapshot(
+                    repo,
+                    &self.project_id,
+                    tip,
+                )?),
+            };
             let resolutions = BTreeMap::new();
             let (plan, mut captured) = self
                 .read_store_at(now)?
@@ -2749,7 +2788,7 @@ impl LocalWorkService {
                 &committed_memories,
                 &mut captured,
             )?;
-            let mut complete = committed_memories.clone();
+            let mut complete = committed_memories.as_ref().clone();
             complete.extend(captured.keys.clone());
             let bytes = memory_directory::preflight_component_in_memory(
                 &committed_memories,

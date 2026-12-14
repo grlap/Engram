@@ -537,6 +537,20 @@ impl IsolatedMergeEnv {
         Ok(())
     }
 
+    /// Point the private scratch branch (`refs/heads/engram-isolated-merge`,
+    /// targeted by `HEAD`) directly at `oid` through the confined Git dir handle.
+    pub(crate) fn set_head_ref_oid(&self, oid: &str) -> Result<()> {
+        super::super::ledger::oid(oid)?;
+        self.verify_git_dir_identity()?;
+        let refs = self.git_dir.child(Path::new("refs"))?;
+        let heads = refs.child(Path::new("heads"))?;
+        write_new_confined_file(
+            &heads,
+            "engram-isolated-merge",
+            format!("{oid}\n").as_bytes(),
+        )
+    }
+
     /// Verify the staging worktree's path identity and return its retained
     /// no-follow `PrivateDirectory` handle for reading/scanning materialized
     /// conflict files without reopening by ambient path.

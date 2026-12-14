@@ -555,21 +555,19 @@ pub(super) async fn sweep_unreferenced_conflict_staging_and_pins(
             staging_handle.remove_dir_contents(MAX_CONFLICT_REMOVE_DEPTH, MAX_CONFLICT_DIR_ENTRIES);
     }
 
-    if !has_export_intent {
-        let _ = unpin_export_planned_commit(code_checkout, project, branch).await;
-    }
-
     let prefix = conflict_incoming_pin_prefix(project, branch);
+    let export_pin = (!has_export_intent).then(|| export_planned_pin_ref(project, branch));
     let active_incoming_pin =
         active_conflict_id.map(|id| conflict_incoming_pin_ref(project, branch, id));
     let active_planned_pin =
         active_conflict_id.map(|id| conflict_planned_pin_ref(project, branch, id));
+    let mut args = vec!["for-each-ref", "--format=%(refname)", "--", &prefix];
+    if let Some(export_ref) = export_pin.as_deref() {
+        args.push(export_ref);
+    }
     let out = ordinary::run(
-        git::command(
-            code_checkout,
-            &["for-each-ref", "--format=%(refname)", "--", &prefix],
-        ),
-        "list branch conflict incoming pin refs",
+        git::command(code_checkout, &args),
+        "list branch conflict and export pin refs",
     )
     .await?;
     if out.status.success() {
@@ -1016,7 +1014,6 @@ impl HeldSyncRefGuard {
         sync_ref: &str,
         expected_oid: &str,
     ) -> Result<Self> {
-        use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         const MAX_HANDSHAKE_LINES: usize = 16;
@@ -1042,7 +1039,7 @@ impl HeldSyncRefGuard {
             .display()
             .to_string();
         let started = std::time::Instant::now();
-        let mut command = git::command(
+        let command = git::command(
             code_checkout,
             &[
                 "-c",
@@ -1057,28 +1054,21 @@ impl HeldSyncRefGuard {
                 "-z",
             ],
         );
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = crate::task_sync::exchange::confined_command(command);
-            command
-                .command_mut()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            command
-        };
-        #[cfg(unix)]
-        let mut command = {
-            use process_wrap::tokio::{CommandWrap, ProcessGroup};
-            let mut command = CommandWrap::from(tokio::process::Command::from(command));
-            command.wrap(ProcessGroup::leader());
-            command
-        };
         let _warning = crate::operation_time::Warning::start("task-sync Git ref guard");
+        let mut command = ordinary::wrap_local_command(
+            command,
+            true,
+            Some(crate::operation_time::MINIMUM.saturating_sub(started.elapsed())),
+        )
+        .await;
+        if crate::operation_time::MINIMUM
+            .saturating_sub(started.elapsed())
+            .is_zero()
+        {
+            bail!(
+                "timed out after 60 seconds acquiring Git expected-ref lock on {sync_ref}; inspect ref locks and retry"
+            );
+        }
         let child = command
             .spawn()
             .context("spawning Git expected-ref lock transaction")?;
@@ -1554,20 +1544,22 @@ async fn verify_conflicts_effectively_ignored(
 async fn verify_conflicts_effectively_ignored_with_probe(
     code_checkout: &Path,
     conflict_id: &str,
-    mut probe: Option<&mut ScopedExcludeProbe<'_>>,
+    probe: Option<&mut ScopedExcludeProbe<'_>>,
 ) -> Result<()> {
     let dir_probe = format!("{CONFLICTS_DIR_NAME}/");
     let file_probe = format!("{CONFLICTS_DIR_NAME}/{conflict_id}/.engram/tasks/probe.json");
-    let output = ordinary::run(
+    let stdin_payload = format!("{dir_probe}\0{file_probe}\0");
+    let output = ordinary::run_with_stdin(
         check_ignore_command(
             code_checkout,
             probe.as_deref().map(|p| p.path.as_path()),
-            &["check-ignore", "--no-index", "--", &dir_probe, &file_probe],
+            &["check-ignore", "-v", "-n", "-z", "--no-index", "--stdin"],
         ),
+        stdin_payload.as_bytes(),
         "verify isolated conflict directory ignore policy",
     )
     .await?;
-    if let Some(p) = probe.as_deref_mut() {
+    if let Some(p) = probe {
         p.verify_unchanged()?;
     }
     ensure!(
@@ -1575,52 +1567,10 @@ async fn verify_conflicts_effectively_ignored_with_probe(
         "Git could not verify ignore policy for {dir_probe} ({})",
         output.status
     );
-    let ignored: BTreeSet<&str> = std::str::from_utf8(&output.stdout)?
-        .lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .filter(|entry| !entry.is_empty())
-        .collect();
-    if output.status.success()
-        && ignored.contains(dir_probe.as_str())
-        && ignored.contains(file_probe.as_str())
-    {
+    let (dir_ignored, file_ignored, overriding_rule) =
+        parse_check_ignore_z_output(&output.stdout, &dir_probe, &file_probe);
+    if output.status.success() && dir_ignored && file_ignored {
         return Ok(());
-    }
-    let verbose = ordinary::run(
-        check_ignore_command(
-            code_checkout,
-            probe.as_deref().map(|p| p.path.as_path()),
-            &[
-                "check-ignore",
-                "-v",
-                "-n",
-                "--no-index",
-                "--",
-                &dir_probe,
-                &file_probe,
-            ],
-        ),
-        "inspect overriding ignore policy for isolated conflict directory",
-    )
-    .await?;
-    if let Some(p) = probe {
-        p.verify_unchanged()?;
-    }
-    let mut overriding_rule = None;
-    if verbose.status.success() || verbose.status.code() == Some(1) {
-        for line in std::str::from_utf8(&verbose.stdout)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| line.trim_end_matches('\r'))
-        {
-            if let Some((meta, path)) = line.split_once('\t')
-                && meta != "::"
-                && meta.contains(":!")
-            {
-                overriding_rule = Some(format!("{meta} (matched {path})"));
-                break;
-            }
-        }
     }
     if let Some(rule) = overriding_rule {
         bail!(
@@ -1635,7 +1585,7 @@ async fn verify_conflicts_effectively_ignored_with_probe(
     )
 }
 
-fn validate_conflicts_gitignore_bytes(code_checkout: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn validate_conflicts_gitignore_bytes(code_checkout: &Path, bytes: &[u8]) -> Result<()> {
     let text = std::str::from_utf8(bytes).with_context(|| {
         format!(
             "{CONFLICTS_DIR_NAME}/.gitignore in {} is not valid UTF-8",
@@ -2289,19 +2239,10 @@ pub(super) async fn open_isolated_conflict(
         cas_update_ref(code_checkout, &pin_ref, incoming_parent, None).await?;
 
         let _ = merge_env.create_work_tree()?;
+        merge_env.set_head_ref_oid(local_parent)?;
         ordinary::checked(
-            merge_env.work_tree_command(&["update-ref", "HEAD", local_parent])?,
-            "point isolated staging HEAD at exact local commit",
-        )
-        .await?;
-        ordinary::checked(
-            merge_env.work_tree_command(&["read-tree", "HEAD"])?,
-            "seed isolated staging index at exact local commit",
-        )
-        .await?;
-        ordinary::checked(
-            merge_env.work_tree_command(&["checkout-index", "-a"])?,
-            "materialize local tree in isolated staging directory",
+            merge_env.work_tree_command(&["read-tree", "--reset", "-u", "HEAD"])?,
+            "seed isolated staging index and worktree at exact local commit",
         )
         .await?;
 
@@ -2964,4 +2905,81 @@ pub(super) fn parse_merge_tree_conflicted_paths(stdout: &[u8]) -> Vec<String> {
         }
     }
     paths.into_iter().collect()
+}
+
+/// Classify `git check-ignore -v -n -z --no-index --stdin` output using raw
+/// NUL-delimited byte fields so non-UTF-8 negation patterns are never decoded
+/// as empty ignore matches. Lossy UTF-8 decoding is used only for diagnostics.
+fn parse_check_ignore_z_output(
+    stdout: &[u8],
+    dir_probe: &str,
+    file_probe: &str,
+) -> (bool, bool, Option<String>) {
+    let mut dir_ignored = false;
+    let mut file_ignored = false;
+    let mut overriding_rule = None;
+    let fields: Vec<&[u8]> = stdout
+        .strip_suffix(b"\0")
+        .unwrap_or(stdout)
+        .split(|byte| *byte == 0)
+        .collect();
+    if fields.len().is_multiple_of(4) {
+        for chunk in fields.as_chunks::<4>().0 {
+            let source = chunk[0];
+            let pattern = chunk[2];
+            let pathname = chunk[3];
+            if !source.is_empty() && !pattern.is_empty() && !pattern.starts_with(b"!") {
+                if pathname == dir_probe.as_bytes() {
+                    dir_ignored = true;
+                } else if pathname == file_probe.as_bytes() {
+                    file_ignored = true;
+                }
+            } else if overriding_rule.is_none() && !source.is_empty() && pattern.starts_with(b"!") {
+                let source = String::from_utf8_lossy(source);
+                let linenum = String::from_utf8_lossy(chunk[1]);
+                let pattern = String::from_utf8_lossy(pattern);
+                let pathname = String::from_utf8_lossy(pathname);
+                overriding_rule =
+                    Some(format!("{source}:{linenum}:{pattern} (matched {pathname})"));
+            }
+        }
+    }
+    (dir_ignored, file_ignored, overriding_rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_check_ignore_z_output;
+
+    #[test]
+    fn check_ignore_z_parser_rejects_non_utf8_negation_pattern() {
+        let dir_probe = ".engram-conflicts/";
+        let file_probe = ".engram-conflicts/c1/.engram/tasks/probe.json";
+
+        let mut non_utf8_negation = Vec::new();
+        for field in [
+            b".gitignore".as_slice(),
+            b"2".as_slice(),
+            b"![\xff].engram-conflicts/".as_slice(),
+            dir_probe.as_bytes(),
+            b".git/info/exclude".as_slice(),
+            b"1".as_slice(),
+            b"/.engram-conflicts/".as_slice(),
+            file_probe.as_bytes(),
+        ] {
+            non_utf8_negation.extend_from_slice(field);
+            non_utf8_negation.push(0);
+        }
+
+        let (dir_ignored, file_ignored, overriding) =
+            parse_check_ignore_z_output(&non_utf8_negation, dir_probe, file_probe);
+        assert!(
+            !dir_ignored,
+            "non-UTF-8 negation pattern must never be credited as ignoring {dir_probe}"
+        );
+        assert!(file_ignored);
+        let rule = overriding.expect("non-UTF-8 negation must produce an overriding diagnostic");
+        assert!(rule.contains(".gitignore:2:!["), "got diagnostic: {rule}");
+        assert!(rule.contains(dir_probe), "got diagnostic: {rule}");
+    }
 }

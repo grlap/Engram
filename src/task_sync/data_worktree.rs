@@ -2149,6 +2149,9 @@ pub(crate) fn check_sync_branch_name(code_checkout: &Path, branch: &str) -> Resu
         !branch.is_empty() && !branch.starts_with('-'),
         "invalid data branch name"
     );
+    if is_simple_valid_branch(branch) {
+        return Ok(());
+    }
     let full = format!("refs/heads/{branch}");
     query_within(
         code_checkout,

@@ -147,6 +147,18 @@ impl Host {
         Self { database, service }
     }
 
+    pub(super) fn at(root: &Path, name: &str) -> Self {
+        let database = crate::project_database_path(&root.join(name), &project());
+        let service = LocalWorkService::new(
+            database.clone(),
+            project(),
+            "counts-fixture".into(),
+            SessionId(format!("counts-{name}")),
+            None,
+        );
+        Self { database, service }
+    }
+
     /// This host's store file.
     pub(super) fn database(&self) -> &Path {
         &self.database
@@ -460,6 +472,39 @@ impl Exchange {
             a,
             home,
         }
+    }
+
+    pub(super) fn code(&self) -> &Path {
+        &self.code
+    }
+
+    pub(super) fn from_materialized(home: crate::test_support::TempHome, size: usize) -> Self {
+        let root = home.path();
+        let code = fs::canonicalize(root.join("code")).unwrap();
+        let checkout = code.join(".engram-data");
+        let mut tasks = (0..size).map(document).collect::<Vec<_>>();
+        tasks.sort_by_key(|task| task.id.0);
+        let tree = TaskTree {
+            project: ProjectDocument {
+                format: FORMAT.into(),
+                project_id: project(),
+                notes_included: false,
+            },
+            tasks,
+        };
+        let a = Host::at(root, "home-a");
+        Self {
+            code,
+            checkout,
+            tree,
+            a,
+            home,
+        }
+    }
+
+    pub(super) fn into_home(self) -> crate::test_support::TempHome {
+        drop(self.a);
+        self.home
     }
 
     pub(super) fn data(&self) -> DataWorktree {

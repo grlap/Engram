@@ -451,6 +451,8 @@ impl LocalWorkService {
         include_memories: bool,
         read_memories: bool,
         verified_memory_bytes: Option<u64>,
+        known_basis: Option<&directory::FolderBasis>,
+        captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
         on_retirement: &impl Fn(&ImportOutcome),
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -463,6 +465,8 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             verified_memory_bytes,
+            known_basis,
+            captured_memories,
             on_retirement,
             confirmation,
             comparisons,
@@ -490,6 +494,7 @@ impl LocalWorkService {
         expected_ref_tip: &str,
         incoming: &str,
         include_memories: bool,
+        captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
         on_retirement: &impl Fn(&ImportOutcome),
         comparisons: Option<&mut TaskComparisonOutput>,
         mut before_commit: impl FnMut(&crate::storage::FolderDeltaOutcome) -> Result<()>,
@@ -506,6 +511,8 @@ impl LocalWorkService {
             include_memories,
             include_memories,
             None,
+            None,
+            captured_memories,
             on_retirement,
             None,
             comparisons,
@@ -555,6 +562,8 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             verified_memory_bytes,
+            None,
+            None,
             on_retirement,
             confirmation,
             comparisons,
@@ -568,6 +577,7 @@ impl LocalWorkService {
 
     #[allow(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "shared ref-only sync import and fenced pre-CAS admission implementation"
     )]
     fn run_task_sync_commit_from_ref(
@@ -578,6 +588,8 @@ impl LocalWorkService {
         include_memories: bool,
         read_memories: bool,
         verified_memory_bytes: Option<u64>,
+        known_basis: Option<&directory::FolderBasis>,
+        captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
         on_retirement: &impl Fn(&ImportOutcome),
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -599,8 +611,13 @@ impl LocalWorkService {
             }
         };
         verify_sync_ref()?;
-        let incoming_basis = directory::committed_folder_basis_in(repo, incoming)?
-            .context("the sync branch commit is missing .engram/project.json")?;
+        let incoming_basis = match known_basis {
+            Some(basis) => Cow::Borrowed(basis),
+            None => Cow::Owned(
+                directory::committed_folder_basis_in(repo, incoming)?
+                    .context("the sync branch commit is missing .engram/project.json")?,
+            ),
+        };
         if incoming_basis.project_id != self.project_id {
             return Err(TaskSyncRefusal::OriginMismatch
                 .invalid("the folder belongs to a different project")
@@ -661,7 +678,9 @@ impl LocalWorkService {
         let mut memories: Cow<'_, BTreeMap<String, KeyHistory>> = Cow::Owned(BTreeMap::new());
         let mut memory_bytes = 0_u64;
         let selection = if !same_tip || read_memories || before_commit.is_some() {
-            verify_sync_ref()?;
+            if known_basis.is_none() {
+                verify_sync_ref()?;
+            }
             let mut selection = self.select_import(
                 repo,
                 &head,
@@ -714,6 +733,9 @@ impl LocalWorkService {
                     include_memories,
                 )?;
                 verify_sync_ref()?;
+            }
+            if read_memories && let Some(slot) = captured_memories {
+                *slot = Some((incoming.to_owned(), memories.into_owned()));
             }
             return Ok((
                 FolderImportReceipt {
@@ -873,6 +895,9 @@ impl LocalWorkService {
             {
                 on_retirement(outcome);
             }
+        }
+        if read_memories && let Some(slot) = captured_memories {
+            *slot = Some((incoming.to_owned(), memories.into_owned()));
         }
         Ok((
             FolderImportReceipt {

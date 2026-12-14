@@ -406,6 +406,7 @@ impl LocalWorkService {
         let mut verified_memory_tree: Option<(Option<String>, u64)> = None;
         let mut first_fetch = PrefetchedRemote::Unfetched;
         let mut admitted: Option<(String, String)> = None;
+        let mut validated_sync: Option<(String, (directory::FolderBasis, ExportProfile))> = None;
         let mut sync_tip = if existing_conflict.is_some() {
             // While an unresolved or awaiting-import conflict owns `sync_ref`,
             // defer legacy descendant adoption so `sync_ref` stays pinned at
@@ -413,49 +414,58 @@ impl LocalWorkService {
             let tip = resolve_ref_oid(&code_checkout, &sync_ref)
                 .await?
                 .context("sync reference missing while resolving or recovering an open conflict")?;
-            let _ = self.validate_sync_enrollment_and_profile(
+            let validated = self.validate_sync_enrollment_and_profile(
                 &code_checkout,
                 &tip,
                 options.origin_machine,
             )?;
-            self.recover_pending_export_intent(
-                &code_checkout,
-                &common_git_dir,
-                options.branch,
-                &sync_ref,
-                &tip,
-                &on_retirement,
-                comparisons.as_deref_mut(),
-            )
-            .await?;
+            let recovered_intent = self
+                .recover_pending_export_intent(
+                    &code_checkout,
+                    &common_git_dir,
+                    options.branch,
+                    &sync_ref,
+                    &tip,
+                    &on_retirement,
+                    comparisons.as_deref_mut(),
+                )
+                .await?;
+            if !recovered_intent {
+                validated_sync = Some((tip.clone(), validated));
+            }
             tip
         } else {
             // If `sync_ref` already exists, validate enrollment and
             // `--origin-machine` BEFORE recovering any pending write-ahead
             // export intent or running legacy-branch descendant admission.
-            if let Some(existing_sync_tip) = resolve_ref_oid(&code_checkout, &sync_ref).await? {
-                let _ = self.validate_sync_enrollment_and_profile(
+            let existing_sync_tip = resolve_ref_oid(&code_checkout, &sync_ref).await?;
+            if let Some(ref existing_tip) = existing_sync_tip {
+                let validated = self.validate_sync_enrollment_and_profile(
                     &code_checkout,
-                    &existing_sync_tip,
+                    existing_tip,
                     options.origin_machine,
                 )?;
-                self.recover_pending_export_intent(
-                    &code_checkout,
-                    &common_git_dir,
-                    options.branch,
-                    &sync_ref,
-                    &existing_sync_tip,
-                    &on_retirement,
-                    comparisons.as_deref_mut(),
-                )
-                .await?;
+                let recovered_intent = self
+                    .recover_pending_export_intent(
+                        &code_checkout,
+                        &common_git_dir,
+                        options.branch,
+                        &sync_ref,
+                        existing_tip,
+                        &on_retirement,
+                        comparisons.as_deref_mut(),
+                    )
+                    .await?;
+                if !recovered_intent {
+                    validated_sync = Some((existing_tip.clone(), validated));
+                }
             }
 
             // First-time migration from `refs/heads/<branch>` -> `refs/engram/data/<branch>`
             // and ongoing legacy-branch divergence guard. Enrollment and
             // `--origin-machine` are validated on the candidate commit before
             // any ref transaction mutates `sync_ref`.
-            let tip = Box::pin(self.admit_or_migrate_sync_ref(
+            let (tip, recovered_legacy) = Box::pin(self.admit_or_migrate_sync_ref(
                 marker,
                 &code_checkout,
                 &common_git_dir,
@@ -464,6 +474,7 @@ impl LocalWorkService {
                 options.branch,
                 &sync_ref,
                 &legacy_ref,
+                existing_sync_tip,
                 options.origin_machine,
                 &on_retirement,
                 comparisons.as_deref_mut(),
@@ -475,16 +486,20 @@ impl LocalWorkService {
 
             // Clean up or finish any export intent against the admitted `sync_tip`
             // (for example after first-time migration or if `sync_tip` advanced).
-            self.recover_pending_export_intent(
-                &code_checkout,
-                &common_git_dir,
-                options.branch,
-                &sync_ref,
-                &tip,
-                &on_retirement,
-                comparisons.as_deref_mut(),
-            )
-            .await?;
+            let recovered_intent_after = self
+                .recover_pending_export_intent(
+                    &code_checkout,
+                    &common_git_dir,
+                    options.branch,
+                    &sync_ref,
+                    &tip,
+                    &on_retirement,
+                    comparisons.as_deref_mut(),
+                )
+                .await?;
+            if recovered_legacy || recovered_intent_after {
+                validated_sync = None;
+            }
             tip
         };
 
@@ -504,12 +519,20 @@ impl LocalWorkService {
         )
         .await?;
 
-        let (mut basis, profile) = self.validate_sync_enrollment_and_profile(
-            &code_checkout,
-            &sync_tip,
-            options.origin_machine,
-        )?;
+        let (mut basis, profile) = match validated_sync {
+            Some((validated_tip, pair)) if validated_tip == sync_tip => pair,
+            _ => self.validate_sync_enrollment_and_profile(
+                &code_checkout,
+                &sync_tip,
+                options.origin_machine,
+            )?,
+        };
         let sync_tip_before_conflict = sync_tip.clone();
+        let mut conflict_already_imported = false;
+        let mut cached_memories: Option<(
+            String,
+            std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
+        )> = None;
 
         match (options.conflict_action, existing_conflict) {
             (SyncConflictAction::Resolve(_), Some(mut state)) => {
@@ -539,6 +562,7 @@ impl LocalWorkService {
                         },
                         |candidate| {
                             let code_checkout = code_checkout.clone();
+                            let common_git_dir = common_git_dir.clone();
                             let validated_incoming_parent = validated_incoming_parent.clone();
                             let first_fetch = &mut first_fetch;
                             let admitted = &mut admitted;
@@ -546,6 +570,7 @@ impl LocalWorkService {
                                 let (fetched, prefetched_admitted) = self
                                     .fetch_and_check_memory_revisions(
                                         &code_checkout,
+                                        &common_git_dir,
                                         remote_for_resolve,
                                         branch_for_resolve,
                                         &candidate,
@@ -566,6 +591,7 @@ impl LocalWorkService {
                                     &expected_local_parent,
                                     candidate,
                                     include_memories,
+                                    Some(&mut cached_memories),
                                     &on_retirement,
                                     resolve_comparisons,
                                     |outcome| {
@@ -610,6 +636,7 @@ impl LocalWorkService {
                             &sync_tip,
                             &sync_tip,
                             import_memories,
+                            Some(&mut cached_memories),
                             &on_retirement,
                             comparisons.as_deref_mut(),
                             |outcome| {
@@ -640,6 +667,7 @@ impl LocalWorkService {
                 // its follow-up fetch/import/export/push cleanly, so an offline
                 // `ls-remote`/`fetch` failure after a `--no-push` resolution
                 // never drops the `--no-push` guard before the next sync.
+                conflict_already_imported = true;
                 pending_conflict_cleanup = Some(state);
             }
             (SyncConflictAction::None, Some(mut state)) => {
@@ -673,6 +701,7 @@ impl LocalWorkService {
                             &sync_tip,
                             &sync_tip,
                             published_basis.memory_capable,
+                            Some(&mut cached_memories),
                             &on_retirement,
                             comparisons.as_deref_mut(),
                             |outcome| {
@@ -697,6 +726,7 @@ impl LocalWorkService {
                         let oid = committed_memories_tree_oid_in(&code_checkout, &sync_tip)?;
                         verified_memory_tree = Some((oid, memory_bytes));
                     }
+                    conflict_already_imported = true;
                     pending_conflict_cleanup = Some(state);
                 } else {
                     bail!(
@@ -729,6 +759,7 @@ impl LocalWorkService {
             let (fetched, prefetched_admitted) = self
                 .fetch_and_check_memory_revisions(
                     &code_checkout,
+                    &common_git_dir,
                     options.remote,
                     options.branch,
                     &sync_tip,
@@ -741,17 +772,27 @@ impl LocalWorkService {
         }
 
         let mut sync_memories = basis.memory_capable;
-        let mut held_tasks = self.import_sync_commit(
-            &code_checkout,
-            &sync_ref,
-            &sync_tip,
-            sync_memories,
-            &on_retirement,
-            None,
-            None,
-            comparisons.as_deref_mut(),
-            Some(&mut verified_memory_tree),
-        )?;
+        let mut held_tasks = if conflict_already_imported {
+            Vec::new()
+        } else {
+            self.import_sync_commit_with_basis(
+                &code_checkout,
+                &sync_ref,
+                &sync_tip,
+                sync_memories,
+                Some(&basis),
+                Some(&mut cached_memories),
+                &on_retirement,
+                None,
+                None,
+                comparisons.as_deref_mut(),
+                Some(&mut verified_memory_tree),
+            )?
+        };
+        let known_memories = cached_memories
+            .as_ref()
+            .filter(|(oid, _)| oid == &sync_tip)
+            .map(|(_, map)| map);
         let mut withheld_memories = self
             .export_sync_ref(
                 &code_checkout,
@@ -761,6 +802,8 @@ impl LocalWorkService {
                 &mut sync_tip,
                 &profile,
                 sync_memories,
+                Some(&basis),
+                known_memories,
                 &on_retirement,
                 &mut held_tasks,
                 comparisons.as_deref_mut(),
@@ -772,8 +815,14 @@ impl LocalWorkService {
             let incoming = match std::mem::replace(&mut first_fetch, PrefetchedRemote::Unfetched) {
                 PrefetchedRemote::Fetched(incoming) => incoming,
                 PrefetchedRemote::Unfetched => {
-                    let incoming =
-                        fetch(&code_checkout, options.remote, options.branch, &sync_tip).await?;
+                    let incoming = fetch(
+                        &code_checkout,
+                        &common_git_dir,
+                        options.remote,
+                        options.branch,
+                        &sync_tip,
+                    )
+                    .await?;
                     if sync_memories
                         && let Some(remote_tip) = incoming.as_deref()
                         && sync_tip != remote_tip
@@ -831,6 +880,8 @@ impl LocalWorkService {
                         &mut sync_tip,
                         &profile,
                         sync_memories,
+                        None,
+                        None,
                         &on_retirement,
                         &mut held_tasks,
                         comparisons.as_deref_mut(),
@@ -921,9 +972,9 @@ impl LocalWorkService {
         sync_tip: &str,
         on_retirement: &impl Fn(&ImportOutcome),
         comparisons: Option<&mut TaskComparisonOutput>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(intent) = load_export_intent(common_git_dir, &self.project_id, branch)? else {
-            return Ok(());
+            return Ok(false);
         };
         let owner = self.folder_write_owner()?;
         let intent_path = export_intent_path(common_git_dir, &self.project_id, branch)?;
@@ -940,12 +991,12 @@ impl LocalWorkService {
                 );
             }
             // Leave a foreign store's unsettled intent and pin intact for its owner.
-            return Ok(());
+            return Ok(false);
         }
         if !landed {
             remove_export_intent(common_git_dir, &self.project_id, branch)?;
             let _ = unpin_export_planned_commit(code_checkout, &self.project_id, branch).await;
-            return Ok(());
+            return Ok(true);
         }
         let now = Utc::now();
         let lookup = ExportProfile {
@@ -1081,7 +1132,7 @@ impl LocalWorkService {
         }
         remove_export_intent(common_git_dir, &self.project_id, branch)?;
         let _ = unpin_export_planned_commit(code_checkout, &self.project_id, branch).await;
-        Ok(())
+        Ok(true)
     }
 
     fn validate_sync_enrollment_and_profile(
@@ -1118,16 +1169,18 @@ impl LocalWorkService {
         Ok((basis, profile))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_and_check_memory_revisions(
         &self,
         code_checkout: &Path,
+        common_git_dir: &Path,
         remote: &str,
         branch: &str,
         candidate_tip: &str,
         already_validated_parent: Option<&str>,
         check_divergent_retirements: bool,
     ) -> Result<(Option<String>, Option<(String, String)>)> {
-        let incoming = fetch(code_checkout, remote, branch, candidate_tip).await?;
+        let incoming = fetch(code_checkout, common_git_dir, remote, branch, candidate_tip).await?;
         let mut admitted = None;
         if let Some(incoming) = &incoming
             && incoming != candidate_tip
@@ -1192,16 +1245,15 @@ impl LocalWorkService {
         branch: &str,
         sync_ref: &str,
         legacy_ref: &str,
+        existing_sync: Option<String>,
         origin_machine: Option<&str>,
         on_retirement: &impl Fn(&ImportOutcome),
         mut comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
         first_fetch: &mut PrefetchedRemote,
         admitted: &mut Option<(String, String)>,
-    ) -> Result<String> {
-        ensure_direct_ref_in(code_checkout, sync_ref).await?;
-        let existing_sync = resolve_ref_oid(code_checkout, sync_ref).await?;
-        let foreign_marker = self
+    ) -> Result<(String, bool)> {
+        let (foreign_marker, recovered_legacy) = self
             .recover_settled_legacy_journal(
                 marker,
                 code_checkout,
@@ -1223,7 +1275,7 @@ impl LocalWorkService {
                 && !is_ancestor_in(code_checkout, &legacy_tip, &sync_tip).await?
             {
                 if is_ancestor_in(code_checkout, &sync_tip, &legacy_tip).await? {
-                    return Box::pin(self.adopt_legacy_descendant_commit(
+                    let adopted = Box::pin(self.adopt_legacy_descendant_commit(
                         marker,
                         code_checkout,
                         common_git_dir,
@@ -1242,16 +1294,17 @@ impl LocalWorkService {
                         first_fetch,
                         admitted,
                     ))
-                    .await;
+                    .await?;
+                    return Ok((adopted, true));
                 }
                 bail!(
                     "legacy data branch {legacy_ref} ({legacy_tip}) has commits not contained in {sync_ref} ({sync_tip}); reconcile the diverged legacy branch before syncing"
                 );
             }
-            return Ok(sync_tip);
+            return Ok((sync_tip, recovered_legacy));
         }
 
-        Box::pin(self.migrate_legacy_branch_to_sync_ref(
+        let migrated = Box::pin(self.migrate_legacy_branch_to_sync_ref(
             marker,
             code_checkout,
             common_git_dir,
@@ -1268,7 +1321,8 @@ impl LocalWorkService {
             first_fetch,
             admitted,
         ))
-        .await
+        .await?;
+        Ok((migrated, true))
     }
 
     /// Finish any interrupted legacy `FolderWrite` migration/adoption whose ref
@@ -1291,11 +1345,11 @@ impl LocalWorkService {
         on_retirement: &impl Fn(&ImportOutcome),
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
-    ) -> Result<Option<SyncLegacyJournalMarker>> {
+    ) -> Result<(Option<SyncLegacyJournalMarker>, bool)> {
         let Some(pending_marker) =
             load_legacy_journal_marker(common_git_dir, &self.project_id, branch)?
         else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let marker_path = legacy_journal_marker_path(common_git_dir, &self.project_id, branch)?;
         let settled = match existing_sync {
@@ -1319,7 +1373,7 @@ impl LocalWorkService {
             // Leave a foreign store's unsettled marker intact for its owner and
             // surface it so migration/adoption refuses to publish through its
             // candidate or replace the shared marker file.
-            return Ok(Some(pending_marker));
+            return Ok((Some(pending_marker), false));
         }
         if settled {
             let lookup = ExportProfile {
@@ -1390,7 +1444,7 @@ impl LocalWorkService {
             }
         }
         remove_legacy_journal_marker(common_git_dir, &self.project_id, branch)?;
-        Ok(None)
+        Ok((None, settled))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1522,6 +1576,7 @@ impl LocalWorkService {
             let (fetched, prefetched_admitted) = self
                 .fetch_and_check_memory_revisions(
                     code_checkout,
+                    common_git_dir,
                     remote,
                     branch,
                     &candidate_legacy,
@@ -1726,7 +1781,15 @@ impl LocalWorkService {
         )?;
         if include_memories {
             let (fetched, prefetched_admitted) = self
-                .fetch_and_check_memory_revisions(code_checkout, remote, branch, &tip, None, true)
+                .fetch_and_check_memory_revisions(
+                    code_checkout,
+                    common_git_dir,
+                    remote,
+                    branch,
+                    &tip,
+                    None,
+                    true,
+                )
                 .await?;
             *first_fetch = PrefetchedRemote::Fetched(fetched);
             *admitted = prefetched_admitted;
@@ -2072,6 +2135,41 @@ impl LocalWorkService {
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: Option<&mut Option<(Option<String>, u64)>>,
     ) -> Result<Vec<TaskSyncTaskResult>> {
+        self.import_sync_commit_with_basis(
+            repo,
+            sync_ref,
+            commit_oid,
+            include_memories,
+            None,
+            None,
+            on_retirement,
+            confirming_holds,
+            confirmation,
+            comparisons,
+            verified_memory_tree,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_sync_commit_with_basis(
+        &self,
+        repo: &Path,
+        sync_ref: &str,
+        commit_oid: &str,
+        include_memories: bool,
+        known_basis: Option<&directory::FolderBasis>,
+        captured_memories: Option<
+            &mut Option<(
+                String,
+                std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
+            )>,
+        >,
+        on_retirement: &impl Fn(&ImportOutcome),
+        confirming_holds: Option<&BTreeSet<WorkId>>,
+        confirmation: Option<&FolderExportConfirmation>,
+        comparisons: Option<&mut TaskComparisonOutput>,
+        verified_memory_tree: Option<&mut Option<(Option<String>, u64)>>,
+    ) -> Result<Vec<TaskSyncTaskResult>> {
         let incoming_memories_oid = if include_memories {
             Some(committed_memories_tree_oid_in(repo, commit_oid)?)
         } else {
@@ -2092,6 +2190,8 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             cached_bytes,
+            known_basis,
+            captured_memories,
             on_retirement,
             confirmation,
             comparisons,
@@ -2131,14 +2231,26 @@ impl LocalWorkService {
         sync_tip: &mut String,
         profile: &ExportProfile,
         include_memories: bool,
+        known_basis: Option<&directory::FolderBasis>,
+        known_memories: Option<
+            &std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
+        >,
         on_retirement: &impl Fn(&ImportOutcome),
         held_tasks: &mut Vec<TaskSyncTaskResult>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> Result<Vec<WithheldKey>> {
         let now = Utc::now();
-        let plan =
-            self.plan_sync_ref_export(repo, sync_ref, sync_tip, profile, include_memories, now)?;
+        let plan = self.plan_sync_ref_export_with_basis(
+            repo,
+            sync_ref,
+            sync_tip,
+            profile,
+            include_memories,
+            known_basis,
+            known_memories,
+            now,
+        )?;
         let Some(planned) = plan.admitted else {
             return Ok(plan.withheld);
         };
@@ -2858,12 +2970,19 @@ fn unchanged_held_tasks(
 }
 
 async fn require_sync_git_version(repo: &Path) -> Result<()> {
+    // Process-wide cache for the resolved Git binary's verified >= 2.43 check.
+    static GIT_VERSION_OK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if GIT_VERSION_OK.get().is_some() {
+        return Ok(());
+    }
     let bytes = ordinary::checked(
         git::command(repo, &["--version"]),
         "check Git version for sync",
     )
     .await?;
-    parse_sync_git_version(&bytes)
+    parse_sync_git_version(&bytes)?;
+    let _ = GIT_VERSION_OK.set(());
+    Ok(())
 }
 
 fn parse_sync_git_version(bytes: &[u8]) -> Result<()> {
@@ -2886,12 +3005,13 @@ fn parse_sync_git_version(bytes: &[u8]) -> Result<()> {
 
 async fn fetch(
     code_checkout: &Path,
+    common_git_dir: &Path,
     remote: &str,
     branch: &str,
     local_tip: &str,
 ) -> Result<Option<String>> {
     let remote_ref = format!("refs/heads/{branch}");
-    let result = ordinary::run(
+    let result = ordinary::run_network(
         ordinary::network(
             code_checkout,
             &[
@@ -2919,8 +3039,11 @@ async fn fetch(
         .context("invalid Git remote data ref")?;
     ensure!(reference == remote_ref, "unexpected Git remote data ref");
     let incoming = ordinary::oid(oid.as_bytes())?;
-    if local_tip != incoming {
-        ordinary::checked(
+    if local_tip != incoming
+        && (common_git_dir.join("shallow").try_exists()?
+            || !commit_exists_in(code_checkout, &incoming).await?)
+    {
+        ordinary::checked_network(
             ordinary::network(
                 code_checkout,
                 &[
@@ -3363,7 +3486,7 @@ fn is_retryable_push_rejection(text: &str, spec: &str) -> bool {
 async fn push(code_checkout: &Path, remote: &str, branch: &str, local: &str) -> Result<bool> {
     let remote_ref = format!("refs/heads/{branch}");
     let spec = format!("{local}:{remote_ref}");
-    let output = ordinary::run(
+    let output = ordinary::run_network(
         ordinary::network(
             code_checkout,
             &[
@@ -3416,13 +3539,16 @@ mod tests {
     }
 
     fn git_push(dir: &Path, args: &[&str]) {
-        let mut command = ordinary::network(dir, args);
+        let mut command = ordinary::network(dir, args).into_command();
         command
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", dir.join("absent-global-config"));
         sync_runtime()
-            .block_on(ordinary::checked_unbounded(command, "push test fixture"))
+            .block_on(ordinary::checked_unbounded_local(
+                command,
+                "push test fixture",
+            ))
             .unwrap();
     }
 
@@ -3473,24 +3599,412 @@ mod tests {
         service
     }
 
-    fn setup_sync_exchange() -> (Exchange, PathBuf, PathBuf) {
-        let exchange = Exchange::new(2);
-        let code = exchange.data().code_checkout.clone();
+    struct SyncExchangeSeed {
+        size: usize,
+        snapshot: crate::test_support::DirSnapshot,
+        remote_url: String,
+        head: String,
+        enrolled_db_bytes: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SeedMode {
+        Unmigrated,
+        MigratedTaskOnly,
+        MigratedWithMemories,
+    }
+
+    fn git_config_path(path: &Path) -> String {
+        let plain = git::plain_path(path).unwrap();
+        let text = plain.to_string_lossy();
+        #[cfg(windows)]
+        {
+            text.replace('\\', "/")
+        }
+        #[cfg(not(windows))]
+        {
+            text.into_owned()
+        }
+    }
+
+    fn relink_data_worktree(code: &Path) {
+        let data = code.join(".engram-data");
+        let gitfile = std::fs::read_to_string(data.join(".git")).unwrap();
+        let admin_name = Path::new(gitfile.trim().strip_prefix("gitdir:").unwrap().trim())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let code_path = git_config_path(code);
+        let data_path = git_config_path(&data);
+        std::fs::write(
+            data.join(".git"),
+            format!("gitdir: {code_path}/.git/worktrees/{admin_name}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            code.join(format!(".git/worktrees/{admin_name}/gitdir")),
+            format!("{data_path}/.git\n"),
+        )
+        .unwrap();
+    }
+
+    fn retarget_origin_remote(code: &Path, seed_remote_url: &str, remote: &Path) {
+        let config_path = code.join(".git/config");
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        let count = config.matches(seed_remote_url).count();
+        assert_eq!(
+            count, 1,
+            "expected exactly one origin remote URL occurrence in seed config"
+        );
+        let updated = config.replacen(seed_remote_url, &git_config_path(remote), 1);
+        std::fs::write(&config_path, updated).unwrap();
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            let dest_path = dst.join(entry.file_name());
+            if file_type.is_dir() {
+                copy_dir_recursive(&entry.path(), &dest_path);
+            } else if file_type.is_file() {
+                std::fs::copy(entry.path(), dest_path).unwrap();
+            }
+        }
+    }
+
+    fn add_remote_config(code: &Path, name: &str, remote: &Path) {
+        let config_path = code.join(".git/config");
+        let mut config = std::fs::read_to_string(&config_path).unwrap();
+        let url = git_config_path(remote);
+        let _ = std::fmt::Write::write_fmt(
+            &mut config,
+            format_args!(
+                "\n[remote \"{name}\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n"
+            ),
+        );
+        std::fs::write(&config_path, config).unwrap();
+    }
+
+    fn assert_seed_root_refs_confined(root: &Path, rel: &Path, seed_name: &[u8]) {
+        let current = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let entry = entry.unwrap();
+            let child_rel = rel.join(entry.file_name());
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                assert_seed_root_refs_confined(root, &child_rel, seed_name);
+            } else if file_type.is_file() {
+                let normalized = child_rel.to_string_lossy().replace('\\', "/");
+                if normalized == "code/.git/config"
+                    || normalized == "code/.engram-data/.git"
+                    || (normalized.starts_with("code/.git/worktrees/")
+                        && normalized.ends_with("/gitdir"))
+                {
+                    continue;
+                }
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(
+                    !bytes.windows(seed_name.len()).any(|w| w == seed_name),
+                    "unexpected seed path reference in {normalized}"
+                );
+            }
+        }
+    }
+
+    fn build_sync_seed(size: usize, mode: SeedMode) -> SyncExchangeSeed {
+        let (exchange, marker, remote, remote_url, initial_head) = match mode {
+            SeedMode::Unmigrated => {
+                let exchange = Exchange::new(size);
+                let code = exchange.code().to_path_buf();
+                let marker = code.join(".engram-project");
+                std::fs::write(&marker, &exchange.tree.project.project_id.0).unwrap();
+                let remote = code.parent().unwrap().join("remote.git");
+                std::fs::create_dir_all(&remote).unwrap();
+                run(&remote, &["init", "--bare", "--template="]);
+                let remote_url = git_config_path(&remote);
+                run(&code, &["remote", "add", "origin", &remote_url]);
+                git_push(
+                    &exchange.checkout,
+                    &["push", "origin", "HEAD:refs/heads/engram-data"],
+                );
+                let head = exchange.data().head_commit().unwrap().to_owned();
+                (exchange, marker, remote, remote_url, head)
+            }
+            SeedMode::MigratedTaskOnly | SeedMode::MigratedWithMemories => {
+                let (exchange, marker, remote, head) = setup_sync_exchange_with_head(size);
+                let remote_url = git_config_path(&remote);
+                (exchange, marker, remote, remote_url, head)
+            }
+        };
+        let _ = remote;
+        let head = match mode {
+            SeedMode::Unmigrated => initial_head,
+            SeedMode::MigratedTaskOnly => {
+                let mut opts = sync_options();
+                opts.no_push = false;
+                sync_runtime()
+                    .block_on(exchange.a.service.sync_task_folder(&marker, &opts, |_| {}))
+                    .unwrap()
+                    .local_head
+            }
+            SeedMode::MigratedWithMemories => {
+                let mut opts = sync_options();
+                opts.include_memories = true;
+                opts.no_push = false;
+                sync_runtime()
+                    .block_on(exchange.a.service.sync_task_folder(&marker, &opts, |_| {}))
+                    .unwrap()
+                    .local_head
+            }
+        };
+        let db_path = exchange.a.database().to_path_buf();
+        let seed_home = exchange.into_home();
+        assert!(
+            !db_path.with_file_name("engram.db-wal").exists()
+                && !db_path.with_file_name("engram.db-shm").exists(),
+            "seed SQLite database must be cleanly closed before snapshotting"
+        );
+        let enrolled_db_bytes = std::fs::read(&db_path).unwrap();
+        let seed_name = seed_home
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .as_bytes();
+        assert_seed_root_refs_confined(seed_home.path(), Path::new(""), seed_name);
+        let snapshot = crate::test_support::DirSnapshot::capture(seed_home.path());
+        SyncExchangeSeed {
+            size,
+            snapshot,
+            remote_url,
+            head,
+            enrolled_db_bytes,
+        }
+    }
+
+    fn unmigrated_seed_2() -> &'static SyncExchangeSeed {
+        static SEED_2: std::sync::OnceLock<SyncExchangeSeed> = std::sync::OnceLock::new();
+        SEED_2.get_or_init(|| build_sync_seed(2, SeedMode::Unmigrated))
+    }
+
+    fn open_seeded_peer_service(
+        root: &Path,
+        project_id: &crate::ProjectId,
+        name: &str,
+    ) -> LocalWorkService {
+        let database = crate::project_database_path(&root.join(name), project_id);
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        std::fs::write(&database, &unmigrated_seed_2().enrolled_db_bytes).unwrap();
+        crate::task_sync::settings::set(
+            &database,
+            project_id,
+            crate::task_sync::settings::Action::Enable,
+            Some("fixture: explicit task sync opt-in for peer store"),
+            name,
+            name,
+            Utc::now(),
+        )
+        .unwrap();
+        LocalWorkService::new(
+            database,
+            project_id.clone(),
+            name.to_owned(),
+            crate::SessionId(name.to_owned()),
+            None,
+        )
+    }
+
+    fn next_fixture_commit_ts() -> u64 {
+        static TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_700_000_000);
+        TS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    struct FixtureBatch {
+        script: Vec<u8>,
+        next_mark: usize,
+        last_ref: String,
+    }
+
+    impl FixtureBatch {
+        fn new() -> Self {
+            Self {
+                script: Vec::new(),
+                next_mark: 1,
+                last_ref: "refs/engram/fixture-tmp".to_owned(),
+            }
+        }
+
+        fn commit_at_ref(
+            &mut self,
+            target_ref: &str,
+            base: &str,
+            parents: &[&str],
+            message: &str,
+            paths: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) -> String {
+            assert!(!parents.is_empty() && parents[0] == base);
+            let mark = self.next_mark;
+            self.next_mark += 1;
+            self.last_ref = target_ref.to_owned();
+            let ts = next_fixture_commit_ts();
+            self.script
+                .extend_from_slice(format!("commit {target_ref}\nmark :{mark}\n").as_bytes());
+            self.script.extend_from_slice(
+                format!("author Engram task sync <task-sync@engram.invalid> {ts} +0000\n")
+                    .as_bytes(),
+            );
+            self.script.extend_from_slice(
+                format!("committer Engram task sync <task-sync@engram.invalid> {ts} +0000\n")
+                    .as_bytes(),
+            );
+            self.script
+                .extend_from_slice(format!("data {}\n", message.len()).as_bytes());
+            self.script.extend_from_slice(message.as_bytes());
+            self.script.push(b'\n');
+            self.script
+                .extend_from_slice(format!("from {base}\n").as_bytes());
+            for parent in &parents[1..] {
+                self.script
+                    .extend_from_slice(format!("merge {parent}\n").as_bytes());
+            }
+            for (relative, content) in paths {
+                assert!(!relative.contains([' ', '"', '\n', '\r']));
+                match content {
+                    Some(bytes) => {
+                        self.script.extend_from_slice(
+                            format!("M 100644 inline .engram/{relative}\ndata {}\n", bytes.len())
+                                .as_bytes(),
+                        );
+                        self.script.extend_from_slice(bytes);
+                        self.script.push(b'\n');
+                    }
+                    None => {
+                        self.script
+                            .extend_from_slice(format!("D .engram/{relative}\n").as_bytes());
+                    }
+                }
+            }
+            format!(":{mark}")
+        }
+
+        fn commit(
+            &mut self,
+            base: &str,
+            parents: &[&str],
+            message: &str,
+            paths: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) -> String {
+            self.commit_at_ref("refs/engram/fixture-tmp", base, parents, message, paths)
+        }
+
+        fn finish(mut self, repo: &Path, cleanup_common_dir: Option<&Path>) -> Vec<String> {
+            let count = self.next_mark - 1;
+            for mark in 1..=count {
+                self.script
+                    .extend_from_slice(format!("get-mark :{mark}\n").as_bytes());
+            }
+            self.script.extend_from_slice(b"done\n");
+            let cmd = git::command(repo, &["fast-import", "--force", "--quiet", "--done"]);
+            let out = sync_runtime()
+                .block_on(ordinary::checked_with_stdin(
+                    cmd,
+                    &self.script,
+                    "commit fixture batch",
+                ))
+                .unwrap();
+            if let Some(common_dir) = cleanup_common_dir {
+                let _ = std::fs::remove_file(common_dir.join("refs/engram/fixture-tmp"));
+            }
+            let text = std::str::from_utf8(&out).unwrap();
+            let oids: Vec<String> = text
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| ordinary::oid(line.as_bytes()).unwrap())
+                .collect();
+            assert_eq!(oids.len(), count);
+            oids
+        }
+    }
+
+    fn commit_fixture_paths(
+        repo: &Path,
+        common_dir: &Path,
+        base: &str,
+        parents: &[&str],
+        message: &str,
+        paths: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    ) -> String {
+        let mut batch = FixtureBatch::new();
+        batch.commit(base, parents, message, paths);
+        batch.finish(repo, Some(common_dir)).pop().unwrap()
+    }
+
+    fn commit_fixture_paths_at_ref(
+        repo: &Path,
+        target_ref: &str,
+        base: &str,
+        parents: &[&str],
+        message: &str,
+        paths: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    ) -> String {
+        let mut batch = FixtureBatch::new();
+        batch.commit_at_ref(target_ref, base, parents, message, paths);
+        batch.finish(repo, None).pop().unwrap()
+    }
+
+    fn materialize_sync_seed(seed: &SyncExchangeSeed) -> (Exchange, PathBuf, PathBuf, String) {
+        let home = crate::test_support::temp_home().unwrap();
+        let root = home.path();
+        seed.snapshot.materialize(root);
+        let code = root.join("code");
         let marker = code.join(".engram-project");
-        std::fs::write(&marker, &exchange.tree.project.project_id.0).unwrap();
-        let remote = code.parent().unwrap().join("remote.git");
-        std::fs::create_dir_all(&remote).unwrap();
-        run(&remote, &["init", "--bare"]);
-        let remote_arg = git::plain_path(&remote).unwrap();
-        run(
-            &code,
-            &["remote", "add", "origin", remote_arg.to_str().unwrap()],
-        );
-        git_push(
-            &exchange.checkout,
-            &["push", "origin", "HEAD:refs/heads/engram-data"],
-        );
+        let remote = root.join("remote.git");
+        relink_data_worktree(&code);
+        retarget_origin_remote(&code, &seed.remote_url, &remote);
+        (
+            Exchange::from_materialized(home, seed.size),
+            marker,
+            remote,
+            seed.head.clone(),
+        )
+    }
+
+    fn setup_sync_exchange_with_head(size: usize) -> (Exchange, PathBuf, PathBuf, String) {
+        match size {
+            2 => materialize_sync_seed(unmigrated_seed_2()),
+            3 => {
+                static SEED_3: std::sync::OnceLock<SyncExchangeSeed> = std::sync::OnceLock::new();
+                materialize_sync_seed(
+                    SEED_3.get_or_init(|| build_sync_seed(3, SeedMode::Unmigrated)),
+                )
+            }
+            other => panic!("unsupported seeded sync exchange size: {other}"),
+        }
+    }
+
+    fn setup_sync_exchange() -> (Exchange, PathBuf, PathBuf) {
+        let (exchange, marker, remote, _) = setup_sync_exchange_with_head(2);
         (exchange, marker, remote)
+    }
+
+    fn setup_migrated_sync_exchange() -> (Exchange, PathBuf, PathBuf, String) {
+        static SEED: std::sync::OnceLock<SyncExchangeSeed> = std::sync::OnceLock::new();
+        materialize_sync_seed(SEED.get_or_init(|| build_sync_seed(2, SeedMode::MigratedTaskOnly)))
+    }
+
+    fn setup_memory_sync_exchange() -> (Exchange, PathBuf, PathBuf, String) {
+        static SEED: std::sync::OnceLock<SyncExchangeSeed> = std::sync::OnceLock::new();
+        materialize_sync_seed(
+            SEED.get_or_init(|| build_sync_seed(2, SeedMode::MigratedWithMemories)),
+        )
     }
 
     fn sync_options() -> FolderSyncOptions<'static> {
@@ -3514,10 +4028,9 @@ mod tests {
 
     #[test]
     fn sync_ref_never_mutates_attached_checkout_during_export_ff_merge_or_conflict() {
-        let (exchange, marker, remote) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         // First sync migrates `refs/heads/engram-data` -> `refs/engram/data/engram-data`.
         let initial = sync_runtime()
@@ -3714,22 +4227,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_isolated_text_resolution_validation_and_resume() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
-        let (_, common_dir) =
-            resolve_sync_repository(&marker, &exchange.tree.project.project_id).unwrap();
-
-        // Migrate first.
-        sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
+        let common_dir = code.join(".git");
 
         // Remote updates task 0; local also updates task 0 -> genuine conflict.
         let task0_blob = git_text(
@@ -3879,57 +4380,24 @@ mod tests {
     #[test]
     fn sync_conflict_resumes_from_write_ahead_intent_after_post_cas_crash_preserving_later_edits() {
         for add_later_edit in [false, true] {
-            let (exchange, marker, _) = setup_sync_exchange();
-            let code = exchange.data().code_checkout.clone();
+            let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+            let code = exchange.code().to_path_buf();
             let ids = exchange.ids();
-            let seed = exchange.data().head_commit().unwrap().to_owned();
-            let (_, common_dir) =
-                resolve_sync_repository(&marker, &exchange.tree.project.project_id).unwrap();
 
-            sync_runtime()
-                .block_on(
-                    exchange
-                        .a
-                        .service
-                        .sync_task_folder(&marker, &sync_options(), |_| {}),
-                )
-                .unwrap();
-
-            let task0_blob = git_text(
-                &code,
-                &["show", &format!("{seed}:.engram/tasks/{}.json", ids[0].0)],
-            );
-            let mut peer_doc: crate::task_sync::TaskDocument =
-                crate::task_sync::parse(task0_blob.as_bytes()).unwrap();
+            let mut peer_doc = exchange.tree.tasks[0].clone();
             peer_doc.title = "Peer crash test".into();
             let mut remote_paths = std::collections::BTreeMap::new();
             remote_paths.insert(
                 format!("tasks/{}.json", ids[0].0),
                 Some(crate::task_sync::pretty(&peer_doc).unwrap()),
             );
-            let remote_tree = sync_runtime()
-                .block_on(build_tree_from_admitted_paths(
-                    &code,
-                    &common_dir,
-                    Some(&seed),
-                    &remote_paths,
-                ))
-                .unwrap();
-            let remote_tip = sync_runtime()
-                .block_on(commit_tree_in(
-                    &code,
-                    &remote_tree,
-                    &[&seed],
-                    "Peer crash edit",
-                ))
-                .unwrap();
-            git_push(
-                &code,
-                &[
-                    "push",
-                    "origin",
-                    &format!("{remote_tip}:refs/heads/engram-data"),
-                ],
+            let _remote_tip = commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/engram-data",
+                &seed,
+                &[&seed],
+                "Peer crash edit",
+                &remote_paths,
             );
             exchange.a.rename(&ids[..1], "local crash side");
 
@@ -4019,55 +4487,27 @@ mod tests {
 
     #[test]
     fn sync_conflict_abort_protects_agent_edits_unless_explicitly_chosen() {
-        for mode in [
-            AbortConflictMode::RefuseIfEdited,
-            AbortConflictMode::KeepFiles,
-            AbortConflictMode::DiscardEdits,
-        ] {
-            let (exchange, marker, _) = setup_sync_exchange();
-            let code = exchange.data().code_checkout.clone();
+        let open_edited_conflict = || {
+            let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
+            let code = exchange.code().to_path_buf();
             let ids = exchange.ids();
-            let seed = exchange.data().head_commit().unwrap().to_owned();
-            let (_, common_dir) =
-                resolve_sync_repository(&marker, &exchange.tree.project.project_id).unwrap();
+            let common_dir = code.join(".git");
 
-            sync_runtime()
-                .block_on(
-                    exchange
-                        .a
-                        .service
-                        .sync_task_folder(&marker, &sync_options(), |_| {}),
-                )
-                .unwrap();
-
-            let task0_blob = git_text(
-                &code,
-                &["show", &format!("{seed}:.engram/tasks/{}.json", ids[0].0)],
-            );
-            let mut peer_doc: crate::task_sync::TaskDocument =
-                crate::task_sync::parse(task0_blob.as_bytes()).unwrap();
+            let mut peer_doc = exchange.tree.tasks[0].clone();
             peer_doc.title = "Peer abort test".into();
             let mut remote_paths = std::collections::BTreeMap::new();
             remote_paths.insert(
                 format!("tasks/{}.json", ids[0].0),
                 Some(crate::task_sync::pretty(&peer_doc).unwrap()),
             );
-            let remote_tree = sync_runtime()
-                .block_on(build_tree_from_admitted_paths(
-                    &code,
-                    &common_dir,
-                    Some(&seed),
-                    &remote_paths,
-                ))
-                .unwrap();
-            let remote_tip = sync_runtime()
-                .block_on(commit_tree_in(
-                    &code,
-                    &remote_tree,
-                    &[&seed],
-                    "Peer abort edit",
-                ))
-                .unwrap();
+            let remote_tip = commit_fixture_paths(
+                &code,
+                &common_dir,
+                &seed,
+                &[&seed],
+                "Peer abort edit",
+                &remote_paths,
+            );
             git_push(
                 &code,
                 &[
@@ -4091,56 +4531,80 @@ mod tests {
             let conflict_wt = conflict.conflict_worktree().to_path_buf();
             let task0_file = conflict_wt.join(format!(".engram/tasks/{}.json", ids[0].0));
             std::fs::write(&task0_file, b"{\"agent\":\"in-progress edit\"}\n").unwrap();
+            (exchange, marker, conflict_id, conflict_wt, task0_file)
+        };
 
-            let mut abort_opts = sync_options();
-            abort_opts.conflict_action = SyncConflictAction::Abort {
+        // RefuseIfEdited leaves the edited conflict intact, and KeepFiles then
+        // aborts that same conflict while preserving the agent's file on disk.
+        {
+            let (exchange, marker, conflict_id, conflict_wt, task0_file) = open_edited_conflict();
+            let mut refuse_opts = sync_options();
+            refuse_opts.conflict_action = SyncConflictAction::Abort {
                 id: &conflict_id,
-                mode,
+                mode: AbortConflictMode::RefuseIfEdited,
             };
-            let result = sync_runtime().block_on(exchange.a.service.sync_task_folder(
-                &marker,
-                &abort_opts,
-                |_| {},
-            ));
-            match mode {
-                AbortConflictMode::RefuseIfEdited => {
-                    let error = result.unwrap_err();
-                    assert!(format!("{error:#}").contains("--keep-files"));
-                    assert!(conflict_wt.is_dir());
-                }
-                AbortConflictMode::KeepFiles => {
-                    let receipt = result.unwrap();
-                    assert!(receipt.conflict_notice.is_some());
-                    assert!(conflict_wt.is_dir());
-                    assert_eq!(
-                        std::fs::read(&task0_file).unwrap(),
-                        b"{\"agent\":\"in-progress edit\"}\n"
-                    );
-                }
-                AbortConflictMode::DiscardEdits => {
-                    let receipt = result.unwrap();
-                    assert!(receipt.conflict_notice.is_none());
-                    assert!(!conflict_wt.exists());
-                }
-            }
+            let error = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &refuse_opts, |_| {}),
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("--keep-files"));
+            assert!(conflict_wt.is_dir());
+            assert_eq!(
+                std::fs::read(&task0_file).unwrap(),
+                b"{\"agent\":\"in-progress edit\"}\n"
+            );
+
+            let mut keep_opts = sync_options();
+            keep_opts.conflict_action = SyncConflictAction::Abort {
+                id: &conflict_id,
+                mode: AbortConflictMode::KeepFiles,
+            };
+            let receipt = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &keep_opts, |_| {}),
+                )
+                .unwrap();
+            assert!(receipt.conflict_notice.is_some());
+            assert!(conflict_wt.is_dir());
+            assert_eq!(
+                std::fs::read(&task0_file).unwrap(),
+                b"{\"agent\":\"in-progress edit\"}\n"
+            );
+        }
+
+        // DiscardEdits explicitly removes the edited conflict directory.
+        {
+            let (exchange, marker, conflict_id, conflict_wt, _) = open_edited_conflict();
+            let mut discard_opts = sync_options();
+            discard_opts.conflict_action = SyncConflictAction::Abort {
+                id: &conflict_id,
+                mode: AbortConflictMode::DiscardEdits,
+            };
+            let receipt = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &discard_opts, |_| {}),
+                )
+                .unwrap();
+            assert!(receipt.conflict_notice.is_none());
+            assert!(!conflict_wt.exists());
         }
     }
 
     #[test]
     fn sync_ref_cas_refuses_competing_ref_advance() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
-
-        sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
 
         // Inject a competing advance on `refs/engram/data/engram-data` right before export CAS.
         exchange.a.rename(&ids[..1], "competing cas test");
@@ -4196,11 +4660,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_cas_refusal_preserves_agent_edits() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         // Create a peer commit changing task0 and push to origin.
         let mut remote_doc = read_task_doc(&code, &seed, ids[0]);
@@ -4323,11 +4786,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_refuses_dropped_memory_profile() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         // Peer enables memory_profile and edits task0 on origin.
         let seed_env = git_text(&code, &["show", &format!("{seed}:.engram/project.json")]);
@@ -4423,9 +4885,8 @@ mod tests {
     #[test]
     fn sync_ref_migration_preserves_unpublished_work_and_guards_legacy_coexistence() {
         // (a) Unpublished local commit on legacy `refs/heads/engram-data` is preserved and pushed.
-        let (exchange, marker, remote) = setup_sync_exchange();
+        let (exchange, marker, remote, seed) = setup_sync_exchange_with_head(2);
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
         exchange.a.rename(&ids[..1], "unpublished legacy commit");
         exchange
             .a
@@ -4555,7 +5016,7 @@ mod tests {
         assert!(
             sync_runtime()
                 .block_on(resolve_ref_oid(
-                    &exchange2.data().code_checkout,
+                    exchange2.code(),
                     "refs/engram/data/engram-data"
                 ))
                 .unwrap()
@@ -4566,12 +5027,10 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_preserves_criss_cross_revert_via_virtual_base() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
-        let (_, common_dir) =
-            resolve_sync_repository(&marker, &exchange.tree.project.project_id).unwrap();
+        let common_dir = code.join(".git");
 
         let task0_blob = git_text(
             &code,
@@ -4770,19 +5229,9 @@ mod tests {
 
     #[test]
     fn sync_ref_export_recovers_after_post_cas_crash_and_keeps_post_crash_edit_owed() {
-        let (exchange, marker, remote) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-
-        // Migrate cleanly first.
-        sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
 
         // First local edit: inject a simulated crash right after CAS `update-ref`
         // and before SQLite confirmation.
@@ -4835,10 +5284,9 @@ mod tests {
 
     #[test]
     fn sync_ref_export_refuses_added_path_excluded_by_committed_gitignore() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         // Commit a `.engram/.gitignore` rule excluding all new task JSON files
         // onto `refs/engram/data/engram-data` via peer fast-forward.
@@ -4909,21 +5357,10 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_cycle_refuses_before_cas_and_opens_editable_conflict() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
-
-        // Migrate cleanly.
-        sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
 
         // Peer makes task1 depend on task0 (valid on its own) and pushes.
         let mut peer_doc1 = read_task_doc(&code, &seed, ids[1]);
@@ -5019,11 +5456,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_refuses_malformed_evidence_and_policy_markers_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         let mut peer_doc = read_task_doc(&code, &seed, ids[0]);
         peer_doc.title = "Peer title for evidence admission test".into();
@@ -5145,18 +5581,9 @@ mod tests {
 
     #[test]
     fn sync_ref_export_recovers_after_confirm_before_import_without_baseline_head_moved() {
-        let (exchange, marker, remote) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-
-        sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
 
         // Inject a failure AFTER SQLite commits the provisional `FolderDisk::Written`
         // export head (`confirm_sync_ref_export_parts`) and BEFORE the confirming
@@ -5210,11 +5637,10 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_ignores_custom_merge_driver_configured_in_code_repo() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
 
         // Commit a `.engram/.gitattributes` selecting a custom merge driver,
         // and configure that driver as `true` (always keep local side) in the
@@ -5327,7 +5753,7 @@ mod tests {
     #[test]
     fn sync_ref_adopts_clean_descendant_legacy_commit_and_refuses_stale_manual_import() {
         let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
 
         // Migrate and advance `refs/engram/data/engram-data` ahead of legacy `refs/heads/engram-data`.
@@ -5394,11 +5820,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolution_removing_gitignore_admits_previously_ignored_task_file() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, seed) = setup_sync_exchange_with_head(2);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-        let seed = exchange.data().head_commit().unwrap().to_owned();
         let new_task_id = crate::WorkId(uuid::Uuid::now_v7());
         let new_task_rel = format!("tasks/{}.json", new_task_id.0);
 
@@ -5542,21 +5967,10 @@ mod tests {
 
     #[test]
     fn sync_fast_forward_delta_admission_rejects_invalid_incoming_commit_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        // First sync migrates and establishes `refs/engram/data/engram-data`.
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Publish a remote fast-forward commit whose modified task references a
         // non-existent parent_id, leaving local SQLite unchanged.
@@ -5615,21 +6029,10 @@ mod tests {
 
     #[test]
     fn sync_fast_forward_delta_admission_rejects_prerequisite_cycle_and_over_depth_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        // Sync initial state so `refs/engram/data/engram-data` exists.
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // 1) Publish a valid fast-forward where `ids[0]` requires `ids[1]`, and sync it cleanly.
         let mut a_doc = read_task_doc(&code, &base_tip, ids[0]);
@@ -5846,20 +6249,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_opening_interruption_preserves_pin_refuses_resolve_and_allows_abort() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Create a divergent conflict on task0.
         let mut peer_doc = read_task_doc(&code, &base_tip, ids[0]);
@@ -5997,7 +6390,7 @@ mod tests {
     #[test]
     fn sync_refuses_linked_code_worktree_marker() {
         let (exchange, _marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
         let linked = code.parent().unwrap().join("linked-code");
         let linked_plain = git::plain_path(&linked).unwrap();
         run(
@@ -6029,18 +6422,9 @@ mod tests {
 
     #[test]
     fn sync_export_intent_recovery_drops_stale_intent_when_planned_commit_missing() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, initial_head) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
-
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
         let lookup = ExportProfile {
             include_notes: false,
             origin_machine: None,
@@ -6060,7 +6444,7 @@ mod tests {
             project_id: exchange.tree.project.project_id.clone(),
             branch: "engram-data".to_owned(),
             sync_ref: sync_ref_name("engram-data"),
-            parent_oid: initial.local_head.clone(),
+            parent_oid: initial_head.clone(),
             planned_commit_oid: "0000000000000000000000000000000000000001".to_owned(),
             next_head: head,
             task_bytes: 0,
@@ -6078,7 +6462,7 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap();
-        assert_eq!(recovered.local_head, initial.local_head);
+        assert_eq!(recovered.local_head, initial_head);
         assert!(
             load_export_intent(
                 &common_dir,
@@ -6093,24 +6477,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_refuses_memory_referencing_deleted_task_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        // Enable memory profile on this branch via an initial memory sync.
-        let mut init_mem_opts = sync_options();
-        init_mem_opts.include_memories = true;
-        init_mem_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &init_mem_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Peer adds a new task T and an active project memory whose retirement
         // target is `local:T`, while also editing `ids[0]` to conflict with local.
@@ -6280,7 +6650,7 @@ mod tests {
     #[test]
     fn sync_conflict_resolve_refuses_active_run_held_task_before_cas() {
         let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
 
@@ -6401,24 +6771,10 @@ mod tests {
 
     #[test]
     fn sync_fast_forward_refuses_deleted_task_referenced_by_unchanged_active_memory() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        // Enable memory profile on this branch.
-        let mut init_mem_opts = sync_options();
-        init_mem_opts.include_memories = true;
-        init_mem_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &init_mem_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Peer publishes a removable standalone task T plus an active project
         // memory whose local retirement target is T, and local fast-forwards to
@@ -6572,7 +6928,7 @@ mod tests {
     #[test]
     fn sync_legacy_descendant_adoption_refuses_before_cas_when_sqlite_cannot_import() {
         let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
 
@@ -6588,9 +6944,8 @@ mod tests {
             )
             .unwrap();
         let base_tip = initial.local_head;
-        let legacy_data = exchange.data();
         run(&code, &["update-ref", "refs/heads/engram-data", &base_tip]);
-        run(&legacy_data.checkout, &["reset", "--hard", &base_tip]);
+        run(&exchange.checkout, &["reset", "--hard", &base_tip]);
 
         // Advance `refs/heads/engram-data` cleanly to a descendant modifying
         // locally claimed `ids[1]`.
@@ -6621,7 +6976,7 @@ mod tests {
             &code,
             &["update-ref", "refs/heads/engram-data", &legacy_tip],
         );
-        run(&legacy_data.checkout, &["reset", "--hard", &legacy_tip]);
+        run(&exchange.checkout, &["reset", "--hard", &legacy_tip]);
 
         // Adoption must run SQLite dry-run BEFORE advancing `sync_ref`.
         let err = sync_runtime()
@@ -6659,7 +7014,7 @@ mod tests {
         let _no_wall_clock_deadlines =
             crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
         let (exchange, _, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
 
         // Build an empty tree chain 9 levels deep under `.engram/evidence/`
         // (no leaf blobs at all) so only a directory-aware bounded walk sees it.
@@ -6728,22 +7083,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_post_cas_crash_recovery_preserves_state_on_new_active_run_hold() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Peer edits both ids[0] (conflict with local) and ids[1].
         let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
@@ -6899,19 +7242,10 @@ mod tests {
 
     #[test]
     fn sync_export_intent_over_2mib_round_trips_and_recovers_under_real_durability() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, initial_head) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
-            )
-            .unwrap();
         let lookup = ExportProfile {
             include_notes: false,
             origin_machine: None,
@@ -6951,8 +7285,8 @@ mod tests {
             project_id: exchange.tree.project.project_id.clone(),
             branch: "engram-data".to_owned(),
             sync_ref: sync_ref_name("engram-data"),
-            parent_oid: initial.local_head.clone(),
-            planned_commit_oid: initial.local_head.clone(),
+            parent_oid: initial_head.clone(),
+            planned_commit_oid: initial_head.clone(),
             next_head: bulk_head,
             task_bytes: 0,
             changed_ids: many_ids,
@@ -7007,7 +7341,7 @@ mod tests {
             ))
         })
         .unwrap();
-        assert_ne!(recovered.local_head, initial.local_head);
+        assert_ne!(recovered.local_head, initial_head);
         assert_eq!(
             read_task_doc(&code, &recovered.local_head, ids[0]).title,
             exchange.a.title(ids[0])
@@ -7016,22 +7350,8 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_refuses_local_unpublished_hold_before_cas() {
-        let exchange = Exchange::new(3);
-        let code = exchange.data().code_checkout.clone();
-        let marker = code.join(".engram-project");
-        std::fs::write(&marker, &exchange.tree.project.project_id.0).unwrap();
-        let remote = code.parent().unwrap().join("remote.git");
-        std::fs::create_dir_all(&remote).unwrap();
-        run(&remote, &["init", "--bare"]);
-        let remote_arg = git::plain_path(&remote).unwrap();
-        run(
-            &code,
-            &["remote", "add", "origin", remote_arg.to_str().unwrap()],
-        );
-        git_push(
-            &exchange.checkout,
-            &["push", "origin", "HEAD:refs/heads/engram-data"],
-        );
+        let (exchange, marker, remote, _) = setup_sync_exchange_with_head(3);
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
 
@@ -7051,7 +7371,7 @@ mod tests {
 
         // 2. Peer updates ids[1] to depend on ids[2] (without touching ids[2]);
         // local fast-forwards and records ids[1] as `Held (active_run)` in `head.pending`.
-        let mut peer_task1 = read_task_doc(&code, &base_tip, ids[1]);
+        let mut peer_task1 = exchange.tree.tasks[1].clone();
         peer_task1.title = "Peer held task1".into();
         peer_task1.prerequisites = vec![ids[2]];
         let mut hold_paths = std::collections::BTreeMap::new();
@@ -7059,29 +7379,13 @@ mod tests {
             format!("tasks/{}.json", ids[1].0),
             Some(crate::task_sync::pretty(&peer_task1).unwrap()),
         );
-        let hold_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &hold_paths,
-            ))
-            .unwrap();
-        let peer_hold_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &hold_tree,
-                &[base_tip.as_str()],
-                "peer updates task1 to depend on task2",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_hold_tip}:refs/heads/engram-data"),
-            ],
+        let peer_hold_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "peer updates task1 to depend on task2",
+            &hold_paths,
         );
         let hold_err = sync_runtime()
             .block_on(
@@ -7098,36 +7402,20 @@ mod tests {
 
         // 3. Peer edits ids[0] on top of `peer_hold_tip`; local edits ids[0]
         // (while ids[1] remains held) and syncs to open an isolated conflict.
-        let mut peer_task0 = read_task_doc(&code, &peer_hold_tip, ids[0]);
+        let mut peer_task0 = exchange.tree.tasks[0].clone();
         peer_task0.title = "Peer conflicting task0".into();
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_task0).unwrap()),
         );
-        let peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&peer_hold_tip),
-                &peer_paths,
-            ))
-            .unwrap();
-        let peer_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_tree,
-                &[peer_hold_tip.as_str()],
-                "peer edit task0",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_tip}:refs/heads/engram-data"),
-            ],
+        let _peer_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &peer_hold_tip,
+            &[peer_hold_tip.as_str()],
+            "peer edit task0",
+            &peer_paths,
         );
 
         exchange.a.rename(&ids[..1], "Local conflicting task0");
@@ -7149,7 +7437,7 @@ mod tests {
         // 4. Resolve ids[0] cleanly, release the claim on ids[1] (removing
         // `active_run`), and make an unpublished local planning edit on ids[2]
         // so retrying held ids[1] yields `Held (local_planning_unpublished)`.
-        let mut resolved_task0 = read_task_doc(&code, &peer_hold_tip, ids[0]);
+        let mut resolved_task0 = exchange.tree.tasks[0].clone();
         resolved_task0.title = "Resolved task0".into();
         std::fs::write(
             conflict
@@ -7251,21 +7539,10 @@ mod tests {
 
     #[test]
     fn sync_export_intent_recovers_before_legacy_descendant_adoption() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, initial_head) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
 
         // 1. Crash right after ref-only export CAS `update-ref` before SQLite
         // confirmation, leaving `sync_ref` at export commit E and an export intent.
@@ -7283,7 +7560,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{crash:#}").contains("simulated export crash after CAS"));
         let exported_tip = git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]);
-        assert_ne!(exported_tip, initial.local_head);
+        assert_ne!(exported_tip, initial_head);
 
         // 2. Make a subsequent local edit on ids[0] AND create a clean manual
         // descendant L of E on `refs/heads/engram-data` (editing ids[1]).
@@ -7339,22 +7616,10 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_validates_remote_before_publishing() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
         peer_task0.title = "Peer conflicting task0".into();
@@ -7459,53 +7724,25 @@ mod tests {
     #[test]
     fn sync_conflict_recovery_after_sqlite_commit_before_cleanup_task_only() {
         for retry_with_resolve in [false, true] {
-            let (exchange, marker, _) = setup_sync_exchange();
-            let code = exchange.data().code_checkout.clone();
+            let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
+            let code = exchange.code().to_path_buf();
             let common_dir = code.join(".git");
             let ids = exchange.ids();
 
-            let mut push_opts = sync_options();
-            push_opts.no_push = false;
-            let initial = sync_runtime()
-                .block_on(
-                    exchange
-                        .a
-                        .service
-                        .sync_task_folder(&marker, &push_opts, |_| {}),
-                )
-                .unwrap();
-            let base_tip = initial.local_head;
-
-            let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
+            let mut peer_task0 = exchange.tree.tasks[0].clone();
             peer_task0.title = "Peer conflicting task0".into();
             let mut peer_paths = std::collections::BTreeMap::new();
             peer_paths.insert(
                 format!("tasks/{}.json", ids[0].0),
                 Some(crate::task_sync::pretty(&peer_task0).unwrap()),
             );
-            let peer_tree = sync_runtime()
-                .block_on(build_tree_from_admitted_paths(
-                    &code,
-                    &common_dir,
-                    Some(&base_tip),
-                    &peer_paths,
-                ))
-                .unwrap();
-            let peer_tip = sync_runtime()
-                .block_on(commit_tree_in(
-                    &code,
-                    &peer_tree,
-                    &[base_tip.as_str()],
-                    "peer conflict",
-                ))
-                .unwrap();
-            git_push(
-                &code,
-                &[
-                    "push",
-                    "origin",
-                    &format!("{peer_tip}:refs/heads/engram-data"),
-                ],
+            let _peer_tip = commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/engram-data",
+                &base_tip,
+                &[base_tip.as_str()],
+                "peer conflict",
+                &peer_paths,
             );
 
             exchange.a.rename(&ids[..1], "Local conflicting task0");
@@ -7521,7 +7758,7 @@ mod tests {
                 .downcast_ref::<FolderGitConflict>()
                 .unwrap_or_else(|| panic!("expected isolated conflict, got: {err:#}"));
 
-            let mut resolved_task0 = read_task_doc(&code, &base_tip, ids[0]);
+            let mut resolved_task0 = exchange.tree.tasks[0].clone();
             resolved_task0.title = "Resolved task0".into();
             std::fs::write(
                 conflict
@@ -7599,68 +7836,30 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn sync_conflict_binds_remote_and_no_push_and_prints_recovery_flags() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
 
         // Add a second remote `upstream` pointing to a separate bare repo.
         let upstream = code.parent().unwrap().join("upstream.git");
-        std::fs::create_dir_all(&upstream).unwrap();
-        run(&upstream, &["init", "--bare"]);
-        let upstream_arg = git::plain_path(&upstream).unwrap();
-        run(
-            &code,
-            &["remote", "add", "upstream", upstream_arg.to_str().unwrap()],
-        );
-        git_push(
-            &exchange.checkout,
-            &["push", "upstream", "HEAD:refs/heads/engram-data"],
-        );
+        copy_dir_recursive(&remote, &upstream);
+        add_remote_config(&code, "upstream", &upstream);
 
-        let mut push_upstream = sync_options();
-        push_upstream.remote = "upstream";
-        push_upstream.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_upstream, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
-
-        let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
+        let mut peer_task0 = exchange.tree.tasks[0].clone();
         peer_task0.title = "Upstream peer conflict task0".into();
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_task0).unwrap()),
         );
-        let peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &peer_paths,
-            ))
-            .unwrap();
-        let peer_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_tree,
-                &[base_tip.as_str()],
-                "upstream peer conflict",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "upstream",
-                &format!("{peer_tip}:refs/heads/engram-data"),
-            ],
+        let _peer_tip = commit_fixture_paths_at_ref(
+            &upstream,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "upstream peer conflict",
+            &peer_paths,
         );
 
         // Open conflict with `--remote upstream --no-push`.
@@ -7685,7 +7884,7 @@ mod tests {
             "printed recovery command must preserve --remote and --no-push, got: {msg}"
         );
 
-        let mut resolved_task0 = read_task_doc(&code, &base_tip, ids[0]);
+        let mut resolved_task0 = exchange.tree.tasks[0].clone();
         resolved_task0.title = "Resolved upstream task0".into();
         std::fs::write(
             conflict
@@ -7743,29 +7942,21 @@ mod tests {
         // 2.5. If an unpublished legacy commit appears on `refs/heads/engram-data`
         // while the conflict is open, `--resolve-conflict` must refuse before CAS
         // rather than publishing a merge that omits the legacy work.
-        let mut legacy_extra_task1 = read_task_doc(&code, &local_before, ids[1]);
+        let mut legacy_extra_task1 = exchange.tree.tasks[1].clone();
         legacy_extra_task1.title = "Unpublished legacy edit during conflict".into();
         let mut legacy_extra_paths = std::collections::BTreeMap::new();
         legacy_extra_paths.insert(
             format!("tasks/{}.json", ids[1].0),
             Some(crate::task_sync::pretty(&legacy_extra_task1).unwrap()),
         );
-        let legacy_extra_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_before),
-                &legacy_extra_paths,
-            ))
-            .unwrap();
-        let legacy_extra_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &legacy_extra_tree,
-                &[local_before.as_str()],
-                "unpublished legacy commit while conflict open",
-            ))
-            .unwrap();
+        let legacy_extra_tip = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &local_before,
+            &[local_before.as_str()],
+            "unpublished legacy commit while conflict open",
+            &legacy_extra_paths,
+        );
         run(
             &exchange.checkout,
             &["reset", "--hard", legacy_extra_tip.as_str()],
@@ -7817,7 +8008,7 @@ mod tests {
         // shell to a native executable (`git rev-parse --sq-quote`), plus
         // custom branch formatting and post-CAS/offline-fetch persistence of
         // `--no-push`.
-        for (raw_branch, expected_sq) in [
+        let shell_cases = [
             ("topic$team", " 'topic$team'"),
             ("team's$data", " 'team'\\''s$data'"),
             ("team\u{2019}s$data", " 'team\u{2019}s$data'"),
@@ -7829,7 +8020,10 @@ mod tests {
             ("\u{200D}\u{200D}lead", " '\u{200D}\u{200D}lead'"),
             ("team\u{00A0}data", " 'team\u{00A0}data'"),
             ("team  data", " 'team  data'"),
-        ] {
+        ];
+        let mut rendered_args = Vec::with_capacity(shell_cases.len());
+        let mut expected_concat = String::new();
+        for (raw_branch, expected_sq) in shell_cases {
             let literal =
                 crate::work_service::task_sync_conflict::format_shell_literal_arg(raw_branch);
             let rendered = crate::work_service::terminal_error_line(&literal);
@@ -7841,43 +8035,46 @@ mod tests {
                 !rendered.contains('\u{200D}') && !rendered.contains('\u{00A0}'),
                 "rendered recovery literal must keep ZWJ/NBSP out of terminal output: {rendered}"
             );
-            #[cfg(windows)]
-            let round_trip = {
-                let output = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!("git rev-parse --sq-quote {rendered}"),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "PowerShell failed to pass {rendered} to git: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                String::from_utf8(output.stdout).unwrap()
-            };
-            #[cfg(not(windows))]
-            let round_trip = {
-                let output = std::process::Command::new("sh")
-                    .args(["-c", &format!("git rev-parse --sq-quote {rendered}")])
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "sh failed to pass {rendered} to git: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                String::from_utf8(output.stdout).unwrap()
-            };
-            assert_eq!(
-                round_trip.trim_end_matches(['\r', '\n']),
-                expected_sq,
-                "rendered shell literal {rendered} must round-trip exact branch {raw_branch:?} to native git"
-            );
+            rendered_args.push(rendered);
+            expected_concat.push_str(expected_sq);
         }
+        let joined_args = rendered_args.join(" ");
+        #[cfg(windows)]
+        let round_trip = {
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("git rev-parse --sq-quote {joined_args}"),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "PowerShell failed to pass {joined_args} to git: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        #[cfg(not(windows))]
+        let round_trip = {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("git rev-parse --sq-quote {joined_args}")])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "sh failed to pass {joined_args} to git: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(
+            round_trip.trim_end_matches(['\r', '\n']),
+            expected_concat,
+            "rendered shell literals {joined_args} must round-trip exact branches to native git"
+        );
         let quoted = format_resolve_conflict_command("cid-1", "origin", "topic$team", true);
         assert!(
             quoted.contains("--branch 'topic$team'") && quoted.contains("--no-push"),
@@ -7910,35 +8107,20 @@ mod tests {
             ],
         );
         let mut custom_task0 = read_task_doc(&code, &receipt.local_head, ids[0]);
+        let mut resolved2 = custom_task0.clone();
         custom_task0.title = "Peer custom-data conflict".into();
         let mut custom_paths = std::collections::BTreeMap::new();
         custom_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&custom_task0).unwrap()),
         );
-        let custom_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&receipt.local_head),
-                &custom_paths,
-            ))
-            .unwrap();
-        let custom_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &custom_tree,
-                &[receipt.local_head.as_str()],
-                "peer custom-data edit",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "upstream",
-                &format!("{custom_tip}:refs/heads/custom-data"),
-            ],
+        let custom_tip = commit_fixture_paths_at_ref(
+            &upstream,
+            "refs/heads/custom-data",
+            &receipt.local_head,
+            &[receipt.local_head.as_str()],
+            "peer custom-data edit",
+            &custom_paths,
         );
         exchange.a.rename(&ids[..1], "Local custom-data conflict");
         let mut custom_open = sync_options();
@@ -7961,7 +8143,6 @@ mod tests {
             msg2.contains("--remote upstream") && msg2.contains("--branch custom-data"),
             "expected custom remote and branch in message, got: {msg2}"
         );
-        let mut resolved2 = read_task_doc(&code, &receipt.local_head, ids[0]);
         resolved2.title = "Resolved custom-data task0".into();
         std::fs::write(
             conflict2
@@ -8118,21 +8299,9 @@ mod tests {
 
     #[test]
     fn sync_export_refuses_moved_sqlite_folder_head_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, initial_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let initial_tip = initial.local_head.clone();
 
         // Prepare a local edit so `export_sync_ref` builds a commit and enters
         // publication. Right before `publish_and_confirm_sync_ref_export_parts`,
@@ -8195,8 +8364,8 @@ mod tests {
 
     #[test]
     fn sync_export_intent_recovery_handles_newer_and_same_parent_written_heads() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, initial_head) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
@@ -8204,17 +8373,6 @@ mod tests {
             include_notes: false,
             origin_machine: None,
         };
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
 
         // Part A: export confirms commit `exported_tip`, then a stale export
         // intent survives on disk (e.g. crash right before `remove_export_intent`)
@@ -8244,7 +8402,7 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap();
-        assert_ne!(confirmed.local_head, initial.local_head);
+        assert_ne!(confirmed.local_head, initial_head);
         let stale_intent = captured_intent
             .lock()
             .unwrap()
@@ -8404,23 +8562,11 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_fences_concurrent_claim_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // Peer edits `ids[1]` on remote; local edits `ids[0]` so `merge-tree`
         // produces a clean divergent auto-merge commit touching `ids[1]`.
@@ -8671,23 +8817,11 @@ mod tests {
         // acquires `BEGIN IMMEDIATE`. Sync MUST return `BaselineHeadMoved`
         // directly without opening an isolated conflict directory or moving
         // `sync_ref`.
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         let mut peer_task1 = read_task_doc(&code, &base_tip, ids[1]);
         peer_task1.title = "Peer divergent update during head race".into();
@@ -8900,22 +9034,10 @@ mod tests {
 
     #[test]
     fn sync_fast_forward_and_legacy_adoption_fence_admission_through_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
-
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let initial = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = initial.local_head;
 
         // 1. Remote fast-forward: peer advances `origin/engram-data` with an
         // edit on `ids[1]`. Use `BEFORE_SYNC_REF_CAS` to move `sync_ref` inside
@@ -9098,25 +9220,15 @@ mod tests {
 
     #[test]
     fn sync_legacy_adoption_rejects_divergent_remote_memory_before_sqlite_commit() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, mem_base) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let project_id = exchange.tree.project.project_id.clone();
 
-        // 1. Enable memory profile and publish a shared base revision `rev1` of
-        // key `shared-fork-key` on both local and remote.
+        // 1. Publish a shared base revision `rev1` of key `shared-fork-key` on both local and remote.
         let mut init_mem = sync_options();
         init_mem.include_memories = true;
         init_mem.no_push = false;
-        let mem_base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &init_mem, |_| {}),
-            )
-            .unwrap()
-            .local_head;
 
         let make_rev = |rev_id: &crate::ObjectId,
                         previous: Option<crate::ObjectId>,
@@ -9344,25 +9456,15 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_rejects_remote_memory_collision_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_tip) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
 
-        // 1. Enable memory profile on this branch.
         let mut mem_opts = sync_options();
         mem_opts.include_memories = true;
         mem_opts.no_push = false;
-        let base_tip = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &mem_opts, |_| {}),
-            )
-            .unwrap()
-            .local_head;
 
         // 2. Peer edits `ids[0]` on remote; local edits `ids[0]` so sync opens
         // an isolated editable conflict on `ids[0]`.
@@ -9570,26 +9672,16 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn sync_conflict_resolve_rejects_unseen_remote_memory_retirement_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, mem_base) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
 
-        // 1. Enable memory profile and publish active memory `retire-race-key`
-        // at `rev1` so local SQLite knows `rev1`.
+        // 1. Publish active memory `retire-race-key` at `rev1` so local SQLite knows `rev1`.
         let mut mem_opts = sync_options();
         mem_opts.include_memories = true;
         mem_opts.no_push = false;
-        let mem_base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &mem_opts, |_| {}),
-            )
-            .unwrap()
-            .local_head;
 
         let make_rev = |key: &str,
                         rev_id: &crate::ObjectId,
@@ -9647,29 +9739,13 @@ mod tests {
             format!("memories/retire-race-key/{rev1_id}.json"),
             Some(serde_json::to_vec_pretty(&rev1).unwrap()),
         );
-        let base_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&mem_base),
-                &base_paths,
-            ))
-            .unwrap();
-        let shared_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &base_tree,
-                &[mem_base.as_str()],
-                "publish retire-race-key rev1",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{shared_tip}:refs/heads/engram-data"),
-            ],
+        let shared_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &mem_base,
+            &[mem_base.as_str()],
+            "publish retire-race-key rev1",
+            &base_paths,
         );
         let synced = sync_runtime()
             .block_on(
@@ -9683,36 +9759,20 @@ mod tests {
 
         // 2. Peer and local both edit `ids[0]` so sync opens an isolated
         // conflict whose `incoming_parent` still has `retire-race-key` at `[rev1]`.
-        let mut peer_task0 = read_task_doc(&code, &shared_tip, ids[0]);
+        let mut peer_task0 = exchange.tree.tasks[0].clone();
         peer_task0.title = "Peer conflicting task0 for retirement check".into();
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_task0).unwrap()),
         );
-        let peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&shared_tip),
-                &peer_paths,
-            ))
-            .unwrap();
-        let peer_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_tree,
-                &[shared_tip.as_str()],
-                "peer edits task0",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_tip}:refs/heads/engram-data"),
-            ],
+        let peer_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &shared_tip,
+            &[shared_tip.as_str()],
+            "peer edits task0",
+            &peer_paths,
         );
         exchange
             .a
@@ -9782,36 +9842,20 @@ mod tests {
             format!("memories/unrelated-peer-key/{unrelated_id}.json"),
             Some(serde_json::to_vec_pretty(&unrelated_rev).unwrap()),
         );
-        let remote_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&peer_tip),
-                &remote_paths,
-            ))
-            .unwrap();
-        let remote_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &remote_tree,
-                &[peer_tip.as_str()],
-                "remote appends unseen rev2 on retire-race-key and unrelated key",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{remote_tip}:refs/heads/engram-data"),
-            ],
+        let _remote_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &peer_tip,
+            &[peer_tip.as_str()],
+            "remote appends unseen rev2 on retire-race-key and unrelated key",
+            &remote_paths,
         );
 
         // 4. Resolve `ids[0]` AND retire `retire-race-key` (tombstone) in the
         // isolated conflict directory. Both original-parent checks would pass
         // because local SQLite knows `rev1`, but the fetched divergent tip
         // holds unseen `rev2_id`.
-        let mut resolved_task0 = read_task_doc(&code, &shared_tip, ids[0]);
+        let mut resolved_task0 = exchange.tree.tasks[0].clone();
         resolved_task0.title = "Resolved task0 with concurrent retirement".into();
         std::fs::write(
             conflict
@@ -9971,29 +10015,13 @@ mod tests {
             format!("memories/unrelated-peer-key/{unrelated_id}.json"),
             None,
         );
-        let peer_ff_retire_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &peer_ff_retire_paths,
-            ))
-            .unwrap();
-        let peer_ff_retire_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_ff_retire_tree,
-                &[resolved.local_head.as_str()],
-                "peer retires unrelated-peer-key",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_ff_retire_tip}:refs/heads/engram-data"),
-            ],
+        let peer_ff_retire_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &resolved.local_head,
+            &[resolved.local_head.as_str()],
+            "peer retires unrelated-peer-key",
+            &peer_ff_retire_paths,
         );
         let ff_retired = sync_runtime()
             .block_on(
@@ -10044,29 +10072,13 @@ mod tests {
         );
         peer_div_retire_paths.insert(format!("memories/retire-race-key/{rev1_id}.json"), None);
         peer_div_retire_paths.insert(format!("memories/retire-race-key/{rev2_id}.json"), None);
-        let peer_div_retire_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&peer_ff_retire_tip),
-                &peer_div_retire_paths,
-            ))
-            .unwrap();
-        let peer_div_retire_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_div_retire_tree,
-                &[peer_ff_retire_tip.as_str()],
-                "peer retires retire-race-key",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_div_retire_tip}:refs/heads/engram-data"),
-            ],
+        let _peer_div_retire_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &peer_ff_retire_tip,
+            &[peer_ff_retire_tip.as_str()],
+            "peer retires retire-race-key",
+            &peer_div_retire_paths,
         );
         exchange
             .a
@@ -10130,29 +10142,13 @@ mod tests {
             format!("memories/concurrent-tomb-key/{tomb_key_rev_id}.json"),
             Some(serde_json::to_vec_pretty(&tomb_key_rev).unwrap()),
         );
-        let tomb_base_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&div_retired.local_head),
-                &tomb_base_paths,
-            ))
-            .unwrap();
-        let tomb_base_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &tomb_base_tree,
-                &[div_retired.local_head.as_str()],
-                "publish concurrent-tomb-key active",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{tomb_base_tip}:refs/heads/engram-data"),
-            ],
+        let tomb_base_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &div_retired.local_head,
+            &[div_retired.local_head.as_str()],
+            "publish concurrent-tomb-key active",
+            &tomb_base_paths,
         );
         let synced_tomb_base = sync_runtime()
             .block_on(
@@ -10166,35 +10162,20 @@ mod tests {
 
         // Open a conflict on `ids[0]` at `tomb_base_tip`.
         let mut peer_c2_task0 = read_task_doc(&code, &tomb_base_tip, ids[0]);
+        let mut resolved_c2_task0 = peer_c2_task0.clone();
         peer_c2_task0.title = "Peer conflict2 task0".into();
         let mut peer_c2_paths = std::collections::BTreeMap::new();
         peer_c2_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_c2_task0).unwrap()),
         );
-        let peer_c2_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&tomb_base_tip),
-                &peer_c2_paths,
-            ))
-            .unwrap();
-        let peer_c2_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_c2_tree,
-                &[tomb_base_tip.as_str()],
-                "peer edits task0 for tombstone conflict",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_c2_tip}:refs/heads/engram-data"),
-            ],
+        let peer_c2_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tomb_base_tip,
+            &[tomb_base_tip.as_str()],
+            "peer edits task0 for tombstone conflict",
+            &peer_c2_paths,
         );
         exchange.a.rename(&ids[..1], "Local conflict2 task0");
         let err_c2 = sync_runtime()
@@ -10234,34 +10215,17 @@ mod tests {
             format!("memories/concurrent-tomb-key/{tomb_key_rev_id}.json"),
             None,
         );
-        let remote_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&peer_c2_tip),
-                &remote_tomb_paths,
-            ))
-            .unwrap();
-        let remote_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &remote_tomb_tree,
-                &[peer_c2_tip.as_str()],
-                "peer retires concurrent-tomb-key while conflict2 is open",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{remote_tomb_tip}:refs/heads/engram-data"),
-            ],
+        let _remote_tomb_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &peer_c2_tip,
+            &[peer_c2_tip.as_str()],
+            "peer retires concurrent-tomb-key while conflict2 is open",
+            &remote_tomb_paths,
         );
 
         // 7a: Resolve `ids[0]` AND write a DIFFERENT local tombstone for
         // `concurrent-tomb-key`; `--resolve-conflict` MUST refuse BEFORE CAS!
-        let mut resolved_c2_task0 = read_task_doc(&code, &tomb_base_tip, ids[0]);
         resolved_c2_task0.title = "Resolved conflict2 task0".into();
         std::fs::write(
             conflict2
@@ -10540,55 +10504,27 @@ mod tests {
 
     #[test]
     fn sync_conflict_open_refuses_when_conflicts_dir_not_ignored() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
         let project_id = exchange.tree.project.project_id.clone();
 
-        let mut push_opts = sync_options();
-        push_opts.no_push = false;
-        let base_tip = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap()
-            .local_head;
-
         // Set up a genuine task conflict on `ids[0]`.
-        let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
+        let mut peer_task0 = exchange.tree.tasks[0].clone();
         peer_task0.title = "Peer task0 for ignore check".into();
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_task0).unwrap()),
         );
-        let peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &peer_paths,
-            ))
-            .unwrap();
-        let peer_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_tree,
-                &[base_tip.as_str()],
-                "peer edits task0 for ignore check",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_tip}:refs/heads/engram-data"),
-            ],
+        let _peer_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "peer edits task0 for ignore check",
+            &peer_paths,
         );
         exchange.a.rename(&ids[..1], "Local task0 for ignore check");
 
@@ -10709,52 +10645,62 @@ mod tests {
         // or permissive (even while `info/exclude` still ignores
         // `/.engram-conflicts/`) MUST be refused BEFORE persisting `Opening`,
         // creating `<conflict_id>`, or leaking an incoming pin!
+        for permissive in ["", "*.tmp\n", "*\n!*.json\n", "*\r\r\n", "*\r"] {
+            let err = crate::work_service::task_sync_conflict::validate_conflicts_gitignore_bytes(
+                &code,
+                permissive.as_bytes(),
+            )
+            .unwrap_err();
+            let rejection_text = format!("{err:#}");
+            assert!(
+                rejection_text.contains("does not independently ignore all conflict files"),
+                "expected refusal for permissive inner .gitignore ({permissive:?}), got: {rejection_text}"
+            );
+        }
         std::fs::write(&info_exclude, "/.engram-conflicts/\n").unwrap();
         let conflicts_dir = code.join(CONFLICTS_DIR_NAME);
         std::fs::create_dir_all(&conflicts_dir).unwrap();
         let inner_gitignore = conflicts_dir.join(".gitignore");
-        for permissive in ["", "*.tmp\n", "*\n!*.json\n", "*\r\r\n", "*\r"] {
-            std::fs::write(&inner_gitignore, permissive).unwrap();
-            let permissive_err = sync_runtime()
-                .block_on(
-                    exchange
-                        .a
-                        .service
-                        .sync_task_folder(&marker, &sync_options(), |_| {}),
-                )
-                .unwrap_err();
-            let permissive_text = format!("{permissive_err:#}");
-            assert!(
-                permissive_text.contains("does not independently ignore all conflict files"),
-                "expected refusal for permissive inner .gitignore ({permissive:?}), got: {permissive_text}"
-            );
-            assert!(
-                load_conflict_state(&code, &common_dir, &project_id, "engram-data")
-                    .unwrap()
-                    .is_none()
-            );
-            let inner_entries: Vec<_> = std::fs::read_dir(&conflicts_dir)
+        std::fs::write(&inner_gitignore, "*\n!*.json\n").unwrap();
+        let permissive_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+            )
+            .unwrap_err();
+        let permissive_text = format!("{permissive_err:#}");
+        assert!(
+            permissive_text.contains("does not independently ignore all conflict files"),
+            "expected refusal for permissive inner .gitignore, got: {permissive_text}"
+        );
+        assert!(
+            load_conflict_state(&code, &common_dir, &project_id, "engram-data")
                 .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            assert_eq!(
-                inner_entries,
-                vec![std::ffi::OsString::from(".gitignore")],
-                "no <conflict_id> directory may be created when inner .gitignore is permissive"
-            );
-            let pin_refs = git_text(
-                &code,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)",
-                    "refs/engram/conflicts/",
-                ],
-            );
-            assert!(
-                pin_refs.is_empty(),
-                "incoming pin ref must be cleaned up when inner .gitignore is permissive, found: {pin_refs}"
-            );
-        }
+                .is_none()
+        );
+        let inner_entries: Vec<_> = std::fs::read_dir(&conflicts_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            inner_entries,
+            vec![std::ffi::OsString::from(".gitignore")],
+            "no <conflict_id> directory may be created when inner .gitignore is permissive"
+        );
+        let pin_refs = git_text(
+            &code,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/engram/conflicts/",
+            ],
+        );
+        assert!(
+            pin_refs.is_empty(),
+            "incoming pin ref must be cleaned up when inner .gitignore is permissive, found: {pin_refs}"
+        );
         std::fs::remove_dir_all(&conflicts_dir).unwrap();
 
         // Case 3: User-owned `.git/info/exclude` has arbitrary custom rules
@@ -10821,25 +10767,16 @@ mod tests {
     fn sync_first_time_legacy_migration_rejects_competing_remote_tombstone_before_creating_ref() {
         use sha2::Digest as _;
 
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
-        let legacy_data = exchange.data().checkout.clone();
+        let (exchange, marker, remote, mem_base) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
+        let legacy_data = exchange.checkout.clone();
         let common_dir = code.join(".git");
         let project_id = exchange.tree.project.project_id.clone();
 
-        // Enable memory profile and publish `mig-tomb-key` active on both local and remote.
+        // Publish `mig-tomb-key` active on both local and remote.
         let mut mem_opts = sync_options();
         mem_opts.include_memories = true;
         mem_opts.no_push = false;
-        let mem_base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &mem_opts, |_| {}),
-            )
-            .unwrap()
-            .local_head;
 
         let rev_id = crate::ObjectId::mint();
         let body = "Active memory before first-time legacy migration";
@@ -10881,29 +10818,13 @@ mod tests {
             format!("memories/mig-tomb-key/{rev_id}.json"),
             Some(serde_json::to_vec_pretty(&rev).unwrap()),
         );
-        let base_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&mem_base),
-                &base_paths,
-            ))
-            .unwrap();
-        let base_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &base_tree,
-                &[mem_base.as_str()],
-                "publish mig-tomb-key active",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{base_tip}:refs/heads/engram-data"),
-            ],
+        let base_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &mem_base,
+            &[mem_base.as_str()],
+            "publish mig-tomb-key active",
+            &base_paths,
         );
         let synced = sync_runtime()
             .block_on(
@@ -10944,22 +10865,14 @@ mod tests {
             ),
         );
         local_tomb_paths.insert(format!("memories/mig-tomb-key/{rev_id}.json"), None);
-        let local_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &local_tomb_paths,
-            ))
-            .unwrap();
-        let local_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &local_tomb_tree,
-                &[base_tip.as_str()],
-                "legacy local tombstone",
-            ))
-            .unwrap();
+        let local_tomb_tip = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &base_tip,
+            &[base_tip.as_str()],
+            "legacy local tombstone",
+            &local_tomb_paths,
+        );
         run(&legacy_data, &["reset", "--hard", &local_tomb_tip]);
 
         let mut remote_tomb_paths = std::collections::BTreeMap::new();
@@ -10970,29 +10883,13 @@ mod tests {
             ),
         );
         remote_tomb_paths.insert(format!("memories/mig-tomb-key/{rev_id}.json"), None);
-        let remote_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &remote_tomb_paths,
-            ))
-            .unwrap();
-        let remote_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &remote_tomb_tree,
-                &[base_tip.as_str()],
-                "remote peer tombstone",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{remote_tomb_tip}:refs/heads/engram-data"),
-            ],
+        let _remote_tomb_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "remote peer tombstone",
+            &remote_tomb_paths,
         );
         run(&code, &["update-ref", "-d", "refs/engram/data/engram-data"]);
 
@@ -11101,22 +10998,14 @@ mod tests {
             format!("memories/mig-sqlite-conflict-key/{fork_rev_id}.json"),
             Some(serde_json::to_vec_pretty(&fork_rev).unwrap()),
         );
-        let fork_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &fork_paths,
-            ))
-            .unwrap();
-        let fork_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &fork_tree,
-                &[base_tip.as_str()],
-                "legacy commit incompatible with local SQLite memory",
-            ))
-            .unwrap();
+        let fork_tip = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &base_tip,
+            &[base_tip.as_str()],
+            "legacy commit incompatible with local SQLite memory",
+            &fork_paths,
+        );
         run(&legacy_data, &["reset", "--hard", &fork_tip]);
         let sqlite_refusal = sync_runtime()
             .block_on(
@@ -11217,26 +11106,18 @@ mod tests {
         let enrolled_tomb_tip = migrated.local_head.clone();
         let mut dropped_tomb_paths = std::collections::BTreeMap::new();
         dropped_tomb_paths.insert("memories/mig-tomb-key/head.json".to_owned(), None);
-        let dropped_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&enrolled_tomb_tip),
-                &dropped_tomb_paths,
-            ))
-            .unwrap();
-        let dropped_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &dropped_tomb_tree,
-                &[enrolled_tomb_tip.as_str()],
-                "legacy successor dropping permanent tombstone",
-            ))
-            .unwrap();
+        let dropped_tomb_tip = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &enrolled_tomb_tip,
+            &[enrolled_tomb_tip.as_str()],
+            "legacy successor dropping permanent tombstone",
+            &dropped_tomb_paths,
+        );
         // Delete the remote branch on `origin` so the refusal below can ONLY
         // come from comparing `dropped_tomb_tip` against SQLite's recorded
         // committed basis (not from `fetch_and_check_memory_revisions`).
-        git_push(&code, &["push", "origin", ":refs/heads/engram-data"]);
+        run(&remote, &["update-ref", "-d", "refs/heads/engram-data"]);
         run(&legacy_data, &["reset", "--hard", &dropped_tomb_tip]);
         run(&code, &["update-ref", "-d", "refs/engram/data/engram-data"]);
         let dropped_err = sync_runtime()
@@ -11265,11 +11146,10 @@ mod tests {
         // with (even though `HEAD^ == pending.parent`) MUST be refused before
         // creating `sync_ref`, and a cleanly committed legacy export MUST be
         // confirmed atomically AND consume its `FolderWrite` journal!
-        let (exchange2, marker2, _) = setup_sync_exchange();
-        let code2 = exchange2.data().code_checkout.clone();
-        let legacy_data2 = exchange2.data().checkout.clone();
+        let (exchange2, marker2, _, seed2) = setup_sync_exchange_with_head(2);
+        let code2 = exchange2.code().to_path_buf();
+        let legacy_data2 = exchange2.checkout.clone();
         let project_id2 = exchange2.tree.project.project_id.clone();
-        let seed2 = exchange2.data().head_commit().unwrap().to_owned();
         let ids2 = exchange2.ids();
         let mut push_opts2 = sync_options();
         push_opts2.no_push = false;
@@ -11402,10 +11282,8 @@ mod tests {
             .unwrap();
         assert!(confirmed_after_rollback.pushed);
         assert_eq!(confirmed_after_rollback.local_head, exact_export_tip);
-        let legacy_wt_after_mig =
-            DataWorktree::observe_project(&marker2, &project_id2, "engram-data").unwrap();
         assert!(
-            directory::FolderWrite::pending(&legacy_wt_after_mig, Some(&owner_after))
+            directory::FolderWrite::pending(&legacy_wt2, Some(&owner_after))
                 .unwrap()
                 .is_none(),
             "post-rollback settled-ref retry must consume the FolderWrite journal"
@@ -11512,10 +11390,8 @@ mod tests {
             .unwrap();
         assert!(adopted1.pushed);
         assert_eq!(adopted1.local_head, git_successor_tip);
-        let legacy_wt_after_adopt1 =
-            DataWorktree::observe_project(&marker2, &project_id2, "engram-data").unwrap();
         assert!(
-            directory::FolderWrite::pending(&legacy_wt_after_adopt1, Some(&owner_after))
+            directory::FolderWrite::pending(&legacy_wt2, Some(&owner_after))
                 .unwrap()
                 .is_none()
         );
@@ -11631,10 +11507,8 @@ mod tests {
             .unwrap();
         assert!(adopted3.pushed);
         assert_eq!(adopted3.local_head, adopt_tip3);
-        let legacy_wt_after =
-            DataWorktree::observe_project(&marker2, &project_id2, "engram-data").unwrap();
         assert!(
-            directory::FolderWrite::pending(&legacy_wt_after, Some(&owner_after))
+            directory::FolderWrite::pending(&legacy_wt2, Some(&owner_after))
                 .unwrap()
                 .is_none(),
             "replacement manual export journal must be confirmed and consumed by descendant adoption"
@@ -11686,42 +11560,24 @@ mod tests {
     fn sync_conflict_resolve_reconciles_competing_tombstones_by_adopting_incoming() {
         use sha2::Digest as _;
 
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, mem_base) = setup_memory_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let project_id = exchange.tree.project.project_id.clone();
-        let peer_b = open_peer_service(
-            code.parent().unwrap(),
-            &project_id,
-            "peer-b-losing-parent",
-            &exchange.data(),
-        );
-        let peer_c = open_peer_service(
-            code.parent().unwrap(),
-            &project_id,
-            "peer-c-losing-parent",
-            &exchange.data(),
-        );
-        let peer_d = open_peer_service(
+        let peer_b =
+            open_seeded_peer_service(code.parent().unwrap(), &project_id, "peer-b-losing-parent");
+        let peer_c =
+            open_seeded_peer_service(code.parent().unwrap(), &project_id, "peer-c-losing-parent");
+        let peer_d = open_seeded_peer_service(
             code.parent().unwrap(),
             &project_id,
             "peer-d-unrelated-merge",
-            &exchange.data(),
         );
 
         // 1. Seed `reconcile-tomb-key` active on both local and remote.
         let mut mem_opts = sync_options();
         mem_opts.include_memories = true;
         mem_opts.no_push = false;
-        let mem_base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &mem_opts, |_| {}),
-            )
-            .unwrap()
-            .local_head;
 
         let rev_id = crate::ObjectId::mint();
         let body = "Active memory before independent peer and local forget";
@@ -11765,29 +11621,13 @@ mod tests {
             format!("memories/reconcile-tomb-key/{rev_id}.json"),
             Some(active_rev_bytes.clone()),
         );
-        let base_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&mem_base),
-                &base_paths,
-            ))
-            .unwrap();
-        let base_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &base_tree,
-                &[mem_base.as_str()],
-                "publish reconcile-tomb-key active",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{base_tip}:refs/heads/engram-data"),
-            ],
+        let base_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &mem_base,
+            &[mem_base.as_str()],
+            "publish reconcile-tomb-key active",
+            &base_paths,
         );
         let synced = sync_runtime()
             .block_on(
@@ -11851,29 +11691,13 @@ mod tests {
             Some(remote_head_bytes.clone()),
         );
         remote_tomb_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let remote_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &remote_tomb_paths,
-            ))
-            .unwrap();
-        let remote_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &remote_tomb_tree,
-                &[base_tip.as_str()],
-                "peer competing tombstone",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{remote_tomb_tip}:refs/heads/engram-data"),
-            ],
+        let remote_tomb_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "peer competing tombstone",
+            &remote_tomb_paths,
         );
 
         // 4. Ordinary sync opens an isolated conflict between the two differing tombstones.
@@ -11976,22 +11800,14 @@ mod tests {
             Some(forged_head_bytes.clone()),
         );
         forged_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let forged_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &forged_paths,
-            ))
-            .unwrap();
-        let forged_commit = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &forged_tree,
-                &[local_tomb_tip.as_str(), base_tip.as_str()],
-                "forged tombstone against active incoming parent",
-            ))
-            .unwrap();
+        let forged_commit = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str(), base_tip.as_str()],
+            "forged tombstone against active incoming parent",
+            &forged_paths,
+        );
         let forged_vs_active = git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
@@ -12167,10 +11983,19 @@ mod tests {
         // merge both branches in an unrelated 2-parent task merge
         // `unrelated_merge`. Verify a losing-parent peer at `local_tomb_tip`
         // fast-forwards cleanly onto `unrelated_merge`.
-        run(&code, &["config", "log.diffMerges", "combined"]);
-        run(&code, &["config", "log.follow", "true"]);
-        run(&code, &["config", "log.showRoot", "false"]);
-        let mut right_task = read_task_doc(&code, &resolved.local_head, ids[1]);
+        {
+            use std::io::Write as _;
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(common_dir.join("config"))
+                .unwrap();
+            writeln!(
+                config,
+                "\n[log]\n\tdiffMerges = combined\n\tfollow = true\n\tshowRoot = false"
+            )
+            .unwrap();
+        }
+        let mut right_task = exchange.tree.tasks[1].clone();
         right_task.title = "Sibling branch edit after tombstone merge".into();
         let right_task_bytes = crate::task_sync::pretty(&right_task).unwrap();
         let mut right_paths = std::collections::BTreeMap::new();
@@ -12178,48 +12003,23 @@ mod tests {
             format!("tasks/{}.json", ids[1].0),
             Some(right_task_bytes.clone()),
         );
-        let right_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &right_paths,
-            ))
-            .unwrap();
-        let desc_right = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &right_tree,
-                &[resolved.local_head.as_str()],
-                "sibling task edit after tombstone merge",
-            ))
-            .unwrap();
         let mut merged_unrelated_paths = std::collections::BTreeMap::new();
         merged_unrelated_paths.insert(format!("tasks/{}.json", ids[1].0), Some(right_task_bytes));
-        let merged_unrelated_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&descendant.local_head),
-                &merged_unrelated_paths,
-            ))
-            .unwrap();
-        let unrelated_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &merged_unrelated_tree,
-                &[descendant.local_head.as_str(), desc_right.as_str()],
-                "unrelated task merge after tombstone resolution",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{unrelated_merge}:refs/heads/engram-data"),
-            ],
+        let mut batch_6c = FixtureBatch::new();
+        let desc_right_mark = batch_6c.commit(
+            &resolved.local_head,
+            &[resolved.local_head.as_str()],
+            "sibling task edit after tombstone merge",
+            &right_paths,
         );
+        batch_6c.commit_at_ref(
+            "refs/heads/engram-data",
+            &descendant.local_head,
+            &[descendant.local_head.as_str(), desc_right_mark.as_str()],
+            "unrelated task merge after tombstone resolution",
+            &merged_unrelated_paths,
+        );
+        let unrelated_merge = batch_6c.finish(&remote, Some(&remote)).pop().unwrap();
         run(
             &code,
             &[
@@ -12265,7 +12065,7 @@ mod tests {
         // `remote_head_bytes`): verify BOTH merge publication
         // (`memory_merge_local_parent_retirements`) and losing-peer fast-forward
         // (`memory_fast_forward_retirements` from `local_tomb_tip`) succeed!
-        let mut losing_peer_task = read_task_doc(&code, &local_tomb_tip, ids[1]);
+        let mut losing_peer_task = exchange.tree.tasks[1].clone();
         losing_peer_task.title = "Unpushed task edit on losing tombstone lineage".into();
         let losing_peer_bytes = crate::task_sync::pretty(&losing_peer_task).unwrap();
         let mut losing_peer_paths = std::collections::BTreeMap::new();
@@ -12273,22 +12073,14 @@ mod tests {
             format!("tasks/{}.json", ids[1].0),
             Some(losing_peer_bytes.clone()),
         );
-        let losing_peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &losing_peer_paths,
-            ))
-            .unwrap();
-        let losing_peer_edit = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &losing_peer_tree,
-                &[local_tomb_tip.as_str()],
-                "unpushed edit on losing tombstone lineage",
-            ))
-            .unwrap();
+        let losing_peer_edit = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str()],
+            "unpushed edit on losing tombstone lineage",
+            &losing_peer_paths,
+        );
         let mut losing_reconcile_paths = std::collections::BTreeMap::new();
         losing_reconcile_paths.insert(format!("tasks/{}.json", ids[1].0), Some(losing_peer_bytes));
         let losing_reconcile_tree = sync_runtime()
@@ -12323,11 +12115,8 @@ mod tests {
         )
         .unwrap();
 
-        // 6e. Two successive valid competing-tombstone adoptions (`A -> B -> C`):
-        // a third independent peer retires `reconcile-tomb-key` directly off
-        // `base_tip` (`Active`) to `third_head_bytes`, and `resolved.local_head`
-        // (`B`) adopts `third_tomb_tip` (`C`). A peer sitting at `local_tomb_tip`
-        // (`A`) MUST fast-forward across BOTH valid adoptions cleanly!
+        // Build the remaining DAG fixture commits for 6e, 6f, 7a-7i, 7k, and 7f
+        // in one `git fast-import` pass instead of 22 multi-process cycles.
         let third_tomb_head = serde_json::json!({
             "format": crate::task_sync::memories::FORMAT,
             "project_id": project_id,
@@ -12343,186 +12132,306 @@ mod tests {
             },
         });
         let third_head_bytes = serde_json::to_vec_pretty(&third_tomb_head).unwrap();
-        let mut third_tomb_paths = std::collections::BTreeMap::new();
-        third_tomb_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(third_head_bytes.clone()),
-        );
-        third_tomb_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let third_tomb_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &third_tomb_paths,
-            ))
-            .unwrap();
-        let third_tomb_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &third_tomb_tree,
-                &[base_tip.as_str()],
-                "third independent memory retirement off base",
-            ))
-            .unwrap();
-        let second_adoption_paths = {
-            let mut map = std::collections::BTreeMap::new();
-            map.insert(
+        let local_compact_bytes = serde_json::to_vec(
+            &serde_json::from_slice::<serde_json::Value>(&local_head_bytes).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(local_compact_bytes, local_head_bytes);
+        let remote_compact_bytes = serde_json::to_vec(
+            &serde_json::from_slice::<serde_json::Value>(&remote_head_bytes).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(remote_compact_bytes, remote_head_bytes);
+
+        let mut dag = FixtureBatch::new();
+        let third_tomb_paths = std::collections::BTreeMap::from([
+            (
                 "memories/reconcile-tomb-key/head.json".to_owned(),
                 Some(third_head_bytes.clone()),
-            );
-            map
-        };
-        let second_adoption_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &second_adoption_paths,
-            ))
-            .unwrap();
-        let second_adoption_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &second_adoption_tree,
-                &[resolved.local_head.as_str(), third_tomb_tip.as_str()],
-                "second competing tombstone adoption",
-            ))
-            .unwrap();
+            ),
+            (format!("memories/reconcile-tomb-key/{rev_id}.json"), None),
+        ]);
+        let m_third_tomb = dag.commit(
+            &base_tip,
+            &[base_tip.as_str()],
+            "third independent memory retirement off base",
+            &third_tomb_paths,
+        );
+        let second_adoption_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(third_head_bytes.clone()),
+        )]);
+        let _m_second_adoption = dag.commit(
+            &resolved.local_head,
+            &[resolved.local_head.as_str(), m_third_tomb.as_str()],
+            "second competing tombstone adoption",
+            &second_adoption_paths,
+        );
+        let reformat_local_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(local_compact_bytes),
+        )]);
+        let m_reformatted_local = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str()],
+            "formatting-only head.json edit on local tombstone",
+            &reformat_local_paths,
+        );
+        let reformat_remote_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(remote_compact_bytes.clone()),
+        )]);
+        let m_reformatted_remote = dag.commit(
+            &remote_tomb_tip,
+            &[remote_tomb_tip.as_str()],
+            "formatting-only head.json edit on remote tombstone",
+            &reformat_remote_paths,
+        );
+        let reformat_merge_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(remote_compact_bytes),
+        )]);
+        let _m_reformat_merge = dag.commit(
+            &m_reformatted_local,
+            &[m_reformatted_local.as_str(), m_reformatted_remote.as_str()],
+            "competing tombstone merge after formatting-only edits",
+            &reformat_merge_paths,
+        );
+        let linear_rewrite_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(remote_head_bytes.clone()),
+        )]);
+        let _m_linear_rewrite = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str()],
+            "illegal linear tombstone rewrite",
+            &linear_rewrite_paths,
+        );
+        let forged_merge_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(forged_head_bytes.clone()),
+        )]);
+        let _m_forged_merge = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str(), remote_tomb_tip.as_str()],
+            "forged third tombstone in 2-parent merge",
+            &forged_merge_paths,
+        );
+        let resurrect_paths = std::collections::BTreeMap::from([
+            (
+                "memories/reconcile-tomb-key/head.json".to_owned(),
+                Some(active_head_bytes.clone()),
+            ),
+            (
+                format!("memories/reconcile-tomb-key/{rev_id}.json"),
+                Some(active_rev_bytes.clone()),
+            ),
+        ]);
+        let m_resurrect_merge = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str(), base_tip.as_str()],
+            "illegal resurrection merge",
+            &resurrect_paths,
+        );
+        let reretire_paths = std::collections::BTreeMap::from([
+            (
+                "memories/reconcile-tomb-key/head.json".to_owned(),
+                Some(remote_head_bytes),
+            ),
+            (format!("memories/reconcile-tomb-key/{rev_id}.json"), None),
+        ]);
+        let _m_reretire = dag.commit(
+            &m_resurrect_merge,
+            &[m_resurrect_merge.as_str()],
+            "re-retire after resurrection",
+            &reretire_paths,
+        );
+        let rollback_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(local_head_bytes.clone()),
+        )]);
+        let _m_rollback_merge = dag.commit(
+            &resolved.local_head,
+            &[resolved.local_head.as_str(), local_tomb_tip.as_str()],
+            "illegal rollback to strict ancestor tombstone",
+            &rollback_paths,
+        );
+        let mut copy_task = exchange.tree.tasks[1].clone();
+        copy_task.title = "Unrelated copy commit off losing tombstone parent".into();
+        let copy_paths = std::collections::BTreeMap::from([(
+            format!("tasks/{}.json", ids[1].0),
+            Some(crate::task_sync::pretty(&copy_task).unwrap()),
+        )]);
+        let m_copy_of_local = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str()],
+            "unrelated copy commit off local_tomb_tip",
+            &copy_paths,
+        );
+        let m_copy_rollback_merge = dag.commit(
+            &resolved.local_head,
+            &[resolved.local_head.as_str(), m_copy_of_local.as_str()],
+            "illegal copy-commit rollback to earlier tombstone",
+            &rollback_paths,
+        );
+        let after_rollback_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(third_head_bytes),
+        )]);
+        let _m_after_rollback = dag.commit(
+            &m_copy_rollback_merge,
+            &[m_copy_rollback_merge.as_str(), m_third_tomb.as_str()],
+            "adopt third tombstone after intermediate rollback",
+            &after_rollback_paths,
+        );
+        let replay_paths = std::collections::BTreeMap::from([
+            (
+                "memories/reconcile-tomb-key/head.json".to_owned(),
+                Some(local_head_bytes.clone()),
+            ),
+            (format!("memories/reconcile-tomb-key/{rev_id}.json"), None),
+        ]);
+        let m_replay_off_base = dag.commit(
+            &base_tip,
+            &[base_tip.as_str()],
+            "replay earlier local tombstone off active base",
+            &replay_paths,
+        );
+        let m_replay_merge = dag.commit(
+            &resolved.local_head,
+            &[resolved.local_head.as_str(), m_replay_off_base.as_str()],
+            "merge replayed earlier tombstone off active base",
+            &rollback_paths,
+        );
+        let _m_outer_nested = dag.commit(
+            &m_third_tomb,
+            &[m_third_tomb.as_str(), m_replay_merge.as_str()],
+            "outer merge adopting nested adopted-side replay rollback",
+            &rollback_paths,
+        );
+        let mut active_side_task = exchange.tree.tasks[1].clone();
+        active_side_task.title = "Active sibling off base for octopus resurrection test".into();
+        let active_side_paths = std::collections::BTreeMap::from([(
+            format!("tasks/{}.json", ids[1].0),
+            Some(crate::task_sync::pretty(&active_side_task).unwrap()),
+        )]);
+        let m_active_sibling = dag.commit(
+            &base_tip,
+            &[base_tip.as_str()],
+            "active sibling for octopus test",
+            &active_side_paths,
+        );
+        let octo_resurrect_paths = std::collections::BTreeMap::from([
+            (
+                "memories/reconcile-tomb-key/head.json".to_owned(),
+                Some(active_head_bytes),
+            ),
+            (
+                format!("memories/reconcile-tomb-key/{rev_id}.json"),
+                Some(active_rev_bytes),
+            ),
+        ]);
+        let m_octopus_resurrect = dag.commit(
+            &remote_tomb_tip,
+            &[
+                remote_tomb_tip.as_str(),
+                base_tip.as_str(),
+                m_active_sibling.as_str(),
+            ],
+            "3-parent octopus merge resurrecting tombstoned memory",
+            &octo_resurrect_paths,
+        );
+        let octo_reretire_paths = std::collections::BTreeMap::from([
+            (
+                "memories/reconcile-tomb-key/head.json".to_owned(),
+                Some(forged_head_bytes.clone()),
+            ),
+            (format!("memories/reconcile-tomb-key/{rev_id}.json"), None),
+        ]);
+        let m_after_octopus_retire = dag.commit(
+            &m_octopus_resurrect,
+            &[m_octopus_resurrect.as_str()],
+            "re-retire after octopus resurrection",
+            &octo_reretire_paths,
+        );
+        let _m_outer_octo = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str(), m_after_octopus_retire.as_str()],
+            "outer merge adopting post-octopus re-retirement",
+            &octo_reretire_paths,
+        );
+        let side_forged_paths = std::collections::BTreeMap::from([(
+            "memories/reconcile-tomb-key/head.json".to_owned(),
+            Some(forged_head_bytes.clone()),
+        )]);
+        let m_side_forged = dag.commit(
+            &remote_tomb_tip,
+            &[remote_tomb_tip.as_str()],
+            "side-branch single-parent tombstone rewrite",
+            &side_forged_paths,
+        );
+        let _m_side_forged_merge = dag.commit(
+            &local_tomb_tip,
+            &[local_tomb_tip.as_str(), m_side_forged.as_str()],
+            "merge adopting side-branch forged tombstone",
+            &side_forged_paths,
+        );
+        let dag_oids = dag.finish(&code, Some(&common_dir));
+        let third_tomb_tip = &dag_oids[0];
+        let second_adoption_merge = &dag_oids[1];
+        let reformatted_local = &dag_oids[2];
+        let reformatted_remote = &dag_oids[3];
+        let reformat_merge = &dag_oids[4];
+        let linear_rewrite_commit = &dag_oids[5];
+        let forged_merge_commit = &dag_oids[6];
+        let reretire_commit = &dag_oids[8];
+        let rollback_merge = &dag_oids[9];
+        let copy_of_local = &dag_oids[10];
+        let copy_rollback_merge = &dag_oids[11];
+        let after_rollback_merge = &dag_oids[12];
+        let replay_off_base = &dag_oids[13];
+        let replay_merge = &dag_oids[14];
+        let outer_nested_merge = &dag_oids[15];
+        let after_octopus_retire = &dag_oids[18];
+        let outer_octo_merge = &dag_oids[19];
+        let side_forged = &dag_oids[20];
+        let side_forged_merge = &dag_oids[21];
+
+        // 6e. Two successive valid competing-tombstone adoptions (`A -> B -> C`).
         git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
             &resolved.local_head,
-            &third_tomb_tip,
-            &second_adoption_merge,
+            third_tomb_tip,
+            second_adoption_merge,
         )
         .unwrap();
         git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &second_adoption_merge,
+            second_adoption_merge,
         )
         .unwrap();
 
-        // 6f. Formatting-only single-parent `head.json` edits on EITHER the
-        // older lineage (`reformatted_local`) OR the adopted side
-        // (`reformatted_remote`) decode to the exact same `Head::Tombstone` and
-        // MUST NOT block subsequent valid competing-tombstone merge or
-        // fast-forward!
-        let local_compact_bytes = serde_json::to_vec(
-            &serde_json::from_slice::<serde_json::Value>(&local_head_bytes).unwrap(),
-        )
-        .unwrap();
-        assert_ne!(local_compact_bytes, local_head_bytes);
-        let mut reformat_local_paths = std::collections::BTreeMap::new();
-        reformat_local_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_compact_bytes),
-        );
-        let reformat_local_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &reformat_local_paths,
-            ))
-            .unwrap();
-        let reformatted_local = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &reformat_local_tree,
-                &[local_tomb_tip.as_str()],
-                "formatting-only head.json edit on local tombstone",
-            ))
-            .unwrap();
-        let remote_compact_bytes = serde_json::to_vec(
-            &serde_json::from_slice::<serde_json::Value>(&remote_head_bytes).unwrap(),
-        )
-        .unwrap();
-        assert_ne!(remote_compact_bytes, remote_head_bytes);
-        let mut reformat_remote_paths = std::collections::BTreeMap::new();
-        reformat_remote_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(remote_compact_bytes.clone()),
-        );
-        let reformat_remote_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&remote_tomb_tip),
-                &reformat_remote_paths,
-            ))
-            .unwrap();
-        let reformatted_remote = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &reformat_remote_tree,
-                &[remote_tomb_tip.as_str()],
-                "formatting-only head.json edit on remote tombstone",
-            ))
-            .unwrap();
-        let mut reformat_merge_paths = std::collections::BTreeMap::new();
-        reformat_merge_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(remote_compact_bytes),
-        );
-        let reformat_merge_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&reformatted_local),
-                &reformat_merge_paths,
-            ))
-            .unwrap();
-        let reformat_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &reformat_merge_tree,
-                &[reformatted_local.as_str(), reformatted_remote.as_str()],
-                "competing tombstone merge after formatting-only edits",
-            ))
-            .unwrap();
+        // 6f. Formatting-only single-parent `head.json` edits on either side.
         git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
-            &reformatted_local,
-            &reformatted_remote,
-            &reformat_merge,
+            reformatted_local,
+            reformatted_remote,
+            reformat_merge,
         )
         .unwrap();
-        git::memory_fast_forward_retirements(&code, &project_id, &local_tomb_tip, &reformat_merge)
+        git::memory_fast_forward_retirements(&code, &project_id, &local_tomb_tip, reformat_merge)
             .unwrap();
 
-        // 7. Strict immutability checks on `memory_fast_forward_retirements`:
-        // unsupported tombstone replacements MUST still fail closed!
         // 7a. Linear 1-parent rewrite of `local_tomb_tip` to `remote_head_bytes`.
-        let mut linear_rewrite_paths = std::collections::BTreeMap::new();
-        linear_rewrite_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(remote_head_bytes.clone()),
-        );
-        let linear_rewrite_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &linear_rewrite_paths,
-            ))
-            .unwrap();
-        let linear_rewrite_commit = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &linear_rewrite_tree,
-                &[local_tomb_tip.as_str()],
-                "illegal linear tombstone rewrite",
-            ))
-            .unwrap();
         let linear_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &linear_rewrite_commit,
+            linear_rewrite_commit,
         )
         .unwrap_err();
         assert!(
@@ -12531,32 +12440,11 @@ mod tests {
         );
 
         // 7b. 2-parent merge forging a third tombstone not on either parent.
-        let mut forged_merge_paths = std::collections::BTreeMap::new();
-        forged_merge_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(forged_head_bytes.clone()),
-        );
-        let forged_merge_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &forged_merge_paths,
-            ))
-            .unwrap();
-        let forged_merge_commit = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &forged_merge_tree,
-                &[local_tomb_tip.as_str(), remote_tomb_tip.as_str()],
-                "forged third tombstone in 2-parent merge",
-            ))
-            .unwrap();
         let forged_ff_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &forged_merge_commit,
+            forged_merge_commit,
         )
         .unwrap_err();
         assert!(
@@ -12565,58 +12453,11 @@ mod tests {
         );
 
         // 7c. 2-parent merge resurrecting to Active followed by re-retirement.
-        let mut resurrect_paths = std::collections::BTreeMap::new();
-        resurrect_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(active_head_bytes.clone()),
-        );
-        resurrect_paths.insert(
-            format!("memories/reconcile-tomb-key/{rev_id}.json"),
-            Some(active_rev_bytes.clone()),
-        );
-        let resurrect_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &resurrect_paths,
-            ))
-            .unwrap();
-        let resurrect_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &resurrect_tree,
-                &[local_tomb_tip.as_str(), base_tip.as_str()],
-                "illegal resurrection merge",
-            ))
-            .unwrap();
-        let mut reretire_paths = std::collections::BTreeMap::new();
-        reretire_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(remote_head_bytes),
-        );
-        reretire_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let reretire_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resurrect_merge),
-                &reretire_paths,
-            ))
-            .unwrap();
-        let reretire_commit = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &reretire_tree,
-                &[resurrect_merge.as_str()],
-                "re-retire after resurrection",
-            ))
-            .unwrap();
         let resurrect_ff_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &reretire_commit,
+            reretire_commit,
         )
         .unwrap_err();
         assert!(
@@ -12624,34 +12465,12 @@ mod tests {
             "resurrection followed by re-retirement must refuse fast-forward, got: {resurrect_ff_err:#}"
         );
 
-        // 7d. 2-parent merge rolling `resolved.local_head` back to its strict
-        // ancestor `local_tomb_tip`'s older tombstone MUST refuse!
-        let mut rollback_paths = std::collections::BTreeMap::new();
-        rollback_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_head_bytes.clone()),
-        );
-        let rollback_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &rollback_paths,
-            ))
-            .unwrap();
-        let rollback_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &rollback_tree,
-                &[resolved.local_head.as_str(), local_tomb_tip.as_str()],
-                "illegal rollback to strict ancestor tombstone",
-            ))
-            .unwrap();
+        // 7d. 2-parent merge rolling `resolved.local_head` back to strict ancestor.
         let rollback_ff_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &resolved.local_head,
-            &rollback_merge,
+            rollback_merge,
         )
         .unwrap_err();
         assert!(
@@ -12659,59 +12478,12 @@ mod tests {
             "rolling tombstone back to strict ancestor must refuse fast-forward, got: {rollback_ff_err:#}"
         );
 
-        // 7e. Copy-commit rollback bypass: a 1-parent child `copy_of_local`
-        // branching off `local_tomb_tip` with an unrelated task edit still
-        // carries `local_head_bytes`; merging `(resolved.local_head,
-        // copy_of_local)` to roll back to `local_head_bytes` MUST refuse!
-        let mut copy_task = read_task_doc(&code, &local_tomb_tip, ids[1]);
-        copy_task.title = "Unrelated copy commit off losing tombstone parent".into();
-        let mut copy_paths = std::collections::BTreeMap::new();
-        copy_paths.insert(
-            format!("tasks/{}.json", ids[1].0),
-            Some(crate::task_sync::pretty(&copy_task).unwrap()),
-        );
-        let copy_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &copy_paths,
-            ))
-            .unwrap();
-        let copy_of_local = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &copy_tree,
-                &[local_tomb_tip.as_str()],
-                "unrelated copy commit off local_tomb_tip",
-            ))
-            .unwrap();
-        let mut copy_rollback_paths = std::collections::BTreeMap::new();
-        copy_rollback_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_head_bytes.clone()),
-        );
-        let copy_rollback_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &copy_rollback_paths,
-            ))
-            .unwrap();
-        let copy_rollback_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &copy_rollback_tree,
-                &[resolved.local_head.as_str(), copy_of_local.as_str()],
-                "illegal copy-commit rollback to earlier tombstone",
-            ))
-            .unwrap();
+        // 7e. Copy-commit rollback bypass.
         let copy_rollback_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &resolved.local_head,
-            &copy_rollback_merge,
+            copy_rollback_merge,
         )
         .unwrap_err();
         assert!(
@@ -12722,8 +12494,8 @@ mod tests {
             &code,
             &project_id,
             &resolved.local_head,
-            &copy_of_local,
-            &copy_rollback_merge,
+            copy_of_local,
+            copy_rollback_merge,
         )
         .unwrap_err();
         assert!(
@@ -12731,37 +12503,12 @@ mod tests {
             "copy-commit rollback must also refuse at merge publication time, got: {copy_rollback_merge_err:#}"
         );
 
-        // 7g. Intermediate rollback between TWO `older`-lineage parents
-        // (`resolved.local_head [B]` + `copy_of_local [A]` -> `copy_rollback_merge [A]`),
-        // followed by adopting independent `third_tomb_tip [C]`: a peer at
-        // `local_tomb_tip [A]` MUST still refuse fast-forward because the
-        // intermediate merge rolled back `B -> A`!
-        let mut after_rollback_paths = std::collections::BTreeMap::new();
-        after_rollback_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(third_head_bytes),
-        );
-        let after_rollback_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&copy_rollback_merge),
-                &after_rollback_paths,
-            ))
-            .unwrap();
-        let after_rollback_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &after_rollback_tree,
-                &[copy_rollback_merge.as_str(), third_tomb_tip.as_str()],
-                "adopt third tombstone after intermediate rollback",
-            ))
-            .unwrap();
+        // 7g. Intermediate rollback between two older-lineage parents.
         let intermediate_rollback_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &after_rollback_merge,
+            after_rollback_merge,
         )
         .unwrap_err();
         assert!(
@@ -12769,58 +12516,13 @@ mod tests {
             "intermediate rollback between two older-lineage parents must refuse fast-forward, got: {intermediate_rollback_err:#}"
         );
 
-        // 7h. Replaying byte-identical earlier tombstone `local_head_bytes` off
-        // Active `base_tip` to roll `resolved.local_head [B]` back to `A` MUST
-        // refuse at BOTH merge publication and fast-forward!
-        let mut replay_paths = std::collections::BTreeMap::new();
-        replay_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_head_bytes.clone()),
-        );
-        replay_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let replay_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &replay_paths,
-            ))
-            .unwrap();
-        let replay_off_base = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &replay_tree,
-                &[base_tip.as_str()],
-                "replay earlier local tombstone off active base",
-            ))
-            .unwrap();
-        let mut replay_merge_paths = std::collections::BTreeMap::new();
-        replay_merge_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_head_bytes.clone()),
-        );
-        let replay_merge_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&resolved.local_head),
-                &replay_merge_paths,
-            ))
-            .unwrap();
-        let replay_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &replay_merge_tree,
-                &[resolved.local_head.as_str(), replay_off_base.as_str()],
-                "merge replayed earlier tombstone off active base",
-            ))
-            .unwrap();
+        // 7h. Replaying byte-identical earlier tombstone off Active base.
         let replay_merge_err = git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
             &resolved.local_head,
-            &replay_off_base,
-            &replay_merge,
+            replay_off_base,
+            replay_merge,
         )
         .unwrap_err();
         assert!(
@@ -12831,7 +12533,7 @@ mod tests {
             &code,
             &project_id,
             &resolved.local_head,
-            &replay_merge,
+            replay_merge,
         )
         .unwrap_err();
         assert!(
@@ -12839,38 +12541,13 @@ mod tests {
             "replaying earlier tombstone off active base must refuse at fast-forward, got: {replay_ff_err:#}"
         );
 
-        // 7i. Nested adopted-side rollback via replay off Active base:
-        // `replay_merge` reverted `resolved.local_head [B] -> A` via
-        // `replay_off_base [A]`. An outer merge adopting `replay_merge [A]` from
-        // independent `third_tomb_tip [C]` (whose own ancestry never held `A`)
-        // MUST refuse at BOTH merge publication and fast-forward!
-        let mut outer_nested_paths = std::collections::BTreeMap::new();
-        outer_nested_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(local_head_bytes),
-        );
-        let outer_nested_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&third_tomb_tip),
-                &outer_nested_paths,
-            ))
-            .unwrap();
-        let outer_nested_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &outer_nested_tree,
-                &[third_tomb_tip.as_str(), replay_merge.as_str()],
-                "outer merge adopting nested adopted-side replay rollback",
-            ))
-            .unwrap();
+        // 7i. Nested adopted-side rollback via replay off Active base.
         let nested_merge_err = git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
-            &third_tomb_tip,
-            &replay_merge,
-            &outer_nested_merge,
+            third_tomb_tip,
+            replay_merge,
+            outer_nested_merge,
         )
         .unwrap_err();
         assert!(
@@ -12880,8 +12557,8 @@ mod tests {
         let nested_ff_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
-            &third_tomb_tip,
-            &outer_nested_merge,
+            third_tomb_tip,
+            outer_nested_merge,
         )
         .unwrap_err();
         assert!(
@@ -12896,7 +12573,7 @@ mod tests {
         let mut root_tomb_paths = std::collections::BTreeMap::new();
         root_tomb_paths.insert(
             "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(forged_head_bytes.clone()),
+            Some(forged_head_bytes),
         );
         root_tomb_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
         let root_tomb_tree = sync_runtime()
@@ -12956,96 +12633,13 @@ mod tests {
         );
 
         // 7k. Adopted-side 3-parent octopus merge resurrecting a tombstoned
-        // parent to Active followed by re-retirement MUST refuse at BOTH merge
-        // publication and fast-forward!
-        let mut active_side_task = read_task_doc(&code, &base_tip, ids[1]);
-        active_side_task.title = "Active sibling off base for octopus resurrection test".into();
-        let mut active_side_paths = std::collections::BTreeMap::new();
-        active_side_paths.insert(
-            format!("tasks/{}.json", ids[1].0),
-            Some(crate::task_sync::pretty(&active_side_task).unwrap()),
-        );
-        let active_side_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &active_side_paths,
-            ))
-            .unwrap();
-        let active_sibling = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &active_side_tree,
-                &[base_tip.as_str()],
-                "active sibling for octopus test",
-            ))
-            .unwrap();
-        let mut octo_resurrect_paths = std::collections::BTreeMap::new();
-        octo_resurrect_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(active_head_bytes),
-        );
-        octo_resurrect_paths.insert(
-            format!("memories/reconcile-tomb-key/{rev_id}.json"),
-            Some(active_rev_bytes),
-        );
-        let octo_resurrect_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&remote_tomb_tip),
-                &octo_resurrect_paths,
-            ))
-            .unwrap();
-        let octopus_resurrect = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &octo_resurrect_tree,
-                &[
-                    remote_tomb_tip.as_str(),
-                    base_tip.as_str(),
-                    active_sibling.as_str(),
-                ],
-                "3-parent octopus merge resurrecting tombstoned memory",
-            ))
-            .unwrap();
-        let mut octo_reretire_paths = std::collections::BTreeMap::new();
-        octo_reretire_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(forged_head_bytes.clone()),
-        );
-        octo_reretire_paths.insert(format!("memories/reconcile-tomb-key/{rev_id}.json"), None);
-        let octo_reretire_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&octopus_resurrect),
-                &octo_reretire_paths,
-            ))
-            .unwrap();
-        let after_octopus_retire = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &octo_reretire_tree,
-                &[octopus_resurrect.as_str()],
-                "re-retire after octopus resurrection",
-            ))
-            .unwrap();
-        let outer_octo_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &octo_reretire_tree,
-                &[local_tomb_tip.as_str(), after_octopus_retire.as_str()],
-                "outer merge adopting post-octopus re-retirement",
-            ))
-            .unwrap();
+        // parent to Active followed by re-retirement.
         let octo_merge_err = git::memory_merge_local_parent_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &after_octopus_retire,
-            &outer_octo_merge,
+            after_octopus_retire,
+            outer_octo_merge,
         )
         .unwrap_err();
         assert!(
@@ -13056,7 +12650,7 @@ mod tests {
             &code,
             &project_id,
             &local_tomb_tip,
-            &outer_octo_merge,
+            outer_octo_merge,
         )
         .unwrap_err();
         assert!(
@@ -13064,57 +12658,12 @@ mod tests {
             "adopted-side octopus resurrection must refuse at fast-forward, got: {octo_ff_err:#}"
         );
 
-        // 7f. Side-branch forged-tombstone bypass: a 1-parent child `side_forged`
-        // of `remote_tomb_tip` rewrites `head.json` to a third tombstone; a
-        // 2-parent merge `(local_tomb_tip, side_forged)` adopting `side_forged`'s
-        // tombstone MUST refuse!
-        let mut side_forged_paths = std::collections::BTreeMap::new();
-        side_forged_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(forged_head_bytes.clone()),
-        );
-        let side_forged_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&remote_tomb_tip),
-                &side_forged_paths,
-            ))
-            .unwrap();
-        let side_forged = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &side_forged_tree,
-                &[remote_tomb_tip.as_str()],
-                "side-branch single-parent tombstone rewrite",
-            ))
-            .unwrap();
-        let mut side_forged_merge_paths = std::collections::BTreeMap::new();
-        side_forged_merge_paths.insert(
-            "memories/reconcile-tomb-key/head.json".to_owned(),
-            Some(forged_head_bytes),
-        );
-        let side_forged_merge_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tomb_tip),
-                &side_forged_merge_paths,
-            ))
-            .unwrap();
-        let side_forged_merge = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &side_forged_merge_tree,
-                &[local_tomb_tip.as_str(), side_forged.as_str()],
-                "merge adopting side-branch forged tombstone",
-            ))
-            .unwrap();
+        // 7f. Side-branch forged-tombstone bypass.
         let side_forged_err = git::memory_fast_forward_retirements(
             &code,
             &project_id,
             &local_tomb_tip,
-            &side_forged_merge,
+            side_forged_merge,
         )
         .unwrap_err();
         assert!(
@@ -13125,8 +12674,8 @@ mod tests {
             &code,
             &project_id,
             &local_tomb_tip,
-            &side_forged,
-            &side_forged_merge,
+            side_forged,
+            side_forged_merge,
         )
         .unwrap_err();
         assert!(
@@ -13139,7 +12688,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn sync_two_store_legacy_marker_and_export_intent_ownership() {
         let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let code = exchange.code().to_path_buf();
         let legacy_data = exchange.checkout.clone();
         let common_dir = code.join(".git");
         let project_id = exchange.tree.project.project_id.clone();
@@ -13493,24 +13042,13 @@ mod tests {
 
     #[test]
     fn sync_ref_export_ignores_concurrent_checkout_and_post_plan_edits_under_same_head() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, _, base_head) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let legacy_data = exchange.checkout.clone();
         let ids = exchange.ids();
-
-        // Seed `refs/engram/data/engram-data` via initial clean sync.
         let mut push_opts = sync_options();
         push_opts.no_push = false;
-        let base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_head = base.local_head;
-        let legacy_head_before = git_text(&legacy_data, &["rev-parse", "HEAD"]);
+        let legacy_head_before = base_head.clone();
 
         // 1. Rename task 0 for export. During ref-only staging/commit (after
         //    `plan_sync_ref_export` admitted the exact paths and immediately
@@ -13697,25 +13235,15 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_revalidates_tip_before_opening_conflict_checkout() {
-        let (exchange, marker, _) = setup_sync_exchange();
-        let code = exchange.data().code_checkout.clone();
+        let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_path_buf();
         let legacy_data = exchange.checkout.clone();
         let common_dir = code.join(".git");
         let project_id = exchange.tree.project.project_id.clone();
         let ids = exchange.ids();
-
         let mut push_opts = sync_options();
         push_opts.no_push = false;
-        let base = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &push_opts, |_| {}),
-            )
-            .unwrap();
-        let base_tip = base.local_head;
-        let legacy_head_before = git_text(&legacy_data, &["rev-parse", "HEAD"]);
+        let legacy_head_before = base_tip.clone();
 
         // Create a genuine divergent textual conflict on task 0:
         // local edits task 0 (`--no-push`) while remote independently edits task 0.
@@ -13730,62 +13258,38 @@ mod tests {
             .unwrap();
         let local_tip = local.local_head;
 
-        let mut remote_doc = read_task_doc(&code, &base_tip, ids[0]);
+        let mut remote_doc = exchange.tree.tasks[0].clone();
         remote_doc.title = "Remote conflicting title".into();
         let mut remote_paths = std::collections::BTreeMap::new();
         remote_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&remote_doc).unwrap()),
         );
-        let remote_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &remote_paths,
-            ))
-            .unwrap();
-        let remote_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &remote_tree,
-                &[base_tip.as_str()],
-                "remote conflicting edit",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{remote_tip}:refs/heads/engram-data"),
-            ],
+        let _remote_tip = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base_tip,
+            &[base_tip.as_str()],
+            "remote conflicting edit",
+            &remote_paths,
         );
 
         // Prepare a competing local tip on top of `local_tip`.
-        let mut competing_doc = read_task_doc(&code, &local_tip, ids[1]);
+        let mut competing_doc = exchange.tree.tasks[1].clone();
         competing_doc.title = "Competing tip before conflict checkout".into();
         let mut competing_paths = std::collections::BTreeMap::new();
         competing_paths.insert(
             format!("tasks/{}.json", ids[1].0),
             Some(crate::task_sync::pretty(&competing_doc).unwrap()),
         );
-        let competing_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&local_tip),
-                &competing_paths,
-            ))
-            .unwrap();
-        let competing_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &competing_tree,
-                &[local_tip.as_str()],
-                "competing local tip before conflict checkout",
-            ))
-            .unwrap();
+        let competing_tip = commit_fixture_paths(
+            &code,
+            &common_dir,
+            &local_tip,
+            &[local_tip.as_str()],
+            "competing local tip before conflict checkout",
+            &competing_paths,
+        );
 
         let conflicts_dir = code.join(CONFLICTS_DIR_NAME);
         let info_exclude = common_dir.join("info").join("exclude");
@@ -14293,6 +13797,107 @@ mod tests {
         assert_eq!(
             git_text(legacy_data, &["rev-parse", "HEAD"]),
             legacy_head_before
+        );
+    }
+
+    #[test]
+    fn sync_seed_setup_isolates_private_repos_stores_and_avoids_git_launches() {
+        // Warm each quiescent seed once, then verify repeated materializations
+        // issue zero local Git queries and produce fully isolated checkouts,
+        // worktree pointers, bare remotes, and SQLite stores.
+        let _warm_unmigrated = setup_sync_exchange();
+        let _warm_migrated = setup_migrated_sync_exchange();
+        let _warm_memory = setup_memory_sync_exchange();
+
+        let ((e1, marker1, remote1, seed1), queries_unmigrated) =
+            crate::work_service::task_sync_folder_counts::counted_queries(|| {
+                setup_sync_exchange_with_head(2)
+            });
+        let ((e2, marker2, remote2, seed2), queries_unmigrated2) =
+            crate::work_service::task_sync_folder_counts::counted_queries(|| {
+                setup_sync_exchange_with_head(2)
+            });
+        let ((m1, _, remote_m1, migrated_head), queries_migrated) =
+            crate::work_service::task_sync_folder_counts::counted_queries(
+                setup_migrated_sync_exchange,
+            );
+        let ((mem1, _, _, mem_head), queries_memory) =
+            crate::work_service::task_sync_folder_counts::counted_queries(
+                setup_memory_sync_exchange,
+            );
+
+        assert!(
+            queries_unmigrated.is_empty()
+                && queries_unmigrated2.is_empty()
+                && queries_migrated.is_empty()
+                && queries_memory.is_empty(),
+            "seeded setup must not launch local Git queries: unmigrated={queries_unmigrated:?}, migrated={queries_migrated:?}, memory={queries_memory:?}"
+        );
+        assert_eq!(seed1, seed2);
+        assert_eq!(seed1, migrated_head);
+        assert_ne!(mem_head, seed1);
+
+        // Distinct isolated homes, code checkouts, remotes, markers, and SQLite stores.
+        assert_ne!(e1.code(), e2.code());
+        assert_ne!(e1.checkout, e2.checkout);
+        assert_ne!(remote1, remote2);
+        assert_ne!(marker1, marker2);
+        assert_ne!(e1.a.database(), e2.a.database());
+
+        // Each materialized worktree and origin remote points strictly to its own private copy.
+        assert_eq!(
+            git_text(e1.code(), &["remote", "get-url", "origin"]),
+            git_config_path(&remote1)
+        );
+        assert_eq!(
+            git_text(e2.code(), &["remote", "get-url", "origin"]),
+            git_config_path(&remote2)
+        );
+        assert_eq!(
+            git_text(m1.code(), &["remote", "get-url", "origin"]),
+            git_config_path(&remote_m1)
+        );
+        assert_eq!(e1.data().head_commit().unwrap(), seed1);
+        assert_eq!(e2.data().head_commit().unwrap(), seed2);
+
+        // Unmigrated seed leaves refs/engram/data/engram-data absent; migrated seeds populate it.
+        assert!(
+            sync_runtime()
+                .block_on(resolve_ref_oid(e1.code(), "refs/engram/data/engram-data"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sync_runtime()
+                .block_on(resolve_ref_oid(m1.code(), "refs/engram/data/engram-data"))
+                .unwrap()
+                .as_deref(),
+            Some(migrated_head.as_str())
+        );
+        let mem_project_json = git_text(
+            mem1.code(),
+            &["show", &format!("{mem_head}:.engram/project.json")],
+        );
+        let mem_env: serde_json::Value = serde_json::from_str(&mem_project_json).unwrap();
+        assert_eq!(
+            mem_env["memory_profile"],
+            serde_json::json!(crate::task_sync::memories::FORMAT)
+        );
+
+        // Mutating e1's SQLite store, worktree, and private remote does not leak into e2.
+        let ids1 = e1.ids();
+        let ids2 = e2.ids();
+        e1.a.rename(&ids1[..1], "isolated-e1-only");
+        assert_ne!(e1.a.title(ids1[0]), e2.a.title(ids2[0]));
+        run(
+            &remote1,
+            &["update-ref", "refs/heads/only-in-remote1", &seed1],
+        );
+        assert!(
+            sync_runtime()
+                .block_on(resolve_ref_oid(&remote2, "refs/heads/only-in-remote1"))
+                .unwrap()
+                .is_none()
         );
     }
 }

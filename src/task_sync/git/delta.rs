@@ -237,6 +237,7 @@ fn read_memory_head_at(
     project: &ProjectId,
     commit: &str,
     key: &str,
+    blob_cache: &mut BTreeMap<String, Option<Head>>,
 ) -> Result<Option<Head>> {
     let path = format!(".engram/memories/{key}/head.json");
     let raw = reader.query(&["ls-tree", "-r", "-z", "--long", commit, "--", &path])?;
@@ -251,6 +252,9 @@ fn read_memory_head_at(
         .is_none_or(|size| size > directory::MAX_FILE_BYTES)
     {
         return Ok(None);
+    }
+    if let Some(cached) = blob_cache.get(&entry.oid) {
+        return Ok(cached.clone());
     }
     let bodies = reader.batch(
         &[(entry.oid.as_str(), path.as_str())],
@@ -273,10 +277,9 @@ fn read_memory_head_at(
         return Ok(None);
     };
     let (decoded_project, decoded_head) = memory_directory::decode_head(key, bytes)?;
-    if &decoded_project != project {
-        return Ok(None);
-    }
-    Ok(Some(decoded_head))
+    let resolved = (&decoded_project == project).then_some(decoded_head);
+    blob_cache.insert(entry.oid.clone(), resolved.clone());
+    Ok(resolved)
 }
 
 const MAX_TOMBSTONE_HISTORY_COMMITS: usize = 256;
@@ -285,6 +288,7 @@ const MAX_TOMBSTONE_VERIFY_STEPS: usize = 512;
 
 struct TombstoneVerifyState {
     heads: BTreeMap<String, Option<Head>>,
+    blobs: BTreeMap<String, Option<Head>>,
     verified_adoptions: BTreeSet<(String, String)>,
     remaining_steps: usize,
 }
@@ -293,6 +297,7 @@ impl TombstoneVerifyState {
     fn new() -> Self {
         Self {
             heads: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             verified_adoptions: BTreeSet::new(),
             remaining_steps: MAX_TOMBSTONE_VERIFY_STEPS,
         }
@@ -317,10 +322,12 @@ impl TombstoneVerifyState {
 /// rather than rewritten rev-list `--parents`.
 fn changed_memory_head_commits(
     reader: &Reader<'_>,
+    project: &ProjectId,
     exclude: &str,
     tip: &str,
     key: &str,
     ancestry_path: bool,
+    state: &mut TombstoneVerifyState,
 ) -> Result<Vec<(String, Vec<String>)>> {
     let range = format!("{exclude}..{tip}");
     let path = format!(".engram/memories/{key}/head.json");
@@ -353,6 +360,7 @@ fn changed_memory_head_commits(
     let mut commits = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut current: Option<(String, Vec<String>)> = None;
+    let mut commit_raw_oids: Vec<(String, String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("COMMIT ") {
@@ -363,13 +371,100 @@ fn changed_memory_head_commits(
             };
             let parents = parts.map(str::to_owned).collect::<Vec<_>>();
             current = Some((commit.to_owned(), parents));
-        } else if line.starts_with(':')
+        } else if let Some(raw_rest) = line.strip_prefix(':')
             && let Some((commit, parents)) = current.take()
             && seen.insert(commit.clone())
         {
+            if let Some((meta, raw_path)) = raw_rest.split_once('\t')
+                && raw_path == path
+            {
+                let mut fields = meta.split_ascii_whitespace();
+                if let (Some(old_mode), Some(new_mode), Some(old_oid), Some(new_oid)) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                {
+                    if !state.heads.contains_key(&commit) {
+                        commit_raw_oids.push((
+                            commit.clone(),
+                            new_mode.to_owned(),
+                            new_oid.to_owned(),
+                        ));
+                    }
+                    if parents.len() == 1 && !state.heads.contains_key(&parents[0]) {
+                        commit_raw_oids.push((
+                            parents[0].clone(),
+                            old_mode.to_owned(),
+                            old_oid.to_owned(),
+                        ));
+                    }
+                }
+            }
             commits.push((commit, parents));
             if commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
                 break;
+            }
+        }
+    }
+    if commits.len() <= MAX_TOMBSTONE_HISTORY_COMMITS && !commit_raw_oids.is_empty() {
+        let mut unique_oids: Vec<String> = Vec::new();
+        let mut unique_set: BTreeSet<String> = BTreeSet::new();
+        for (_, mode, oid) in &commit_raw_oids {
+            if mode == "100644"
+                && !oid.bytes().all(|b| b == b'0')
+                && !state.blobs.contains_key(oid)
+                && task_sync::ledger::oid(oid).is_ok()
+                && unique_set.insert(oid.clone())
+            {
+                unique_oids.push(oid.clone());
+            }
+        }
+        let mut batch_ok = true;
+        if !unique_oids.is_empty() {
+            let wanted: Vec<(&str, &str)> = unique_oids
+                .iter()
+                .map(|oid| (oid.as_str(), path.as_str()))
+                .collect();
+            match reader.batch(
+                &wanted,
+                directory::MAX_FILE_BYTES,
+                MAX_DELTA_BYTES,
+                super::QueryStderrPolicy::RequireEmpty,
+                &|refusal| match refusal {
+                    BatchRefusal::Output | BatchRefusal::Total => {
+                        anyhow::anyhow!("incoming memory head exceeds the byte bound")
+                    }
+                    BatchRefusal::Missing(path) => {
+                        anyhow::anyhow!("the Git object of memory file {path} is unavailable")
+                    }
+                    BatchRefusal::File(path) => {
+                        anyhow::anyhow!("memory file {path} exceeds the per-file limit")
+                    }
+                },
+            ) {
+                Ok(bodies) if bodies.len() == unique_oids.len() => {
+                    for (oid, bytes) in unique_oids.into_iter().zip(bodies) {
+                        if let Ok((decoded_project, decoded_head)) =
+                            memory_directory::decode_head(key, &bytes)
+                        {
+                            let resolved = (&decoded_project == project).then_some(decoded_head);
+                            state.blobs.insert(oid, resolved);
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    batch_ok = false;
+                }
+            }
+        }
+        if batch_ok {
+            for (commit, mode, oid) in commit_raw_oids {
+                if state.heads.contains_key(&commit) {
+                    continue;
+                }
+                if mode != "100644" || oid.bytes().all(|b| b == b'0') {
+                    state.heads.insert(commit, None);
+                } else if let Some(cached) = state.blobs.get(&oid) {
+                    state.heads.insert(commit, cached.clone());
+                }
             }
         }
     }
@@ -386,7 +481,7 @@ fn cached_memory_head(
     if let Some(cached) = state.heads.get(commit) {
         return Ok(cached.clone());
     }
-    let head = read_memory_head_at(reader, project, commit, key)?;
+    let head = read_memory_head_at(reader, project, commit, key, &mut state.blobs)?;
     state.heads.insert(commit.to_owned(), head.clone());
     Ok(head)
 }
@@ -426,8 +521,15 @@ fn verify_tombstone_adoption(
                 // Reject replaying an earlier tombstone that already existed on
                 // `losing_parent`'s side since this merge-base (e.g. re-writing
                 // byte-identical T_A off an Active base to roll back T_B -> T_A).
-                let losing_side =
-                    changed_memory_head_commits(reader, base, losing_parent, key, false)?;
+                let losing_side = changed_memory_head_commits(
+                    reader,
+                    project,
+                    base,
+                    losing_parent,
+                    key,
+                    false,
+                    state,
+                )?;
                 if losing_side.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
                     return Ok(false);
                 }
@@ -492,8 +594,15 @@ fn verify_adopted_tombstone_side_commits(
     state: &mut TombstoneVerifyState,
     depth: usize,
 ) -> Result<bool> {
-    let side_commits =
-        changed_memory_head_commits(reader, losing_parent, adopted_parent, key, false)?;
+    let side_commits = changed_memory_head_commits(
+        reader,
+        project,
+        losing_parent,
+        adopted_parent,
+        key,
+        false,
+        state,
+    )?;
     if side_commits.is_empty() || side_commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
         return Ok(false);
     }
@@ -614,7 +723,7 @@ fn verify_competing_tombstone_history_inner(
     {
         return Ok(false);
     }
-    let commits = changed_memory_head_commits(reader, older, newer, key, true)?;
+    let commits = changed_memory_head_commits(reader, project, older, newer, key, true, state)?;
     if commits.is_empty() || commits.len() > MAX_TOMBSTONE_HISTORY_COMMITS {
         return Ok(false);
     }
