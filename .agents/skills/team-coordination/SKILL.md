@@ -16,6 +16,8 @@ serial approval point. The integration owner coordinates landing; approval
 stays with the role named by the repository. Run independent tests and
 reviews concurrently on DL560 and Windows B without a host-wide slot or GO.
 
+Route [architectural decisions](../team-roles/SKILL.md#architectural-decisions) to the responsible Architect with any options already known. The Coordinator forwards the question, its impact and any available evidence immediately, then returns to scheduling and unblocking the team. The Architect investigates and compares options. The Architect returns the decision directly to the Coder and Coordinator. If the Architect is unavailable, the Coordinator routes the question to another Architect under the existing recovery rules. Only dependent work waits.
+
 ## No chatter — send mail only when the recipient must act
 
 A mailbox message wakes the recipient and burns a full turn. Before sending, ask:
