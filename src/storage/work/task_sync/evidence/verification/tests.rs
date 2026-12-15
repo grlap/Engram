@@ -44,6 +44,7 @@ fn git(root: &std::path::Path, args: &[&str]) {
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"))
+        .env("GIT_DEFAULT_REF_FORMAT", "files")
         .env_remove("GIT_TEMPLATE_DIR")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -55,10 +56,26 @@ fn git(root: &std::path::Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn repository() -> crate::test_support::TempHome {
-    static TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
-        std::sync::OnceLock::new();
-    let template = TEMPLATE.get_or_init(|| {
+struct RepoTemplateCache {
+    source_id: crate::source::SourceId,
+    head_bytes: Vec<u8>,
+    branch_ref_rel: std::path::PathBuf,
+    branch_ref_bytes: Vec<u8>,
+    config_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    #[cfg(unix)]
+    file_exec_bits: u32,
+}
+
+struct RepoTemplate {
+    snapshot: crate::test_support::DirSnapshot,
+    cache: Option<RepoTemplateCache>,
+}
+
+static REPO_TEMPLATE: std::sync::OnceLock<RepoTemplate> = std::sync::OnceLock::new();
+
+fn repo_template() -> &'static RepoTemplate {
+    REPO_TEMPLATE.get_or_init(|| {
         let directory = crate::test_support::temp_home().unwrap();
         git(directory.path(), &["init", "--quiet"]);
         std::fs::write(directory.path().join("file"), "initial\n").unwrap();
@@ -76,13 +93,113 @@ fn repository() -> crate::test_support::TempHome {
                 "Create fixture",
             ],
         );
-        crate::test_support::DirSnapshot::capture(directory.path())
-    });
+        let git_dir = directory.path().join(".git");
+        let cache = (|| {
+            let head_bytes = std::fs::read(git_dir.join("HEAD")).ok()?;
+            let branch_ref = std::str::from_utf8(&head_bytes)
+                .ok()?
+                .trim()
+                .strip_prefix("ref: ")?;
+            let branch_ref_rel = std::path::PathBuf::from(branch_ref);
+            let branch_ref_bytes = std::fs::read(git_dir.join(&branch_ref_rel)).ok()?;
+            let config_bytes = std::fs::read(git_dir.join("config")).ok()?;
+            let index_bytes = std::fs::read(git_dir.join("index")).ok()?;
+            #[cfg(unix)]
+            let file_exec_bits = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::symlink_metadata(directory.path().join("file"))
+                    .ok()?
+                    .permissions()
+                    .mode()
+                    & 0o111
+            };
+            let source_id = crate::source::inspect_for_test(directory.path()).source_id?;
+            Some(RepoTemplateCache {
+                source_id,
+                head_bytes,
+                branch_ref_rel,
+                branch_ref_bytes,
+                config_bytes,
+                index_bytes,
+                #[cfg(unix)]
+                file_exec_bits,
+            })
+        })();
+        RepoTemplate {
+            snapshot: crate::test_support::DirSnapshot::capture(directory.path()),
+            cache,
+        }
+    })
+}
+
+/// Fast-path check for unmodified `repository()` clones; assumes tests only
+/// mutate the worktree, file mode, HEAD, branch ref, index, or `.git/config`,
+/// and falls back to live `inspect_for_test` on any mismatch.
+fn matches_unmodified_template(root: &std::path::Path, cache: &RepoTemplateCache) -> bool {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    let mut saw_git = false;
+    let mut saw_file = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        if name == ".git" {
+            saw_git = true;
+        } else if name == "file" {
+            saw_file = true;
+        } else {
+            return false;
+        }
+    }
+    if !saw_git || !saw_file {
+        return false;
+    }
+    let file_path = root.join("file");
+    let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != cache.file_exec_bits {
+            return false;
+        }
+    }
+    std::fs::read(&file_path).ok().as_deref() == Some(b"initial\n")
+        && std::fs::read(git_dir.join("HEAD")).ok().as_deref() == Some(cache.head_bytes.as_slice())
+        && std::fs::read(git_dir.join(&cache.branch_ref_rel))
+            .ok()
+            .as_deref()
+            == Some(cache.branch_ref_bytes.as_slice())
+        && std::fs::read(git_dir.join("config")).ok().as_deref()
+            == Some(cache.config_bytes.as_slice())
+        && std::fs::read(git_dir.join("index")).ok().as_deref()
+            == Some(cache.index_bytes.as_slice())
+}
+
+fn repository() -> crate::test_support::TempHome {
     let directory = crate::test_support::temp_home().unwrap();
-    template.materialize(directory.path());
+    repo_template().snapshot.materialize(directory.path());
     directory
 }
+
 fn source(root: &std::path::Path) -> crate::source::SourceId {
+    if let Some(template) = REPO_TEMPLATE.get()
+        && let Some(cache) = template.cache.as_ref()
+        && matches_unmodified_template(root, cache)
+    {
+        return cache.source_id.clone();
+    }
     crate::source::inspect_for_test(root).source_id.unwrap()
 }
 

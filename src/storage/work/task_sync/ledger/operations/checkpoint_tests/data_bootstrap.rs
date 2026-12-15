@@ -25,6 +25,103 @@ pub(super) fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(bytes).unwrap().trim().into()
 }
 
+fn seed_code_repo(code: &Path, object_format: &str) {
+    fs::create_dir(code).unwrap();
+    git(
+        code,
+        &[
+            "init",
+            "--initial-branch=code",
+            &format!("--object-format={object_format}"),
+        ],
+    );
+    fs::write(code.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
+    fs::write(code.join("source.rs"), "fn main() {}\n").unwrap();
+    git(code, &["add", ".gitignore", "source.rs"]);
+    git(
+        code,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Seed code fixture",
+        ],
+    );
+}
+
+fn seed_wrapped_worktree(
+    code: &Path,
+    checkout: &Path,
+    tree: &crate::task_sync::TaskTree,
+    profile: &crate::task_sync::progress::ExportProfile,
+) {
+    git(
+        code,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            checkout.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git(
+        checkout,
+        &["symbolic-ref", "HEAD", "refs/heads/engram-data"],
+    );
+    git(checkout, &["read-tree", "--empty"]);
+    directory::write_folder(&checkout.join(".engram"), tree, profile).unwrap();
+    git(checkout, &["add", ".engram"]);
+    git(
+        checkout,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Seed wrapped task data",
+        ],
+    );
+}
+
+struct WrappedTemplate {
+    snapshot: crate::test_support::DirSnapshot,
+    admin_name: String,
+    tree: crate::task_sync::TaskTree,
+    profile: crate::task_sync::progress::ExportProfile,
+}
+
+static SHA1_WRAPPED_TEMPLATE: std::sync::OnceLock<WrappedTemplate> = std::sync::OnceLock::new();
+
+fn sha1_wrapped_template(
+    profile: &crate::task_sync::progress::ExportProfile,
+) -> &'static WrappedTemplate {
+    SHA1_WRAPPED_TEMPLATE.get_or_init(|| {
+        let tree = candidate();
+        let temp = crate::test_support::temp_home().unwrap();
+        let seed = temp.path().join("code");
+        seed_code_repo(&seed, "sha1");
+        let seed_checkout = seed.join(".engram-data");
+        seed_wrapped_worktree(&seed, &seed_checkout, &tree, profile);
+        let admin_name = fs::read_dir(seed.join(".git/worktrees"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        WrappedTemplate {
+            snapshot: crate::test_support::DirSnapshot::capture(&seed),
+            admin_name,
+            tree,
+            profile: profile.clone(),
+        }
+    })
+}
+
 pub(super) async fn fixture() -> (
     crate::test_support::TempHome,
     SqliteStore,
@@ -32,8 +129,23 @@ pub(super) async fn fixture() -> (
     ObjectId,
     CustodyAuditRequest,
 ) {
-    let (home, mut store, mut binding, tree) = initial_fixture();
-    let data = real_repository(home.path(), &tree, &mut binding);
+    let (home, mut store, mut binding, enroll_request) = super::origin_tests::unenrolled_fixture();
+    let template = sha1_wrapped_template(&binding.profile);
+    store
+        .import_task_tree(
+            &binding.project,
+            &binding.actor,
+            &template.tree,
+            false,
+            at(0),
+        )
+        .unwrap();
+    let origin = store
+        .enroll_task_sync_origin(&binding.project, &binding.actor, &enroll_request, at(1))
+        .unwrap();
+    binding.store.origin = Some(origin.origin_id);
+    binding.store.cut = producing_origin::cut_on(&store.connection, &binding.project).unwrap();
+    let data = real_repository(home.path(), &template.tree, &mut binding);
     let id = store.activate_task_sync_binding(&binding).unwrap();
     let mut request = audit_request(&store, &binding, &id, CustodySeedSelection::CustodyOnly);
     let commit = exchange::retain_commit(
@@ -71,84 +183,42 @@ pub(super) fn real_repository_in(
     static SHA1_CODE_TEMPLATE: std::sync::OnceLock<crate::test_support::DirSnapshot> =
         std::sync::OnceLock::new();
     let code = home.join("code");
-    if object_format == "sha1" {
-        let template = SHA1_CODE_TEMPLATE.get_or_init(|| {
-            let temp = crate::test_support::temp_home().unwrap();
-            let seed = temp.path().join("code");
-            fs::create_dir(&seed).unwrap();
-            git(
-                &seed,
-                &["init", "--initial-branch=code", "--object-format=sha1"],
-            );
-            fs::write(seed.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
-            fs::write(seed.join("source.rs"), "fn main() {}\n").unwrap();
-            git(&seed, &["add", ".gitignore", "source.rs"]);
-            git(
-                &seed,
-                &[
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-m",
-                    "Seed code fixture",
-                ],
-            );
-            crate::test_support::DirSnapshot::capture(&seed)
-        });
-        template.materialize(&code);
-    } else {
-        fs::create_dir(&code).unwrap();
-        git(
-            &code,
-            &[
-                "init",
-                "--initial-branch=code",
-                &format!("--object-format={object_format}"),
-            ],
-        );
-        fs::write(code.join(".gitignore"), "/.engram-data/\n/target/\n").unwrap();
-        fs::write(code.join("source.rs"), "fn main() {}\n").unwrap();
-        git(&code, &["add", ".gitignore", "source.rs"]);
-        git(
-            &code,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "Seed code fixture",
-            ],
-        );
-    }
     let checkout = code.join(".engram-data");
-    git(
-        &code,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--no-checkout",
-            checkout.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    git(
-        &checkout,
-        &["symbolic-ref", "HEAD", "refs/heads/engram-data"],
-    );
-    git(&checkout, &["read-tree", "--empty"]);
-    directory::write_folder(&checkout.join(".engram"), tree, &binding.profile).unwrap();
-    git(&checkout, &["add", ".engram"]);
-    git(
-        &checkout,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "Seed wrapped task data",
-        ],
-    );
+    if object_format == "sha1"
+        && let Some(template) = SHA1_WRAPPED_TEMPLATE.get()
+        && tree == &template.tree
+        && binding.profile == template.profile
+    {
+        template.snapshot.materialize(&code);
+        let code_fwd = code.to_str().unwrap().replace('\\', "/");
+        let checkout_fwd = checkout.to_str().unwrap().replace('\\', "/");
+        fs::write(
+            checkout.join(".git"),
+            format!(
+                "gitdir: {code_fwd}/.git/worktrees/{}\n",
+                template.admin_name
+            ),
+        )
+        .unwrap();
+        fs::write(
+            code.join(format!(".git/worktrees/{}/gitdir", template.admin_name)),
+            format!("{checkout_fwd}/.git\n"),
+        )
+        .unwrap();
+    } else {
+        if object_format == "sha1" {
+            let template = SHA1_CODE_TEMPLATE.get_or_init(|| {
+                let temp = crate::test_support::temp_home().unwrap();
+                let seed = temp.path().join("code");
+                seed_code_repo(&seed, "sha1");
+                crate::test_support::DirSnapshot::capture(&seed)
+            });
+            template.materialize(&code);
+        } else {
+            seed_code_repo(&code, object_format);
+        }
+        seed_wrapped_worktree(&code, &checkout, tree, &binding.profile);
+    }
     let data = DataWorktree::observe(&code, &checkout, "engram-data").unwrap();
     binding.repository = data.repository_basis(binding.repository.enrollment);
     binding.branch.clone_from(&data.reference);
