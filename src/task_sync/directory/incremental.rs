@@ -424,9 +424,14 @@ impl FolderWrite {
         let folder = data.checkout.join(".engram");
         for directory in [&folder, &folder.join("tasks")] {
             match fs::symlink_metadata(directory) {
-                Ok(_) => regular_directory(directory)?,
+                Ok(_) => regular_directory(directory, "task-folder layout directory check")?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(anyhow::Error::from(error).context(format!(
+                        "task-folder layout directory check failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+                        directory.display()
+                    )));
+                }
             }
         }
         for (path, bytes) in &self.files {
@@ -443,10 +448,24 @@ impl FolderWrite {
         // journal that could replay this write is dropped, including one an
         // interrupted attempt created without syncing it.
         for directory in [&folder, &folder.join("tasks")] {
-            if !directory.try_exists()? {
-                fs::create_dir(directory)?;
+            match fs::symlink_metadata(directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(directory).with_context(|| {
+                        format!(
+                            "task-folder layout directory check failed while creating {}; check permissions or move/remove any obstructing entry at that path and retry",
+                            directory.display()
+                        )
+                    })?;
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::from(error).context(format!(
+                        "task-folder layout directory check failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+                        directory.display()
+                    )));
+                }
+                Ok(_) => {}
             }
-            regular_directory(directory)?;
+            regular_directory(directory, "task-folder layout directory check")?;
             sync_parent(directory)?;
         }
         // Removals go first, then writes that shrink a file before those that
@@ -467,7 +486,12 @@ impl FolderWrite {
                 let old = match fs::symlink_metadata(&target) {
                     Ok(meta) => i128::from(meta.len()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        return Err(anyhow::Error::from(error).context(format!(
+                            "task-folder publish sizing check failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+                            target.display()
+                        )));
+                    }
                 };
                 let new = i128::try_from(bytes.as_deref().map_or(0, str::len))?;
                 Ok((new - old, (path, bytes)))
@@ -573,24 +597,38 @@ fn relative(path: &str) -> Result<PathBuf> {
     }
 }
 
-fn regular_directory(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+fn regular_directory(path: &Path, check: &str) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "{check} failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+            path.display()
+        )
+    })?;
     if !meta.is_dir() || meta.file_type().is_symlink() || reparse(&meta) {
         return Err(TaskSyncRefusal::DestinationNotDirectory
-            .invalid("task folder entry must be an ordinary directory")
+            .invalid(format!(
+                "{check} failed: {} must be an ordinary directory (obstructed by a non-directory or symlink entry); move or remove the obstruction at that path and retry",
+                path.display()
+            ))
             .into());
     }
     Ok(())
 }
 
-fn existing_file(path: &Path) -> Result<bool> {
+fn existing_file(path: &Path, check: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() && !reparse(&meta) => Ok(true),
         Ok(_) => Err(TaskSyncRefusal::DestinationNotFile
-            .invalid("task folder entry must be an ordinary file")
+            .invalid(format!(
+                "{check} failed: {} must be an ordinary file (obstructed by a directory, symlink, or non-file entry); move or remove the obstruction at that path and retry",
+                path.display()
+            ))
             .into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(anyhow::Error::from(error).context(format!(
+            "{check} failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+            path.display()
+        ))),
     }
 }
 
@@ -601,15 +639,33 @@ fn fingerprint(bytes: &[u8]) -> String {
 }
 
 fn fingerprint_target(target: &Path) -> Result<Option<String>> {
-    if !existing_file(target)? {
+    if !existing_file(target, "task-folder preimage check")? {
         return Ok(None);
     }
-    if fs::metadata(target)?.len() > super::MAX_FILE_BYTES {
+    let len = fs::metadata(target)
+        .with_context(|| {
+            format!(
+                "task-folder preimage check failed while inspecting {}; verify permissions and retry",
+                target.display()
+            )
+        })?
+        .len();
+    if len > super::MAX_FILE_BYTES {
         return Err(TaskSyncRefusal::DestinationFileLimit
-            .invalid("task folder file is larger than the per-file limit")
+            .invalid(format!(
+                "task-folder preimage check failed: {} is larger than the per-file limit ({len} bytes > {} bytes); restore or reduce the oversized file in the data worktree and retry",
+                target.display(),
+                super::MAX_FILE_BYTES
+            ))
             .into());
     }
-    Ok(Some(fingerprint(&fs::read(target)?)))
+    let bytes = fs::read(target).with_context(|| {
+        format!(
+            "task-folder preimage check failed while reading {}; verify permissions and retry",
+            target.display()
+        )
+    })?;
+    Ok(Some(fingerprint(&bytes)))
 }
 
 /// Write `bytes` beside nothing in the folder: stage the file in the
@@ -617,22 +673,71 @@ fn fingerprint_target(target: &Path) -> Result<Option<String>> {
 /// caller syncs the folder's directories before it drops the journal.
 fn replace(administration: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     // Only a file of the same length is read whole to compare it.
-    if existing_file(target)?
-        && fs::metadata(target)?.len() == bytes.len() as u64
-        && fs::read(target)? == bytes
+    if existing_file(target, "task-folder write target check")?
+        && fs::metadata(target)
+            .with_context(|| {
+                format!(
+                    "task-folder write target check failed while inspecting {}; verify permissions and retry",
+                    target.display()
+                )
+            })?
+            .len()
+            == bytes.len() as u64
+        && fs::read(target).with_context(|| {
+            format!(
+                "task-folder write target check failed while reading {}; verify permissions and retry",
+                target.display()
+            )
+        })? == bytes
     {
         return Ok(());
     }
     let staging = administration.join(STAGING);
-    fs::create_dir_all(&staging)?;
-    regular_directory(&staging)?;
+    match fs::symlink_metadata(&staging) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&staging).with_context(|| {
+                format!(
+                    "export journal staging directory check failed while creating {}; verify Git admin directory permissions or move/remove any obstructing entry at that path and retry",
+                    staging.display()
+                )
+            })?;
+        }
+        Err(error) => {
+            return Err(anyhow::Error::from(error).context(format!(
+                "export journal staging directory check failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+                staging.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    regular_directory(&staging, "export journal staging directory check")?;
     let temporary = staging.join(uuid::Uuid::now_v7().to_string());
     let result = (|| {
-        let mut file = fs::File::create_new(&temporary)?;
-        file.write_all(bytes)?;
-        crate::durability::sync_file(&file)?;
+        let mut file = fs::File::create_new(&temporary).with_context(|| {
+            format!(
+                "export journal staging write check failed while creating temporary file {}; verify Git admin directory permissions and retry",
+                temporary.display()
+            )
+        })?;
+        file.write_all(bytes).with_context(|| {
+            format!(
+                "export journal staging write check failed while writing temporary file {}; verify disk space and permissions and retry",
+                temporary.display()
+            )
+        })?;
+        crate::durability::sync_file(&file).with_context(|| {
+            format!(
+                "export journal staging write check failed while syncing temporary file {}; verify disk and filesystem health and retry",
+                temporary.display()
+            )
+        })?;
         drop(file);
-        fs::rename(&temporary, target).context("publish one task folder file")
+        fs::rename(&temporary, target).with_context(|| {
+            format!(
+                "task-folder publish check failed while replacing {} from staging; check permissions or move/remove any obstruction at that path and retry",
+                target.display()
+            )
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -642,8 +747,13 @@ fn replace(administration: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
 
 /// The caller syncs the folder's directories before it drops the journal.
 fn remove(target: &Path) -> Result<()> {
-    if existing_file(target)? {
-        fs::remove_file(target)?;
+    if existing_file(target, "task-folder removal target check")? {
+        fs::remove_file(target).with_context(|| {
+            format!(
+                "task-folder removal target check failed while removing {}; check permissions or move/remove any obstruction at that path and retry",
+                target.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -659,7 +769,18 @@ fn sync_parent(target: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> Result<()> {
-    crate::durability::sync_file(&fs::File::open(directory)?)?;
+    let dir = fs::File::open(directory).with_context(|| {
+        format!(
+            "task-folder durability sync check failed while opening {}; verify directory permissions and retry",
+            directory.display()
+        )
+    })?;
+    crate::durability::sync_file(&dir).with_context(|| {
+        format!(
+            "task-folder durability sync check failed while syncing {}; verify disk and filesystem health and retry",
+            directory.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -675,18 +796,41 @@ fn sync_directory(_: &Path) -> Result<()> {
 /// Remove the temporary files an interrupted write left in the staging
 /// directory. The folder lock is held, so no other write is staging there.
 fn sweep(staging: &Path) -> Result<()> {
-    if !staging.try_exists()? {
-        return Ok(());
+    match fs::symlink_metadata(staging) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(anyhow::Error::from(error).context(format!(
+                "export journal staging directory check failed while inspecting {}; check permissions or move/remove any obstruction at that path and retry",
+                staging.display()
+            )));
+        }
+        Ok(_) => {}
     }
-    regular_directory(staging)?;
-    for entry in fs::read_dir(staging)? {
-        let entry = entry?;
+    regular_directory(staging, "export journal staging directory check")?;
+    for entry in fs::read_dir(staging).with_context(|| {
+        format!(
+            "export journal staging directory check failed while listing {}; check permissions or move/remove any obstruction at that path and retry",
+            staging.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
+            format!(
+                "export journal staging directory check failed while reading entries in {}; check permissions and retry",
+                staging.display()
+            )
+        })?;
         let staged = entry
             .file_name()
             .to_str()
             .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok());
-        if staged && existing_file(&entry.path())? {
-            fs::remove_file(entry.path())?;
+        let entry_path = entry.path();
+        if staged && existing_file(&entry_path, "export journal staging entry check")? {
+            fs::remove_file(&entry_path).with_context(|| {
+                format!(
+                    "export journal staging entry check failed while removing stale temporary file {}; check permissions or remove that entry and retry",
+                    entry_path.display()
+                )
+            })?;
         }
     }
     Ok(())

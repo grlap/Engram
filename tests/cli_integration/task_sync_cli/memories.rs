@@ -3729,7 +3729,33 @@ fn memory_sync_cli_obstructed_folder_lock_and_journal_refusals_name_check_and_re
     assert_eq!(files(&folder), before_journal);
     fs::remove_dir(&unowned_journal).unwrap();
 
-    // 3. Removing the obstructions unblocks the exact same combined refresh export.
+    // 3. A regular file obstructing `engram-task-sync-folder-staging` must name
+    // the export journal staging directory check, the obstructed path, and the
+    // remedy to move or remove it and retry, leaving `.engram/` and the file intact.
+    let staging = data_git_dir.join("engram-task-sync-folder-staging");
+    if staging.is_dir() {
+        fs::remove_dir_all(&staging).unwrap();
+    } else if staging.exists() {
+        fs::remove_file(&staging).unwrap();
+    }
+    fs::write(&staging, b"obstructing staging file").unwrap();
+    let before_staging = files(&folder);
+    let obstructed_staging = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!obstructed_staging.status.success());
+    let staging_stderr = String::from_utf8_lossy(&obstructed_staging.stderr);
+    assert!(
+        staging_stderr.contains("export journal staging directory check")
+            && staging_stderr.contains("engram-task-sync-folder-staging")
+            && staging_stderr.contains("must be an ordinary directory")
+            && staging_stderr.contains("move or remove the obstruction")
+            && staging_stderr.contains("retry"),
+        "{staging_stderr}"
+    );
+    assert_eq!(files(&folder), before_staging);
+    assert_eq!(fs::read(&staging).unwrap(), b"obstructing staging file");
+    fs::remove_file(&staging).unwrap();
+
+    // 4. Removing the obstructions unblocks the exact same combined refresh export.
     let refreshed = success(sync_output(&home, &marker, "export", &folder, &export_args));
     assert_eq!(
         serde_json::from_slice::<Value>(&refreshed.stdout).unwrap()["route"],
