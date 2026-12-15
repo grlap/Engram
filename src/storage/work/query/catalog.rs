@@ -380,6 +380,206 @@ pub(super) fn ready_seek_key(
     Ok(Some((priority, after)))
 }
 
+#[derive(Clone, Copy)]
+enum LabelDrive<'a> {
+    Probe,
+    LabelIndex { max_work_id: Option<&'a str> },
+    ProjectScoped,
+}
+
+fn validate_catalog_query(query: &WorkCatalogQuery) -> Result<Option<(i32, WorkId)>, StoreError> {
+    if let Some(session) = &query.held_by {
+        crate::storage::admit_session_id(session)?;
+    }
+    if query.child_requirement.is_some() && query.parent_id.is_none() {
+        return Err(StoreError::InvalidWork(
+            CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL.cli.into(),
+        ));
+    }
+    ready_seek_key(query)
+}
+
+fn store_has_other_projects(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+) -> Result<bool, StoreError> {
+    connection
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM work_items INDEXED BY work_items_catalog_after
+                 WHERE project_id < ?1 LIMIT 1
+             ) OR EXISTS (
+                 SELECT 1 FROM work_items INDEXED BY work_items_catalog_after
+                 WHERE project_id > ?1 LIMIT 1
+             )",
+            params![project_id.0.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+}
+
+fn execute_catalog_page_sql(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    now: DateTime<Utc>,
+    query: &WorkCatalogQuery,
+    note_matches: Option<&str>,
+    label_drive: LabelDrive<'_>,
+) -> Result<Vec<WorkId>, StoreError> {
+    let (sql, parameters) = work_catalog_sql_with(
+        connection,
+        project_id,
+        now,
+        query,
+        true,
+        note_matches,
+        false,
+        label_drive,
+    )?;
+    #[cfg(test)]
+    crate::storage::work::WORK_CATALOG_CLASSIFIED_QUERIES.with(|count| count.set(count.get() + 1));
+    let mut statement = connection.prepare(&sql)?;
+    statement
+        .query_map(rusqlite::params_from_iter(parameters.iter()), |row| {
+            search_budget::record_row(connection, row)?;
+            row.get::<_, String>(0)
+        })?
+        .map(|row| parse_work_id(&row?))
+        .collect::<Result<Vec<_>, StoreError>>()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogCandidateAccess {
+    KeyedText,
+    Parent,
+    StandaloneAssignee,
+    NonTerminalLifecycles,
+    LabelOrProject,
+}
+
+fn catalog_candidate_access(
+    query: &WorkCatalogQuery,
+    correlated_note_match: bool,
+) -> (CatalogCandidateAccess, Option<String>) {
+    let indexed_text_search = query
+        .search
+        .as_deref()
+        .map(normalize_work_catalog_key)
+        .is_some_and(|text| catalog_uses_fts(&text));
+    let assigned_to = query
+        .assigned_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let standalone_assignee = assigned_to.is_some() && query.held_by.is_none();
+    let non_terminal_lifecycles = !query.lifecycles.is_empty()
+        && query
+            .lifecycles
+            .iter()
+            .all(|lifecycle| matches!(lifecycle, WorkLifecycle::Proposed | WorkLifecycle::Open));
+    let label_key = query
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_work_catalog_key);
+    let access = if indexed_text_search || correlated_note_match {
+        CatalogCandidateAccess::KeyedText
+    } else if query.parent_id.is_some() {
+        CatalogCandidateAccess::Parent
+    } else if standalone_assignee {
+        CatalogCandidateAccess::StandaloneAssignee
+    } else if non_terminal_lifecycles {
+        CatalogCandidateAccess::NonTerminalLifecycles
+    } else {
+        CatalogCandidateAccess::LabelOrProject
+    };
+    (access, label_key)
+}
+
+fn select_catalog_page_ids(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    now: DateTime<Utc>,
+    query: &WorkCatalogQuery,
+    note_matches: Option<&str>,
+) -> Result<Vec<WorkId>, StoreError> {
+    validate_catalog_query(query)?;
+    let (access, label_key) = catalog_candidate_access(query, false);
+    if let (true, Some(label_key)) = (
+        access == CatalogCandidateAccess::LabelOrProject && !ready_listing_order(query),
+        label_key.as_deref(),
+    ) {
+        if !store_has_other_projects(connection, project_id)? {
+            return execute_catalog_page_sql(
+                connection,
+                project_id,
+                now,
+                query,
+                note_matches,
+                LabelDrive::LabelIndex { max_work_id: None },
+            );
+        }
+        let limit = query.limit.clamp(1, 1_000) as usize;
+        let window_size = limit.saturating_add(1).saturating_mul(4).max(64);
+        let window_limit = i64::try_from(window_size.saturating_add(1)).unwrap_or(i64::MAX);
+        let after = query.after.map(|id| id.0.to_string());
+        let window: Vec<String> = if let Some(after) = after.as_deref() {
+            let mut statement = connection.prepare(
+                "SELECT work_id FROM work_item_labels INDEXED BY work_item_labels_lookup
+                 WHERE label_key = ?1 AND work_id > ?2
+                 ORDER BY work_id LIMIT ?3",
+            )?;
+            let rows = statement
+                .query_map(params![label_key, after, window_limit], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>();
+            rows?
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT work_id FROM work_item_labels INDEXED BY work_item_labels_lookup
+                 WHERE label_key = ?1
+                 ORDER BY work_id LIMIT ?2",
+            )?;
+            let rows = statement
+                .query_map(params![label_key, window_limit], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>();
+            rows?
+        };
+        if window.is_empty() {
+            return Ok(Vec::new());
+        }
+        let exhausted = window.len() <= window_size;
+        let max_work_id = (!exhausted).then(|| window[window_size - 1].as_str());
+        let ids = execute_catalog_page_sql(
+            connection,
+            project_id,
+            now,
+            query,
+            note_matches,
+            LabelDrive::LabelIndex { max_work_id },
+        )?;
+        if exhausted || ids.len() > limit {
+            return Ok(ids);
+        }
+        return execute_catalog_page_sql(
+            connection,
+            project_id,
+            now,
+            query,
+            note_matches,
+            LabelDrive::ProjectScoped,
+        );
+    }
+    execute_catalog_page_sql(
+        connection,
+        project_id,
+        now,
+        query,
+        note_matches,
+        LabelDrive::Probe,
+    )
+}
+
 fn work_catalog_page_on(
     connection: &Connection,
     project_id: &crate::domain::ProjectId,
@@ -388,43 +588,140 @@ fn work_catalog_page_on(
     note_matches: Option<&str>,
     holders: Option<&mut Vec<WorkClaim>>,
 ) -> Result<WorkCatalogPage, StoreError> {
-    let (sql, parameters) = work_catalog_sql(project_id, now, query, true, note_matches)?;
-    #[cfg(test)]
-    crate::storage::work::WORK_CATALOG_CLASSIFIED_QUERIES.with(|count| count.set(count.get() + 1));
-    let mut statement = connection.prepare(&sql)?;
-    let ids = statement
-        .query_map(rusqlite::params_from_iter(parameters.iter()), |row| {
-            search_budget::record_row(connection, row)?;
-            row.get::<_, String>(0)
-        })?
-        .map(|row| parse_work_id(&row?))
-        .collect::<Result<Vec<_>, StoreError>>()?;
+    let ids = select_catalog_page_ids(connection, project_id, now, query, note_matches)?;
     let limit = query.limit.clamp(1, 1_000) as usize;
     let next_after = (ids.len() > limit).then(|| ids[limit - 1]);
     let items = page::load(connection, &ids[..limit.min(ids.len())], now, holders)?;
     Ok(WorkCatalogPage { items, next_after })
 }
 
+/// Chooses between `work_item_labels_lookup(label_key, work_id)` and
+/// `work_items_catalog_after(project_id, work_id)` when no narrower project
+/// index applies. `work_item_labels_lookup` spans every project in the store:
+/// when no other project has items, every label entry belongs to `project_id`;
+/// in a shared store, stepping both covering indexes in lockstep picks the
+/// narrower range in `O(min(|label|, |project|))` steps.
+fn label_index_narrower_than_project(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    label_key: &str,
+) -> Result<bool, StoreError> {
+    if !store_has_other_projects(connection, project_id)? {
+        return Ok(true);
+    }
+    let mut label_statement = connection.prepare(
+        "SELECT 1 FROM work_item_labels INDEXED BY work_item_labels_lookup
+         WHERE label_key = ?1",
+    )?;
+    let mut project_statement = connection.prepare(
+        "SELECT 1 FROM work_items INDEXED BY work_items_catalog_after
+         WHERE project_id = ?1",
+    )?;
+    let mut label_rows = label_statement.query(params![label_key])?;
+    let mut project_rows = project_statement.query(params![project_id.0.as_str()])?;
+    loop {
+        if project_rows.next()?.is_none() {
+            return Ok(false);
+        }
+        if label_rows.next()?.is_none() {
+            return Ok(true);
+        }
+    }
+}
+
 fn work_catalog_sql(
+    connection: &Connection,
     project_id: &crate::domain::ProjectId,
     now: DateTime<Utc>,
     query: &WorkCatalogQuery,
     page: bool,
     note_matches: Option<&str>,
 ) -> Result<(String, Vec<Value>), StoreError> {
-    if let Some(session) = &query.held_by {
-        crate::storage::admit_session_id(session)?;
-    }
-    let ready_seek = ready_seek_key(query)?;
+    work_catalog_sql_with(
+        connection,
+        project_id,
+        now,
+        query,
+        page,
+        note_matches,
+        false,
+        LabelDrive::Probe,
+    )
+}
+
+/// Builds the eligibility `WITH classified AS (...) SELECT COUNT(*) FROM classified`
+/// SQL for note search. When `correlated_note_match` is true, the query correlates
+/// `candidate.work_id = distinct_hit_work_ids.work_id` and is valid only when
+/// embedded inside `note_search`'s `EXISTS (...)` subquery over the deduplicated
+/// `distinct_hit_work_ids` CTE.
+pub(super) fn work_catalog_sql_for_notes(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    now: DateTime<Utc>,
+    query: &WorkCatalogQuery,
+    correlated_note_match: bool,
+) -> Result<(String, Vec<Value>), StoreError> {
+    work_catalog_sql_with(
+        connection,
+        project_id,
+        now,
+        query,
+        false,
+        None,
+        correlated_note_match,
+        LabelDrive::Probe,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal SQL builder threads snapshot connection and caller plan bounds"
+)]
+fn work_catalog_sql_with(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    now: DateTime<Utc>,
+    query: &WorkCatalogQuery,
+    page: bool,
+    note_matches: Option<&str>,
+    correlated_note_match: bool,
+    label_drive: LabelDrive<'_>,
+) -> Result<(String, Vec<Value>), StoreError> {
+    let ready_seek = validate_catalog_query(query)?;
+    // Indexed text searches (including FTS-led note eligibility correlated on
+    // distinct_hit_work_ids.work_id) already supply keyed candidates. Otherwise prefer
+    // the narrowest existing index before ordering: parent-scoped queries use
+    // work_items_parent, standalone exact-assignee queries use
+    // work_items_assigned, and non-terminal lifecycle queries use
+    // work_items_ready so open listings do not walk completed project history.
+    let (access, label_key) = catalog_candidate_access(query, correlated_note_match);
+    let assigned_to = query
+        .assigned_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (drive_from_label, label_max_work_id) = if let (true, Some(label_key)) = (
+        access == CatalogCandidateAccess::LabelOrProject,
+        label_key.as_deref(),
+    ) {
+        match label_drive {
+            LabelDrive::Probe => (
+                label_index_narrower_than_project(connection, project_id, label_key)?,
+                None,
+            ),
+            LabelDrive::LabelIndex { max_work_id } => (true, max_work_id),
+            LabelDrive::ProjectScoped => (false, None),
+        }
+    } else {
+        (false, None)
+    };
     let mut parameters = vec![
         Value::Text(project_id.0.clone()),
         Value::Integer(now.timestamp_millis()),
     ];
     let mut candidate_filters = vec!["candidate.project_id = ?1".to_owned()];
-    if query.child_requirement.is_some() && query.parent_id.is_none() {
-        return Err(StoreError::InvalidWork(
-            CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL.cli.into(),
-        ));
+    if correlated_note_match {
+        candidate_filters.push("candidate.work_id = distinct_hit_work_ids.work_id".into());
     }
     if let Some(parent) = query.parent_id {
         let parameter = push_catalog_parameter(&mut parameters, Value::Text(parent.0.to_string()));
@@ -452,19 +749,15 @@ fn work_catalog_sql(
         ));
     }
     let mut ownership_filters = Vec::new();
-    if let Some(assigned_to) = query
-        .assigned_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(assigned_to) = assigned_to {
         let parameter = push_catalog_parameter(
             &mut parameters,
             Value::Text(normalize_work_catalog_key(assigned_to)),
         );
         // A key search can't read is skipped, not compared. Beside a holder
-        // test the equality is checked on every candidate; alone it is sought
-        // through the index, and the length test comes first should the
+        // test the equality is checked on every candidate; alone (outside
+        // parent or indexed text searches) it is sought through
+        // work_items_assigned, and the length test comes first should the
         // planner scan instead.
         let unit_bytes = search_budget::unit_bytes_limit();
         ownership_filters.push(if query.held_by.is_some() {
@@ -491,23 +784,32 @@ fn work_catalog_sql(
     if !ownership_filters.is_empty() {
         candidate_filters.push(format!("({})", ownership_filters.join(" OR ")));
     }
-    if let Some(label) = query
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let parameter = push_catalog_parameter(
-            &mut parameters,
-            Value::Text(normalize_work_catalog_key(label)),
-        );
-        candidate_filters.push(format!(
-            "EXISTS (
+    if let Some(label_key) = label_key {
+        let parameter = push_catalog_parameter(&mut parameters, Value::Text(label_key));
+        if drive_from_label {
+            // With no narrower lifecycle, parent, assignee, or indexed text
+            // candidate set, drive from work_item_labels_lookup in work-id
+            // order so work-id pages can stop at LIMIT and unlabelled history
+            // is never scanned.
+            candidate_filters.push(format!("label.label_key = {parameter}"));
+            if let Some(max_work_id) = label_max_work_id {
+                let bound =
+                    push_catalog_parameter(&mut parameters, Value::Text(max_work_id.to_owned()));
+                candidate_filters.push(format!("label.work_id <= {bound}"));
+            }
+            candidate_filters.push("candidate.work_id = label.work_id".into());
+        } else {
+            // Probe membership only for the selected candidates;
+            // materializing a label's history would re-read closed or
+            // unrelated members.
+            candidate_filters.push(format!(
+                "EXISTS (
                  SELECT 1 FROM work_item_labels label
                  WHERE label.work_id = candidate.work_id
                    AND label.label_key = {parameter}
-             )"
-        ));
+                 )"
+            ));
+        }
     }
     if let Some(search) = query
         .search
@@ -547,26 +849,35 @@ fn work_catalog_sql(
                 push_catalog_parameter(&mut parameters, Value::Text(work_id.to_string()));
             listed.push(format!("SELECT {parameter}"));
         }
-        // The range skips unassigned items, so this scan follows assignments.
         let parameter = push_catalog_parameter(&mut parameters, Value::Text(search));
-        listed.push(format!(
-            "SELECT assignee.work_id FROM work_items assignee
-             WHERE assignee.project_id = ?1
-               AND assignee.assigned_to_key > ''
-               AND CASE WHEN octet_length(assignee.assigned_to_key) <= {unit_bytes}
-                        THEN instr(assignee.assigned_to_key, {parameter}) ELSE 0 END > 0"
-        ));
+        if use_fts {
+            // Indexed text searches still collect their assignment candidates.
+            // The range skips unassigned items.
+            listed.push(format!(
+                "SELECT assignee.work_id FROM work_items assignee
+                 WHERE assignee.project_id = ?1
+                   AND assignee.assigned_to_key > ''
+                   AND CASE WHEN octet_length(assignee.assigned_to_key) <= {unit_bytes}
+                            THEN instr(assignee.assigned_to_key, {parameter}) ELSE 0 END > 0"
+            ));
+        }
         if let Some(ids) = note_matches {
             let parameter = push_catalog_parameter(&mut parameters, Value::Text(ids.into()));
             listed.push(format!("SELECT value FROM json_each({parameter})"));
         }
-        let listed = format!("candidate.work_id IN ({})", listed.join(" UNION ALL "));
+        let listed = if listed.is_empty() {
+            "0".to_owned()
+        } else {
+            format!("candidate.work_id IN ({})", listed.join(" UNION ALL "))
+        };
         candidate_filters.push(if use_fts {
             listed
         } else {
             format!(
                 "(CASE WHEN octet_length(candidate.search_text_key) <= {unit_bytes}
                        THEN instr(candidate.search_text_key, {text}) ELSE 0 END > 0
+                  OR CASE WHEN octet_length(candidate.assigned_to_key) <= {unit_bytes}
+                          THEN instr(candidate.assigned_to_key, {parameter}) ELSE 0 END > 0
                   OR {listed})"
             )
         });
@@ -599,6 +910,8 @@ fn work_catalog_sql(
             candidate_filters.push(format!(
                 "(candidate.priority > {after_priority} OR (candidate.priority = {after_priority} AND candidate.work_id > {after_id}))"
             ));
+        } else if drive_from_label {
+            candidate_filters.push(format!("label.work_id > {after_id}"));
         } else {
             candidate_filters.push(format!("candidate.work_id > {after_id}"));
         }
@@ -621,13 +934,33 @@ fn work_catalog_sql(
         format!("COUNT(*) FROM classified {classified_where}")
     };
     let availability = projected_work_availability_sql();
+    let candidate_work_id = if drive_from_label {
+        "label.work_id AS work_id"
+    } else {
+        "candidate.work_id"
+    };
+    let candidates = match access {
+        CatalogCandidateAccess::Parent => "work_items candidate INDEXED BY work_items_parent",
+        CatalogCandidateAccess::StandaloneAssignee => {
+            "work_items candidate INDEXED BY work_items_assigned"
+        }
+        CatalogCandidateAccess::NonTerminalLifecycles => {
+            "work_items candidate INDEXED BY work_items_ready"
+        }
+        CatalogCandidateAccess::LabelOrProject if drive_from_label => {
+            "work_item_labels label INDEXED BY work_item_labels_lookup CROSS JOIN work_items candidate"
+        }
+        CatalogCandidateAccess::KeyedText | CatalogCandidateAccess::LabelOrProject => {
+            "work_items candidate"
+        }
+    };
     let sql = format!(
         "WITH classified AS (
-             SELECT candidate.work_id,
+             SELECT {candidate_work_id},
                     candidate.priority,
                     ({availability}) AS availability,
                     ({PROJECTED_WORK_HAS_BLOCKER_SQL}) AS has_blocker
-             FROM work_items candidate
+             FROM {candidates}
              WHERE {}
          )
          SELECT {selection}",

@@ -49,7 +49,7 @@ fn assert_export_commit_first(output: &Output) {
     );
     assert_eq!(
         refusal["error"]["details"]["reason"],
-        "commit the exported folder, then run `engram task-sync export` again, or rerun with `--rebuild` to replace the uncommitted export"
+        "commit the exported folder, then run `engram task-sync export DIRECTORY` again, or rerun with `--rebuild` to replace the uncommitted export"
     );
 }
 

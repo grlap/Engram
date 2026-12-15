@@ -252,6 +252,7 @@ impl SqliteStore {
                 head_id,
                 FolderDeltaBasis::Verified(&BTreeMap::new()),
                 include_memories,
+                None,
             )?;
             let cut = producing_origin::cut_on(connection, project)?;
             super::incremental::require_continuous(
@@ -285,6 +286,7 @@ impl SqliteStore {
             None,
             FolderDeltaBasis::Caller,
             !request.memories.is_empty(),
+            None,
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
@@ -294,7 +296,7 @@ impl SqliteStore {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "folder delta transaction inputs including confirmation, basis provenance, resolutions and uncertain notes"
+        reason = "folder delta transaction inputs including confirmation, basis provenance, branch, resolutions and uncertain notes"
     )]
     pub(crate) fn apply_task_sync_folder_delta_with_confirmation<E: From<StoreError>>(
         &mut self,
@@ -302,6 +304,7 @@ impl SqliteStore {
         proof: Option<&super::folder_head::FolderExportConfirmation>,
         basis: FolderDeltaBasis<'_>,
         include_memories: bool,
+        custom_branch: Option<&str>,
         resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
         comparisons: Option<&mut TaskComparisonOutput>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
@@ -337,6 +340,7 @@ impl SqliteStore {
                 request,
                 basis,
                 include_memories,
+                custom_branch,
                 resolutions,
                 comparisons,
             )
@@ -780,8 +784,12 @@ fn selected_head(
     expected: &ObjectId,
     basis: FolderDeltaBasis<'_>,
     include_memories: bool,
+    custom_branch: Option<&str>,
 ) -> Result<FolderHead, StoreError> {
-    let recovery = crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command_for(
+        include_memories,
+        custom_branch,
+    );
     let (id, head) = folder_head::head_on(connection, project, profile)?.ok_or_else(|| {
         TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
             "no recorded folder head; bootstrap an empty project with `--empty-basis` or run `{recovery}` with your saved envelope"
@@ -857,6 +865,7 @@ fn apply_on(
     request: &FolderDeltaApply<'_>,
     basis: FolderDeltaBasis<'_>,
     include_memories: bool,
+    custom_branch: Option<&str>,
     resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
     mut comparisons: Option<&mut TaskComparisonOutput>,
 ) -> Result<FolderDeltaOutcome, StoreError> {
@@ -868,8 +877,12 @@ fn apply_on(
         request.head,
         basis,
         include_memories,
+        custom_branch,
     )?;
-    let recovery = crate::task_sync::data_worktree::saved_basis_import_command(include_memories);
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command_for(
+        include_memories,
+        custom_branch,
+    );
     let source = folder_head::import_basis_on(transaction, &head)?.ok_or_else(|| {
         TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
             "the folder has no confirmed import basis; preserve the data and confirm the exact export commit before merging, or run `{recovery}` with your saved envelope"
@@ -1048,8 +1061,15 @@ fn apply_on(
             comparison_basis.get(&task),
         )?;
         let incoming = changes.remove(&task).flatten();
-        let mut detail =
-            "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export --rebuild` writes this host's version over the held one and any held edit not applied here is lost".to_owned();
+        let rebuild_flags = crate::task_sync::data_worktree::export_command_flags(
+            include_memories,
+            head.profile.include_notes,
+            head.profile.origin_machine.as_deref(),
+            custom_branch,
+        );
+        let mut detail = format!(
+            "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and any held edit not applied here is lost"
+        );
         if real_overlap(base, current.as_ref(), incoming.as_ref()) {
             let overlap = TaskTextOverlap {
                 task,

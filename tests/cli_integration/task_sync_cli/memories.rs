@@ -1919,6 +1919,546 @@ fn memory_sync_cli_refresh_export_after_task_change_imports_both_on_peer() {
         store_b.project_memory_full(&project, &session, &actor, "retire-me", None),
         Err(engram::storage::StoreError::ProjectMemoryRetired(ref key)) if key == "retire-me"
     ));
+
+    // Confirm Host A's committed export, then have peer B advance the clean
+    // data HEAD; Host A's combined export refuses with basis mismatch naming
+    // runnable `DIRECTORY` import and rebuild remedies, and executing the
+    // printed import command unblocks A's export.
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &["--include-memories", "--json"],
+    ));
+    work(
+        &host_b,
+        &marker,
+        &[
+            "update",
+            &followup_ref,
+            "--title",
+            "Follow-up task updated on B",
+        ],
+    );
+    success(sync_output(
+        &host_b,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(data, &["commit", "-m", "Peer B advances clean data HEAD"]);
+
+    work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Updated task on A after peer advance",
+        ],
+    );
+    let basis_refused = sync_output(&host_a, &marker, "export", &folder, &export_args);
+    assert!(!basis_refused.status.success());
+    let basis_error = refusal_json(&basis_refused);
+    assert_eq!(
+        basis_error["error"]["code"], "task_sync_incremental_basis_unavailable",
+        "{basis_error}"
+    );
+    let basis_reason = basis_error["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        basis_reason.contains("does not match the admitted export basis")
+            && basis_reason
+                .contains("run `engram task-sync import DIRECTORY --include-memories` first")
+            && basis_reason
+                .contains("`engram task-sync export DIRECTORY --rebuild --include-memories`"),
+        "{basis_reason}"
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &["--include-memories", "--json"],
+    ));
+    let unblocked = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_args,
+    ));
+    let unblocked_receipt: Value = serde_json::from_slice(&unblocked.stdout).unwrap();
+    assert_eq!(
+        unblocked_receipt["route"], "incremental",
+        "{unblocked_receipt}"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single two-host custom-branch fixture exercises alias rebuild, peer-advance basis, pending export, partial-import conflict, and shell-sensitive branch remedies end to end"
+)]
+fn memory_sync_cli_basis_and_alias_refusals_preserve_branch_and_profile_options() {
+    let (owned, marker, host_a) = setup();
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    git(data, &["symbolic-ref", "HEAD", "refs/heads/team-data"]);
+
+    let project = ProjectId("memory-cli-fixture".into());
+    let host_b = owned.path().join("host-b");
+    task_sync_opt_in::enable(&host_b, &project.0);
+    let host_b_db = project_database_path(&host_b, &project);
+    fs::create_dir_all(host_b_db.parent().unwrap()).unwrap();
+    drop(SqliteStore::open(&host_b_db).unwrap());
+
+    let export_a_v1 = [
+        "--include-memories",
+        "--include-notes",
+        "--origin-machine",
+        "host-a",
+        "--branch",
+        "team-data",
+        "--json",
+    ];
+    let export_a_v2 = [
+        "--include-memories",
+        "--include-notes",
+        "--origin-machine",
+        "host-b",
+        "--branch",
+        "team-data",
+        "--json",
+    ];
+    let export_b = [
+        "--include-memories",
+        "--include-notes",
+        "--origin-machine",
+        "peer-b",
+        "--branch",
+        "team-data",
+        "--json",
+    ];
+    let import_combined = ["--include-memories", "--branch", "team-data", "--json"];
+
+    let created = super::work(&host_a, &marker, &["add", "Initial task", "--json"]);
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let initial_ref = created["work"]["short_ref"].as_str().unwrap().to_owned();
+    work(
+        &host_a,
+        &marker,
+        &["remember", "Shared rule", "--key", "rule"],
+    );
+
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_a_v1,
+    ));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Initial custom-branch combined export"],
+    );
+    let confirmed = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_a_v1,
+    ));
+    let confirmed_receipt: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(
+        confirmed_receipt["route"], "unchanged",
+        "{confirmed_receipt}"
+    );
+
+    // Changing --origin-machine on a memory-capable custom branch must print a
+    // rebuild command carrying --include-memories, --include-notes, the new
+    // --origin-machine, and --branch, and running that rebuild must succeed.
+    work(
+        &host_a,
+        &marker,
+        &["update", &initial_ref, "--title", "Alias-change edit on A"],
+    );
+    let alias_refused = sync_output(&host_a, &marker, "export", &folder, &export_a_v2);
+    assert!(!alias_refused.status.success());
+    let alias_error = refusal_json(&alias_refused);
+    assert_eq!(
+        alias_error["error"]["code"], "task_sync_divergent_planning",
+        "{alias_error}"
+    );
+    let alias_reason = alias_error["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        alias_reason.contains(
+            "`engram task-sync export DIRECTORY --rebuild --include-memories --include-notes --origin-machine host-b --branch team-data`"
+        ),
+        "{alias_reason}"
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--include-notes",
+            "--origin-machine",
+            "host-b",
+            "--branch",
+            "team-data",
+            "--json",
+        ],
+    ));
+    let rebuild_basis = owned.path().join("a-rebuild-project.json");
+    fs::copy(folder.join("project.json"), &rebuild_basis).unwrap();
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(data, &["commit", "-m", "Rebuild under new alias host-b"]);
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &[
+            "--rebuild",
+            "--basis",
+            rebuild_basis.to_str().unwrap(),
+            "--include-memories",
+            "--branch",
+            "team-data",
+            "--json",
+        ],
+    ));
+
+    // Peer B enrolls and advances HEAD on the custom branch; Host A's basis
+    // mismatch must preserve --include-memories, --branch, --include-notes,
+    // and --origin-machine on its printed remedies.
+    success(sync_output(
+        &host_b,
+        &marker,
+        "import",
+        &folder,
+        &[
+            "--empty-basis",
+            "--include-memories",
+            "--branch",
+            "team-data",
+            "--json",
+        ],
+    ));
+    work(&host_b, &marker, &["add", "Peer task on B"]);
+    success(sync_output(&host_b, &marker, "export", &folder, &export_b));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(data, &["commit", "-m", "Peer B advances team-data"]);
+    success(sync_output(&host_b, &marker, "export", &folder, &export_b));
+
+    work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Task edit on A after peer",
+        ],
+    );
+    let basis_refused = sync_output(&host_a, &marker, "export", &folder, &export_a_v2);
+    assert!(!basis_refused.status.success());
+    let basis_error = refusal_json(&basis_refused);
+    assert_eq!(
+        basis_error["error"]["code"], "task_sync_incremental_basis_unavailable",
+        "{basis_error}"
+    );
+    let basis_reason = basis_error["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        basis_reason.contains("does not match the admitted export basis")
+            && basis_reason.contains(
+                "run `engram task-sync import DIRECTORY --include-memories --branch team-data` first"
+            )
+            && basis_reason.contains(
+                "`engram task-sync export DIRECTORY --rebuild --include-memories --include-notes --origin-machine host-b --branch team-data`"
+            ),
+        "{basis_reason}"
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &import_combined,
+    ));
+    let exported = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_a_v2,
+    ));
+    let exported_receipt: Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(
+        exported_receipt["route"], "incremental",
+        "{exported_receipt}"
+    );
+
+    // Host A now has a pending unconfirmed combined export. Save its envelope,
+    // commit Host A's export, and let peer B advance HEAD on top without Host A
+    // confirming first: Host A's basis mismatch must direct it to saved-basis
+    // import (not ordinary import, which cannot confirm the exact export).
+    let pending_basis = owned.path().join("a-pending-project.json");
+    fs::copy(folder.join("project.json"), &pending_basis).unwrap();
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(data, &["commit", "-m", "Host A export left unconfirmed"]);
+
+    success(sync_output(
+        &host_b,
+        &marker,
+        "import",
+        &folder,
+        &import_combined,
+    ));
+    work(&host_b, &marker, &["add", "Second peer task on B"]);
+    success(sync_output(&host_b, &marker, "export", &folder, &export_b));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Peer B advances past unconfirmed export"],
+    );
+    success(sync_output(&host_b, &marker, "export", &folder, &export_b));
+
+    // Host A retries export to confirm its unconfirmed export after peer B
+    // advanced HEAD: basis mismatch must direct it to saved-basis import (not
+    // ordinary import, which cannot confirm the exact export).
+    let pending_refused = sync_output(&host_a, &marker, "export", &folder, &export_a_v2);
+    assert!(!pending_refused.status.success());
+    let pending_error = refusal_json(&pending_refused);
+    assert_eq!(
+        pending_error["error"]["code"], "task_sync_incremental_basis_unavailable",
+        "{pending_error}"
+    );
+    let pending_reason = pending_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pending_reason.contains("does not match the admitted export basis")
+            && pending_reason.contains(
+                "run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch team-data` with your saved envelope first"
+            )
+            && pending_reason.contains(
+                "`engram task-sync export DIRECTORY --rebuild --include-memories --include-notes --origin-machine host-b --branch team-data`"
+            )
+            && !pending_reason.contains(
+                "run `engram task-sync import DIRECTORY --include-memories --branch team-data` first"
+            ),
+        "{pending_reason}"
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "import",
+        &folder,
+        &[
+            "--rebuild",
+            "--basis",
+            pending_basis.to_str().unwrap(),
+            "--include-memories",
+            "--branch",
+            "team-data",
+            "--json",
+        ],
+    ));
+    work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Edit on A after saved-basis recovery",
+        ],
+    );
+    let recovered = success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_a_v2,
+    ));
+    let recovered_receipt: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(
+        recovered_receipt["route"], "incremental",
+        "{recovered_receipt}"
+    );
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Commit A edit after saved-basis recovery"],
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &export_a_v2,
+    ));
+
+    // Notes-enabled combined partial import (`local_planning_changed`) must
+    // print the identical runnable rebuild command (with --include-memories,
+    // --include-notes, --origin-machine, and --branch) in both the per-task
+    // detail and the partial-import summary, and running that rebuild succeeds.
+    super::work(&host_a, &marker, &["claim", &initial_ref]);
+    success(sync_output(
+        &host_b,
+        &marker,
+        "import",
+        &folder,
+        &import_combined,
+    ));
+    work(
+        &host_b,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Conflicting peer title on B",
+        ],
+    );
+    success(sync_output(&host_b, &marker, "export", &folder, &export_b));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Peer B edits shared task for conflict"],
+    );
+    let held_first = sync_output(&host_a, &marker, "import", &folder, &import_combined);
+    assert_eq!(
+        held_first.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&held_first.stderr)
+    );
+    super::work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Conflicting local title on A",
+        ],
+    );
+    let partial = sync_output(&host_a, &marker, "import", &folder, &import_combined);
+    let partial_stderr = String::from_utf8_lossy(&partial.stderr);
+    assert_eq!(partial.status.code(), Some(3), "{partial_stderr}");
+    let expected_rebuild = "`engram task-sync export DIRECTORY --rebuild --include-memories --include-notes --origin-machine host-b --branch team-data`";
+    let partial_json: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    let held_detail = partial_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["reason"] == "local_planning_changed")
+        .and_then(|task| task["detail"].as_str())
+        .expect("expected local_planning_changed held detail");
+    assert!(held_detail.contains(expected_rebuild), "{held_detail}");
+    let summary_line = partial_stderr
+        .lines()
+        .find(|line| line.starts_with("Partial task import:"))
+        .expect("expected Partial task import summary on stderr");
+    assert!(summary_line.contains(expected_rebuild), "{summary_line}");
+
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--include-notes",
+            "--origin-machine",
+            "host-b",
+            "--branch",
+            "team-data",
+            "--json",
+        ],
+    ));
+
+    // A shell-sensitive custom branch (`team$data`) must not interpolate `$data`
+    // unquoted into runnable guidance, and unbound rebuild guidance must retain
+    // `--branch BRANCH` rather than defaulting to `engram-data`.
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Commit rebuild after partial import"],
+    );
+    git(data, &["branch", "-m", "team-data", "team$data"]);
+    super::work(
+        &host_a,
+        &marker,
+        &[
+            "update",
+            &initial_ref,
+            "--title",
+            "Unbound rebuild title on shell-sensitive branch",
+        ],
+    );
+    success(sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--include-notes",
+            "--origin-machine",
+            "host-b",
+            "--branch",
+            "team$data",
+            "--json",
+        ],
+    ));
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(
+        data,
+        &["commit", "-m", "Commit unbound rebuild on team$data"],
+    );
+    let unbound_refused = sync_output(
+        &host_a,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--include-memories",
+            "--include-notes",
+            "--origin-machine",
+            "host-b",
+            "--branch",
+            "team$data",
+            "--json",
+        ],
+    );
+    assert!(!unbound_refused.status.success());
+    let unbound_error = refusal_json(&unbound_refused);
+    assert_eq!(
+        unbound_error["error"]["code"], "task_sync_commit_context_required",
+        "{unbound_error}"
+    );
+    let unbound_reason = unbound_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        unbound_reason.contains(
+            "`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch BRANCH`"
+        ) && !unbound_reason.contains("team$data"),
+        "{unbound_reason}"
+    );
 }
 
 #[test]

@@ -252,7 +252,7 @@ impl FolderWrite {
             hook();
         }
         if !data.publication_tip_matches()? {
-            return Err(self.moved_interrupted_export()?);
+            return Err(self.moved_interrupted_export(data)?);
         }
         self.published = true;
         self.retain(data)
@@ -270,9 +270,9 @@ impl FolderWrite {
             .map(|envelope| envelope.is_some_and(|(_, capable)| capable))
     }
 
-    pub(crate) fn restore_combined_export(&self) -> anyhow::Error {
+    pub(crate) fn restore_combined_export(&self, data: &DataWorktree) -> anyhow::Error {
         if self.parent == Some(ExportParent::Unborn) {
-            return import_interrupted_root(true);
+            return import_interrupted_root(true, data);
         }
         moved(&format!(
             "preserve the current tip and exported files, {}, then run `engram task-sync export DIRECTORY --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` (where DIRECTORY is this checkout's .engram folder; keep the original selection and `--branch` options if used)",
@@ -289,14 +289,28 @@ impl FolderWrite {
         }
     }
 
-    pub(crate) fn moved_interrupted_export(&self) -> Result<anyhow::Error> {
+    pub(crate) fn moved_interrupted_export(&self, data: &DataWorktree) -> Result<anyhow::Error> {
         Ok(if self.writes_memories()? {
-            self.restore_combined_export()
+            self.restore_combined_export(data)
         } else if self.parent == Some(ExportParent::Unborn) {
-            import_interrupted_root(false)
+            import_interrupted_root(false, data)
         } else {
+            let profile = serde_json::from_value::<crate::task_sync::progress::ExportProfile>(
+                self.head["profile"].clone(),
+            )
+            .ok();
+            let flags = crate::task_sync::data_worktree::export_command_flags(
+                false,
+                profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.include_notes),
+                profile
+                    .as_ref()
+                    .and_then(|profile| profile.origin_machine.as_deref()),
+                crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+            );
             moved(&format!(
-                "preserve the current tip and exported files, {}, then run `engram task-sync export` to finish the interrupted write",
+                "preserve the current tip and exported files, {}, then run `engram task-sync export DIRECTORY{flags}` to finish the interrupted write",
                 self.restore_original_basis()
             ))
         })
@@ -427,10 +441,13 @@ fn moved(reason: &str) -> anyhow::Error {
         .into()
 }
 
-fn import_interrupted_root(combined: bool) -> anyhow::Error {
-    let memories = if combined { " --include-memories" } else { "" };
+fn import_interrupted_root(combined: bool, data: &DataWorktree) -> anyhow::Error {
+    let recovery = crate::task_sync::data_worktree::saved_basis_import_command_for(
+        combined,
+        crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+    );
     moved(&format!(
-        "the interrupted export began on an unborn data branch; preserve the current tip and set aside any loose files, then import the clean committed folder with `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` using your saved pre-merge envelope"
+        "the interrupted export began on an unborn data branch; preserve the current tip and set aside any loose files, then import the clean committed folder with `{recovery}` using your saved pre-merge envelope"
     ))
 }
 
@@ -589,4 +606,86 @@ fn reparse(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn reparse(_: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod interrupted_remedy_tests {
+    use super::*;
+
+    fn dummy_write(parent: ExportParent, writes_memories: bool) -> FolderWrite {
+        let mut memory_files = BTreeMap::new();
+        if writes_memories {
+            memory_files.insert("memories/rule/head.json".to_owned(), Some("{}".to_owned()));
+        }
+        FolderWrite {
+            owner: None,
+            head_id: None,
+            head: serde_json::json!({
+                "profile": {
+                    "include_notes": true,
+                    "origin_machine": "host-a"
+                }
+            }),
+            parent: Some(parent),
+            commit_paths: None,
+            before: BTreeMap::new(),
+            files: BTreeMap::new(),
+            memory_files,
+            published: false,
+        }
+    }
+
+    #[test]
+    fn interrupted_export_remedies_preserve_branch_profile_and_shell_safety() {
+        let owned = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(owned.path())
+            .arg("init")
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let project = crate::ProjectId("interrupted-remedy-fixture".to_owned());
+        let marker = owned.path().join(".engram-project");
+        fs::write(&marker, format!("{}\n", project.0)).unwrap();
+        crate::task_sync::data_worktree::initialize(&marker, &project, "engram-data").unwrap();
+        let mut data = DataWorktree::observe_project(&marker, &project, "engram-data").unwrap();
+        data.reference = "refs/heads/team-data".to_owned();
+
+        let unborn_combined = dummy_write(ExportParent::Unborn, true);
+        let message = format!(
+            "{:#}",
+            unborn_combined.moved_interrupted_export(&data).unwrap()
+        );
+        assert!(
+            message.contains(
+                "`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch team-data`"
+            ),
+            "{message}"
+        );
+
+        let moved_task_only = dummy_write(ExportParent::Commit("11111111".to_owned()), false);
+        let message = format!(
+            "{:#}",
+            moved_task_only.moved_interrupted_export(&data).unwrap()
+        );
+        assert!(
+            message.contains(
+                "`engram task-sync export DIRECTORY --include-notes --origin-machine host-a --branch team-data`"
+            ),
+            "{message}"
+        );
+
+        data.reference = "refs/heads/@engramReviewBranch".to_owned();
+        let message = format!(
+            "{:#}",
+            unborn_combined.moved_interrupted_export(&data).unwrap()
+        );
+        assert!(
+            message.contains(
+                "`engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch BRANCH`"
+            ) && !message.contains("@engramReviewBranch"),
+            "{message}"
+        );
+    }
 }

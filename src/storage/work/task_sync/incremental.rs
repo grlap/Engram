@@ -122,7 +122,7 @@ impl SqliteStore {
         profile: &ExportProfile,
         rebuild: bool,
     ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
-        self.plan_task_sync_folder_export_with_confirmation(project, profile, rebuild, None)
+        self.plan_task_sync_folder_export_with_confirmation(project, profile, rebuild, None, None)
     }
 
     pub(crate) fn plan_task_sync_folder_export_with_confirmation(
@@ -131,11 +131,39 @@ impl SqliteStore {
         profile: &ExportProfile,
         rebuild: bool,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        custom_branch: Option<&str>,
+    ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
+        self.plan_task_sync_folder_export_with_confirmation_mode(
+            project,
+            profile,
+            rebuild,
+            confirmation,
+            false,
+            custom_branch,
+        )
+    }
+
+    fn plan_task_sync_folder_export_with_confirmation_mode(
+        &self,
+        project: &ProjectId,
+        profile: &ExportProfile,
+        rebuild: bool,
+        confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        include_memories: bool,
+        custom_branch: Option<&str>,
     ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
         profile.options().validate()?;
         self.work_read_snapshot(|store| {
             with_origin_scope(&store.connection, || {
-                plan_folder_export(store, project, profile, rebuild, confirmation)
+                plan_folder_export(
+                    store,
+                    project,
+                    profile,
+                    rebuild,
+                    confirmation,
+                    include_memories,
+                    custom_branch,
+                )
             })
         })
     }
@@ -167,9 +195,14 @@ impl SqliteStore {
             selected,
             resolutions,
             None,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "combined folder export planning joins task profile, memory selection/resolutions, confirmation, and custom branch on one snapshot"
+    )]
     pub(crate) fn plan_task_sync_folder_export_with_memory_confirmation(
         &self,
         project: &ProjectId,
@@ -178,6 +211,7 @@ impl SqliteStore {
         selected: &BTreeMap<String, crate::task_sync::memories::KeyHistory>,
         resolutions: &BTreeMap<String, crate::task_sync::memories::ImportOptions>,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        custom_branch: Option<&str>,
     ) -> Result<
         (
             super::folder_head::FolderExportPlan,
@@ -188,11 +222,13 @@ impl SqliteStore {
         // Both reads join this one read transaction.
         self.work_read_snapshot(|store| {
             Ok((
-                store.plan_task_sync_folder_export_with_confirmation(
+                store.plan_task_sync_folder_export_with_confirmation_mode(
                     project,
                     profile,
                     rebuild,
                     confirmation,
+                    true,
+                    custom_branch,
                 )?,
                 store.export_task_sync_memories(project, profile, selected, resolutions)?,
             ))
@@ -423,12 +459,30 @@ pub(super) fn confirm_folder_export_on(
     folder_head::append_on(transaction, &head)
 }
 
+fn rebuild_export_command(
+    profile: &ExportProfile,
+    include_memories: bool,
+    custom_branch: Option<&str>,
+) -> String {
+    format!(
+        "engram task-sync export DIRECTORY --rebuild{}",
+        crate::task_sync::data_worktree::export_command_flags(
+            include_memories,
+            profile.include_notes,
+            profile.origin_machine.as_deref(),
+            custom_branch,
+        )
+    )
+}
+
 fn plan_folder_export(
     store: &SqliteStore,
     project: &ProjectId,
     profile: &ExportProfile,
     rebuild: bool,
     confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+    include_memories: bool,
+    custom_branch: Option<&str>,
 ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
     let connection = &store.connection;
     let feed = FeedId::Project(project.clone());
@@ -488,12 +542,13 @@ fn plan_folder_export(
     let Some((id, head)) = recorded else {
         return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid("no recorded folder head"));
     };
+    let rebuild_command = rebuild_export_command(profile, include_memories, custom_branch);
     // The note selection is shared by every host; the origin-machine alias is
     // this host's own and may differ from the one an enrolment recorded.
     if head.profile.include_notes != profile.include_notes {
-        return Err(TaskSyncRefusal::DivergentPlanning.invalid(
-            "this export's note selection differs from the one the shared folder was recorded with; run `engram task-sync export --rebuild` to write the complete folder under it",
-        ));
+        return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+            "this export's note selection differs from the one the shared folder was recorded with; run `{rebuild_command}` to write the complete folder under it"
+        )));
     }
     // The alias this host last exported under is written into its notes and
     // activity; an incremental export under another one would leave the
@@ -501,16 +556,20 @@ fn plan_folder_export(
     if let Some(previous) = &head.profile.origin_machine
         && profile.origin_machine.as_ref() != Some(previous)
     {
+        let previous_arg =
+            crate::task_sync::data_worktree::format_cli_arg_or_placeholder(previous, "ALIAS");
         return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-            "this export's origin-machine alias ({}) differs from the one this host exported the shared folder under ({previous}); export with `--origin-machine {previous}`, or run `engram task-sync export --rebuild` to write the complete folder under the new alias",
+            "this export's origin-machine alias ({}) differs from the one this host exported the shared folder under ({previous}); export with `--origin-machine {previous_arg}`, or run `{rebuild_command}` to write the complete folder under the new alias",
             profile.origin_machine.as_deref().unwrap_or("none")
         )));
     }
     if let Err(reason) = anchored(store, &feed, &head.cut, cut.position) {
-        return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
-            "{}; run `engram task-sync export --rebuild` to write the complete folder and record it afresh",
-            reason?
-        )));
+        return Err(
+            TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
+                "{}; run `{rebuild_command}` to write the complete folder and record it afresh",
+                reason?
+            )),
+        );
     }
     super::baseline::validate_note_selection(connection, project, profile.include_notes)?;
     // The changes since the head, and the local changes an import passed over.
@@ -537,7 +596,7 @@ fn plan_folder_export(
     .collect::<Vec<_>>();
     if !conflicting.is_empty() {
         return Err(TaskSyncRefusal::ImportConflict.invalid(format!(
-            "a task held by the last import changed here too, so this host's version and the other host's held one conflict: {}. Apply the held edits from the folder to this host's planning first, then `engram task-sync export --rebuild` writes this host's version over the held one and lists it as superseded; a held edit not applied here is lost. To keep the other host's version as it is, undo the local change and import again",
+            "a task held by the last import changed here too, so this host's version and the other host's held one conflict: {}. Apply the held edits from the folder to this host's planning first, then `{rebuild_command}` writes this host's version over the held one and lists it as superseded; a held edit not applied here is lost. To keep the other host's version as it is, undo the local change and import again",
             conflicting.join(", ")
         )));
     }

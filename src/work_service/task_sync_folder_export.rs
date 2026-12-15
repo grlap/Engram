@@ -347,10 +347,11 @@ impl LocalWorkService {
             }
             Some(_) => {}
         }
+        let include_memories = memories.is_some();
         // Explicit replacement plans against the admitted worktree and does
         // not adopt or replay the previous proof.
         let (previous_write, discard_unrecorded) = if rebuild {
-            match self.owned_export_slot(data, None, now)? {
+            match self.owned_export_slot(data, None, include_memories, Some(profile), now)? {
                 OwnedExportSlot::Inactive => (None, false),
                 OwnedExportSlot::RebuildRequired(_) | OwnedExportSlot::Unrecorded(_, _) => {
                     (None, true)
@@ -363,14 +364,14 @@ impl LocalWorkService {
         let (pending, confirmation) = match if rebuild {
             RetainedExport::None
         } else {
-            self.inspect_retained_export(data, profile, &dirty, recovering, now)?
+            self.inspect_retained_export(data, profile, &dirty, include_memories, recovering, now)?
         } {
             RetainedExport::None => (None, None),
             RetainedExport::Pending(write) => (Some(write), None),
             RetainedExport::Confirm(proof, owner) => (None, Some((proof, owner))),
             RetainedExport::Replay(write, head) => {
                 if memories.is_some() {
-                    return Err(finish_task_only_export());
+                    return Err(finish_task_only_export(&head.profile, data));
                 }
                 write.replay(data)?;
                 return Ok(FolderExportReceipt {
@@ -392,7 +393,7 @@ impl LocalWorkService {
             if let Some((write, _, _)) = &previous_write
                 && !same_parent(data, write)
             {
-                return Err(write.restore_combined_export());
+                return Err(write.restore_combined_export(data));
             }
             return Err(TaskSyncRefusal::MemoryExportBasisChanged
                 .invalid("recovery basis differs from committed data HEAD: supply the pre-export folder retained from data HEAD with --memory-recovery-basis, or restore the data branch to the matching commit before retrying")
@@ -410,6 +411,7 @@ impl LocalWorkService {
                         memories.selected,
                         memories.resolutions,
                         proof,
+                        custom_branch_name(data),
                     )?;
                 return_named_removals(&mut plan, data, &self.project_id)?;
                 withhold_targets_held_out(
@@ -447,6 +449,7 @@ impl LocalWorkService {
                         profile,
                         rebuild,
                         proof,
+                        custom_branch_name(data),
                     )?;
                 return_named_removals(&mut plan, data, &self.project_id)?;
                 (plan, None, BTreeMap::new(), None, None)
@@ -508,11 +511,13 @@ impl LocalWorkService {
                     .filter_map(|path| path.strip_prefix(".engram/"))
                     .any(|path| path.starts_with("tasks/") && !files.contains_key(path))
                 {
-                    return Err(changed_folder(
-                        "the data folder has an uncommitted task deletion: restore or commit it and import the folder, or run `engram task-sync export --rebuild` to replace it",
-                    ));
+                    let export_flags =
+                        export_profile_flags(profile, memory_bytes.is_some(), Some(data));
+                    return Err(changed_folder(&format!(
+                        "the data folder has an uncommitted task deletion: restore or commit it and import the folder, or run `engram task-sync export DIRECTORY --rebuild{export_flags}` to replace it"
+                    )));
                 }
-                require_unoccupied(data, &tree, memory_bytes.is_some())?;
+                require_unoccupied(data, profile, &tree, memory_bytes.is_some())?;
             }
             let (root, count) = folder_root(&tree.tasks)?;
             let from = plan
@@ -546,11 +551,11 @@ impl LocalWorkService {
                 .context("incremental plan without a head")?;
             let base = export_base(
                 head,
+                profile,
                 data,
                 &dirty,
                 pending.as_ref(),
-                &memory_files,
-                memory_bytes.is_some(),
+                memory_bytes.is_some().then_some(&memory_files),
                 recovering,
             )?;
             let memory_only = plan.changes.is_empty() && memory_bytes.is_some();
@@ -604,7 +609,7 @@ impl LocalWorkService {
                 if recovering {
                     return Err(rebuild_combined_export());
                 }
-                return Err(commit_export_first());
+                return Err(commit_export_first(profile, memory_bytes.is_some(), data));
             }
             if base.is_none() {
                 if recovering {
@@ -632,7 +637,14 @@ impl LocalWorkService {
             // Held tasks keep the other host's documents beside this host's
             // changes; together they must still form a valid folder.
             if !head.pending.is_empty() && !files.is_empty() {
-                self.validate_beside_held(head, profile, data, &files, now)?;
+                self.validate_beside_held(
+                    head,
+                    profile,
+                    data,
+                    &files,
+                    memory_bytes.is_some(),
+                    now,
+                )?;
             }
             let disk = base
                 .map(|from| written_disk(from, &files))
@@ -873,9 +885,9 @@ impl LocalWorkService {
                 && (!write.published || recovering)
             {
                 return Err(if recovering {
-                    write.restore_combined_export()
+                    write.restore_combined_export(data)
                 } else {
-                    write.moved_interrupted_export()?
+                    write.moved_interrupted_export(data)?
                 });
             }
             if !previous.is_some_and(|(_, head)| {
@@ -884,13 +896,9 @@ impl LocalWorkService {
             }) {
                 let reason = "the planned files already match HEAD but this store has no admitted basis for it";
                 if discard_unrecorded {
-                    let memories = if memory_bytes.is_some() {
-                        " --include-memories"
-                    } else {
-                        ""
-                    };
+                    let recovery = saved_basis_import_command_for(memory_bytes.is_some(), data);
                     return Err(changed_folder(&format!(
-                        "{reason}; run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge envelope"
+                        "{reason}; run `{recovery}` with your saved pre-merge envelope"
                     )));
                 }
                 return Err(changed_folder(&format!(
@@ -988,7 +996,8 @@ impl LocalWorkService {
                 .into());
         }
         directory::require_task_only_head(data, operation)?;
-        if let Some((write, _, _)) = self.recorded_export(data, replace_unrecorded, now)?
+        if let Some((write, _, _)) =
+            self.recorded_export(data, replace_unrecorded, false, None, now)?
             && write.writes_memories()?
         {
             return Err(TaskSyncRefusal::MemoryProfileRequiresOptIn
@@ -1007,26 +1016,29 @@ impl LocalWorkService {
         data: &DataWorktree,
         profile: &ExportProfile,
         dirty: &BTreeSet<String>,
+        include_memories: bool,
         recovering: bool,
         now: DateTime<Utc>,
     ) -> Result<RetainedExport> {
-        let Some((write, id, head)) = self.recorded_export(data, false, now)? else {
+        let Some((write, id, head)) =
+            self.recorded_export(data, false, include_memories, Some(profile), now)?
+        else {
             return Ok(RetainedExport::None);
         };
         if recovering {
             return Err(if same_parent(data, &write) {
                 if !write.published && !write.writes_memories()? {
-                    finish_task_only_export()
+                    finish_task_only_export(&head.profile, data)
                 } else {
                     rebuild_combined_export()
                 }
             } else {
-                write.restore_combined_export()
+                write.restore_combined_export(data)
             });
         }
         if !write.published {
             if !same_parent(data, &write) {
-                return Err(write.moved_interrupted_export()?);
+                return Err(write.moved_interrupted_export(data)?);
             }
             if write.writes_memories()? {
                 return Err(rebuild_combined_export());
@@ -1034,18 +1046,22 @@ impl LocalWorkService {
             return Ok(RetainedExport::Replay(write, head));
         }
         if head.reason == FolderHeadReason::Rebuild && !head.pending.is_empty() {
-            return Err(held_rebuild_basis_required(write.writes_memories()?));
+            return Err(held_rebuild_basis_required(
+                write.writes_memories()?,
+                custom_branch_name(data),
+            ));
         }
         if !head.rebuild_needs_complete_import() && same_parent(data, &write) {
             if write.writes_memories()? {
                 return Err(rebuild_combined_export());
             }
             if dirty.is_empty() && data.head_commit().is_some() {
-                return Err(changed_folder(
-                    "the data folder is clean at the export's original commit; restore and commit the exact export, or run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json` with the saved envelope",
-                ));
+                let recovery = saved_basis_import_command_for(false, data);
+                return Err(changed_folder(&format!(
+                    "the data folder is clean at the export's original commit; restore and commit the exact export, or run `{recovery}` with the saved envelope"
+                )));
             }
-            return Err(commit_export_first());
+            return Err(commit_export_first(profile, include_memories, data));
         }
         if !head.rebuild_needs_complete_import()
             && head.profile.include_notes == profile.include_notes
@@ -1092,9 +1108,13 @@ impl LocalWorkService {
             .map(|(path, bytes)| (path.as_str(), bytes.as_deref()))
             .collect::<BTreeMap<_, _>>();
         if postimages.len() != paths.len() {
-            return Err(changed_folder(
-                "the retained export proof is incomplete; run `engram task-sync export --rebuild`",
-            ));
+            if write.writes_memories()? {
+                return Err(rebuild_combined_export());
+            }
+            let export_flags = export_profile_flags(&head.profile, false, Some(data));
+            return Err(changed_folder(&format!(
+                "the retained export proof is incomplete; run `engram task-sync export DIRECTORY --rebuild{export_flags}`"
+            )));
         }
         let mut matched = Vec::new();
         for candidate in &candidates {
@@ -1149,8 +1169,7 @@ impl LocalWorkService {
                 .filter(|path| path.starts_with(".engram/tasks/"))
                 .count();
             if u64::try_from(count)? != head.task_count {
-                let recovery =
-                    task_sync::data_worktree::saved_basis_import_command(write.writes_memories()?);
+                let recovery = saved_basis_import_command_for(write.writes_memories()?, data);
                 return Err(changed_folder(&format!(
                     "the complete export commit differs from the recorded task inventory; preserve the planning you want to keep and run `{recovery}` with your saved envelope"
                 )));
@@ -1182,13 +1201,14 @@ impl LocalWorkService {
         expected_head_id: &ObjectId,
         now: DateTime<Utc>,
     ) -> Result<Option<FolderExportConfirmation>> {
-        let (write, id, head) = match self.owned_export_slot(data, Some(include_notes), now)? {
-            OwnedExportSlot::Current(write) => *write,
-            OwnedExportSlot::Inactive => return Ok(None),
-            OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
-                return Err(error);
-            }
-        };
+        let (write, id, head) =
+            match self.owned_export_slot(data, Some(include_notes), false, None, now)? {
+                OwnedExportSlot::Current(write) => *write,
+                OwnedExportSlot::Inactive => return Ok(None),
+                OwnedExportSlot::RebuildRequired(error) | OwnedExportSlot::Unrecorded(error, _) => {
+                    return Err(error);
+                }
+            };
         if &id != expected_head_id || !write.published || head.rebuild_needs_complete_import() {
             return Ok(None);
         }
@@ -1207,9 +1227,13 @@ impl LocalWorkService {
             .map(|(path, bytes)| (path.as_str(), bytes.as_deref()))
             .collect::<BTreeMap<_, _>>();
         if postimages.len() != paths.len() {
-            return Err(changed_folder(
-                "the retained export proof is incomplete; run `engram task-sync export --rebuild`",
-            ));
+            if write.writes_memories()? {
+                return Err(rebuild_combined_export());
+            }
+            let export_flags = export_profile_flags(&head.profile, false, Some(data));
+            return Err(changed_folder(&format!(
+                "the retained export proof is incomplete; run `engram task-sync export DIRECTORY --rebuild{export_flags}`"
+            )));
         }
         if !task_sync::git::matches_export_commit(
             repo,
@@ -1250,8 +1274,7 @@ impl LocalWorkService {
                 .filter(|path| path.starts_with(".engram/tasks/"))
                 .count();
             if u64::try_from(count)? != head.task_count {
-                let recovery =
-                    task_sync::data_worktree::saved_basis_import_command(write.writes_memories()?);
+                let recovery = saved_basis_import_command_for(write.writes_memories()?, data);
                 return Err(changed_folder(&format!(
                     "the complete export commit differs from the recorded task inventory; preserve the planning you want to keep and run `{recovery}` with your saved envelope"
                 )));
@@ -1296,7 +1319,13 @@ impl LocalWorkService {
                 uncertain_notes: BTreeMap::new(),
                 retained_comparison: None,
             };
-        let (write, id, head) = match self.owned_export_slot(data, Some(include_notes), now)? {
+        let (write, id, head) = match self.owned_export_slot(
+            data,
+            Some(include_notes),
+            include_memories,
+            None,
+            now,
+        )? {
             OwnedExportSlot::Inactive => return Ok(FolderImportRecovery::default()),
             OwnedExportSlot::RebuildRequired(_) if matches!(basis, Some(directory::DestinationBasis::Recorded(recorded)) if recorded.profile.include_notes) =>
             {
@@ -1387,22 +1416,20 @@ impl LocalWorkService {
                     }
                     return Ok(recovery);
                 }
-                return Err(write.moved_interrupted_export()?);
+                return Err(write.moved_interrupted_export(data)?);
             }
             if write.writes_memories()? {
                 return Err(rebuild_combined_export());
             }
             write.validate_replay(data)?;
-            return Err(interrupted_rebuild_commit_required());
+            return Err(interrupted_rebuild_commit_required(&head.profile, data));
         }
         if basis.is_none() && head.rebuild_needs_complete_import() {
-            return Err(unbound_rebuild_basis_required(write.writes_memories()?));
+            return Err(unbound_rebuild_basis_required(
+                write.writes_memories()?,
+                custom_branch_name(data),
+            ));
         }
-        let memory_flag = if include_memories {
-            " --include-memories"
-        } else {
-            ""
-        };
         if head.reason == FolderHeadReason::Rebuild && !head.pending.is_empty() {
             if rebuild && saved_basis {
                 if head.profile.include_notes && {
@@ -1430,7 +1457,10 @@ impl LocalWorkService {
                 return Ok(recovery);
             }
             if basis.is_none() && !rebuild {
-                return Err(held_rebuild_basis_required(include_memories));
+                return Err(held_rebuild_basis_required(
+                    include_memories,
+                    custom_branch_name(data),
+                ));
             }
         }
         if basis.is_none() && !rebuild {
@@ -1447,13 +1477,14 @@ impl LocalWorkService {
                     retained_comparison: None,
                 });
             }
+            let saved_basis = saved_basis_import_command_for(include_memories, data);
             let recovery = if same_parent(data, &write) {
                 format!(
-                    "restore the exact exported files and commit them at their original parent, then retry import before fetching or merging. If that is not possible, commit the planning you want to keep and run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memory_flag}`"
+                    "restore the exact exported files and commit them at their original parent, then retry import before fetching or merging. If that is not possible, commit the planning you want to keep and run `{saved_basis}`"
                 )
             } else {
                 format!(
-                    "preserve the data branch and include any local edits you want to keep in the merged commit. Then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memory_flag}` using your saved envelope"
+                    "preserve the data branch and include any local edits you want to keep in the merged commit. Then run `{saved_basis}` using your saved envelope"
                 )
             };
             return Err(TaskSyncRefusal::IncrementalBasisUnavailable
@@ -1652,9 +1683,11 @@ impl LocalWorkService {
         &self,
         data: &DataWorktree,
         replace_unrecorded: bool,
+        include_memories: bool,
+        export_profile: Option<&ExportProfile>,
         now: DateTime<Utc>,
     ) -> Result<Option<(FolderWrite, ObjectId, FolderHead)>> {
-        match self.owned_export_slot(data, None, now)? {
+        match self.owned_export_slot(data, None, include_memories, export_profile, now)? {
             OwnedExportSlot::Inactive => Ok(None),
             OwnedExportSlot::RebuildRequired(_) | OwnedExportSlot::Unrecorded(_, _)
                 if replace_unrecorded =>
@@ -1672,12 +1705,29 @@ impl LocalWorkService {
         &self,
         data: &DataWorktree,
         import_notes: Option<bool>,
+        include_memories: bool,
+        export_profile: Option<&ExportProfile>,
         now: DateTime<Utc>,
     ) -> Result<OwnedExportSlot> {
         let malformed = || {
-            OwnedExportSlot::RebuildRequired(changed_folder(
-                "preserve the malformed proof and run `engram task-sync export --rebuild`",
-            ))
+            let malformed_memories = include_memories
+                || directory::read_folder_basis(
+                    &data.checkout.join(".engram").join("project.json"),
+                )
+                .is_ok_and(|basis| basis.memory_capable);
+            let flags = if let Some(profile) = export_profile {
+                export_profile_flags(profile, malformed_memories, Some(data))
+            } else {
+                task_sync::data_worktree::export_command_flags(
+                    malformed_memories,
+                    import_notes == Some(true),
+                    None,
+                    custom_branch_name(data),
+                )
+            };
+            OwnedExportSlot::RebuildRequired(changed_folder(&format!(
+                "preserve the malformed proof and run `engram task-sync export DIRECTORY --rebuild{flags}`"
+            )))
         };
         let owner = self.folder_write_owner()?;
         let Some(mut journal) = FolderWrite::open(data, Some(&owner))? else {
@@ -1724,13 +1774,14 @@ impl LocalWorkService {
             return Ok(OwnedExportSlot::Inactive);
         }
         let memory = write.writes_memories()?;
+        let export_flags = export_profile_flags(&planned.profile, false, Some(data));
         Ok(OwnedExportSlot::Unrecorded(
             if memory {
                 rebuild_combined_export()
             } else {
-                changed_folder(
-                    "the retained export has no recorded head. Run `engram task-sync export --rebuild` to replace the interrupted write",
-                )
+                changed_folder(&format!(
+                    "the retained export has no recorded head. Run `engram task-sync export DIRECTORY --rebuild{export_flags}` to replace the interrupted write"
+                ))
             },
             (!memory).then(|| Box::new(write)),
         ))
@@ -1905,10 +1956,43 @@ fn same_parent(data: &DataWorktree, write: &FolderWrite) -> bool {
     }
 }
 
-fn commit_export_first() -> anyhow::Error {
-    changed_folder(
-        "commit the exported folder, then run `engram task-sync export` again, or rerun with `--rebuild` to replace the uncommitted export",
+fn custom_branch_name(data: &DataWorktree) -> Option<&str> {
+    task_sync::data_worktree::custom_branch_name(&data.reference)
+}
+
+fn import_flags(include_memories: bool, data: &DataWorktree) -> String {
+    task_sync::data_worktree::import_command_flags(include_memories, custom_branch_name(data))
+}
+
+fn saved_basis_import_command_for(include_memories: bool, data: &DataWorktree) -> String {
+    task_sync::data_worktree::saved_basis_import_command_for(
+        include_memories,
+        custom_branch_name(data),
     )
+}
+
+fn export_profile_flags(
+    profile: &ExportProfile,
+    include_memories: bool,
+    data: Option<&DataWorktree>,
+) -> String {
+    task_sync::data_worktree::export_command_flags(
+        include_memories,
+        profile.include_notes,
+        profile.origin_machine.as_deref(),
+        data.and_then(custom_branch_name),
+    )
+}
+
+fn commit_export_first(
+    profile: &ExportProfile,
+    include_memories: bool,
+    data: &DataWorktree,
+) -> anyhow::Error {
+    let flags = export_profile_flags(profile, include_memories, Some(data));
+    changed_folder(&format!(
+        "commit the exported folder, then run `engram task-sync export DIRECTORY{flags}` again, or rerun with `--rebuild` to replace the uncommitted export"
+    ))
 }
 
 fn rebuild_combined_export() -> anyhow::Error {
@@ -1917,20 +2001,21 @@ fn rebuild_combined_export() -> anyhow::Error {
     )
 }
 
-fn finish_task_only_export() -> anyhow::Error {
-    changed_folder(
-        "finish the interrupted task-only write with `engram task-sync export` without --include-memories, then commit the folder before exporting with memories",
-    )
+fn finish_task_only_export(profile: &ExportProfile, data: &DataWorktree) -> anyhow::Error {
+    let flags = export_profile_flags(profile, false, Some(data));
+    changed_folder(&format!(
+        "finish the interrupted task-only write with `engram task-sync export DIRECTORY{flags}` without --include-memories, then commit the folder before exporting with memories"
+    ))
 }
 
-pub(super) fn unbound_rebuild_basis_required(include_memories: bool) -> anyhow::Error {
-    let memories = if include_memories {
-        " --include-memories"
-    } else {
-        ""
-    };
+pub(super) fn unbound_rebuild_basis_required(
+    include_memories: bool,
+    custom_branch: Option<&str>,
+) -> anyhow::Error {
+    let recovery =
+        task_sync::data_worktree::saved_basis_import_command_for(include_memories, custom_branch);
     TaskSyncRefusal::CommitContextRequired
-        .invalid(format!("this rebuild has no admitted comparison basis; commit the rebuilt folder, then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge rebuild envelope"))
+        .invalid(format!("this rebuild has no admitted comparison basis; commit the rebuilt folder, then run `{recovery}` with your saved pre-merge rebuild envelope"))
         .into()
 }
 
@@ -2089,27 +2174,38 @@ fn retained_parent_available(checkout: &Path, parent: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn interrupted_rebuild_commit_required() -> anyhow::Error {
+fn interrupted_rebuild_commit_required(
+    profile: &ExportProfile,
+    data: &DataWorktree,
+) -> anyhow::Error {
+    let flags = export_profile_flags(profile, false, Some(data));
     TaskSyncRefusal::CommitContextRequired
-        .invalid("run `engram task-sync export` to finish the interrupted write before committing and importing")
+        .invalid(format!(
+            "run `engram task-sync export DIRECTORY{flags}` to finish the interrupted write before committing and importing"
+        ))
         .into()
 }
 
-fn held_rebuild_basis_required(include_memories: bool) -> anyhow::Error {
-    let memories = if include_memories {
-        " --include-memories"
-    } else {
-        ""
-    };
+fn held_rebuild_basis_required(
+    include_memories: bool,
+    custom_branch: Option<&str>,
+) -> anyhow::Error {
+    let recovery =
+        task_sync::data_worktree::saved_basis_import_command_for(include_memories, custom_branch);
     TaskSyncRefusal::IncrementalBasisUnavailable
-        .invalid(format!("this rebuild retained held task files outside its exact write proof; commit the rebuilt folder, then run `engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{memories}` with your saved pre-merge envelope"))
+        .invalid(format!("this rebuild retained held task files outside its exact write proof; commit the rebuilt folder, then run `{recovery}` with your saved pre-merge envelope"))
         .into()
 }
 
 /// A folder this host has no head for holds nothing, or exactly the planning
 /// this export writes. Anything else is another host's planning, which only
 /// an import or an explicit rebuild may replace.
-fn require_unoccupied(data: &DataWorktree, tree: &TaskTree, memories: bool) -> Result<()> {
+fn require_unoccupied(
+    data: &DataWorktree,
+    profile: &ExportProfile,
+    tree: &TaskTree,
+    memories: bool,
+) -> Result<()> {
     let folder = data.checkout.join(".engram");
     let tasks = folder.join("tasks");
     let occupied = folder.join("project.json").try_exists()?
@@ -2126,11 +2222,11 @@ fn require_unoccupied(data: &DataWorktree, tree: &TaskTree, memories: bool) -> R
     if same {
         return Ok(());
     }
-    let recovery = task_sync::data_worktree::saved_basis_import_command(memories);
-    let memory_flag = if memories { " --include-memories" } else { "" };
+    let recovery = saved_basis_import_command_for(memories, data);
+    let export_flags = export_profile_flags(profile, memories, Some(data));
     Err(TaskSyncRefusal::DestinationOccupied
         .invalid(format!(
-            "the data folder already holds shared planning this host has not imported: import it first (`{recovery}`, or `--empty-basis` for an empty store), or replace it with `engram task-sync export DIRECTORY --rebuild{memory_flag}`"
+            "the data folder already holds shared planning this host has not imported: import it first (`{recovery}`, or `--empty-basis` for an empty store), or replace it with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
         ))
         .into())
 }
@@ -2145,13 +2241,14 @@ fn dirty_pending_confirmation_refusal(first_dirty: &str) -> anyhow::Error {
 
 fn export_base(
     head: &FolderHead,
+    profile: &ExportProfile,
     data: &DataWorktree,
     dirty: &BTreeSet<String>,
     pending: Option<&FolderWrite>,
-    memory_files: &Files,
-    include_memories: bool,
+    memory_files: Option<&Files>,
     recovering: bool,
 ) -> Result<Option<FolderSource>> {
+    let include_memories = memory_files.is_some();
     let moved = || {
         if recovering {
             return changed_folder(
@@ -2167,10 +2264,13 @@ fn export_base(
                 FolderDisk::Unbound => None,
             },
         };
-        export_basis_mismatch(data, expected, include_memories)
+        export_basis_mismatch(data, profile, expected, include_memories, pending.is_some())
     };
     if head.rebuild_needs_complete_import() {
-        return Err(unbound_rebuild_basis_required(include_memories));
+        return Err(unbound_rebuild_basis_required(
+            include_memories,
+            custom_branch_name(data),
+        ));
     }
     let folder = data.checkout.join(".engram");
     if let Some(write) = pending {
@@ -2186,8 +2286,7 @@ fn export_base(
             let written = bytes.as_deref().map(|bytes| fingerprint(bytes.as_bytes()));
             let current = fingerprint_path(&folder, relative)?;
             if current != written {
-                let recovery =
-                    task_sync::data_worktree::saved_basis_import_command(include_memories);
+                let recovery = saved_basis_import_command_for(include_memories, data);
                 return Err(changed_folder(&format!(
                     "the folder no longer holds the last export's files: restore them, or preserve the current folder and run `{recovery}`"
                 )));
@@ -2210,8 +2309,9 @@ fn export_base(
     match &head.disk {
         FolderDisk::Committed { commit } if data.head_commit() == Some(commit.as_str()) => {
             if let Some(first_dirty) = dirty.iter().find(|path| {
-                path.strip_prefix(".engram/")
-                    .is_none_or(|relative| !recovering || !memory_files.contains_key(relative))
+                path.strip_prefix(".engram/").is_none_or(|relative| {
+                    !recovering || !memory_files.is_some_and(|files| files.contains_key(relative))
+                })
             }) {
                 if recovering {
                     return Err(rebuild_combined_export());
@@ -2242,14 +2342,10 @@ fn export_base(
         }
         FolderDisk::Unbound if recovering => Err(rebuild_combined_export()),
         FolderDisk::Unbound => {
-            let recovery = task_sync::data_worktree::saved_basis_import_command(include_memories);
-            let memory_flag = if include_memories {
-                " --include-memories"
-            } else {
-                ""
-            };
+            let recovery = saved_basis_import_command_for(include_memories, data);
+            let export_flags = export_profile_flags(profile, include_memories, Some(data));
             Err(changed_folder(&format!(
-                "the last import or export has no committed comparison basis: commit the shared folder and run `{recovery}` with your saved envelope, or run `engram task-sync export DIRECTORY --rebuild{memory_flag}`"
+                "the last import or export has no committed comparison basis: commit the shared folder and run `{recovery}` with your saved envelope, or run `engram task-sync export DIRECTORY --rebuild{export_flags}`"
             )))
         }
         _ => Err(moved()),
@@ -2258,19 +2354,18 @@ fn export_base(
 
 fn export_basis_mismatch(
     data: &DataWorktree,
+    profile: &ExportProfile,
     expected: Option<&str>,
     include_memories: bool,
+    has_pending: bool,
 ) -> anyhow::Error {
     let observed = data.head_commit();
-    let memory_flag = if include_memories {
-        " --include-memories"
-    } else {
-        ""
-    };
-    let rebuild = format!("`engram task-sync export --rebuild{memory_flag}`");
+    let import_opts = import_flags(include_memories, data);
+    let export_opts = export_profile_flags(profile, include_memories, Some(data));
+    let rebuild = format!("`engram task-sync export DIRECTORY --rebuild{export_opts}`");
     if observed == expected {
         return changed_folder(&format!(
-            "the data folder differs from the last export at HEAD {}; run `engram task-sync import{memory_flag}` first, or {rebuild} to replace the shared folder",
+            "the data folder differs from the last export at HEAD {}; run `engram task-sync import DIRECTORY{import_opts}` first, or {rebuild} to replace the shared folder",
             observed.unwrap_or("(unborn)"),
         ));
     }
@@ -2281,7 +2376,10 @@ fn export_basis_mismatch(
     );
     if let (Some(expected), Some(observed)) = (expected, observed) {
         // Recommend ordinary import only when Git proves that it can start
-        // from the recorded commit. This query runs only on refusal.
+        // from the recorded commit and no unconfirmed export journal is
+        // pending. When an unconfirmed export journal exists, ordinary import
+        // refuses because current HEAD cannot confirm that exact export, so
+        // guide the caller to saved-basis import instead.
         if task_sync::ledger::oid(expected).is_ok()
             && task_sync::git::query(
                 &data.checkout,
@@ -2292,8 +2390,14 @@ fn export_basis_mismatch(
             )
             .is_ok()
         {
+            if has_pending {
+                let saved_basis = saved_basis_import_command_for(include_memories, data);
+                return changed_folder(&format!(
+                    "{reason}; run `{saved_basis}` with your saved envelope first, or {rebuild} to replace the shared folder"
+                ));
+            }
             return changed_folder(&format!(
-                "{reason}; run `engram task-sync import{memory_flag}` first, or {rebuild} to replace the shared folder"
+                "{reason}; run `engram task-sync import DIRECTORY{import_opts}` first, or {rebuild} to replace the shared folder"
             ));
         }
         return changed_folder(&format!(
@@ -2645,6 +2749,7 @@ impl LocalWorkService {
         profile: &ExportProfile,
         data: &DataWorktree,
         files: &Files,
+        include_memories: bool,
         now: DateTime<Utc>,
     ) -> Result<()> {
         let folder = data.checkout.join(".engram");
@@ -2688,9 +2793,12 @@ impl LocalWorkService {
         self.read_store_at(now)?
             .check_task_sync_folder_beside_held(&self.project_id, profile, &held_documents, &written)
             .map_err(|error| {
-                let generic = "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export --rebuild`";
+                let export_flags = export_profile_flags(profile, include_memories, Some(data));
+                let generic = format!(
+                    "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
+                );
                 let remedy = if naming_removed.is_empty() {
-                    generic.to_owned()
+                    generic
                 } else {
                     format!(
                         "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",
@@ -2849,7 +2957,7 @@ impl LocalWorkService {
             .task_sync_folder_head(&lookup, now)?
             .context("import the committed data folder to enroll this host before syncing")?;
         if previous_head.rebuild_needs_complete_import() {
-            return Err(unbound_rebuild_basis_required(include_memories));
+            return Err(unbound_rebuild_basis_required(include_memories, None));
         }
         let source = previous_head.import_basis().filter(|b| b.commit == tip).ok_or_else(|| {
             changed_folder(
@@ -2875,6 +2983,7 @@ impl LocalWorkService {
                     false,
                     &committed_memories,
                     &resolutions,
+                    None,
                     None,
                 )?;
             withhold_targets_held_out_in_commit(
@@ -2903,6 +3012,7 @@ impl LocalWorkService {
                     &self.project_id,
                     profile,
                     false,
+                    None,
                     None,
                 )?;
             (plan, None, BTreeMap::new(), Vec::new())
@@ -2956,7 +3066,15 @@ impl LocalWorkService {
         }
 
         if !files.is_empty() && !previous_head.pending.is_empty() {
-            self.validate_beside_held_in_commit(&previous_head, profile, repo, tip, &files, now)?;
+            self.validate_beside_held_in_commit(
+                &previous_head,
+                profile,
+                repo,
+                tip,
+                &files,
+                memory_bytes.is_some(),
+                now,
+            )?;
         }
 
         let route_unchanged = files.is_empty();
@@ -3164,6 +3282,10 @@ impl LocalWorkService {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "validates incremental commit-target export files beside held tasks at a specific tip"
+    )]
     fn validate_beside_held_in_commit(
         &self,
         head: &FolderHead,
@@ -3171,6 +3293,7 @@ impl LocalWorkService {
         repo: &Path,
         tip: &str,
         files: &Files,
+        include_memories: bool,
         now: DateTime<Utc>,
     ) -> Result<()> {
         let held_ids = head.pending.keys().copied().collect::<Vec<_>>();
@@ -3208,9 +3331,12 @@ impl LocalWorkService {
         self.read_store_at(now)?
             .check_task_sync_folder_beside_held(&self.project_id, profile, &held_documents, &written)
             .map_err(|error| {
-                let generic = "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export --rebuild`";
+                let export_flags = export_profile_flags(profile, include_memories, None);
+                let generic = format!(
+                    "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
+                );
                 let remedy = if naming_removed.is_empty() {
-                    generic.to_owned()
+                    generic
                 } else {
                     format!(
                         "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",

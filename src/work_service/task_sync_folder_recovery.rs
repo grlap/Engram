@@ -4069,9 +4069,9 @@ fn export_names_the_basis_and_remedy_when_data_head_is_rewound() {
     );
     let message = error.to_string();
     assert!(message.contains(&format!("restore the data branch to {expected_commit}")));
-    assert!(message.contains("`engram task-sync export --rebuild`"));
+    assert!(message.contains("`engram task-sync export DIRECTORY --rebuild`"));
     assert!(!message.contains("ahead"));
-    assert!(!message.contains("`engram task-sync import`"));
+    assert!(!message.contains("`engram task-sync import DIRECTORY`"));
     assert_eq!(
         service.task_sync_folder_head(&profile(), now()).unwrap(),
         basis
@@ -4113,7 +4113,7 @@ fn first_store_rebuild_of_an_existing_commit_requires_its_saved_basis() {
         assert_refused(
             &refused,
             CommitContextRequired,
-            "export` to finish the interrupted write",
+            "export DIRECTORY` to finish the interrupted write",
         );
         assert_eq!(unfinished.retained_bytes(&data).unwrap(), unfinished_bytes);
         assert_eq!(

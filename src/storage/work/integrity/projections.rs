@@ -375,17 +375,11 @@ pub(in crate::storage::work) fn verify_canonical_work_rows(
         for row in rows {
             let (stored_hash, projection, object_kind, canonical) = row?;
             *checked += 1;
-            let valid = match (
-                ObjectId::from_stored(stored_hash.clone()),
-                canonical.as_ref(),
-            ) {
-                (Some(hash), Some(bytes)) => {
-                    CanonicalObject::stored(&hash, bytes.clone()).is_ok()
-                        && object_kind.as_deref() == Some(kind)
-                        && equivalent(&projection, bytes)
-                }
-                _ => false,
-            };
+            let valid = ObjectId::from_stored(stored_hash.clone()).is_some()
+                && object_kind.as_deref() == Some(kind)
+                && canonical
+                    .as_deref()
+                    .is_some_and(|bytes| equivalent(&projection, bytes));
             if !valid {
                 // A canonical side that does not survive its own type is named
                 // apart; a projection that fails its own guard or differs

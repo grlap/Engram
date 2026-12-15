@@ -1461,3 +1461,138 @@ fn a_missing_or_mistyped_canonical_seal_is_not_reported_as_representation_loss()
     }
     assert!(store.verify_all().expect("restored").is_healthy());
 }
+
+#[test]
+fn verify_canonical_work_rows_parses_each_valid_seal_and_offer_input_once() {
+    let store = all_projection_families();
+    let seal_count = usize::try_from(
+        store
+            .connection
+            .query_row("SELECT COUNT(*) FROM work_completion_seals", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("seal count"),
+    )
+    .expect("non-negative seal count");
+    let offer_count = usize::try_from(
+        store
+            .connection
+            .query_row("SELECT COUNT(*) FROM work_handoff_offers", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("offer count"),
+    )
+    .expect("non-negative offer count");
+    assert!(seal_count >= 1 && offer_count >= 1);
+
+    let mut checked = 0;
+    let mut invalid = Vec::new();
+    crate::canonical::reset_canonical_parse_count();
+    crate::storage::work::integrity::verify_canonical_work_rows(
+        &store.connection,
+        &mut checked,
+        &mut invalid,
+    )
+    .expect("verify canonical work rows");
+    assert_eq!(checked, seal_count + offer_count);
+    assert!(invalid.is_empty(), "{invalid:?}");
+    assert_eq!(
+        crate::canonical::canonical_parse_count(),
+        checked * 2,
+        "each valid CompletionSeal and WorkHandoffOffer comparison must parse projection once and canonical once"
+    );
+
+    // Duplicate object keys on either canonical or projection bytes still fail.
+    let (seal_id, seal_bytes): (String, Vec<u8>) = store
+        .connection
+        .query_row(
+            "SELECT seal_id, seal_json FROM work_completion_seals LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("seal row");
+    let (offer_id, offer_bytes): (String, Vec<u8>) = store
+        .connection
+        .query_row(
+            "SELECT offer_object_id, offer_json FROM work_handoff_offers LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("offer row");
+    let with_duplicate_known_key = |bytes: &[u8], field: &str| -> Vec<u8> {
+        let text = std::str::from_utf8(bytes).expect("utf-8 json");
+        let needle = format!("\"{field}\":");
+        let start = text.find(&needle).expect("field present");
+        let value_start = start + needle.len();
+        let value_end = text[value_start..]
+            .find([',', '}'])
+            .map(|offset| value_start + offset)
+            .expect("field terminator");
+        let pair = &text[start..value_end];
+        let mut mutated = text.to_owned();
+        mutated.insert_str(value_end, &format!(",{pair}"));
+        mutated.into_bytes()
+    };
+    for (kind, id, table, column, key_col, mutated) in [
+        (
+            "completion_seal",
+            seal_id.as_str(),
+            "objects",
+            "canonical_json",
+            "object_id",
+            with_duplicate_known_key(&seal_bytes, "work_id"),
+        ),
+        (
+            "completion_seal",
+            seal_id.as_str(),
+            "work_completion_seals",
+            "seal_json",
+            "seal_id",
+            with_duplicate_known_key(&seal_bytes, "work_id"),
+        ),
+        (
+            "work_handoff_offer",
+            offer_id.as_str(),
+            "objects",
+            "canonical_json",
+            "object_id",
+            with_duplicate_known_key(&offer_bytes, "work_id"),
+        ),
+        (
+            "work_handoff_offer",
+            offer_id.as_str(),
+            "work_handoff_offers",
+            "offer_json",
+            "offer_object_id",
+            with_duplicate_known_key(&offer_bytes, "work_id"),
+        ),
+    ] {
+        store
+            .connection
+            .execute_batch("SAVEPOINT dup")
+            .expect("savepoint");
+        store
+            .connection
+            .execute(
+                &format!("UPDATE {table} SET {column} = ?1 WHERE {key_col} = ?2"),
+                params![mutated, id],
+            )
+            .expect("inject duplicate key");
+        let mut dup_checked = 0;
+        let mut dup_invalid = Vec::new();
+        crate::storage::work::integrity::verify_canonical_work_rows(
+            &store.connection,
+            &mut dup_checked,
+            &mut dup_invalid,
+        )
+        .expect("verify duplicate key");
+        assert!(
+            dup_invalid.contains(&format!("{kind}:{id}")),
+            "{table}.{column}: {dup_invalid:?}"
+        );
+        store
+            .connection
+            .execute_batch("ROLLBACK TO dup; RELEASE dup")
+            .expect("restore");
+    }
+}

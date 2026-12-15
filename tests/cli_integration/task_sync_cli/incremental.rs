@@ -1044,8 +1044,8 @@ fn task_sync_cli_ordinary_exchange_retries_held_tasks_keeps_local_edits_and_refu
     assert_eq!(code, "task_sync_incremental_basis_unavailable");
     assert!(
         message.contains("does not match the admitted export basis")
-            && message.contains("run `engram task-sync import` first")
-            && message.contains("`engram task-sync export --rebuild`"),
+            && message.contains("run `engram task-sync import DIRECTORY` first")
+            && message.contains("`engram task-sync export DIRECTORY --rebuild`"),
         "{message}"
     );
     assert_eq!(a.receipt("import", &[])["route"], "incremental");

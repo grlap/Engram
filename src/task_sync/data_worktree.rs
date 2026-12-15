@@ -7,6 +7,91 @@ use std::time::{Duration, Instant};
 
 use super::{git, setup::PrivateDirectory};
 
+fn is_shell_safe_cli_token(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.starts_with('@')
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
+        })
+}
+
+pub(crate) fn format_cli_arg_or_placeholder<'a>(value: &'a str, placeholder: &'a str) -> &'a str {
+    if is_shell_safe_cli_token(value) {
+        value
+    } else {
+        placeholder
+    }
+}
+
+pub(crate) fn custom_branch_name(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix("refs/heads/")
+        .filter(|branch| *branch != "engram-data")
+}
+
+pub(crate) fn custom_branch_flag(branch: Option<&str>) -> String {
+    match branch.filter(|branch| *branch != "engram-data") {
+        Some(branch) => format!(
+            " --branch {}",
+            format_cli_arg_or_placeholder(branch, "BRANCH")
+        ),
+        None => String::new(),
+    }
+}
+
+/// Format CLI option suffixes for `engram task-sync export` remedies.
+///
+/// Guarantees `--include-notes` is always paired with `--origin-machine`
+/// (falling back to `ALIAS` when this host's alias is unavailable) and replaces
+/// shell-sensitive branch or alias values with safe placeholders (`BRANCH` /
+/// `ALIAS`) so copied commands never expand in PowerShell or POSIX shells.
+#[must_use]
+pub fn export_command_flags(
+    include_memories: bool,
+    include_notes: bool,
+    origin_machine: Option<&str>,
+    branch: Option<&str>,
+) -> String {
+    let mut flags = String::new();
+    if include_memories {
+        flags.push_str(" --include-memories");
+    }
+    if include_notes {
+        flags.push_str(" --include-notes");
+    }
+    let origin = match origin_machine {
+        Some(alias) => Some(format_cli_arg_or_placeholder(alias, "ALIAS")),
+        None if include_notes => Some("ALIAS"),
+        None => None,
+    };
+    if let Some(alias) = origin {
+        flags.push_str(" --origin-machine ");
+        flags.push_str(alias);
+    }
+    flags.push_str(&custom_branch_flag(branch));
+    flags
+}
+
+pub(crate) fn import_command_flags(include_memories: bool, branch: Option<&str>) -> String {
+    let mut flags = String::new();
+    if include_memories {
+        flags.push_str(" --include-memories");
+    }
+    flags.push_str(&custom_branch_flag(branch));
+    flags
+}
+
+pub(crate) fn saved_basis_import_command_for(
+    include_memories: bool,
+    branch: Option<&str>,
+) -> String {
+    format!(
+        "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json{}",
+        import_command_flags(include_memories, branch)
+    )
+}
+
 pub(crate) fn saved_basis_import_command(include_memories: bool) -> &'static str {
     if include_memories {
         "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories"
@@ -4336,5 +4421,50 @@ pub(super) mod status_probe {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod remedy_flag_tests {
+    use super::*;
+
+    #[test]
+    fn export_and_import_command_flags_require_origin_for_notes_and_guard_shell_tokens() {
+        assert_eq!(
+            export_command_flags(false, false, None, Some("engram-data")),
+            ""
+        );
+        assert_eq!(
+            export_command_flags(true, true, None, Some("team-data")),
+            " --include-memories --include-notes --origin-machine ALIAS --branch team-data"
+        );
+        assert_eq!(
+            export_command_flags(true, true, Some("host-a"), Some("team-data")),
+            " --include-memories --include-notes --origin-machine host-a --branch team-data"
+        );
+        assert_eq!(
+            export_command_flags(true, true, Some("host$a"), Some("team$data")),
+            " --include-memories --include-notes --origin-machine ALIAS --branch BRANCH"
+        );
+        assert_eq!(
+            export_command_flags(false, false, Some("-bad"), Some("a'b")),
+            " --origin-machine ALIAS --branch BRANCH"
+        );
+        assert_eq!(
+            export_command_flags(true, false, Some("@splat"), Some("@engramReviewBranch")),
+            " --include-memories --origin-machine ALIAS --branch BRANCH"
+        );
+        assert_eq!(
+            saved_basis_import_command_for(true, Some("@engramReviewBranch")),
+            "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch BRANCH"
+        );
+        assert_eq!(
+            saved_basis_import_command_for(true, Some("team$data")),
+            "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch BRANCH"
+        );
+        assert_eq!(
+            saved_basis_import_command_for(true, Some("team-data")),
+            "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch team-data"
+        );
     }
 }

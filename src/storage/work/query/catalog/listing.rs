@@ -60,9 +60,12 @@ impl SqliteStore {
 
     /// Count, prefix boundary, page, holders and continuation basis share one
     /// snapshot. Ambient catalogs never enter this counted reader. The
-    /// classified catalog query runs twice: once for the ordered membership
-    /// pass, which yields the fingerprint, the total, the preceding count and
-    /// the anchor together, and once for the page.
+    /// classified catalog query normally runs twice — once for the ordered
+    /// membership pass (fingerprint, total, preceding count, and anchor) and
+    /// once for the page — or up to three times when a shared-store labelled
+    /// work-id page's bounded label window is inconclusive and falls back to
+    /// the project-scoped page query (or once when an empty label window
+    /// decides an empty page without running a page query).
     ///
     /// An `ls` continuation carries a membership fingerprint and is checked
     /// against the listing's complete selected sequence recomputed now: it is
@@ -168,7 +171,7 @@ fn catalog_membership(
     query: &WorkCatalogQuery,
     note_matches: Option<&str>,
 ) -> Result<Membership, StoreError> {
-    let (sql, parameters) = work_catalog_sql(project, now, query, false, note_matches)?;
+    let (sql, parameters) = work_catalog_sql(connection, project, now, query, false, note_matches)?;
     let ready = ready_listing_order(query);
     let order = if ready {
         "priority, work_id"

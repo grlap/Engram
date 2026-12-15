@@ -74,6 +74,9 @@ pub struct FolderImportReceipt {
     /// Whether any selected memory key was not applied.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub memory_partial: bool,
+    /// This host's active export profile for held-edit rebuild guidance.
+    #[serde(skip)]
+    pub rebuild_profile: Option<ExportProfile>,
 }
 
 /// The memory component an import includes: its selected histories, read
@@ -198,7 +201,10 @@ impl LocalWorkService {
                 .invalid("the committed folder belongs to another project")
                 .into());
         }
-        let recovery = saved_basis_import_command(envelope.memory_capable);
+        let recovery = crate::task_sync::data_worktree::saved_basis_import_command_for(
+            envelope.memory_capable,
+            crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+        );
         let unavailable = || {
             TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
                 "selected task import needs this host's confirmed folder basis with the same notes profile; enroll or reconcile the folder first with `{recovery}`"
@@ -229,7 +235,7 @@ impl LocalWorkService {
             &source.commit,
             commit,
             tasks,
-            recovery,
+            &recovery,
             GIT_DEADLINE,
         )?;
         let mut actor = self.actor(
@@ -256,6 +262,7 @@ impl LocalWorkService {
             result,
             memories: Vec::new(),
             memory_partial: false,
+            rebuild_profile: Some(head.profile),
         })
     }
 
@@ -651,7 +658,7 @@ impl LocalWorkService {
                 .into());
         }
         if head.rebuild_needs_complete_import() {
-            return Err(unbound_rebuild_basis_required(include_memories));
+            return Err(unbound_rebuild_basis_required(include_memories, None));
         }
         let recovery = saved_basis_import_command(include_memories);
         let source = if matches!(head.disk, FolderDisk::Written { .. }) && !head.rewritten {
@@ -748,6 +755,7 @@ impl LocalWorkService {
                     },
                     memories: Vec::new(),
                     memory_partial: false,
+                    rebuild_profile: Some(head.profile),
                 },
                 memory_bytes,
             ));
@@ -878,6 +886,7 @@ impl LocalWorkService {
                 confirmation,
                 basis,
                 include_memories,
+                None,
                 &BTreeMap::new(),
                 comparisons,
                 &writes.uncertain_notes,
@@ -909,6 +918,7 @@ impl LocalWorkService {
                 result: outcome.result,
                 memories: outcome.memories,
                 memory_partial: outcome.memory_partial,
+                rebuild_profile: Some(outcome.head.profile),
             },
             memory_bytes,
         ))
@@ -963,6 +973,7 @@ impl LocalWorkService {
 
     #[allow(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "shared folder import entry point for both supplied and streaming memory selections"
     )]
     fn import_folder(
@@ -998,7 +1009,10 @@ impl LocalWorkService {
         } else {
             crate::task_sync::memories::directory::require_no_pending_publication(data)?;
         }
-        let recovery_command = saved_basis_import_command(memories.is_some());
+        let recovery_command = crate::task_sync::data_worktree::saved_basis_import_command_for(
+            memories.is_some(),
+            crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+        );
         directory::require_no_capability_staging(data)?;
         let envelope = data.checkout.join(".engram").join("project.json");
         let incoming_basis = directory::read_folder_basis(&envelope)
@@ -1053,7 +1067,10 @@ impl LocalWorkService {
                 .as_ref()
                 .is_some_and(|(_, head)| head.rebuild_needs_complete_import())
         {
-            return Err(unbound_rebuild_basis_required(memories.is_some()));
+            return Err(unbound_rebuild_basis_required(
+                memories.is_some(),
+                crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+            ));
         }
         let basis = match (rebuild, basis, recorded.as_ref()) {
             (false, None, Some((id, head))) => {
@@ -1097,7 +1114,7 @@ impl LocalWorkService {
                         .into());
                 }
                 self.read_store_at(now)?
-                    .require_task_sync_folder_bootstrap(&self.project_id, recovery_command)?;
+                    .require_task_sync_folder_bootstrap(&self.project_id, &recovery_command)?;
                 &DestinationBasis::Empty
             }
             (true, Some(basis @ DestinationBasis::Recorded(_)), _) => {
@@ -1271,11 +1288,21 @@ impl LocalWorkService {
         let needs_imported_head = recovery.committed_basis.is_some() || confirmation.is_some();
         if !needs_imported_head
             || head
-                .and_then(|head| head.import_basis())
+                .as_ref()
+                .and_then(FolderHead::import_basis)
                 .is_some_and(|basis| committed.as_deref() == Some(basis.commit.as_str()))
         {
             recovery.finish(data)?;
         }
+        let rebuild_profile = head.map_or_else(
+            || ExportProfile {
+                include_notes: folder_profile.include_notes,
+                origin_machine: recorded
+                    .as_ref()
+                    .and_then(|(_, previous)| previous.profile.origin_machine.clone()),
+            },
+            |head| head.profile,
+        );
         Ok(FolderImportReceipt {
             route: match (rebuild, committed.is_some()) {
                 (true, _) => "rebuild",
@@ -1285,6 +1312,7 @@ impl LocalWorkService {
             result: outcome.tasks,
             memories: outcome.memories,
             memory_partial: outcome.memory_partial,
+            rebuild_profile: Some(rebuild_profile),
         })
     }
 
@@ -1311,7 +1339,10 @@ impl LocalWorkService {
             return Err(ignored_memory_import());
         }
         let include_memories = memory.is_some();
-        let recovery = saved_basis_import_command(include_memories);
+        let recovery = crate::task_sync::data_worktree::saved_basis_import_command_for(
+            include_memories,
+            crate::task_sync::data_worktree::custom_branch_name(&data.reference),
+        );
         let incoming = incoming.ok_or_else(|| {
             TaskSyncRefusal::CommitContextRequired.invalid(format!(
                 "commit the merged folder in the data worktree before importing. An ordinary import requires the selected files to be committed. To import the complete folder, run `{recovery}` with your saved envelope",
@@ -1395,6 +1426,7 @@ impl LocalWorkService {
                 },
                 memories: Vec::new(),
                 memory_partial: false,
+                rebuild_profile: Some(head.profile.clone()),
             });
         }
         let selection = selection.context("incremental import selection is missing")?;
@@ -1501,6 +1533,7 @@ impl LocalWorkService {
                 confirmation,
                 basis,
                 include_memories,
+                crate::task_sync::data_worktree::custom_branch_name(&data.reference),
                 &resolutions,
                 comparisons,
                 &writes.uncertain_notes,
@@ -1518,6 +1551,7 @@ impl LocalWorkService {
             result: outcome.result,
             memories: outcome.memories,
             memory_partial: outcome.memory_partial,
+            rebuild_profile: Some(outcome.head.profile),
         })
     }
 

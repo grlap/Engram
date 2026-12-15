@@ -996,7 +996,11 @@ fn run_folder_exchange(
             mark_untagged_seeds,
             json,
         } => {
-            let outcome = (|| -> Result<(TaskSyncImportResult, bool)> {
+            let outcome = (|| -> Result<(
+                TaskSyncImportResult,
+                bool,
+                Option<engram::task_sync::progress::ExportProfile>,
+            )> {
                 service.require_task_sync_enabled()?;
                 if !tasks.is_empty() {
                     let data =
@@ -1015,7 +1019,7 @@ fn run_folder_exchange(
                     )?;
                     attribution.print_notices();
                     println!("{}", serde_json::to_string_pretty(&receipt)?);
-                    return Ok((receipt.result, false));
+                    return Ok((receipt.result, false, receipt.rebuild_profile));
                 }
                 let selection =
                     CommandRead::observe_project(project_file, selected_project, &branch)?;
@@ -1081,11 +1085,17 @@ fn run_folder_exchange(
                 } else {
                     println!("{}", serde_json::to_string_pretty(&receipt)?);
                 }
-                Ok((receipt.result, receipt.memory_partial))
+                Ok((receipt.result, receipt.memory_partial, receipt.rebuild_profile))
             })();
             match outcome {
-                Ok((result, memory_partial)) => {
-                    let task_exit = import_exit_code(&result, &path);
+                Ok((result, memory_partial, rebuild_profile)) => {
+                    let task_exit = import_exit_code(
+                        &result,
+                        &path,
+                        include_memories,
+                        rebuild_profile.as_ref(),
+                        &branch,
+                    );
                     Ok(if memory_partial {
                         ExitCode::from(PARTIAL_IMPORT_EXIT)
                     } else {
@@ -1129,7 +1139,13 @@ fn destination_basis(
     })
 }
 
-fn import_exit_code(result: &TaskSyncImportResult, folder: &Path) -> ExitCode {
+fn import_exit_code(
+    result: &TaskSyncImportResult,
+    folder: &Path,
+    include_memories: bool,
+    rebuild_profile: Option<&engram::task_sync::progress::ExportProfile>,
+    branch: &str,
+) -> ExitCode {
     let mut partial = false;
     for task in &result.tasks {
         let status = match task.status {
@@ -1151,8 +1167,14 @@ fn import_exit_code(result: &TaskSyncImportResult, folder: &Path) -> ExitCode {
         );
     }
     if partial {
+        let rebuild_flags = engram::task_sync::data_worktree::export_command_flags(
+            include_memories,
+            rebuild_profile.is_some_and(|profile| profile.include_notes),
+            rebuild_profile.and_then(|profile| profile.origin_machine.as_deref()),
+            Some(branch),
+        );
         eprintln!(
-            "Partial task import: each held task keeps the incoming bytes in the folder, and an export leaves them in place. Resolve why it was held here, for example by releasing the claim, then import again: every import reads the held tasks again at the commit it imports. A task held as local_planning_changed was also changed here: apply its held edits to this host's planning first, because `engram task-sync export --rebuild` writes this host's version over the held one and lists it as superseded. Applied changes remain applied; --dry-run writes nothing."
+            "Partial task import: each held task keeps the incoming bytes in the folder, and an export leaves them in place. Resolve why it was held here, for example by releasing the claim, then import again: every import reads the held tasks again at the commit it imports. A task held as local_planning_changed was also changed here: apply its held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and lists it as superseded. Applied changes remain applied; --dry-run writes nothing."
         );
         ExitCode::from(PARTIAL_IMPORT_EXIT)
     } else {

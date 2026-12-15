@@ -54,7 +54,7 @@ fn task_sync_export_requires_the_fixed_data_folder_even_when_other_parent_exists
     );
     assert_eq!(
         blocked["error"]["details"]["reason"],
-        "commit the exported folder, then run `engram task-sync export` again, or rerun with `--rebuild` to replace the uncommitted export"
+        "commit the exported folder, then run `engram task-sync export DIRECTORY` again, or rerun with `--rebuild` to replace the uncommitted export"
     );
     let data = fixture.root.join(".engram-data");
     data_worktree::git(

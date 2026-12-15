@@ -353,9 +353,8 @@ fn canonical_without_its_representation<T: DeserializeOwned + Serialize>(
 }
 
 fn decode_projection_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<T> {
-    // Decode the original bytes first: Value would collapse duplicate known
-    // members before serde could reject them, including nested/enum fields.
-    let decoded = serde_json::from_slice::<T>(bytes).ok()?;
-    let stored = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    preserves_projection_representation(&stored, &decoded).then_some(decoded)
+    // Parse once into a duplicate-key-rejecting Value, then decode T and check
+    // representation preservation without reparsing the stored bytes.
+    let stored = CanonicalObject::decode_unique_value(bytes).ok()?;
+    decode_preserved_projection(&stored)
 }

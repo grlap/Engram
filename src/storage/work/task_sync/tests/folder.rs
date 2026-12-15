@@ -1340,6 +1340,7 @@ fn verified_folder_delta_refuses_mismatched_prior_git_leaf_without_writing() {
             None,
             FolderDeltaBasis::Verified(&prior_members),
             false,
+            None,
             &empty_resolutions,
             None,
             &empty_notes,
