@@ -153,8 +153,9 @@ Full mode preserves these gates in order:
 cargo fmt --check
 cargo check --all-targets --all-features
 cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn
-scripts/test-rust.sh
-node --test scripts/test-launcher.test.mjs
+scripts/test-rust.sh --phase ordinary
+scripts/test-rust.sh --phase scale
+node --test scripts/test-launcher-tests/launcher-registration.test.mjs scripts/test-launcher-tests/launcher-execution.test.mjs scripts/test-launcher-tests/launcher-completion.test.mjs scripts/test-launcher-tests/launcher-recovery.test.mjs scripts/test-launcher-tests/launcher-stop-commit.test.mjs scripts/eo-cutover-values.test.mjs scripts/eo-cutover.test.mjs scripts/source-input.test.mjs
 node --test scripts/mcp-dogfood.test.mjs
 node --test scripts/control-dogfood.test.mjs
 node --test scripts/parity.test.mjs
