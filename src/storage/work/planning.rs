@@ -40,7 +40,9 @@ use crate::{
 mod tests;
 
 mod authority;
-pub(super) use authority::claim_transfer_refusal_on;
+#[cfg(test)]
+pub(super) use authority::CLAIM_TRANSFER_REFUSAL_SQL;
+pub(super) use authority::{claim_transfer_refusal_on, sealed_claim_transfer_refusal_on};
 mod contributors;
 mod normalization;
 mod persistence;

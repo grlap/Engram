@@ -1523,11 +1523,7 @@ pub(super) fn show_lines(
         ));
         for entry in &view.restored_history.items {
             let actor = actor_label(
-                &identity.author(
-                    &entry.actor.actor_id,
-                    &entry.actor.actor_kind,
-                    entry.actor.session_id.as_ref(),
-                ),
+                &identity.actor_context(&entry.actor),
                 entry.actor.attribution_context(),
             );
             lines.push(format!(
@@ -1610,11 +1606,7 @@ pub(super) fn show_receipt_value(
                 kind: entry.kind.clone(),
                 summary: entry.summary.clone(),
                 by: Some(actor_label(
-                    &identity.author(
-                        &entry.actor.actor_id,
-                        &entry.actor.actor_kind,
-                        entry.actor.session_id.as_ref(),
-                    ),
+                    &identity.actor_context(&entry.actor),
                     entry.actor.attribution_context(),
                 )),
                 created_at: entry.created_at,

@@ -24,6 +24,7 @@ fn recovery_selects_structured_subjects_preserves_order_and_counts_overflow() {
         attribution: "peer noted".into(),
         note: None,
         source_detail: None,
+        max_line_bytes: None,
     }];
     for (index, kind) in [
         "noted",
@@ -44,6 +45,7 @@ fn recovery_selects_structured_subjects_preserves_order_and_counts_overflow() {
                 attribution: format!("peer {kind}"),
                 note: (index == 0).then(|| (reference.clone(), capture.clone())),
                 source_detail: None,
+                max_line_bytes: None,
             });
     }
     crate::verbs::next_recovery::prepare(&mut compact);
@@ -288,6 +290,7 @@ fn peek_disclosures_survive_even_an_impossible_budget() {
             attribution: "peer noted".into(),
             note: None,
             source_detail: None,
+            max_line_bytes: None,
         });
     let fitted = fit_compact_next_to(compact, 1).unwrap();
     let value = compact_next_value(&fitted);
@@ -496,6 +499,7 @@ fn pilot_context_references_follow_retained_rows_and_distinct_change_notes() {
                 attribution: format!("{reference} noted"),
                 note: Some((reference.clone(), delivered.clone())),
                 source_detail: None,
+                max_line_bytes: None,
             });
     }
     let changed = compact_next_value(&compact);

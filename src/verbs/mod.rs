@@ -81,6 +81,9 @@ const DEFAULT_LIMIT: u32 = 20;
 /// Maximum ready candidates in compact orientation; use `ls --ready` for more.
 pub const MAX_NEXT_READY_CANDIDATES: u32 = 5;
 const MAX_TEXT_LINE_BYTES: usize = 96;
+/// Claim-transfer history lines carry the operator actor, holder, and reason
+/// together, which exceeds the ordinary 96-byte preview line bound.
+const MAX_CLAIM_TRANSFER_LINE_BYTES: usize = 256;
 const MAX_COMPACT_NEXT_JSON_BYTES: usize = MAX_AGENT_WORK_RESPONSE_BYTES;
 /// The budget a word that fits its receipt and can move focus fits it to,
 /// leaving its focus disclosure room beside it.
@@ -260,6 +263,7 @@ fn collapsed_changes(
                     subject: Some(subject.clone()),
                     attribution: format!("{subject} sealed source diagnostic"),
                     note: None,
+                    max_line_bytes: None,
                 });
             }
         }
@@ -344,6 +348,9 @@ fn collapsed_changes(
                 .clone()
                 .map(|identity| (subject.clone(), identity)),
             source_detail: None,
+            max_line_bytes: change
+                .is_claim_transfer()
+                .then_some(MAX_CLAIM_TRANSFER_LINE_BYTES),
         });
     }
     lines

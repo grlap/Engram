@@ -234,17 +234,18 @@ pub(super) fn source_display_producer(
     object: &serde_json::Value,
 ) -> Option<views::DisplayProducer> {
     let actor = source_actor(kind, object)?;
-    Some(views::DisplayProducer {
-        actor_id: actor.get("actor_id")?.as_str()?.into(),
+    Some(views::DisplayProducer::from_parts(
+        actor.get("actor_id")?.as_str()?.into(),
         // A source without a recorded kind is never labelled as the reader.
-        actor_kind: actor
+        actor
             .get("actor_kind")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .into(),
-        session_id: actor
+        actor
             .get("session_id")
             .and_then(serde_json::Value::as_str)
             .map(|session| SessionId(session.into())),
-    })
+        actor.get("source_tool").and_then(serde_json::Value::as_str),
+    ))
 }

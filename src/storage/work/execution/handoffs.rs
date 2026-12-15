@@ -483,6 +483,19 @@ impl SqliteStore {
             || offer.claim_fence != request.claim_fence
             || offer.from != request.holder
         {
+            if offer.work_id == request.work_id
+                && offer.run_id == request.run_id
+                && offer.from == request.holder
+                && let Some(error) = super::super::planning::claim_transfer_refusal_on(
+                    &transaction,
+                    request.work_id,
+                    request.run_id,
+                    &request.holder,
+                    Some(request.claim_fence),
+                )?
+            {
+                return Err(error);
+            }
             return Err(StoreError::InvalidWork(
                 "handoff offer does not match the live outgoing authority basis".into(),
             ));

@@ -441,6 +441,15 @@ impl LocalWorkService {
             }
             ensure_completion_replay_target(&basis, stored_work.work_id, &raw_key)?;
             if let Some(seal) = pending_completion_seal(&store, stored_basis, stored_work)? {
+                let retained_claim = stored_basis
+                    .claim
+                    .as_ref()
+                    .filter(|claim| claim.holder == self.session_id);
+                if let Some(error) =
+                    store.sealed_claim_transfer_refusal(&seal, &self.session_id, retained_claim)?
+                {
+                    return Err(error);
+                }
                 landing_frozen(&input, &seal)?;
                 if !input.links.is_empty() {
                     // Mirror prepare_completion_evidence: capture keys its
@@ -532,12 +541,17 @@ impl LocalWorkService {
             && let Some(run) = store.latest_work_run(work.work_id)?
             && let Some(seal_id) = run.completion_seal
         {
-            links::frozen(&input)?;
             let seal: CompletionSeal = store.get(&seal_id)?.ok_or_else(|| {
                 StoreError::InvalidWorkProjection(
                     "completed work has no canonical completion seal".into(),
                 )
             })?;
+            if let Some(error) =
+                store.sealed_claim_transfer_refusal(&seal, &self.session_id, None)?
+            {
+                return Err(error);
+            }
+            links::frozen(&input)?;
             landing_frozen(&input, &seal)?;
             let result = completion_result(&store, &seal)?;
             store.finish_work_protocol_attempt(

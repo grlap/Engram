@@ -439,12 +439,28 @@ pub(crate) struct DisplayProducer {
 }
 
 impl DisplayProducer {
-    pub(crate) fn of(actor: &crate::domain::ActorContext) -> Self {
+    pub(crate) fn from_parts(
+        actor_id: String,
+        actor_kind: String,
+        session_id: Option<SessionId>,
+        source_tool: Option<&str>,
+    ) -> Self {
+        let session_id =
+            session_id.filter(|_| super::identity::DisplayIdentity::uses_session(source_tool));
         Self {
-            actor_id: actor.actor_id.clone(),
-            actor_kind: actor.actor_kind.clone(),
-            session_id: actor.session_id.clone(),
+            actor_id,
+            actor_kind,
+            session_id,
         }
+    }
+
+    pub(crate) fn of(actor: &crate::domain::ActorContext) -> Self {
+        Self::from_parts(
+            actor.actor_id.clone(),
+            actor.actor_kind.clone(),
+            actor.session_id.clone(),
+            actor.source_tool.as_deref(),
+        )
     }
 
     /// Its label for a reader.
@@ -487,6 +503,14 @@ pub struct WorkChange {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_current_session: bool,
     pub delivery: WorkChangeProjection,
+}
+
+impl WorkChange {
+    pub(crate) fn is_claim_transfer(&self) -> bool {
+        self.history_display
+            .as_ref()
+            .is_some_and(super::history_display::HistoryDisplay::is_claim_transfer)
+    }
 }
 
 /// Exact agent projection persisted beside an unacknowledged dense feed page.

@@ -21,6 +21,10 @@ pub(super) struct CompactChange {
     pub(super) note: Option<(String, WorkRecordAddress)>,
     /// Exact source-detail navigation appended after summary clipping.
     pub(super) source_detail: Option<String>,
+    /// Optional wider line bound for structured events (such as operator claim
+    /// transfers) whose required holder, actor, and reason exceed the default
+    /// 96-byte preview.
+    pub(super) max_line_bytes: Option<usize>,
 }
 
 impl From<String> for CompactChange {
@@ -31,6 +35,7 @@ impl From<String> for CompactChange {
             attribution: String::new(),
             note: None,
             source_detail: None,
+            max_line_bytes: None,
         }
     }
 }
@@ -127,7 +132,10 @@ impl Context {
             } else {
                 change.line.clone()
             };
-            let mut line = super::short(&line);
+            let mut line = change.max_line_bytes.map_or_else(
+                || super::short(&line),
+                |limit| super::terminal_short(&line, limit),
+            );
             if let Some(command) = &change.source_detail {
                 line.push_str("; ");
                 line.push_str(command);

@@ -1311,7 +1311,15 @@ If the outgoing holder still owes a contribution, the operator waives that
 contribution with the supplied reason. This also applies when releasing a
 claim without a successor. In the receipt, `release.waiver_recorded` is true
 when the command recorded a waiver for the outgoing holder.
-`work show REF --history` and `work next` report the change. The release
+The displaced holder is fenced at once: subsequent `gate`, holder `note`,
+`done`, `handoff` (`--to` and `--cancel`), and stale-fence claim renewals from
+it are refused with the transfer reason and release-event locator (including
+after the successor completes the item, and on fresh `claim` calls while the
+item is held by the successor or completed). Release without a successor leaves
+an otherwise ready item available for a new `claim`, and genuine new peer notes
+remain accepted.
+`work show REF --history` and `work next` report the change with the acting
+operator actor, prior holder, optional successor, and reason. The release
 ends the prior holder's named-root and registered-verification bindings.
 Inspection opens the existing store read-only. A transfer checks expiry after
 acquiring the store writer. A renewal already in progress remains bound to the

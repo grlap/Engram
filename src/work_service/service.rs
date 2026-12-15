@@ -1171,6 +1171,49 @@ impl LocalWorkService {
         Ok(())
     }
 
+    pub(super) fn refuse_open_holder_transfer(
+        &self,
+        store: &SqliteStore,
+        basis: &WorkProtocolBasis,
+        work: &WorkItem,
+    ) -> Result<(), StoreError> {
+        let holds_claim = basis.claim.as_ref().is_some_and(|claim| {
+            claim.work_id == work.work_id
+                && claim.state == WorkClaimState::Active
+                && claim.holder == self.session_id
+        });
+        if !holds_claim
+            && let Some(run) = work.active_run_id
+            && let Some(error) =
+                store.claim_transfer_refusal(work.work_id, run, &self.session_id, None)?
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_completed_holder_transfer(
+        &self,
+        store: &SqliteStore,
+        work: &WorkItem,
+    ) -> Result<(), StoreError> {
+        if work.lifecycle == crate::WorkLifecycle::Completed
+            && let Some(run) = store.latest_work_run(work.work_id)?
+        {
+            let refusal = if let Some(seal_id) = run.completion_seal.as_ref()
+                && let Some(seal) = store.get::<crate::domain::CompletionSeal>(seal_id)?
+            {
+                store.sealed_claim_transfer_refusal(&seal, &self.session_id, None)?
+            } else {
+                store.claim_transfer_refusal(work.work_id, run.run_id, &self.session_id, None)?
+            };
+            if let Some(error) = refusal {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn protocol_holder_claim<'a>(
         &self,
         store: &SqliteStore,
@@ -1190,6 +1233,7 @@ impl LocalWorkService {
         {
             return Err(error);
         }
+        self.refuse_completed_holder_transfer(store, work)?;
         Err(StoreError::WorkClaimMismatch { work: work.work_id })
     }
 

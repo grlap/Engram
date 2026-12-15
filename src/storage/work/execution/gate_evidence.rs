@@ -169,7 +169,7 @@ fn append_gate_evidence_on(
 ) -> Result<ObjectId, StoreError> {
     let item = load_work_item(transaction, request.work_id)?;
     if item.lifecycle == WorkLifecycle::Completed {
-        let (item, run, claim) = validate_post_completion_evidence_basis_on(
+        let (item, run, claim, seal) = match validate_post_completion_evidence_basis_on(
             transaction,
             item,
             request.run_id,
@@ -177,7 +177,31 @@ fn append_gate_evidence_on(
             request.claim_id,
             request.claim_fence,
             request.recorded_at,
-        )?;
+        ) {
+            Ok(validated) => validated,
+            Err(error) => {
+                if let Some(transfer) = super::super::planning::claim_transfer_refusal_on(
+                    transaction,
+                    request.work_id,
+                    request.run_id,
+                    &request.holder,
+                    Some(request.claim_fence),
+                )? {
+                    return Err(transfer);
+                }
+                return Err(error);
+            }
+        };
+        if claim.holder != request.holder
+            && let Some(error) = super::super::planning::sealed_claim_transfer_refusal_on(
+                transaction,
+                &seal,
+                &request.holder,
+                None,
+            )?
+        {
+            return Err(error);
+        }
         let evidence = WorkEvidence {
             schema_version: SCHEMA_VERSION,
             work_id: item.work_id,

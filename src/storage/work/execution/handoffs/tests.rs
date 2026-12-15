@@ -183,10 +183,13 @@ fn operator_claim_transfer_rolls_back_offer_and_release_if_recovery_fails() {
         error.to_string().contains("failed to persist successor"),
         "{error}"
     );
-    assert_eq!(store.current_work_claim(root.work_id).unwrap(), Some(held));
+    assert_eq!(
+        store.current_work_claim(root.work_id).unwrap(),
+        Some(held.clone())
+    );
     assert_eq!(
         store.work_handoff_offers(root.work_id).unwrap(),
-        vec![offer]
+        vec![offer.clone()]
     );
     assert_eq!(
         test_database_shape_snapshot(&store.connection).unwrap(),
@@ -200,6 +203,30 @@ fn operator_claim_transfer_rolls_back_offer_and_release_if_recovery_fails() {
         .transfer_work_claim(&request, || at(5), &DevelopmentNoopRedactor)
         .unwrap();
     assert_eq!(result.successor.unwrap().holder, request.successor.unwrap());
+    let cancel_err = store
+        .cancel_work_handoff(
+            &CancelWorkHandoffRequest {
+                work_id: root.work_id,
+                run_id: held.run_id,
+                expected_work_revision: root.revision,
+                holder: held.holder.clone(),
+                offer_id: offer.offer_id,
+                claim_id: held.claim_id,
+                claim_fence: held.fence,
+                reason: "late cancel after operator transfer".into(),
+                actor: actor("holder"),
+                idempotency_key: "late-cancel-after-transfer".into(),
+                cancelled_at: at(6),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cancel_err.contains("operator claim transfer")
+            && cancel_err.contains(result.release_event.as_str()),
+        "{cancel_err}"
+    );
 }
 
 #[test]

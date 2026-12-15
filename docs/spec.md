@@ -971,8 +971,11 @@ supplies project, actor, current work, and cursors. Typed `gate` and atomic
 suboperations, not variants exposed by the direct `work core update` surface.
 They require the live holder on open work. After completion, any project-bound
 session may append either as attributed, provenance-marked late evidence after
-the immutable completion cut; this does not checkpoint, reopen, reseal, or add
-a completion barrier, and the existing `CompletionSeal` never absorbs it.
+the immutable completion cut — except that a session whose claim on that run was
+ended by operator claim transfer is refused on `gate` with the transfer reason
+and release-event locator while still allowed to append a late `note`; this does
+not checkpoint, reopen, reseal, or add a completion barrier, and the existing
+`CompletionSeal` never absorbs it.
 Optional generic memory capture, import, publication, and additional
 administrative queries remain outside the work-word surface. The shipped
 `task_sync_settings` configuration tool is separate from the fourteen work words

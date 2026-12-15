@@ -237,6 +237,7 @@ fn operator_claim_transfer_reuses_recovery_and_rejects_the_previous_holder() {
         vec!["gate", "--work-ref", &work, "former-holder"],
         vec!["done", &work, "former holder completion"],
         vec!["handoff", &work, "--to", "other-peer"],
+        vec!["handoff", &work, "--cancel", "former holder cancel"],
         vec!["claim", &work],
     ] {
         let output = word(home, "holder", &command);
@@ -258,10 +259,59 @@ fn operator_claim_transfer_reuses_recovery_and_rejects_the_previous_holder() {
     assert!(rows.iter().any(|row| {
         row["summary"] == "a new non-holder observation" && row["non_holder"] == true
     }));
-    let history = success(&word(home, "successor", &["show", &work, "--history"]));
-    let history = history["history"]["items"].to_string();
-    let next = delivered_change_summaries(home, "successor");
-    for display in [history, next.join("\n")] {
+    let history_value = success(&word(home, "successor", &["show", &work, "--history"]));
+    let history_rows = history_value["history"]["items"]
+        .as_array()
+        .expect("history items");
+    let release_row = history_rows
+        .iter()
+        .find(|row| {
+            row["kind"] == "released"
+                && row["summary"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("operator released claim from"))
+        })
+        .expect("operator release history row");
+    let recovery_row = history_rows
+        .iter()
+        .find(|row| {
+            row["kind"] == "claimed"
+                && row["summary"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("operator transferred claim to"))
+        })
+        .expect("operator recovery history row");
+    let operator_label = release_row["by"].as_str().expect("operator release by");
+    assert!(
+        operator_label.starts_with("peer-actor-"),
+        "expected operator actor label, got {operator_label}"
+    );
+    assert_eq!(recovery_row["by"].as_str(), Some(operator_label));
+    assert!(
+        release_row["summary"]
+            .as_str()
+            .is_some_and(|text| text.contains(reason)),
+        "{release_row}"
+    );
+    let compact_next = delivered_compact_changes(home, "observer").join("\n");
+    let verbose_next = delivered_change_summaries(home, "successor");
+    assert!(
+        compact_next.contains(&format!(
+            "by {operator_label}: operator released claim from"
+        )) && compact_next.contains(reason),
+        "{compact_next}"
+    );
+    assert!(
+        compact_next.contains(&format!(
+            "by {operator_label}: operator transferred claim to"
+        )),
+        "{compact_next}"
+    );
+    let verbose_joined = verbose_next.join("\n");
+    for display in [
+        history_value["history"]["items"].to_string(),
+        verbose_joined,
+    ] {
         assert!(
             display.contains("operator released claim from"),
             "{display}"
@@ -292,6 +342,51 @@ fn operator_claim_transfer_reuses_recovery_and_rejects_the_previous_holder() {
             .to_string()
             .contains("completed")
     );
+    // After the successor completes the item, the transferred former holder
+    // remains fenced on gate, done, handoff, and claim, while the successor
+    // and unrelated peers can still record post-completion gates and the former
+    // holder can still record a peer note.
+    for command in [
+        vec!["gate", "--work-ref", &work, "post-completion-former-holder"],
+        vec!["done", &work, "late former holder completion"],
+        vec!["handoff", &work, "--to", "other-peer"],
+        vec!["handoff", &work, "--cancel", "late former holder cancel"],
+        vec!["claim", &work],
+    ] {
+        let output = word(home, "holder", &command);
+        refuse_with(&output, "operator claim transfer");
+        refuse_with(&output, locator);
+    }
+    success(&word(
+        home,
+        "successor",
+        &["gate", "--work-ref", &work, "post-completion-successor"],
+    ));
+    success(&word(
+        home,
+        "observer",
+        &["gate", "--work-ref", &work, "post-completion-observer"],
+    ));
+    success(&word(
+        home,
+        "holder",
+        &["note", &work, "late peer observation after completion"],
+    ));
+}
+
+fn delivered_compact_changes(home: &Path, session: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for _ in 0..32 {
+        let page = success(&word(home, session, &["next"]));
+        let changes = page["changes"].as_array().expect("compact change lines");
+        if changes.is_empty() {
+            return lines;
+        }
+        for change in changes {
+            lines.push(change.as_str().expect("compact change line").to_owned());
+        }
+    }
+    panic!("compact next delivery did not terminate after 32 pages: {lines:?}");
 }
 
 fn delivered_change_summaries(home: &Path, session: &str) -> Vec<String> {
@@ -304,7 +399,17 @@ fn delivered_change_summaries(home: &Path, session: &str) -> Vec<String> {
             let next = change["entry"]["position"]["position"].as_i64().unwrap();
             assert!(next > position, "change delivery repeated position {next}");
             position = next;
-            summaries.push(change["delivery"]["summary"].as_str().unwrap().to_owned());
+            let summary = change["delivery"]["summary"].as_str().unwrap();
+            if summary.contains("operator released claim from")
+                || summary.contains("operator transferred claim to")
+            {
+                assert_eq!(
+                    change["delivery"]["actor_id"].as_str(),
+                    Some("test-operator"),
+                    "{change}"
+                );
+            }
+            summaries.push(summary.to_owned());
         }
         if changes.is_empty() {
             return summaries;

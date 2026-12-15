@@ -65,6 +65,10 @@ impl HistoryDisplay {
         agent_work_event_summary_with(&self.event, &self.fields, self.cleared.as_ref())
     }
 
+    pub(crate) fn is_claim_transfer(&self) -> bool {
+        self.event.actor.source_tool.as_deref() == Some(crate::domain::CLAIM_TRANSFER_SOURCE_TOOL)
+    }
+
     pub(crate) fn summary(&self, include_title: bool) -> String {
         let detail = transition_detail(&self.event, &self.fields, self.cleared.as_ref());
         // Bound the final line, rather than each ingredient: a long reason uses

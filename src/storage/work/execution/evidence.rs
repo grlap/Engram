@@ -118,7 +118,7 @@ impl SqliteStore {
         }
         let item = load_work_item(&transaction, request.work_id)?;
         if item.lifecycle == WorkLifecycle::Completed {
-            let (item, run, claim) = validate_post_completion_evidence_basis_on(
+            let (item, run, claim, _seal) = validate_post_completion_evidence_basis_on(
                 &transaction,
                 item,
                 request.run_id,
@@ -421,7 +421,7 @@ pub(super) fn validate_post_completion_evidence_basis_on(
     claim_id: WorkClaimId,
     claim_fence: i64,
     recorded_at: DateTime<Utc>,
-) -> Result<(WorkItem, WorkRun, WorkClaim), StoreError> {
+) -> Result<(WorkItem, WorkRun, WorkClaim, CompletionSeal), StoreError> {
     assert_revision(&item, expected_work_revision)?;
     if item.lifecycle != WorkLifecycle::Completed || item.active_run_id.is_some() {
         return Err(StoreError::WorkNotOpen(item.work_id));
@@ -478,7 +478,7 @@ pub(super) fn validate_post_completion_evidence_basis_on(
             "post-completion evidence does not bind the historical completed claim".into(),
         ));
     }
-    Ok((item, run, claim))
+    Ok((item, run, claim, seal))
 }
 
 pub(super) fn persist_post_completion_work_evidence_on(

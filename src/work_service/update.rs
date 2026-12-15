@@ -805,6 +805,9 @@ impl LocalWorkService {
                 StoreError::InvalidWorkProjection("claim has no bound focused work".into())
             })?;
             if work.lifecycle == WorkLifecycle::Completed {
+                if !next_ready {
+                    self.refuse_completed_holder_transfer(&store, work)?;
+                }
                 return Err(StoreError::InvalidWork(
                     COMPLETED_WORK_LATE_FINDING_REFUSAL.into(),
                 ));
@@ -1041,6 +1044,15 @@ impl LocalWorkService {
         if work.lifecycle == WorkLifecycle::Completed
             && !matches!(&input, WorkUpdateInput::Reopen { .. })
         {
+            if matches!(
+                &input,
+                WorkUpdateInput::Claim { .. }
+                    | WorkUpdateInput::Release { .. }
+                    | WorkUpdateInput::Checkpoint { .. }
+                    | WorkUpdateInput::Evidence { .. }
+            ) {
+                self.refuse_completed_holder_transfer(&store, &work)?;
+            }
             return Err(StoreError::InvalidWork(
                 COMPLETED_WORK_LATE_FINDING_REFUSAL.into(),
             ));

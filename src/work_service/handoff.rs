@@ -128,6 +128,9 @@ impl LocalWorkService {
         })?;
         crate::storage::refuse_disposed_handoff(&work)?;
         if work.lifecycle == WorkLifecycle::Completed {
+            if !matches!(input, WorkHandoffInput::Accept { .. }) {
+                self.refuse_completed_holder_transfer(&store, &work)?;
+            }
             return Err(StoreError::InvalidWork(
                 COMPLETED_WORK_LATE_FINDING_REFUSAL.into(),
             ));
@@ -230,6 +233,10 @@ impl LocalWorkService {
                 reason,
                 idempotency_key: _,
             } => {
+                // Fence a transferred former holder before checking for an open
+                // outgoing offer, while preserving the no-offer error for
+                // non-holders, ordinary releases, and lapsed claims.
+                self.refuse_open_holder_transfer(store, basis, work)?;
                 let offer = unique_offer(
                     basis
                         .handoffs

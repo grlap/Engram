@@ -110,8 +110,8 @@ fn outgoing_handoff_expires_no_later_than_its_source_claim() {
     let database = directory.path().join("engram.sqlite3");
     let project = ProjectId("lapsed-cancel".into());
     let service = LocalWorkService::new(
-        database,
-        project,
+        database.clone(),
+        project.clone(),
         "agent".into(),
         SessionId("lapsed-cancel-session".into()),
         Some("protocol-test".into()),
@@ -199,4 +199,29 @@ fn outgoing_handoff_expires_no_later_than_its_source_claim() {
         event_count,
         "cancel refusal must not append a retake event"
     );
+
+    // An unrelated peer that never held the work still gets the no-offer error
+    // rather than WorkClaimMismatch.
+    let peer = LocalWorkService::new(
+        database,
+        project,
+        "agent".into(),
+        SessionId("unrelated-peer".into()),
+        None,
+    );
+    let peer_refused = peer
+        .work_handoff_on(
+            Some(&work.short_ref),
+            WorkHandoffInput::Cancel {
+                reason: "peer cancel".into(),
+                idempotency_key: "peer-cancel-attempt".into(),
+            },
+            at(4_001),
+        )
+        .expect_err("non-holder has no outgoing offer");
+    assert!(matches!(
+        &peer_refused,
+        StoreError::InvalidWork(reason)
+            if reason == "ambient work has no live outgoing handoff offer"
+    ));
 }

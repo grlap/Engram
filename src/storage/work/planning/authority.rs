@@ -482,6 +482,31 @@ pub(in crate::storage::work) fn claim_transfer_refusal_on(
     holder: &SessionId,
     previous_fence: Option<i64>,
 ) -> Result<Option<StoreError>, StoreError> {
+    claim_transfer_refusal_before_on(connection, work_id, run_id, holder, previous_fence, None)
+}
+
+pub(in crate::storage::work) const CLAIM_TRANSFER_REFUSAL_SQL: &str =
+    "SELECT entry.object_id, object.canonical_json
+     FROM work_feed_entries entry
+     JOIN objects object ON object.object_id = entry.object_id
+     WHERE entry.feed_kind = 'run_execution' AND entry.feed_id = ?1
+       AND entry.position <= ?5
+       AND entry.work_id = ?2 AND entry.object_kind = 'work_event'
+       AND json_extract(object.canonical_json, '$.claim.holder') = ?3
+       AND (json_extract(object.canonical_json, '$.transition.kind') = 'released'
+            OR (?4 IS NULL AND json_extract(object.canonical_json, '$.transition.kind')
+                IN ('claimed', 'handed_off')))
+       AND (?4 IS NULL OR json_extract(object.canonical_json, '$.claim.fence') = ?4)
+     ORDER BY entry.position DESC LIMIT 1";
+
+pub(in crate::storage::work) fn claim_transfer_refusal_before_on(
+    connection: &Connection,
+    work_id: WorkId,
+    run_id: WorkRunId,
+    holder: &SessionId,
+    previous_fence: Option<i64>,
+    max_position: Option<i64>,
+) -> Result<Option<StoreError>, StoreError> {
     use crate::domain::{CLAIM_TRANSFER_SOURCE_TOOL, WorkEvent, WorkTransition};
     use rusqlite::OptionalExtension as _;
     let fence = previous_fence.map(|fence| fence.saturating_add(1));
@@ -489,22 +514,13 @@ pub(in crate::storage::work) fn claim_transfer_refusal_on(
     // consider the holder's last acquisition or release in this run.
     let record: Option<(String, Vec<u8>)> = connection
         .query_row(
-            "SELECT entry.object_id, object.canonical_json
-             FROM work_feed_entries entry
-             JOIN objects object ON object.object_id = entry.object_id
-             WHERE entry.feed_kind = 'run_execution' AND entry.feed_id = ?1
-               AND entry.work_id = ?2 AND entry.object_kind = 'work_event'
-               AND json_extract(object.canonical_json, '$.claim.holder') = ?3
-               AND (json_extract(object.canonical_json, '$.transition.kind') = 'released'
-                    OR (?4 IS NULL AND json_extract(object.canonical_json, '$.transition.kind')
-                        IN ('claimed', 'handed_off')))
-               AND (?4 IS NULL OR json_extract(object.canonical_json, '$.claim.fence') = ?4)
-             ORDER BY entry.position DESC LIMIT 1",
+            CLAIM_TRANSFER_REFUSAL_SQL,
             params![
                 run_id.0.to_string(),
                 work_id.0.to_string(),
                 &holder.0,
-                fence
+                fence,
+                max_position.unwrap_or(i64::MAX)
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -525,6 +541,50 @@ pub(in crate::storage::work) fn claim_transfer_refusal_on(
     ))))
 }
 
+/// Checks whether a caller on a sealed run was fenced by an operator claim
+/// transfer without scanning post-completion events or unrelated peers.
+pub(in crate::storage::work) fn sealed_claim_transfer_refusal_on(
+    connection: &Connection,
+    seal: &crate::domain::CompletionSeal,
+    holder: &SessionId,
+    retained_claim: Option<&WorkClaim>,
+) -> Result<Option<StoreError>, StoreError> {
+    if seal.claim_fence <= 1 {
+        return Ok(None);
+    }
+    if let Some(retained) = retained_claim {
+        if retained.claim_id == seal.claim_id && retained.fence == seal.claim_fence {
+            return Ok(None);
+        }
+        return claim_transfer_refusal_before_on(
+            connection,
+            seal.work_id,
+            seal.run_id,
+            holder,
+            Some(retained.fence),
+            Some(seal.completion_cut.position),
+        );
+    }
+    if seal.actor.session_id.as_ref() == Some(holder) {
+        return Ok(None);
+    }
+    if !super::super::root_state::has_root_contributor_on(
+        connection,
+        seal.root_execution_id,
+        holder,
+    )? {
+        return Ok(None);
+    }
+    claim_transfer_refusal_before_on(
+        connection,
+        seal.work_id,
+        seal.run_id,
+        holder,
+        None,
+        Some(seal.completion_cut.position),
+    )
+}
+
 impl crate::SqliteStore {
     pub(crate) fn claim_transfer_refusal(
         &self,
@@ -534,6 +594,15 @@ impl crate::SqliteStore {
         previous_fence: Option<i64>,
     ) -> Result<Option<StoreError>, StoreError> {
         claim_transfer_refusal_on(&self.connection, work_id, run_id, holder, previous_fence)
+    }
+
+    pub(crate) fn sealed_claim_transfer_refusal(
+        &self,
+        seal: &crate::domain::CompletionSeal,
+        holder: &SessionId,
+        retained_claim: Option<&WorkClaim>,
+    ) -> Result<Option<StoreError>, StoreError> {
+        sealed_claim_transfer_refusal_on(&self.connection, seal, holder, retained_claim)
     }
 }
 

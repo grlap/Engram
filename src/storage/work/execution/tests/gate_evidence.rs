@@ -570,3 +570,130 @@ fn completed_evidence_phase_validator_rejects_corrupt_frozen_basis_bindings() {
         .is_err()
     );
 }
+
+#[test]
+fn operator_claim_transfer_refusal_lookup_bounds_position_in_feed_index() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let explain = format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::storage::work::planning::CLAIM_TRANSFER_REFUSAL_SQL
+    );
+    let mut statement = store
+        .connection
+        .prepare(&explain)
+        .expect("prepare claim transfer refusal plan");
+    let plan = statement
+        .query_map(
+            params![
+                "01950000-0000-7000-8000-000000000001",
+                "01950000-0000-7000-8000-000000000002",
+                "holder",
+                Option::<i64>::None,
+                10_i64,
+            ],
+            |row| row.get::<_, String>(3),
+        )
+        .expect("explain claim transfer refusal")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect claim transfer refusal plan");
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("SEARCH entry USING") && detail.contains("position<?")),
+        "claim transfer refusal must bound position in the feed index: {plan:?}"
+    );
+    assert!(
+        plan.iter().all(|detail| !detail.contains("SCAN ")),
+        "claim transfer refusal contains an unbounded scan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .all(|detail| !detail.contains("USE TEMP B-TREE")),
+        "claim transfer refusal sorts through a temporary B-tree: {plan:?}"
+    );
+}
+
+#[test]
+fn operator_claim_transfer_refuses_stale_live_gate_after_completion() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let work = store
+        .create_work(
+            &root_request("stale-gate-race", "Stale gate race", 0),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("work");
+    let old_claim = claim(&mut store, &work, "holder-a", "claim-a", 1, 10_000);
+    let transfer = store
+        .transfer_work_claim(
+            &crate::domain::TransferWorkClaimRequest {
+                project_id: work.project_id.clone(),
+                work_id: work.work_id,
+                claim_id: old_claim.claim_id,
+                claim_fence: old_claim.fence,
+                claim_revision: old_claim.revision,
+                successor: Some(SessionId("holder-b".into())),
+                by: "operator".into(),
+                reason: "provider pause confirmed".into(),
+                idempotency_key: "transfer-a-to-b".into(),
+            },
+            || at(2),
+            &DevelopmentNoopRedactor,
+        )
+        .expect("transfer");
+    let successor = transfer.successor.expect("successor claim");
+    let sealed_evidence = evidence(
+        &mut store,
+        &work,
+        &successor,
+        "holder-b",
+        "successor-evidence",
+        3,
+    );
+    checkpoint(
+        &mut store,
+        &work,
+        &successor,
+        "holder-b",
+        "successor-checkpoint",
+        4,
+        std::slice::from_ref(&sealed_evidence),
+    );
+    let _seal = complete(
+        &mut store,
+        &work,
+        &successor,
+        "holder-b",
+        &sealed_evidence,
+        "complete-b",
+        5,
+    )
+    .expect("complete");
+
+    // A displaced holder arriving with its pre-transfer live claim basis after
+    // completion must get the transfer reason and release locator rather than a
+    // generic revision conflict.
+    let error = store
+        .record_gate_evidence(
+            &RecordGateEvidenceRequest {
+                work_id: work.work_id,
+                run_id: old_claim.run_id,
+                expected_work_revision: work.revision,
+                holder: old_claim.holder.clone(),
+                claim_id: old_claim.claim_id,
+                claim_fence: old_claim.fence,
+                name: "stale-live-gate".into(),
+                failed: Vec::new(),
+                evidence_ref: None,
+                actor: actor("holder-a"),
+                recorded_at: at(6),
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("operator claim transfer")
+            && error.contains("provider pause confirmed")
+            && error.contains(transfer.release_event.as_str()),
+        "{error}"
+    );
+}

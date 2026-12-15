@@ -107,6 +107,23 @@ fn member_hash(value: &RootExecutionMember) -> Result<ObjectId, StoreError> {
     Ok(object.key().clone())
 }
 
+pub(in crate::storage::work) fn has_root_contributor_on(
+    connection: &Connection,
+    root_execution_id: RootExecutionId,
+    participant: &SessionId,
+) -> Result<bool, StoreError> {
+    let hash = member_hash(&RootExecutionMember::Contributor(participant.clone()))?;
+    let present: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM work_root_members
+             WHERE root_execution_id = ?1 AND member_hash = ?2",
+            params![root_execution_id.0.to_string(), hash.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(present.is_some())
+}
+
 fn checksum(value: &RootExecution) -> Result<ObjectId, StoreError> {
     let object = CanonicalObject::freeze(value)?;
     #[cfg(test)]
