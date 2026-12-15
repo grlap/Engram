@@ -218,6 +218,16 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "index",
+        "project_memory_heads_active_key",
+        "CREATE INDEX project_memory_heads_active_key ON project_memory_heads(project_id, project_key) WHERE status = 'active'",
+    ),
+    (
+        "index",
+        "project_memory_heads_version",
+        "CREATE UNIQUE INDEX project_memory_heads_version ON project_memory_heads(version_id)",
+    ),
+    (
+        "index",
         "work_blockers_active",
         "CREATE INDEX work_blockers_active ON work_blockers(work_id, state)",
     ),
@@ -575,6 +585,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "table",
         "project_memory_advertisements",
         "CREATE TABLE project_memory_advertisements ( project_id TEXT NOT NULL, session_id TEXT NOT NULL, context_generation_digest TEXT, memory_position INTEGER NOT NULL CHECK(memory_position >= 0), PRIMARY KEY(project_id, session_id) ) STRICT",
+    ),
+    (
+        "table",
+        "project_memory_heads",
+        "CREATE TABLE project_memory_heads ( project_id TEXT NOT NULL, project_key TEXT NOT NULL, memory_id TEXT NOT NULL, version_id TEXT NOT NULL REFERENCES objects(object_id), assertion_id TEXT NOT NULL REFERENCES objects(object_id), status TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), first_line TEXT NOT NULL, remembered_at TEXT NOT NULL, actor_id TEXT NOT NULL, actor_context TEXT, retiring_target_json TEXT, retiring_target_dropped_json TEXT, PRIMARY KEY(project_id, project_key) ) STRICT",
     ),
     (
         "table",

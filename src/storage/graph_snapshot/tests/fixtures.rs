@@ -253,6 +253,23 @@ pub(super) fn insert_project_memory_version(
             rusqlite::params![version_object.key().as_str(), version.title, version.body],
         )
         .expect("insert memory search projection");
+    if let Some(key) = version.project_key.as_deref() {
+        let meta = crate::storage::ProjectMemoryHeadMeta {
+            revision: 1,
+            retiring_target_dropped: None,
+        };
+        crate::storage::upsert_project_memory_head_on(
+            &transaction,
+            project,
+            key,
+            version_object.key(),
+            assertion_object.key(),
+            version,
+            &assertion,
+            &meta,
+        )
+        .expect("insert project memory head projection");
+    }
     transaction
         .execute(
             "INSERT INTO project_memory_state (project_id, active_count, change_position)

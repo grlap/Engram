@@ -76,7 +76,7 @@ pub(in crate::storage) fn project_memory_history_on(
                 MemoryStatus::Tombstoned => &mut terminal,
                 _ => return Err(invalid()),
             };
-            if slot.replace(assertion).is_some() {
+            if slot.replace((assertion_id, assertion)).is_some() {
                 return Err(invalid());
             }
         }
@@ -85,7 +85,7 @@ pub(in crate::storage) fn project_memory_history_on(
         if active.is_none() && !(version.source_snapshot.is_some() && terminal.is_some()) {
             return Err(invalid());
         }
-        let assertion = terminal.or(active).ok_or_else(invalid)?;
+        let (assertion_id, assertion) = terminal.or(active).ok_or_else(invalid)?;
         match version.parents.as_slice() {
             [] => roots.push(hash.clone()),
             [parent] => {
@@ -99,6 +99,7 @@ pub(in crate::storage) fn project_memory_history_on(
             hash.clone(),
             StoredProjectMemory {
                 version_id: hash,
+                assertion_id,
                 version,
                 assertion,
             },
@@ -149,26 +150,40 @@ pub(super) fn memory_full(
     current_revision: u64,
 ) -> ProjectMemoryFull {
     let entry = &history[index];
+    memory_full_from_version(
+        key,
+        &entry.version,
+        index as u64 + 1,
+        current_revision,
+        retiring_target_dropped(history, index),
+    )
+}
+
+pub(super) fn memory_full_from_version(
+    key: &str,
+    version: &MemoryVersion,
+    revision: u64,
+    current_revision: u64,
+    retiring_target_dropped: Option<crate::domain::ProjectMemoryRetiringTargetDropped>,
+) -> ProjectMemoryFull {
     ProjectMemoryFull {
         key: key.into(),
-        revision: index as u64 + 1,
+        revision,
         current_revision,
-        body: entry.version.body.clone(),
-        remembered_at: entry.version.created_at,
-        actor_id: entry.version.actor.actor_id.clone(),
-        actor_context: entry.version.actor.attribution_context().map(str::to_owned),
+        body: version.body.clone(),
+        remembered_at: version.created_at,
+        actor_id: version.actor.actor_id.clone(),
+        actor_context: version.actor.attribution_context().map(str::to_owned),
         // History admission validates recognized source tags before rendering.
-        reported_source: crate::task_sync::memories::ImportProvenance::from_actor(
-            &entry.version.actor,
-        )
-        .ok()
-        .flatten()
-        .map(|tag| tag.source),
-        session_id: entry.version.actor.session_id.clone(),
-        retiring_target: entry.version.retiring_target.clone(),
+        reported_source: crate::task_sync::memories::ImportProvenance::from_actor(&version.actor)
+            .ok()
+            .flatten()
+            .map(|tag| tag.source),
+        session_id: version.actor.session_id.clone(),
+        retiring_target: version.retiring_target.clone(),
         retiring_state: None,
-        retiring_target_dropped: retiring_target_dropped(history, index),
-        workaround: entry.version.retiring_target.as_ref().map(|_| true),
+        retiring_target_dropped,
+        workaround: version.retiring_target.as_ref().map(|_| true),
     }
 }
 
@@ -176,7 +191,7 @@ pub(super) fn memory_full(
 /// version has neither a target nor a clear, the nearest earlier version that
 /// has either decides. A target there was dropped by the revision after it;
 /// a clear there, or no such version, means nothing was dropped.
-pub(super) fn retiring_target_dropped(
+pub(in crate::storage) fn retiring_target_dropped(
     history: &[StoredProjectMemory],
     index: usize,
 ) -> Option<crate::domain::ProjectMemoryRetiringTargetDropped> {

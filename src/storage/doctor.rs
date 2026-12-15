@@ -1205,6 +1205,11 @@ impl SqliteStore {
             &mut report.checked_objects,
             &mut report.invalid_objects,
         )?;
+        Self::verify_project_memory_heads_on(
+            &self.connection,
+            &mut report.checked_objects,
+            &mut report.invalid_objects,
+        )?;
         Self::verify_project_memory_state_on(
             &self.connection,
             &mut report.checked_objects,
@@ -1849,21 +1854,65 @@ impl SqliteStore {
         }
         validate_keyed_project_memory_shape(version, assertion)?;
 
-        if let (Some(key), Scope::Project { project }) = (&version.project_key, &version.scope) {
-            let history =
-                super::project_memory::project_memory_history_on(transaction, project, key)?;
-            if history
-                .last()
-                .is_none_or(|entry| &entry.version_id != version_id)
-            {
-                if mode == MemoryProjectionMode::Replay {
-                    return Ok(());
+        #[cfg(test)]
+        let is_replay = matches!(mode, MemoryProjectionMode::Replay);
+        #[cfg(not(test))]
+        let is_replay = false;
+        let project_head_meta = if let (Some(key), Scope::Project { project }) =
+            (&version.project_key, &version.scope)
+        {
+            match mode {
+                MemoryProjectionMode::LiveValidated(meta) => Some((project, key.as_str(), meta)),
+                MemoryProjectionMode::Live => {
+                    let history = super::project_memory::project_memory_history_on(
+                        transaction,
+                        project,
+                        key,
+                    )?;
+                    if history
+                        .last()
+                        .is_none_or(|entry| &entry.version_id != version_id)
+                    {
+                        return Err(StoreError::InvalidMemoryProjection(
+                            "a live assertion cannot replace a newer project-memory revision"
+                                .into(),
+                        ));
+                    }
+                    let meta = super::ProjectMemoryHeadMeta {
+                        revision: super::project_memory::history_revision(&history)?,
+                        retiring_target_dropped: super::project_memory::retiring_target_dropped(
+                            &history,
+                            history.len() - 1,
+                        ),
+                    };
+                    Some((project, key.as_str(), meta))
                 }
-                return Err(StoreError::InvalidMemoryProjection(
-                    "a live assertion cannot replace a newer project-memory revision".into(),
-                ));
+                #[cfg(test)]
+                MemoryProjectionMode::Replay => {
+                    let history = super::project_memory::project_memory_history_on(
+                        transaction,
+                        project,
+                        key,
+                    )?;
+                    if history
+                        .last()
+                        .is_none_or(|entry| &entry.version_id != version_id)
+                    {
+                        return Ok(());
+                    }
+                    let meta = super::ProjectMemoryHeadMeta {
+                        revision: super::project_memory::history_revision(&history)?,
+                        retiring_target_dropped: super::project_memory::retiring_target_dropped(
+                            &history,
+                            history.len() - 1,
+                        ),
+                    };
+                    Some((project, key.as_str(), meta))
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let (scope_kind, project_id, task_id, work_id, agent_id) = match &version.scope {
             Scope::Project { project } => ("project", &project.0, None, None, None),
@@ -1936,7 +1985,7 @@ impl SqliteStore {
             ],
         )?;
         if changed == 0 {
-            if mode == MemoryProjectionMode::Replay {
+            if is_replay {
                 // Rebuild order is not a lifecycle clock, so an older live
                 // assertion must never replace a terminal head merely because
                 // its object id sorts later.
@@ -1962,6 +2011,18 @@ impl SqliteStore {
             "INSERT INTO object_fts (object_id, title, body) VALUES (?1, ?2, ?3)",
             params![version_id.as_str(), version.title, version.body],
         )?;
+        if let Some((project, key, meta)) = project_head_meta {
+            super::upsert_project_memory_head_on(
+                transaction,
+                project,
+                key,
+                version_id,
+                assertion_id,
+                version,
+                assertion,
+                &meta,
+            )?;
+        }
         Ok(())
     }
 }

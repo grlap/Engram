@@ -3,13 +3,13 @@ use super::{
     MAX_CONTEXT_GENERATION_BYTES, MAX_PROJECT_MEMORY_ADVERTISEMENTS_PER_PROJECT,
     MAX_PROJECT_MEMORY_ATTRIBUTION_BYTES, MAX_PROJECT_MEMORY_ATTRIBUTION_TEXT_BYTES,
     MAX_PROJECT_MEMORY_BODY_BYTES, MAX_PROJECT_MEMORY_KEY_BYTES,
-    MAX_PROJECT_MEMORY_PROVENANCE_LINKS, MemoryAssertionEvent, MemoryHeadProjectionRow, MemoryId,
-    MemoryKind, MemoryProjectionMode, MemoryStatus, MemoryVersion, ObjectId, OptionalExtension,
+    MAX_PROJECT_MEMORY_PROVENANCE_LINKS, MemoryAssertionEvent, MemoryId, MemoryKind,
+    MemoryProjectionMode, MemoryStatus, MemoryVersion, ObjectId, OptionalExtension,
     PROJECT_MEMORY_FIRST_LINE_BYTES, PROJECT_MEMORY_LIST_LIMIT, PreparedProjectMemory,
-    ProjectMemoryAdvertisement, ProjectMemoryFull, ProjectMemoryList, ProjectMemoryListRow,
-    ProjectMemoryListingCut, ProjectMemoryMutationReceipt, Redactor, RememberProjectMemoryRequest,
-    SCHEMA_VERSION, Scope, Sensitivity, SessionId, SqliteStore, StoreError, StoredProjectMemory,
-    fts_query, normalize_project_memory_query, params,
+    ProjectMemoryAdvertisement, ProjectMemoryFull, ProjectMemoryHeadMeta, ProjectMemoryList,
+    ProjectMemoryListRow, ProjectMemoryListingCut, ProjectMemoryMutationReceipt, Redactor,
+    RememberProjectMemoryRequest, SCHEMA_VERSION, Scope, Sensitivity, SessionId, SqliteStore,
+    StoreError, StoredProjectMemory, fts_query, normalize_project_memory_query, params,
 };
 
 mod delivery;
@@ -22,9 +22,13 @@ mod sync;
 #[cfg(test)]
 mod tests;
 use history::memory_full;
-pub(in crate::storage) use history::project_memory_history_on;
-use read::{history_revision, lookup_project_memory_history_on};
-pub(in crate::storage) use read::{lookup_project_memory_on, validate_stored_project_memory_key};
+pub(in crate::storage) use history::{project_memory_history_on, retiring_target_dropped};
+pub(in crate::storage) use read::{
+    ProjectMemoryHeadRow, derived_project_memory_head_rows_on, history_revision,
+    load_project_memory_head_rows_on, lookup_project_memory_on, project_memory_head_row_from_parts,
+    upsert_project_memory_head_on, validate_stored_project_memory_key,
+};
+use read::{load_project_memory_head_on, lookup_project_memory_history_on};
 #[cfg(test)]
 use read::{project_memory_first_line, project_memory_rows_on};
 pub(in crate::storage) use retirement::validate_retiring_target_shape;
@@ -532,6 +536,10 @@ impl SqliteStore {
                 ProjectMemoryAdmission::Retained,
             )?;
         }
+        let head_meta = ProjectMemoryHeadMeta {
+            revision,
+            retiring_target_dropped: full.retiring_target_dropped.clone(),
+        };
         admit_full_response(
             &with_read_time_reserve(full),
             ProjectMemoryAdmission::NewVersion,
@@ -556,7 +564,7 @@ impl SqliteStore {
             prepared.assertion_object.key(),
             &prepared.version,
             &prepared.assertion,
-            MemoryProjectionMode::Live,
+            MemoryProjectionMode::LiveValidated(head_meta),
         )?;
         advance_project_memory_state_on(
             transaction,
@@ -633,39 +641,54 @@ impl SqliteStore {
     ) -> Result<ProjectMemoryMutationReceipt, StoreError> {
         let (actor, key) = validate_forget_request(request, redactor)?;
         let _ = project_memory_state_on(transaction, &request.project_id)?;
-        let history = lookup_project_memory_history_on(transaction, &request.project_id, &key)?;
-        let existing = history
-            .last()
-            .ok_or_else(|| StoreError::ProjectMemoryNotFound(key.clone()))?;
-        let revision = history_revision(&history)?;
-        if existing.assertion.status == MemoryStatus::Tombstoned {
+        let Some(head) = load_project_memory_head_on(transaction, &request.project_id, &key)?
+        else {
+            return Err(StoreError::ProjectMemoryNotFound(key));
+        };
+        let revision = head.revision_u64()?;
+        let version_id = ObjectId::from_stored(head.version_id.clone())
+            .ok_or_else(|| StoreError::InvalidStoredKey(head.version_id.clone()))?;
+        let version: MemoryVersion =
+            Self::get_typed_object_on(transaction, &version_id, "memory_version")?.ok_or_else(
+                || StoreError::InvalidMemoryProjection("project memory version is missing".into()),
+            )?;
+        if head.status == "tombstoned" {
+            let assertion_id = ObjectId::from_stored(head.assertion_id.clone())
+                .ok_or_else(|| StoreError::InvalidStoredKey(head.assertion_id.clone()))?;
+            let existing_assertion: MemoryAssertionEvent =
+                Self::get_typed_object_on(transaction, &assertion_id, "memory_assertion_event")?
+                    .ok_or_else(|| {
+                        StoreError::InvalidMemoryProjection(
+                            "project memory assertion is missing".into(),
+                        )
+                    })?;
             let receipt = ProjectMemoryMutationReceipt {
                 key,
                 revision,
                 replaced_revision: None,
-                remembered_at: existing.version.created_at,
-                forgotten_at: Some(existing.assertion.created_at),
+                remembered_at: version.created_at,
+                forgotten_at: Some(existing_assertion.created_at),
                 duplicate: true,
                 change: None,
             };
             return Ok(receipt);
         }
-        if existing.assertion.status != MemoryStatus::Active {
+        if head.status != "active" {
             return Err(StoreError::InvalidMemoryProjection(format!(
                 "project memory key has unsupported status {:?}",
-                existing.assertion.status
+                head.status
             )));
         }
-        if request.created_at < existing.version.created_at {
+        if request.created_at < version.created_at {
             return Err(StoreError::InvalidProjectMemory(format!(
                 "forget timestamp {} precedes the remembered timestamp {} for project memory {key}",
-                request.created_at, existing.version.created_at
+                request.created_at, version.created_at
             )));
         }
         let assertion = MemoryAssertionEvent {
             schema_version: SCHEMA_VERSION,
-            memory_id: existing.version.memory_id,
-            version: existing.version_id.clone(),
+            memory_id: version.memory_id,
+            version: version_id.clone(),
             status: MemoryStatus::Tombstoned,
             policy_reason: "explicit project-memory forget".into(),
             actor,
@@ -675,18 +698,21 @@ impl SqliteStore {
         Self::insert_object(transaction, "memory_assertion_event", &assertion_object)?;
         Self::apply_memory_projection(
             transaction,
-            &existing.version_id,
+            &version_id,
             assertion_object.key(),
-            &existing.version,
+            &version,
             &assertion,
-            MemoryProjectionMode::Live,
+            MemoryProjectionMode::LiveValidated(ProjectMemoryHeadMeta {
+                revision,
+                retiring_target_dropped: head.retiring_target_dropped()?,
+            }),
         )?;
         advance_project_memory_state_on(transaction, &request.project_id, -1)?;
         Ok(ProjectMemoryMutationReceipt {
             key,
             revision,
             replaced_revision: None,
-            remembered_at: existing.version.created_at,
+            remembered_at: version.created_at,
             forgotten_at: Some(request.created_at),
             duplicate: false,
             change: None,

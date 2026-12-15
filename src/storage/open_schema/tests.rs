@@ -353,6 +353,84 @@ fn fts_schema_repair_preserves_owned_rebuild_paths() {
 }
 
 #[test]
+fn missing_project_memory_heads_refuses_without_mutation_and_rebuilds_on_repair() {
+    use crate::domain::{ActorContext, ProjectId, RememberProjectMemoryRequest, SessionId};
+    use crate::storage::{StoreOpenRefusalKind, store_open_refusal_kind};
+    use chrono::TimeZone;
+
+    let directory = crate::test_support::temp_home().unwrap();
+    let database = directory.path().join("project-memory-cutover.db");
+    let project = ProjectId("project-memory-cutover".into());
+    let session = SessionId("cutover-session".into());
+    let actor = ActorContext {
+        actor_id: "cutover-actor".into(),
+        actor_kind: "agent".into(),
+        reason: "cutover test".into(),
+        run_id: None,
+        session_id: Some(session.clone()),
+        source_tool: None,
+        source_skill: None,
+        assurance: crate::domain::AssuranceLevel::Asserted,
+        provenance_chain: Vec::new(),
+    };
+    {
+        let mut store = SqliteStore::open(&database).unwrap();
+        store
+            .remember_project_memory(
+                &RememberProjectMemoryRequest {
+                    project_id: project.clone(),
+                    session_id: session.clone(),
+                    key: Some("cutover-key".into()),
+                    body: "cutover body".into(),
+                    actor: actor.clone(),
+                    created_at: chrono::Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+                    revise: false,
+                    expected_revision: None,
+                    retiring_target: crate::domain::ProjectMemoryRetiringTargetChange::Keep,
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .expect("remember memory before cutover");
+    }
+
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch("DROP TABLE project_memory_heads;")
+        .unwrap();
+    let before_shape = test_database_shape_snapshot(&connection).unwrap();
+    drop(connection);
+    let before_bytes = std::fs::read(&database).unwrap();
+
+    let error = SqliteStore::open(&database)
+        .err()
+        .expect("missing project_memory_heads requires explicit repair");
+    assert_eq!(
+        store_open_refusal_kind(&error),
+        StoreOpenRefusalKind::ProjectionRepairRequired,
+        "{error}",
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), before_bytes);
+    let connection = Connection::open(&database).unwrap();
+    assert_eq!(
+        test_database_shape_snapshot(&connection).unwrap(),
+        before_shape
+    );
+    drop(connection);
+
+    let report = SqliteStore::repair_rebuildable_projections(&database).unwrap();
+    assert!(report.is_healthy(), "{report:?}");
+    let store = SqliteStore::open(&database).unwrap();
+    assert!(store.verify_all().unwrap().is_healthy());
+    let listed = store
+        .project_memories(&project, &session, &actor, None, None)
+        .expect("list memories after projection repair");
+    assert_eq!(listed.memories.len(), 1);
+    assert_eq!(listed.memories[0].key, "cutover-key");
+    assert_eq!(listed.memories[0].revision, 1);
+    assert_eq!(listed.memories[0].first_line, "cutover body");
+}
+
+#[test]
 fn declared_core_rebuildable_schema_pairs_match_runtime_reference() {
     let reference = crate::storage::current_schema_reference();
     for &(object_type, name) in crate::storage::CORE_REBUILDABLE_SCHEMA_OBJECTS {

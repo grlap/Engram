@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use super::{
     ActorContext, CanonicalObject, ForgetProjectMemoryRequest,
     MAX_PROJECT_MEMORY_ATTRIBUTION_TEXT_BYTES, MemoryProjectionMode, MemoryStatus, ObjectId,
-    RememberProjectMemoryRequest, Sensitivity, SqliteStore, StoreError, StoredProjectMemory,
-    history, lookup_project_memory_history_on, prepare_project_memory, project_memory_history_on,
-    project_memory_state_on, resolve_retiring_target_on, state,
+    ProjectMemoryHeadMeta, RememberProjectMemoryRequest, Sensitivity, SqliteStore, StoreError,
+    StoredProjectMemory, history, lookup_project_memory_history_on, prepare_project_memory,
+    project_memory_history_on, project_memory_state_on, resolve_retiring_target_on, state,
     validate_project_memory_actor_shape, validate_project_memory_authorization,
     validated_project_memory_actor,
 };
@@ -702,7 +702,10 @@ impl SqliteStore {
                     prepared.assertion_object.key(),
                     &prepared.version,
                     &prepared.assertion,
-                    MemoryProjectionMode::Live,
+                    MemoryProjectionMode::LiveValidated(ProjectMemoryHeadMeta {
+                        revision: 1,
+                        retiring_target_dropped: None,
+                    }),
                 )?;
                 state::record_project_memory_retirement_on(
                     transaction,

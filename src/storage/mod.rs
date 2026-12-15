@@ -347,9 +347,10 @@ pub(crate) mod copy_trace;
 
 use control_support::{normalize_control_policy_actor, normalize_control_policy_idempotency_key};
 use project_memory::{
-    derived_project_memory_state_on, derived_project_memory_state_rows_on,
-    lookup_project_memory_on, project_memory_state_on, validate_keyed_project_memory_shape,
-    validate_stored_project_memory_key,
+    ProjectMemoryHeadRow, derived_project_memory_head_rows_on, derived_project_memory_state_on,
+    derived_project_memory_state_rows_on, load_project_memory_head_rows_on,
+    lookup_project_memory_on, project_memory_state_on, upsert_project_memory_head_on,
+    validate_keyed_project_memory_shape, validate_stored_project_memory_key,
 };
 use task_memory::{fts_query, normalize_project_memory_query};
 
@@ -579,8 +580,8 @@ struct SchemaDefinition {
 
 // `project_memory_advertisements` is discardable delivery bookkeeping rather
 // than canonical state: explicit projection repair may drop it and cause one
-// harmless reannouncement. `project_memory_state` is reconstructed from
-// verified project-memory versions and assertion events.
+// harmless reannouncement. `project_memory_heads` and `project_memory_state`
+// are reconstructed from verified project-memory versions and assertion events.
 const CORE_REBUILDABLE_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", VERIFICATION_APPLICABILITY_INDEX),
     ("table", "object_fts"),
@@ -591,10 +592,35 @@ const CORE_REBUILDABLE_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "objects_graph_snapshot_load_audit"),
     ("index", "memory_heads_scope"),
     ("index", "memory_heads_work_scope"),
+    ("table", "project_memory_heads"),
+    ("index", "project_memory_heads_active_key"),
+    ("index", "project_memory_heads_version"),
     ("table", "project_memory_state"),
     ("table", "project_memory_advertisements"),
     ("index", "control_changes_task_cursor"),
 ];
+
+const PROJECT_MEMORY_HEADS_DDL: &str = "CREATE TABLE IF NOT EXISTS project_memory_heads (
+    project_id TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    version_id TEXT NOT NULL REFERENCES objects(object_id),
+    assertion_id TEXT NOT NULL REFERENCES objects(object_id),
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision >= 1),
+    first_line TEXT NOT NULL,
+    remembered_at TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_context TEXT,
+    retiring_target_json TEXT,
+    retiring_target_dropped_json TEXT,
+    PRIMARY KEY(project_id, project_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS project_memory_heads_active_key
+    ON project_memory_heads(project_id, project_key)
+    WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS project_memory_heads_version
+    ON project_memory_heads(version_id);";
 
 const VERIFICATION_APPLICABILITY_INDEX: &str = "objects_verification_git_tree_applicability_v1";
 const VERIFICATION_APPLICABILITY_DDL: &str = "CREATE INDEX objects_verification_git_tree_applicability_v1 ON objects(object_id) WHERE object_kind = 'verification_evidence';";
@@ -1861,6 +1887,7 @@ struct MemoryHeadProjectionRow {
 
 struct StoredProjectMemory {
     version_id: ObjectId,
+    assertion_id: ObjectId,
     version: MemoryVersion,
     assertion: MemoryAssertionEvent,
 }
@@ -1872,9 +1899,17 @@ struct PreparedProjectMemory {
     assertion_object: CanonicalObject,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProjectMemoryHeadMeta {
+    pub(super) revision: u64,
+    pub(super) retiring_target_dropped: Option<crate::domain::ProjectMemoryRetiringTargetDropped>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum MemoryProjectionMode {
     Live,
+    LiveValidated(ProjectMemoryHeadMeta),
+    #[cfg(test)]
     Replay,
 }
 

@@ -1347,8 +1347,10 @@ fn project_memory_rebuild_refuses_a_hash_consistent_unsafe_key() {
 }
 
 #[test]
-fn project_memory_reads_reject_projection_and_canonical_drift() {
-    let mut store = SqliteStore::open_in_memory().expect("store");
+fn doctor_rejects_memory_head_projection_and_canonical_drift() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("engram.db");
+    let mut store = SqliteStore::open(&database).expect("store");
     let project = ProjectId("project-memory-integrity".into());
     let session = SessionId("memory-integrity-session".into());
     let request = project_memory_request(
@@ -1361,6 +1363,14 @@ fn project_memory_reads_reject_projection_and_canonical_drift() {
     store
         .remember_project_memory(&request, &DevelopmentNoopRedactor)
         .expect("remember fixture");
+    let memory_id: String = store
+        .connection
+        .query_row(
+            "SELECT memory_id FROM memory_heads WHERE project_id = ?1",
+            [project.0.as_str()],
+            |row| row.get(0),
+        )
+        .expect("memory id");
     store
         .connection
         .execute(
@@ -1368,10 +1378,21 @@ fn project_memory_reads_reject_projection_and_canonical_drift() {
             [project.0.as_str()],
         )
         .expect("corrupt projected body");
-    assert!(matches!(
-        store.project_memories(&project, &session, &actor(&session.0), None, None),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
+    let report = store.verify_all().expect("doctor body drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == &format!("memory_head:{memory_id}")),
+        "{report:?}"
+    );
+    assert!(
+        !report
+            .invalid_objects
+            .iter()
+            .any(|item| item.starts_with("memory_head:missing:")),
+        "drifted durable head must not also report missing: {report:?}"
+    );
     store
         .connection
         .execute(
@@ -1379,16 +1400,14 @@ fn project_memory_reads_reject_projection_and_canonical_drift() {
             [project.0.as_str()],
         )
         .expect("corrupt projected status");
-    assert!(matches!(
-        store.project_memory_full(
-            &project,
-            &session,
-            &actor(&session.0),
-            "integrity-key",
-            None
-        ),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
+    let report = store.verify_all().expect("doctor status drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == &format!("memory_head:{memory_id}")),
+        "{report:?}"
+    );
     store
         .connection
         .execute(
@@ -1396,6 +1415,39 @@ fn project_memory_reads_reject_projection_and_canonical_drift() {
             [project.0.as_str()],
         )
         .expect("restore projected status");
+
+    // Rebuildable `project_memory_heads` drift is flagged by doctor and rebuilt
+    // cleanly by explicit projection repair.
+    store
+        .connection
+        .execute(
+            "UPDATE project_memory_heads SET first_line = 'forged line', revision = 99
+             WHERE project_id = ?1",
+            [project.0.as_str()],
+        )
+        .expect("corrupt rebuildable project_memory_heads");
+    let report = store
+        .verify_all()
+        .expect("doctor project_memory_heads drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == "project_memory_heads:projection_binding"),
+        "{report:?}"
+    );
+    drop(store);
+    let repaired = SqliteStore::repair_rebuildable_projections(&database)
+        .expect("repair rebuildable project_memory_heads");
+    assert!(repaired.is_healthy(), "{repaired:?}");
+    let store = SqliteStore::open(&database).expect("reopen repaired store");
+    let listed = store
+        .project_memories(&project, &session, &actor(&session.0), None, None)
+        .expect("list after repair");
+    assert_eq!(listed.memories.len(), 1);
+    assert_eq!(listed.memories[0].first_line, "trusted body");
+    assert_eq!(listed.memories[0].revision, 1);
+
     let version_id = store
         .connection
         .query_row(
@@ -1420,16 +1472,18 @@ fn project_memory_reads_reject_projection_and_canonical_drift() {
             params![forged_version.bytes(), version_id],
         )
         .expect("corrupt canonical key without changing its hash");
-    let drifted =
-        store.project_memory_full(&project, &session, &actor(&session.0), "forged-key", None);
+    let report = store.verify_all().expect("doctor canonical drift");
     assert!(
-        matches!(drifted, Err(StoreError::InvalidMemoryProjection(_))),
-        "{drifted:?}"
+        report.invalid_objects.iter().any(|item| {
+            item == &format!("memory_head:{memory_id}")
+                || item == "project_memory_head:project-memory-integrity:forged-key"
+        }),
+        "{report:?}"
     );
 }
 
 #[test]
-fn project_memory_reads_and_forget_verify_the_complete_head_projection() {
+fn doctor_verifies_the_complete_head_projection() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let project = ProjectId("project-memory-complete-head".into());
     let session = SessionId("memory-complete-head-session".into());
@@ -1445,12 +1499,18 @@ fn project_memory_reads_and_forget_verify_the_complete_head_projection() {
             &DevelopmentNoopRedactor,
         )
         .expect("remember fixture");
-    let (version_id, memory_id) = store
+    let (version_id, memory_id, original_title) = store
         .connection
         .query_row(
-            "SELECT version_id, memory_id FROM memory_heads WHERE project_id = ?1",
+            "SELECT version_id, memory_id, title FROM memory_heads WHERE project_id = ?1",
             [project.0.as_str()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
         .expect("version identity");
 
@@ -1462,29 +1522,14 @@ fn project_memory_reads_and_forget_verify_the_complete_head_projection() {
             [version_id.as_str()],
         )
         .expect("corrupt projected memory id");
-    assert!(matches!(
-        store.project_memory_full(
-            &project,
-            &session,
-            &actor(&session.0),
-            "complete-head",
-            None
-        ),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
-    assert!(matches!(
-        store.forget_project_memory(
-            &ForgetProjectMemoryRequest {
-                project_id: project.clone(),
-                session_id: session.clone(),
-                key: "complete-head".into(),
-                actor: actor(&session.0),
-                created_at: Utc.timestamp_millis_opt(1_700_000_001_000).unwrap(),
-            },
-            &DevelopmentNoopRedactor,
-        ),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
+    let report = store.verify_all().expect("doctor memory_id drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == "memory_head:00000000-0000-7000-8000-000000000001"),
+        "{report:?}"
+    );
     store
         .connection
         .execute(
@@ -1501,10 +1546,14 @@ fn project_memory_reads_and_forget_verify_the_complete_head_projection() {
             [version_id.as_str()],
         )
         .expect("corrupt projected project scope");
-    assert!(matches!(
-        store.project_memories(&project, &session, &actor(&session.0), None, None),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
+    let report = store.verify_all().expect("doctor scope drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == &format!("memory_head:{memory_id}")),
+        "{report:?}"
+    );
     store
         .connection
         .execute(
@@ -1514,21 +1563,31 @@ fn project_memory_reads_and_forget_verify_the_complete_head_projection() {
             params![project.0, version_id],
         )
         .expect("corrupt projected metadata");
-    assert!(matches!(
-        store.project_memory_full(
-            &project,
-            &session,
-            &actor(&session.0),
-            "complete-head",
-            None
-        ),
-        Err(StoreError::InvalidMemoryProjection(_))
-    ));
+    let report = store.verify_all().expect("doctor metadata drift");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == &format!("memory_head:{memory_id}")),
+        "{report:?}"
+    );
+    store
+        .connection
+        .execute(
+            "UPDATE memory_heads SET title = ?1, delivery = 'on_demand'
+             WHERE version_id = ?2",
+            params![original_title, version_id],
+        )
+        .expect("restore projected metadata");
+    let report = store.verify_all().expect("healthy after restore");
+    assert!(report.is_healthy(), "{report:?}");
 }
 
 #[test]
-fn project_memory_unique_key_refuses_typed_when_head_is_missing() {
-    let mut store = SqliteStore::open_in_memory().expect("store");
+fn doctor_and_repair_flag_missing_durable_memory_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("engram.db");
+    let mut store = SqliteStore::open(&database).expect("store");
     let project = ProjectId("project-memory-missing-head".into());
     let session = SessionId("memory-missing-head-session".into());
     let request = project_memory_request(
@@ -1548,23 +1607,153 @@ fn project_memory_unique_key_refuses_typed_when_head_is_missing() {
             [project.0.as_str()],
         )
         .expect("delete durable head fixture");
+    let report = store.verify_all().expect("doctor missing head");
+    assert!(
+        report
+            .invalid_objects
+            .iter()
+            .any(|item| item == "memory_head:missing:project-memory-missing-head:reserved-key"),
+        "{report:?}"
+    );
+    drop(store);
     assert!(matches!(
-        store.remember_project_memory(&request, &DevelopmentNoopRedactor),
+        SqliteStore::repair_rebuildable_projections(&database),
         Err(StoreError::InvalidMemoryProjection(message))
-            if message.contains("durable head is missing")
+            if message.contains("durable memory heads are invalid")
     ));
-    assert_eq!(
+}
+
+#[test]
+fn project_memory_heads_queries_use_declared_indexes_without_memory_heads_scans() {
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let project = ProjectId("project-memory-plans".into());
+    let session = SessionId("memory-plans-session".into());
+    let extended_year_ts: chrono::DateTime<Utc> = "+10000-01-01T00:00:00.123456789Z"
+        .parse()
+        .expect("parse extended ISO-8601 timestamp");
+    let mut request = project_memory_request(
+        &project.0,
+        &session.0,
+        Some("plan-key"),
+        "searchable projection content",
+        1_700_000_000_000,
+    );
+    request.created_at = extended_year_ts;
+    store
+        .remember_project_memory(&request, &DevelopmentNoopRedactor)
+        .expect("remember fixture");
+
+    // Verify signed-year/nanosecond RFC3339 timestamps round-trip losslessly
+    // across unfiltered list, FTS list, full read, and doctor.
+    let listed = store
+        .project_memories(&project, &session, &actor(&session.0), None, None)
+        .expect("unfiltered listing round-trips extended-year timestamp");
+    assert_eq!(listed.memories.len(), 1);
+    assert_eq!(listed.memories[0].remembered_at, extended_year_ts);
+    let searched = store
+        .project_memories(
+            &project,
+            &session,
+            &actor(&session.0),
+            Some("searchable"),
+            None,
+        )
+        .expect("FTS listing round-trips extended-year timestamp");
+    assert_eq!(searched.memories.len(), 1);
+    assert_eq!(searched.memories[0].remembered_at, extended_year_ts);
+    let full = store
+        .project_memory_full(&project, &session, &actor(&session.0), "plan-key", None)
+        .expect("full read round-trips extended-year timestamp");
+    assert_eq!(full.remembered_at, extended_year_ts);
+    assert!(store.verify_all().expect("doctor").is_healthy());
+
+    let explain = |sql: &str, bound: &[&dyn rusqlite::ToSql]| -> Vec<String> {
         store
             .connection
-            .query_row(
-                "SELECT COUNT(*) FROM objects
-                 WHERE object_kind = 'memory_version'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("count immutable versions"),
-        1
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain")
+            .query_map(bound, |row| row.get::<_, String>(3))
+            .expect("query explain")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect explain")
+    };
+    let assert_no_durable_memory_heads = |plan: &[String]| {
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains(" memory_heads") || step.starts_with("memory_heads")),
+            "production project-memory query must not scan memory_heads: {plan:?}"
+        );
+    };
+
+    let list_plan = explain(
+        super::read::PROJECT_MEMORY_LIST_UNFILTERED_SQL,
+        params![project.0.as_str(), 21_i64],
     );
+    assert!(
+        list_plan.iter().any(|step| {
+            step.contains("SEARCH project_memory_heads USING INDEX project_memory_heads_active_key")
+        }),
+        "{list_plan:?}"
+    );
+    assert!(
+        !list_plan
+            .iter()
+            .any(|step| step.contains("USE TEMP B-TREE")),
+        "{list_plan:?}"
+    );
+    assert_no_durable_memory_heads(&list_plan);
+
+    let after_plan = explain(
+        super::read::PROJECT_MEMORY_LIST_UNFILTERED_AFTER_SQL,
+        params![project.0.as_str(), "a", 21_i64],
+    );
+    assert!(
+        after_plan.iter().any(|step| {
+            step.contains(
+                "SEARCH project_memory_heads USING INDEX project_memory_heads_active_key (project_id=? AND project_key>?)",
+            )
+        }),
+        "{after_plan:?}"
+    );
+    assert!(
+        !after_plan
+            .iter()
+            .any(|step| step.contains("USE TEMP B-TREE")),
+        "{after_plan:?}"
+    );
+    assert_no_durable_memory_heads(&after_plan);
+
+    let fts_plan = explain(
+        super::read::PROJECT_MEMORY_LIST_FTS_SQL,
+        params![
+            project.0.as_str(),
+            "\"searchable\"",
+            "searchable",
+            "searchable",
+            21_i64
+        ],
+    );
+    assert!(
+        fts_plan.iter().any(|step| {
+            step.contains("SEARCH head USING INDEX project_memory_heads_version (version_id=?)")
+        }),
+        "{fts_plan:?}"
+    );
+    assert_no_durable_memory_heads(&fts_plan);
+
+    let key_plan = explain(
+        super::read::PROJECT_MEMORY_HEAD_BY_KEY_SQL,
+        params![project.0.as_str(), "plan-key"],
+    );
+    assert!(
+        key_plan.iter().any(|step| {
+            step.contains("SEARCH project_memory_heads USING INDEX")
+                && step.contains("(project_id=? AND project_key=?)")
+        }),
+        "{key_plan:?}"
+    );
+    assert_no_durable_memory_heads(&key_plan);
 }
 
 #[test]
@@ -1773,7 +1962,7 @@ fn project_memory_unique_index_collision_fails_closed_as_a_typed_refusal() {
             key,
         ),
         Err(StoreError::InvalidMemoryProjection(detail))
-            if detail == "project memory key is reserved but its durable head is missing"
+            if detail == "project memory uniqueness was violated without a canonical key binding"
     ));
 }
 

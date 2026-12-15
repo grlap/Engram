@@ -8,11 +8,11 @@ use super::{
     ObjectId, ObligationRuleSet, OpenWriteNeed, OptionalExtension, Path,
     ProjectPolicyAuthorityDecision, ProjectPolicyEpoch, ProjectPolicyOperation, SCHEMA_VERSION,
     SchemaComparison, SchemaDurability, SchemaOwner, Scope, SqliteStore, StoreError,
-    TransactionBehavior, Utc, current_schema_definition_issue,
+    TransactionBehavior, Utc, current_schema_definition_issue, derived_project_memory_head_rows_on,
     derived_project_memory_state_rows_on, describe_host_path_policy, different_build_store_error,
-    drop_schema_object, enum_name, open_sqlite_file, params, publish_without_replacing,
-    remove_store_files, require_current_schema_marker, schema_cookie, store_sidecars,
-    unique_sibling_path, validate_keyed_project_memory_shape, work,
+    drop_schema_object, enum_name, load_project_memory_head_rows_on, open_sqlite_file, params,
+    publish_without_replacing, remove_store_files, require_current_schema_marker, schema_cookie,
+    store_sidecars, unique_sibling_path, validate_keyed_project_memory_shape, work,
 };
 
 #[cfg(test)]
@@ -1402,6 +1402,7 @@ impl SqliteStore {
                  UNIQUE(session_id, operation, idempotency_key)
              ) STRICT;",
             )?;
+            connection.execute_batch(super::PROJECT_MEMORY_HEADS_DDL)?;
             connection.execute_batch(super::VERIFICATION_APPLICABILITY_DDL)?;
             #[cfg(test)]
             if fail_cold_schema_after_ddl() && !building_schema_reference() {
@@ -1995,6 +1996,7 @@ impl SqliteStore {
                  change_position INTEGER NOT NULL CHECK(change_position >= 0)
              ) STRICT;",
         )?;
+        connection.execute_batch(super::PROJECT_MEMORY_HEADS_DDL)?;
         connection.execute_batch(super::VERIFICATION_APPLICABILITY_DDL)?;
         Ok(())
     }
@@ -2014,10 +2016,12 @@ impl SqliteStore {
             )));
         }
         Self::rebuild_object_fts_from_heads_on(connection)?;
+        Self::rebuild_project_memory_heads_on(connection)?;
         Self::rebuild_project_memory_state_on(connection)?;
         let mut checked = 0;
         let mut invalid = Vec::new();
         Self::verify_object_fts_on(connection, &mut checked, &mut invalid)?;
+        Self::verify_project_memory_heads_on(connection, &mut checked, &mut invalid)?;
         Self::verify_project_memory_state_on(connection, &mut checked, &mut invalid)?;
         if !invalid.is_empty() {
             return Err(StoreError::InvalidMemoryProjection(format!(
@@ -2070,6 +2074,7 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
 
+        let mut seen_project_keys = std::collections::BTreeSet::new();
         for stored in rows {
             *checked += 1;
             let record = format!("memory_head:{}", stored.memory_id);
@@ -2086,6 +2091,15 @@ impl SqliteStore {
                                 stored.memory_id, version_id
                             ))
                         })?;
+                // Record presence of the durable head row as soon as its
+                // canonical version decodes, so a drifted head reports only
+                // its own `memory_head:<id>` finding rather than a false
+                // `memory_head:missing:<project>:<key>`.
+                if let (Some(key), Scope::Project { project }) =
+                    (&version.project_key, &version.scope)
+                {
+                    seen_project_keys.insert((project.0.clone(), key.clone()));
+                }
                 let assertion: MemoryAssertionEvent =
                     Self::get_typed_object_on(connection, &assertion_id, "memory_assertion_event")?
                         .ok_or_else(|| {
@@ -2110,12 +2124,43 @@ impl SqliteStore {
                 if let (Some(key), Scope::Project { project }) =
                     (&version.project_key, &version.scope)
                 {
-                    super::project_memory::lookup_project_memory_on(connection, project, key)?;
+                    let history =
+                        super::project_memory::project_memory_history_on(connection, project, key)?;
+                    if history.last().is_none_or(|entry| {
+                        entry.version_id != version_id
+                            || entry.assertion_id != assertion_id
+                            || entry.assertion != assertion
+                    }) {
+                        return Err(StoreError::InvalidMemoryProjection(
+                            "project memory head is not the current canonical revision".into(),
+                        ));
+                    }
                 }
                 Ok(())
             })();
             if valid.is_err() {
                 invalid.push(record);
+            }
+        }
+        let canonical_keys = connection
+            .prepare(
+                "SELECT DISTINCT
+                     json_extract(canonical_json, '$.scope.project'),
+                     json_extract(canonical_json, '$.project_key')
+                 FROM objects INDEXED BY objects_project_memory_key
+                 WHERE object_kind = 'memory_version'
+                   AND json_extract(canonical_json, '$.scope.kind') = 'project'
+                   AND json_type(canonical_json, '$.project_key') = 'text'
+                 ORDER BY 1, 2",
+            )?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (project_id, key) in canonical_keys {
+            if !seen_project_keys.contains(&(project_id.clone(), key.clone())) {
+                *checked += 1;
+                invalid.push(format!("memory_head:missing:{project_id}:{key}"));
             }
         }
         Ok(())
@@ -2213,6 +2258,104 @@ impl SqliteStore {
              SELECT version_id, title, body FROM memory_heads ORDER BY version_id",
             [],
         )?;
+        Ok(())
+    }
+
+    pub(super) fn rebuild_project_memory_heads_on(
+        connection: &Connection,
+    ) -> Result<(), StoreError> {
+        connection.execute("DELETE FROM project_memory_heads", [])?;
+        for row in derived_project_memory_head_rows_on(connection)? {
+            connection.execute(
+                "INSERT INTO project_memory_heads (
+                     project_id, project_key, memory_id, version_id, assertion_id,
+                     status, revision, first_line, remembered_at, actor_id,
+                     actor_context, retiring_target_json, retiring_target_dropped_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    row.project_id,
+                    row.project_key,
+                    row.memory_id,
+                    row.version_id,
+                    row.assertion_id,
+                    row.status,
+                    row.revision,
+                    row.first_line,
+                    row.remembered_at,
+                    row.actor_id,
+                    row.actor_context,
+                    row.retiring_target_json,
+                    row.retiring_target_dropped_json,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_project_memory_heads_on(
+        connection: &Connection,
+        checked: &mut usize,
+        invalid: &mut Vec<String>,
+    ) -> Result<(), StoreError> {
+        let keys = connection
+            .prepare(
+                "SELECT DISTINCT
+                     json_extract(canonical_json, '$.scope.project'),
+                     json_extract(canonical_json, '$.project_key')
+                 FROM objects INDEXED BY objects_project_memory_key
+                 WHERE object_kind = 'memory_version'
+                   AND json_extract(canonical_json, '$.scope.kind') = 'project'
+                   AND json_type(canonical_json, '$.project_key') = 'text'
+                 ORDER BY 1, 2",
+            )?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expected = Vec::with_capacity(keys.len());
+        let mut canonical_valid = true;
+        for (project_raw, key) in keys {
+            let project_id = crate::domain::ProjectId(project_raw.clone());
+            if let Ok(row) = (|| -> Result<super::ProjectMemoryHeadRow, StoreError> {
+                let history = super::project_memory::project_memory_history_on(
+                    connection,
+                    &project_id,
+                    &key,
+                )?;
+                let head = history.last().ok_or_else(|| {
+                    StoreError::InvalidMemoryProjection(format!(
+                        "project memory {key:?} has no canonical head"
+                    ))
+                })?;
+                let meta = super::ProjectMemoryHeadMeta {
+                    revision: super::project_memory::history_revision(&history)?,
+                    retiring_target_dropped: super::project_memory::retiring_target_dropped(
+                        &history,
+                        history.len() - 1,
+                    ),
+                };
+                super::project_memory::project_memory_head_row_from_parts(
+                    &project_id,
+                    &key,
+                    &head.version_id,
+                    &head.assertion_id,
+                    &head.version,
+                    &head.assertion,
+                    &meta,
+                )
+            })() {
+                expected.push(row);
+            } else {
+                canonical_valid = false;
+                *checked += 1;
+                invalid.push(format!("project_memory_head:{project_raw}:{key}"));
+            }
+        }
+        let actual = load_project_memory_head_rows_on(connection)?;
+        *checked += expected.len().max(actual.len());
+        if canonical_valid && actual != expected {
+            invalid.push("project_memory_heads:projection_binding".into());
+        }
         Ok(())
     }
 

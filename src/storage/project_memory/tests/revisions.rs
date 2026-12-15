@@ -464,7 +464,7 @@ fn concurrent_memory_revisions_with_expected_basis_have_one_typed_winner() {
 }
 
 #[test]
-fn invalid_memory_revision_parent_refuses_reads_and_doctor_does_not_accept_the_head() {
+fn invalid_memory_revision_parent_refuses_writes_and_doctor_does_not_accept_the_head() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let first =
         project_memory_request("revision-invalid", "author", Some("rule"), "original", 1000);
@@ -493,14 +493,16 @@ fn invalid_memory_revision_parent_refuses_reads_and_doctor_does_not_accept_the_h
     )
     .unwrap();
     let before = crate::storage::test_database_shape_snapshot(&store.connection);
+    let mut revise = project_memory_request(
+        "revision-invalid",
+        "author",
+        Some("rule"),
+        "next revision",
+        2000,
+    );
+    revise.revise = true;
     assert!(matches!(
-        store.project_memory_full(
-            &first.project_id,
-            &first.session_id,
-            &first.actor,
-            "rule",
-            None
-        ),
+        store.remember_project_memory(&revise, &DevelopmentNoopRedactor),
         Err(StoreError::InvalidMemoryProjection(_))
     ));
     let observed = store.verify_all().unwrap().invalid_objects;
