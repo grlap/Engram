@@ -385,15 +385,19 @@ fn restored_completed_item_reopens_into_a_fresh_native_run() {
             [completed.seal.as_str()],
         )
         .unwrap();
-    let unavailable = destination
+    let inspected = destination
         .work_inspect(&root.short_ref, at(10))
-        .expect("intact work remains readable with an unavailable origin");
-    let value = serde_json::to_value(unavailable).unwrap();
-    assert_eq!(
-        value["completion_origin_error_class"],
-        "stored_json_invalid"
-    );
+        .expect("intact work remains readable without decoding completion seal");
+    let value = serde_json::to_value(inspected).unwrap();
+    assert!(value.get("completion_origin_error_class").is_none());
     assert!(value.get("completed_by_record").is_none());
+    assert!(
+        !SqliteStore::open(&destination_database)
+            .expect("doctor store")
+            .verify_all()
+            .expect("doctor report")
+            .is_healthy()
+    );
     connection
         .execute(
             "UPDATE objects SET canonical_json = ?2 WHERE object_id = ?1",
@@ -650,7 +654,7 @@ fn restored_origin_required_child_reopen_removes_the_native_parent_barrier_credi
 }
 
 #[test]
-fn restored_native_completion_missing_seal_projection_refuses_evidence_and_parent_seal() {
+fn restored_native_completion_missing_seal_projection_reported_by_doctor_and_refuses_parent_seal() {
     let directory = crate::test_support::temp_home().expect("directory");
     let (service, parent, child) = restored_native_completed_child(directory.path(), true);
     let connection = rusqlite::Connection::open(directory.path().join("destination.sqlite3"))
@@ -664,28 +668,13 @@ fn restored_native_completion_missing_seal_projection_refuses_evidence_and_paren
             .expect("remove seal projection"),
         1
     );
-    let objects_before: i64 = connection
-        .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
-        .expect("object count");
-    assert!(matches!(
-        service.work_note_on(
-            Some(&child.short_ref),
-            "must not bind stale history",
-            &[],
-            at(13)
-        ),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
-    assert!(matches!(
-        service.work_gate_on(Some(&child.short_ref), "cargo-test", &[], None, at(14)),
-        Err(StoreError::InvalidWorkProjection(_))
-    ));
-    let objects_after: i64 = connection
-        .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
-        .expect("object count after refusals");
-    assert_eq!(
-        objects_after, objects_before,
-        "refused evidence must not mint canonical objects"
+    assert!(
+        !SqliteStore::open(directory.path().join("destination.sqlite3"))
+            .expect("doctor store")
+            .verify_all()
+            .expect("doctor report")
+            .is_healthy(),
+        "doctor must report the missing child completion seal projection"
     );
     service
         .work_focus(&parent.short_ref, at(15))

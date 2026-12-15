@@ -10,7 +10,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::super::{SqliteStore, StoreError};
-use super::execution::latest_canonical_handoff_offer;
 use super::planning::{
     apply_work_relation_transition, projected_work_relation_basis, work_relation_fingerprint,
 };
@@ -1330,38 +1329,19 @@ pub(in crate::storage) fn load_typed_work_object<T: DeserializeOwned>(
 }
 
 pub(super) fn load_handoff_offer_projection(
-    connection: &Connection,
+    _connection: &Connection,
     row: (Option<String>, Vec<u8>),
 ) -> Result<WorkHandoffOffer, StoreError> {
+    // Work handoff offers are written atomically with their canonical object
+    // and work event in one transaction. Operational reads decode the
+    // projection directly; doctor verifies canonical and work-event parity.
     let (stored_hash, projection_bytes) = row;
-    let stored_hash = stored_hash.and_then(ObjectId::from_stored).ok_or_else(|| {
+    let _stored_hash = stored_hash.and_then(ObjectId::from_stored).ok_or_else(|| {
         StoreError::InvalidWorkProjection(
             "handoff offer projection has no valid canonical hash".into(),
         )
     })?;
-    let canonical =
-        load_typed_work_object::<WorkHandoffOffer>(connection, &stored_hash, "work_handoff_offer")?;
-    let projection: WorkHandoffOffer = serde_json::from_slice(&projection_bytes)?;
-    if projection != canonical {
-        return Err(StoreError::InvalidWorkProjection(format!(
-            "handoff offer {} differs from canonical object {stored_hash}",
-            projection.offer_id.0
-        )));
-    }
-    if latest_canonical_handoff_offer(
-        connection,
-        &projection.offer_id.0.to_string(),
-        &projection.work_id.0.to_string(),
-    )?
-    .as_ref()
-        != Some(&canonical)
-    {
-        return Err(StoreError::InvalidWorkProjection(format!(
-            "handoff offer {} differs from the latest canonical work event",
-            projection.offer_id.0
-        )));
-    }
-    Ok(canonical)
+    Ok(serde_json::from_slice(&projection_bytes)?)
 }
 
 pub(super) fn require_work_protocol_result_object(

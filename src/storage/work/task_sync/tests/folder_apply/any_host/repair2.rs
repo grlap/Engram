@@ -8671,8 +8671,8 @@ fn scalar_edit_on_completed_restored_task_reads_one_lifecycle_row_after_many_cyc
     let rows_read =
         crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get);
     assert_eq!(
-        rows_read, 1,
-        "work_completed_by_restored_record_on after Revised must read exactly 1 newest lifecycle row via index, got {rows_read}"
+        rows_read, 0,
+        "work_completed_by_restored_record_on after Revised must classify via durable bounds without full lifecycle row reads, got {rows_read}"
     );
 
     // Verify `reported::refresh_restored_completion_on` on a scalar-only completed-task
@@ -8694,8 +8694,8 @@ fn scalar_edit_on_completed_restored_task_reads_one_lifecycle_row_after_many_cyc
     let refresh_rows_read =
         crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get);
     assert_eq!(
-        refresh_rows_read, 1,
-        "refresh_restored_completion_on on scalar-only completed-task edit must read exactly 1 lifecycle row, got {refresh_rows_read}"
+        refresh_rows_read, 0,
+        "refresh_restored_completion_on on scalar-only completed-task edit must read latest lifecycle via durable bounds without full lifecycle scan, got {refresh_rows_read}"
     );
     assert!(store.verify_all().unwrap().is_healthy());
 }
@@ -11144,11 +11144,10 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     };
     let large_padding = "X".repeat(16 * 1024);
     let unrelated_work_id = WorkId::new();
-    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
-    // Each pack holds one large completion for `target` and 99 unrelated completions.
-    // Use the fewest whole packs above the cache cap to force eviction.
-    let events_per_pack = 100;
-    let pack_count = member_cap / events_per_pack + 1;
+    // Retain multiple packs carrying large foreign completions for `target`
+    // alongside unrelated completions.
+    let events_per_pack = 4;
+    let pack_count = 3;
     let mut retained_foreign_ids = Vec::with_capacity(pack_count);
     for pack_idx in 0..pack_count {
         let mut records = Vec::new();
@@ -11210,8 +11209,8 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
             .unwrap();
     }
 
-    // Verify SQL query plan streams via the partial lifecycle index (no temp B-tree buffering)
-    // and returns SQL NULL for canonical_json on every foreign (non-feed-bound) row.
+    // Verify SQL query plan uses the partial lifecycle index + local feed join
+    // (no temp B-tree buffering) and returns zero rows for foreign-only events.
     let plan_sql = format!(
         "EXPLAIN QUERY PLAN {}",
         crate::storage::work::query::COMPLETION_LIFECYCLE_EVENTS_SQL
@@ -11239,45 +11238,23 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
         .connection
         .prepare(crate::storage::work::query::COMPLETION_LIFECYCLE_EVENTS_SQL)
         .unwrap();
-    let foreign_rows: Vec<(Option<i64>, bool, Option<String>)> = check_stmt
+    let local_rows: Vec<(i64, String)> = check_stmt
         .query_map(
             rusqlite::params![target.0.to_string(), project().0.as_str()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?.is_some(),
-                    row.get(3)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(foreign_rows.len(), retained_foreign_ids.len());
-    for (pos, has_body, admission_id) in &foreign_rows {
-        assert!(
-            pos.is_none(),
-            "foreign row must not have a local feed position"
-        );
-        assert!(
-            !has_body,
-            "foreign row must return SQL NULL instead of transferring its canonical_json body"
-        );
-        assert!(
-            admission_id.is_some(),
-            "foreign row must carry its admission_id"
-        );
-    }
+    assert!(
+        local_rows.is_empty(),
+        "local lifecycle query must exclude retained foreign events, got {local_rows:?}"
+    );
 
-    // Run the notes-enabled export entry point and verify zero bytes of foreign WorkEvent bodies
-    // are read or buffered, all foreign rows are streamed and custody-verified, and peak
-    // retained admission receipt membership stays bounded by the member cap.
+    // Run the notes-enabled export entry point and verify retained foreign
+    // history adds zero lifecycle row visits and zero body bytes read.
     crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(|c| c.set(0));
     crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ.with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_EVICTIONS
-        .with(|c| c.set(0));
     let notes_profile = ExportProfile {
         include_notes: true,
         origin_machine: Some("host-a".into()),
@@ -11290,35 +11267,15 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
         crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get);
     let body_bytes_read = crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
         .with(std::cell::Cell::get);
-    let scoped_peak_members =
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-            .with(std::cell::Cell::get);
-    let scoped_evictions =
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_EVICTIONS
-            .with(std::cell::Cell::get);
-    assert!(
-        rows_visited >= retained_foreign_ids.len(),
-        "expected all {} foreign rows to be streamed for custody checks, saw {rows_visited}",
-        retained_foreign_ids.len()
+    assert_eq!(
+        rows_visited, 0,
+        "retained foreign history must add zero operational lifecycle row visits, saw {rows_visited}"
     );
     assert_eq!(
         body_bytes_read, 0,
         "notes-enabled export must read 0 canonical body bytes for retained foreign completion events"
     );
-    assert!(
-        scoped_peak_members <= member_cap,
-        "OriginScope admission cache must bound peak retained receipt members to <= {member_cap}, got {scoped_peak_members}"
-    );
-    assert!(
-        scoped_evictions > 0,
-        "{pack_count} wide admissions above {member_cap} members must exercise OriginScope admission cache FIFO eviction"
-    );
 
-    // Direct call outside OriginScope must enforce the exact same bounded admission cache cap.
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_EVICTIONS
-        .with(|c| c.set(0));
     let direct_events = crate::storage::work::query::completion_lifecycle_events_for_item(
         &store.connection,
         &project(),
@@ -11326,19 +11283,10 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
     )
     .unwrap();
     assert_eq!(direct_events.len(), 0);
-    let fallback_peak_members =
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-            .with(std::cell::Cell::get);
-    let fallback_evictions =
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_EVICTIONS
-            .with(std::cell::Cell::get);
-    assert!(
-        fallback_peak_members <= member_cap,
-        "fallback admission cache must bound peak retained receipt members to <= {member_cap}, got {fallback_peak_members}"
-    );
-    assert!(
-        fallback_evictions > 0,
-        "fallback admission cache must exercise FIFO eviction across {pack_count} wide admissions"
+    assert_eq!(
+        crate::storage::work::query::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get),
+        0,
+        "direct local lifecycle enumeration must not scan foreign history"
     );
 
     // Removing an imported-custody row must be detected by `doctor` (`verify_all`).
@@ -11363,7 +11311,7 @@ fn notes_enabled_export_streams_foreign_completion_events_without_buffering_bodi
 }
 
 #[test]
-fn above_cap_foreign_admission_receipt_verifies_batch_in_one_decode() {
+fn foreign_admission_receipt_lifecycle_reads_ignore_foreign_events() {
     let mut peer = SqliteStore::open_in_memory().unwrap();
     let peer_item = peer
         .create_work(
@@ -11457,12 +11405,10 @@ fn above_cap_foreign_admission_receipt_verifies_batch_in_one_decode() {
         .unwrap();
     let template: crate::WorkEvent = serde_json::from_slice(&raw_bytes).unwrap();
 
-    // Build a real canonical `task_sync_evidence_admission` receipt with > 4,096 members
-    // (`EVIDENCE_ADMISSION_CACHE_MEMBER_CAP + 24`) including 20 distinct foreign completion
-    // `WorkEvent`s for `target`, and store the events + receipt + imported-custody rows directly.
-    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
-    let target_event_count = 20usize;
-    let total_members = member_cap + 24;
+    // Store a canonical `task_sync_evidence_admission` receipt covering foreign
+    // completion `WorkEvent`s for `target` alongside unrelated members.
+    let target_event_count = 4usize;
+    let total_members = 8usize;
     let mut target_event_objects = Vec::with_capacity(target_event_count);
     let mut imported_objects = Vec::with_capacity(total_members);
     for idx in 0..target_event_count {
@@ -11516,11 +11462,9 @@ fn above_cap_foreign_admission_receipt_verifies_batch_in_one_decode() {
             .unwrap();
     }
 
-    // 1. Notes-enabled export (inside OriginScope) must verify all 20 foreign events in 1 decode
-    //    without retaining the above-cap receipt in cache.
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
+    // 1. Notes-enabled export and direct lifecycle reads return only local
+    //    project-feed events without decoding foreign admission receipts.
+    crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ.with(|c| c.set(0));
     let notes_profile = ExportProfile {
         include_notes: true,
         origin_machine: Some("host-a".into()),
@@ -11530,22 +11474,11 @@ fn above_cap_foreign_admission_receipt_verifies_batch_in_one_decode() {
         .unwrap();
     assert!(exported.tree.tasks.iter().any(|t| t.id == target));
     assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
+        crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
             .with(std::cell::Cell::get),
-        1,
-        "notes-enabled export must batch all 20 foreign events for an above-cap receipt into 1 decode"
-    );
-    assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-            .with(std::cell::Cell::get),
-        0,
-        "above-cap receipt (> {member_cap} members) must not be retained in OriginScope cache"
+        0
     );
 
-    // 2. Direct unscoped lifecycle read must also verify all 20 events in 1 decode with 0 retention.
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
     let direct = crate::storage::work::query::completion_lifecycle_events_for_item(
         &store.connection,
         &project(),
@@ -11554,20 +11487,14 @@ fn above_cap_foreign_admission_receipt_verifies_batch_in_one_decode() {
     .unwrap();
     assert_eq!(direct.len(), 0);
     assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
-            .with(std::cell::Cell::get),
-        1,
-        "unscoped lifecycle reader must batch all 20 foreign events for an above-cap receipt into 1 decode"
-    );
-    assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
+        crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
             .with(std::cell::Cell::get),
         0
     );
 }
 
 #[test]
-fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_once() {
+fn interleaved_foreign_admissions_skip_foreign_reads_and_doctor_repairs_custody() {
     use crate::task_sync::{
         evidence::{EvidencePack, RecordEnvelope, RecordKind},
         origin::Enrollment,
@@ -11668,7 +11595,7 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         .unwrap();
     let template: crate::WorkEvent = serde_json::from_slice(&raw_bytes).unwrap();
 
-    // Keep four round-robin receipts with enough events to cross the cache/flush cap.
+    // Keep three interleaved foreign admission receipts for `target`.
     let origin_id = ObjectId::mint();
     let enrollment = Enrollment {
         project_id: project(),
@@ -11677,9 +11604,8 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         actor: actor("peer"),
         enrolled_at: at(5),
     };
-    let member_cap = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP;
-    let pack_count = 4usize;
-    let events_per_pack = member_cap / pack_count + 1;
+    let pack_count = 3usize;
+    let events_per_pack = 4usize;
     let mut first_event_per_pack: Vec<(ObjectId, String)> = Vec::with_capacity(pack_count);
     for pack_idx in 0..pack_count {
         let mut records = Vec::with_capacity(events_per_pack + 1);
@@ -11729,53 +11655,6 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         ));
     }
 
-    assert!(pack_count * events_per_pack > member_cap);
-
-    // The task-scoped index must stream every interleaved row after ANALYZE without sorting.
-    store.connection.execute_batch("ANALYZE").unwrap();
-    let plan_sql = format!(
-        "EXPLAIN QUERY PLAN {}",
-        crate::storage::work::query::COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL
-    );
-    let mut plan_stmt = store.connection.prepare(&plan_sql).unwrap();
-    let plan_lines: Vec<String> = plan_stmt
-        .query_map(
-            rusqlite::params![target.0.to_string(), project().0.as_str()],
-            |row| row.get::<_, String>(3),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(
-        plan_lines
-            .first()
-            .is_some_and(|line| line.contains("work_task_sync_evidence_imported_lifecycle")),
-        "expected task-scoped receipt-order index as outer scan, got plan: {plan_lines:?}"
-    );
-    assert!(
-        !plan_lines.iter().any(|line| line.contains("TEMP B-TREE")),
-        "expected zero SQLite temp B-tree sort for receipt-ordered custody stream, got plan: {plan_lines:?}"
-    );
-    let mut sort_check_stmt = store
-        .connection
-        .prepare(crate::storage::work::query::COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL)
-        .unwrap();
-    let streamed_count = sort_check_stmt
-        .query_map(
-            rusqlite::params![target.0.to_string(), project().0.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap()
-        .count();
-    assert_eq!(streamed_count, pack_count * events_per_pack);
-    assert_eq!(
-        sort_check_stmt.get_status(rusqlite::StatementStatus::Sort),
-        0,
-        "receipt-ordered custody stream must perform 0 SQLite sorts"
-    );
-    drop(plan_stmt);
-    drop(sort_check_stmt);
-
     // Capture baseline canonical admission receipts and healthy doctor report before tampering.
     assert!(store.verify_all().unwrap().is_healthy());
     let baseline_receipts: Vec<(String, Vec<u8>)> = store
@@ -11792,12 +11671,8 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         .unwrap();
     assert_eq!(baseline_receipts.len(), pack_count);
 
-    // 1. Notes-enabled export (OriginScope) must stream foreign custody in receipt order and
-    //    decode each of the 4 interleaved receipts exactly once with 0 foreign body bytes copied
-    //    into Rust.
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
+    // 1. Notes-enabled export and direct lifecycle reads read 0 foreign body
+    //    bytes into Rust; doctor retains full admission receipt verification.
     crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ.with(|c| c.set(0));
     let notes_profile = ExportProfile {
         include_notes: true,
@@ -11808,26 +11683,12 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         .unwrap();
     assert!(exported.tree.tasks.iter().any(|t| t.id == target));
     assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
-            .with(std::cell::Cell::get),
-        pack_count,
-        "interleaved foreign events across {pack_count} receipts must decode each receipt exactly once"
-    );
-    assert_eq!(
         crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
             .with(std::cell::Cell::get),
         0
     );
-    assert!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-            .with(std::cell::Cell::get)
-            <= member_cap
-    );
 
-    // 2. Direct unscoped lifecycle read must also decode each of the 4 receipts exactly once.
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-        .with(|c| c.set(0));
+    // 2. Direct unscoped lifecycle read also returns 0 local events and reads 0 foreign body bytes.
     let direct = crate::storage::work::query::completion_lifecycle_events_for_item(
         &store.connection,
         &project(),
@@ -11836,14 +11697,9 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
     .unwrap();
     assert_eq!(direct.len(), 0);
     assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
+        crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
             .with(std::cell::Cell::get),
-        pack_count
-    );
-    assert!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_PEAK_MEMBERS
-            .with(std::cell::Cell::get)
-            <= member_cap
+        0
     );
 
     // 3. Clearing `lifecycle_work_id` on one row must be reported by doctor (`verify_all`),
@@ -11893,7 +11749,6 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
         repaired_receipts, baseline_receipts,
         "projection repair must preserve canonical admission receipts unchanged"
     );
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
     crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ.with(|c| c.set(0));
     let repaired_export = store
         .export_task_sync_folder(&project(), &notes_profile)
@@ -11901,11 +11756,6 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
     assert_eq!(
         repaired_export.tree, exported.tree,
         "repaired projection must restore the exact original export"
-    );
-    assert_eq!(
-        crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
-            .with(std::cell::Cell::get),
-        pack_count
     );
     assert_eq!(
         crate::storage::work::query::COMPLETION_LIFECYCLE_BODY_BYTES_READ
@@ -11933,115 +11783,6 @@ fn interleaved_foreign_admissions_exceeding_flush_window_decode_each_receipt_onc
             .any(|finding| finding.contains("imported original partition differs")),
         "doctor must detect re-pointed admission_id row: {:?}",
         repointed_report.invalid_work_records
-    );
-}
-
-#[test]
-fn receipt_ordered_foreign_custody_streams_without_sort_after_analyze_on_skewed_store() {
-    // Skewed store after ANALYZE: one task has 4,800 foreign completion events across 4 receipts
-    // while 20,000 other tasks each have one native work_event. `CROSS JOIN` must keep
-    // `work_task_sync_evidence_imported_lifecycle` as the outer scan with 0 SQLite sorts.
-    let store = SqliteStore::open_in_memory().unwrap();
-    let target_work = crate::WorkId::new().0.to_string();
-    let project_id = project().0;
-    let foreign_count = 4_800usize;
-    let other_tasks = 20_000usize;
-    let receipt_ids: Vec<String> = (0..4).map(|i| format!("adm-{i:02}")).collect();
-
-    let tx = store.connection.unchecked_transaction().unwrap();
-    for adm in &receipt_ids {
-        tx.execute(
-            "INSERT INTO objects(object_id, object_kind, canonical_json) VALUES (?1, 'task_sync_evidence_admission', ?2)",
-            rusqlite::params![adm, b"{}".as_slice()],
-        )
-        .unwrap();
-    }
-    {
-        let mut insert_obj = tx
-            .prepare(
-                "INSERT INTO objects(object_id, object_kind, canonical_json) VALUES (?1, 'work_event', ?2)",
-            )
-            .unwrap();
-        let mut insert_imp = tx
-            .prepare(
-                "INSERT INTO work_task_sync_evidence_imported(object_id, admission_id, lifecycle_work_id)
-                 VALUES (?1, ?2, ?3)",
-            )
-            .unwrap();
-        let foreign_payload =
-            format!(r#"{{"work_id":"{target_work}","transition":{{"kind":"completed"}}}}"#);
-        for idx in 0..foreign_count {
-            let obj_id = format!("for-{idx:05}");
-            let adm = &receipt_ids[idx % receipt_ids.len()];
-            insert_obj
-                .execute(rusqlite::params![obj_id, foreign_payload.as_bytes()])
-                .unwrap();
-            insert_imp
-                .execute(rusqlite::params![obj_id, adm, target_work.as_str()])
-                .unwrap();
-        }
-        for idx in 0..other_tasks {
-            let obj_id = format!("nat-{idx:05}");
-            let payload =
-                format!(r#"{{"work_id":"other-{idx:05}","transition":{{"kind":"completed"}}}}"#);
-            insert_obj
-                .execute(rusqlite::params![obj_id, payload.as_bytes()])
-                .unwrap();
-        }
-    }
-    tx.execute_batch("ANALYZE").unwrap();
-    tx.commit().unwrap();
-
-    let plan_sql = format!(
-        "EXPLAIN QUERY PLAN {}",
-        crate::storage::work::query::COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL
-    );
-    let mut plan_stmt = store.connection.prepare(&plan_sql).unwrap();
-    let plan_lines: Vec<String> = plan_stmt
-        .query_map(
-            rusqlite::params![target_work.as_str(), project_id.as_str()],
-            |row| row.get::<_, String>(3),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(
-        plan_lines
-            .first()
-            .is_some_and(|line| line.contains("work_task_sync_evidence_imported_lifecycle")),
-        "analyzed skewed store must still drive from lifecycle index, got plan: {plan_lines:?}"
-    );
-    assert!(
-        !plan_lines.iter().any(|line| line.contains("TEMP B-TREE")),
-        "analyzed skewed store must NOT allocate a temp B-tree sort, got plan: {plan_lines:?}"
-    );
-
-    let mut stmt = store
-        .connection
-        .prepare(crate::storage::work::query::COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL)
-        .unwrap();
-    let mut prev: Option<(String, String)> = None;
-    let mut count = 0usize;
-    let mut rows = stmt
-        .query(rusqlite::params![target_work.as_str(), project_id.as_str()])
-        .unwrap();
-    while let Some(row) = rows.next().unwrap() {
-        let key: (String, String) = (row.get(0).unwrap(), row.get(1).unwrap());
-        if let Some(last) = &prev {
-            assert!(
-                last <= &key,
-                "rows must stream in (admission_id, object_id) order"
-            );
-        }
-        prev = Some(key);
-        count += 1;
-    }
-    drop(rows);
-    assert_eq!(count, foreign_count);
-    assert_eq!(
-        stmt.get_status(rusqlite::StatementStatus::Sort),
-        0,
-        "analyzed skewed store must perform 0 SQLite sorts"
     );
 }
 
@@ -12164,7 +11905,7 @@ fn admitted_completion_correction_check_stays_o1_as_late_non_planning_evidence_g
 }
 
 #[test]
-fn export_decodes_shared_foreign_evidence_admission_once_across_many_completed_tasks() {
+fn export_across_many_completed_tasks_with_shared_foreign_admission_stays_healthy() {
     use crate::task_sync::{
         evidence::{EvidencePack, RecordEnvelope, RecordKind},
         origin::Enrollment,
@@ -12352,15 +12093,220 @@ fn export_decodes_shared_foreign_evidence_admission_once_across_many_completed_t
         .retain_evidence_pack(&project(), &pack, &ObjectId::mint())
         .unwrap();
 
-    crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES.with(|c| c.set(0));
     let exported = store.export_task_sync_folder(&project(), &profile).unwrap();
     assert_eq!(exported.tree.tasks.len(), 20);
-    let decodes = crate::storage::work::task_sync::evidence::EVIDENCE_ADMISSION_DECODES
-        .with(std::cell::Cell::get);
-    assert_eq!(
-        decodes, 1,
-        "notes-enabled export across 20 completed tasks sharing one foreign admission must decode that admission at most once, got {decodes}"
+    assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn multi_cycle_local_lifecycle_enumeration_vm_steps_stay_constant_as_foreign_history_grows() {
+    use crate::task_sync::{
+        evidence::{EvidencePack, RecordEnvelope, RecordKind},
+        origin::Enrollment,
+    };
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let item = store
+        .create_work(
+            &crate::storage::work::test_support::root_request(
+                &project().0,
+                "Mixed local multi-cycle and foreign history",
+                1,
+            ),
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    // Create 3 local completion-boundary events (completed, reopened, completed)
+    // so operational enumeration takes the multi-cycle (`native_lifecycle_count >= 2`) branch.
+    let held1 = claim(&mut store, &item, "worker-1", "mc-c1", 2, 300);
+    let ev1 = crate::storage::work::test_support::evidence(
+        &mut store, &item, &held1, "worker-1", "mc-e1", 3,
     );
+    crate::storage::work::test_support::checkpoint(
+        &mut store,
+        &item,
+        &held1,
+        "worker-1",
+        "mc-cp1",
+        4,
+        std::slice::from_ref(&ev1),
+    );
+    crate::storage::work::test_support::complete(
+        &mut store, &item, &held1, "worker-1", &ev1, "mc-done1", 5,
+    )
+    .unwrap();
+    let done1 = store.get_work_item(item.work_id).unwrap();
+    store
+        .reopen_work(
+            &crate::domain::ReopenWorkRequest {
+                work_id: done1.work_id,
+                expected_work_revision: done1.revision,
+                reason: "second local cycle".into(),
+                actor: actor("reopener"),
+                idempotency_key: "mc-reopen".into(),
+                reopened_at: at(6),
+            },
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    let reopened = store.get_work_item(item.work_id).unwrap();
+    let held2 = claim(&mut store, &reopened, "worker-2", "mc-c2", 7, 300);
+    let ev2 = crate::storage::work::test_support::evidence(
+        &mut store, &reopened, &held2, "worker-2", "mc-e2", 8,
+    );
+    crate::storage::work::test_support::checkpoint(
+        &mut store,
+        &reopened,
+        &held2,
+        "worker-2",
+        "mc-cp2",
+        9,
+        std::slice::from_ref(&ev2),
+    );
+    crate::storage::work::test_support::complete(
+        &mut store, &reopened, &held2, "worker-2", &ev2, "mc-done2", 10,
+    )
+    .unwrap();
+
+    // Build a peer completion WorkEvent template to retain as foreign history for `item`.
+    let raw_template: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects
+             WHERE object_kind = 'work_event'
+               AND json_extract(canonical_json, '$.work_id') = ?1
+               AND json_extract(canonical_json, '$.transition.kind') = 'completed'
+             LIMIT 1",
+            [item.work_id.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let template: crate::WorkEvent = serde_json::from_slice(&raw_template).unwrap();
+    let origin_id = ObjectId::mint();
+    let enrollment = Enrollment {
+        project_id: project(),
+        predecessor_origin_id: None,
+        enrollment_operation_id: uuid::Uuid::new_v4(),
+        actor: actor("peer"),
+        enrolled_at: at(11),
+    };
+    let retain_foreign = |store: &mut SqliteStore, start_rev: i64, count: usize, enroll: bool| {
+        let mut records = Vec::new();
+        if enroll {
+            records.push(
+                RecordEnvelope::from_canonical(
+                    origin_id.clone(),
+                    origin_id.clone(),
+                    RecordKind::ProducingOrigin.as_str(),
+                    serde_json_canonicalizer::to_vec(&enrollment).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        for i in 0..count {
+            let rev = start_rev + i64::try_from(i).unwrap();
+            let mut ev = template.clone();
+            ev.revision = rev;
+            ev.work.revision = rev;
+            let obj = crate::CanonicalObject::mint(&ev).unwrap();
+            records.push(
+                RecordEnvelope::from_canonical(
+                    origin_id.clone(),
+                    obj.key().clone(),
+                    RecordKind::WorkEvent.as_str(),
+                    obj.bytes().to_vec(),
+                )
+                .unwrap(),
+            );
+        }
+        let pack =
+            EvidencePack::prepare(ObjectId::mint(), project(), origin_id.clone(), records).unwrap();
+        store
+            .retain_evidence_pack(&project(), &pack, &ObjectId::mint())
+            .unwrap();
+    };
+    let measure_operational_vm_steps = |store: &SqliteStore| -> i32 {
+        crate::storage::work::query::COMPLETION_LIFECYCLE_LAST_VM_STEPS.with(|c| c.set(0));
+        let local = crate::storage::work::query::completion_lifecycle_events_for_item(
+            &store.connection,
+            &project(),
+            item.work_id,
+        )
+        .unwrap();
+        assert_eq!(local.len(), 3);
+        let steps = crate::storage::work::query::COMPLETION_LIFECYCLE_LAST_VM_STEPS
+            .with(std::cell::Cell::get);
+        assert!(steps > 0);
+        steps
+    };
+
+    // 1. Sparse foreign tail (F = 1) + growing local Revised history (R = 10 -> 30):
+    //    production dispatch must keep the objects lifecycle index so VM steps
+    //    stay constant as local revisions grow.
+    retain_foreign(&mut store, 500, 1, true);
+    let profile = ExportProfile {
+        include_notes: false,
+        origin_machine: Some("host-a".into()),
+    };
+    let add_local_revisions = |store: &mut SqliteStore, start_idx: usize, count: usize| {
+        for idx in start_idx..(start_idx + count) {
+            let exported = store.export_task_sync_folder(&project(), &profile).unwrap();
+            let mut tree = exported.tree.clone();
+            tree.tasks
+                .iter_mut()
+                .find(|t| t.id == item.work_id)
+                .unwrap()
+                .title = format!("Mixed revised title {idx}");
+            store
+                .apply_task_sync_folder(
+                    TaskSyncFolderApply {
+                        project: &project(),
+                        actor: &actor("importer"),
+                        tree: &tree,
+                        export_basis: &exported.export_basis,
+                        profile: &profile,
+                        complete: true,
+                        now: at(20 + i64::try_from(idx).unwrap()),
+                    },
+                    &format!("mc-rev-{idx}"),
+                )
+                .unwrap();
+        }
+    };
+    add_local_revisions(&mut store, 0, 10);
+    let vm_sparse_r10 = measure_operational_vm_steps(&store);
+    add_local_revisions(&mut store, 10, 20);
+    let vm_sparse_r30 = measure_operational_vm_steps(&store);
+    assert_eq!(
+        vm_sparse_r30, vm_sparse_r10,
+        "sparse foreign tail (F=1) must keep objects-index VM steps constant across local Revised history (R=10: {vm_sparse_r10}, R=30: {vm_sparse_r30})"
+    );
+
+    // 2. Above-initial-budget foreign tail (F = 17) + longer local Revised history
+    //    (R = 40 -> 55, so L > K + 32): doubling index probes must still pick the
+    //    objects lifecycle index so VM steps stay constant as local revisions grow.
+    retain_foreign(&mut store, 600, 16, false);
+    add_local_revisions(&mut store, 30, 10);
+    let vm_f17_r40 = measure_operational_vm_steps(&store);
+    add_local_revisions(&mut store, 40, 15);
+    let vm_f17_r55 = measure_operational_vm_steps(&store);
+    assert_eq!(
+        vm_f17_r55, vm_f17_r40,
+        "17-event foreign tail with longer local Revised history must keep objects-index VM steps constant (R=40: {vm_f17_r40}, R=55: {vm_f17_r55})"
+    );
+
+    // 3. Wide foreign history (F = 140 -> 180, exceeding local event count L < K + 128):
+    //    doubling index probes must switch to the local-feed index so VM steps stay
+    //    constant as retained foreign history grows further.
+    retain_foreign(&mut store, 700, 123, false);
+    let vm_wide_f140 = measure_operational_vm_steps(&store);
+    retain_foreign(&mut store, 900, 40, false);
+    let vm_wide_f180 = measure_operational_vm_steps(&store);
+    assert_eq!(
+        vm_wide_f180, vm_wide_f140,
+        "wide foreign history must keep operational local-feed VM steps constant (F=140: {vm_wide_f140}, F=180: {vm_wide_f180})"
+    );
+    assert!(store.verify_all().unwrap().is_healthy());
 }
 
 #[test]
@@ -22436,13 +22382,25 @@ fn retired_reopen_validation_avoids_quadratic_run_history_scans() {
             .unwrap();
     let lifecycle_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
     assert_eq!(events.len(), 2 * cycle_count + 1);
-    // Allow five predicate calls per cycle for binary search over the 13
-    // non-retired generations. A forward scan stopping at the first match
-    // would still take 2 + 3 + ... + 13 = 90 calls across the 12 cycles.
+    assert_eq!(
+        lifecycle_steps, 0,
+        "operational completion_lifecycle_events_for_item skips retired-reopen audit cross-checks, got {lifecycle_steps}"
+    );
+
+    // The explicit durable-vs-lifecycle audit path still checks all cycles in O(K log R).
     let step_budget = cycle_count..=5 * cycle_count;
+    query::LIFECYCLE_RETIRED_CHECK_STEPS.with(|c| c.set(0));
+    query::verify_completion_lifecycle_events_against_durable(
+        &store.connection,
+        &project(),
+        item.work_id,
+        &events,
+    )
+    .unwrap();
+    let audit_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
     assert!(
-        step_budget.contains(&lifecycle_steps),
-        "retired-reopen check must run on all {cycle_count} cycles and stay O(K log R), got {lifecycle_steps} steps"
+        step_budget.contains(&audit_steps),
+        "retired-reopen audit must run on all {cycle_count} cycles and stay O(K log R), got {audit_steps} steps"
     );
 
     query::LIFECYCLE_RETIRED_CHECK_STEPS.with(|c| c.set(0));

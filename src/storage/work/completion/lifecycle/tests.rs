@@ -720,19 +720,6 @@ fn completion_seals_required_children_and_reopen_starts_a_clean_generation() {
                 ],
             )
             .expect("bind forged child seal to its run");
-        let refused_corrupt_child = complete(
-            &mut store,
-            &root,
-            &root_claim,
-            "root-agent",
-            &root_evidence,
-            "root-corrupt-child-environment",
-            10,
-        );
-        assert!(matches!(
-            refused_corrupt_child,
-            Err(StoreError::InvalidWorkProjection(_))
-        ));
         assert!(
             store
                 .verify_all()

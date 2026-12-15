@@ -13,7 +13,6 @@ use super::feeds::{
     inspect_work_request, load_handoff_offer_projection, load_typed_work_object, replay_operation,
     request_object, run_feed_position_for_object_on,
 };
-use super::integrity::{expected_environment_projection, expected_verification_projection};
 use super::planning::{
     add_root_contribution, assert_actor_session, assert_revision, claim_expiry,
     expect_root_contributor, normalize_strings, normalize_text, persist_claim,
@@ -28,37 +27,39 @@ use super::query::{
 };
 use super::session::begin_work_protocol_attempt_on;
 use super::{
-    EvidenceProjectionRow, GateWorkProtocolAttempt, GateWorkProtocolIntent,
-    StoredWorkEvidenceSelectionRow, WorkEventDraft, WorkEvidenceProjectionSummary, WorkNoteCapture,
+    GateWorkProtocolAttempt, GateWorkProtocolIntent, WorkEventDraft, WorkEvidenceProjectionSummary,
+    WorkNoteCapture,
 };
 use crate::{
     CanonicalObject, ObjectId, RestoredWorkEvidence, WorkId,
     domain::{
         AcceptWorkHandoffRequest, ActorContext, AppendRestoredWorkGateRequest,
         CancelWorkHandoffRequest, ClaimNextReadyChildRequest, ClaimWorkRequest, CompletionSeal,
-        EnvironmentEvidence, FeedId, FeedPosition, GATE_EVIDENCE_SUMMARY, GateEvidenceRecord,
-        NextReadyChildClaim, OfferWorkHandoffRequest,
-        POST_COMPLETION_EVIDENCE_PROVENANCE_REFERENCE, POST_COMPLETION_EVIDENCE_PROVENANCE_SOURCE,
-        RecordGateEvidenceRequest, RecordRestoredWorkEvidenceRequest, RecordWorkEvidenceRequest,
-        RecordWorkNoteRequest, ReleaseWorkRequest, RestoredWorkEvidenceInput, RootExecution,
-        RootExecutionState, SCHEMA_VERSION, VerificationEvidence, WorkAvailability, WorkCheckpoint,
-        WorkClaim, WorkClaimId, WorkClaimState, WorkEvent, WorkEvidence, WorkEvidenceKind,
-        WorkHandoffOffer, WorkHandoffOfferId, WorkHandoffState, WorkItem, WorkLifecycle,
-        WorkRelease, WorkRun, WorkRunId, WorkRunState, WorkTransition,
-        normalize_gate_evidence_input, validate_gate_evidence_payload,
+        FeedId, FeedPosition, GATE_EVIDENCE_SUMMARY, GateEvidenceRecord, NextReadyChildClaim,
+        OfferWorkHandoffRequest, POST_COMPLETION_EVIDENCE_PROVENANCE_REFERENCE,
+        POST_COMPLETION_EVIDENCE_PROVENANCE_SOURCE, RecordGateEvidenceRequest,
+        RecordRestoredWorkEvidenceRequest, RecordWorkEvidenceRequest, RecordWorkNoteRequest,
+        ReleaseWorkRequest, RestoredWorkEvidenceInput, RootExecution, RootExecutionState,
+        SCHEMA_VERSION, WorkAvailability, WorkCheckpoint, WorkClaim, WorkClaimId, WorkClaimState,
+        WorkEvent, WorkEvidence, WorkEvidenceKind, WorkHandoffOffer, WorkHandoffOfferId,
+        WorkHandoffState, WorkItem, WorkLifecycle, WorkRelease, WorkRun, WorkRunId, WorkRunState,
+        WorkTransition, normalize_gate_evidence_input, validate_gate_evidence_payload,
     },
     memory::Redactor,
 };
 
 mod gate_evidence;
-use gate_evidence::validate_gate_evidence;
 pub(super) use gate_evidence::validate_gate_evidence_chain;
 #[cfg(test)]
 use gate_evidence::{LATEST_GATE_EVIDENCE_SQL, latest_gate_evidence_on};
 
 mod handoffs;
-pub(super) use handoffs::{latest_canonical_handoff_offer, live_handoff_on};
+#[cfg(test)]
+pub(super) use handoffs::latest_canonical_handoff_offer;
+pub(super) use handoffs::live_handoff_on;
 
+#[cfg(test)]
+use crate::domain::VerificationEvidence;
 #[cfg(test)]
 mod tests;
 

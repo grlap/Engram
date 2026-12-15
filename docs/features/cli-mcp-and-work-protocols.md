@@ -620,9 +620,10 @@ in `show` notes and peer `next` changes but never changes the frozen seal or
 adds a completion barrier. A new seal also declares environment schema V1 and
 cites the sorted, distinct environment-evidence ids at or before that cut. It
 refuses more than 64 environment records and never copies the component
-payload into the seal. A parent verifies required child seals transitively;
-every accepted seal carries the current obligation and environment schema
-bindings.
+payload into the seal. Operational parent completion cites committed direct
+required-child seals and verifies live required-child waivers, while `doctor`
+verifies required child seals transitively; every accepted seal carries the
+current obligation and environment schema bindings.
 
 Path-bearing host commands (`init`, `doctor`, `control`, `authority`,
 `control-policy`, `readiness`) resolve the project root's filesystem identity

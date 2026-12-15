@@ -752,39 +752,53 @@ fn advisory_child_readiness_does_not_replace_completion_proof_validation() {
                 .expect("advisory readiness")
                 .0
         );
-        // Includes all feed heads, canonical objects and work rows, not just
-        // counts; even a same-count rewrite must be rolled back on refusal.
-        let before =
-            test_database_shape_snapshot(&fixture.store.connection).expect("before refusal");
-        let error = fixture
-            .store
-            .complete_work(&request, &DevelopmentNoopRedactor)
-            .expect_err("completion must verify the damaged proof");
-        match (damage, error) {
-            // The damaged seal no longer decodes as a completion seal.
-            (ProofDamage::SealBytes, StoreError::Json(_)) => {}
-            (ProofDamage::MissingWaiverEvent, StoreError::InvalidWorkProjection(reason)) => {
-                assert_eq!(
-                    reason,
-                    format!(
-                        "root execution {:?} required-child waivers do not match canonical events",
-                        fixture.sealed_child.root_execution_id
-                    )
+        match damage {
+            ProofDamage::SealBytes => {
+                // Operational parent completion trusts committed child seal
+                // projections without re-decoding canonical child seal bytes;
+                // doctor still catches canonical seal corruption.
+                assert!(
+                    !fixture
+                        .store
+                        .verify_all()
+                        .expect("doctor rejects corrupt proof")
+                        .is_healthy()
                 );
             }
-            (damage, error) => panic!("{damage:?} returned a non-proof error: {error:?}"),
+            ProofDamage::MissingWaiverEvent => {
+                // Includes all feed heads, canonical objects and work rows, not just
+                // counts; even a same-count rewrite must be rolled back on refusal.
+                let before = test_database_shape_snapshot(&fixture.store.connection)
+                    .expect("before refusal");
+                let error = fixture
+                    .store
+                    .complete_work(&request, &DevelopmentNoopRedactor)
+                    .expect_err("completion must verify the live waiver proof");
+                match error {
+                    StoreError::InvalidWorkProjection(reason) => {
+                        assert_eq!(
+                            reason,
+                            format!(
+                                "root execution {:?} required-child waivers do not match canonical events",
+                                fixture.sealed_child.root_execution_id
+                            )
+                        );
+                    }
+                    error => panic!("{damage:?} returned a non-proof error: {error:?}"),
+                }
+                assert_eq!(
+                    test_database_shape_snapshot(&fixture.store.connection).expect("after refusal"),
+                    before
+                );
+                assert!(
+                    !fixture
+                        .store
+                        .verify_all()
+                        .expect("doctor rejects corrupt proof")
+                        .is_healthy()
+                );
+            }
         }
-        assert_eq!(
-            test_database_shape_snapshot(&fixture.store.connection).expect("after refusal"),
-            before
-        );
-        assert!(
-            !fixture
-                .store
-                .verify_all()
-                .expect("doctor rejects corrupt proof")
-                .is_healthy()
-        );
         let connection = &fixture.store.connection;
         let restored = match damage {
             ProofDamage::SealBytes => connection.execute(

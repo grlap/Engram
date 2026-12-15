@@ -486,17 +486,6 @@ pub(crate) struct WorkEvidenceProjectionSummary {
     pub run_position: i64,
 }
 
-struct StoredWorkEvidenceSelectionRow {
-    hash: String,
-    projected_work: String,
-    projected_run: String,
-    projected_kind: String,
-    projected_environment: Option<String>,
-    object_kind: Option<String>,
-    canonical_json: Option<Vec<u8>>,
-    run_position: Option<i64>,
-}
-
 #[cfg(test)]
 thread_local! {
     static WORK_EVENT_DECODE_COUNT: Cell<usize> = const { Cell::new(0) };

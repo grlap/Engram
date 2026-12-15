@@ -2,7 +2,7 @@
 
 use super::{
     Connection, HashMap, ObjectId, StoreError, WorkId, WorkObligationId, WorkObligationRecord,
-    WorkRunId, load_work_obligation_records_with_filter_on, work_obligation_run_id_on,
+    WorkRunId, audit_work_obligation_records_with_filter_on, work_obligation_run_id_on,
 };
 
 #[derive(Clone)]
@@ -81,7 +81,7 @@ impl<'a> ObligationAudit<'a> {
         let bindings = match self.runs.entry(run_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let records = load_work_obligation_records_with_filter_on(
+                let records = audit_work_obligation_records_with_filter_on(
                     self.connection,
                     run_id,
                     None,

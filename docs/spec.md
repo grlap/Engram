@@ -1101,7 +1101,9 @@ result recomputed from one coherent current snapshot. A new seal declares
 obligation schema V1 and binds every applicable definition to its satisfied,
 waived or displaced resolution, and declares environment schema V1 with the
 sorted, distinct environment-evidence ids at or before the exact dense cut,
-at most 64. Required child seals are decoded and checked recursively.
+at most 64. Operational completion cites committed direct required-child seals
+and verifies live required-child waivers; `doctor` decodes and verifies
+required child seals recursively.
 
 The transport may be an in-process API, native host integration, wrapper, or
 local gateway. The runtime owns notification delivery and action execution.

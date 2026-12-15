@@ -81,7 +81,7 @@ fn note_search_trusts_projection_while_detail_and_doctor_validate_producer() {
     let show_cost = cost::finish();
     assert_eq!(
         show_cost["total"]["typed_work_object_decodes"]["execution_observation"],
-        2
+        1
     );
     let WorkRecordContent::Note(note) = content else {
         panic!("verification note")

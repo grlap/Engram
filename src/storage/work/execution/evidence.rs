@@ -1,21 +1,19 @@
 //! Evidence capture, phase validation, membership, and ordered selection.
 
 use super::{
-    ActorContext, CanonicalObject, CompletionSeal, Connection, DateTime, EnvironmentEvidence,
-    EvidenceProjectionRow, FeedId, HashSet, ObjectId, OptionalExtension,
-    POST_COMPLETION_EVIDENCE_PROVENANCE_REFERENCE, POST_COMPLETION_EVIDENCE_PROVENANCE_SOURCE,
-    RecordWorkEvidenceRequest, RecordWorkNoteRequest, Redactor, SCHEMA_VERSION, SqliteStore,
-    StoreError, StoredWorkEvidenceSelectionRow, Transaction, Utc, VerificationEvidence, WorkClaim,
-    WorkClaimId, WorkClaimState, WorkEvent, WorkEventDraft, WorkEvidence, WorkEvidenceKind,
+    ActorContext, CanonicalObject, CompletionSeal, Connection, DateTime, FeedId, HashSet, ObjectId,
+    OptionalExtension, POST_COMPLETION_EVIDENCE_PROVENANCE_REFERENCE,
+    POST_COMPLETION_EVIDENCE_PROVENANCE_SOURCE, RecordWorkEvidenceRequest, RecordWorkNoteRequest,
+    Redactor, SCHEMA_VERSION, SqliteStore, StoreError, Transaction, Utc, WorkClaim, WorkClaimId,
+    WorkClaimState, WorkEvent, WorkEventDraft, WorkEvidence, WorkEvidenceKind,
     WorkEvidenceProjectionSummary, WorkItem, WorkLifecycle, WorkNoteCapture, WorkRun, WorkRunId,
     WorkRunState, WorkTransition, add_root_contribution, append_to_work_feeds, append_work_event,
-    assert_actor_session, assert_revision, expect_root_contributor,
-    expected_environment_projection, expected_verification_projection, expire_handoff_offers,
+    assert_actor_session, assert_revision, expect_root_contributor, expire_handoff_offers,
     inspect_work_request, load_root_execution, load_typed_work_object, load_work_claim_optional,
     load_work_item, load_work_run, normalize_strings, params, persist_operation_result,
     persist_work_checkpoint_on, renew_holder_claim, replay_operation, request_object,
-    run_feed_position_for_object_on, unique_hashes, validate_gate_evidence,
-    validate_live_claim_for_item_on, validate_live_claim_on,
+    run_feed_position_for_object_on, unique_hashes, validate_live_claim_for_item_on,
+    validate_live_claim_on,
 };
 
 impl SqliteStore {
@@ -543,6 +541,21 @@ pub(super) fn persist_post_completion_work_evidence_on(
     Ok(object.key().clone())
 }
 
+fn parse_work_evidence_kind(
+    evidence_id: &ObjectId,
+    raw: &str,
+) -> Result<WorkEvidenceKind, StoreError> {
+    match raw {
+        "generic" => Ok(WorkEvidenceKind::Generic),
+        "verification" => Ok(WorkEvidenceKind::Verification),
+        "environment" => Ok(WorkEvidenceKind::Environment),
+        "imported" => Ok(WorkEvidenceKind::Imported),
+        other => Err(StoreError::InvalidWorkProjection(format!(
+            "evidence object {evidence_id} has unknown kind {other:?}"
+        ))),
+    }
+}
+
 pub(in crate::storage::work) fn work_run_evidence_projection_on(
     connection: &Connection,
     run_id: WorkRunId,
@@ -562,67 +575,25 @@ pub(in crate::storage::work) fn work_run_evidence_projection_on(
         let Some(environment) = candidate.environment.clone() else {
             continue;
         };
-        if selected_hashes.contains(&environment)
-            || bound_environment_elsewhere(connection, &candidate.hash, &environment)?
-        {
-            continue;
+        if !selected_hashes.contains(&environment) {
+            linked_environments.insert(environment);
         }
-        linked_environments.insert(environment);
     }
     let linked_environments = linked_environments.into_iter().collect::<Vec<_>>();
     if !linked_environments.is_empty() {
         let closure =
             load_work_evidence_selection_rows_on(connection, run_id, &linked_environments, 0)?;
-        for environment in &linked_environments {
-            if !closure.iter().any(|candidate| {
-                candidate.hash == *environment && candidate.kind == WorkEvidenceKind::Environment
-            }) {
-                return Err(StoreError::InvalidWorkProjection(format!(
-                    "verification evidence names non-environment evidence {environment} for run {}",
-                    run_id.0
-                )));
-            }
-        }
-        selected.extend(closure);
+        selected.extend(
+            closure
+                .into_iter()
+                .filter(|candidate| candidate.kind == WorkEvidenceKind::Environment),
+        );
     }
     // One record has one run-feed position, so equal positions are the same
     // record and adjacent after sorting.
     selected.sort_by_key(|candidate| candidate.run_position);
     selected.dedup_by(|left, right| left.hash == right.hash);
     Ok(selected)
-}
-
-/// Whether `verification` is a bound record whose linked `environment` is
-/// the environment record on its original's run.
-fn bound_environment_elsewhere(
-    connection: &Connection,
-    verification: &ObjectId,
-    environment: &ObjectId,
-) -> Result<bool, StoreError> {
-    let kind: Option<String> = connection
-        .query_row(
-            "SELECT object_kind FROM objects WHERE object_id = ?1",
-            [verification.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if kind.as_deref() != Some("verification_evidence") {
-        return Ok(false);
-    }
-    let evidence = load_typed_work_object::<VerificationEvidence>(
-        connection,
-        verification,
-        "verification_evidence",
-    )?;
-    let Some(source) = evidence.bound_from else {
-        return Ok(false);
-    };
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_run_evidence
-         WHERE run_id = ?1 AND evidence_id = ?2 AND evidence_kind = 'environment')",
-        params![source.run_id.0.to_string(), environment.as_str()],
-        |row| row.get(0),
-    )?)
 }
 
 /// The run's `limit` newest evidence rows by dense run-execution feed
@@ -657,14 +628,12 @@ fn load_work_evidence_selection_rows_on(
              UNION
              SELECT evidence_id FROM requested
          )
-         SELECT projection.evidence_id, projection.work_id, projection.run_id,
-                projection.evidence_kind, projection.environment_evidence_id,
-                object.object_kind, object.canonical_json, entry.position
+         SELECT projection.evidence_id, projection.evidence_kind,
+                projection.environment_evidence_id, entry.position
          FROM candidates candidate
          JOIN work_run_evidence projection
            ON projection.run_id = ?1
           AND projection.evidence_id = candidate.evidence_id
-         LEFT JOIN objects object ON object.object_id = projection.evidence_id
          LEFT JOIN work_feed_entries entry
            ON entry.feed_kind = 'run_execution'
           AND entry.feed_id = ?1
@@ -673,115 +642,26 @@ fn load_work_evidence_selection_rows_on(
     )?;
     let rows = statement
         .query_map(params![run_id.0.to_string(), limit, required_json], |row| {
-            Ok(StoredWorkEvidenceSelectionRow {
-                hash: row.get(0)?,
-                projected_work: row.get(1)?,
-                projected_run: row.get(2)?,
-                projected_kind: row.get(3)?,
-                projected_environment: row.get(4)?,
-                object_kind: row.get(5)?,
-                canonical_json: row.get(6)?,
-                run_position: row.get(7)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(|row| {
-            let hash = ObjectId::from_stored(row.hash.clone())
-                .ok_or(StoreError::InvalidStoredKey(row.hash))?;
-            let object_kind = row.object_kind.ok_or_else(|| {
-                StoreError::InvalidWorkProjection(format!(
-                    "run evidence projection names missing object {hash}"
-                ))
-            })?;
-            let bytes = row.canonical_json.ok_or_else(|| {
-                StoreError::InvalidWorkProjection(format!(
-                    "run evidence projection names missing canonical bytes {hash}"
-                ))
-            })?;
-            let (kind, environment, canonical_work, canonical_run) = match object_kind.as_str() {
-                "work_evidence" => {
-                    let evidence: WorkEvidence = CanonicalObject::decode_bytes(&bytes)?;
-                    if evidence.schema_version != SCHEMA_VERSION {
-                        return Err(StoreError::InvalidWorkProjection(format!(
-                            "generic evidence {hash} has an unsupported schema"
-                        )));
-                    }
-                    (
-                        WorkEvidenceKind::Generic,
-                        None,
-                        evidence.work_id,
-                        evidence.run_id,
-                    )
-                }
-                "verification_evidence" => {
-                    let evidence: VerificationEvidence = CanonicalObject::decode_bytes(&bytes)?;
-                    if evidence.schema_version != SCHEMA_VERSION {
-                        return Err(StoreError::InvalidWorkProjection(format!(
-                            "verification evidence {hash} has an unsupported schema"
-                        )));
-                    }
-                    (
-                        WorkEvidenceKind::Verification,
-                        evidence.environment,
-                        evidence.binding.work_id,
-                        evidence.binding.run_id,
-                    )
-                }
-                "imported_evidence_consumption" => {
-                    let evidence: crate::task_sync::evidence::consumption::ImportedEvidenceConsumption = CanonicalObject::decode_bytes(&bytes)?;
-                    (
-                        WorkEvidenceKind::Imported,
-                        None,
-                        evidence.request.binding.work_id,
-                        evidence.request.binding.run_id,
-                    )
-                }
-                "environment_evidence" => {
-                    let evidence: EnvironmentEvidence = CanonicalObject::decode_bytes(&bytes)?;
-                    if evidence.schema_version != SCHEMA_VERSION {
-                        return Err(StoreError::InvalidWorkProjection(format!(
-                            "environment evidence {hash} has an unsupported schema"
-                        )));
-                    }
-                    (
-                        WorkEvidenceKind::Environment,
-                        None,
-                        evidence.binding.work_id,
-                        evidence.binding.run_id,
-                    )
-                }
-                other => {
-                    CanonicalObject::stored(&hash, bytes)?;
-                    return Err(StoreError::InvalidWorkProjection(format!(
-                        "run evidence object {hash} has unsupported kind {other:?}"
-                    )));
-                }
-            };
-            let projected_environment = row
-                .projected_environment
+        .map(|(raw_hash, raw_kind, raw_env, run_position)| {
+            let hash = ObjectId::from_stored(raw_hash.clone())
+                .ok_or(StoreError::InvalidStoredKey(raw_hash))?;
+            let kind = parse_work_evidence_kind(&hash, &raw_kind)?;
+            let environment = raw_env
                 .map(|stored| {
                     ObjectId::from_stored(stored.clone())
                         .ok_or(StoreError::InvalidStoredKey(stored))
                 })
                 .transpose()?;
-            let expected_kind = match kind {
-                WorkEvidenceKind::Generic => "generic",
-                WorkEvidenceKind::Verification => "verification",
-                WorkEvidenceKind::Environment => "environment",
-                WorkEvidenceKind::Imported => "imported",
-            };
-            if row.projected_kind != expected_kind
-                || projected_environment != environment
-                || row.projected_work != canonical_work.0.to_string()
-                || row.projected_run != canonical_run.0.to_string()
-                || canonical_run != run_id
-            {
-                return Err(StoreError::InvalidWorkProjection(format!(
-                    "evidence object {hash} disagrees with its selection projection"
-                )));
-            }
-            let run_position = row.run_position.ok_or_else(|| {
+            let run_position = run_position.ok_or_else(|| {
                 StoreError::InvalidWorkProjection(format!(
                     "run evidence {hash} has no entry in its run-execution feed"
                 ))
@@ -801,33 +681,19 @@ pub(in crate::storage::work) fn work_evidence_kind_on(
     run_id: WorkRunId,
     evidence_id: &ObjectId,
 ) -> Result<WorkEvidenceKind, StoreError> {
-    let projected = connection
+    // Evidence attach writes work_run_evidence atomically in the same
+    // transaction as the canonical object. Operational reads trust the
+    // projection; doctor's verify_evidence_rows checks full 13-column and
+    // linked-object agreement.
+    let raw_kind: String = connection
         .query_row(
-            "SELECT work_id, run_id, evidence_kind,
-                    workspace_id, source_revision, producer_session_id,
-                    producer_observation_id, check_fingerprint,
-                    verification_result, observed_at_ms, environment_fingerprint,
-                    environment_evidence_id, components_json
+            "SELECT evidence_kind
              FROM work_run_evidence
              WHERE run_id = ?1 AND evidence_id = ?2",
             params![run_id.0.to_string(), evidence_id.as_str()],
             |row| {
                 super::super::search_budget::record_row(connection, row)?;
-                Ok(EvidenceProjectionRow {
-                    work_id: row.get(0)?,
-                    run_id: row.get(1)?,
-                    evidence_kind: row.get(2)?,
-                    workspace_id: row.get(3)?,
-                    source_revision: row.get(4)?,
-                    producer_session_id: row.get(5)?,
-                    producer_observation_id: row.get(6)?,
-                    check_fingerprint: row.get(7)?,
-                    verification_result: row.get(8)?,
-                    observed_at_ms: row.get(9)?,
-                    environment_fingerprint: row.get(10)?,
-                    environment_evidence_id: row.get(11)?,
-                    components_json: row.get(12)?,
-                })
+                row.get(0)
             },
         )
         .optional()?
@@ -836,62 +702,7 @@ pub(in crate::storage::work) fn work_evidence_kind_on(
                 "evidence object {evidence_id} does not belong to run {run_id:?}"
             ))
         })?;
-    let (kind, expected) = match projected.evidence_kind.as_str() {
-        "imported" => (
-            WorkEvidenceKind::Imported,
-            crate::storage::work::task_sync::evidence::consumption::expected_projection_on(
-                connection,
-                evidence_id,
-            )?,
-        ),
-        "generic" => {
-            let evidence =
-                load_typed_work_object::<WorkEvidence>(connection, evidence_id, "work_evidence")?;
-            if evidence.schema_version != SCHEMA_VERSION {
-                return Err(StoreError::InvalidWorkProjection(format!(
-                    "generic evidence {evidence_id} has an unsupported schema"
-                )));
-            }
-            validate_gate_evidence(evidence_id, &evidence)?;
-            (
-                WorkEvidenceKind::Generic,
-                EvidenceProjectionRow {
-                    work_id: evidence.work_id.0.to_string(),
-                    run_id: evidence.run_id.0.to_string(),
-                    evidence_kind: "generic".into(),
-                    workspace_id: None,
-                    source_revision: None,
-                    producer_session_id: None,
-                    producer_observation_id: None,
-                    check_fingerprint: None,
-                    verification_result: None,
-                    observed_at_ms: None,
-                    environment_fingerprint: None,
-                    environment_evidence_id: None,
-                    components_json: None,
-                },
-            )
-        }
-        "verification" => (
-            WorkEvidenceKind::Verification,
-            expected_verification_projection(connection, evidence_id)?,
-        ),
-        "environment" => (
-            WorkEvidenceKind::Environment,
-            expected_environment_projection(connection, evidence_id)?,
-        ),
-        kind => {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "evidence object {evidence_id} has unknown kind {kind:?}"
-            )));
-        }
-    };
-    if projected != expected {
-        return Err(StoreError::InvalidWorkProjection(format!(
-            "evidence object {evidence_id} disagrees with its redundant run projection"
-        )));
-    }
-    Ok(kind)
+    parse_work_evidence_kind(evidence_id, &raw_kind)
 }
 
 pub(in crate::storage::work) fn ensure_run_evidence(

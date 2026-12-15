@@ -444,12 +444,20 @@ fn sealed_run_with_a_late_change(project: &str) -> (Fixture, WorkRunId, ObjectId
 }
 
 // Doctor reports missing or undecodable seal and run-row damage, while a
-// SQLite failure reading the run or its seal propagates as `StoreError::Sqlite`
-// rather than being misreported as a missing obligation.
+// SQLite failure reading the run or its seal during obligation audit propagates
+// as `StoreError::Sqlite` rather than being misreported as a missing obligation.
 #[test]
 fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
     let storage = |result: Result<Vec<crate::storage::WorkObligationRecord>, StoreError>| {
         assert!(matches!(&result, Err(StoreError::Sqlite(_))), "{result:?}");
+    };
+    let audit = |store: &SqliteStore, run: WorkRunId| {
+        crate::storage::work::completion::audit_work_obligation_records_with_filter_on(
+            &store.connection,
+            run,
+            None,
+            None,
+        )
     };
     let doctor_unhealthy = |store: &SqliteStore, label: &str| {
         let report = store
@@ -514,7 +522,7 @@ fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
              FROM main.objects;"
         ))
         .expect("shadow the seal's row");
-    storage(fixture.store.work_run_obligations(run));
+    storage(audit(&fixture.store, run));
 
     // The run itself cannot be read: its table is gone.
     let (fixture, run, _) = sealed_run_with_a_late_change("project-run-unreadable");
@@ -523,7 +531,7 @@ fn a_storage_failure_reading_the_seal_is_reported_as_itself() {
         .connection
         .execute_batch("ALTER TABLE work_runs RENAME TO work_runs_unreadable")
         .expect("hide the runs table");
-    storage(fixture.store.work_run_obligations(run));
+    storage(audit(&fixture.store, run));
 }
 
 // Doctor checks every source change against the obligations it should have

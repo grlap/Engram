@@ -1435,13 +1435,11 @@ run opened for that criterion and requirement, as completion selects it.
 `obligation` is `null` when the run's feed holds no obligation for the
 binding, which says nothing of a waiver or a pass. Creation, claim and
 revision open one for every binding of an item with an active run, so in a
-healthy store this marks a record never opened, not one lost: an obligation
-or resolution on the run's feed without its projection row is a damaged
-store, and the read returns a storage error rather than `null` or an older
-obligation. Completion refuses the same damage the same way, so a lost row
-never lets a criterion seal without its obligation or on an older one; reads
-that only show the item still render it, and doctor names the damage. An
-obligation carries its `obligation_id`, its record id
+healthy store this marks a record never opened, not one lost. Operational
+binding reads and completion trust the committed `work_run_obligations`
+projection, which commits atomically with the run's feed; an obligation
+or resolution missing from its projection row is store damage that `doctor`
+diagnoses and reports. An obligation carries its `obligation_id`, its record id
 as `definition`, the `work_revision` that opened it, its `rule`, its
 `triggering_observation`, its `trigger_position` and `definition_position`,
 its `state` at the cut, and its `resolution`, `null` exactly while it is
@@ -1549,14 +1547,14 @@ a bound one without candidates with its requirement and zero counts.
 Neither is a pass. The read computes no freshness, applicability, source
 currency or satisfaction: it lists records as stored.
 
-The run's feed is what the read enumerates, so a damaged store returns a
-storage error, never a shorter list. That covers a verification the run's
-evidence projection holds without its feed entry, one without its
-projection row or disagreeing with it or with its producer, and a
-verification or producer naming another project, item, root execution or
-run. It covers a producer whose feed entry is missing, records another kind
-of object, or does not lie after the feed's start and before its
-verification.
+The run's feed is what the read enumerates, so missing or mismatched
+feed/producer records return a storage error, never a shorter list. That covers
+a verification the run's evidence projection holds without its feed entry, one
+without its projection row or disagreeing with its producer, and a verification
+or producer naming another project, item, root execution or run, as well as a
+producer whose feed entry is missing, records another kind of object, or does
+not lie after the feed's start and before its verification. Projection-column
+disagreement with the canonical verification record is diagnosed by `doctor`.
 
 A continuation is a validated position, not a capability: it is checked
 against the current snapshot, and a token that passes every check is a

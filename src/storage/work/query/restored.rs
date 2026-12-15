@@ -1,9 +1,8 @@
 //! Restored work history, completion classification, and evidence readers.
 
 use super::{
-    CompletionSeal, Connection, ObjectId, OptionalExtension, RestoredRecord, RestoredWorkEvidence,
-    StoreError, WorkId, WorkItem, WorkLifecycle, WorkRunState,
-    latest_canonical_work_event_for_item_optional, load_typed_work_object, params,
+    Connection, ObjectId, OptionalExtension, RestoredRecord, RestoredWorkEvidence, StoreError,
+    WorkId, WorkItem, WorkLifecycle, load_typed_work_object, params,
 };
 
 #[cfg(test)]
@@ -846,95 +845,31 @@ pub(in crate::storage::work) fn work_completed_by_restored_record_on(
     {
         return Ok(false);
     }
-    let latest = latest_canonical_work_event_for_item_optional(connection, item.work_id)?;
-    if let Some(event) = &latest
-        && event.work != *item
-    {
-        return Err(StoreError::InvalidWorkProjection(
-            "completed work differs from its latest canonical item".into(),
-        ));
-    }
-    let completion_event = if latest
+    // Durable `work_completion_episode_bounds` records the latest local
+    // completion-boundary event (`completed`, `completion_reported`, or
+    // `reopened`) across subsequent `Revised` events. No local lifecycle event
+    // means the restored completion record itself completed the item; otherwise
+    // `completion_reported` stays seal-free while `completed` is native-sealed.
+    let durable = durable_episode_bounds(connection, item.work_id)?;
+    let Some((_, event_id)) = durable
         .as_ref()
-        .is_some_and(|event| matches!(event.transition, crate::WorkTransition::Revised { .. }))
-    {
-        super::latest_completion_lifecycle_event_for_item(
-            connection,
-            &item.project_id,
-            item.work_id,
-        )?
-    } else {
-        latest.clone()
+        .and_then(DurableEpisodeBounds::latest_lifecycle_head)
+    else {
+        return Ok(true);
     };
-    if let Some(event) = completion_event {
-        if super::super::task_sync::reported::validate_on(connection, &event)?.is_some() {
-            return Ok(true);
-        }
-        let run = event.run.as_ref().ok_or_else(|| {
-            StoreError::InvalidWorkProjection("native completed work has no canonical run".into())
-        })?;
-        let seal_id = run.completion_seal.as_ref().ok_or_else(|| {
-            StoreError::InvalidWorkProjection("native completed work has no canonical seal".into())
-        })?;
-        let projected = connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_completion_seals
-                 WHERE work_id = ?1 AND run_id = ?2 AND seal_id = ?3
-             )",
-            params![
-                item.work_id.0.to_string(),
-                run.run_id.0.to_string(),
-                seal_id.as_str()
-            ],
-            |row| row.get::<_, bool>(0),
-        )?;
-        let seal: CompletionSeal = load_typed_work_object(connection, seal_id, "completion_seal")?;
-        if run.work_id != item.work_id
-            || run.state != WorkRunState::Completed
-            || !projected
-            || seal.work_id != item.work_id
-            || seal.run_id != run.run_id
-            || seal.root_id != item.root_id
-            || seal.root_execution_id != run.root_execution_id
-        {
-            return Err(StoreError::InvalidWorkProjection(
-                "native completed work differs from its canonical seal or seal projection".into(),
-            ));
-        }
-        return Ok(false);
-    }
-    let has_native_seal = connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_completion_seals WHERE work_id = ?1
-         )",
-        [item.work_id.0.to_string()],
-        |row| row.get::<_, bool>(0),
-    )?;
-    let (_, record) = latest_restored_record(connection, item.work_id)?.ok_or_else(|| {
-        StoreError::InvalidWorkProjection("completed-by-record work has no restored record".into())
-    })?;
-    let mut basis = item.clone();
-    if latest.is_some() {
-        basis.title.clone_from(&record.item.title);
-        basis.outcome.clone_from(&record.item.outcome);
-        basis.priority = record.item.priority;
-        basis.labels.clone_from(&record.item.labels);
-        basis.assigned_to.clone_from(&record.item.assigned_to);
-        basis.revision = 1;
-    }
-    if has_native_seal
-        || record.history.completion.is_none()
-        || !crate::graph_snapshot::restored_item_basis_matches(
-            &record.item,
-            &record.project_id,
-            &basis,
-        )
-    {
-        return Err(StoreError::InvalidWorkProjection(
-            "completed-by-record work differs from its canonical restored completion".into(),
-        ));
-    }
-    Ok(true)
+    let transition_kind: Option<String> = connection
+        .prepare_cached(
+            "SELECT json_extract(canonical_json, '$.transition.kind')
+             FROM objects
+             WHERE object_id = ?1 AND object_kind = 'work_event'",
+        )?
+        .query_row([event_id.as_str()], |row| row.get(0))
+        .optional()?
+        .flatten();
+    Ok(matches!(
+        transition_kind.as_deref(),
+        Some("completion_reported")
+    ))
 }
 
 #[cfg(test)]
@@ -1154,75 +1089,37 @@ pub(in crate::storage::work) fn restored_records_with_id_for_item(
         .collect()
 }
 
-pub(super) fn restored_record_binds_work(
-    connection: &Connection,
-    record_id: &ObjectId,
-    work_id: WorkId,
-) -> Result<bool, StoreError> {
-    let projected: bool = connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_restored_records
-             WHERE work_id = ?1 AND record_id = ?2
-         )",
-        params![work_id.0.to_string(), record_id.as_str()],
-        |row| row.get(0),
-    )?;
-    if !projected {
-        return Ok(false);
-    }
-    let record: RestoredRecord =
-        load_typed_work_object(connection, record_id, "work_restored_record")?;
-    Ok(record.work_id == work_id)
-}
-
 pub(super) fn restored_work_evidence_for_item(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<Vec<(ObjectId, RestoredWorkEvidence)>, StoreError> {
+    // `work_restored_evidence` and its canonical objects commit atomically in
+    // one transaction. Operational reads join `objects` once in index order;
+    // `doctor` checks full scalar and parent `RestoredRecord` bindings.
     let rows = connection
         .prepare(
-            "SELECT evidence_id, record_id, sequence, gate_name, created_at_ms
-             FROM work_restored_evidence INDEXED BY work_restored_evidence_work
-             WHERE work_id = ?1
-             ORDER BY sequence, evidence_id",
+            "SELECT e.evidence_id, o.canonical_json
+             FROM work_restored_evidence e INDEXED BY work_restored_evidence_work
+             LEFT JOIN objects o
+               ON o.object_id = e.evidence_id
+              AND o.object_kind = 'work_restored_evidence'
+             WHERE e.work_id = ?1
+             ORDER BY e.sequence, e.evidence_id",
         )?
         .query_map([work_id.0.to_string()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .enumerate()
-        .map(
-            |(index, (stored_hash, stored_record, sequence, gate_name, created_at_ms))| {
-                let expected_sequence = i64::try_from(index)
-                    .ok()
-                    .and_then(|value| value.checked_add(1));
-                let hash = ObjectId::from_stored(stored_hash.clone())
-                    .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-                let evidence: RestoredWorkEvidence =
-                    load_typed_work_object(connection, &hash, "work_restored_evidence")?;
-                let scalar_bound = evidence.work_id == work_id
-                    && evidence.restored_record.as_str() == stored_record
-                    && evidence.sequence == sequence
-                    && Some(sequence) == expected_sequence
-                    && evidence.gate.as_ref().map(|gate| gate.name.as_str())
-                        == gate_name.as_deref()
-                    && evidence.created_at.timestamp_millis() == created_at_ms
-                    && restored_record_binds_work(connection, &evidence.restored_record, work_id)?;
-                if !scalar_bound {
-                    return Err(StoreError::InvalidWorkProjection(format!(
-                        "restored evidence {hash} differs from its projection binding"
-                    )));
-                }
-                Ok((hash, evidence))
-            },
-        )
+        .map(|(stored_hash, bytes)| {
+            let hash = ObjectId::from_stored(stored_hash.clone())
+                .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
+            let bytes = bytes.ok_or_else(|| {
+                StoreError::InvalidWorkProjection(format!("object {hash} is missing"))
+            })?;
+            let evidence: RestoredWorkEvidence = serde_json::from_slice(&bytes)?;
+            Ok((hash, evidence))
+        })
         .collect()
 }
 
@@ -1475,5 +1372,222 @@ mod tests {
             vm_at_2.unwrap(),
             "dense-coverage SQLite VM steps must not depend on older restored history payload size"
         );
+    }
+
+    #[test]
+    fn restored_evidence_and_completion_classification_stay_direct_while_doctor_checks_tamper() {
+        use crate::storage::work::test_support::{checkpoint, complete, evidence};
+
+        let project = ProjectId("restored-direct-reads".into());
+        let mut source = SqliteStore::open_in_memory().unwrap();
+        let item = source
+            .create_work(
+                &root_request(&project.0, "Restored direct read item", 1),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let held = claim(&mut source, &item, "src-agent", "src-c", 2, 300);
+        let proof = evidence(&mut source, &item, &held, "src-agent", "src-ev", 3);
+        checkpoint(
+            &mut source,
+            &item,
+            &held,
+            "src-agent",
+            "src-cp",
+            4,
+            std::slice::from_ref(&proof),
+        );
+        complete(
+            &mut source,
+            &item,
+            &held,
+            "src-agent",
+            &proof,
+            "src-done",
+            5,
+        )
+        .unwrap();
+        let snap = source
+            .save_work_graph_snapshot(
+                &project,
+                &actor("saver"),
+                None,
+                crate::WorkGraphSnapshotDestinationKind::Stdout,
+                at(6),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .load_work_graph_snapshot(
+                &project,
+                &actor("loader"),
+                &serde_json::to_vec(&snap.document).unwrap(),
+                false,
+                at(7),
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+
+        // 1. Seal-free restored completion (no local lifecycle event) classifies as
+        //    restored with 0 full lifecycle row reads and accepts late restored evidence.
+        let loaded = store.get_work_item(item.work_id).unwrap();
+        super::super::COMPLETION_LIFECYCLE_ROW_READS.with(|c| c.set(0));
+        assert!(work_completed_by_restored_record_on(&store.connection, &loaded).unwrap());
+        assert_eq!(
+            super::super::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get),
+            0
+        );
+        let mut late_actor = actor("restored-reader");
+        late_actor
+            .provenance_chain
+            .push(crate::domain::ProvenanceLink {
+                relation: crate::domain::ProvenanceRelation::DerivedFrom,
+                source: crate::domain::POST_COMPLETION_EVIDENCE_PROVENANCE_SOURCE.into(),
+                reference: Some(
+                    crate::domain::POST_COMPLETION_EVIDENCE_PROVENANCE_REFERENCE.into(),
+                ),
+            });
+        store
+            .record_restored_work_evidence(
+                &crate::domain::RecordRestoredWorkEvidenceRequest {
+                    work_id: loaded.work_id,
+                    expected_work_revision: loaded.revision,
+                    holder: crate::SessionId("restored-reader".into()),
+                    input: crate::domain::RestoredWorkEvidenceInput::Note {
+                        status: false,
+                        summary: "post-restore finding".into(),
+                        refs: Vec::new(),
+                    },
+                    actor: late_actor,
+                    idempotency_key: "restored-ev-1".into(),
+                    recorded_at: at(8),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+
+        // 2. Operational restored_work_evidence reads in 1 SQL query with 0 RestoredRecord
+        //    decodes, while doctor still detects tampered sequence columns.
+        RESTORED_RECORD_DECODES.with(|c| c.set(0));
+        let restored_ev = store.restored_work_evidence(loaded.work_id).unwrap();
+        assert_eq!(restored_ev.len(), 1);
+        assert_eq!(RESTORED_RECORD_DECODES.with(std::cell::Cell::get), 0);
+        store
+            .connection
+            .execute_batch("SAVEPOINT tamper_restored_ev")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE work_restored_evidence SET sequence = 99 WHERE work_id = ?1",
+                [loaded.work_id.0.to_string()],
+            )
+            .unwrap();
+        let report = store.verify_all().unwrap();
+        assert!(
+            !report.is_healthy(),
+            "doctor must catch tampered work_restored_evidence sequence: {report:?}"
+        );
+        store
+            .connection
+            .execute_batch("ROLLBACK TO tamper_restored_ev; RELEASE tamper_restored_ev")
+            .unwrap();
+        assert!(store.verify_all().unwrap().is_healthy());
+
+        // 3. Reopening, natively completing, and applying a scalar task-sync edit
+        //    (which emits a Revised event after Completed) still classifies as native
+        //    (false) with 0 full lifecycle row reads.
+        store
+            .reopen_work(
+                &crate::domain::ReopenWorkRequest {
+                    work_id: loaded.work_id,
+                    expected_work_revision: store.get_work_item(loaded.work_id).unwrap().revision,
+                    reason: "native follow-up".into(),
+                    actor: actor("reopener"),
+                    idempotency_key: "reopen-native".into(),
+                    reopened_at: at(10),
+                },
+                &DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let reopened = store.get_work_item(loaded.work_id).unwrap();
+        let native_claim = claim(&mut store, &reopened, "native-agent", "nat-c", 11, 300);
+        let native_ev = evidence(
+            &mut store,
+            &reopened,
+            &native_claim,
+            "native-agent",
+            "nat-ev",
+            12,
+        );
+        checkpoint(
+            &mut store,
+            &reopened,
+            &native_claim,
+            "native-agent",
+            "nat-cp",
+            13,
+            std::slice::from_ref(&native_ev),
+        );
+        complete(
+            &mut store,
+            &reopened,
+            &native_claim,
+            "native-agent",
+            &native_ev,
+            "nat-done",
+            14,
+        )
+        .unwrap();
+        let before_revision = store.get_work_item(loaded.work_id).unwrap().revision;
+        let profile = ExportProfile {
+            include_notes: false,
+            origin_machine: Some("host-a".into()),
+        };
+        let exported = store.export_task_sync_folder(&project, &profile).unwrap();
+        let mut revised_tree = exported.tree.clone();
+        revised_tree.tasks[0].title = "Native sealed title revised".into();
+        store
+            .apply_task_sync_folder(
+                TaskSyncFolderApply {
+                    project: &project,
+                    actor: &actor("importer"),
+                    tree: &revised_tree,
+                    export_basis: &exported.export_basis,
+                    profile: &profile,
+                    complete: true,
+                    now: at(15),
+                },
+                "rev-native-scalar",
+            )
+            .unwrap();
+        let revised_native = store.get_work_item(loaded.work_id).unwrap();
+        assert!(
+            revised_native.revision > before_revision,
+            "scalar edit must advance the item revision"
+        );
+        let latest_event_kind: String = store
+            .connection
+            .query_row(
+                "SELECT json_extract(o.canonical_json, '$.transition.kind')
+                 FROM work_feed_entries e
+                 JOIN objects o ON o.object_id = e.object_id
+                 WHERE e.feed_kind = 'project' AND e.work_id = ?1
+                   AND e.object_kind = 'work_event'
+                 ORDER BY e.position DESC LIMIT 1",
+                [loaded.work_id.0.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest_event_kind, "revised");
+        super::super::COMPLETION_LIFECYCLE_ROW_READS.with(|c| c.set(0));
+        assert!(!work_completed_by_restored_record_on(&store.connection, &revised_native).unwrap());
+        assert_eq!(
+            super::super::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get),
+            0
+        );
+        assert!(store.verify_all().unwrap().is_healthy());
     }
 }

@@ -5,16 +5,16 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::super::{SqliteStore, StaleRecoveryContext, StoreError};
 use super::execution::{
-    ensure_restored_execution_state, ensure_run_evidence, validate_gate_evidence_chain,
-    validate_work_evidence_event_phase_on,
+    ensure_restored_execution_state, ensure_run_evidence, live_handoff_on,
+    validate_gate_evidence_chain, validate_work_evidence_event_phase_on,
 };
 use super::feeds::{
     append_to_work_feeds, append_work_event, checkpoint_feed_end, current_run_feed_cut_on,
     expire_handoff_offers, inspect_work_request, latest_claim_release_on,
     latest_named_root_binding_on, latest_named_root_sighting_on, latest_source_mutation_on,
-    latest_unlocated_source_change_on, load_handoff_offer_projection, load_source_observation_on,
-    load_typed_work_object, named_root_event_on, replay_operation, request_object,
-    run_feed_position_for_object_on, verify_anchored_memory_feeds,
+    latest_unlocated_source_change_on, load_source_observation_on, load_typed_work_object,
+    named_root_event_on, replay_operation, request_object, run_feed_position_for_object_on,
+    verify_anchored_memory_feeds,
 };
 use super::integrity::{
     combined_graph_is_acyclic_with_dependency, expected_environment_projection,
@@ -55,10 +55,10 @@ use crate::{
         RootExecution, RootExecutionId, RootExecutionState, SCHEMA_VERSION, SessionId,
         VerificationEvidence, WaiveRequiredChildRequest, WaiveWorkObligationRequest, WorkBlocker,
         WorkCheckpoint, WorkClaim, WorkClaimId, WorkClaimState, WorkCompletionRecoveryCause,
-        WorkDisposition, WorkEvent, WorkEvidence, WorkEvidenceKind, WorkHandoffOffer,
-        WorkHandoffState, WorkId, WorkItem, WorkLifecycle, WorkObligation, WorkObligationId,
-        WorkObligationResolution, WorkObligationResolutionEvent, WorkObligationState, WorkRun,
-        WorkRunId, WorkRunState, WorkTransition,
+        WorkDisposition, WorkEvent, WorkEvidence, WorkEvidenceKind, WorkHandoffOffer, WorkId,
+        WorkItem, WorkLifecycle, WorkObligation, WorkObligationId, WorkObligationResolution,
+        WorkObligationResolutionEvent, WorkObligationState, WorkRun, WorkRunId, WorkRunState,
+        WorkTransition,
     },
     memory::Redactor,
 };
@@ -120,12 +120,13 @@ pub(super) use root_binding::{
     validate_seal_event_fields, validate_seal_root_event, validate_stored_seal_root,
 };
 
+#[cfg(test)]
+pub(super) use child_barriers::validate_completion_seal_children_on;
 pub(super) use child_barriers::{
     AncestorExecutionState, ancestors_admit_execution, blocking_ancestor_on, feed_head,
     first_blocking_ancestor, live_descendant_execution_authority,
-    run_uses_active_root_execution_in_scope, validate_completion_seal_children_on,
-    validate_completion_seal_children_with_cache_on, validated_required_child_waivers,
-    work_is_ancestor_of, work_run_uses_active_root_execution,
+    run_uses_active_root_execution_in_scope, validate_completion_seal_children_with_cache_on,
+    validated_required_child_waivers, work_is_ancestor_of, work_run_uses_active_root_execution,
 };
 use child_barriers::{
     refuse_completed_ancestor, required_child_seals, required_restored_child_completions,
@@ -572,7 +573,7 @@ impl SqliteStore {
         }
         let (mut root_execution, pre_seal_root) =
             load_root_execution_with_ref(&transaction, run.root_execution_id)?;
-        let required_child_seals =
+        let (required_child_seals, child_seal_is_restored) =
             required_child_seals(&transaction, item.work_id, run.root_execution_id)?;
         let restored_child_completions =
             required_restored_child_completions(&transaction, item.work_id)?;
@@ -816,14 +817,6 @@ impl SqliteStore {
                 context: Box::default(),
             });
         }
-        let child_seal_is_restored = required_child_seals.iter().try_fold(
-            false,
-            |restored, hash| -> Result<bool, StoreError> {
-                let child: CompletionSeal =
-                    load_typed_work_object(&transaction, hash, "completion_seal")?;
-                Ok(restored || child.restored)
-            },
-        )?;
         let seal = CompletionSeal {
             schema_version: SCHEMA_VERSION,
             work_id: item.work_id,
@@ -857,13 +850,6 @@ impl SqliteStore {
             completed_at: request.completed_at,
             landing: request.landing.clone(),
         };
-        validate_completion_seal_obligation_basis_on(&transaction, &seal)?;
-        validate_completion_seal_environment_basis_on(&transaction, &seal)?;
-        validate_completion_seal_children_on(&transaction, &seal, 0)?;
-        super::acceptance_evaluation::validate_completion_seal_acceptance_evaluation_on(
-            &transaction,
-            &seal,
-        )?;
         let seal_object = CanonicalObject::mint(&seal)?;
         SqliteStore::insert_object(&transaction, "completion_seal", &seal_object)?;
         transaction.execute(
@@ -1049,7 +1035,17 @@ impl SqliteStore {
     }
 }
 
+#[cfg(test)]
 pub(super) fn applicable_work_obligations_at_cut_on(
+    connection: &Connection,
+    run_id: WorkRunId,
+    cut: &FeedPosition,
+    source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
+) -> Result<Vec<WorkObligationRecord>, StoreError> {
+    audit_applicable_work_obligations_at_cut_on(connection, run_id, cut, source_changed)
+}
+
+fn audit_applicable_work_obligations_at_cut_on(
     connection: &Connection,
     run_id: WorkRunId,
     cut: &FeedPosition,
@@ -1066,7 +1062,7 @@ pub(super) fn applicable_work_obligations_at_cut_on(
         ));
     }
     let records =
-        load_complete_work_obligation_records_with_filter_on(connection, run_id, source_changed)?;
+        audit_complete_work_obligation_records_with_filter_on(connection, run_id, source_changed)?;
     let mut applicable = Vec::new();
     for record in records {
         if record.obligation.trigger_position.position > cut.position {
@@ -1091,17 +1087,83 @@ fn completion_obligation_basis_on(
     run_id: WorkRunId,
     cut: &FeedPosition,
 ) -> Result<Vec<CompletionObligationBinding>, StoreError> {
-    completion_obligation_basis_with_filter_on(connection, work_id, run_id, cut, None)
+    if cut.feed != FeedId::RunExecution(run_id) {
+        return Err(StoreError::InvalidWorkProjection(
+            "obligation cut does not name the requested run feed".into(),
+        ));
+    }
+    if cut.position > feed_head(connection, &cut.feed)? {
+        return Err(StoreError::InvalidWorkProjection(
+            "obligation cut exceeds the current run-feed head".into(),
+        ));
+    }
+    let records = load_work_obligation_records_on(connection, run_id, None)?;
+    let mut open = Vec::new();
+    let mut bindings = Vec::new();
+    for record in records {
+        if record.obligation.trigger_position.position > cut.position {
+            continue;
+        }
+        let terminal_at_cut = record
+            .resolution_position
+            .filter(|position| position.position <= cut.position);
+        let Some(resolution_position) = terminal_at_cut else {
+            open.push(OpenWorkObligation {
+                obligation_id: record.obligation.obligation_id,
+                definition: record.definition_id,
+                required_check: record.obligation.requirement.check_kind,
+            });
+            continue;
+        };
+        if resolution_position.feed != cut.feed {
+            return Err(StoreError::InvalidWorkProjection(
+                "obligation resolution position names another run feed".into(),
+            ));
+        }
+        bindings.push(CompletionObligationBinding {
+            obligation_id: record.obligation.obligation_id,
+            definition: record.definition_id,
+            resolution: record.resolution_id.ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "terminal work obligation has no resolution hash".into(),
+                )
+            })?,
+        });
+    }
+    open.sort_by(|left, right| {
+        left.obligation_id
+            .0
+            .as_bytes()
+            .cmp(right.obligation_id.0.as_bytes())
+    });
+    if !open.is_empty() {
+        let omitted_count = open.len().saturating_sub(MAX_OPEN_COMPLETION_OBLIGATIONS);
+        open.truncate(MAX_OPEN_COMPLETION_OBLIGATIONS);
+        return Err(StoreError::OpenWorkObligations {
+            work: work_id,
+            obligations: open,
+            omitted_count,
+        });
+    }
+    bindings.sort_by(|left, right| {
+        left.obligation_id
+            .0
+            .as_bytes()
+            .cmp(right.obligation_id.0.as_bytes())
+            .then_with(|| left.definition.as_str().cmp(right.definition.as_str()))
+    });
+    Ok(bindings)
 }
 
-fn completion_obligation_basis_with_filter_on(
+fn audit_completion_obligation_basis_with_filter_on(
     connection: &Connection,
     work_id: WorkId,
     run_id: WorkRunId,
     cut: &FeedPosition,
     source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
 ) -> Result<Vec<CompletionObligationBinding>, StoreError> {
-    let records = applicable_work_obligations_at_cut_on(connection, run_id, cut, source_changed)?;
+    let records =
+        audit_applicable_work_obligations_at_cut_on(connection, run_id, cut, source_changed)?;
     let mut open = Vec::new();
     let mut bindings = Vec::new();
     for record in records {
@@ -1192,7 +1254,6 @@ fn completion_environment_basis_on(
     for stored in rows {
         let hash =
             ObjectId::from_stored(stored.clone()).ok_or(StoreError::InvalidStoredKey(stored))?;
-        expected_environment_projection(connection, &hash)?;
         environment.push(hash);
     }
     Ok(environment)
@@ -1209,6 +1270,9 @@ pub(super) fn validate_completion_seal_environment_basis_on(
         )));
     }
     let expected = completion_environment_basis_on(connection, seal.run_id, &seal.completion_cut)?;
+    for hash in &expected {
+        expected_environment_projection(connection, hash)?;
+    }
     if expected.len() > MAX_COMPLETION_ENVIRONMENT_EVIDENCE || seal.environment != expected {
         return Err(StoreError::InvalidWorkProjection(format!(
             "completion seal for run {} does not bind the exact environment cut",
@@ -1218,6 +1282,7 @@ pub(super) fn validate_completion_seal_environment_basis_on(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_completion_seal_obligation_basis_on(
     connection: &Connection,
     seal: &CompletionSeal,
@@ -1236,7 +1301,7 @@ pub(super) fn validate_completion_seal_obligation_basis_with_filter_on(
             seal.run_id.0, seal.obligation_schema_version
         )));
     }
-    let expected = completion_obligation_basis_with_filter_on(
+    let expected = audit_completion_obligation_basis_with_filter_on(
         connection,
         seal.work_id,
         seal.run_id,
@@ -1300,15 +1365,106 @@ fn obligation_projection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Obliga
     })
 }
 
+/// Operational obligation read directly from `work_run_obligations` joined with
+/// its canonical definition/resolution bodies and run-feed resolution position.
+/// Exhaustive 15-column, trigger, feed-coverage, and rule-set audits stay in
+/// `audit_work_obligation_records_with_filter_on` for `doctor`.
 pub(super) fn load_work_obligation_records_on(
     connection: &Connection,
     run_id: WorkRunId,
     state: Option<WorkObligationState>,
 ) -> Result<Vec<WorkObligationRecord>, StoreError> {
-    load_work_obligation_records_with_filter_on(connection, run_id, state, None)
+    let state_filter = state.map(encode_state).transpose()?;
+    let mut statement = connection.prepare(
+        "SELECT o.definition_id, o.state, o.resolution_id,
+                def_obj.canonical_json, res_obj.canonical_json, res_feed.position
+         FROM work_run_obligations o
+         LEFT JOIN objects def_obj
+           ON def_obj.object_id = o.definition_id
+          AND def_obj.object_kind = 'work_obligation'
+         LEFT JOIN objects res_obj
+           ON res_obj.object_id = o.resolution_id
+          AND res_obj.object_kind = 'work_obligation_resolution'
+         LEFT JOIN work_feed_entries res_feed
+           ON res_feed.feed_kind = 'run_execution'
+          AND res_feed.feed_id = o.run_id
+          AND res_feed.object_id = o.resolution_id
+         WHERE o.run_id = ?1 AND (?2 IS NULL OR o.state = ?2)
+         ORDER BY o.trigger_position, o.obligation_id",
+    )?;
+    let rows = statement
+        .query_map(params![run_id.0.to_string(), state_filter], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(raw_def, raw_state, raw_res, def_bytes, res_bytes, res_pos)| {
+                let definition_id = ObjectId::from_stored(raw_def.clone())
+                    .ok_or(StoreError::InvalidStoredKey(raw_def))?;
+                let def_bytes = def_bytes.ok_or_else(|| {
+                    StoreError::InvalidWorkProjection(format!("object {definition_id} is missing"))
+                })?;
+                let obligation: WorkObligation = serde_json::from_slice(&def_bytes)?;
+                let state: WorkObligationState =
+                    serde_json::from_value(serde_json::Value::String(raw_state))?;
+                let resolution_id = raw_res
+                    .map(|value| {
+                        ObjectId::from_stored(value.clone())
+                            .ok_or(StoreError::InvalidStoredKey(value))
+                    })
+                    .transpose()?;
+                let (resolution, resolution_position) = if let Some(res_id) = &resolution_id {
+                    let res_bytes = res_bytes.ok_or_else(|| {
+                        StoreError::InvalidWorkProjection(format!("object {res_id} is missing"))
+                    })?;
+                    let event: WorkObligationResolutionEvent = serde_json::from_slice(&res_bytes)?;
+                    let position = res_pos.ok_or_else(|| {
+                        StoreError::InvalidWorkProjection(format!(
+                            "work obligation resolution {res_id} is missing from run feed"
+                        ))
+                    })?;
+                    (
+                        Some(event),
+                        Some(FeedPosition {
+                            feed: FeedId::RunExecution(run_id),
+                            position,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                };
+                Ok(WorkObligationRecord {
+                    definition_id,
+                    obligation,
+                    state,
+                    resolution_id,
+                    resolution,
+                    resolution_position,
+                })
+            },
+        )
+        .collect()
 }
 
-pub(super) fn load_work_obligation_records_with_filter_on(
+/// Operational complete-run obligation read (every state, trusting atomic
+/// `work_run_obligations` writes; full feed/rule-set verification stays in
+/// `doctor`'s `audit_complete_work_obligation_records_with_filter_on`).
+pub(super) fn load_complete_work_obligation_records_on(
+    connection: &Connection,
+    run_id: WorkRunId,
+) -> Result<Vec<WorkObligationRecord>, StoreError> {
+    load_work_obligation_records_on(connection, run_id, None)
+}
+
+pub(super) fn audit_work_obligation_records_with_filter_on(
     connection: &Connection,
     run_id: WorkRunId,
     state: Option<WorkObligationState>,
@@ -1337,26 +1493,13 @@ pub(super) fn load_work_obligation_records_with_filter_on(
     Ok(records)
 }
 
-/// The run's obligations in every state, for the reads that decide
-/// completion or append a resolution: refused as a damaged store when the
-/// run's feed records an obligation definition or resolution whose projection
-/// row is lost, so a lost row never lets a criterion seal without its obligation, or on an
-/// older one. Reads that only show the run keep the plain load, so a damaged
-/// item stays readable and doctor names the damage.
-pub(super) fn load_complete_work_obligation_records_on(
-    connection: &Connection,
-    run_id: WorkRunId,
-) -> Result<Vec<WorkObligationRecord>, StoreError> {
-    load_complete_work_obligation_records_with_filter_on(connection, run_id, None)
-}
-
-pub(super) fn load_complete_work_obligation_records_with_filter_on(
+pub(super) fn audit_complete_work_obligation_records_with_filter_on(
     connection: &Connection,
     run_id: WorkRunId,
     source_changed: Option<&crate::storage::doctor::SourceChangedIndex>,
 ) -> Result<Vec<WorkObligationRecord>, StoreError> {
     let records =
-        load_work_obligation_records_with_filter_on(connection, run_id, None, source_changed)?;
+        audit_work_obligation_records_with_filter_on(connection, run_id, None, source_changed)?;
     require_projected_obligations_on(connection, run_id, &records)?;
     Ok(records)
 }
@@ -1368,7 +1511,7 @@ pub(super) fn load_work_obligation_by_id_on(
     obligation_id: WorkObligationId,
 ) -> Result<WorkObligationRecord, StoreError> {
     let run_id = work_obligation_run_id_on(connection, obligation_id)?;
-    load_work_obligation_records_on(connection, run_id, None)?
+    audit_work_obligation_records_with_filter_on(connection, run_id, None, None)?
         .into_iter()
         .find(|record| record.obligation.obligation_id == obligation_id)
         .ok_or_else(|| {

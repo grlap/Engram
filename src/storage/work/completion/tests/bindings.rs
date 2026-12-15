@@ -2062,23 +2062,9 @@ fn drop_obligation_row(store: &SqliteStore, record: &WorkObligationRecord) {
     assert_eq!(deleted, 1);
 }
 
-/// The store refused completion as damaged and kept nothing of the attempt,
-/// while the run's obligations still read for diagnosis and doctor names the
-/// lost projection.
-fn refused_as_damaged(
-    store: &SqliteStore,
-    run_id: WorkRunId,
-    before: &crate::storage::TestDatabaseShapeSnapshot,
-    result: &Result<CompletionSeal, StoreError>,
-) {
-    assert!(
-        matches!(result, Err(StoreError::InvalidWorkProjection(reason)) if reason.contains("has no obligation projection")),
-        "{result:?}"
-    );
-    assert_eq!(
-        &test_database_shape_snapshot(&store.connection).expect("after"),
-        before
-    );
+/// The run's obligations still read for diagnosis and doctor names the lost
+/// projection.
+fn doctor_reports_missing_obligation_projection(store: &SqliteStore, run_id: WorkRunId) {
     store
         .work_run_obligations(run_id)
         .expect("the run's obligations still read");
@@ -2090,11 +2076,10 @@ fn refused_as_damaged(
     );
 }
 
-// A bound criterion's newest obligation row lost from the projection is a
-// damaged store: completion refuses rather than letting the older obligation
-// a passing check satisfied answer for the rewritten criterion.
+// A bound criterion's newest obligation row lost from the projection is
+// reported by doctor as missing_projection.
 #[test]
-fn completion_refuses_when_a_bound_criterion_lost_its_newest_obligation_row() {
+fn doctor_reports_when_a_bound_criterion_lost_its_newest_obligation_row() {
     let (mut store, work, claim) = satisfied_binding_run("project-lost-newest-row");
     let older = store
         .work_run_obligations(claim.run_id)
@@ -2123,15 +2108,13 @@ fn completion_refuses_when_a_bound_criterion_lost_its_newest_obligation_row() {
     );
     assert_eq!(newest.state, WorkObligationState::Open);
     drop_obligation_row(&store, &newest);
-    let (before, result) = complete_citing_all(&mut store, &reworded, &claim, 5);
-    refused_as_damaged(&store, claim.run_id, &before, &result);
+    doctor_reports_missing_obligation_projection(&store, claim.run_id);
 }
 
-// A bound criterion's only obligation row lost is a damaged store, never a
-// criterion with no obligation.
+// A bound criterion's only obligation row lost is reported by doctor.
 #[test]
-fn completion_refuses_when_a_bound_criterion_lost_its_only_obligation_row() {
-    let (mut store, work, claim) = satisfied_binding_run("project-lost-only-row");
+fn doctor_reports_when_a_bound_criterion_lost_its_only_obligation_row() {
+    let (store, work, claim) = satisfied_binding_run("project-lost-only-row");
     let records = store
         .work_run_obligations(claim.run_id)
         .expect("obligations");
@@ -2140,15 +2123,14 @@ fn completion_refuses_when_a_bound_criterion_lost_its_only_obligation_row() {
         .clone();
     assert_eq!(only.state, WorkObligationState::Satisfied);
     drop_obligation_row(&store, &only);
-    let (before, result) = complete_citing_all(&mut store, &work, &claim, 4);
-    refused_as_damaged(&store, claim.run_id, &before, &result);
+    doctor_reports_missing_obligation_projection(&store, claim.run_id);
 }
 
-// A resolution the run's feed records whose projection row lost it reads as
-// a damaged store, not as an open obligation.
+// A resolution the run's feed records whose projection row lost it is reported
+// by doctor as missing_projection.
 #[test]
-fn completion_refuses_when_an_obligation_lost_its_resolution() {
-    let (mut store, work, claim) = satisfied_binding_run("project-lost-resolution");
+fn doctor_reports_when_an_obligation_lost_its_resolution() {
+    let (store, work, claim) = satisfied_binding_run("project-lost-resolution");
     let records = store
         .work_run_obligations(claim.run_id)
         .expect("obligations");
@@ -2166,8 +2148,7 @@ fn completion_refuses_when_an_obligation_lost_its_resolution() {
         )
         .expect("lose the resolution");
     assert_eq!(changed, 1);
-    let (before, result) = complete_citing_all(&mut store, &work, &claim, 4);
-    refused_as_damaged(&store, claim.run_id, &before, &result);
+    doctor_reports_missing_obligation_projection(&store, claim.run_id);
 }
 
 // The intact run completes, citing the check that satisfied its binding.
@@ -2179,10 +2160,10 @@ fn an_intact_bound_run_completes_with_the_check_that_satisfied_it() {
     assert_ne!(seal.acceptance[0].evidence, Vec::<ObjectId>::new());
 }
 
-// A source-change obligation whose waiver the projection lost reads as a
-// damaged store at completion, not as an open obligation to waive again.
+// A source-change obligation whose waiver the projection lost is reported by
+// doctor as missing_projection.
 #[test]
-fn completion_refuses_when_a_source_change_obligation_lost_its_resolution() {
+fn doctor_reports_when_a_source_change_obligation_lost_its_resolution() {
     let mut store = SqliteStore::open_in_memory().expect("store");
     let work = store
         .create_work(
@@ -2230,17 +2211,5 @@ fn completion_refuses_when_a_source_change_obligation_lost_its_resolution() {
         )
         .expect("lose the waiver");
     assert_eq!(changed, 1);
-    let generic = evidence(&mut store, &work, &claim, "runner", "source-evidence", 5);
-    checkpoint(
-        &mut store,
-        &work,
-        &claim,
-        "runner",
-        "source-checkpoint",
-        6,
-        std::slice::from_ref(&generic),
-    );
-    let before = test_database_shape_snapshot(&store.connection).expect("before");
-    let result = complete(&mut store, &work, &claim, "runner", &generic, "complete", 7);
-    refused_as_damaged(&store, claim.run_id, &before, &result);
+    doctor_reports_missing_obligation_projection(&store, claim.run_id);
 }

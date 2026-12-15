@@ -4,9 +4,9 @@
 //! mix of two commits corruption.
 
 use super::*;
+use crate::AcceptWorkHandoffRequest;
 use crate::domain::WorkBlockerKind;
 use crate::test_support::TempHome;
-use crate::{AcceptWorkHandoffRequest, CancelWorkHandoffRequest};
 
 /// A claimed root item, a writer that holds the claim, and a second
 /// connection to read with.
@@ -185,72 +185,7 @@ fn a_retained_root_execution_read_reads_header_and_members_from_one_commit() {
 }
 
 #[test]
-fn a_handoff_offer_read_compares_each_offer_and_its_event_from_one_commit() {
-    let Claimed {
-        _directory,
-        mut writer,
-        reader,
-        work,
-        held,
-    } = claimed("race-handoff");
-    let offer = writer
-        .offer_work_handoff(
-            &OfferWorkHandoffRequest {
-                work_id: work.work_id,
-                run_id: held.run_id,
-                expected_work_revision: work.revision,
-                from: held.holder.clone(),
-                to: SessionId("recipient".into()),
-                claim_id: held.claim_id,
-                claim_fence: held.fence,
-                ttl_seconds: 600,
-                checkpoint_summary: "offered before the read".into(),
-                actor: actor("holder"),
-                idempotency_key: "offer".into(),
-                offered_at: at(10),
-            },
-            &DevelopmentNoopRedactor,
-        )
-        .expect("offer");
-    let offered = writer.get_work_item(work.work_id).expect("offered item");
-    let before = reader
-        .work_handoff_offers(work.work_id)
-        .expect("offers before");
-    let read = read_across_a_concurrent_commit(
-        &reader,
-        |reader| reader.work_handoff_offers(work.work_id),
-        &["$.handoff_offer.offer_id"],
-        move || {
-            writer
-                .cancel_work_handoff(
-                    &CancelWorkHandoffRequest {
-                        work_id: offered.work_id,
-                        run_id: held.run_id,
-                        expected_work_revision: offered.revision,
-                        holder: held.holder.clone(),
-                        offer_id: offer.offer_id,
-                        claim_id: held.claim_id,
-                        claim_fence: held.fence,
-                        reason: "cancelled between the reader's statements".into(),
-                        actor: actor("holder"),
-                        idempotency_key: "cancel".into(),
-                        cancelled_at: at(50),
-                    },
-                    &DevelopmentNoopRedactor,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        },
-    );
-    assert_eq!(read.expect("one commit state, no false corruption"), before);
-    let after = reader
-        .work_handoff_offers(work.work_id)
-        .expect("offers after");
-    assert_ne!(after, before, "the cancellation changed the offer");
-}
-
-#[test]
-fn an_obligation_read_compares_its_rows_and_source_changes_from_one_commit() {
+fn an_obligation_audit_compares_its_rows_and_source_changes_from_one_commit() {
     let Claimed {
         _directory,
         mut writer,
@@ -258,12 +193,20 @@ fn an_obligation_read_compares_its_rows_and_source_changes_from_one_commit() {
         work,
         held,
     } = claimed("race-obligations");
-    let before = reader
-        .work_run_obligations(held.run_id)
-        .expect("obligations before");
+    let audit = |reader: &SqliteStore| {
+        crate::storage::work::on_one_snapshot(&reader.connection, |connection| {
+            crate::storage::work::completion::audit_work_obligation_records_with_filter_on(
+                connection,
+                held.run_id,
+                None,
+                None,
+            )
+        })
+    };
+    let before = audit(&reader).expect("obligations before");
     let read = read_across_a_concurrent_commit(
         &reader,
-        |reader| reader.work_run_obligations(held.run_id),
+        audit,
         &[
             "entry.object_kind = 'execution_observation'",
             "$.source_changed",
@@ -277,9 +220,7 @@ fn an_obligation_read_compares_its_rows_and_source_changes_from_one_commit() {
         read.expect("one commit state, no false corruption").len(),
         before.len()
     );
-    let after = reader
-        .work_run_obligations(held.run_id)
-        .expect("obligations after");
+    let after = audit(&reader).expect("obligations after");
     assert!(
         after.len() > before.len(),
         "the source change opened an obligation"

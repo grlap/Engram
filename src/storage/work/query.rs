@@ -49,13 +49,12 @@ mod references;
 #[cfg(test)]
 pub(in crate::storage) use activity::{
     CANONICAL_EVENT_HISTORY_READS, COMPLETION_LIFECYCLE_BODY_BYTES_READ,
-    COMPLETION_LIFECYCLE_EVENTS_SQL, COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL,
+    COMPLETION_LIFECYCLE_EVENTS_SQL, COMPLETION_LIFECYCLE_LAST_VM_STEPS,
     COMPLETION_LIFECYCLE_ROW_READS, LIFECYCLE_RETIRED_CHECK_STEPS,
 };
 pub(in crate::storage) use activity::{
     LifecycleBoundaryEntry, canonical_work_event_records_for_item,
     canonical_work_event_records_with_positions_for_item, completion_lifecycle_events_for_item,
-    latest_completion_lifecycle_event_for_item,
     latest_completion_lifecycle_event_with_position_for_item, validate_lifecycle_boundary_entries,
     verify_completion_lifecycle_events_against_durable,
 };
@@ -101,19 +100,17 @@ use super::execution::{
     live_handoff_on, work_evidence_kind_on, work_run_evidence_on, work_run_evidence_projection_on,
 };
 use super::feeds::{checkpoint_feed_end, load_handoff_offer_projection, load_typed_work_object};
-use super::integrity::{expected_environment_projection, expected_verification_projection};
 use super::planning::{encode_state, normalize_work_catalog_key};
 use super::{CompletionRecoverySnapshot, WorkEvidenceProjectionSummary, WorkObligationRecord};
 use crate::{
     CanonicalObject, ObjectId, RestoredRecord, RestoredWorkEvidence,
     domain::{
-        CompletionSeal, EnvironmentEvidence, FeedId, FeedPosition, ReadyWork, RootExecution,
-        RootExecutionId, SessionId, VerificationEvidence, WorkAvailability, WorkBlocker,
-        WorkCatalogPage, WorkCatalogQuery, WorkCheckpoint, WorkClaim, WorkClaimState,
-        WorkCompletionRecovery, WorkCompletionRecoveryCause, WorkEvent, WorkEvidenceKind,
-        WorkFeedEntry, WorkHandoffOffer, WorkId, WorkItem, WorkLifecycle, WorkPrerequisiteState,
-        WorkReadinessReason, WorkReferenceCandidate, WorkRun, WorkRunId, WorkRunState,
-        WorkTransition,
+        EnvironmentEvidence, FeedId, FeedPosition, ReadyWork, RootExecution, RootExecutionId,
+        SessionId, VerificationEvidence, WorkAvailability, WorkBlocker, WorkCatalogPage,
+        WorkCatalogQuery, WorkCheckpoint, WorkClaim, WorkClaimState, WorkCompletionRecovery,
+        WorkCompletionRecoveryCause, WorkEvent, WorkEvidenceKind, WorkFeedEntry, WorkHandoffOffer,
+        WorkId, WorkItem, WorkLifecycle, WorkPrerequisiteState, WorkReadinessReason,
+        WorkReferenceCandidate, WorkRun, WorkRunId, WorkTransition,
     },
 };
 
@@ -280,30 +277,31 @@ impl SqliteStore {
     }
 
     /// Returns obligation definitions and terminal resolutions for one exact
-    /// run in trigger order, each decoded from its record and checked against
-    /// the run's durable projection.
+    /// run in trigger order from the committed `work_run_obligations`
+    /// projection. Full scalar, feed-position, and resolution-authority
+    /// verification runs in `doctor` (`verify_all`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when canonical bytes, feed positions, redundant
-    /// scalar bindings, or resolution authority do not agree.
+    /// Returns [`StoreError`] when stored obligation keys, canonical
+    /// definition bytes, or required run-feed projection joins are invalid.
     pub(crate) fn work_run_obligations(
         &self,
         run_id: WorkRunId,
     ) -> Result<Vec<WorkObligationRecord>, StoreError> {
-        // The records are checked against the run feed's observations, so
-        // both come from one commit.
         on_one_snapshot(&self.connection, |connection| {
             load_work_obligation_records_on(connection, run_id, None)
         })
     }
 
-    /// Resolves and validates the typed category of one run evidence object.
+    /// Resolves the typed category of one run evidence object directly from
+    /// the committed `work_run_evidence` projection. Full canonical-object and
+    /// projection-column verification runs in `doctor` (`verify_all`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the hash is absent, belongs to another run,
-    /// or its canonical object disagrees with the redundant projection.
+    /// Returns [`StoreError`] when the hash is absent from `run_id` or carries
+    /// an unrecognized stored evidence kind.
     pub fn work_evidence_kind(
         &self,
         run_id: WorkRunId,
@@ -316,7 +314,6 @@ impl SqliteStore {
         &self,
         evidence_id: &ObjectId,
     ) -> Result<VerificationEvidence, StoreError> {
-        expected_verification_projection(&self.connection, evidence_id)?;
         load_typed_work_object(&self.connection, evidence_id, "verification_evidence")
     }
 
@@ -324,7 +321,6 @@ impl SqliteStore {
         &self,
         evidence_id: &ObjectId,
     ) -> Result<EnvironmentEvidence, StoreError> {
-        expected_environment_projection(&self.connection, evidence_id)?;
         load_typed_work_object(&self.connection, evidence_id, "environment_evidence")
     }
 

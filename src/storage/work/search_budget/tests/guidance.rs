@@ -253,7 +253,10 @@ fn terminal_ancestor_search_charges_live_handoff_projection_and_event_before_dec
         .unwrap();
     let full = serde_json::to_value(cost::snapshot()).unwrap();
     let complete_decodes = full["canonical_decodes"].as_u64().unwrap();
-    assert!(complete_decodes >= 2);
+    assert_eq!(
+        complete_decodes, 0,
+        "live handoff reads trust work_handoff_offers directly without canonical event decodes"
+    );
     for limits in [
         Limits {
             bytes: full["search_budget"]["work_bytes"].as_u64().unwrap() - 1,
@@ -272,11 +275,7 @@ fn terminal_ancestor_search_charges_live_handoff_projection_and_event_before_dec
             result,
             Err(StoreError::SearchBudgetExhausted { .. })
         ));
-        assert_eq!(
-            u64::try_from(crate::canonical::canonical_decode_count()).unwrap(),
-            complete_decodes - 1,
-            "canonical offer event must not decode after refusal"
-        );
+        assert_eq!(crate::canonical::canonical_decode_count(), 0);
     }
     let page = store
         .query_work_catalog(&root.project_id, at(10), &query)

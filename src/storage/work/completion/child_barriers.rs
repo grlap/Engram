@@ -10,15 +10,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     ChildRequirement, CompletionSeal, FeedId, ObjectId, RequiredChildWaiver, RestoredRecord,
-    RootExecution, RootExecutionId, SCHEMA_VERSION, StoreError, WorkClaimState, WorkEvent,
-    WorkHandoffState, WorkId, WorkItem, WorkLifecycle, WorkRun, WorkTransition,
-    active_root_execution_optional, feed_parts, load_handoff_offer_projection,
-    load_typed_work_object, load_work_claim_optional, load_work_item, load_work_run, parse_work_id,
-    validate_completion_seal_environment_basis_on, validate_completion_seal_obligation_basis_on,
+    RootExecution, RootExecutionId, SCHEMA_VERSION, StoreError, WorkClaimState, WorkEvent, WorkId,
+    WorkItem, WorkLifecycle, WorkRun, WorkTransition, active_root_execution_optional, feed_parts,
+    live_handoff_on, load_typed_work_object, load_work_claim_optional, load_work_item,
+    load_work_run, parse_work_id, validate_completion_seal_environment_basis_on,
     validate_completion_seal_obligation_basis_with_filter_on, validate_stored_seal_root,
     work_completed_by_restored_record_on,
 };
 
+#[cfg(test)]
 pub(in crate::storage::work) fn validate_completion_seal_children_on(
     connection: &Connection,
     seal: &CompletionSeal,
@@ -220,16 +220,20 @@ pub(super) fn required_restored_child_completions(
     Ok(records)
 }
 
+/// Direct required-child completion seals for `parent_id` in `root_execution_id`,
+/// along with whether any direct child seal carries `restored = true`.
+/// Operational completion trusts committed child seals; `doctor` runs the
+/// recursive subtree and obligation/environment audit.
 pub(super) fn required_child_seals(
     connection: &Connection,
     parent_id: WorkId,
     root_execution_id: RootExecutionId,
-) -> Result<Vec<ObjectId>, StoreError> {
+) -> Result<(Vec<ObjectId>, bool), StoreError> {
     let mut statement = connection.prepare(
-        "SELECT child.work_id, run.run_id, seals.seal_id
+        "SELECT run.run_id, seals.seal_id, COALESCE(json_extract(seals.seal_json, '$.restored'), 0)
          FROM work_items child
          JOIN work_runs run ON run.work_id = child.work_id
-         JOIN work_completion_seals seals ON seals.run_id = run.run_id
+         LEFT JOIN work_completion_seals seals ON seals.run_id = run.run_id
          WHERE child.parent_id = ?1
            AND run.root_execution_id = ?2
            AND child.child_requirement = 'required'
@@ -247,33 +251,26 @@ pub(super) fn required_child_seals(
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
                 ))
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
     let mut hashes = Vec::with_capacity(rows.len());
-    for (child_work, child_run, stored_hash) in rows {
+    let mut any_restored = false;
+    for (run_id, stored_hash, restored) in rows {
+        let stored_hash = stored_hash.ok_or_else(|| {
+            StoreError::InvalidWorkProjection(format!(
+                "completed required child run {run_id} has no completion seal projection"
+            ))
+        })?;
         let hash = ObjectId::from_stored(stored_hash.clone())
             .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-        let seal: CompletionSeal = load_typed_work_object(connection, &hash, "completion_seal")?;
-        validate_stored_seal_root(connection, &seal, &hash)?;
-        if seal.work_id.0.to_string() != child_work
-            || seal.run_id.0.to_string() != child_run
-            || seal.root_execution_id != root_execution_id
-        {
-            return Err(StoreError::InvalidWorkProjection(format!(
-                "required child seal {hash} does not match its child run"
-            )));
-        }
-        validate_completion_seal_obligation_basis_on(connection, &seal)?;
-        validate_completion_seal_environment_basis_on(connection, &seal)?;
-        validate_completion_seal_children_on(connection, &seal, 0)?;
         hashes.push(hash);
+        any_restored |= restored;
     }
-    Ok(hashes)
+    Ok((hashes, any_restored))
 }
 
 pub(in crate::storage::work) fn validated_required_child_waivers(
@@ -504,22 +501,8 @@ pub(in crate::storage::work) fn live_descendant_execution_authority(
         {
             return Ok(true);
         }
-        let offers = {
-            let mut statement = connection.prepare(
-                "SELECT offer_object_id, offer_json FROM work_handoff_offers
-                 WHERE run_id = ?1 ORDER BY offer_id",
-            )?;
-            statement
-                .query_map([run_id.0.to_string()], |row| {
-                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for row in offers {
-            let offer = load_handoff_offer_projection(connection, row)?;
-            if offer.state == WorkHandoffState::Offered && offer.expires_at > now {
-                return Ok(true);
-            }
+        if live_handoff_on(connection, run_id, now)?.is_some() {
+            return Ok(true);
         }
     }
     Ok(false)

@@ -12,6 +12,8 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     pub(in crate::storage) static COMPLETION_LIFECYCLE_BODY_BYTES_READ: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    pub(in crate::storage) static COMPLETION_LIFECYCLE_LAST_VM_STEPS: std::cell::Cell<i32> =
+        const { std::cell::Cell::new(0) };
     pub(in crate::storage) static LIFECYCLE_RETIRED_CHECK_STEPS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -81,64 +83,161 @@ pub(in crate::storage) fn canonical_work_event_records_for_item(
 
 pub(in crate::storage) const COMPLETION_LIFECYCLE_EVENTS_SQL: &str = "SELECT entry.position,
             object.object_id,
-            CASE
-                WHEN entry.position IS NOT NULL AND foreign_record.admission_id IS NULL THEN object.canonical_json
-                ELSE NULL
-            END,
-            foreign_record.admission_id
+            object.canonical_json
      FROM objects AS object INDEXED BY objects_work_event_completion_lifecycle
-     LEFT JOIN work_feed_entries AS entry
+     JOIN work_feed_entries AS entry
        ON entry.feed_kind = 'project'
       AND entry.feed_id = ?2
       AND entry.object_id = object.object_id
       AND entry.object_kind = 'work_event'
       AND entry.work_id = ?1
-     LEFT JOIN work_task_sync_evidence_imported AS foreign_record
-       ON foreign_record.object_id = object.object_id
      WHERE object.object_kind = 'work_event'
        AND json_extract(object.canonical_json, '$.work_id') = ?1
        AND json_extract(object.canonical_json, '$.transition.kind')
            IN ('completed', 'completion_reported', 'reopened')";
 
-/// Only completion-boundary events (`completed`, `completion_reported`, `reopened`)
-/// with their project-feed positions, indexed strictly on those transition kinds so
-/// unrelated `Revised` / claim / checkpoint events are never scanned.
-///
-/// Fails closed if any canonical completion lifecycle event:
-/// - has both a native project-feed entry and an imported-evidence custody row,
-/// - has neither a native project-feed entry nor a verified imported-evidence
-///   admission receipt,
-/// - carries an imported-evidence custody row whose immutable admission receipt
-///   does not list the event,
-/// - decodes with a `work_id`, `project_id`, or transition kind that disagrees
-///   with the selected project feed and completion-lifecycle set,
-/// - disagrees at the tail, in observed `Completed` count, or in total local
-///   completion-lifecycle event count with durable `work_completion_episode_bounds`, or
-/// - breaks completion/reopen lifecycle boundary invariants against durable
-///   `work_runs` (completed run state, seal binding, reopened-run binding, and
-///   1-to-1 bijection with completed runs) or `work_restored_records`
-///   (`CompletionReported` record identity and inherited/local boundary).
-pub(in crate::storage) const COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL: &str =
-    "SELECT foreign_record.admission_id,
-            foreign_record.object_id
-     FROM work_task_sync_evidence_imported AS foreign_record
-          INDEXED BY work_task_sync_evidence_imported_lifecycle
-     CROSS JOIN objects AS object
-       ON object.object_id = foreign_record.object_id
-     LEFT JOIN work_feed_entries AS entry
-       ON entry.feed_kind = 'project'
-      AND entry.feed_id = ?2
-      AND entry.object_id = foreign_record.object_id
-      AND entry.object_kind = 'work_event'
-      AND entry.work_id = ?1
-     WHERE foreign_record.lifecycle_work_id = ?1
+/// Local-feed-driven multi-cycle lifecycle query used when a task has both
+/// multiple local completion boundaries (`native_lifecycle_count >= 2`) and
+/// retained foreign completion-boundary rows for the same `work_id`, so index
+/// work stays bounded by local feed membership rather than foreign history.
+pub(in crate::storage) const COMPLETION_LIFECYCLE_EVENTS_LOCAL_FEED_SQL: &str =
+    "SELECT entry.position,
+            object.object_id,
+            object.canonical_json
+     FROM work_feed_entries AS entry INDEXED BY work_feed_entries_work_event_item
+     JOIN objects AS object
+       ON object.object_id = entry.object_id
+     WHERE entry.feed_kind = 'project'
+       AND entry.feed_id = ?2
+       AND entry.work_id = ?1
+       AND entry.work_id IS NOT NULL
+       AND entry.object_kind = 'work_event'
        AND object.object_kind = 'work_event'
-       AND json_extract(object.canonical_json, '$.work_id') = ?1
        AND json_extract(object.canonical_json, '$.transition.kind')
-           IN ('completed', 'completion_reported', 'reopened')
-       AND entry.position IS NULL
-     ORDER BY foreign_record.admission_id, foreign_record.object_id";
+           IN ('completed', 'completion_reported', 'reopened')";
 
+/// Initial foreign-tail probe budget above `native_lifecycle_count` when
+/// comparing retained foreign lifecycle width (`K + F`) against local
+/// project-feed event width (`L`) for multi-cycle items
+/// (`native_lifecycle_count >= 2`). Doubling `total_offset` starting at
+/// `K + 16` and probing foreign rows at `total_offset - K` forms a geometric
+/// series whose total index steps across all rounds stay bounded by
+/// `O(min(L, K + F))` with no `K * log(...)` prefix re-traversal and no
+/// arbitrary cap where a small foreign tail could trigger a full local scan.
+const MIXED_LIFECYCLE_INITIAL_PROBE_BUDGET: i64 = 16;
+
+#[cfg(test)]
+fn add_lifecycle_vm_steps(delta: i32) {
+    COMPLETION_LIFECYCLE_LAST_VM_STEPS.with(|steps| steps.set(steps.get().saturating_add(delta)));
+}
+
+fn probe_exists_at_offset(
+    statement: &mut rusqlite::CachedStatement<'_>,
+    work_id_str: &str,
+    offset: i64,
+) -> Result<bool, StoreError> {
+    #[cfg(test)]
+    let vm_before = statement.get_status(rusqlite::StatementStatus::VmStep);
+    let exists: bool =
+        statement.query_row(rusqlite::params![work_id_str, offset], |row| row.get(0))?;
+    #[cfg(test)]
+    add_lifecycle_vm_steps(statement.get_status(rusqlite::StatementStatus::VmStep) - vm_before);
+    Ok(exists)
+}
+
+fn prefer_local_feed_for_multi_cycle_lifecycle(
+    connection: &Connection,
+    work_id_str: &str,
+    native_lifecycle_count: i64,
+) -> Result<bool, StoreError> {
+    let mut foreign_probe = connection.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM work_task_sync_evidence_imported
+                  INDEXED BY work_task_sync_evidence_imported_lifecycle
+             WHERE lifecycle_work_id = ?1
+             LIMIT 1 OFFSET ?2
+         )",
+    )?;
+    if !probe_exists_at_offset(&mut foreign_probe, work_id_str, 0)? {
+        return Ok(false);
+    }
+    let mut local_probe = connection.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM work_feed_entries
+                  INDEXED BY work_feed_entries_work_event_item
+             WHERE feed_kind = 'project'
+               AND work_id = ?1
+               AND work_id IS NOT NULL
+               AND object_kind = 'work_event'
+             LIMIT 1 OFFSET ?2
+         )",
+    )?;
+    let native_lifecycle_count = native_lifecycle_count.max(0);
+    let Some(mut total_offset) =
+        native_lifecycle_count.checked_add(MIXED_LIFECYCLE_INITIAL_PROBE_BUDGET)
+    else {
+        return Ok(false);
+    };
+    loop {
+        let foreign_offset = total_offset.saturating_sub(native_lifecycle_count);
+        let f_over = probe_exists_at_offset(&mut foreign_probe, work_id_str, foreign_offset)?;
+        let l_over = probe_exists_at_offset(&mut local_probe, work_id_str, total_offset)?;
+        match (f_over, l_over) {
+            (false, true) => return Ok(false),
+            (true, false) => return Ok(true),
+            (false, false) => {
+                // Both sides fit within `total_offset`; compare exact foreign
+                // count against local feed width so the narrower index wins.
+                let mut count_stmt = connection.prepare_cached(
+                    "SELECT COUNT(*) FROM (
+                         SELECT 1
+                         FROM work_task_sync_evidence_imported
+                              INDEXED BY work_task_sync_evidence_imported_lifecycle
+                         WHERE lifecycle_work_id = ?1
+                         LIMIT ?2
+                     )",
+                )?;
+                #[cfg(test)]
+                let vm_before = count_stmt.get_status(rusqlite::StatementStatus::VmStep);
+                let exact_foreign: i64 = count_stmt
+                    .query_row(rusqlite::params![work_id_str, foreign_offset], |row| {
+                        row.get(0)
+                    })?;
+                #[cfg(test)]
+                add_lifecycle_vm_steps(
+                    count_stmt.get_status(rusqlite::StatementStatus::VmStep) - vm_before,
+                );
+                return Ok(!probe_exists_at_offset(
+                    &mut local_probe,
+                    work_id_str,
+                    native_lifecycle_count.saturating_add(exact_foreign),
+                )?);
+            }
+            (true, true) => {
+                let Some(next_total_offset) = total_offset.checked_mul(2) else {
+                    return Ok(false);
+                };
+                total_offset = next_total_offset;
+            }
+        }
+    }
+}
+
+/// Returns local project-feed completion-boundary events (`completed`,
+/// `completion_reported`, `reopened`) ordered by `(position, object_id)`.
+///
+/// Uses durable `work_completion_episode_bounds` for O(1) 0-event and 1-event
+/// fast paths so retained foreign history and unrelated local revisions add no
+/// operational work. For multi-cycle items (`native_lifecycle_count >= 2`),
+/// uses geometric doubling of `total_offset` across
+/// `work_task_sync_evidence_imported_lifecycle` (`total_offset - K`) and
+/// `work_feed_entries_work_event_item` (`total_offset`) to select whichever
+/// range (`K + F` vs `L`) is narrower in `O(min(L, K + F))` index steps. Full
+/// durable-bounds, custody-receipt, and `work_runs` bijection checks run in
+/// `doctor` and explicit audit callers
+/// (`verify_completion_lifecycle_events_against_durable`).
 pub(in crate::storage) fn completion_lifecycle_events_for_item(
     connection: &Connection,
     project_id: &crate::ProjectId,
@@ -160,16 +259,61 @@ fn completion_lifecycle_events_for_item_on_snapshot(
     project_id: &crate::ProjectId,
     work_id: WorkId,
 ) -> Result<Vec<(i64, ObjectId, WorkEvent)>, StoreError> {
+    #[cfg(test)]
+    COMPLETION_LIFECYCLE_LAST_VM_STEPS.with(|steps| steps.set(0));
+
+    let durable = super::durable_episode_bounds(connection, work_id)?;
+    let Some(bounds) = durable.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if bounds.native_lifecycle_count == 0 {
+        return Ok(Vec::new());
+    }
+    if bounds.native_lifecycle_count == 1
+        && let Some((position, event_id)) = bounds.latest_lifecycle_head()
+    {
+        let mut statement = connection.prepare_cached(
+            "SELECT canonical_json FROM objects
+             WHERE object_id = ?1 AND object_kind = 'work_event'",
+        )?;
+        #[cfg(test)]
+        let vm_before = statement.get_status(rusqlite::StatementStatus::VmStep);
+        let bytes: Vec<u8> = statement
+            .query_row([event_id.as_str()], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "canonical completion lifecycle event body is missing".into(),
+                )
+            })?;
+        #[cfg(test)]
+        {
+            add_lifecycle_vm_steps(
+                statement.get_status(rusqlite::StatementStatus::VmStep) - vm_before,
+            );
+            COMPLETION_LIFECYCLE_ROW_READS.with(|count| count.set(count.get().saturating_add(1)));
+            COMPLETION_LIFECYCLE_BODY_BYTES_READ
+                .with(|count| count.set(count.get().saturating_add(bytes.len())));
+        }
+        let event = decode_canonical_work_event((event_id.as_str().to_owned(), bytes))?;
+        return Ok(vec![(position, event_id.clone(), event)]);
+    }
     let work_id_str = work_id.0.to_string();
-    let mut admission_cache = super::super::task_sync::evidence::BoundedAdmissionCache::default();
-    let mut pending_by_admission: std::collections::BTreeMap<String, Vec<ObjectId>> =
-        std::collections::BTreeMap::new();
-    let mut pending_count = 0usize;
-    let mut foreign_row_count = 0usize;
-    let mut needs_receipt_ordered_pass = false;
+    let use_local_feed = prefer_local_feed_for_multi_cycle_lifecycle(
+        connection,
+        work_id_str.as_str(),
+        bounds.native_lifecycle_count,
+    )?;
+    let sql = if use_local_feed {
+        COMPLETION_LIFECYCLE_EVENTS_LOCAL_FEED_SQL
+    } else {
+        COMPLETION_LIFECYCLE_EVENTS_SQL
+    };
     let mut events = Vec::new();
     {
-        let mut statement = connection.prepare_cached(COMPLETION_LIFECYCLE_EVENTS_SQL)?;
+        let mut statement = connection.prepare_cached(sql)?;
+        #[cfg(test)]
+        let vm_before = statement.get_status(rusqlite::StatementStatus::VmStep);
         let mut rows = statement.query(rusqlite::params![
             work_id_str.as_str(),
             project_id.0.as_str()
@@ -177,154 +321,22 @@ fn completion_lifecycle_events_for_item_on_snapshot(
         while let Some(row) = rows.next()? {
             #[cfg(test)]
             COMPLETION_LIFECYCLE_ROW_READS.with(|count| count.set(count.get().saturating_add(1)));
-            let position: Option<i64> = row.get(0)?;
+            let position: i64 = row.get(0)?;
             let raw_id: String = row.get(1)?;
-            let admission_id: Option<String> = row.get(3)?;
             let id = ObjectId::from_stored(raw_id.clone())
                 .ok_or_else(|| StoreError::InvalidStoredKey(raw_id.clone()))?;
-            match (position, admission_id) {
-                (Some(_), Some(_)) => {
-                    return Err(StoreError::InvalidWorkProjection(
-                        "canonical completion lifecycle event conflicts with imported-evidence custody"
-                            .into(),
-                    ));
-                }
-                (None, None) => {
-                    return Err(StoreError::InvalidWorkProjection(
-                        "canonical completion lifecycle event is missing its project-feed entry"
-                            .into(),
-                    ));
-                }
-                (None, Some(admission_id)) => {
-                    foreign_row_count = foreign_row_count.saturating_add(1);
-                    if needs_receipt_ordered_pass {
-                        continue;
-                    }
-                    if !super::super::task_sync::evidence::verify_imported_custody_if_cached(
-                        connection,
-                        &id,
-                        &admission_id,
-                        &admission_cache,
-                    )? {
-                        if pending_count
-                            >= super::super::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP
-                        {
-                            // More than one full cache window of uncached foreign rows: stream
-                            // through the task-scoped receipt-ordered index in the same SQLite
-                            // snapshot (zero SQLite sort, bounded Rust batch) and cross-check the
-                            // exact row count against Pass 1 so a damaged index fails closed.
-                            pending_by_admission.clear();
-                            pending_count = 0;
-                            needs_receipt_ordered_pass = true;
-                            continue;
-                        }
-                        pending_by_admission
-                            .entry(admission_id)
-                            .or_default()
-                            .push(id);
-                        pending_count = pending_count.saturating_add(1);
-                    }
-                }
-                (Some(position), None) => {
-                    let bytes: Vec<u8> = row.get::<_, Option<Vec<u8>>>(2)?.ok_or_else(|| {
-                        StoreError::InvalidWorkProjection(
-                            "canonical completion lifecycle event body is missing".into(),
-                        )
-                    })?;
-                    #[cfg(test)]
-                    COMPLETION_LIFECYCLE_BODY_BYTES_READ
-                        .with(|count| count.set(count.get().saturating_add(bytes.len())));
-                    let event = decode_canonical_work_event((raw_id, bytes))?;
-                    if event.work_id != work_id
-                        || event.project_id != *project_id
-                        || !matches!(
-                            event.transition,
-                            crate::WorkTransition::Completed { .. }
-                                | crate::WorkTransition::CompletionReported { .. }
-                                | crate::WorkTransition::Reopened { .. }
-                        )
-                    {
-                        return Err(StoreError::InvalidWorkProjection(
-                            "canonical completion lifecycle event disagrees with work or project binding"
-                                .into(),
-                        ));
-                    }
-                    events.push((position, id, event));
-                }
-            }
+            let bytes: Vec<u8> = row.get(2)?;
+            #[cfg(test)]
+            COMPLETION_LIFECYCLE_BODY_BYTES_READ
+                .with(|count| count.set(count.get().saturating_add(bytes.len())));
+            let event = decode_canonical_work_event((raw_id, bytes))?;
+            events.push((position, id, event));
         }
-    }
-    if needs_receipt_ordered_pass {
-        let mut stmt = connection.prepare_cached(COMPLETION_LIFECYCLE_FOREIGN_BY_ADMISSION_SQL)?;
-        let mut rows = stmt.query(rusqlite::params![
-            work_id_str.as_str(),
-            project_id.0.as_str()
-        ])?;
-        let mut current_admission: Option<String> = None;
-        let mut current_ids: Vec<ObjectId> = Vec::new();
-        let mut pass2_row_count = 0usize;
-        while let Some(row) = rows.next()? {
-            pass2_row_count = pass2_row_count.saturating_add(1);
-            let adm_id: String = row.get(0)?;
-            let raw_id: String = row.get(1)?;
-            let id = ObjectId::from_stored(raw_id.clone())
-                .ok_or_else(|| StoreError::InvalidStoredKey(raw_id))?;
-            if current_admission.as_deref() != Some(adm_id.as_str()) {
-                if let Some(prev_adm) = current_admission.take()
-                    && !current_ids.is_empty()
-                {
-                    super::super::task_sync::evidence::verify_imported_custody_admission_batch(
-                        connection,
-                        &prev_adm,
-                        &current_ids,
-                        &mut admission_cache,
-                    )?;
-                    current_ids.clear();
-                }
-                current_admission = Some(adm_id);
-            }
-            current_ids.push(id);
-            if current_ids.len()
-                >= super::super::task_sync::evidence::EVIDENCE_ADMISSION_CACHE_MEMBER_CAP
-                && let Some(cur_adm) = current_admission.as_deref()
-            {
-                super::super::task_sync::evidence::verify_imported_custody_admission_batch(
-                    connection,
-                    cur_adm,
-                    &current_ids,
-                    &mut admission_cache,
-                )?;
-                current_ids.clear();
-            }
-        }
-        if let Some(last_adm) = current_admission
-            && !current_ids.is_empty()
-        {
-            super::super::task_sync::evidence::verify_imported_custody_admission_batch(
-                connection,
-                &last_adm,
-                &current_ids,
-                &mut admission_cache,
-            )?;
-        }
-        if pass2_row_count != foreign_row_count {
-            return Err(StoreError::InvalidWorkProjection(
-                "imported-evidence custody lifecycle index disagrees with canonical completion lifecycle events"
-                    .into(),
-            ));
-        }
-    } else if pending_count > 0 {
-        for (adm_id, ids) in pending_by_admission {
-            super::super::task_sync::evidence::verify_imported_custody_admission_batch(
-                connection,
-                &adm_id,
-                &ids,
-                &mut admission_cache,
-            )?;
-        }
+        drop(rows);
+        #[cfg(test)]
+        add_lifecycle_vm_steps(statement.get_status(rusqlite::StatementStatus::VmStep) - vm_before);
     }
     events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    verify_completion_lifecycle_events_against_durable(connection, project_id, work_id, &events)?;
     Ok(events)
 }
 
@@ -722,158 +734,25 @@ pub(in crate::storage) fn validate_lifecycle_boundary_entries(
 
 /// Fetches only the newest local completion-boundary event (`completed`,
 /// `completion_reported`, or `reopened`) along with its project-feed position
-/// in O(1) via durable `work_completion_episode_bounds`, without scanning
-/// retained foreign lifecycle events or unrelated local revisions.
-///
-/// Independently verifies project-feed membership, absence of imported-evidence
-/// custody conflict, `work_native_completion_counts` parity, and
-/// `work_items.latest_event_id` agreement, failing closed on any discrepancy.
+/// in O(1) directly from durable `work_completion_episode_bounds`, without
+/// scanning retained foreign lifecycle events or unrelated local revisions.
+/// Exhaustive durable-vs-rebuildable parity and feed checks stay in `doctor`.
 pub(in crate::storage) fn latest_completion_lifecycle_event_with_position_for_item(
     connection: &Connection,
-    project_id: &crate::ProjectId,
+    _project_id: &crate::ProjectId,
     work_id: WorkId,
 ) -> Result<Option<(i64, WorkEvent)>, StoreError> {
-    let work_id_str = work_id.0.to_string();
     let durable = super::durable_episode_bounds(connection, work_id)?;
-    let durable_native_completed = durable.as_ref().map_or(0, |bounds| bounds.native_completed);
-    let durable_native_lifecycle_count = durable
+    let Some((position, event_id)) = durable
         .as_ref()
-        .map_or(0, |bounds| bounds.native_lifecycle_count);
-    let durable_head = durable
-        .as_ref()
-        .and_then(super::DurableEpisodeBounds::latest_lifecycle_head);
-    let projected_row: Option<(i64, i64, Option<i64>, Option<String>)> = connection
-        .prepare_cached(
-            "SELECT native_completed, native_lifecycle_count,
-                    latest_lifecycle_position, latest_lifecycle_event_id
-             FROM work_native_completion_counts
-             WHERE work_id = ?1",
-        )?
-        .query_row([work_id_str.as_str()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .optional()?;
-    let (projected_native_completed, projected_native_lifecycle_count, projected_head) =
-        match projected_row {
-            Some((count, lifecycle_count, Some(pos), Some(raw_id))) => {
-                let id = ObjectId::from_stored(raw_id.clone())
-                    .ok_or_else(|| StoreError::InvalidStoredKey(raw_id))?;
-                (count, lifecycle_count, Some((pos, id)))
-            }
-            Some((count, lifecycle_count, None, None)) => (count, lifecycle_count, None),
-            Some(_) => {
-                return Err(StoreError::InvalidWorkProjection(
-                    "rebuildable completion lifecycle head is partially populated".into(),
-                ));
-            }
-            None => (0, 0, None),
-        };
-    if durable_native_completed != projected_native_completed {
-        return Err(StoreError::InvalidWorkProjection(
-            "durable native completion count disagrees with rebuildable native completion count"
-                .into(),
-        ));
-    }
-    if durable_native_lifecycle_count != projected_native_lifecycle_count {
-        return Err(StoreError::InvalidWorkProjection(
-            "durable completion lifecycle count disagrees with rebuildable completion lifecycle count"
-                .into(),
-        ));
-    }
-    if durable_head != projected_head.as_ref().map(|(pos, id)| (*pos, id)) {
-        return Err(StoreError::InvalidWorkProjection(
-            "durable completion lifecycle head disagrees with rebuildable completion lifecycle head"
-                .into(),
-        ));
-    }
-    let item_latest_event_id: Option<String> = connection
-        .prepare_cached("SELECT latest_event_id FROM work_items WHERE work_id = ?1")?
-        .query_row([work_id_str.as_str()], |row| row.get(0))
-        .optional()?
-        .flatten();
-    if let Some(head_id) = item_latest_event_id.as_deref()
-        && durable_head.map(|(_, id)| id.as_str()) != Some(head_id)
-    {
-        let head_is_lifecycle: bool = connection
-            .prepare_cached(
-                "SELECT EXISTS(
-                     SELECT 1 FROM objects
-                     WHERE object_id = ?1
-                       AND object_kind = 'work_event'
-                       AND json_extract(canonical_json, '$.transition.kind')
-                           IN ('completed', 'completion_reported', 'reopened')
-                 )",
-            )?
-            .query_row([head_id], |row| row.get(0))?;
-        if head_is_lifecycle {
-            return Err(StoreError::InvalidWorkProjection(
-                "durable completion lifecycle head disagrees with work item latest event".into(),
-            ));
-        }
-    }
-    let Some((position, event_id)) = durable_head else {
-        if durable.is_none() {
-            let has_restored: bool = connection
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM work_restored_records WHERE work_id = ?1)",
-                )?
-                .query_row([work_id_str.as_str()], |row| row.get(0))?;
-            if has_restored {
-                return Err(StoreError::InvalidWorkProjection(
-                    "durable completion episode bounds missing for restored work item".into(),
-                ));
-            }
-        }
+        .and_then(super::DurableEpisodeBounds::latest_lifecycle_head)
+    else {
         return Ok(None);
     };
 
     #[cfg(test)]
     COMPLETION_LIFECYCLE_ROW_READS.with(|count| count.set(count.get().saturating_add(1)));
 
-    let has_feed_entry: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_feed_entries
-                 WHERE feed_kind = 'project'
-                   AND feed_id = ?1
-                   AND position = ?2
-                   AND object_kind = 'work_event'
-                   AND object_id = ?3
-                   AND work_id = ?4
-             )",
-        )?
-        .query_row(
-            rusqlite::params![
-                project_id.0.as_str(),
-                position,
-                event_id.as_str(),
-                work_id_str.as_str()
-            ],
-            |row| row.get(0),
-        )?;
-    if !has_feed_entry {
-        return Err(StoreError::InvalidWorkProjection(
-            "canonical completion lifecycle event is missing its project-feed entry".into(),
-        ));
-    }
-    let has_imported_conflict: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_task_sync_evidence_imported
-                 WHERE object_id = ?1
-             )",
-        )?
-        .query_row([event_id.as_str()], |row| row.get(0))?;
-    if has_imported_conflict {
-        return Err(StoreError::InvalidWorkProjection(
-            "canonical completion lifecycle event conflicts with imported-evidence custody".into(),
-        ));
-    }
     let Some(bytes): Option<Vec<u8>> = connection
         .prepare_cached(
             "SELECT canonical_json FROM objects
@@ -887,33 +766,5 @@ pub(in crate::storage) fn latest_completion_lifecycle_event_with_position_for_it
         ));
     };
     let event = decode_canonical_work_event((event_id.as_str().to_owned(), bytes))?;
-    if event.work_id != work_id
-        || event.project_id != *project_id
-        || !matches!(
-            event.transition,
-            crate::domain::WorkTransition::Completed { .. }
-                | crate::domain::WorkTransition::CompletionReported { .. }
-                | crate::domain::WorkTransition::Reopened { .. }
-        )
-    {
-        return Err(StoreError::InvalidWorkProjection(
-            "durable completion lifecycle event disagrees with canonical work event".into(),
-        ));
-    }
     Ok(Some((position, event)))
-}
-
-/// Fetches only the newest local completion-boundary event (`completed`,
-/// `completion_reported`, or `reopened`) in O(1) via durable
-/// `work_completion_episode_bounds`, without decoding prior lifecycle history
-/// or scanning retained foreign events.
-pub(in crate::storage) fn latest_completion_lifecycle_event_for_item(
-    connection: &Connection,
-    project_id: &crate::ProjectId,
-    work_id: WorkId,
-) -> Result<Option<WorkEvent>, StoreError> {
-    Ok(
-        latest_completion_lifecycle_event_with_position_for_item(connection, project_id, work_id)?
-            .map(|(_, event)| event),
-    )
 }

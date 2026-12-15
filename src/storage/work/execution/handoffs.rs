@@ -1,15 +1,17 @@
 use super::{
     AcceptWorkHandoffRequest, CancelWorkHandoffRequest, CanonicalObject, Connection, FeedId,
-    FeedPosition, ObjectId, OfferWorkHandoffRequest, OptionalExtension, Redactor, SCHEMA_VERSION,
-    SqliteStore, StoreError, WorkCheckpoint, WorkClaim, WorkEvent, WorkEventDraft,
-    WorkHandoffOffer, WorkHandoffOfferId, WorkHandoffState, WorkLifecycle, WorkRunState,
-    WorkTransition, add_root_contribution, append_to_work_feeds, append_work_event,
-    assert_actor_session, claim_expiry, expect_root_contributor, expire_handoff_offers, feed_head,
-    inspect_work_request, load_handoff_offer_projection, load_root_execution, load_work_item,
-    normalize_text, params, persist_claim, persist_operation_result, persist_root_execution,
-    persist_work_run, renew_holder_claim, replay_operation, request_object,
-    validate_evidence_phase_marker, validate_live_claim_on,
+    FeedPosition, OfferWorkHandoffRequest, OptionalExtension, Redactor, SCHEMA_VERSION,
+    SqliteStore, StoreError, WorkCheckpoint, WorkClaim, WorkEventDraft, WorkHandoffOffer,
+    WorkHandoffOfferId, WorkHandoffState, WorkLifecycle, WorkRunState, WorkTransition,
+    add_root_contribution, append_to_work_feeds, append_work_event, assert_actor_session,
+    claim_expiry, expect_root_contributor, expire_handoff_offers, feed_head, inspect_work_request,
+    load_handoff_offer_projection, load_root_execution, load_work_item, normalize_text, params,
+    persist_claim, persist_operation_result, persist_root_execution, persist_work_run,
+    renew_holder_claim, replay_operation, request_object, validate_evidence_phase_marker,
+    validate_live_claim_on,
 };
+#[cfg(test)]
+use super::{ObjectId, WorkEvent};
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +57,7 @@ pub(in crate::storage::work) fn live_handoff_on(
     Ok(None)
 }
 
+#[cfg(test)]
 pub(in crate::storage::work) fn latest_canonical_handoff_offer(
     connection: &Connection,
     offer_id: &str,

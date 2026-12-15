@@ -469,14 +469,7 @@ pub(super) fn begin_work_protocol_attempt_on<T: Serialize, B: Serialize>(
             key: idempotency_key,
         });
     }
-    stored_work_protocol_attempt_on(
-        connection,
-        project_id,
-        operation,
-        idempotency_key,
-        stored,
-        Some(&basis_object),
-    )
+    stored_work_protocol_attempt_on(operation, idempotency_key, stored, Some(&basis_object))
 }
 
 /// This session's attempt row of `operation` under `idempotency_key`, as
@@ -508,12 +501,12 @@ fn work_protocol_attempt_row_on(
         .optional()?)
 }
 
-/// A stored attempt decoded and verified the way a replay reads it: its
-/// durable basis, compared with `basis` when one is given, and its result
-/// record, checked against the row's exact bytes and its project binding.
+/// A stored attempt decoded the way an operational replay reads it: its
+/// durable basis, compared with `basis` when one is given, and its already-
+/// validated stored result bytes. Write-time `validate_work_protocol_result_binding`
+/// in `finish_work_protocol_attempt` guards new results; `doctor` verifies
+/// stored attempts against canonical `objects` and bindings.
 fn stored_work_protocol_attempt_on(
-    connection: &Connection,
-    project_id: &crate::domain::ProjectId,
     operation: &str,
     idempotency_key: String,
     stored: WorkProtocolAttemptRow,
@@ -539,22 +532,9 @@ fn stored_work_protocol_attempt_on(
     let result = match (stored.result_id, stored.result_json) {
         (None, None) => None,
         (Some(stored_hash), Some(bytes)) => {
-            let hash = ObjectId::from_stored(stored_hash.clone())
+            let _hash = ObjectId::from_stored(stored_hash.clone())
                 .ok_or(StoreError::InvalidStoredKey(stored_hash))?;
-            let value = load_typed_work_object::<serde_json::Value>(
-                connection,
-                &hash,
-                "work_protocol_result",
-            )?;
-            // The row carries the result record's exact bytes. Its id was
-            // minted when the record was written and is not derived from them.
-            if serde_json_canonicalizer::to_vec(&value)? != bytes {
-                return Err(StoreError::InvalidWorkProjection(
-                    "work-protocol replay bytes differ from their canonical result".into(),
-                ));
-            }
-            validate_work_protocol_result_binding(connection, &project_id.0, operation, &value)?;
-            Some(value)
+            Some(serde_json::from_slice(&bytes)?)
         }
         _ => {
             return Err(StoreError::InvalidWorkProjection(
@@ -986,15 +966,7 @@ impl SqliteStore {
         if stored.request_hash != request_hash.as_str() {
             return Ok(None);
         }
-        stored_work_protocol_attempt_on(
-            &self.connection,
-            project_id,
-            operation,
-            idempotency_key,
-            stored,
-            None,
-        )
-        .map(Some)
+        stored_work_protocol_attempt_on(operation, idempotency_key, stored, None).map(Some)
     }
 
     /// Starts or replays one caller-visible ambient protocol intent before any

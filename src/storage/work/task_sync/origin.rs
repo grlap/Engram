@@ -58,7 +58,6 @@ struct OriginScope {
     withdrawals: HashMap<crate::WorkId, std::collections::BTreeSet<ObjectId>>,
     publications: HashMap<crate::WorkId, Vec<crate::task_sync::TaskDocument>>,
     publication_snapshots: HashMap<(ObjectId, String), std::rc::Rc<PublicationSnapshot>>,
-    evidence_admissions: super::evidence::BoundedAdmissionCache,
     publication_started: std::time::Instant,
 }
 
@@ -70,7 +69,6 @@ impl OriginScope {
             self.planning.clear();
             self.withdrawals.clear();
             self.publications.clear();
-            self.evidence_admissions.clear();
             self.changes = changes;
         }
     }
@@ -185,7 +183,6 @@ pub(in crate::storage) fn enter_origin_scope(
             withdrawals: HashMap::new(),
             publications: HashMap::new(),
             publication_snapshots: HashMap::new(),
-            evidence_admissions: super::evidence::BoundedAdmissionCache::default(),
             publication_started: std::time::Instant::now(),
         });
     });
@@ -241,48 +238,6 @@ pub(super) fn planning_record(
             .insert(id.clone(), std::rc::Rc::clone(&record));
         Ok(record)
     })
-}
-
-pub(in crate::storage) enum ScopedAdmissionLookup {
-    NoScope,
-    Miss,
-    Hit(std::rc::Rc<HashSet<ObjectId>>),
-}
-
-/// Looks up a cached canonical `task_sync_evidence_admission` imported-object
-/// set inside an active `OriginScope` for `connection`.
-pub(in crate::storage) fn evidence_admission_lookup_in_scope(
-    connection: &Connection,
-    admission_id: &str,
-) -> ScopedAdmissionLookup {
-    let key = std::ptr::from_ref(connection) as usize;
-    ORIGIN_SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        let Some(scope) = scopes.last_mut().filter(|s| s.connection == key) else {
-            return ScopedAdmissionLookup::NoScope;
-        };
-        scope.sync_changes(connection);
-        match scope.evidence_admissions.get(admission_id) {
-            Some(hit) => ScopedAdmissionLookup::Hit(hit),
-            None => ScopedAdmissionLookup::Miss,
-        }
-    })
-}
-
-/// Inserts a decoded canonical `task_sync_evidence_admission` imported-object
-/// set into the active `OriginScope`'s bounded FIFO cache.
-pub(in crate::storage) fn evidence_admission_store_in_scope(
-    connection: &Connection,
-    admission_id: String,
-    members: std::rc::Rc<HashSet<ObjectId>>,
-) {
-    let key = std::ptr::from_ref(connection) as usize;
-    ORIGIN_SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        if let Some(scope) = scopes.last_mut().filter(|s| s.connection == key) {
-            scope.evidence_admissions.insert(admission_id, members);
-        }
-    });
 }
 
 /// Uses the snapshot-scoped planning cache when `connection` has an active
