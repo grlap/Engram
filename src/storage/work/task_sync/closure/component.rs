@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::super::{
-    IMPORT_TOOL, ORIGIN_KIND, baseline, folder::IMPORT_PLANNING_KIND, origin, query,
-};
+use super::super::{ORIGIN_KIND, baseline, folder::IMPORT_PLANNING_KIND, origin};
 use super::graph::document_edges;
 use crate::{
     ObjectId, ProjectId, WorkId,
@@ -84,8 +82,10 @@ impl SqliteStore {
     /// checks its exhaustive correspondence with canonical records.
     ///
     /// # Errors
-    /// Refuses unavailable baseline heads, foreign-project selections and
-    /// missing or inconsistent selected projections. No full scan is used.
+    /// Refuses unavailable baseline heads, foreign-project selections, and
+    /// unreadable or mismatched selected member bodies. Same-project absent
+    /// nodes are reported in `missing`, and `doctor` owns exhaustive node,
+    /// adjacency, and head parity verification. No full scan is used.
     pub fn capture_task_sync_graph_component(
         &self,
         project: &ProjectId,
@@ -112,32 +112,6 @@ fn baseline_head(
         TaskSyncRefusal::IncrementalBasisUnavailable
             .invalid("no admitted baseline; bootstrap or rebuild explicitly")
     })?;
-    let graph: Option<(String, bool)> = connection
-        .query_row(
-            "SELECT record_id,notes_included FROM work_task_sync_graph_heads WHERE scope_id=?1",
-            [&project.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if graph != Some((head.record.as_str().into(), head.include_notes)) {
-        return Err(invalid("baseline head is missing or stale"));
-    }
-    let admitted: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_feed_entries entry
-         JOIN objects object ON object.object_id=entry.object_id
-         WHERE entry.feed_kind='project' AND entry.feed_id=?1 AND entry.position=?2
-           AND entry.object_id=?3 AND entry.object_kind=?4 AND object.object_kind=?4)",
-        params![
-            project.0,
-            head.position,
-            head.record.as_str(),
-            IMPORT_PLANNING_KIND
-        ],
-        |row| row.get(0),
-    )?;
-    if !admitted {
-        return Err(invalid("baseline head provenance differs"));
-    }
     Ok((head.record, head.include_notes))
 }
 
@@ -195,15 +169,7 @@ pub(super) fn capture_scope(
         check_capacity(seen.len())?;
         #[cfg(test)]
         NODE_LOOKUPS.with(|count| count.set(count.get() + 1));
-        let node = connection.query_row("SELECT node.project_id,node.record_id,node.expected_root_id,node.notes_included,
-            member.project_id,member.member_path,member.document_json,object.object_kind
-            FROM work_task_sync_graph_nodes node
-            LEFT JOIN work_task_sync_document_members member ON member.record_id=node.record_id AND member.work_id=node.work_id
-            LEFT JOIN objects object ON object.object_id=node.record_id
-            WHERE node.view_kind=?1 AND node.scope_id=?2 AND node.work_id=?3",
-            params![scope.kind,scope.id,id.0.to_string()], |row| Ok(StoredNode {
-                project:row.get(0)?,record:row.get(1)?,root:row.get(2)?,notes:row.get(3)?,member_project:row.get(4)?,path:row.get(5)?,bytes:row.get(6)?,kind:row.get(7)?,
-            })).optional()?;
+        let node = load_stored_node(connection, scope.kind, scope.id, scope.view.is_some(), id)?;
         let Some(node) = node else {
             if scope.view == Some(TaskSyncGraphView::Origin)
                 && native_references.contains(&id)
@@ -222,8 +188,8 @@ pub(super) fn capture_scope(
                 result.documents.insert(id, endpoint.task);
                 continue;
             }
-            if let Some(view) = scope.view {
-                missing_node(connection, project, view, id)?;
+            if scope.view.is_some() {
+                missing_node(connection, project, id)?;
             }
             incoming(connection, scope.kind, scope.id, id, &mut pending)?;
             result.missing.insert(id);
@@ -231,7 +197,7 @@ pub(super) fn capture_scope(
         };
         if node.project != project.0
             || node.member_project.as_deref() != Some(project.0.as_str())
-            || !member_provenance(&node, scope.view, id)
+            || (scope.view.is_none() && !member_provenance(&node, id))
         {
             return Err(invalid("selected member provenance differs"));
         }
@@ -253,23 +219,15 @@ pub(super) fn capture_scope(
         if document.id != id {
             return Err(invalid("selected member task differs"));
         }
-        let mut forward = BTreeSet::new();
-        for edge in connection.prepare("SELECT relation,target_id FROM work_task_sync_graph_edges WHERE view_kind=?1 AND scope_id=?2 AND owner_id=?3")?.query_map(params![scope.kind,scope.id,id.0.to_string()], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))? {
+        for edge in connection.prepare("SELECT target_id FROM work_task_sync_graph_edges WHERE view_kind=?1 AND scope_id=?2 AND owner_id=?3")?.query_map(params![scope.kind,scope.id,id.0.to_string()], |row| row.get::<_,String>(0))? {
             #[cfg(test)]
             EDGE_READS.with(|count| count.set(count.get() + 1));
-            let (relation,target)=edge?; let target=work_id(&target)?;
-            forward.insert((relation,target)); pending.insert(target);
+            let target = work_id(&edge?)?;
+            pending.insert(target);
             if scope.view == Some(TaskSyncGraphView::Origin) {
                 native_references.insert(target);
                 if result.missing.remove(&target) { seen.remove(&target); }
             }
-        }
-        let expected = document_edges(&document)
-            .into_iter()
-            .map(|(relation, target)| (relation.to_owned(), target))
-            .collect::<BTreeSet<_>>();
-        if forward != expected {
-            return Err(invalid("selected member adjacency differs"));
         }
         incoming(connection, scope.kind, scope.id, id, &mut pending)?;
         if let Some(root) = node.root {
@@ -284,6 +242,45 @@ pub(super) fn capture_scope(
         result.documents.insert(id, document);
     }
     Ok(result)
+}
+
+fn load_stored_node(
+    connection: &Connection,
+    kind: &str,
+    scope: &str,
+    skip_provenance: bool,
+    id: WorkId,
+) -> Result<Option<StoredNode>, StoreError> {
+    let sql = if skip_provenance {
+        "SELECT node.project_id,node.record_id,node.expected_root_id,node.notes_included,
+                member.project_id,member.document_json,NULL,NULL
+         FROM work_task_sync_graph_nodes node
+         LEFT JOIN work_task_sync_document_members member
+           ON member.record_id=node.record_id AND member.work_id=node.work_id
+         WHERE node.view_kind=?1 AND node.scope_id=?2 AND node.work_id=?3"
+    } else {
+        "SELECT node.project_id,node.record_id,node.expected_root_id,node.notes_included,
+                member.project_id,member.document_json,member.member_path,object.object_kind
+         FROM work_task_sync_graph_nodes node
+         LEFT JOIN work_task_sync_document_members member
+           ON member.record_id=node.record_id AND member.work_id=node.work_id
+         LEFT JOIN objects object ON object.object_id=node.record_id
+         WHERE node.view_kind=?1 AND node.scope_id=?2 AND node.work_id=?3"
+    };
+    Ok(connection
+        .query_row(sql, params![kind, scope, id.0.to_string()], |row| {
+            Ok(StoredNode {
+                project: row.get(0)?,
+                record: row.get(1)?,
+                root: row.get(2)?,
+                notes: row.get(3)?,
+                member_project: row.get(4)?,
+                bytes: row.get(5)?,
+                path: row.get(6)?,
+                kind: row.get(7)?,
+            })
+        })
+        .optional()?)
 }
 
 fn incoming(
@@ -301,34 +298,29 @@ fn incoming(
     Ok(())
 }
 
-fn member_provenance(node: &StoredNode, view: Option<TaskSyncGraphView>, id: WorkId) -> bool {
-    let (kind, path) = match view {
-        Some(TaskSyncGraphView::Origin) => (ORIGIN_KIND, "/task".into()),
-        Some(TaskSyncGraphView::Baseline) => (IMPORT_PLANNING_KIND, format!("/changes/{}", id.0)),
-        None => match node.kind.as_deref() {
-            Some(ORIGIN_KIND | crate::task_sync::reconciliation::SHARED_VERSION_KIND) => {
-                return node.path.as_deref() == Some("/task");
-            }
-            Some(IMPORT_PLANNING_KIND) => (IMPORT_PLANNING_KIND, format!("/changes/{}", id.0)),
-            Some(crate::task_sync::ledger::EVENT_KIND) => {
-                return node.path.as_deref()
-                    == Some(&format!(
-                        "/transition/checkpoint/seed/members/members/{}/task",
-                        id.0
-                    ))
-                    || node.path.as_deref()
-                        == Some(&format!("/transition/payload/documents/{}", id.0));
-            }
-            _ => return false,
-        },
-    };
-    node.kind.as_deref() == Some(kind) && node.path.as_deref() == Some(path.as_str())
+fn member_provenance(node: &StoredNode, id: WorkId) -> bool {
+    match node.kind.as_deref() {
+        Some(ORIGIN_KIND | crate::task_sync::reconciliation::SHARED_VERSION_KIND) => {
+            node.path.as_deref() == Some("/task")
+        }
+        Some(IMPORT_PLANNING_KIND) => {
+            node.path.as_deref() == Some(format!("/changes/{}", id.0).as_str())
+        }
+        Some(crate::task_sync::ledger::EVENT_KIND) => {
+            node.path.as_deref()
+                == Some(
+                    format!("/transition/checkpoint/seed/members/members/{}/task", id.0).as_str(),
+                )
+                || node.path.as_deref()
+                    == Some(format!("/transition/payload/documents/{}", id.0).as_str())
+        }
+        _ => false,
+    }
 }
 
 fn missing_node(
     connection: &Connection,
     project: &ProjectId,
-    view: TaskSyncGraphView,
     id: WorkId,
 ) -> Result<(), StoreError> {
     let actual_project: Option<String> = connection
@@ -345,22 +337,6 @@ fn missing_node(
         return Err(
             TaskSyncRefusal::OriginMismatch.invalid("selected task belongs to another project")
         );
-    }
-    let expected = match view {
-        TaskSyncGraphView::Baseline => baseline::entries(connection, project, [id])?
-            .get(&id)
-            .is_some_and(|entry| entry.document.is_some()),
-        TaskSyncGraphView::Origin if actual_project.is_some() => {
-            query::load_work_item(connection, id)?
-                .created_by
-                .source_tool
-                .as_deref()
-                == Some(IMPORT_TOOL)
-        }
-        TaskSyncGraphView::Origin => false,
-    };
-    if expected {
-        return Err(invalid("selected node is missing"));
     }
     Ok(())
 }

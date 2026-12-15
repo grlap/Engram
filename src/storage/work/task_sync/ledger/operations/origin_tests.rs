@@ -1283,8 +1283,15 @@ fn origin_explicit_fork_retains_original_record_and_rejects_competing_heads() {
         &competing,
     )
     .unwrap();
-    assert!(store.task_sync_producing_origin(&binding.project).is_err());
-    assert!(!store.verify_all().unwrap().is_healthy());
+    let health = store.verify_all().unwrap();
+    assert!(
+        !health.is_healthy()
+            && health
+                .invalid_work_records
+                .iter()
+                .any(|label| label.starts_with("task_sync_producing_origin:")),
+        "doctor must detect competing producing-origin roots: {health:?}"
+    );
 }
 
 fn assert_indexed_anchor(

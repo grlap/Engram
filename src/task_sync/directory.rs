@@ -618,7 +618,15 @@ fn read_documents_with_memory_mode(
                 );
             }
         } else if allow_policy && (name == ".gitignore" || name == ".gitattributes") {
-            let bytes = read_file_with(&entry.path(), limits, checkpoint)?;
+            let policy_name = name.to_string_lossy();
+            let bytes = read_file_with(&entry.path(), limits, checkpoint).map_err(|error| {
+                augment_task_sync_refusal(error, |reason| {
+                    format!(
+                        "{reason} (.engram/{policy_name}, limit {} bytes; preserve any loose edits outside .engram/, restore committed .engram/{policy_name} from data HEAD or move the loose file out of .engram/, and retry)",
+                        limits.file_bytes
+                    )
+                })
+            })?;
             total_bytes += bytes.len();
             if total_bytes > limits.tree_bytes {
                 return Err(TaskSyncRefusal::DestinationTreeLimit
@@ -628,10 +636,18 @@ fn read_documents_with_memory_mode(
         } else if let MemoryRecovery::Capability(intended) = recovery
             && name.to_str().is_some_and(is_memory_profile_pending)
         {
-            let bytes = read_file_with(&entry.path(), limits, checkpoint)?;
+            let pending_name = name.to_string_lossy();
+            let bytes = read_file_with(&entry.path(), limits, checkpoint).map_err(|error| {
+                augment_task_sync_refusal(error, |reason| {
+                    format!(
+                        "{reason} (.engram/{pending_name}, limit {} bytes; preserve the staged file outside .engram/, restore the committed .engram/ folder from data HEAD, and retry export)",
+                        limits.file_bytes
+                    )
+                })
+            })?;
             anyhow::ensure!(
                 intended.starts_with(&bytes),
-                "pending memory capability differs from retained selection"
+                "pending memory capability differs from retained selection at .engram/{pending_name}; preserve the staged file outside .engram/, restore the committed .engram/ folder from data HEAD, and retry export"
             );
             total_bytes = total_bytes
                 .checked_add(bytes.len())
@@ -664,11 +680,25 @@ pub(in crate::task_sync) fn read_resolved_data_folder_for_memory_recovery(
     let intended = if memory_profile_recovery_pending(&AdmittedRead(data))? {
         let root = super::setup::PrivateDirectory::open(
             &data.select_admitted_folder(&data.checkout.join(".engram"))?,
+        )
+        .context(
+            "failed to open .engram/ during memory capability recovery; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
         )?;
         let bytes = root
-            .read_bounded(Path::new("project.json"), file_limit)?
-            .context("current project envelope missing")?;
-        let mut envelope: FolderProjectDocument = super::parse(&bytes)?;
+            .read_bounded(Path::new("project.json"), file_limit)
+            .with_context(|| {
+                format!(
+                    "failed to read .engram/project.json during memory capability recovery (limit {file_limit} bytes); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+                )
+            })?
+            .context("current project envelope missing at .engram/project.json; preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export")?;
+        let mut envelope: FolderProjectDocument = super::parse(&bytes).map_err(|error| {
+            augment_invalid_work(
+                error,
+                "current project envelope .engram/project.json",
+                "preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export",
+            )
+        })?;
         envelope.memory_profile = Some(super::memories::FORMAT.into());
         Some(pretty(&envelope)?)
     } else {
@@ -711,19 +741,35 @@ pub(crate) fn require_no_capability_staging(
 ) -> Result<()> {
     if capability_staging_at(&data.checkout.join(".engram"))? {
         return Err(TaskSyncRefusal::IncrementalBasisUnavailable
-            .invalid("memory capability staging is pending; run `engram task-sync export --include-memories --memory-recovery-basis OWN_EXPORT` before continuing. Add `--rebuild` to replace an unfinished combined export")
+            .invalid("memory capability staging is pending; run `engram task-sync export DIRECTORY --include-memories --memory-recovery-basis OWN_EXPORT` (where DIRECTORY is this checkout's .engram folder; keep the original selection and `--branch` options if used) before continuing. Add `--rebuild` to replace an unfinished combined export")
             .into());
     }
     Ok(())
 }
 
 fn capability_staging_at(path: &Path) -> Result<bool> {
-    if !path.try_exists()? {
+    if !path.try_exists().with_context(|| {
+        format!(
+            "failed to inspect {} while checking memory capability staging; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
+            path.display()
+        )
+    })? {
         return Ok(false);
     }
-    let root = super::setup::PrivateDirectory::open(path)?;
+    let root = super::setup::PrivateDirectory::open(path).with_context(|| {
+        format!(
+            "failed to open {} while checking memory capability staging; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
+            path.display()
+        )
+    })?;
     Ok(root
-        .names(MAX_TASKS)?
+        .names(MAX_TASKS)
+        .with_context(|| {
+            format!(
+                "failed to list {} while checking memory capability staging; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
+                path.display()
+            )
+        })?
         .iter()
         .any(|name| name.to_str().is_some_and(is_memory_profile_pending)))
 }
@@ -783,8 +829,14 @@ pub fn clear_memory_profile_staging_locked(
         return Ok(false);
     };
     data.check_head()?;
+    let remedy = super::memories::directory::INTERRUPTED_PUBLICATION_REMEDY;
     for name in pending {
-        root.dir().remove_file(name)?;
+        root.dir().remove_file(&name).with_context(|| {
+            format!(
+                "failed to remove admitted capability staging file .engram/{}; {remedy}",
+                name.to_string_lossy()
+            )
+        })?;
     }
     Ok(true)
 }
@@ -820,27 +872,65 @@ fn capability_staging_for_recovery(
     }
     let file_limit =
         usize::try_from(MAX_FILE_BYTES).context("file byte limit exceeds addressable size")?;
-    let root =
-        PrivateDirectory::open(&data.select_admitted_folder(&data.checkout.join(".engram"))?)?;
-    let retained = PrivateDirectory::open(retained)?;
-    let before = retained
-        .read_bounded(Path::new("project.json"), file_limit)?
-        .context("retained project envelope missing")?;
-    let envelope: FolderProjectDocument = crate::task_sync::parse(&before)?;
+    let root = PrivateDirectory::open(
+        &data.select_admitted_folder(&data.checkout.join(".engram"))?,
+    )
+    .context(
+        "failed to open .engram/ during memory capability recovery; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
+    )?;
+    let retained_dir = PrivateDirectory::open(retained).with_context(|| {
+        format!(
+            "failed to open retained recovery directory {}; verify the --memory-recovery-basis path and retry export",
+            retained.display()
+        )
+    })?;
+    let before = retained_dir
+        .read_bounded(Path::new("project.json"), file_limit)
+        .with_context(|| {
+            format!(
+                "failed to read retained project envelope {}/project.json (limit {file_limit} bytes); provide an ordinary retained .engram/project.json within 1 MiB for --memory-recovery-basis and retry export",
+                retained.display()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "retained project envelope missing at {}/project.json; provide an intact --memory-recovery-basis copy containing project.json from the matching committed data export and retry export",
+                retained.display()
+            )
+        })?;
+    let envelope: FolderProjectDocument = crate::task_sync::parse(&before).map_err(|error| {
+        augment_invalid_work(
+            error,
+            &format!("retained project envelope {}/project.json", retained.display()),
+            "provide an intact --memory-recovery-basis copy with a valid project.json from the matching committed data export and retry export",
+        )
+    })?;
     anyhow::ensure!(
         envelope
             .memory_profile
             .as_deref()
             .is_none_or(|profile| profile == super::memories::FORMAT),
-        "unsupported retained memory capability"
+        "unsupported retained memory capability; pass a --memory-recovery-basis from a supported Engram memory profile or restore the committed .engram/ folder from data HEAD"
     );
     let current = root
-        .read_bounded(Path::new("project.json"), file_limit)?
-        .context("current project envelope missing")?;
-    let mut current_envelope: FolderProjectDocument = crate::task_sync::parse(&current)?;
+        .read_bounded(Path::new("project.json"), file_limit)
+        .with_context(|| {
+            format!(
+                "failed to read .engram/project.json during memory capability recovery (limit {file_limit} bytes); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+            )
+        })?
+        .context("current project envelope missing at .engram/project.json; preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export")?;
+    let mut current_envelope: FolderProjectDocument =
+        crate::task_sync::parse(&current).map_err(|error| {
+            augment_invalid_work(
+                error,
+                "current project envelope .engram/project.json",
+                "preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export",
+            )
+        })?;
     anyhow::ensure!(
         current_envelope.project.project_id == envelope.project.project_id,
-        "memory capability recovery project changed"
+        "memory capability recovery project changed; pass the matching --memory-recovery-basis for this project or restore the committed .engram/ folder from data HEAD"
     );
     current_envelope.memory_profile = Some(super::memories::FORMAT.into());
     let intended = pretty(&current_envelope)?;
@@ -856,23 +946,42 @@ fn capability_staging_for_recovery(
         .tree
         .validate_folder()?;
     let mut pending = Vec::new();
-    for name in root.names(MAX_TASKS)? {
+    for name in root.names(MAX_TASKS).context(
+        "failed to list .engram/ during memory capability recovery; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
+    )? {
         if name.to_str().is_some_and(is_memory_profile_pending) {
             let bytes = root
-                .read_bounded(Path::new(&name), file_limit)?
-                .context("capability staging file disappeared")?;
+                .read_bounded(Path::new(&name), file_limit)
+                .with_context(|| {
+                    format!(
+                        "failed to read memory capability staging file .engram/{} (limit {file_limit} bytes); preserve the file outside .engram/, restore the committed .engram/ folder from data HEAD, and retry export",
+                        name.to_string_lossy()
+                    )
+                })?
+                .with_context(|| {
+                    format!(
+                        "capability staging file disappeared: .engram/{}; wait for concurrent changes to finish and retry recovery",
+                        name.to_string_lossy()
+                    )
+                })?;
             anyhow::ensure!(
                 intended.starts_with(&bytes),
-                "pending memory capability changed during recovery"
+                "pending memory capability changed during recovery at .engram/{}; preserve the staged file outside .engram/, restore the committed .engram/ folder from data HEAD, and retry export",
+                name.to_string_lossy()
             );
             pending.push(name);
         }
     }
     anyhow::ensure!(
-        root.read_bounded(Path::new("project.json"), file_limit)?
+        root.read_bounded(Path::new("project.json"), file_limit)
+            .with_context(|| {
+                format!(
+                    "failed to re-read .engram/project.json during memory capability recovery (limit {file_limit} bytes); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+                )
+            })?
             .as_ref()
             == Some(&current),
-        "project envelope changed during recovery"
+        "project envelope changed during recovery at .engram/project.json; wait for concurrent changes to finish, restore committed .engram/project.json from data HEAD if needed, and retry export"
     );
     Ok(Some((root, pending)))
 }
@@ -887,28 +996,94 @@ pub fn enable_memory_profile(data: &super::data_worktree::DataWorktree) -> Resul
         usize::try_from(MAX_FILE_BYTES).context("file byte limit exceeds addressable size")?;
     let root = crate::task_sync::setup::PrivateDirectory::open(
         &data.select_admitted_folder(&data.checkout.join(".engram"))?,
+    )
+    .context(
+        "failed to open .engram/ before memory capability publication; preserve any loose files, restore the committed .engram/ directory from data HEAD, and retry export",
     )?;
     let before = root
-        .read_bounded(Path::new("project.json"), file_limit)?
-        .context("project envelope missing")?;
-    let Some(bytes) = with_memory_capability(&before)? else {
+        .read_bounded(Path::new("project.json"), file_limit)
+        .with_context(|| {
+            format!(
+                "failed to read .engram/project.json before memory capability publication (limit {file_limit} bytes); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+            )
+        })?
+        .context("project envelope missing at .engram/project.json; preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export")?;
+    let Some(bytes) = with_memory_capability(&before).map_err(|error| {
+        if let Some(crate::storage::StoreError::InvalidWork(reason)) =
+            error.downcast_ref::<crate::storage::StoreError>()
+        {
+            crate::storage::StoreError::InvalidWork(format!(
+                "{reason} (current project envelope .engram/project.json); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+            ))
+            .into()
+        } else {
+            error.context(
+                "failed to prepare memory capability for .engram/project.json; preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export",
+            )
+        }
+    })? else {
         data.revalidate()?;
         return Ok(());
     };
     data.revalidate()?;
     let pending = format!("project-{}.pending", uuid::Uuid::new_v4());
-    let mut file = root.open_file(Path::new(&pending), true, true)?;
-    file.write_all(&bytes)?;
-    crate::durability::sync_file(&file)?;
+    let remedy = super::memories::directory::INTERRUPTED_PUBLICATION_REMEDY;
+    let mut file = root
+        .open_file(Path::new(&pending), true, true)
+        .with_context(|| {
+            format!("failed to create capability staging file .engram/{pending}; {remedy}")
+        })?;
+    file.write_all(&bytes).with_context(|| {
+        format!("failed to write capability staging file .engram/{pending}; {remedy}")
+    })?;
+    crate::durability::sync_file(&file).with_context(|| {
+        format!("failed to sync capability staging file .engram/{pending}; {remedy}")
+    })?;
     drop(file);
     anyhow::ensure!(
-        root.read_bounded(Path::new("project.json"), file_limit)?
+        root.read_bounded(Path::new("project.json"), file_limit)
+            .with_context(|| {
+                format!(
+                    "failed to re-read .engram/project.json before memory capability publication (limit {file_limit} bytes); preserve any loose edits outside .engram/, restore committed .engram/project.json from data HEAD, and retry export"
+                )
+            })?
             .as_ref()
             == Some(&before),
-        "project envelope changed before capability publication"
+        "project envelope changed before capability publication at .engram/project.json; preserve any loose edits, restore committed .engram/project.json from data HEAD, and retry export"
     );
-    root.dir().rename(&pending, root.dir(), "project.json")?;
+    root.dir()
+        .rename(&pending, root.dir(), "project.json")
+        .with_context(|| {
+            format!("failed to publish .engram/project.json from .engram/{pending}; {remedy}")
+        })?;
     Ok(())
+}
+
+fn augment_invalid_work(
+    error: crate::storage::StoreError,
+    path: &str,
+    remedy: &str,
+) -> anyhow::Error {
+    match error {
+        crate::storage::StoreError::InvalidWork(reason) => {
+            crate::storage::StoreError::InvalidWork(format!("{reason} ({path}); {remedy}")).into()
+        }
+        other => anyhow::Error::from(other).context(format!("invalid {path}; {remedy}")),
+    }
+}
+
+fn augment_task_sync_refusal(
+    error: anyhow::Error,
+    augment: impl FnOnce(&str) -> String,
+) -> anyhow::Error {
+    if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, inner }) =
+        error.downcast_ref::<crate::storage::StoreError>()
+        && let crate::storage::StoreError::InvalidWork(reason) = inner.as_ref()
+    {
+        return refusal.invalid(augment(reason)).into();
+    }
+    let detail = augment(&error.to_string());
+    error.context(detail)
 }
 
 pub(crate) fn memory_capability_bytes(path: &Path) -> Result<Option<Vec<u8>>> {

@@ -585,13 +585,11 @@ fn projection_repair_after_additions_preserves_every_durable_row() {
 }
 
 #[test]
-fn a_failed_final_origin_audit_after_admission_is_a_projection_bug() {
-    // Another project's import origin still decodes, but the task it
-    // restored no longer carries that origin's attribution. Admission
-    // decodes every stored import origin but leaves origin-to-work binding
-    // checks to the final store-wide audit, and this project's export reads
-    // only this project, so only that audit finds it: after the addition is
-    // admitted and inserted.
+fn doctor_detects_corrupt_other_project_origin_while_folder_import_stays_project_scoped() {
+    // Another project's import origin still decodes, but the task it restored
+    // no longer carries that origin's attribution. Doctor detects the
+    // store-wide origin mismatch, while folder import for an unrelated project
+    // stays project-scoped and succeeds.
     let (mut store, fixture) = enrolled();
     let other = ProjectId("folder-apply-audit-other".into());
     let held = document("held by another project", None);
@@ -630,20 +628,140 @@ fn a_failed_final_origin_audit_after_admission_is_a_projection_bug() {
             [held_id.0.to_string()],
         )
         .unwrap();
-    let resolved = with(&fixture.tree, vec![document("an unrelated root", None)]);
-    let before = state(&store);
-    let error = exchange(&mut store, &resolved, "add-1", 7).unwrap_err();
+    let health = store.verify_all().unwrap();
     assert!(
-        matches!(
-            &error,
-            StoreError::InvalidWorkProjection(message)
-                if message.starts_with(
-                    "a folder change failed the import origin audit: task_sync_import_origin:"
-                )
-        ),
-        "{error:#}"
+        health
+            .invalid_work_records
+            .iter()
+            .any(|label| label.starts_with("task_sync_import_origin:")),
+        "doctor must detect corrupt import origin in another project: {health:?}"
     );
-    assert_eq!(state(&store), before);
+    // Complete-folder addition into an unrelated fresh project must neither
+    // enumerate store-wide origins nor decode the other project's import origins.
+    let fresh_project = ProjectId("folder-apply-audit-fresh".into());
+    let fresh_root = document("a fresh project root", None);
+    let fresh_tree = TaskTree {
+        project: ProjectDocument {
+            format: FORMAT.into(),
+            project_id: fresh_project.clone(),
+            notes_included: false,
+        },
+        tasks: vec![fresh_root],
+    };
+    let fresh_basis = store
+        .export_task_sync_folder(&fresh_project, &profile())
+        .unwrap()
+        .export_basis;
+    crate::storage::work::task_sync::origin::ENUMERATIONS.with(|count| count.set(0));
+    crate::storage::work::task_sync::origin::DECODES.with(|count| count.set(0));
+    let fresh_result = store
+        .apply_task_sync_folder(
+            TaskSyncFolderApply {
+                project: &fresh_project,
+                actor: &actor("folder-importer"),
+                tree: &fresh_tree,
+                export_basis: &fresh_basis,
+                profile: &profile(),
+                complete: true,
+                now: at(7),
+            },
+            "add-fresh-scoped",
+        )
+        .unwrap();
+    assert!(fresh_result.changed);
+    assert_eq!(
+        crate::storage::work::task_sync::origin::ENUMERATIONS.with(std::cell::Cell::get),
+        0
+    );
+    // Only the newly inserted origin for `fresh_project` is read (once in
+    // post-apply export/activity capture and once in audit_origins); zero
+    // origins from `other` or `project()` are decoded.
+    assert_eq!(
+        crate::storage::work::task_sync::origin::DECODES.with(std::cell::Cell::get),
+        2
+    );
+
+    // Adding another unrelated project's origin leaves fresh-project apply
+    // decodes constant (still 2, independent of unrelated projects' origins).
+    let extra_other = ProjectId("folder-apply-audit-other-2".into());
+    let extra_tree = TaskTree {
+        project: ProjectDocument {
+            format: FORMAT.into(),
+            project_id: extra_other.clone(),
+            notes_included: false,
+        },
+        tasks: vec![
+            document("extra unrelated 1", None),
+            document("extra unrelated 2", None),
+        ],
+    };
+    let extra_basis = store
+        .export_task_sync_folder(&extra_other, &profile())
+        .unwrap()
+        .export_basis;
+    store
+        .apply_task_sync_folder(
+            TaskSyncFolderApply {
+                project: &extra_other,
+                actor: &actor("folder-importer"),
+                tree: &extra_tree,
+                export_basis: &extra_basis,
+                profile: &profile(),
+                complete: true,
+                now: at(8),
+            },
+            "enrol-extra-other",
+        )
+        .unwrap();
+    let fresh_project_2 = ProjectId("folder-apply-audit-fresh-2".into());
+    let fresh_tree_2 = TaskTree {
+        project: ProjectDocument {
+            format: FORMAT.into(),
+            project_id: fresh_project_2.clone(),
+            notes_included: false,
+        },
+        tasks: vec![document("a second fresh project root", None)],
+    };
+    let fresh_basis_2 = store
+        .export_task_sync_folder(&fresh_project_2, &profile())
+        .unwrap()
+        .export_basis;
+    crate::storage::work::task_sync::origin::ENUMERATIONS.with(|count| count.set(0));
+    crate::storage::work::task_sync::origin::DECODES.with(|count| count.set(0));
+    assert!(
+        store
+            .apply_task_sync_folder(
+                TaskSyncFolderApply {
+                    project: &fresh_project_2,
+                    actor: &actor("folder-importer"),
+                    tree: &fresh_tree_2,
+                    export_basis: &fresh_basis_2,
+                    profile: &profile(),
+                    complete: true,
+                    now: at(9),
+                },
+                "add-fresh-scoped-2",
+            )
+            .unwrap()
+            .changed
+    );
+    assert_eq!(
+        crate::storage::work::task_sync::origin::ENUMERATIONS.with(std::cell::Cell::get),
+        0
+    );
+    assert_eq!(
+        crate::storage::work::task_sync::origin::DECODES.with(std::cell::Cell::get),
+        2
+    );
+
+    crate::storage::work::task_sync::origin::ENUMERATIONS.with(|count| count.set(0));
+    let resolved = with(&fixture.tree, vec![document("an unrelated root", None)]);
+    let result = exchange(&mut store, &resolved, "add-1", 10).unwrap();
+    assert!(result.changed);
+    assert_eq!(
+        crate::storage::work::task_sync::origin::ENUMERATIONS.with(std::cell::Cell::get),
+        0
+    );
 }
 
 mod refusals;

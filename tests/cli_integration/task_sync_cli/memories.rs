@@ -2177,6 +2177,194 @@ fn memory_sync_cli_export_refuses_oversized_committed_memory_blob_with_remedy() 
             && !envelope_stderr.contains("memory_export_basis_invalid"),
         "{envelope_stderr}"
     );
+
+    // 5a. Loose oversized (>1 MiB) `.engram/.gitignore` when data HEAD has no
+    //     committed `.engram/.gitignore` advises moving the loose file out of
+    //     `.engram/` (NOT restoring a nonexistent committed file).
+    git(data, &["reset", "--hard", "HEAD~1"]);
+    fs::write(data.join(".engram/.gitignore"), &oversized_body).unwrap();
+    let before_oversized_gitignore = files(&folder);
+    for args in [
+        &["--include-memories"][..],
+        &["--include-memories", "--json"][..],
+    ] {
+        let gitignore_out = sync_output(&home, &marker, "export", &folder, args);
+        assert!(!gitignore_out.status.success());
+        let gitignore_stderr = String::from_utf8_lossy(&gitignore_out.stderr);
+        assert!(
+            gitignore_stderr.contains(".engram/.gitignore")
+                && gitignore_stderr.contains("limit 1048576 bytes")
+                && gitignore_stderr.contains("move the loose .engram/.gitignore out of .engram/")
+                && !gitignore_stderr
+                    .contains("restore committed .engram/.gitignore from data HEAD"),
+            "{gitignore_stderr}"
+        );
+    }
+    assert_eq!(files(&folder), before_oversized_gitignore);
+
+    // 5b. Once `.engram/.gitignore` IS committed on data HEAD, overwriting it
+    //     with an oversized loose file advises restoring the committed file.
+    fs::write(data.join(".engram/.gitignore"), b"!.engram/memories/**\n").unwrap();
+    git(data, &["add", "--", ".engram/.gitignore"]);
+    git(data, &["commit", "-m", "Commit memory ignore policy"]);
+    fs::write(data.join(".engram/.gitignore"), &oversized_body).unwrap();
+    let committed_gitignore_out =
+        sync_output(&home, &marker, "export", &folder, &["--include-memories"]);
+    assert!(!committed_gitignore_out.status.success());
+    let committed_gitignore_stderr = String::from_utf8_lossy(&committed_gitignore_out.stderr);
+    assert!(
+        committed_gitignore_stderr.contains(".engram/.gitignore")
+            && committed_gitignore_stderr.contains("limit 1048576 bytes")
+            && committed_gitignore_stderr
+                .contains("restore committed .engram/.gitignore from data HEAD"),
+        "{committed_gitignore_stderr}"
+    );
+    git(data, &["checkout", "--", ".engram/.gitignore"]);
+
+    // 6. Oversized `project-<uuid>.pending` during explicit capability recovery
+    //    names the staged file, numeric limit, and recovery action (keeping
+    //    `task_sync_destination_file_limit` in `--json` mode).
+    let pending_cap_name = format!("project-{}.pending", uuid::Uuid::new_v4());
+    let pending_cap_rel = format!(".engram/{pending_cap_name}");
+    fs::write(data.join(&pending_cap_rel), &oversized_body).unwrap();
+    let cap_out = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--memory-recovery-basis",
+            retained_basis.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!cap_out.status.success());
+    let cap_err: Value = serde_json::from_slice(&cap_out.stderr).unwrap();
+    assert_eq!(cap_err["error"]["code"], "task_sync_destination_file_limit");
+    let cap_reason = cap_err["error"]["details"]["reason"].as_str().unwrap();
+    assert!(
+        cap_reason.contains(&pending_cap_rel)
+            && cap_reason.contains("1048576 bytes")
+            && cap_reason.contains("restore the committed .engram/ folder from data HEAD"),
+        "{cap_reason}"
+    );
+    fs::remove_file(data.join(&pending_cap_rel)).unwrap();
+
+    // 7. Oversized `head.json` inside the caller-supplied `--memory-recovery-basis`
+    //    reports the actual retained basis path and basis-replacement remedy
+    //    (not `.engram/` or restoring the live worktree).
+    let bad_retained = owned.path().join("bad-retained-basis");
+    copy_tree(&retained_basis, &bad_retained);
+    fs::write(
+        bad_retained.join("memories/rule/head.json"),
+        &oversized_body,
+    )
+    .unwrap();
+    let bad_basis_out = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--memory-recovery-basis",
+            bad_retained.to_str().unwrap(),
+        ],
+    );
+    assert!(!bad_basis_out.status.success());
+    let bad_basis_stderr = String::from_utf8_lossy(&bad_basis_out.stderr);
+    let bad_basis_expected = format!("{}/memories/rule/head.json", bad_retained.display());
+    assert!(
+        bad_basis_stderr.contains(&bad_basis_expected)
+            && bad_basis_stderr.contains("provide an intact --memory-recovery-basis copy")
+            && !bad_basis_stderr.contains(".engram/memories/rule/head.json"),
+        "{bad_basis_stderr}"
+    );
+
+    // 7b. A retained recovery basis whose `project.json` passes `read_basis`
+    //     (`memory_profile` + `project.project_id` + matching memories) but
+    //     omits `folder_exchange` fails typed capability-recovery parsing with
+    //     `work_invalid`, preserving the typed parse reason, the exact retained
+    //     `project.json` path, and the intact-basis remedy.
+    let bad_envelope_retained = owned.path().join("bad-envelope-retained");
+    copy_tree(&retained_basis, &bad_envelope_retained);
+    let mut retained_project_doc: Value =
+        serde_json::from_slice(&fs::read(bad_envelope_retained.join("project.json")).unwrap())
+            .unwrap();
+    retained_project_doc
+        .as_object_mut()
+        .unwrap()
+        .remove("folder_exchange");
+    fs::write(
+        bad_envelope_retained.join("project.json"),
+        serde_json::to_vec_pretty(&retained_project_doc).unwrap(),
+    )
+    .unwrap();
+    let pending_cap_for_parse = format!("project-{}.pending", uuid::Uuid::new_v4());
+    let pending_cap_for_parse_path = folder.join(&pending_cap_for_parse);
+    fs::write(&pending_cap_for_parse_path, b"{").unwrap();
+    // Ordinary retry without `--memory-recovery-basis` must print a valid
+    // recovery command including the required `DIRECTORY` positional argument.
+    let pending_retry_out = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!pending_retry_out.status.success());
+    let pending_retry_err: Value = serde_json::from_slice(&pending_retry_out.stderr).unwrap();
+    let pending_retry_reason = pending_retry_err["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pending_retry_reason.contains(
+            "`engram task-sync export DIRECTORY --include-memories --memory-recovery-basis OWN_EXPORT`"
+        ),
+        "{pending_retry_reason}"
+    );
+    let bad_envelope_out = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &[
+            "--rebuild",
+            "--include-memories",
+            "--memory-recovery-basis",
+            bad_envelope_retained.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!bad_envelope_out.status.success());
+    let bad_envelope_err: Value = serde_json::from_slice(&bad_envelope_out.stderr).unwrap();
+    assert_eq!(bad_envelope_err["error"]["code"], "work_invalid");
+    let bad_envelope_reason = bad_envelope_err["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    let bad_envelope_path = format!("{}/project.json", bad_envelope_retained.display());
+    assert!(
+        bad_envelope_reason.contains("folder_exchange")
+            && bad_envelope_reason.contains(&bad_envelope_path)
+            && bad_envelope_reason.contains(
+                "provide an intact --memory-recovery-basis copy with a valid project.json"
+            ),
+        "{bad_envelope_reason}"
+    );
+    fs::remove_file(&pending_cap_for_parse_path).unwrap();
+
+    // 8. Replacing `.engram` with a committed regular file fails at initial
+    //    folder admission naming the path and directory recovery remedy.
+    fs::remove_dir_all(&folder).unwrap();
+    fs::write(&folder, b"not a directory").unwrap();
+    git(data, &["add", "-A", "--", ".engram"]);
+    git(data, &["commit", "-m", "Commit non-directory .engram"]);
+    let bad_root_out = sync_output(&home, &marker, "export", &folder, &["--include-memories"]);
+    assert!(!bad_root_out.status.success());
+    let bad_root_stderr = String::from_utf8_lossy(&bad_root_out.stderr);
+    assert!(
+        bad_root_stderr.contains(".engram must be an ordinary directory")
+            && bad_root_stderr
+                .contains("replace the non-directory .engram entry with an ordinary directory"),
+        "{bad_root_stderr}"
+    );
 }
 
 #[test]

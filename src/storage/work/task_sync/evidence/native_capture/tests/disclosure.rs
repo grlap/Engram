@@ -4830,8 +4830,9 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
         "SQLite VM steps grew from {vm_before_unrelated} to {vm_after_unrelated} after adding {unrelated_count} unrelated planning records"
     );
 
-    // 1. Single-task completion_episodes / disclosure read must decode ONLY the
-    //    target task's 1 planning record (independent of the 15 unrelated ones).
+    // 1. Single-task completion_episodes / disclosure read reads durable
+    //    work_task_sync_planning_members directly without decoding full planning
+    //    batch records.
     crate::storage::work::task_sync::origin::PLANNING_DECODES.with(|c| c.set(0));
     let info = crate::storage::work::task_sync::shared::work_disclosure_supersession(
         &store.connection,
@@ -4842,12 +4843,12 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
     let decodes_single =
         crate::storage::work::task_sync::origin::PLANNING_DECODES.with(std::cell::Cell::get);
     assert_eq!(
-        decodes_single, 1,
-        "single-task disclosure decoded {decodes_single} planning records across {unrelated_count} unrelated planning records (expected 1)"
+        decodes_single, 0,
+        "single-task disclosure decoded {decodes_single} full planning records across {unrelated_count} unrelated planning records (expected 0)"
     );
 
-    // 2. Single-task native evidence capture and export must ALSO decode ONLY
-    //    the target task's 1 planning record.
+    // 2. Single-task native evidence capture and export must ALSO decode zero
+    //    full planning batch records.
     let through: i64 = store
         .connection
         .query_row(
@@ -4881,8 +4882,8 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
     let decodes_capture =
         crate::storage::work::task_sync::origin::PLANNING_DECODES.with(std::cell::Cell::get);
     assert_eq!(
-        decodes_capture, 1,
-        "single-task capture decoded {decodes_capture} planning records across {unrelated_count} unrelated planning records (expected 1)"
+        decodes_capture, 0,
+        "single-task capture decoded {decodes_capture} full planning records across {unrelated_count} unrelated planning records (expected 0)"
     );
 
     crate::storage::work::task_sync::origin::PLANNING_DECODES.with(|c| c.set(0));
@@ -4893,8 +4894,8 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
     let decodes_export =
         crate::storage::work::task_sync::origin::PLANNING_DECODES.with(std::cell::Cell::get);
     assert_eq!(
-        decodes_export, 1,
-        "single-task export decoded {decodes_export} planning records across {unrelated_count} unrelated planning records (expected 1)"
+        decodes_export, 0,
+        "single-task export decoded {decodes_export} full planning records across {unrelated_count} unrelated planning records (expected 0)"
     );
 
     // 3. Reopen `target` so its completed window becomes a CLOSED [start, reopen)
@@ -4995,11 +4996,11 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
     let decodes_after_reopen_edits =
         crate::storage::work::task_sync::origin::PLANNING_DECODES.with(std::cell::Cell::get);
     assert_eq!(
-        decodes_after_reopen_edits, 1,
-        "reopened target decoded {decodes_after_reopen_edits} planning records despite 15 post-reopen same-task edits (expected 1)"
+        decodes_after_reopen_edits, 0,
+        "reopened target decoded {decodes_after_reopen_edits} full planning records instead of reading planning_members directly (expected 0)"
     );
 
-    // 4. Deleting work_project_feed_coverage for the planning position must fail closed.
+    // 4. Doctor detects a missing work_project_feed_coverage row.
     let planning_pos: i64 = store
         .connection
         .query_row(
@@ -5017,17 +5018,13 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
             rusqlite::params![project_id.0.as_str(), planning_pos],
         )
         .unwrap();
-    let cov_err = crate::storage::work::task_sync::shared::work_disclosure_supersession(
-        &store.connection,
-        target.work_id,
-    )
-    .err()
-    .expect("missing work_project_feed_coverage row must fail closed");
+    let health = store.verify_all().unwrap();
     assert!(
-        cov_err
-            .to_string()
-            .contains("coverage projection is missing"),
-        "unexpected coverage error: {cov_err}"
+        health
+            .invalid_work_records
+            .iter()
+            .any(|label| label.starts_with("work_project_feed_coverage:")),
+        "doctor must detect missing work_project_feed_coverage row: {health:?}"
     );
 }
 
@@ -5195,7 +5192,7 @@ fn completion_lifecycle_sql_and_disclosure_stay_constant_across_revised_events()
 }
 
 #[test]
-fn missing_durable_planning_member_row_fails_closed_for_reopened_capture() {
+fn doctor_detects_missing_durable_planning_member_row_for_reopened_task() {
     let home = crate::test_support::temp_home().unwrap();
     let project_id = project();
     let db = crate::project_database_path(home.path(), &project_id);
@@ -5275,7 +5272,8 @@ fn missing_durable_planning_member_row_fails_closed_for_reopened_capture() {
         .unwrap();
 
     // Delete ONLY the durable `work_task_sync_planning_members` row while keeping
-    // canonical planning records and `work_project_feed_tasks` intact.
+    // canonical planning records and `work_project_feed_tasks` intact; doctor
+    // detects the missing durable membership row.
     let deleted = store
         .connection
         .execute(
@@ -5285,64 +5283,13 @@ fn missing_durable_planning_member_row_fails_closed_for_reopened_capture() {
         .unwrap();
     assert_eq!(deleted, 1);
 
-    let disc_err = crate::storage::work::task_sync::shared::work_disclosure_supersession(
-        &store.connection,
-        target.work_id,
-    )
-    .err()
-    .expect("missing durable planning membership row must fail closed in disclosure");
+    let health = store.verify_all().unwrap();
     assert!(
-        disc_err
-            .to_string()
-            .contains("durable planning membership table is missing an affected task position"),
-        "unexpected disclosure error: {disc_err}"
-    );
-
-    let origin = store
-        .enroll_task_sync_origin(
-            &project_id,
-            &actor("origin"),
-            &EnrollRequest {
-                operation: uuid::Uuid::new_v4(),
-                predecessor: None,
-            },
-            at(1),
-        )
-        .unwrap()
-        .origin_id;
-    let through: i64 = store
-        .connection
-        .query_row(
-            "SELECT position FROM work_feed_heads WHERE feed_kind='root_work' AND feed_id=?1",
-            [target.work_id.0.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let req = NativeEvidenceCaptureRequest {
-        capture: ObjectId::mint(),
-        origin,
-        profile,
-        roots: vec![ev],
-        feeds: vec![NativeEvidenceFeed {
-            feed: FeedId::RootWork(target.work_id),
-            through,
-        }],
-        maximum_pack_records: 64,
-    };
-    let capture_err = store
-        .capture_native_evidence(
-            &project_id,
-            &SessionId("capturer".into()),
-            &actor("capturer"),
-            &req,
-            &DevelopmentNoopRedactor,
-        )
-        .expect_err("reopened-task native evidence capture must fail closed when durable planning membership row is deleted");
-    assert!(
-        capture_err
-            .to_string()
-            .contains("durable planning membership table is missing an affected task position"),
-        "unexpected capture error: {capture_err}"
+        health
+            .invalid_work_records
+            .iter()
+            .any(|label| label.starts_with("work_task_sync_planning_members:")),
+        "doctor must detect missing durable planning membership row: {health:?}"
     );
 }
 

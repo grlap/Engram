@@ -482,3 +482,161 @@ fn control_diagnostics_reuses_an_embedder_owned_snapshot() {
     assert_eq!(diagnostics.policy_epoch, ProjectPolicyEpoch(1));
     snapshot.rollback().expect("rollback caller snapshot");
 }
+
+#[test]
+fn changing_acceptance_evaluation_policy_refuses_corrupt_selected_obligation_rule_set() {
+    let now = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let diagnostics = store.control_diagnostics().expect("initial diagnostics");
+    let next_policy = crate::domain::AcceptanceEvaluationPolicy {
+        allowed_modes: vec![crate::domain::AcceptanceEvaluationMode::IndependentSession],
+        ..Default::default()
+    };
+
+    // Corrupt the selected obligation rule set in `objects` (valid canonical JSON
+    // with an unsupported schema version) and verify a changing acceptance-policy
+    // activation refuses before CAS and leaves the database untouched.
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = CAST('{\"rules\":[],\"schema_version\":999}' AS BLOB)
+             WHERE object_id = ?1",
+            [diagnostics.obligation_rule_set.as_str()],
+        )
+        .expect("corrupt obligation rule set row");
+    let before = test_database_shape_snapshot(&store.connection).expect("snapshot before refusal");
+    let error = store
+        .set_acceptance_evaluation_policy(
+            &next_policy,
+            &actor("policy-admin"),
+            "corrupt-rule-set-refusal",
+            Some(&diagnostics.active_policy),
+            now,
+            &DevelopmentNoopRedactor,
+        )
+        .expect_err("corrupt selected obligation rule set must refuse acceptance policy change");
+    assert!(
+        matches!(error, StoreError::InvalidControlProjection(_)),
+        "expected InvalidControlProjection, got {error:?}"
+    );
+    assert_eq!(
+        test_database_shape_snapshot(&store.connection).expect("snapshot after refusal"),
+        before
+    );
+
+    // On a healthy store, a changing acceptance-policy update still succeeds
+    // with a single history walk (no post-CAS second walk).
+    let mut healthy = SqliteStore::open_in_memory().expect("healthy store");
+    let initial = healthy.control_diagnostics().expect("initial diagnostics");
+    crate::storage::reset_control_policy_version_load_count();
+    let receipt = healthy
+        .set_acceptance_evaluation_policy(
+            &next_policy,
+            &actor("policy-admin"),
+            "healthy-acceptance-change",
+            Some(&initial.active_policy),
+            now,
+            &DevelopmentNoopRedactor,
+        )
+        .expect("healthy acceptance policy update succeeds");
+    assert!(receipt.changed);
+    assert_eq!(receipt.policy_epoch, ProjectPolicyEpoch(2));
+    assert_eq!(
+        crate::storage::control_policy_version_load_count(),
+        1,
+        "changing acceptance policy must walk history once pre-CAS with no post-CAS second walk"
+    );
+    assert!(healthy.verify_all().expect("verify_all").is_healthy());
+}
+
+#[test]
+fn obligation_rule_set_update_refuses_when_serialized_successor_loses_acceptance_policy_fields() {
+    let now = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+    let mut store = SqliteStore::open_in_memory().expect("store");
+    let diagnostics = store.control_diagnostics().expect("initial diagnostics");
+    let (policy_bytes, authority_id): (Vec<u8>, String) = store
+        .connection
+        .query_row(
+            "SELECT policy_json, authority_id FROM control_policy_versions WHERE policy_id = ?1",
+            [diagnostics.active_policy.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("load epoch 1 policy row");
+    let authority_bytes: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT canonical_json FROM objects WHERE object_id = ?1",
+            [authority_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("load epoch 1 authority row");
+
+    let explicit_empty_freshness = serde_json::json!({
+        "allowed_modes": [],
+        "mechanical_basis": "asserted",
+        "require_source_freshness": true,
+    });
+    let mut policy_value: serde_json::Value =
+        serde_json::from_slice(&policy_bytes).expect("parse epoch 1 policy");
+    policy_value["acceptance_evaluation"] = explicit_empty_freshness.clone();
+    let updated_policy_bytes =
+        crate::canonical::canonical_bytes(&policy_value).expect("canonicalize epoch 1 policy");
+    let mut authority_value: serde_json::Value =
+        serde_json::from_slice(&authority_bytes).expect("parse epoch 1 authority");
+    authority_value["acceptance_evaluation"] = explicit_empty_freshness;
+    let updated_authority_bytes = crate::canonical::canonical_bytes(&authority_value)
+        .expect("canonicalize epoch 1 authority");
+
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            params![&updated_policy_bytes, diagnostics.active_policy.as_str()],
+        )
+        .expect("update epoch 1 policy object");
+    store
+        .connection
+        .execute(
+            "UPDATE control_policy_versions SET policy_json = ?1 WHERE policy_id = ?2",
+            params![&updated_policy_bytes, diagnostics.active_policy.as_str()],
+        )
+        .expect("update epoch 1 policy version");
+    store
+        .connection
+        .execute(
+            "UPDATE objects SET canonical_json = ?1 WHERE object_id = ?2",
+            params![&updated_authority_bytes, authority_id.as_str()],
+        )
+        .expect("update epoch 1 authority object");
+
+    assert!(
+        store.verify_all().expect("verify_all").is_healthy(),
+        "epoch-1 policy with explicit empty allowed_modes + require_source_freshness=true must be admitted"
+    );
+
+    let before = test_database_shape_snapshot(&store.connection).expect("snapshot before refusal");
+    let error = store
+        .set_obligation_rule_set(
+            &ObligationRuleSet {
+                schema_version: OBLIGATION_RULE_SET_SCHEMA_VERSION,
+                rules: Vec::new(),
+            },
+            &actor("policy-admin"),
+            "lossy-serialization-refusal",
+            Some(&diagnostics.active_policy),
+            now,
+            &DevelopmentNoopRedactor,
+        )
+        .expect_err(
+            "rule-set change must refuse when serialized successor drops require_source_freshness",
+        );
+    assert!(
+        matches!(error, StoreError::InvalidControlProjection(_)),
+        "expected InvalidControlProjection, got {error:?}"
+    );
+    assert_eq!(
+        test_database_shape_snapshot(&store.connection).expect("snapshot after refusal"),
+        before
+    );
+    assert!(store.verify_all().expect("verify_all").is_healthy());
+}

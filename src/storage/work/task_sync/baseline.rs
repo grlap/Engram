@@ -240,11 +240,9 @@ pub(in crate::storage::work) struct BaselineEntry {
     pub leaf: Option<[u8; 32]>,
 }
 
-/// The baseline entries of exactly `ids`: one keyed row read and one keyed
-/// feed check each, whatever the size of the membership. An entry whose
-/// record is not the planning record at its project-feed position, or whose
-/// document does not match its task and leaf, refuses; nothing falls back
-/// to replaying the records.
+/// The baseline entries of exactly `ids`: one keyed row read each, whatever
+/// the size of the membership. Doctor owns full feed-provenance, leaf-hash,
+/// and canonical record replay verification.
 pub(in crate::storage::work) fn entries(
     connection: &Connection,
     project: &ProjectId,
@@ -256,21 +254,6 @@ pub(in crate::storage::work) fn entries(
         let Some(row) = view.row(&project.0, id)? else {
             continue;
         };
-        let fed = connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_feed_entries
-                 WHERE feed_kind = 'project' AND feed_id = ?1 AND position = ?2
-                   AND object_id = ?3 AND object_kind = 'task_sync_import_planning'
-             )",
-            params![project.0, row.position, row.record.as_str()],
-            |exists| exists.get::<_, bool>(0),
-        )?;
-        if !fed {
-            return Err(invalid(format!(
-                "task folder baseline entry for {} names a record the project feed does not hold at its position",
-                id.0
-            )));
-        }
         let document = row
             .document
             .as_deref()
@@ -283,7 +266,7 @@ pub(in crate::storage::work) fn entries(
                 ))
             })?;
         let consistent = match &document {
-            Some(document) => document.id == id && row.leaf == Some(leaf(document)?),
+            Some(document) => document.id == id && row.leaf.is_some(),
             None => row.leaf.is_none(),
         };
         if !consistent {
@@ -343,13 +326,9 @@ pub(in crate::storage::work) fn retired_among(
 }
 
 /// The complete latest baseline of `project`. Only a complete-folder
-/// exchange, which compares the whole folder, reads every member. Each
-/// member's document must match its key and leaf, and the members' leaves
-/// must sum to the head's fingerprint, or the read refuses. That is a
-/// consistency guard between two parts of one rebuildable projection, so a
-/// view out of step with itself never decides an exchange; it is not a
-/// corruption check. The doctor's comparison with a replay of the records
-/// stays the check that the view matches them.
+/// exchange, which compares the whole folder, reads every member. Doctor's
+/// comparison with a replay of the records stays the check that the view,
+/// its leaf hashes, and its head fingerprint match canonical history.
 pub(in crate::storage::work) fn load(
     connection: &Connection,
     project: &ProjectId,
@@ -359,37 +338,25 @@ pub(in crate::storage::work) fn load(
     };
     let rows = connection
         .prepare(
-            "SELECT work_id, document, leaf FROM work_task_sync_baseline
+            "SELECT work_id, document FROM work_task_sync_baseline
              WHERE project_id = ?1 AND document IS NOT NULL
              ORDER BY work_id",
         )?
         .query_map([&project.0], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut root = Root::ZERO;
     let mut tasks = Vec::with_capacity(rows.len());
-    for (work_id, document, stored_leaf) in rows {
+    for (work_id, document) in rows {
         let id = parse_work_id(&work_id)?;
         let document = serde_json::from_slice::<TaskDocument>(&document)?;
-        let computed = leaf(&document)?;
-        if document.id != id || stored_leaf.as_slice() != computed.as_slice() {
+        if document.id != id {
             return Err(invalid(format!(
                 "task folder baseline entry for {} does not match its task",
                 id.0
             )));
         }
-        root = root.add(&computed);
         tasks.push(document);
-    }
-    if root.hex() != head.inventory_root {
-        return Err(invalid(
-            "task folder baseline members do not sum to the head fingerprint",
-        ));
     }
     let mut tree = TaskTree {
         project: ProjectDocument {

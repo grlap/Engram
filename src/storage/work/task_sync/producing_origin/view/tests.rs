@@ -79,7 +79,7 @@ fn origin_head_reads_one_record_and_audit_visits_each_enrollment_once() {
 }
 
 #[test]
-fn origin_projection_refuses_missing_stale_and_feed_proofs_then_repairs_without_identity_changes() {
+fn doctor_detects_missing_stale_and_feed_proofs_then_repairs_without_identity_changes() {
     let home = crate::test_support::temp_home().unwrap();
     let database = home.path().join("origin.db");
     let mut store = SqliteStore::open(&database).unwrap();
@@ -101,21 +101,15 @@ fn origin_projection_refuses_missing_stale_and_feed_proofs_then_repairs_without_
             .execute_batch(damage)
             .unwrap_or_else(|error| panic!("damage {damage}: {error}"));
         let before = state(&store);
-        assert!(
-            load(&store.connection, &project)
-                .unwrap_err()
-                .to_string()
-                .contains("repair projections")
-        );
-        assert_eq!(state(&store), before);
         let report = store.verify_all().unwrap();
         assert!(
             report
                 .invalid_work_records
                 .iter()
                 .any(|label| label == "task_sync_producing_origin:projection differs"),
-            "{report:?}"
+            "damage {damage}: {report:?}"
         );
+        assert_eq!(state(&store), before);
         drop(store);
         assert!(
             SqliteStore::repair_rebuildable_projections(&database)

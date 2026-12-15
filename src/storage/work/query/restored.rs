@@ -222,50 +222,6 @@ impl DurableEpisodeBounds {
     }
 }
 
-/// Newest rebuildable `work_restored_records` projection head for one work item
-/// (O(1) PK lookup, 0 canonical decodes).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::storage) struct RestoredProjectionHead {
-    pub generation_index: i64,
-    pub record_id: ObjectId,
-    pub stats: RestoredEpisodeStats,
-}
-
-pub(in crate::storage) fn latest_restored_projection_head(
-    connection: &Connection,
-    work_id: WorkId,
-) -> Result<Option<RestoredProjectionHead>, StoreError> {
-    let row = connection
-        .prepare_cached(
-            "SELECT generation_index, record_id, max_explicit_episode, untagged_episode_slots
-             FROM work_restored_records
-             WHERE work_id = ?1
-             ORDER BY generation_index DESC
-             LIMIT 1",
-        )?
-        .query_row([work_id.0.to_string()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                RestoredEpisodeStats {
-                    max_explicit_episode: row.get(2)?,
-                    untagged_episode_slots: row.get(3)?,
-                },
-            ))
-        })
-        .optional()?;
-    row.map(|(generation_index, raw_id, stats)| {
-        let record_id =
-            ObjectId::from_stored(raw_id.clone()).ok_or(StoreError::InvalidStoredKey(raw_id))?;
-        Ok(RestoredProjectionHead {
-            generation_index,
-            record_id,
-            stats,
-        })
-    })
-    .transpose()
-}
-
 /// Proof token returned only by [`verify_restored_projection_dense_coverage`],
 /// guaranteeing that `work_restored_records` for `work_id` densely covers
 /// `0..=latest_restored_generation`, binds valid `work_restored_record`

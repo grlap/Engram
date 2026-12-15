@@ -731,9 +731,10 @@ The `objects_task_sync_producing_origin_*` indexes provide keyed canonical
 project, predecessor and operation probes. Enrollment appends update the links
 in the same transaction as the canonical record and feed entry.
 
-A head read decodes its selected enrollment and checks its feed proof and link
-metadata. Missing or stale links refuse without replaying history. Doctor and
-explicit projection repair validate all enrollments, operation uniqueness,
+An operational head read trusts `work_task_sync_producing_origin_heads` and
+loads that head's canonical enrollment by primary key (returning `None` when
+no head is projected). Doctor and explicit projection repair validate all
+enrollments, head and member links, feed proofs, operation uniqueness,
 predecessors, cycles and competing heads through one shared derivation. Completed
 ancestry is reused across that traversal. These projections preserve enrollment
 bytes and IDs and do not replace the private continuity witness. Their cutover

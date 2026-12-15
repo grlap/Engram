@@ -1,8 +1,8 @@
 //! Shared-note capture uses existing task-bound projections and primary-key origins.
 
 use super::{
-    Connection, ImportOrigin, ORIGIN_KIND, ObjectId, RestoredRecord, SharedActor, SqliteStore,
-    StoreError, TaskSyncRefusal, TaskTree, WorkItem, invalid, origin,
+    Connection, ORIGIN_KIND, ObjectId, RestoredRecord, SharedActor, SqliteStore, StoreError,
+    TaskDocument, TaskSyncRefusal, TaskTree, WorkItem, invalid, origin,
 };
 use crate::task_sync::notes::{
     NoteOmissions, SharedNote, SharedNoteKind, author_exclusion, prose_exclusion, restricted,
@@ -65,7 +65,6 @@ fn capture_inner(
     let included = origin.as_ref().is_some_and(|origin| origin.notes_included);
     let mut notes = Vec::new();
     let shared = super::shared::retained_for_capture(connection, item)?;
-    let mut current_shared_note_ids = std::collections::BTreeSet::new();
     let mut note_index = std::collections::HashMap::<ObjectId, usize>::new();
     let is_restricted = restricted(&item.labels);
     // Planning-only comparison still notices retained shared notes, but local
@@ -85,7 +84,6 @@ fn capture_inner(
                     )?
                 };
             for note in &shared.notes {
-                current_shared_note_ids.insert(note.id.clone());
                 if !comparison && is_restricted {
                     omissions.omit("restricted task");
                 } else if !comparison && superseded.get(&note.id) == Some(&note.body) {
@@ -172,37 +170,15 @@ fn capture_inner(
             Ok((id, family, kind))
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
-    if let Some(shared) = &shared {
-        for note in &shared.notes {
-            current_shared_note_ids.insert(note.id.clone());
-        }
-    }
     let withdrawn = if parsed_rows.is_empty() {
         std::collections::BTreeSet::new()
     } else {
         super::shared::withdrawn_note_ids(connection, item)?
     };
-    let origin_note_ids: std::collections::BTreeSet<ObjectId> =
-        origin.as_ref().map_or_default(|origin| {
-            origin
-                .task
-                .notes
-                .iter()
-                .map(|note| note.id.clone())
-                .collect()
-        });
     let mut eligible_native = Vec::new();
     for (id, family, kind) in parsed_rows {
         let note =
             super::super::notes::load_note(connection, item.work_id, &id, &family, &kind, false)?;
-        super::shared::verify_note_withdrawal(
-            connection,
-            item,
-            &id,
-            &current_shared_note_ids,
-            &withdrawn,
-            &origin_note_ids,
-        )?;
         if withdrawn.contains(&id) {
             continue;
         }
@@ -471,12 +447,19 @@ pub(super) fn validate_native_echo(
     Ok(())
 }
 
-/// Audit-time comparison is store-wide; ordinary reads never enumerate origins.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KNOWN_CHANGE_WITNESS_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Compare incoming shared notes against indexed origin witnesses in O(incoming)
+/// keyed lookups; store-wide origin audits belong only to doctor and graph saves.
 pub(super) fn refuse_known_changes(
     connection: &Connection,
     tree: &TaskTree,
 ) -> Result<(), StoreError> {
-    let mut candidate = std::collections::HashMap::new();
+    let mut candidate = std::collections::BTreeMap::new();
     for task in &tree.tasks {
         for note in &task.notes {
             let local: bool = connection.query_row(
@@ -494,32 +477,67 @@ pub(super) fn refuse_known_changes(
     if candidate.is_empty() {
         return Ok(());
     }
-    let ids = connection
-        .prepare("SELECT object_id FROM objects WHERE object_kind = ?1")?
-        .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        let id = ObjectId::from_stored(id)
-            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_ID_INVALID))?;
-        let origin: ImportOrigin = SqliteStore::get_typed_object_on(connection, &id, ORIGIN_KIND)?
-            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?;
-        for note in &origin.task.notes {
-            if let Some((task, incoming)) = candidate.get(&note.id)
-                && (origin.project_id != tree.project.project_id
-                    || *task != origin.task.id
-                    || *incoming != note)
-            {
-                // A known id owned by another task or project collides; one
-                // with the same owner but other shared fields diverges.
-                let refusal =
-                    if origin.project_id != tree.project.project_id || *task != origin.task.id {
-                        TaskSyncRefusal::IdCollision
-                    } else {
-                        TaskSyncRefusal::DivergentPlanning
-                    };
-                return Err(
-                    refusal.invalid("known shared note id differs from its task or shared fields")
-                );
+    let mut lookup = connection.prepare_cached(
+        "SELECT member.record_id, member.project_id, member.work_id
+         FROM work_task_sync_shared_identity_members AS identity
+         JOIN work_task_sync_document_members AS member
+           ON member.record_id = identity.record_id
+          AND member.work_id = identity.work_id
+         JOIN objects AS obj
+           ON obj.object_id = member.record_id
+         WHERE identity.family = 'note'
+           AND identity.machine = ''
+           AND identity.value = ?1
+           AND obj.object_kind = ?2",
+    )?;
+    let mut doc_stmt = connection.prepare_cached(
+        "SELECT document_json FROM work_task_sync_document_members
+         WHERE record_id = ?1 AND work_id = ?2",
+    )?;
+    let mut cached_notes: std::collections::HashMap<
+        (String, String),
+        std::collections::HashMap<ObjectId, SharedNote>,
+    > = std::collections::HashMap::new();
+    for (note_id, (task_id, incoming)) in candidate {
+        let task_id_str = task_id.0.to_string();
+        let witnesses = lookup
+            .query_map(rusqlite::params![note_id.as_str(), ORIGIN_KIND], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (record_id, owner_project, owner_work) in witnesses {
+            if owner_project != tree.project.project_id.0 || owner_work != task_id_str {
+                return Err(TaskSyncRefusal::IdCollision
+                    .invalid("known shared note id differs from its task or shared fields"));
+            }
+            let cache_key = (record_id, owner_work);
+            if !cached_notes.contains_key(&cache_key) {
+                #[cfg(test)]
+                KNOWN_CHANGE_WITNESS_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+                let doc_bytes: Option<Vec<u8>> = doc_stmt.query_row(
+                    rusqlite::params![cache_key.0.as_str(), cache_key.1.as_str()],
+                    |row| row.get(0),
+                )?;
+                let bytes = doc_bytes.ok_or_else(|| {
+                    StoreError::InvalidWorkProjection(
+                        "historical witness member is missing from projection".into(),
+                    )
+                })?;
+                let held: TaskDocument = serde_json::from_slice(&bytes)?;
+                let indexed = held
+                    .notes
+                    .into_iter()
+                    .map(|note| (note.id.clone(), note))
+                    .collect();
+                cached_notes.insert(cache_key.clone(), indexed);
+            }
+            if cached_notes[&cache_key].get(note_id) != Some(incoming) {
+                return Err(TaskSyncRefusal::DivergentPlanning
+                    .invalid("known shared note id differs from its task or shared fields"));
             }
         }
     }

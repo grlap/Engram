@@ -32,10 +32,9 @@ use restored::restored_work_evidence_for_item;
 pub(in crate::storage) use restored::{
     DurableEpisodeBounds, RestoredEpisodeStats, RestoredNextFreeEpisode,
     VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on, durable_episode_bounds,
-    increment_durable_native_completion_bound, latest_restored_projection_head,
-    next_restored_episode_stats, record_durable_latest_lifecycle_event,
-    record_projected_latest_lifecycle_event, upsert_durable_restored_episode_bounds,
-    verify_restored_projection_dense_coverage,
+    increment_durable_native_completion_bound, next_restored_episode_stats,
+    record_durable_latest_lifecycle_event, record_projected_latest_lifecycle_event,
+    upsert_durable_restored_episode_bounds, verify_restored_projection_dense_coverage,
 };
 #[cfg(test)]
 pub(in crate::storage) use restored::{

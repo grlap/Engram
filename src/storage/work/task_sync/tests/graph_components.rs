@@ -398,7 +398,7 @@ fn graph_components_follow_all_relations_both_ways_without_substituting_baseline
 }
 
 #[test]
-fn graph_components_refuse_selected_missing_stale_and_invalid_projections_without_writes() {
+fn graph_components_doctor_detects_missing_stale_projections_and_refuses_corrupt_member() {
     use super::feed_changes::{document, exchange, project, tree};
     for damage in ["node", "edge", "head", "member"] {
         let mut store = SqliteStore::open_in_memory().unwrap();
@@ -436,13 +436,20 @@ fn graph_components_refuse_selected_missing_stale_and_invalid_projections_withou
             }
         }
         let before = state(&store);
-        let error = store
-            .capture_task_sync_graph_component(&project(), TaskSyncGraphView::Baseline, [id])
-            .unwrap_err();
+        let health = store.verify_all().unwrap();
         assert!(
-            matches!(error, StoreError::InvalidWorkProjection(_)),
-            "{damage}: {error}"
+            !health.is_healthy(),
+            "doctor must detect graph projection damage {damage}: {health:?}"
         );
+        if damage == "member" {
+            let error = store
+                .capture_task_sync_graph_component(&project(), TaskSyncGraphView::Baseline, [id])
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidWorkProjection(_)),
+                "{damage}: {error}"
+            );
+        }
         assert_eq!(state(&store), before, "{damage}");
     }
     let mut store = SqliteStore::open_in_memory().unwrap();

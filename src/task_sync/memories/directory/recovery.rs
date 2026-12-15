@@ -243,12 +243,32 @@ pub(super) fn remove_staging(
     root: &PrivateDirectory,
     cleanup: Vec<(String, String)>,
 ) -> Result<()> {
+    use anyhow::Context;
+
     if cleanup.is_empty() {
         return Ok(());
     }
-    let memories = root.child(Path::new("memories"))?;
+    let remedy = super::INTERRUPTED_PUBLICATION_REMEDY;
+    let memories = root.child(Path::new("memories")).with_context(|| {
+        format!(
+            "failed to open .engram/memories/ while removing admitted memory staging files; {remedy}"
+        )
+    })?;
     for (key, name) in cleanup {
-        memories.child(Path::new(&key))?.dir().remove_file(name)?;
+        memories
+            .child(Path::new(&key))
+            .with_context(|| {
+                format!(
+                    "failed to open .engram/memories/{key}/ while removing admitted staging file .engram/memories/{key}/{name}; {remedy}"
+                )
+            })?
+            .dir()
+            .remove_file(&name)
+            .with_context(|| {
+                format!(
+                    "failed to remove admitted staging file .engram/memories/{key}/{name}; {remedy}"
+                )
+            })?;
     }
     Ok(())
 }

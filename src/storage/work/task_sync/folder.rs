@@ -639,7 +639,7 @@ fn apply_planned_changes(
                 "a folder change left a dangling reference".into(),
             ));
         }
-        audit_origins(transaction)?;
+        audit_origins(transaction, request.project, plan.additions())?;
     }
     let result = TaskSyncImportResult {
         task_count: request.tree.tasks.len(),
@@ -1007,14 +1007,15 @@ fn apply_planned_changes(
     Ok(result)
 }
 
-/// The final import-origin audit after a folder's additions or removals.
-/// Admission already judged every addition against the whole origin
-/// history, and a removal leaves the origins unchanged, so a failure here is
-/// a projection bug that rolls the folder back, never an input refusal.
-fn audit_origins(connection: &rusqlite::Connection) -> Result<(), StoreError> {
-    let mut checked = 0;
+/// The final import-origin audit for a folder's newly added tasks.
+/// Store-wide cross-project origin audits remain in `doctor`.
+fn audit_origins(
+    connection: &rusqlite::Connection,
+    project: &ProjectId,
+    added_ids: impl IntoIterator<Item = WorkId>,
+) -> Result<(), StoreError> {
     let mut failures = Vec::new();
-    super::origin::verify_origins(connection, None, &mut checked, &mut failures)?;
+    super::origin::verify_imported_items(connection, project, added_ids, &mut failures)?;
     if failures.is_empty() {
         Ok(())
     } else {

@@ -314,7 +314,7 @@ fn import_task_tree_on_with_optional_plan(
         return Err(TaskSyncRefusal::NativeState
             .invalid("task import refuses existing native execution state"));
     }
-    admit_origins(transaction)?;
+    admit_origins(transaction, project, tree.tasks.iter().map(|task| task.id))?;
     notes::refuse_known_changes(transaction, tree)?;
     activity::refuse_known_changes(transaction, tree)?;
     for task in &tree.tasks {
@@ -448,7 +448,7 @@ fn import_task_tree_on_with_optional_plan(
             TaskSyncRefusal::InvalidGraph.invalid("task import foreign key admission failed")
         );
     }
-    admit_origins(transaction)?;
+    admit_origins(transaction, project, tree.tasks.iter().map(|task| task.id))?;
     Ok(TaskSyncImportResult {
         task_count: tree.tasks.len(),
         changed: true,
@@ -497,10 +497,13 @@ pub(super) fn validate_task_sync_actor(actor: &ActorContext) -> Result<(), Store
     Ok(())
 }
 
-fn admit_origins(connection: &Connection) -> Result<(), StoreError> {
-    let mut checked = 0;
+fn admit_origins(
+    connection: &Connection,
+    project: &ProjectId,
+    task_ids: impl IntoIterator<Item = WorkId>,
+) -> Result<(), StoreError> {
     let mut failures = Vec::new();
-    verify_origins(connection, None, &mut checked, &mut failures)?;
+    origin::verify_imported_items(connection, project, task_ids, &mut failures)?;
     if failures.is_empty() {
         Ok(())
     } else {

@@ -1,8 +1,8 @@
 //! Same-snapshot activity projection; no notice is restored into runtime state.
 
 use super::{
-    Connection, ImportOrigin, ORIGIN_KIND, ObjectId, SqliteStore, StoreError, TaskSyncRefusal,
-    TaskTree, WorkItem, invalid, origin,
+    Connection, ORIGIN_KIND, ObjectId, StoreError, TaskDocument, TaskSyncRefusal, TaskTree,
+    WorkItem, invalid,
 };
 use crate::task_sync::{
     SharedActor,
@@ -437,7 +437,14 @@ fn close(
     Ok(())
 }
 
-/// Original ids cannot silently move across projects/tasks or change retained bodies.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KNOWN_CHANGE_WITNESS_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Compare incoming shared activity against indexed origin witnesses in O(incoming)
+/// keyed lookups; original ids cannot silently move across projects/tasks or change retained bodies.
 pub(super) fn refuse_known_changes(
     connection: &Connection,
     tree: &TaskTree,
@@ -455,34 +462,66 @@ pub(super) fn refuse_known_changes(
     if incoming.is_empty() {
         return Ok(());
     }
-    let ids = connection
-        .prepare("SELECT object_id FROM objects WHERE object_kind = ?1")?
-        .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        let id = ObjectId::from_stored(id)
-            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_ID_INVALID))?;
-        let origin: ImportOrigin = SqliteStore::get_typed_object_on(connection, &id, ORIGIN_KIND)?
-            .ok_or_else(|| TaskSyncRefusal::OriginMismatch.invalid(origin::ORIGIN_MISSING))?;
-        for (machine, entries) in &origin.task.activity {
-            for (id, notice) in entries {
-                if let Some(candidate) = incoming.get(&(machine, id))
-                    && (origin.project_id != tree.project.project_id || *candidate != notice)
-                {
-                    // A known identity owned by another task or project
-                    // collides; one with the same owner but other shared
-                    // fields diverges.
-                    let refusal = if origin.project_id != tree.project.project_id
-                        || candidate.task_id != origin.task.id
-                    {
-                        TaskSyncRefusal::IdCollision
-                    } else {
-                        TaskSyncRefusal::DivergentPlanning
-                    };
-                    return Err(
-                        refusal.invalid("known activity differs from its project or shared fields")
-                    );
-                }
+    let mut lookup = connection.prepare_cached(
+        "SELECT member.record_id, member.project_id, member.work_id
+         FROM work_task_sync_shared_identity_members AS identity
+         JOIN work_task_sync_document_members AS member
+           ON member.record_id = identity.record_id
+          AND member.work_id = identity.work_id
+         JOIN objects AS obj
+           ON obj.object_id = member.record_id
+         WHERE identity.family = 'activity'
+           AND identity.machine = ?1
+           AND identity.value = ?2
+           AND obj.object_kind = ?3",
+    )?;
+    let mut doc_stmt = connection.prepare_cached(
+        "SELECT document_json FROM work_task_sync_document_members
+         WHERE record_id = ?1 AND work_id = ?2",
+    )?;
+    let mut cached_activity: std::collections::HashMap<(String, String), ActivityMap> =
+        std::collections::HashMap::new();
+    for ((machine, id), candidate) in incoming {
+        let task_id_str = candidate.task_id.0.to_string();
+        let witnesses = lookup
+            .query_map(
+                rusqlite::params![machine.as_str(), id.as_str(), ORIGIN_KIND],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (record_id, owner_project, owner_work) in witnesses {
+            if owner_project != tree.project.project_id.0 || owner_work != task_id_str {
+                return Err(TaskSyncRefusal::IdCollision
+                    .invalid("known activity differs from its project or shared fields"));
+            }
+            let cache_key = (record_id, owner_work);
+            if !cached_activity.contains_key(&cache_key) {
+                #[cfg(test)]
+                KNOWN_CHANGE_WITNESS_DECODES.with(|count| count.set(count.get().saturating_add(1)));
+                let doc_bytes: Option<Vec<u8>> = doc_stmt.query_row(
+                    rusqlite::params![cache_key.0.as_str(), cache_key.1.as_str()],
+                    |row| row.get(0),
+                )?;
+                let bytes = doc_bytes.ok_or_else(|| {
+                    StoreError::InvalidWorkProjection(
+                        "historical witness member is missing from projection".into(),
+                    )
+                })?;
+                let held: TaskDocument = serde_json::from_slice(&bytes)?;
+                cached_activity.insert(cache_key.clone(), held.activity);
+            }
+            let old = cached_activity[&cache_key]
+                .get(machine)
+                .and_then(|entries| entries.get(id));
+            if old != Some(candidate) {
+                return Err(TaskSyncRefusal::DivergentPlanning
+                    .invalid("known activity differs from its project or shared fields"));
             }
         }
     }

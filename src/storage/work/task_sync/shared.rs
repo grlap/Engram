@@ -111,54 +111,6 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-fn has_earlier_note_planning_witness(
-    connection: &Connection,
-    project: &crate::ProjectId,
-    work_id_str: &str,
-    note: &ObjectId,
-    anchor_position: i64,
-) -> Result<bool, StoreError> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM work_task_sync_shared_identity_members AS identity
-                 JOIN work_feed_entries AS earlier
-                   ON earlier.feed_kind = 'project'
-                  AND earlier.feed_id = ?1
-                  AND earlier.object_id = identity.record_id
-                  AND earlier.object_kind = ?4
-                 WHERE identity.family = 'note'
-                   AND identity.machine = ''
-                   AND identity.value = ?2
-                   AND identity.work_id = ?3
-                   AND earlier.position < ?5
-             )",
-        )?
-        .query_row(
-            rusqlite::params![
-                project.0,
-                note.as_str(),
-                work_id_str,
-                super::folder::IMPORT_PLANNING_KIND,
-                anchor_position,
-            ],
-            |row| row.get(0),
-        )?)
-}
-
-struct DurableAdmittedNoteRow {
-    record_id: String,
-    admitted_index: i64,
-    admitted_json: Vec<u8>,
-    entry_pos: Option<i64>,
-    entry_kind: Option<String>,
-    first_record: Option<String>,
-    first_pos: Option<i64>,
-    first_index: Option<i64>,
-    first_json: Option<Vec<u8>>,
-}
-
 pub(super) fn unadmitted_native_notes_on(
     connection: &Connection,
     project: &crate::ProjectId,
@@ -192,153 +144,19 @@ fn note_was_admitted_on(
     work: crate::WorkId,
     note: &ObjectId,
 ) -> Result<bool, StoreError> {
-    let work_id_str = work.0.to_string();
-    let durable: Option<DurableAdmittedNoteRow> = connection
+    Ok(connection
         .prepare_cached(
-            "SELECT admitted.record_id, admitted.note_index, admitted.note_json,
-                    entry.position, entry.object_kind,
-                    first.record_id, first.position, first.note_index, first.note_json
-             FROM work_task_sync_admitted_notes AS admitted
-             LEFT JOIN work_feed_entries AS entry
-               ON entry.feed_kind = 'project'
-              AND entry.feed_id = admitted.project_id
-              AND entry.object_id = admitted.record_id
-             LEFT JOIN work_task_sync_note_first_admissions AS first
-               ON first.project_id = admitted.project_id
-              AND first.work_id = admitted.work_id
-              AND first.note_id = admitted.note_id
-             WHERE admitted.project_id = ?1
-               AND admitted.work_id = ?2
-               AND admitted.note_id = ?3",
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_task_sync_admitted_notes
+                 WHERE project_id = ?1
+                   AND work_id = ?2
+                   AND note_id = ?3
+             )",
         )?
         .query_row(
-            rusqlite::params![project.0, work_id_str, note.as_str()],
-            |row| {
-                Ok(DurableAdmittedNoteRow {
-                    record_id: row.get(0)?,
-                    admitted_index: row.get(1)?,
-                    admitted_json: row.get(2)?,
-                    entry_pos: row.get(3)?,
-                    entry_kind: row.get(4)?,
-                    first_record: row.get(5)?,
-                    first_pos: row.get(6)?,
-                    first_index: row.get(7)?,
-                    first_json: row.get(8)?,
-                })
-            },
-        )
-        .optional()?;
-    if let Some(DurableAdmittedNoteRow {
-        record_id,
-        admitted_index,
-        admitted_json,
-        entry_pos,
-        entry_kind,
-        first_record,
-        first_pos,
-        first_index,
-        first_json,
-    }) = durable
-    {
-        let (Some(entry_pos), Some(entry_kind)) = (entry_pos, entry_kind) else {
-            return Err(super::invalid(
-                "admitted note record disagrees with project feed",
-            ));
-        };
-        if entry_kind != super::folder::IMPORT_PLANNING_KIND {
-            return Err(super::invalid(
-                "admitted note record disagrees with project feed",
-            ));
-        }
-        if let Some(first_record) = first_record {
-            if first_record != record_id || first_pos != Some(entry_pos) {
-                return Err(super::invalid(
-                    "admitted note anchor disagrees with first admission",
-                ));
-            }
-            let stored: SharedNote = serde_json::from_slice(&admitted_json)?;
-            let first_note = first_json
-                .as_deref()
-                .map(serde_json::from_slice::<SharedNote>)
-                .transpose()?;
-            if first_index != Some(admitted_index) || first_note.as_ref() != Some(&stored) {
-                return Err(super::invalid(
-                    "admitted note first-admission projection disagrees with durable admission",
-                ));
-            }
-            if stored.id != *note {
-                return Err(super::invalid(
-                    "admitted note first-admission projection differs from note identity",
-                ));
-            }
-            return Ok(true);
-        }
-        if has_earlier_note_planning_witness(connection, project, &work_id_str, note, entry_pos)? {
-            return Err(super::invalid(
-                "admitted note anchor disagrees with first admission",
-            ));
-        }
-        let record_id = ObjectId::from_stored(record_id)
-            .ok_or_else(|| super::invalid("shared note anchor identity is invalid"))?;
-        let planning = origin::planning_record_cached_or_direct(connection, &record_id, project)?;
-        let Some(&canonical_index) = planning.notes.get(&(work, note.clone())) else {
-            return Err(super::invalid(
-                "admitted note record differs from canonical planning",
-            ));
-        };
-        let canonical_doc = planning
-            .record
-            .changes
-            .get(&work)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| {
-                super::invalid("admitted note record differs from canonical planning")
-            })?;
-        let stored: SharedNote = serde_json::from_slice(&admitted_json)?;
-        if i64::try_from(canonical_index).ok() != Some(admitted_index)
-            || canonical_doc.notes.get(canonical_index) != Some(&stored)
-        {
-            return Err(super::invalid(
-                "admitted note record differs from canonical planning",
-            ));
-        }
-        return Ok(true);
-    }
-    let projected: Option<String> = connection
-        .prepare_cached(
-            "SELECT identity.record_id
-             FROM work_task_sync_shared_identity_members identity
-             JOIN work_feed_entries entry ON entry.object_id = identity.record_id
-             WHERE identity.family = 'note' AND identity.machine = ''
-               AND identity.value = ?1 AND identity.work_id = ?2
-               AND entry.feed_kind = 'project' AND entry.feed_id = ?3
-               AND entry.object_kind = ?4
-             LIMIT 1",
-        )?
-        .query_row(
-            rusqlite::params![
-                note.as_str(),
-                work_id_str,
-                project.0,
-                super::folder::IMPORT_PLANNING_KIND,
-            ],
+            rusqlite::params![project.0, work.0.to_string(), note.as_str()],
             |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(record_id) = projected {
-        let record_id = ObjectId::from_stored(record_id)
-            .ok_or_else(|| super::invalid("shared note anchor identity is invalid"))?;
-        let planning = origin::planning_record_cached_or_direct(connection, &record_id, project)?;
-        if !planning.notes.contains_key(&(work, note.clone())) {
-            return Err(super::invalid(
-                "shared note identity projection differs from admitted planning",
-            ));
-        }
-        return Err(super::invalid(
-            "admitted note table is missing an admitted shared note",
-        ));
-    }
-    Ok(false)
+        )?)
 }
 
 /// The current shared completion text, when it corrects the same completion.
@@ -346,9 +164,10 @@ fn note_was_admitted_on(
 /// text has no independently authenticated author.
 ///
 /// Ordinary capture compares the retained completion text first in O(1) so
-/// unchanged completion text never replays completion history, and verifies a
-/// live correction (tagged or untagged) by its admitted record identity in O(1)
-/// instead of replaying every prior scalar edit or correction layer.
+/// unchanged completion text never replays completion history, and validates a
+/// live correction (tagged or untagged) against the durable planning-member
+/// feed position in O(1) instead of replaying every prior scalar edit or
+/// correction layer.
 #[cfg(test)]
 pub(in crate::storage) fn revised_completion_text(
     connection: &Connection,
@@ -371,141 +190,37 @@ pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
     original: &crate::WorkGraphSnapshotCompletion,
     verified_durable_bounds: &super::super::query::VerifiedDurableEpisodeBounds,
 ) -> Result<Option<String>, StoreError> {
-    let verified_durable_bounds = verified_durable_bounds.bounds_for(item.work_id)?;
+    // Enforce the caller's verified-bounds token covers this work item.
+    let _ = verified_durable_bounds.bounds_for(item.work_id)?;
     if item.lifecycle != crate::WorkLifecycle::Completed {
         return Ok(None);
     }
-    let retained = retained_with_notes_and_record(connection, item, false)?;
-    let (shared, candidate_record) = match retained {
-        Some((task, record)) => (task.completion, record),
+    let retained = retained_with_notes_and_position(connection, item, false)?;
+    let (shared, candidate_pos) = match retained {
+        Some((task, pos)) => (task.completion, pos),
         None => (None, None),
     };
     let original_actor = crate::task_sync::SharedActor::from_actor(&original.actor);
-    let matching_shared = shared.as_ref().filter(|shared| {
-        shared.completed_at == original.completed_at && shared.actor == original_actor
-    });
+    let Some(candidate) = shared.as_ref().filter(|shared| {
+        shared.completed_at == original.completed_at
+            && shared.actor == original_actor
+            && shared.summary != original.summary
+    }) else {
+        return Ok(None);
+    };
     let latest_lifecycle =
         super::super::query::latest_completion_lifecycle_event_with_position_for_item(
             connection,
             &item.project_id,
             item.work_id,
         )?;
-    let Some(candidate) = matching_shared.filter(|shared| shared.summary != original.summary)
-    else {
-        // When `original` already carries the same text as retained shared
-        // state (or when retained shared state is absent), a locally linked
-        // `shared_completion_proof` still originated from a local planning
-        // record; verify that planning record's durable membership and
-        // projection so NULL `document_json` corruption fails closed while
-        // inert foreign proofs received in snapshots remain unaffected.
-        let mut verified_window = None;
-        let mut window_already_verified_pos: Option<i64> = None;
-        if let Some((comp_pos, proof_planning)) = local_correction_proof_for_original(
-            connection,
-            item,
-            original,
-            &original_actor,
-            verified_durable_bounds,
-            latest_lifecycle.as_ref(),
-        )? {
-            if let Some(same) = matching_shared {
-                verify_admitted_candidate_in_window(
-                    connection,
-                    item,
-                    comp_pos,
-                    same,
-                    candidate_record.as_ref().or(Some(&proof_planning)),
-                )?;
-                window_already_verified_pos = Some(comp_pos);
-                if candidate_record.as_ref() != Some(&proof_planning) {
-                    verify_proof_planning_member_by_id(
-                        connection,
-                        item,
-                        comp_pos,
-                        &proof_planning,
-                    )?;
-                }
-            } else {
-                let work_id_str = item.work_id.0.to_string();
-                let newest = verify_newest_planning_member_in_window(
-                    connection,
-                    item,
-                    comp_pos,
-                    &work_id_str,
-                )?;
-                verified_window = Some((comp_pos, newest));
-                verify_proof_planning_member_by_id(connection, item, comp_pos, &proof_planning)?;
-            }
-        }
-        // Always verify the newest durable planning member in the current
-        // completion window before accepting a missing or unchanged rebuildable
-        // baseline row, so deleting or tampering `work_task_sync_baseline`
-        // never allows a superseded native or restored completion summary to be
-        // published.
-        let current_window_pos = match &latest_lifecycle {
-            None if item.restored => Some(0),
-            Some((pos, ev))
-                if matches!(
-                    ev.transition,
-                    crate::WorkTransition::Completed { .. }
-                        | crate::WorkTransition::CompletionReported { .. }
-                ) =>
-            {
-                Some(*pos)
-            }
-            _ => None,
-        };
-        if let Some(comp_pos) = current_window_pos
-            && window_already_verified_pos != Some(comp_pos)
-        {
-            let newest = match verified_window {
-                Some((pos, newest)) if pos == comp_pos => newest,
-                _ => {
-                    let work_id_str = item.work_id.0.to_string();
-                    verify_newest_planning_member_in_window(
-                        connection,
-                        item,
-                        comp_pos,
-                        &work_id_str,
-                    )?
-                }
-            };
-            if let Some((newest_id, newest_doc)) = newest {
-                if let Some(doc) = newest_doc {
-                    if candidate_record.as_ref() != Some(&newest_id)
-                        || shared.as_ref() != doc.completion.as_ref()
-                    {
-                        return Err(super::invalid(
-                            "retained shared task baseline disagrees with admitted planning completion",
-                        ));
-                    }
-                } else {
-                    let baseline_entry =
-                        baseline::entries(connection, &item.project_id, [item.work_id])?
-                            .remove(&item.work_id);
-                    if !baseline_entry
-                        .is_some_and(|entry| entry.record == newest_id && entry.document.is_none())
-                    {
-                        return Err(super::invalid(
-                            "retained shared task baseline disagrees with admitted planning completion",
-                        ));
-                    }
-                }
-            }
-        }
-        return Ok(None);
-    };
     let Some((comp_pos, latest_ev)) = latest_lifecycle else {
         // Pure restored completion (start_position == 0, no native lifecycle events).
         if !item.restored {
             return Ok(None);
         }
-        let Some((_, record, proof_planning)) = validated_latest_restored_for_correction(
-            connection,
-            item.work_id,
-            None,
-            verified_durable_bounds,
-        )?
+        let Some((_, record)) =
+            super::super::query::latest_restored_record(connection, item.work_id)?
         else {
             return Ok(None);
         };
@@ -515,31 +230,17 @@ pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
             && original
                 .completion_episode
                 .is_none_or(|tag| comp.completion_episode == Some(tag))
+            && candidate_pos.is_some()
+        // pure restored window starts at position 0 (every planning position >= 1)
         {
-            let result = verify_admitted_candidate_in_window(
-                connection,
-                item,
-                0,
-                candidate,
-                candidate_record.as_ref(),
-            )?;
-            if let Some(proof_planning) = proof_planning
-                && candidate_record.as_ref() != Some(&proof_planning)
-            {
-                verify_proof_planning_member_by_id(connection, item, 0, &proof_planning)?;
-            }
-            return Ok(result);
+            return Ok(Some(candidate.summary.clone()));
         }
         return Ok(None);
     };
     match &latest_ev.transition {
-        crate::WorkTransition::CompletionReported { record: report_id } => {
-            let Some((_, latest_rec, proof_planning)) = validated_latest_restored_for_correction(
-                connection,
-                item.work_id,
-                Some(report_id),
-                verified_durable_bounds,
-            )?
+        crate::WorkTransition::CompletionReported { .. } => {
+            let Some((_, latest_rec)) =
+                super::super::query::latest_restored_record(connection, item.work_id)?
             else {
                 return Ok(None);
             };
@@ -556,19 +257,11 @@ pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
             {
                 return Ok(None);
             }
-            let result = verify_admitted_candidate_in_window(
-                connection,
-                item,
-                comp_pos,
-                candidate,
-                candidate_record.as_ref(),
-            )?;
-            if let Some(proof_planning) = proof_planning
-                && candidate_record.as_ref() != Some(&proof_planning)
-            {
-                verify_proof_planning_member_by_id(connection, item, comp_pos, &proof_planning)?;
+            if candidate_pos.is_some_and(|pos| pos >= comp_pos) {
+                Ok(Some(candidate.summary.clone()))
+            } else {
+                Ok(None)
             }
-            Ok(result)
         }
         crate::WorkTransition::Completed { .. } => {
             if original.completion_episode.is_some() {
@@ -580,445 +273,13 @@ pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
                     candidate,
                 ));
             }
-            verify_admitted_candidate_in_window(
-                connection,
-                item,
-                comp_pos,
-                candidate,
-                candidate_record.as_ref(),
-            )
+            if candidate_pos.is_some_and(|pos| pos >= comp_pos) {
+                Ok(Some(candidate.summary.clone()))
+            } else {
+                Ok(None)
+            }
         }
         _ => Ok(None),
-    }
-}
-
-/// Validates `latest_restored_record` against durable `work_completion_episode_bounds`
-/// and resolves any locally linked correction proof BEFORE callers inspect
-/// `history.completion`, so clearing or tampering `history.completion` on a locally
-/// appended correction layer fails closed instead of falling back to an older report.
-fn validated_latest_restored_for_correction(
-    connection: &Connection,
-    work_id: crate::WorkId,
-    report_id: Option<&ObjectId>,
-    durable: Option<&super::super::query::DurableEpisodeBounds>,
-) -> Result<Option<(ObjectId, crate::RestoredRecord, Option<ObjectId>)>, StoreError> {
-    let durable_head =
-        durable.and_then(super::super::query::DurableEpisodeBounds::latest_restored_head);
-    let latest = super::super::query::latest_restored_record(connection, work_id)?;
-    let projected_head = latest
-        .as_ref()
-        .map(|(id, record)| {
-            i64::try_from(record.generation_index)
-                .map(|gen_idx| (gen_idx, id))
-                .map_err(|_| {
-                    StoreError::InvalidWorkProjection(
-                        "restored generation exceeds storage bound".into(),
-                    )
-                })
-        })
-        .transpose()?;
-    if durable_head != projected_head {
-        return Err(StoreError::InvalidWorkProjection(
-            "restored record projection disagrees with durable restored head".into(),
-        ));
-    }
-    let Some((latest_rec_id, latest_rec)) = latest else {
-        if report_id.is_some() {
-            return Err(StoreError::InvalidWorkProjection(
-                "completion_reported lifecycle boundary references an unknown restored record"
-                    .into(),
-            ));
-        }
-        return Ok(None);
-    };
-    if report_id == Some(&latest_rec_id) {
-        return Ok(Some((latest_rec_id, latest_rec, None)));
-    }
-    let proof_planning =
-        super::reported::linked_correction_proof_planning_id(connection, &latest_rec)?;
-    let is_locally_appended = durable.is_some_and(|bounds| {
-        bounds.has_restored
-            && i64::try_from(latest_rec.generation_index)
-                .is_ok_and(|gen_idx| gen_idx >= bounds.inherited_restored_count)
-    });
-    if proof_planning.is_none() && (report_id.is_some() || is_locally_appended) {
-        return Err(StoreError::InvalidWorkProjection(
-            "locally appended restored record is not a linked shared completion proof".into(),
-        ));
-    }
-    Ok(Some((latest_rec_id, latest_rec, proof_planning)))
-}
-
-fn local_correction_proof_for_original(
-    connection: &Connection,
-    item: &WorkItem,
-    original: &crate::WorkGraphSnapshotCompletion,
-    original_actor: &crate::task_sync::SharedActor,
-    verified_durable_bounds: Option<&super::super::query::DurableEpisodeBounds>,
-    latest_lifecycle: Option<&(i64, crate::WorkEvent)>,
-) -> Result<Option<(i64, ObjectId)>, StoreError> {
-    let (comp_pos, report_id) = match latest_lifecycle {
-        None if item.restored => (0, None),
-        Some((pos, ev)) => match &ev.transition {
-            crate::WorkTransition::CompletionReported { record } => (*pos, Some(record)),
-            _ => return Ok(None),
-        },
-        None => return Ok(None),
-    };
-    let Some((_, latest_rec, Some(proof_planning))) = validated_latest_restored_for_correction(
-        connection,
-        item.work_id,
-        report_id,
-        verified_durable_bounds,
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(comp) = &latest_rec.history.completion else {
-        return Err(StoreError::InvalidWorkProjection(
-            "linked shared completion proof is missing completion data".into(),
-        ));
-    };
-    if comp.completed_at != original.completed_at
-        || crate::task_sync::SharedActor::from_actor(&comp.actor) != *original_actor
-        || original
-            .completion_episode
-            .is_some_and(|tag| comp.completion_episode != Some(tag))
-    {
-        return Ok(None);
-    }
-    Ok(Some((comp_pos, proof_planning)))
-}
-
-fn verify_newest_planning_member_in_window(
-    connection: &Connection,
-    item: &WorkItem,
-    comp_pos: i64,
-    work_id_str: &str,
-) -> Result<Option<(ObjectId, Option<TaskDocument>)>, StoreError> {
-    let newest_affected: Option<(i64, Option<String>)> = connection
-        .prepare_cached(
-            "SELECT task.position, member.record_id
-             FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-             JOIN work_feed_entries AS entry
-               ON entry.feed_kind = 'project'
-              AND entry.feed_id = task.project_id
-              AND entry.position = task.position
-             LEFT JOIN work_task_sync_planning_members AS member
-               ON member.project_id = task.project_id
-              AND member.work_id = task.work_id
-              AND member.position = task.position
-             WHERE task.project_id = ?1
-               AND task.work_id = ?2
-               AND task.position >= ?3
-               AND task.is_planning = 1
-               AND entry.object_kind = 'task_sync_import_planning'
-             ORDER BY task.position DESC
-             LIMIT 1",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, work_id_str, comp_pos],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?;
-    if matches!(newest_affected, Some((_, None))) {
-        return Err(super::invalid(
-            "durable planning membership table is missing an affected task position",
-        ));
-    }
-    // Always verify the single newest durable planning member in [comp_pos, ∞)
-    // WITHOUT filtering on nullable derived `document_json`, so a corrupted NULL
-    // projection on a live correction fails closed instead of being skipped.
-    let newest_durable: Option<(i64, String)> = connection
-        .prepare_cached(
-            "SELECT position, record_id
-             FROM work_task_sync_planning_members
-             WHERE project_id = ?1
-               AND work_id = ?2
-               AND position >= ?3
-             ORDER BY position DESC
-             LIMIT 1",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, work_id_str, comp_pos],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    if let Some((newest_pos, newest_raw)) = newest_durable {
-        if newest_affected.as_ref().is_none_or(|(aff_pos, aff_rec)| {
-            *aff_pos != newest_pos || aff_rec.as_deref() != Some(newest_raw.as_str())
-        }) {
-            return Err(super::invalid(
-                "shared planning affected-task projection disagrees with durable planning membership",
-            ));
-        }
-        let newest_id = ObjectId::from_stored(newest_raw)
-            .ok_or_else(|| super::invalid("shared planning record identity is invalid"))?;
-        let doc = verify_planning_member_on(connection, item, newest_pos, &newest_id, work_id_str)?;
-        Ok(Some((newest_id, doc)))
-    } else {
-        Ok(None)
-    }
-}
-
-fn verify_proof_planning_member_by_id(
-    connection: &Connection,
-    item: &WorkItem,
-    comp_pos: i64,
-    record_id: &ObjectId,
-) -> Result<(), StoreError> {
-    let work_id_str = item.work_id.0.to_string();
-    let candidate_feed: Option<(i64, String)> = connection
-        .prepare_cached(
-            "SELECT position, object_kind
-             FROM work_feed_entries
-             WHERE feed_kind = 'project'
-               AND feed_id = ?1
-               AND object_id = ?2",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, record_id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((candidate_pos, candidate_kind)) = candidate_feed else {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    };
-    if candidate_kind != super::folder::IMPORT_PLANNING_KIND || candidate_pos < comp_pos {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    }
-    let durable_present: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_task_sync_planning_members
-                 WHERE project_id = ?1
-                   AND work_id = ?2
-                   AND position = ?3
-                   AND record_id = ?4
-             )",
-        )?
-        .query_row(
-            rusqlite::params![
-                item.project_id.0,
-                &work_id_str,
-                candidate_pos,
-                record_id.as_str()
-            ],
-            |row| row.get(0),
-        )?;
-    if !durable_present {
-        return Err(super::invalid(
-            "durable planning membership table is missing an affected task position",
-        ));
-    }
-    let _ = verify_planning_member_on(connection, item, candidate_pos, record_id, &work_id_str)?;
-    Ok(())
-}
-
-fn verify_planning_member_on(
-    connection: &Connection,
-    item: &WorkItem,
-    position: i64,
-    record: &ObjectId,
-    work_id_str: &str,
-) -> Result<Option<TaskDocument>, StoreError> {
-    let feed_entry: Option<(String, String)> = connection
-        .prepare_cached(
-            "SELECT object_id, object_kind
-             FROM work_feed_entries
-             WHERE feed_kind = 'project'
-               AND feed_id = ?1
-               AND position = ?2",
-        )?
-        .query_row(rusqlite::params![item.project_id.0, position], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
-    let Some((feed_object_id, feed_object_kind)) = feed_entry else {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    };
-    if feed_object_id != record.as_str() || feed_object_kind != super::folder::IMPORT_PLANNING_KIND
-    {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    }
-    let durable_row: Option<Option<Vec<u8>>> = connection
-        .prepare_cached(
-            "SELECT document_json FROM work_task_sync_planning_members
-             WHERE project_id = ?1 AND work_id = ?2 AND position = ?3 AND record_id = ?4",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, work_id_str, position, record.as_str()],
-            |row| row.get::<_, Option<Vec<u8>>>(0),
-        )
-        .optional()?;
-    let Some(durable_bytes) = durable_row else {
-        return Err(super::invalid(
-            "durable planning membership table is missing an affected task position",
-        ));
-    };
-    let change = durable_bytes
-        .as_deref()
-        .map(serde_json::from_slice::<TaskDocument>)
-        .transpose()?;
-    let coverage_present: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_project_feed_coverage
-                 WHERE project_id = ?1 AND position = ?2
-             )",
-        )?
-        .query_row(rusqlite::params![item.project_id.0, position], |row| {
-            row.get(0)
-        })?;
-    if !coverage_present {
-        return Err(super::invalid(
-            "shared planning feed coverage projection is missing",
-        ));
-    }
-    let affected_present: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_project_feed_tasks
-                 WHERE project_id = ?1 AND work_id = ?2 AND position = ?3 AND is_planning = 1
-             )",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, work_id_str, position],
-            |row| row.get(0),
-        )?;
-    if !affected_present {
-        return Err(super::invalid(
-            "shared planning affected-task projection is missing",
-        ));
-    }
-    let member: Option<Option<Vec<u8>>> = connection
-        .prepare_cached(
-            "SELECT document_json FROM work_task_sync_document_members
-             WHERE record_id = ?1 AND work_id = ?2",
-        )?
-        .query_row(rusqlite::params![record.as_str(), work_id_str], |row| {
-            row.get::<_, Option<Vec<u8>>>(0)
-        })
-        .optional()?;
-    let Some(bytes) = member else {
-        return Err(super::invalid(
-            "shared planning member projection is missing",
-        ));
-    };
-    match (change, bytes) {
-        (Some(document), Some(bytes)) => {
-            if serde_json::from_slice::<TaskDocument>(&bytes)? != document {
-                return Err(super::invalid(
-                    "shared planning projection differs from canonical document",
-                ));
-            }
-            Ok(Some(document))
-        }
-        (None, None) => Ok(None),
-        (Some(_), None) | (None, Some(_)) => Err(super::invalid(
-            "shared planning projection differs from canonical document",
-        )),
-    }
-}
-
-fn verify_admitted_candidate_in_window(
-    connection: &Connection,
-    item: &WorkItem,
-    comp_pos: i64,
-    candidate: &crate::task_sync::SharedCompletion,
-    candidate_record: Option<&ObjectId>,
-) -> Result<Option<String>, StoreError> {
-    let work_id_str = item.work_id.0.to_string();
-    let newest_verified_doc =
-        verify_newest_planning_member_in_window(connection, item, comp_pos, &work_id_str)?;
-
-    let Some(record_id) = candidate_record else {
-        return Ok(newest_verified_doc
-            .and_then(|(_, doc)| doc)
-            .filter(|doc| doc.completion.as_ref() == Some(candidate))
-            .map(|_| candidate.summary.clone()));
-    };
-    // Verify the exact admitted candidate record by identity, never by derived
-    // `document_json IS NOT NULL`.
-    let candidate_feed: Option<(i64, String)> = connection
-        .prepare_cached(
-            "SELECT position, object_kind
-             FROM work_feed_entries
-             WHERE feed_kind = 'project'
-               AND feed_id = ?1
-               AND object_id = ?2",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, record_id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((candidate_pos, candidate_kind)) = candidate_feed else {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    };
-    if candidate_kind != super::folder::IMPORT_PLANNING_KIND {
-        return Err(super::invalid(
-            "shared planning membership disagrees with project feed",
-        ));
-    }
-    if candidate_pos < comp_pos {
-        return Ok(None);
-    }
-    let durable_present: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_task_sync_planning_members
-                 WHERE project_id = ?1
-                   AND work_id = ?2
-                   AND position = ?3
-                   AND record_id = ?4
-             )",
-        )?
-        .query_row(
-            rusqlite::params![
-                item.project_id.0,
-                work_id_str,
-                candidate_pos,
-                record_id.as_str()
-            ],
-            |row| row.get(0),
-        )?;
-    if !durable_present {
-        return Err(super::invalid(
-            "durable planning membership table is missing an affected task position",
-        ));
-    }
-    let verified_doc = match newest_verified_doc {
-        Some((newest_id, doc)) if newest_id == *record_id => doc,
-        Some((_, Some(_))) => {
-            return Err(super::invalid(
-                "shared planning membership disagrees with baseline",
-            ));
-        }
-        Some((_, None)) | None => {
-            verify_planning_member_on(connection, item, candidate_pos, record_id, &work_id_str)?
-        }
-    };
-    if verified_doc
-        .as_ref()
-        .and_then(|doc| doc.completion.as_ref())
-        == Some(candidate)
-    {
-        Ok(Some(candidate.summary.clone()))
-    } else {
-        Err(super::invalid(
-            "retained shared task baseline disagrees with admitted planning completion",
-        ))
     }
 }
 
@@ -3947,133 +3208,44 @@ fn latest_verified_planning_document_in_window(
     start_pos: i64,
     end_pos: Option<i64>,
 ) -> Result<Option<TaskDocument>, StoreError> {
-    let reconcile = |durable_rows: &mut dyn Iterator<
-        Item = Result<(i64, String), rusqlite::Error>,
-    >,
-                     task_rows: &mut dyn Iterator<
-        Item = Result<(i64, String), rusqlite::Error>,
-    >|
-     -> Result<Option<TaskDocument>, StoreError> {
-        loop {
-            match (durable_rows.next(), task_rows.next()) {
-                (None, None) => return Ok(None),
-                (Some(row), None) => {
-                    let _ = row?;
-                    return Err(super::invalid(
-                        "shared planning affected-task projection is missing",
-                    ));
-                }
-                (None, Some(row)) => {
-                    let _ = row?;
-                    return Err(super::invalid(
-                        "durable planning membership table is missing an affected task position",
-                    ));
-                }
-                (Some(durable), Some(task)) => {
-                    let (d_pos, d_id) = durable?;
-                    let (t_pos, t_id) = task?;
-                    if d_pos > t_pos {
-                        return Err(super::invalid(
-                            "shared planning affected-task projection is missing",
-                        ));
-                    }
-                    if t_pos > d_pos {
-                        return Err(super::invalid(
-                            "durable planning membership table is missing an affected task position",
-                        ));
-                    }
-                    if d_id != t_id {
-                        return Err(super::invalid(
-                            "shared planning membership disagrees with project feed",
-                        ));
-                    }
-                    let record_id = ObjectId::from_stored(d_id).ok_or_else(|| {
-                        super::invalid("shared planning record identity is invalid")
-                    })?;
-                    if let Some(doc) =
-                        verify_planning_member_on(connection, item, d_pos, &record_id, work_id_str)?
-                    {
-                        return Ok(Some(doc));
-                    }
-                }
-            }
-        }
-    };
-    if let Some(end) = end_pos {
-        let mut durable_stmt = connection.prepare_cached(
-            "SELECT position, record_id
-             FROM work_task_sync_planning_members
-             WHERE project_id = ?1 AND work_id = ?2
-               AND position >= ?3 AND position < ?4
-             ORDER BY position DESC",
-        )?;
-        let mut durable_rows = durable_stmt.query_map(
-            rusqlite::params![item.project_id.0, work_id_str, start_pos, end],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        let mut task_stmt = connection.prepare_cached(
-            "SELECT task.position, entry.object_id
-             FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-             JOIN work_feed_entries AS entry
-               ON entry.feed_kind = 'project'
-              AND entry.feed_id = task.project_id
-              AND entry.position = task.position
-             WHERE task.project_id = ?1
-               AND task.work_id = ?2
-               AND task.position >= ?3
-               AND task.position < ?4
-               AND task.is_planning = 1
-               AND entry.object_kind = ?5
-             ORDER BY task.position DESC",
-        )?;
-        let mut task_rows = task_stmt.query_map(
-            rusqlite::params![
-                item.project_id.0,
-                work_id_str,
-                start_pos,
-                end,
-                super::folder::IMPORT_PLANNING_KIND
-            ],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        reconcile(&mut durable_rows, &mut task_rows)
+    let bytes: Option<Vec<u8>> = if let Some(end) = end_pos {
+        connection
+            .prepare_cached(
+                "SELECT document_json
+                 FROM work_task_sync_planning_members
+                 WHERE project_id = ?1 AND work_id = ?2
+                   AND position >= ?3 AND position < ?4
+                   AND document_json IS NOT NULL
+                 ORDER BY position DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                rusqlite::params![item.project_id.0, work_id_str, start_pos, end],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
     } else {
-        let mut durable_stmt = connection.prepare_cached(
-            "SELECT position, record_id
-             FROM work_task_sync_planning_members
-             WHERE project_id = ?1 AND work_id = ?2
-               AND position >= ?3
-             ORDER BY position DESC",
-        )?;
-        let mut durable_rows = durable_stmt.query_map(
-            rusqlite::params![item.project_id.0, work_id_str, start_pos],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        let mut task_stmt = connection.prepare_cached(
-            "SELECT task.position, entry.object_id
-             FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-             JOIN work_feed_entries AS entry
-               ON entry.feed_kind = 'project'
-              AND entry.feed_id = task.project_id
-              AND entry.position = task.position
-             WHERE task.project_id = ?1
-               AND task.work_id = ?2
-               AND task.position >= ?3
-               AND task.is_planning = 1
-               AND entry.object_kind = ?4
-             ORDER BY task.position DESC",
-        )?;
-        let mut task_rows = task_stmt.query_map(
-            rusqlite::params![
-                item.project_id.0,
-                work_id_str,
-                start_pos,
-                super::folder::IMPORT_PLANNING_KIND
-            ],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        reconcile(&mut durable_rows, &mut task_rows)
-    }
+        connection
+            .prepare_cached(
+                "SELECT document_json
+                 FROM work_task_sync_planning_members
+                 WHERE project_id = ?1 AND work_id = ?2
+                   AND position >= ?3
+                   AND document_json IS NOT NULL
+                 ORDER BY position DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                rusqlite::params![item.project_id.0, work_id_str, start_pos],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+    };
+    bytes
+        .as_deref()
+        .map(serde_json::from_slice::<TaskDocument>)
+        .transpose()
+        .map_err(StoreError::from)
 }
 
 #[derive(Clone, Debug)]
@@ -4208,53 +3380,20 @@ fn longest_suffix_prefix_overlap(
 
 /// Allocates a collision-free completion episode ordinal for a newly reported
 /// completion whenever prior episodes or explicit episode tags exist on this item.
-/// Uses authoritative durable `work_completion_episode_bounds` cross-checked
-/// against rebuildable `work_restored_records` and `work_native_completion_counts`
-/// in O(1), falling back to canonical replay only when an earlier snapshot
-/// saturated `MAX_COMPLETION_EPISODE_ORDINAL` (`i32::MAX`).
+/// Reads authoritative durable `work_completion_episode_bounds` in O(1), falling
+/// back to canonical replay only when an earlier snapshot saturated
+/// `MAX_COMPLETION_EPISODE_ORDINAL` (`i32::MAX`). Doctor verifies parity across
+/// projections.
 pub(super) fn next_reported_completion_episode_id(
     connection: &Connection,
     id: crate::WorkId,
 ) -> Result<Option<usize>, StoreError> {
     let durable = super::super::query::durable_episode_bounds(connection, id)?;
-    let rebuildable_head = super::super::query::latest_restored_projection_head(connection, id)?;
-    let native_completed_raw: i64 = connection
-        .prepare_cached(
-            "SELECT native_completed
-             FROM work_native_completion_counts
-             WHERE work_id = ?1",
-        )?
-        .query_row([id.0.to_string()], |row| row.get(0))
-        .optional()?
-        .unwrap_or(0);
-    let (durable_restored, durable_head, durable_native_raw) = match durable.as_ref() {
-        Some(bounds) => (
-            bounds.restored,
-            bounds.latest_restored_head(),
-            bounds.native_completed,
-        ),
-        None => (None, None, 0),
+    let (durable_restored, durable_native_raw) = match durable.as_ref() {
+        Some(bounds) => (bounds.restored, bounds.native_completed),
+        None => (None, 0),
     };
-    let rebuildable_restored = rebuildable_head.as_ref().map(|head| head.stats);
-    let rebuildable_head_pair = rebuildable_head
-        .as_ref()
-        .map(|head| (head.generation_index, &head.record_id));
     let max_ordinal = crate::graph_snapshot::MAX_COMPLETION_EPISODE_ORDINAL;
-    let native_completed = usize::try_from(native_completed_raw)
-        .map_err(|_| super::invalid("native completion count exceeds supported range"))?;
-    if native_completed > max_ordinal {
-        return Err(super::invalid(
-            "native completion count exceeds supported range",
-        ));
-    }
-    if durable_restored != rebuildable_restored
-        || durable_head != rebuildable_head_pair
-        || durable_native_raw != native_completed_raw
-    {
-        return Err(super::invalid(
-            "completion episode bound projection disagrees with durable allocation state",
-        ));
-    }
     let durable_native = usize::try_from(durable_native_raw)
         .map_err(|_| super::invalid("native completion count exceeds supported range"))?;
     if durable_native > max_ordinal {
@@ -4289,29 +3428,8 @@ pub(super) fn next_reported_completion_episode_id(
         }
         super::super::query::RestoredNextFreeEpisode::Saturated => {}
     }
-    // Saturated/missing bound fallback: verify native completion count from
-    // canonical objects, then derive exact occupancy via canonical replay
-    // (`completion_episodes`) without expanding any ordinal range into memory.
-    let canonical_native_raw: i64 = connection
-        .prepare_cached(
-            "SELECT COUNT(*)
-             FROM objects AS object INDEXED BY objects_work_event_completion_lifecycle
-             WHERE object.object_kind = 'work_event'
-               AND json_extract(object.canonical_json, '$.work_id') = ?1
-               AND json_extract(object.canonical_json, '$.transition.kind')
-                   IN ('completed', 'completion_reported', 'reopened')
-               AND json_extract(object.canonical_json, '$.transition.kind') = 'completed'
-               AND NOT EXISTS(
-                   SELECT 1 FROM work_task_sync_evidence_imported AS foreign_record
-                   WHERE foreign_record.object_id = object.object_id
-               )",
-        )?
-        .query_row([id.0.to_string()], |row| row.get(0))?;
-    if canonical_native_raw != native_completed_raw {
-        return Err(super::invalid(
-            "native completion count projection disagrees with canonical events",
-        ));
-    }
+    // Saturated/missing bound fallback: derive exact occupancy via canonical
+    // replay (`completion_episodes`) without expanding any ordinal range into memory.
     let resolved = completion_episodes_with_reserved(connection, id)?;
     let existing = resolved.episodes;
     let mut used = resolved.used_ordinals;
@@ -4497,12 +3615,6 @@ fn append_restored_episodes(
                     return Err(StoreError::InvalidWorkProjection(
                         "shared completion predecessor proof requires a completion".into(),
                     ));
-                }
-                if let Some((connection, item)) = local_context
-                    && let Some(proof_planning) =
-                        super::reported::linked_correction_proof_planning_id(connection, record)?
-                {
-                    verify_proof_planning_member_by_id(connection, item, 0, &proof_planning)?;
                 }
                 Some(previous)
             }
@@ -5337,30 +4449,20 @@ fn append_restored_episodes(
     })
 }
 
-pub(super) const COMPLETION_PLANNING_MEMBERS_BOUNDED_SQL: &str =
-    "SELECT member.position, member.record_id, entry.object_id, entry.object_kind
-     FROM work_task_sync_planning_members AS member
-     LEFT JOIN work_feed_entries AS entry
-       ON entry.feed_kind = 'project'
-      AND entry.feed_id = member.project_id
-      AND entry.position = member.position
-     WHERE member.project_id = ?1
-       AND member.work_id = ?2
-       AND member.position >= ?3
-       AND member.position < ?4
-     ORDER BY member.position";
+pub(super) const COMPLETION_PLANNING_MEMBERS_BOUNDED_SQL: &str = "SELECT position, document_json
+     FROM work_task_sync_planning_members
+     WHERE project_id = ?1
+       AND work_id = ?2
+       AND position >= ?3
+       AND position < ?4
+     ORDER BY position";
 
-pub(super) const COMPLETION_PLANNING_MEMBERS_UNBOUNDED_SQL: &str =
-    "SELECT member.position, member.record_id, entry.object_id, entry.object_kind
-     FROM work_task_sync_planning_members AS member
-     LEFT JOIN work_feed_entries AS entry
-       ON entry.feed_kind = 'project'
-      AND entry.feed_id = member.project_id
-      AND entry.position = member.position
-     WHERE member.project_id = ?1
-       AND member.work_id = ?2
-       AND member.position >= ?3
-     ORDER BY member.position";
+pub(super) const COMPLETION_PLANNING_MEMBERS_UNBOUNDED_SQL: &str = "SELECT position, document_json
+     FROM work_task_sync_planning_members
+     WHERE project_id = ?1
+       AND work_id = ?2
+       AND position >= ?3
+     ORDER BY position";
 
 struct ResolvedCompletionEpisodes {
     episodes: Vec<CompletionEpisode>,
@@ -5589,209 +4691,60 @@ fn completion_episodes_with_reserved(
                 }
             }
             let work_id_str = id.0.to_string();
-            let mut rows: Vec<(i64, String, Option<String>, Option<String>)> = Vec::new();
+            let mut upper = 0usize;
+            let mut process_row =
+                |position: i64, doc_bytes: Option<Vec<u8>>| -> Result<(), StoreError> {
+                    let Some(bytes) = doc_bytes else {
+                        return Ok(());
+                    };
+                    let document: TaskDocument = serde_json::from_slice(&bytes)?;
+                    while upper < windows.len() && windows[upper].0 <= position {
+                        upper += 1;
+                        local_work = local_work.saturating_add(1);
+                    }
+                    if let Some(completion) = &document.completion {
+                        // Because `end_position = next_reopen(start_position)` is
+                        // monotonically non-decreasing in `start_position`, the
+                        // first window in reverse order whose `end_position <= position`
+                        // proves no earlier window can contain `position`.
+                        for &(_, ep_idx) in windows[..upper].iter().rev() {
+                            local_work = local_work.saturating_add(1);
+                            let ep = &mut episodes[ep_idx];
+                            if ep.end_position.is_some_and(|end| position >= end) {
+                                break;
+                            }
+                            if ep.revisions[0].completed_at == completion.completed_at
+                                && ep.revisions[0].actor == completion.actor
+                            {
+                                ep.push_revision(completion.clone());
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
             for (start, end) in intervals {
                 if let Some(end) = end {
-                    let missing_durable: bool = connection
-                        .prepare_cached(
-                            "SELECT EXISTS(
-                                 SELECT 1
-                                 FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-                                 JOIN work_feed_entries AS entry
-                                   ON entry.feed_kind = 'project'
-                                  AND entry.feed_id = task.project_id
-                                  AND entry.position = task.position
-                                 LEFT JOIN work_task_sync_planning_members AS member
-                                   ON member.project_id = task.project_id
-                                  AND member.work_id = task.work_id
-                                  AND member.position = task.position
-                                 WHERE task.project_id = ?1
-                                   AND task.work_id = ?2
-                                   AND task.position >= ?3
-                                   AND task.position < ?4
-                                   AND task.is_planning = 1
-                                   AND entry.object_kind = 'task_sync_import_planning'
-                                   AND member.record_id IS NULL
-                             )",
-                        )?
-                        .query_row(
-                            rusqlite::params![item.project_id.0, work_id_str, start, end],
-                            |row| row.get(0),
-                        )?;
-                    if missing_durable {
-                        return Err(super::invalid(
-                            "durable planning membership table is missing an affected task position",
-                        ));
-                    }
                     let mut stmt =
                         connection.prepare_cached(COMPLETION_PLANNING_MEMBERS_BOUNDED_SQL)?;
                     let mapped = stmt.query_map(
                         rusqlite::params![item.project_id.0, work_id_str, start, end],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, Option<String>>(3)?,
-                            ))
-                        },
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
                     )?;
                     for row in mapped {
-                        rows.push(row?);
+                        let (position, doc_bytes) = row?;
+                        process_row(position, doc_bytes)?;
                     }
                 } else {
-                    let missing_durable: bool = connection
-                        .prepare_cached(
-                            "SELECT EXISTS(
-                                 SELECT 1
-                                 FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-                                 JOIN work_feed_entries AS entry
-                                   ON entry.feed_kind = 'project'
-                                  AND entry.feed_id = task.project_id
-                                  AND entry.position = task.position
-                                 LEFT JOIN work_task_sync_planning_members AS member
-                                   ON member.project_id = task.project_id
-                                  AND member.work_id = task.work_id
-                                  AND member.position = task.position
-                                 WHERE task.project_id = ?1
-                                   AND task.work_id = ?2
-                                   AND task.position >= ?3
-                                   AND task.is_planning = 1
-                                   AND entry.object_kind = 'task_sync_import_planning'
-                                   AND member.record_id IS NULL
-                             )",
-                        )?
-                        .query_row(
-                            rusqlite::params![item.project_id.0, work_id_str, start],
-                            |row| row.get(0),
-                        )?;
-                    if missing_durable {
-                        return Err(super::invalid(
-                            "durable planning membership table is missing an affected task position",
-                        ));
-                    }
                     let mut stmt =
                         connection.prepare_cached(COMPLETION_PLANNING_MEMBERS_UNBOUNDED_SQL)?;
                     let mapped = stmt.query_map(
                         rusqlite::params![item.project_id.0, work_id_str, start],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, Option<String>>(3)?,
-                            ))
-                        },
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
                     )?;
                     for row in mapped {
-                        rows.push(row?);
-                    }
-                }
-            }
-            let mut upper = 0usize;
-            for (position, raw_record, feed_object_id, feed_object_kind) in rows {
-                if feed_object_id.as_deref() != Some(raw_record.as_str())
-                    || feed_object_kind.as_deref() != Some(super::folder::IMPORT_PLANNING_KIND)
-                {
-                    return Err(super::invalid(
-                        "shared planning membership disagrees with project feed",
-                    ));
-                }
-                let record = ObjectId::from_stored(raw_record)
-                    .ok_or_else(|| super::invalid("shared planning record identity is invalid"))?;
-                let planning = origin::planning_record_cached_or_direct(
-                    connection,
-                    &record,
-                    &item.project_id,
-                )?;
-                let change = planning
-                    .record
-                    .changes
-                    .get(&id)
-                    .ok_or_else(|| super::invalid("shared planning document is missing"))?;
-                let coverage_present: bool = connection
-                    .prepare_cached(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM work_project_feed_coverage
-                             WHERE project_id=?1 AND position=?2
-                         )",
-                    )?
-                    .query_row(rusqlite::params![item.project_id.0, position], |row| {
-                        row.get(0)
-                    })?;
-                if !coverage_present {
-                    return Err(super::invalid(
-                        "shared planning feed coverage projection is missing",
-                    ));
-                }
-                let affected_present: bool = connection
-                    .prepare_cached(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM work_project_feed_tasks
-                             WHERE project_id=?1 AND work_id=?2 AND position=?3 AND is_planning = 1
-                         )",
-                    )?
-                    .query_row(
-                        rusqlite::params![item.project_id.0, work_id_str, position],
-                        |row| row.get(0),
-                    )?;
-                if !affected_present {
-                    return Err(super::invalid(
-                        "shared planning affected-task projection is missing",
-                    ));
-                }
-                let member: Option<Option<Vec<u8>>> = rusqlite::OptionalExtension::optional(
-                    connection
-                        .prepare_cached(
-                            "SELECT document_json FROM work_task_sync_document_members
-                             WHERE record_id=?1 AND work_id=?2",
-                        )?
-                        .query_row(rusqlite::params![record.as_str(), work_id_str], |row| {
-                            row.get::<_, Option<Vec<u8>>>(0)
-                        }),
-                )?;
-                let Some(bytes) = member else {
-                    return Err(super::invalid(
-                        "shared planning member projection is missing",
-                    ));
-                };
-                let document = match (change, bytes) {
-                    (Some(document), Some(bytes)) => {
-                        if serde_json::from_slice::<TaskDocument>(&bytes)? != *document {
-                            return Err(super::invalid(
-                                "shared planning projection differs from canonical document",
-                            ));
-                        }
-                        document
-                    }
-                    (None, None) => continue,
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err(super::invalid(
-                            "shared planning projection differs from canonical document",
-                        ));
-                    }
-                };
-                while upper < windows.len() && windows[upper].0 <= position {
-                    upper += 1;
-                    local_work = local_work.saturating_add(1);
-                }
-                if let Some(completion) = &document.completion {
-                    // Because `end_position = next_reopen(start_position)` is
-                    // monotonically non-decreasing in `start_position`, the
-                    // first window in reverse order whose `end_position <= position`
-                    // proves no earlier window can contain `position`.
-                    for &(_, ep_idx) in windows[..upper].iter().rev() {
-                        local_work = local_work.saturating_add(1);
-                        let ep = &mut episodes[ep_idx];
-                        if ep.end_position.is_some_and(|end| position >= end) {
-                            break;
-                        }
-                        if ep.revisions[0].completed_at == completion.completed_at
-                            && ep.revisions[0].actor == completion.actor
-                        {
-                            ep.push_revision(completion.clone());
-                            break;
-                        }
+                        let (position, doc_bytes) = row?;
+                        process_row(position, doc_bytes)?;
                     }
                 }
             }
@@ -5984,26 +4937,19 @@ fn retained_with_notes(
     item: &WorkItem,
     needs_notes: bool,
 ) -> Result<Option<TaskDocument>, StoreError> {
-    Ok(retained_with_notes_and_record(connection, item, needs_notes)?.map(|(doc, _)| doc))
+    Ok(retained_with_notes_and_position(connection, item, needs_notes)?.map(|(doc, _)| doc))
 }
 
-fn retained_with_notes_and_record(
+fn retained_with_notes_and_position(
     connection: &Connection,
     item: &WorkItem,
     needs_notes: bool,
-) -> Result<Option<(TaskDocument, Option<ObjectId>)>, StoreError> {
+) -> Result<Option<(TaskDocument, Option<i64>)>, StoreError> {
     let initial = origin::for_item(connection, item)?.map(|origin| origin.task);
-    let entry =
-        baseline::entries(connection, &item.project_id, [item.work_id])?.remove(&item.work_id);
-    // Always cross-check the rebuildable baseline row against the single newest
-    // task-keyed durable planning member (`ORDER BY position DESC LIMIT 1`),
-    // including its exact document/tombstone payload and `include_notes` flag,
-    // so a deleted, stale, or tampered `work_task_sync_baseline` row fails
-    // closed in O(1) without decoding the full prior planning batch blob.
     let work_id_str = item.work_id.0.to_string();
-    let newest_durable: Option<(i64, String, Option<Vec<u8>>, i64)> = connection
+    let newest_durable: Option<(i64, Option<Vec<u8>>, i64)> = connection
         .prepare_cached(
-            "SELECT position, record_id, document_json, include_notes
+            "SELECT position, document_json, include_notes
              FROM work_task_sync_planning_members
              WHERE project_id = ?1
                AND work_id = ?2
@@ -6013,63 +4959,44 @@ fn retained_with_notes_and_record(
         .query_row(rusqlite::params![item.project_id.0, &work_id_str], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<Vec<u8>>>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, i64>(2)?,
             ))
         })
         .optional()?;
-    let next = match (entry, newest_durable) {
-        (
-            Some(entry),
-            Some((durable_pos, durable_rec, durable_doc_bytes, durable_include_notes)),
-        ) if entry.position == durable_pos && entry.record.as_str() == durable_rec => {
-            let durable_doc = durable_doc_bytes
-                .as_deref()
-                .map(serde_json::from_slice::<TaskDocument>)
-                .transpose()?;
-            if durable_doc != entry.document {
-                return Err(super::invalid(
-                    "retained shared task baseline disagrees with canonical planning document",
-                ));
-            }
-            if entry.document.is_none() {
-                // Removing exchange membership retires shared planning, not historical
-                // prose or the immutable detail locators already issued for this item.
-                last_admitted_document(connection, item)?
-            } else {
+    let next = match newest_durable {
+        Some((durable_pos, durable_doc_bytes, durable_include_notes)) => {
+            if let Some(doc_bytes) = durable_doc_bytes {
+                let document: TaskDocument = serde_json::from_slice(&doc_bytes)?;
                 let include_notes = if needs_notes {
                     durable_include_notes != 0
                 } else {
                     true
                 };
-                entry
-                    .document
-                    .map(|document| (document, include_notes, entry.record))
+                Some((document, include_notes, durable_pos))
+            } else {
+                // Removing exchange membership retires shared planning, not historical
+                // prose or the immutable detail locators already issued for this item.
+                last_admitted_document(connection, item)?
             }
         }
-        (None, None) => None,
-        _ => {
-            return Err(super::invalid(
-                "retained shared task baseline disagrees with durable planning membership",
-            ));
-        }
+        None => None,
     };
     let retained = match (initial, next) {
-        (Some(before), Some((mut after, include_notes, record))) => {
+        (Some(before), Some((mut after, include_notes, pos))) => {
             if !include_notes {
                 let previous = last_noted_document(connection, item)?.unwrap_or(before.clone());
                 after.notes = previous.notes;
             }
             merge_activity(&mut after.activity, before.activity)?;
-            Some((after, Some(record)))
+            Some((after, Some(pos)))
         }
         (Some(before), None) => Some((before, None)),
-        (None, Some((mut after, include_notes, record))) => {
+        (None, Some((mut after, include_notes, pos))) => {
             if !include_notes && let Some(previous) = last_noted_document(connection, item)? {
                 after.notes = previous.notes;
             }
-            Some((after, Some(record)))
+            Some((after, Some(pos)))
         }
         (None, None) => None,
     };
@@ -6080,155 +5007,41 @@ fn last_noted_document(
     connection: &Connection,
     item: &WorkItem,
 ) -> Result<Option<TaskDocument>, StoreError> {
-    let Some((record, document)) =
+    Ok(
         baseline::last_noted_document(connection, &item.project_id, item.work_id)?
-    else {
-        return Ok(None);
-    };
-    let work_id_str = item.work_id.0.to_string();
-    let durable: Option<(Option<Vec<u8>>, i64)> = connection
-        .prepare_cached(
-            "SELECT document_json, include_notes
-             FROM work_task_sync_planning_members
-             WHERE project_id = ?1
-               AND work_id = ?2
-               AND record_id = ?3
-             ORDER BY position DESC
-             LIMIT 1",
-        )?
-        .query_row(
-            rusqlite::params![item.project_id.0, &work_id_str, record.as_str()],
-            |row| Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    let Some((Some(canonical_bytes), include_notes)) = durable else {
-        return Err(super::invalid(
-            "last noted projection references missing task document",
-        ));
-    };
-    let canonical: TaskDocument = serde_json::from_slice(&canonical_bytes)?;
-    if include_notes == 0 || canonical != document {
-        return Err(super::invalid(
-            "last noted projection differs from canonical document",
-        ));
-    }
-    Ok(Some(document))
+            .map(|(_, document)| document),
+    )
 }
 
 fn last_admitted_document(
     connection: &Connection,
     item: &WorkItem,
-) -> Result<Option<(TaskDocument, bool, ObjectId)>, StoreError> {
-    let work_id_str = item.work_id.0.to_string();
-    let mut durable_stmt = connection.prepare_cached(
-        "SELECT position, record_id, document_json, include_notes
-         FROM work_task_sync_planning_members
-         WHERE project_id = ?1 AND work_id = ?2
-         ORDER BY position DESC",
-    )?;
-    let mut durable_rows =
-        durable_stmt.query_map(rusqlite::params![item.project_id.0, &work_id_str], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<Vec<u8>>>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-    let mut task_stmt = connection.prepare_cached(
-        "SELECT task.position, entry.object_id
-         FROM work_project_feed_tasks AS task INDEXED BY work_project_feed_tasks_planning
-         JOIN work_feed_entries AS entry
-           ON entry.feed_kind = 'project'
-          AND entry.feed_id = task.project_id
-          AND entry.position = task.position
-         WHERE task.project_id = ?1
-           AND task.work_id = ?2
-           AND task.is_planning = 1
-           AND entry.object_kind = ?3
-         ORDER BY task.position DESC",
-    )?;
-    let mut task_rows = task_stmt.query_map(
-        rusqlite::params![
-            item.project_id.0,
-            &work_id_str,
-            super::folder::IMPORT_PLANNING_KIND
-        ],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-    )?;
-    loop {
-        match (durable_rows.next(), task_rows.next()) {
-            (None, None) => return Ok(None),
-            (Some(row), None) => {
-                let _ = row?;
-                return Err(super::invalid(
-                    "shared planning affected-task projection is missing",
-                ));
-            }
-            (None, Some(row)) => {
-                let _ = row?;
-                return Err(super::invalid(
-                    "durable planning membership table is missing an affected task position",
-                ));
-            }
-            (Some(durable), Some(task)) => {
-                let (d_pos, d_id, durable_doc_bytes, durable_include_notes) = durable?;
-                let (t_pos, t_id) = task?;
-                if d_pos > t_pos {
-                    return Err(super::invalid(
-                        "shared planning affected-task projection is missing",
-                    ));
-                }
-                if t_pos > d_pos {
-                    return Err(super::invalid(
-                        "durable planning membership table is missing an affected task position",
-                    ));
-                }
-                if d_id != t_id {
-                    return Err(super::invalid(
-                        "retired shared history membership disagrees with project feed",
-                    ));
-                }
-                let record = ObjectId::from_stored(d_id).ok_or_else(|| {
-                    super::invalid("retired shared history record identity is invalid")
-                })?;
-                let change = durable_doc_bytes
-                    .as_deref()
-                    .map(serde_json::from_slice::<TaskDocument>)
-                    .transpose()?;
-                let member: Option<Option<Vec<u8>>> = connection
-                    .prepare_cached(
-                        "SELECT document_json FROM work_task_sync_document_members
-                         WHERE record_id = ?1 AND work_id = ?2",
-                    )?
-                    .query_row(rusqlite::params![record.as_str(), &work_id_str], |row| {
-                        row.get::<_, Option<Vec<u8>>>(0)
-                    })
-                    .optional()?;
-                let Some(bytes) = member else {
-                    return Err(super::invalid(
-                        "retired shared history projection is missing",
-                    ));
-                };
-                match (change, bytes) {
-                    (Some(document), Some(bytes)) => {
-                        if serde_json::from_slice::<TaskDocument>(&bytes)? != document {
-                            return Err(super::invalid(
-                                "retired shared history projection differs from canonical document",
-                            ));
-                        }
-                        return Ok(Some((document, durable_include_notes != 0, record)));
-                    }
-                    (None, None) => {}
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err(super::invalid(
-                            "retired shared history projection differs from canonical document",
-                        ));
-                    }
-                }
-            }
-        }
-    }
+) -> Result<Option<(TaskDocument, bool, i64)>, StoreError> {
+    let row: Option<(i64, Vec<u8>, i64)> = connection
+        .prepare_cached(
+            "SELECT position, document_json, include_notes
+             FROM work_task_sync_planning_members
+             WHERE project_id = ?1 AND work_id = ?2
+               AND document_json IS NOT NULL
+             ORDER BY position DESC
+             LIMIT 1",
+        )?
+        .query_row(
+            rusqlite::params![item.project_id.0, item.work_id.0.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((pos, bytes, include_notes)) = row else {
+        return Ok(None);
+    };
+    let document: TaskDocument = serde_json::from_slice(&bytes)?;
+    Ok(Some((document, include_notes != 0, pos)))
 }
 
 /// Explicit exchange capture may consult confirmed Git publication witnesses.
@@ -6278,21 +5091,6 @@ fn retained_for_capture_with_notes(
     } else {
         std::collections::BTreeSet::new()
     };
-    let retained_note_ids: std::collections::BTreeSet<ObjectId> = retained
-        .as_ref()
-        .map_or_default(|doc| doc.notes.iter().map(|note| note.id.clone()).collect());
-    let origin_note_ids: std::collections::BTreeSet<ObjectId> = if native_notes {
-        origin::for_item(connection, item)?.map_or_default(|origin| {
-            origin
-                .task
-                .notes
-                .iter()
-                .map(|note| note.id.clone())
-                .collect()
-        })
-    } else {
-        std::collections::BTreeSet::new()
-    };
     for mut published in origin::published_members(connection, item)? {
         let mut retained_published_notes = Vec::new();
         if needs_notes && native_notes {
@@ -6308,14 +5106,6 @@ fn retained_for_capture_with_notes(
                 if !native {
                     continue;
                 }
-                verify_note_withdrawal(
-                    connection,
-                    item,
-                    &note.id,
-                    &retained_note_ids,
-                    &withdrawn,
-                    &origin_note_ids,
-                )?;
                 if withdrawn.contains(&note.id) {
                     continue;
                 }
@@ -6371,106 +5161,7 @@ fn read_withdrawn_note_ids(
 ) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
     #[cfg(test)]
     WITHDRAWAL_SCANS.with(|count| count.set(count.get() + 1));
-    let withdrawn = baseline::withdrawn_note_ids(connection, &item.project_id, item.work_id)?;
-    let last_noted = baseline::last_noted_document(connection, &item.project_id, item.work_id)?;
-    if let Some(entry) =
-        baseline::entries(connection, &item.project_id, [item.work_id])?.remove(&item.work_id)
-        && let Some(doc) = &entry.document
-    {
-        let durable: Option<(String, i64)> = connection
-            .prepare_cached(
-                "SELECT record_id, include_notes
-                 FROM work_task_sync_planning_members
-                 WHERE project_id = ?1
-                   AND work_id = ?2
-                   AND position = ?3",
-            )?
-            .query_row(
-                rusqlite::params![
-                    item.project_id.0,
-                    item.work_id.0.to_string(),
-                    entry.position
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let Some((_, include_notes)) = durable.filter(|(rec, _)| rec == entry.record.as_str())
-        else {
-            return Err(super::invalid(
-                "retained shared task baseline disagrees with durable planning membership",
-            ));
-        };
-        if include_notes != 0 {
-            match &last_noted {
-                Some((last_record, last_doc))
-                    if *last_record == entry.record && last_doc == doc => {}
-                _ => {
-                    return Err(super::invalid(
-                        "last noted projection is incomplete; run engram doctor --repair-projections",
-                    ));
-                }
-            }
-        }
-    }
-    if let Some((_, last_doc)) = &last_noted
-        && last_doc
-            .notes
-            .iter()
-            .any(|note| withdrawn.contains(&note.id))
-    {
-        return Err(super::invalid(
-            "withdrawn note projection contradicts last noted document; run engram doctor --repair-projections",
-        ));
-    }
-    Ok(withdrawn)
-}
-
-/// Verifies in O(1) keyed lookups that a note's withdrawal status matches
-/// canonical admitted planning records, failing closed when rebuildable
-/// withdrawal projections are incomplete, contradictory, or name an unadmitted
-/// note.
-pub(super) fn verify_note_withdrawal(
-    connection: &Connection,
-    item: &WorkItem,
-    note_id: &ObjectId,
-    current_shared_note_ids: &std::collections::BTreeSet<ObjectId>,
-    withdrawn: &std::collections::BTreeSet<ObjectId>,
-    origin_note_ids: &std::collections::BTreeSet<ObjectId>,
-) -> Result<(), StoreError> {
-    let is_current = current_shared_note_ids.contains(note_id);
-    let is_withdrawn = withdrawn.contains(note_id);
-    if is_current && is_withdrawn {
-        return Err(super::invalid(
-            "withdrawn note projection contradicts current shared notes; run engram doctor --repair-projections",
-        ));
-    }
-    if is_current {
-        return Ok(());
-    }
-    let was_admitted = note_was_admitted_in_history(connection, item, note_id, origin_note_ids)?;
-    if !is_withdrawn && was_admitted {
-        return Err(super::invalid(
-            "withdrawn note projection is incomplete; run engram doctor --repair-projections",
-        ));
-    }
-    if is_withdrawn && !was_admitted {
-        return Err(super::invalid(
-            "withdrawn note projection names an unadmitted note; run engram doctor --repair-projections",
-        ));
-    }
-    Ok(())
-}
-
-fn note_was_admitted_in_history(
-    connection: &Connection,
-    item: &WorkItem,
-    note_id: &ObjectId,
-    origin_note_ids: &std::collections::BTreeSet<ObjectId>,
-) -> Result<bool, StoreError> {
-    if note_was_admitted_on(connection, &item.project_id, item.work_id, note_id)? {
-        return Ok(true);
-    }
-    Ok(origin_note_ids.contains(note_id))
+    baseline::withdrawn_note_ids(connection, &item.project_id, item.work_id)
 }
 
 pub(super) fn refusal(conflict: crate::task_sync::shared::Conflict) -> StoreError {
@@ -6541,10 +5232,6 @@ pub(super) fn validate_identities(
         .collect();
     let mut cached_witnesses: std::collections::HashMap<(String, String), CachedWitness> =
         std::collections::HashMap::new();
-    let mut cached_admitted_records: std::collections::HashMap<
-        (String, String),
-        std::rc::Rc<origin::PlanningRecord>,
-    > = std::collections::HashMap::new();
     let mut lookup_stmt = connection.prepare_cached(
         "SELECT member.record_id, member.project_id, member.work_id
          FROM work_task_sync_shared_identity_members identity
@@ -6557,22 +5244,9 @@ pub(super) fn validate_identities(
          WHERE record_id=?1 AND work_id=?2",
     )?;
     let mut admitted_note_stmt = connection.prepare_cached(
-        "SELECT admitted.project_id, admitted.work_id, admitted.record_id, entry.object_kind
-         FROM work_task_sync_admitted_notes AS admitted INDEXED BY work_task_sync_admitted_notes_by_note
-         LEFT JOIN work_feed_entries AS entry
-           ON entry.feed_kind = 'project'
-          AND entry.feed_id = admitted.project_id
-          AND entry.object_id = admitted.record_id
-         WHERE admitted.note_id = ?1",
-    )?;
-    let mut planning_feed_stmt = connection.prepare_cached(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_feed_entries
-             WHERE feed_kind = 'project'
-               AND feed_id = ?1
-               AND object_id = ?2
-               AND object_kind = 'task_sync_import_planning'
-         )",
+        "SELECT project_id, work_id, note_json
+         FROM work_task_sync_admitted_notes INDEXED BY work_task_sync_admitted_notes_by_note
+         WHERE note_id = ?1",
     )?;
     for identity in super::closure::documents::document_identities(task) {
         let witnesses = lookup_stmt
@@ -6587,7 +5261,6 @@ pub(super) fn validate_identities(
                 },
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut verified_planning_witness = false;
         for (record_id, owner_project, owner) in witnesses {
             if owner_project != project.0 || owner != task_id_str {
                 return Err(TaskSyncRefusal::IdCollision
@@ -6599,21 +5272,8 @@ pub(super) fn validate_identities(
             }
             let cache_key = (record_id, owner);
             if !cached_witnesses.contains_key(&cache_key) {
-                let record_obj_id = ObjectId::from_stored(cache_key.0.clone())
-                    .ok_or_else(|| super::invalid("invalid witness record id"))?;
                 #[cfg(test)]
                 IDENTITY_WITNESS_DECODES.with(|count| count.set(count.get().saturating_add(1)));
-                let held = origin::canonical_witness_document(
-                    connection,
-                    &record_obj_id,
-                    project,
-                    task.id,
-                )?
-                .ok_or_else(|| {
-                    StoreError::InvalidWorkProjection(
-                        "historical witness member is missing from canonical record".into(),
-                    )
-                })?;
                 let proj_bytes: Option<Vec<u8>> = doc_stmt
                     .query_row(
                         rusqlite::params![cache_key.0.as_str(), cache_key.1.as_str()],
@@ -6621,15 +5281,20 @@ pub(super) fn validate_identities(
                     )
                     .optional()?
                     .flatten();
-                let proj_doc = proj_bytes
+                let held: TaskDocument = proj_bytes
                     .as_deref()
-                    .and_then(|bytes| serde_json::from_slice::<TaskDocument>(bytes).ok());
-                if proj_doc.as_ref() != Some(&held) {
-                    return Err(StoreError::InvalidWorkProjection(
-                        "work_task_sync_document_members projection differs from canonical record"
-                            .into(),
-                    ));
-                }
+                    .map(serde_json::from_slice)
+                    .transpose()
+                    .map_err(|_| {
+                        StoreError::InvalidWorkProjection(
+                            "work_task_sync_document_members projection is invalid".into(),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        StoreError::InvalidWorkProjection(
+                            "historical witness member is missing from projection".into(),
+                        )
+                    })?;
                 let notes = held
                     .notes
                     .into_iter()
@@ -6650,12 +5315,6 @@ pub(super) fn validate_identities(
                 if old != next {
                     return Err(TaskSyncRefusal::DivergentPlanning
                         .invalid("shared_identity: known note content differs"));
-                }
-                if !verified_planning_witness {
-                    verified_planning_witness = planning_feed_stmt.query_row(
-                        rusqlite::params![project.0.as_str(), cache_key.0.as_str()],
-                        |row| row.get::<_, bool>(0),
-                    )?;
                 }
             } else {
                 let id = ObjectId::from_stored(identity.value.clone())
@@ -6686,72 +5345,12 @@ pub(super) fn validate_identities(
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Vec<u8>>(2)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            if verified_planning_witness
-                && !durable_owners
-                    .iter()
-                    .any(|(p, w, _, _)| p == &project.0 && w == &task_id_str)
-            {
-                return Err(super::invalid(
-                    "admitted note table is missing an admitted shared note",
-                ));
-            }
-            for (owner_project, owner_work_str, record_id, entry_kind) in durable_owners {
-                if entry_kind.as_deref() != Some(super::folder::IMPORT_PLANNING_KIND) {
-                    return Err(super::invalid(
-                        "admitted note record disagrees with project feed",
-                    ));
-                }
-                let owner_work = uuid::Uuid::parse_str(&owner_work_str)
-                    .ok()
-                    .filter(|uuid| uuid.to_string() == owner_work_str)
-                    .map(crate::WorkId)
-                    .ok_or_else(|| super::invalid("admitted note owner work_id is invalid"))?;
-                let next = incoming_notes.get(identity.value.as_str()).copied();
-                let cache_key = (record_id.clone(), owner_work_str.clone());
-                if owner_project == project.0
-                    && owner_work_str == task_id_str
-                    && let Some(held) = cached_witnesses.get(&cache_key)
-                {
-                    if held.notes.get(&identity.value) != next {
-                        return Err(TaskSyncRefusal::DivergentPlanning
-                            .invalid("shared_identity: known note content differs"));
-                    }
-                    continue;
-                }
-                let record_cache_key = (owner_project.clone(), record_id.clone());
-                if !cached_admitted_records.contains_key(&record_cache_key) {
-                    let record_obj_id = ObjectId::from_stored(record_id.clone())
-                        .ok_or_else(|| super::invalid("shared note anchor identity is invalid"))?;
-                    let owner_project_id = crate::ProjectId(owner_project.clone());
-                    let planning = origin::planning_record_cached_or_direct(
-                        connection,
-                        &record_obj_id,
-                        &owner_project_id,
-                    )?;
-                    cached_admitted_records.insert(record_cache_key.clone(), planning);
-                }
-                let note_obj_id = ObjectId::from_stored(identity.value.clone())
-                    .ok_or_else(|| super::invalid("invalid note identity"))?;
-                let planning = &cached_admitted_records[&record_cache_key];
-                let old = planning
-                    .notes
-                    .get(&(owner_work, note_obj_id))
-                    .and_then(|&index| {
-                        planning
-                            .record
-                            .changes
-                            .get(&owner_work)
-                            .and_then(|doc| doc.as_ref())
-                            .and_then(|doc| doc.notes.get(index))
-                    })
-                    .ok_or_else(|| {
-                        super::invalid("admitted note record differs from canonical planning")
-                    })?;
+            let next = incoming_notes.get(identity.value.as_str()).copied();
+            for (owner_project, owner_work_str, note_bytes) in durable_owners {
                 if owner_project != project.0 || owner_work_str != task_id_str {
                     return Err(TaskSyncRefusal::IdCollision.invalid(format!(
                         "shared {} identity {}/{} is retained for project {} task {}, requested project {} task {}; restore its original owner and re-export any distinct member from its source",
@@ -6764,7 +5363,8 @@ pub(super) fn validate_identities(
                         task.id.0,
                     )));
                 }
-                if Some(old) != next {
+                let old: SharedNote = serde_json::from_slice(&note_bytes)?;
+                if Some(&old) != next {
                     return Err(TaskSyncRefusal::DivergentPlanning
                         .invalid("shared_identity: known note content differs"));
                 }
@@ -6900,64 +5500,6 @@ pub(super) fn foreign_original(
     Ok(project.is_some())
 }
 
-/// Notes known from this item's prior admitted `task_sync_import_planning`
-/// document (O(1) lookup via baseline / last-noted / last-admitted record).
-/// Excludes notes that exist only in an initial snapshot origin or an
-/// un-admitted publication witness.
-fn admitted_prior_note_ids(
-    connection: &Connection,
-    item: &WorkItem,
-) -> Result<std::collections::HashSet<ObjectId>, StoreError> {
-    let entry =
-        baseline::entries(connection, &item.project_id, [item.work_id])?.remove(&item.work_id);
-    let next = if entry.as_ref().is_some_and(|entry| entry.document.is_none()) {
-        last_admitted_document(connection, item)?
-            .map(|(doc, include_notes, _)| (doc, include_notes))
-    } else {
-        match entry {
-            Some(entry) => {
-                let durable: Option<(String, i64)> = connection
-                    .prepare_cached(
-                        "SELECT record_id, include_notes
-                         FROM work_task_sync_planning_members
-                         WHERE project_id = ?1
-                           AND work_id = ?2
-                           AND position = ?3",
-                    )?
-                    .query_row(
-                        rusqlite::params![
-                            item.project_id.0,
-                            item.work_id.0.to_string(),
-                            entry.position
-                        ],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                    )
-                    .optional()?;
-                let Some((_, include_notes)) =
-                    durable.filter(|(rec, _)| rec == entry.record.as_str())
-                else {
-                    return Err(super::invalid(
-                        "retained shared task baseline disagrees with durable planning membership",
-                    ));
-                };
-                entry
-                    .document
-                    .map(|document| (document, include_notes != 0))
-            }
-            None => None,
-        }
-    };
-    let Some((doc, include_notes)) = next else {
-        return Ok(std::collections::HashSet::new());
-    };
-    let notes_source = if include_notes {
-        Some(doc)
-    } else {
-        last_noted_document(connection, item)?
-    };
-    Ok(notes_source.map_or_default(|doc| doc.notes.into_iter().map(|note| note.id).collect()))
-}
-
 pub(in crate::storage::work) fn validate_update(
     connection: &Connection,
     item: &WorkItem,
@@ -6966,26 +5508,9 @@ pub(in crate::storage::work) fn validate_update(
 ) -> Result<(), StoreError> {
     if let Some(mut before) = retained_for_capture(connection, item)? {
         // The incoming folder is the resolved text. Preserve identity checks
-        // for members it carries while accepting explicit removals, and require
-        // a verified durable anchor in `work_task_sync_admitted_notes` for
-        // every withdrawn note known from a prior admitted planning document.
-        // Notes present only in an origin snapshot or publication-only witness
-        // legitimately return `Ok(false)` while still failing closed on any
-        // contradictory durable anchor.
-        let admitted_prior = admitted_prior_note_ids(connection, item)?;
+        // for members it carries while accepting explicit removals.
         let incoming_note_ids: std::collections::HashSet<&ObjectId> =
             incoming.notes.iter().map(|next| &next.id).collect();
-        for note in &before.notes {
-            if !incoming_note_ids.contains(&note.id) {
-                let admitted =
-                    note_was_admitted_on(connection, &item.project_id, item.work_id, &note.id)?;
-                if admitted_prior.contains(&note.id) && !admitted {
-                    return Err(super::invalid(
-                        "admitted note table is missing an admitted shared note",
-                    ));
-                }
-            }
-        }
         before
             .notes
             .retain(|note| incoming_note_ids.contains(&note.id));
@@ -7000,19 +5525,6 @@ pub(in crate::storage) struct NoteMember {
     pub index: usize,
     pub position: i64,
     pub note: SharedNote,
-}
-
-struct AdditionalNoteRow {
-    note_id: String,
-    record_str: String,
-    admitted_index: i64,
-    admitted_json: Vec<u8>,
-    position: Option<i64>,
-    entry_kind: Option<String>,
-    first_record: Option<String>,
-    first_pos: Option<i64>,
-    first_index: Option<i64>,
-    first_json: Option<Vec<u8>>,
 }
 
 /// Only late admitted notes need virtual rows. Initial origin members already
@@ -7039,92 +5551,32 @@ pub(in crate::storage) fn additional_notes(
                 });
             let mut output = Vec::new();
             let work_id_str = item.work_id.0.to_string();
-            // Enumerate durable first admissions directly (O(#distinct notes),
-            // independent of scalar planning-edit history) and cross-check the
-            // rebuildable first-admission projection against the durable row's
-            // exact `(record_id, note_index, note_json)` so healthy reads decode
-            // only one `SharedNote` per distinct note (O(N) linear, never
-            // quadratic full-document decodes) while failing closed on tampering
-            // of either table.
             let candidates = connection
                 .prepare_cached(
-                    "SELECT admitted.note_id, admitted.record_id, admitted.note_index, admitted.note_json,
-                            entry.position, entry.object_kind,
-                            first.record_id, first.position, first.note_index, first.note_json
+                    "SELECT admitted.note_id, admitted.record_id, admitted.note_index,
+                            admitted.note_json, entry.position
                      FROM work_task_sync_admitted_notes AS admitted
-                     LEFT JOIN work_feed_entries AS entry
+                     JOIN work_feed_entries AS entry
                        ON entry.feed_kind = 'project'
                       AND entry.feed_id = admitted.project_id
                       AND entry.object_id = admitted.record_id
-                     LEFT JOIN work_task_sync_note_first_admissions AS first
-                       ON first.project_id = admitted.project_id
-                      AND first.work_id = admitted.work_id
-                      AND first.note_id = admitted.note_id
                      WHERE admitted.project_id = ?1
                        AND admitted.work_id = ?2
                      ORDER BY entry.position, admitted.note_id",
                 )?
                 .query_map(rusqlite::params![item.project_id.0, work_id_str], |row| {
-                    Ok(AdditionalNoteRow {
-                        note_id: row.get(0)?,
-                        record_str: row.get(1)?,
-                        admitted_index: row.get(2)?,
-                        admitted_json: row.get(3)?,
-                        position: row.get(4)?,
-                        entry_kind: row.get(5)?,
-                        first_record: row.get(6)?,
-                        first_pos: row.get(7)?,
-                        first_index: row.get(8)?,
-                        first_json: row.get(9)?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut durable_note_ids = std::collections::HashSet::with_capacity(candidates.len());
-            for AdditionalNoteRow {
-                note_id,
-                record_str,
-                admitted_index,
-                admitted_json,
-                position,
-                entry_kind,
-                first_record,
-                first_pos,
-                first_index,
-                first_json,
-            } in candidates
-            {
-                let (Some(position), Some(kind)) = (position, entry_kind) else {
-                    return Err(super::invalid(
-                        "admitted note record disagrees with project feed",
-                    ));
-                };
-                if kind != super::folder::IMPORT_PLANNING_KIND {
-                    return Err(super::invalid(
-                        "admitted note record disagrees with project feed",
-                    ));
-                }
+            for (note_id, record_str, admitted_index, admitted_json, position) in candidates {
                 let note_id = ObjectId::from_stored(note_id)
                     .ok_or_else(|| super::invalid("shared note identity is invalid"))?;
-                durable_note_ids.insert(note_id.clone());
-                let durable_note: SharedNote = serde_json::from_slice(&admitted_json)?;
-                if let Some(first_record) = &first_record {
-                    if first_record != &record_str || first_pos != Some(position) {
-                        return Err(super::invalid(
-                            "admitted note anchor disagrees with first admission",
-                        ));
-                    }
-                    let first_note = first_json
-                        .as_deref()
-                        .map(serde_json::from_slice::<SharedNote>)
-                        .transpose()?;
-                    if first_index != Some(admitted_index)
-                        || first_note.as_ref() != Some(&durable_note)
-                    {
-                        return Err(super::invalid(
-                            "admitted note first-admission projection disagrees with durable admission",
-                        ));
-                    }
-                }
                 if origin_note_ids.contains(&note_id) {
                     continue;
                 }
@@ -7141,65 +5593,13 @@ pub(in crate::storage) fn additional_notes(
                 }
                 let record = ObjectId::from_stored(record_str)
                     .ok_or_else(|| super::invalid("shared note anchor identity is invalid"))?;
-                if first_record.is_some() {
-                    let index = usize::try_from(admitted_index).map_err(|_| {
-                        super::invalid("admitted note first-admission index is negative")
-                    })?;
-                    if durable_note.id != note_id {
-                        return Err(super::invalid(
-                            "admitted note first-admission projection differs from note identity",
-                        ));
-                    }
-                    output.push(NoteMember {
-                        record,
-                        index: index + 1,
-                        position,
-                        note: durable_note,
-                    });
-                    continue;
-                }
-                if has_earlier_note_planning_witness(
-                    connection,
-                    &item.project_id,
-                    &work_id_str,
-                    &note_id,
-                    position,
-                )? {
+                let index = usize::try_from(admitted_index).map_err(|_| {
+                    super::invalid("admitted note first-admission index is negative")
+                })?;
+                let note: SharedNote = serde_json::from_slice(&admitted_json)?;
+                if note.id != note_id {
                     return Err(super::invalid(
-                        "admitted note anchor disagrees with first admission",
-                    ));
-                }
-                let durable_member: Option<(String, Option<Vec<u8>>)> = connection
-                    .prepare_cached(
-                        "SELECT record_id, document_json
-                         FROM work_task_sync_planning_members
-                         WHERE project_id = ?1
-                           AND work_id = ?2
-                           AND position = ?3",
-                    )?
-                    .query_row(
-                        rusqlite::params![item.project_id.0, &work_id_str, position],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-                    )
-                    .optional()?;
-                let Some((member_rec, Some(doc_bytes))) = durable_member else {
-                    return Err(super::invalid("shared note anchor has no task document"));
-                };
-                if member_rec != record.as_str() {
-                    return Err(super::invalid(
-                        "admitted note record differs from canonical planning",
-                    ));
-                }
-                let document: TaskDocument = serde_json::from_slice(&doc_bytes)?;
-                let (index, note) = document
-                    .notes
-                    .into_iter()
-                    .enumerate()
-                    .find(|(_, candidate)| candidate.id == note_id)
-                    .ok_or_else(|| super::invalid("shared note anchor member is missing"))?;
-                if i64::try_from(index).ok() != Some(admitted_index) || durable_note != note {
-                    return Err(super::invalid(
-                        "admitted note record differs from canonical planning",
+                        "admitted note record differs from note identity",
                     ));
                 }
                 output.push(NoteMember {
@@ -7208,38 +5608,6 @@ pub(in crate::storage) fn additional_notes(
                     position,
                     note,
                 });
-            }
-            // Bounded O(#distinct notes) integrity checks against the current
-            // admitted planning document and withdrawn-note projection; full
-            // historical reconciliation across all planning records runs in doctor.
-            for note_id in admitted_prior_note_ids(connection, item)? {
-                if !durable_note_ids.contains(&note_id) {
-                    return Err(super::invalid(
-                        "admitted note table is missing an admitted shared note",
-                    ));
-                }
-            }
-            let missing_withdrawn_durable: bool = connection
-                .prepare_cached(
-                    "SELECT EXISTS(
-                         SELECT 1
-                         FROM work_task_sync_withdrawn_notes AS withdrawn
-                         LEFT JOIN work_task_sync_admitted_notes AS admitted
-                           ON admitted.project_id = withdrawn.project_id
-                          AND admitted.work_id = withdrawn.work_id
-                          AND admitted.note_id = withdrawn.note_id
-                         WHERE withdrawn.project_id = ?1
-                           AND withdrawn.work_id = ?2
-                           AND admitted.record_id IS NULL
-                     )",
-                )?
-                .query_row(rusqlite::params![item.project_id.0, work_id_str], |row| {
-                    row.get(0)
-                })?;
-            if missing_withdrawn_durable {
-                return Err(super::invalid(
-                    "admitted note table is missing an admitted shared note",
-                ));
             }
             Ok(output)
         })

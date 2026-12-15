@@ -184,11 +184,10 @@ impl OriginGraph {
         transaction: &rusqlite::Transaction<'_>,
         project: &ProjectId,
     ) -> Result<Self, StoreError> {
-        let origins = origin::all_origins(transaction)?;
+        let origins = origin::project_origins(transaction, project)?;
         let mut notes_included = false;
         let mut documents = origins
             .into_iter()
-            .filter(|origin| origin.project_id == *project)
             .map(|origin| {
                 notes_included |= origin.notes_included;
                 origin.task

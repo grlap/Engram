@@ -1913,7 +1913,7 @@ fn commit_export_first() -> anyhow::Error {
 
 fn rebuild_combined_export() -> anyhow::Error {
     changed_folder(
-        "the combined export is unfinished; run `engram task-sync export --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` using the retained pre-export folder",
+        "the combined export is unfinished; run `engram task-sync export DIRECTORY --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` (where DIRECTORY is this checkout's .engram folder; keep the original selection and `--branch` options if used) using the retained pre-export folder",
     )
 }
 
@@ -2155,7 +2155,7 @@ fn export_base(
     let moved = || {
         if recovering {
             return changed_folder(
-                "restore the admitted tip and retry recovery, or run `engram task-sync export --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` to replace your output after preserving newer changes",
+                "restore the admitted tip and retry recovery, or run `engram task-sync export DIRECTORY --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` (where DIRECTORY is this checkout's .engram folder; keep the original selection and `--branch` options if used) to replace your output after preserving newer changes",
             );
         }
         let expected = match pending.and_then(|write| write.parent.as_ref()) {

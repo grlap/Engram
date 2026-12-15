@@ -160,21 +160,27 @@ fn correction_keeps_prerequisite_and_clean_late_note_proof(reported: bool) {
     });
     apply(&mut store, &corrected, "proof-correction", 6);
     if reported {
-        // A damaged projection must not turn unknown supersession into a
-        // claim that the original completion text is current.
+        // An unreadable durable planning document must not turn unknown
+        // supersession into a claim that the original completion text is current.
         let id = fixture.completed.0.to_string();
-        let leaf: Vec<u8> = store
+        let (pos, saved_doc): (i64, Vec<u8>) = store
             .connection
             .query_row(
-                "SELECT leaf FROM work_task_sync_baseline WHERE project_id = ?1 AND work_id = ?2",
+                "SELECT position, document_json FROM work_task_sync_planning_members
+                 WHERE project_id = ?1 AND work_id = ?2
+                 ORDER BY position DESC LIMIT 1",
                 rusqlite::params![project().0, id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        store.connection.execute(
-            "UPDATE work_task_sync_baseline SET leaf = zeroblob(32) WHERE project_id = ?1 AND work_id = ?2",
-            rusqlite::params![project().0, id],
-        ).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE work_task_sync_planning_members SET document_json = X'7b'
+                 WHERE project_id = ?1 AND work_id = ?2 AND position = ?3",
+                rusqlite::params![project().0, id, pos],
+            )
+            .unwrap();
         let item = store.get_work_item(fixture.completed).unwrap();
         let service = crate::work_service::LocalWorkService::new(
             database.clone(),
@@ -202,10 +208,14 @@ fn correction_keeps_prerequisite_and_clean_late_note_proof(reported: bool) {
                         && !entry.summary.contains("Corrected result"))
             );
         }
-        store.connection.execute(
-            "UPDATE work_task_sync_baseline SET leaf = ?3 WHERE project_id = ?1 AND work_id = ?2",
-            rusqlite::params![project().0, id, leaf],
-        ).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE work_task_sync_planning_members SET document_json = ?4
+                 WHERE project_id = ?1 AND work_id = ?2 AND position = ?3",
+                rusqlite::params![project().0, id, pos, saved_doc],
+            )
+            .unwrap();
     }
     crate::storage::work::query::on_one_snapshot(&store.connection, |connection| {
         crate::storage::work::task_sync::origin::with_origin_scope(connection, || {
@@ -6685,7 +6695,6 @@ fn batch_historical_identity_validation_decodes_shared_planning_record_once_acro
         task.notes.sort_by(|a, b| a.id.cmp(&b.id));
     }
     crate::storage::work::task_sync::origin::PLANNING_DECODES.with(|c| c.set(0));
-    crate::storage::work::task_sync::origin::WITNESS_OBJECT_READS.with(|c| c.set(0));
     store
         .apply_task_sync_folder(
             TaskSyncFolderApply {
@@ -6702,15 +6711,9 @@ fn batch_historical_identity_validation_decodes_shared_planning_record_once_acro
         .unwrap();
     let planning_decodes =
         crate::storage::work::task_sync::origin::PLANNING_DECODES.with(std::cell::Cell::get);
-    let witness_reads =
-        crate::storage::work::task_sync::origin::WITNESS_OBJECT_READS.with(std::cell::Cell::get);
-    assert!(
-        planning_decodes <= 3,
-        "batch identity validation decoded the shared planning record {planning_decodes} times across {task_count} tasks"
-    );
-    assert!(
-        witness_reads <= 3,
-        "batch identity validation read canonical objects {witness_reads} times across {task_count} tasks (expected <= 3)"
+    assert_eq!(
+        planning_decodes, 0,
+        "batch identity validation decoded {planning_decodes} full planning records across {task_count} tasks (expected 0)"
     );
     assert!(store.verify_all().unwrap().is_healthy());
 }

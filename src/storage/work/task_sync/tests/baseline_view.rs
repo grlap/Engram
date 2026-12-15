@@ -406,8 +406,8 @@ fn the_keyed_reader_returns_exactly_the_requested_entries_and_refuses_a_mismatch
         Some(untouched)
     );
 
-    // A row whose document no longer matches its leaf refuses, and so does
-    // a row naming a record the feed does not hold at its position.
+    // A row whose document does not match its task id refuses operationally;
+    // doctor detects feed-position drift on the rebuildable baseline view.
     store
         .connection
         .execute(
@@ -433,10 +433,13 @@ fn the_keyed_reader_returns_exactly_the_requested_entries_and_refuses_a_mismatch
             rusqlite::params![PROJECT, removed.0.to_string()],
         )
         .unwrap();
-    let error = baseline::entries(&store.connection, &project(), [removed]).unwrap_err();
+    let health = store.verify_all().unwrap();
     assert!(
-        format!("{error:#}").contains("does not hold at its position"),
-        "{error:#}"
+        health
+            .invalid_work_records
+            .iter()
+            .any(|label| label == &format!("work_task_sync_baseline:{PROJECT}:{}", removed.0)),
+        "doctor must detect baseline position drift: {health:?}"
     );
 }
 
@@ -662,7 +665,7 @@ fn a_task_that_never_joined_is_retired_only_by_name_and_replays_from_the_records
 }
 
 #[test]
-fn load_refuses_a_view_whose_members_do_not_match_the_head() {
+fn doctor_detects_baseline_view_head_and_leaf_drift() {
     let (store, current) = exchanged(3);
     store
         .connection
@@ -671,10 +674,13 @@ fn load_refuses_a_view_whose_members_do_not_match_the_head() {
             ["0".repeat(64)],
         )
         .unwrap();
-    let error = baseline::load(&store.connection, &project()).err().unwrap();
+    let health = store.verify_all().unwrap();
     assert!(
-        format!("{error:#}").contains("do not sum to the head fingerprint"),
-        "{error:#}"
+        health
+            .invalid_work_records
+            .iter()
+            .any(|label| label == &format!("work_task_sync_baseline_heads:{PROJECT}")),
+        "doctor must detect baseline head fingerprint drift: {health:?}"
     );
     store
         .connection
@@ -684,10 +690,14 @@ fn load_refuses_a_view_whose_members_do_not_match_the_head() {
             rusqlite::params![PROJECT, current.tasks[0].id.0.to_string()],
         )
         .unwrap();
-    let error = baseline::load(&store.connection, &project()).err().unwrap();
+    let health = store.verify_all().unwrap();
     assert!(
-        format!("{error:#}").contains("does not match its task"),
-        "{error:#}"
+        health.invalid_work_records.iter().any(|label| label
+            == &format!(
+                "work_task_sync_baseline:{PROJECT}:{}",
+                current.tasks[0].id.0
+            )),
+        "doctor must detect baseline leaf drift: {health:?}"
     );
 }
 

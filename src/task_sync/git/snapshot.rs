@@ -178,7 +178,10 @@ fn read_memory_snapshot_inner(
                     commit.oid
                 ))
             } else {
-                error
+                error.context(format!(
+                    "failed to read committed .engram/project.json at {}; verify or recover the local data-branch Git objects and retry",
+                    commit.oid
+                ))
             }
         })?;
     let (basis, capable) =

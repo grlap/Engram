@@ -49,16 +49,12 @@ pub(super) fn classify_binding(error: StoreError) -> StoreError {
     }
 }
 
-type WitnessMemberMap = BTreeMap<crate::WorkId, crate::task_sync::TaskDocument>;
-type CachedWitnessEntry = (crate::ProjectId, std::rc::Rc<WitnessMemberMap>);
-
 struct OriginScope {
     owner: std::rc::Rc<()>,
     connection: usize,
     changes: u64,
     origins: HashMap<ObjectId, ImportOrigin>,
     planning: HashMap<ObjectId, std::rc::Rc<PlanningRecord>>,
-    witness_members: HashMap<ObjectId, CachedWitnessEntry>,
     withdrawals: HashMap<crate::WorkId, std::collections::BTreeSet<ObjectId>>,
     publications: HashMap<crate::WorkId, Vec<crate::task_sync::TaskDocument>>,
     publication_snapshots: HashMap<(ObjectId, String), std::rc::Rc<PublicationSnapshot>>,
@@ -72,7 +68,6 @@ impl OriginScope {
         if self.changes != changes {
             self.origins.clear();
             self.planning.clear();
-            self.witness_members.clear();
             self.withdrawals.clear();
             self.publications.clear();
             self.evidence_admissions.clear();
@@ -83,7 +78,6 @@ impl OriginScope {
 
 pub(super) struct PlanningRecord {
     pub record: super::baseline::TaskSyncImportPlanning,
-    pub notes: HashMap<(crate::WorkId, ObjectId), usize>,
 }
 
 struct PublicationSnapshot {
@@ -151,9 +145,6 @@ thread_local! {
     #[cfg(test)]
     pub(super) static PLANNING_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
-    pub(super) static WITNESS_OBJECT_READS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-    #[cfg(test)]
     pub(super) static PUBLICATION_SNAPSHOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -191,7 +182,6 @@ pub(in crate::storage) fn enter_origin_scope(
             changes: connection.total_changes(),
             origins: HashMap::new(),
             planning: HashMap::new(),
-            witness_members: HashMap::new(),
             withdrawals: HashMap::new(),
             publications: HashMap::new(),
             publication_snapshots: HashMap::new(),
@@ -245,18 +235,7 @@ pub(super) fn planning_record(
         #[cfg(test)]
         PLANNING_DECODES.with(|count| count.set(count.get() + 1));
         let record = super::folder::retained_planning_on(connection, id, project)?;
-        let notes = record
-            .changes
-            .iter()
-            .filter_map(|(work, task)| task.as_ref().map(|task| (work, task)))
-            .flat_map(|(work, task)| {
-                task.notes
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, note)| ((*work, note.id.clone()), index))
-            })
-            .collect();
-        let record = std::rc::Rc::new(PlanningRecord { record, notes });
+        let record = std::rc::Rc::new(PlanningRecord { record });
         scope
             .planning
             .insert(id.clone(), std::rc::Rc::clone(&record));
@@ -325,121 +304,7 @@ pub(super) fn planning_record_cached_or_direct(
     #[cfg(test)]
     PLANNING_DECODES.with(|count| count.set(count.get() + 1));
     let record = super::folder::retained_planning_on(connection, id, project)?;
-    let notes = record
-        .changes
-        .iter()
-        .filter_map(|(work, task)| task.as_ref().map(|task| (work, task)))
-        .flat_map(|(work, task)| {
-            task.notes
-                .iter()
-                .enumerate()
-                .map(move |(index, note)| ((*work, note.id.clone()), index))
-        })
-        .collect();
-    Ok(std::rc::Rc::new(PlanningRecord { record, notes }))
-}
-
-/// Resolves one canonical task document from an immutable historical witness
-/// record, sharing decoded batch objects across all tasks in the current
-/// `OriginScope` without re-reading or re-validating `objects.canonical_json`.
-pub(super) fn canonical_witness_document(
-    connection: &Connection,
-    record_id: &ObjectId,
-    project: &crate::ProjectId,
-    work_id: crate::WorkId,
-) -> Result<Option<crate::task_sync::TaskDocument>, StoreError> {
-    let has_scope = ORIGIN_SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        let Some(scope) = scopes.last_mut() else {
-            return false;
-        };
-        if scope.connection != std::ptr::from_ref(connection) as usize {
-            return false;
-        }
-        scope.sync_changes(connection);
-        true
-    });
-    if has_scope {
-        let cached = ORIGIN_SCOPES.with(|scopes| {
-            let scopes = scopes.borrow();
-            let scope = scopes.last()?;
-            if let Some(plan) = scope.planning.get(record_id) {
-                return Some(if plan.record.project_id == *project {
-                    Ok(plan
-                        .record
-                        .changes
-                        .get(&work_id)
-                        .and_then(Option::as_ref)
-                        .cloned())
-                } else {
-                    Err(invalid("shared planning belongs to another project"))
-                });
-            }
-            if let Some((cached_project, members)) = scope.witness_members.get(record_id) {
-                return Some(if cached_project == project {
-                    Ok(members.get(&work_id).cloned())
-                } else {
-                    Err(StoreError::InvalidWorkProjection(
-                        "canonical source member belongs to another project".into(),
-                    ))
-                });
-            }
-            None
-        });
-        if let Some(result) = cached {
-            return result;
-        }
-    }
-    #[cfg(test)]
-    WITNESS_OBJECT_READS.with(|count| count.set(count.get().saturating_add(1)));
-    let object_kind: String = rusqlite::OptionalExtension::optional(
-        connection
-            .prepare_cached("SELECT object_kind FROM objects WHERE object_id=?1")?
-            .query_row([record_id.as_str()], |row| row.get(0)),
-    )?
-    .ok_or_else(|| {
-        StoreError::InvalidWorkProjection(
-            "historical witness record is missing from canonical objects".into(),
-        )
-    })?;
-    if object_kind == super::folder::IMPORT_PLANNING_KIND {
-        let plan = planning_record_cached_or_direct(connection, record_id, project)?;
-        return Ok(plan
-            .record
-            .changes
-            .get(&work_id)
-            .and_then(Option::as_ref)
-            .cloned());
-    }
-    let canonical_bytes: Vec<u8> = rusqlite::OptionalExtension::optional(
-        connection
-            .prepare_cached("SELECT canonical_json FROM objects WHERE object_id=?1")?
-            .query_row([record_id.as_str()], |row| row.get(0)),
-    )?
-    .ok_or_else(|| {
-        StoreError::InvalidWorkProjection(
-            "historical witness record is missing from canonical objects".into(),
-        )
-    })?;
-    let members = std::rc::Rc::new(super::closure::documents::canonical_members_bytes(
-        &object_kind,
-        record_id,
-        &canonical_bytes,
-        project,
-    )?);
-    let doc = members.get(&work_id).cloned();
-    if has_scope {
-        ORIGIN_SCOPES.with(|scopes| {
-            if let Some(scope) = scopes.borrow_mut().last_mut()
-                && scope.connection == std::ptr::from_ref(connection) as usize
-            {
-                scope
-                    .witness_members
-                    .insert(record_id.clone(), (project.clone(), members));
-            }
-        });
-    }
-    Ok(doc)
+    Ok(std::rc::Rc::new(PlanningRecord { record }))
 }
 
 pub(super) fn published_members(
@@ -650,6 +515,82 @@ pub(in crate::storage::work) fn validate_item_origin(
     Ok(true)
 }
 
+/// Validates import origins for the selected tasks in `project` without
+/// enumerating unrelated projects or untouched store history. Store-wide
+/// cross-project duplicate and origin-graph audits remain in `verify_origins`
+/// (`doctor` and graph-snapshot save).
+pub(super) fn verify_imported_items(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    task_ids: impl IntoIterator<Item = crate::WorkId>,
+    invalid_records: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    match super::producing_origin::load_on(connection, project) {
+        Ok(_) => {}
+        Err(StoreError::Sqlite(error)) => return Err(error.into()),
+        Err(_) => invalid_records.push(format!("task_sync_producing_origin:{}", project.0)),
+    }
+    let mut records = HashSet::new();
+    let mut note_ids = HashSet::new();
+    let mut seen_tasks = HashSet::new();
+    for work_id in task_ids {
+        if !seen_tasks.insert(work_id) {
+            continue;
+        }
+        let row: Option<(String, Vec<u8>)> = rusqlite::OptionalExtension::optional(
+            connection
+                .prepare_cached("SELECT project_id, item_json FROM work_items WHERE work_id = ?1")?
+                .query_row([work_id.0.to_string()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                }),
+        )?;
+        let Some((item_project, bytes)) = row else {
+            continue;
+        };
+        if item_project != project.0 {
+            continue;
+        }
+        let Ok(item) = serde_json::from_slice::<WorkItem>(&bytes) else {
+            invalid_records.push(format!("work_item:{}", work_id.0));
+            continue;
+        };
+        if item.created_by.source_tool.as_deref() != Some(super::IMPORT_TOOL) {
+            continue;
+        }
+        let Ok(id) = super::origin_reference(&item.created_by) else {
+            invalid_records.push(format!("task_sync_import_origin:{}", work_id.0));
+            continue;
+        };
+        match read_origin(connection, id.as_str()).and_then(|origin| {
+            let _ = validate_record(connection, &origin)?;
+            if origin.project_id != *project
+                || origin.task.id != work_id
+                || item.created_by != super::linked_actor(&origin.actor, &id)
+            {
+                return Err(invalid("import origin projection reference differs"));
+            }
+            if !records.insert(origin.record_id.clone()) {
+                return Err(invalid("duplicate import record binding"));
+            }
+            crate::task_sync::notes::validate_note_structure(&origin.task.notes)?;
+            if !origin.notes_included && !origin.task.notes.is_empty() {
+                return Err(invalid("import origin notes inclusion differs"));
+            }
+            for note in &origin.task.notes {
+                if !note_ids.insert(note.id.clone()) {
+                    return Err(invalid("duplicate shared note id across import origins"));
+                }
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(StoreError::Sqlite(error)) => return Err(error.into()),
+            Err(_) => invalid_records.push(format!("task_sync_import_origin:{id}")),
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::storage) fn verify_origins(
     connection: &Connection,
     inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
@@ -759,12 +700,19 @@ pub(in crate::storage) fn verify_origins(
     Ok(())
 }
 
-/// Every import origin the store holds, in object-id order. Folder admission
-/// judges an addition against the whole origin history this audit validates.
-pub(super) fn all_origins(connection: &Connection) -> Result<Vec<ImportOrigin>, StoreError> {
+/// Every import origin recorded for `project`, keyed through the project's
+/// `origin` graph projection so folder admission never scans unrelated projects.
+pub(super) fn project_origins(
+    connection: &Connection,
+    project: &crate::ProjectId,
+) -> Result<Vec<ImportOrigin>, StoreError> {
     connection
-        .prepare("SELECT object_id FROM objects WHERE object_kind = ?1 ORDER BY object_id")?
-        .query_map([ORIGIN_KIND], |row| row.get::<_, String>(0))?
+        .prepare_cached(
+            "SELECT record_id FROM work_task_sync_graph_nodes
+             WHERE view_kind = 'origin' AND scope_id = ?1
+             ORDER BY record_id",
+        )?
+        .query_map([&project.0], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .map(|id| read_origin(connection, &id))

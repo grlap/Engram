@@ -1449,9 +1449,10 @@ provenance link. Ordinary operational reads and mutations trust the local task
 projection under the
 [local database trust boundary](security-and-trust.md#local-database-trust-boundary),
 while planning export looks up the origin by primary key and validates its
-restored-record back-reference, and doctor, import admission, and graph-save
-integrity audits enumerate and verify all origins for duplicate, projection, and
-graph checks. This local link never enters the shared task text.
+restored-record back-reference, import admission validates incoming items for
+the target project, and doctor and graph-save integrity audits enumerate and
+verify all origins for store-wide duplicate, projection, and graph checks. This
+local link never enters the shared task text.
 
 Historical actor storage requires a session-shaped binding. Shared blocker and
 completion attribution uses the fixed `task-sync-reported` marker locally to

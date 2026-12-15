@@ -275,7 +275,7 @@ impl FolderWrite {
             return import_interrupted_root(true);
         }
         moved(&format!(
-            "preserve the current tip and exported files, {}, then run `engram task-sync export --rebuild --include-memories --memory-recovery-basis OWN_EXPORT`",
+            "preserve the current tip and exported files, {}, then run `engram task-sync export DIRECTORY --rebuild --include-memories --memory-recovery-basis OWN_EXPORT` (where DIRECTORY is this checkout's .engram folder; keep the original selection and `--branch` options if used)",
             self.restore_original_basis()
         ))
     }

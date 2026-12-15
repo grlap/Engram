@@ -177,8 +177,16 @@ impl SqliteStore {
             activated_at: now,
         };
         Self::validate_control_policy_shape(&policy)?;
-        Self::validate_control_policy_transition(Some(&active_policy), &policy, &authority)?;
         let policy_object = CanonicalObject::mint(&policy)?;
+        let persisted_authority: ProjectPolicyAuthorityDecision =
+            serde_json::from_slice(authority_object.bytes())?;
+        let persisted_policy: ControlPolicy = serde_json::from_slice(policy_object.bytes())?;
+        Self::validate_control_policy_shape(&persisted_policy)?;
+        Self::validate_control_policy_transition(
+            Some(&active_policy),
+            &persisted_policy,
+            &persisted_authority,
+        )?;
         Self::insert_object(&transaction, "control_policy", &policy_object)?;
         transaction.execute(
             "INSERT INTO control_policy_versions (
@@ -363,8 +371,16 @@ impl SqliteStore {
             activated_at: now,
         };
         Self::validate_control_policy_shape(&policy)?;
-        Self::validate_control_policy_transition(Some(&active_policy), &policy, &authority)?;
         let policy_object = CanonicalObject::mint(&policy)?;
+        let persisted_authority: ProjectPolicyAuthorityDecision =
+            serde_json::from_slice(authority_object.bytes())?;
+        let persisted_policy: ControlPolicy = serde_json::from_slice(policy_object.bytes())?;
+        Self::validate_control_policy_shape(&persisted_policy)?;
+        Self::validate_control_policy_transition(
+            Some(&active_policy),
+            &persisted_policy,
+            &persisted_authority,
+        )?;
         Self::insert_object(&transaction, "control_policy", &policy_object)?;
         transaction.execute(
             "INSERT INTO control_policy_versions (
@@ -394,6 +410,7 @@ impl SqliteStore {
                 "acceptance evaluation policy compare-and-swap matched no row".into(),
             ));
         }
+        Self::load_obligation_rule_set_on(&transaction, &policy.obligation_rule_set)?;
         let receipt = crate::storage::AcceptanceEvaluationPolicyUpdateReceipt {
             changed: true,
             active_policy: policy_object.key().clone(),

@@ -31,7 +31,11 @@ pub(super) fn create(
     )?;
     let native: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE project_id = ?1 AND (json_extract(item_json, '$.restored') = 0 OR latest_event_id IS NOT NULL OR active_run_id IS NOT NULL))", [&input.binding.project.0], |row| row.get(0))?;
     require(!native, "import plan refuses native execution state")?;
-    super::super::super::admit_origins(connection)?;
+    super::super::super::admit_origins(
+        connection,
+        &input.binding.project,
+        input.tree.tasks.iter().map(|task| task.id),
+    )?;
     let repeat = before == input.intent.candidate.planning_fingerprint;
     if !repeat {
         let count: i64 = connection.query_row(

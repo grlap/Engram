@@ -96,24 +96,6 @@ impl Member {
         }
     }
 
-    fn read(connection: &Connection, origin: &ObjectId) -> Result<Option<Self>, StoreError> {
-        Ok(connection
-            .query_row(
-                "SELECT project_id, predecessor_id, operation_id, feed_position
-             FROM work_task_sync_producing_origin_members WHERE origin_id=?1",
-                [origin.as_str()],
-                |row| {
-                    Ok(Self {
-                        project: row.get(0)?,
-                        predecessor: row.get(1)?,
-                        operation: row.get(2)?,
-                        position: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
     fn write(&self, connection: &Connection, origin: &ObjectId) -> Result<(), StoreError> {
         connection.execute(
             "INSERT INTO work_task_sync_producing_origin_members
@@ -154,21 +136,15 @@ fn head(connection: &Connection, project: &ProjectId) -> Result<Option<ObjectId>
         .transpose()
 }
 
-/// Selected reads validate their record and feed proof. Doctor owns the
-/// exhaustive check of disconnected canonical history, without a hot fallback.
+/// Operational reads trust `work_task_sync_producing_origin_heads` and load
+/// that head's canonical enrollment record directly. Doctor owns full lineage,
+/// head, member, and feed-provenance verification (`verify`).
 pub(super) fn load(
     connection: &Connection,
     project: &ProjectId,
 ) -> Result<Option<ProducingOrigin>, StoreError> {
     let Some(origin) = head(connection, project)? else {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM objects INDEXED BY objects_task_sync_producing_origin_project
-             WHERE object_kind='task_sync_producing_origin'
-               AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
-               AND CASE WHEN json_valid(canonical_json) THEN json_extract(canonical_json,'$.project_id') END=?1)",
-            [&project.0], |row| row.get(0),
-        )?;
-        return if exists { Err(repair()) } else { Ok(None) };
+        return Ok(None);
     };
     let bytes: Option<Vec<u8>> = connection
         .query_row(
@@ -182,34 +158,8 @@ pub(super) fn load(
     let bytes =
         bytes.ok_or_else(|| invalid("origin enrollment canonical record missing or oversized"))?;
     let record = decode(&origin, &bytes)?;
-    let expected = Member::from_record(&record, position(connection, &origin, project)?);
-    if record.project_id != *project
-        || Member::read(connection, &origin)?.as_ref() != Some(&expected)
-    {
+    if record.project_id != *project {
         return Err(repair());
-    }
-    let successor: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM objects INDEXED BY objects_task_sync_producing_origin_project
-         WHERE object_kind='task_sync_producing_origin'
-           AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
-           AND CASE WHEN json_valid(canonical_json) THEN json_extract(canonical_json,'$.project_id') END=?1
-           AND CASE WHEN json_valid(canonical_json) THEN json_extract(canonical_json,'$.predecessor_origin_id') END=?2)",
-        params![project.0, origin.as_str()], |row| row.get(0),
-    )?;
-    if successor {
-        return Err(repair());
-    }
-    let roots: i64 = connection.query_row(
-        "SELECT count(*) FROM (SELECT object_id FROM objects
-         INDEXED BY objects_task_sync_producing_origin_project
-         WHERE object_kind='task_sync_producing_origin'
-           AND NOT EXISTS(SELECT 1 FROM work_task_sync_evidence_imported foreign_record WHERE foreign_record.object_id=objects.object_id)
-           AND CASE WHEN json_valid(canonical_json) THEN json_extract(canonical_json,'$.project_id') END=?1
-           AND CASE WHEN json_valid(canonical_json) THEN json_extract(canonical_json,'$.predecessor_origin_id') END IS NULL LIMIT 2)",
-        [&project.0], |row| row.get(0),
-    )?;
-    if roots != 1 {
-        return Err(invalid("multiple or missing origin enrollment roots"));
     }
     Ok(Some(ProducingOrigin {
         origin_id: origin,

@@ -134,7 +134,7 @@ fn task_sync_primary_key_lookup_refuses_wrong_missing_and_duplicate_links() {
 }
 
 #[test]
-fn task_sync_global_audit_refuses_duplicate_and_incomplete_origin_graphs_on_import() {
+fn task_sync_global_origin_audit_runs_in_doctor_while_import_stays_project_scoped() {
     for case in ["duplicate", "closure"] {
         let mut store = SqliteStore::open_in_memory().unwrap();
         let tree = candidate();
@@ -163,7 +163,7 @@ fn task_sync_global_audit_refuses_duplicate_and_incomplete_origin_graphs_on_impo
             assert!(matches!(refused, rusqlite::Error::SqliteFailure(error, _)
                 if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY));
             // Remove the durable head first to construct this deliberately
-            // broken history without disabling the new foreign-key guard.
+            // broken history without disabling the foreign-key guard.
             store
                 .connection
                 .execute(
@@ -176,30 +176,209 @@ fn task_sync_global_audit_refuses_duplicate_and_incomplete_origin_graphs_on_impo
                 .execute("DELETE FROM objects WHERE object_id=?1", [id.as_str()])
                 .unwrap();
         }
-        let before = state(&store);
-        assert!(!store.verify_all().unwrap().is_healthy(), "{case}");
+        // Doctor catches both store-wide duplicate origins and broken origin graphs.
+        origin::ENUMERATIONS.with(|count| count.set(0));
+        let health = store.verify_all().unwrap();
+        assert!(!health.is_healthy(), "{case}: {health:?}");
+        assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 1, "{case}");
+
+        // Inject an undecodable unrelated origin row in `objects` so any
+        // store-wide `ORIGIN_KIND` scan during note/activity refusal fails
+        // immediately rather than slipping past the origin::DECODES counter.
+        let poison_origin_id = ObjectId::mint();
+        store
+            .connection
+            .execute(
+                "INSERT INTO objects (object_id, object_kind, canonical_json) VALUES (?1, ?2, ?3)",
+                params![poison_origin_id.as_str(), ORIGIN_KIND, b"{".as_slice()],
+            )
+            .unwrap();
+
+        // Importing an unrelated project (including multiple shared notes and
+        // activity notices on one task) stays project-scoped: zero store-wide
+        // origin audits, zero reads of the poisoned unrelated origin, and O(1)
+        // witness decode per distinct (record_id, work_id) on exact replay.
         let mut fresh = candidate();
         fresh.project.project_id = ProjectId("fresh-project".into());
-        for dry_run in [true, false] {
-            let error = store
+        fresh.project.notes_included = true;
+        let fresh_task_id = fresh.tasks[0].id;
+        let mut fresh_activity_ids = Vec::new();
+        for idx in 0..3 {
+            let note_id = ObjectId::mint();
+            fresh.tasks[0]
+                .notes
+                .push(crate::task_sync::notes::SharedNote {
+                    id: note_id,
+                    kind: crate::task_sync::notes::SharedNoteKind::Generic,
+                    body: format!("Fresh project note {idx}"),
+                    author: crate::task_sync::SharedActor::from_actor(&actor("fresh-author")),
+                    recorded_at: at(6 + idx),
+                    origin_machine: "host-fresh".into(),
+                });
+            let activity_id = ObjectId::mint();
+            fresh_activity_ids.push(activity_id.clone());
+            fresh.tasks[0]
+                .activity
+                .entry("host-fresh".into())
+                .or_default()
+                .insert(
+                    activity_id.clone(),
+                    crate::task_sync::activity::ActivityNotice {
+                        activity_id: activity_id.clone(),
+                        task_id: fresh_task_id,
+                        event_id: activity_id,
+                        state: crate::task_sync::activity::ActivityState::Started,
+                        state_revision: 1,
+                        actor: crate::task_sync::SharedActor::from_actor(&actor("fresh-author")),
+                        origin_machine: "host-fresh".into(),
+                    },
+                );
+        }
+        fresh.tasks[0].notes.sort_by(|a, b| a.id.cmp(&b.id));
+        let fresh_activity_id = fresh_activity_ids[0].clone();
+        origin::ENUMERATIONS.with(|count| count.set(0));
+        origin::DECODES.with(|count| count.set(0));
+        crate::storage::work::task_sync::notes::KNOWN_CHANGE_WITNESS_DECODES
+            .with(|count| count.set(0));
+        crate::storage::work::task_sync::activity::KNOWN_CHANGE_WITNESS_DECODES
+            .with(|count| count.set(0));
+        let dry = store
+            .import_task_tree(
+                &fresh.project.project_id,
+                &actor("importer"),
+                &fresh,
+                true,
+                at(6),
+            )
+            .unwrap();
+        assert!(dry.changed && dry.dry_run, "{case}");
+        let live = store
+            .import_task_tree(
+                &fresh.project.project_id,
+                &actor("importer"),
+                &fresh,
+                false,
+                at(6),
+            )
+            .unwrap();
+        assert!(live.changed && !live.dry_run, "{case}");
+        assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0, "{case}");
+        assert_eq!(
+            crate::storage::work::task_sync::notes::KNOWN_CHANGE_WITNESS_DECODES
+                .with(std::cell::Cell::get),
+            0,
+            "{case}"
+        );
+        assert_eq!(
+            crate::storage::work::task_sync::activity::KNOWN_CHANGE_WITNESS_DECODES
+                .with(std::cell::Cell::get),
+            0,
+            "{case}"
+        );
+        // Only `fresh`'s own newly inserted origins are decoded in post-insert
+        // admit_origins (once during dry-run, once during live import).
+        assert_eq!(
+            origin::DECODES.with(std::cell::Cell::get),
+            fresh.tasks.len() * 2,
+            "{case}"
+        );
+
+        // Exact replay of a task carrying 3 shared notes and 3 activity notices
+        // decodes the matching origin witness document once per family (not N times).
+        crate::storage::work::task_sync::notes::KNOWN_CHANGE_WITNESS_DECODES
+            .with(|count| count.set(0));
+        crate::storage::work::task_sync::activity::KNOWN_CHANGE_WITNESS_DECODES
+            .with(|count| count.set(0));
+        let replay = store
+            .import_task_tree(
+                &fresh.project.project_id,
+                &actor("importer"),
+                &fresh,
+                false,
+                at(10),
+            )
+            .unwrap();
+        assert!(!replay.changed, "{case}");
+        assert_eq!(
+            crate::storage::work::task_sync::notes::KNOWN_CHANGE_WITNESS_DECODES
+                .with(std::cell::Cell::get),
+            1,
+            "{case}: repeated notes on one origin witness must decode the document once"
+        );
+        assert_eq!(
+            crate::storage::work::task_sync::activity::KNOWN_CHANGE_WITNESS_DECODES
+                .with(std::cell::Cell::get),
+            1,
+            "{case}: repeated activity on one origin witness must decode the document once"
+        );
+
+        // Cross-project note and activity id collisions are still refused via
+        // indexed identity lookups without enumerating unrelated origins.
+        let mut colliding_note = candidate();
+        colliding_note.project.project_id = ProjectId("colliding-note-project".into());
+        colliding_note.project.notes_included = true;
+        colliding_note.tasks[0]
+            .notes
+            .push(fresh.tasks[0].notes[0].clone());
+        let note_err = store
+            .import_task_tree(
+                &colliding_note.project.project_id,
+                &actor("importer"),
+                &colliding_note,
+                true,
+                at(6),
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::store_error_value(&note_err)["error"]["code"],
+            "task_sync_id_collision",
+            "{case}: {note_err}"
+        );
+
+        let mut colliding_activity = candidate();
+        colliding_activity.project.project_id = ProjectId("colliding-activity-project".into());
+        let mut collided_notice = fresh.tasks[0].activity["host-fresh"][&fresh_activity_id].clone();
+        collided_notice.task_id = colliding_activity.tasks[0].id;
+        colliding_activity.tasks[0]
+            .activity
+            .entry("host-fresh".into())
+            .or_default()
+            .insert(fresh_activity_id, collided_notice);
+        let activity_err = store
+            .import_task_tree(
+                &colliding_activity.project.project_id,
+                &actor("importer"),
+                &colliding_activity,
+                true,
+                at(6),
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::store_error_value(&activity_err)["error"]["code"],
+            "task_sync_id_collision",
+            "{case}: {activity_err}"
+        );
+
+        // Re-importing the corrupted closure project itself still refuses operationally.
+        if case == "closure" {
+            let err = store
                 .import_task_tree(
-                    &fresh.project.project_id,
+                    &tree.project.project_id,
                     &actor("importer"),
-                    &fresh,
-                    dry_run,
-                    at(6),
+                    &tree,
+                    true,
+                    at(7),
                 )
                 .unwrap_err();
             assert!(
-                error.to_string().contains("origin audit failed"),
-                "{case}: {error}"
+                err.to_string().contains("origin audit failed"),
+                "{case}: {err}"
             );
             assert_eq!(
-                crate::store_error_value(&error)["error"]["code"],
+                crate::store_error_value(&err)["error"]["code"],
                 "task_sync_origin_mismatch",
                 "{case}"
             );
-            assert_eq!(state(&store), before);
         }
     }
 }

@@ -77,11 +77,39 @@ impl DataWorktree {
         );
         let selected = self.checkout.join(".engram");
         match std::fs::symlink_metadata(&selected) {
-            Ok(_) => {
-                PrivateDirectory::open(&selected)?;
+            Ok(metadata) => {
+                if let Err(error) = PrivateDirectory::open(&selected) {
+                    let permission_denied = error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    });
+                    let message = if metadata.file_type().is_dir() && permission_denied {
+                        format!(
+                            "failed to open task-sync directory {} (permission denied); verify directory permissions and retry",
+                            selected.display()
+                        )
+                    } else if !metadata.file_type().is_dir() {
+                        format!(
+                            "failed to open task-sync directory {} (.engram must be an ordinary directory); preserve any loose files, replace the non-directory .engram entry with an ordinary directory (restoring the committed .engram directory from data HEAD if present, or committing the repair if data HEAD holds a non-directory), and retry",
+                            selected.display()
+                        )
+                    } else {
+                        format!(
+                            "failed to open task-sync directory {}; verify directory permissions and ensure .engram is an ordinary directory (restoring the committed .engram directory from data HEAD if needed), then retry",
+                            selected.display()
+                        )
+                    };
+                    return Err(error.context(message));
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(anyhow::Error::from(error).context(format!(
+                    "failed to inspect task-sync directory {}; verify permissions and restore the committed .engram directory from data HEAD before retrying",
+                    selected.display()
+                )));
+            }
         }
         Ok(selected)
     }

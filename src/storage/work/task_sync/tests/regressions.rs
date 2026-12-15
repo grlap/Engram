@@ -41,7 +41,7 @@ fn task_sync_next_snapshot_observes_another_connections_import() {
         })
         .unwrap();
     assert!(reader.connection.is_autocommit());
-    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 2);
+    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     reader
         .work_read_snapshot(|store| {
             for task in &second.tasks {
@@ -50,7 +50,7 @@ fn task_sync_next_snapshot_observes_another_connections_import() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 2);
+    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     assert_eq!(reader.connection.total_changes(), old_changes);
 }
 
@@ -77,7 +77,7 @@ fn task_sync_origin_enumeration_is_only_for_audits_and_never_for_graph_loads() {
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     origin::ENUMERATIONS.with(|c| c.set(0));
     assert!(!import(&mut store, &tree).changed);
-    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 1);
+    assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 0);
     origin::ENUMERATIONS.with(|c| c.set(0));
     assert!(store.verify_all().unwrap().is_healthy());
     assert_eq!(origin::ENUMERATIONS.with(std::cell::Cell::get), 1);

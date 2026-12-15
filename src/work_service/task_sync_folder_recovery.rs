@@ -2090,7 +2090,7 @@ fn a_combined_export_is_unfinished_until_the_memory_writer_succeeds() {
     let error = export(retry).unwrap_err();
     assert_basis_refusal(
         &error,
-        "export --rebuild --include-memories --memory-recovery-basis",
+        "export DIRECTORY --rebuild --include-memories --memory-recovery-basis",
     );
     assert_eq!(owned_write(&a.service, &data).unwrap(), unfinished);
     assert_eq!(fs::read(&staging).unwrap(), b"{");
@@ -3363,7 +3363,7 @@ fn memory_sync_discarded_combined_write_with_capability_staging_names_recovery()
     assert_basis_refusal(&refused, "the combined export is unfinished");
     let message = format!("{refused:#}");
     assert!(
-        message.contains("export --rebuild --include-memories --memory-recovery-basis"),
+        message.contains("export DIRECTORY --rebuild --include-memories --memory-recovery-basis"),
         "{message}"
     );
     assert!(!message.contains("task-sync import"), "{message}");
@@ -3779,7 +3779,7 @@ fn memory_sync_ignored_staging_refusal_preserves_exact_proof() {
     assert_basis_refusal(&refused, "restore the original basis");
     let message = format!("{refused:#}");
     assert!(
-        message.contains("export --rebuild --include-memories --memory-recovery-basis"),
+        message.contains("export DIRECTORY --rebuild --include-memories --memory-recovery-basis"),
         "{message}"
     );
     assert!(message.contains(&parent), "{message}");
@@ -3801,7 +3801,7 @@ fn memory_sync_ignored_staging_refusal_preserves_exact_proof() {
     assert_basis_refusal(&refused, &parent);
     assert!(
         format!("{refused:#}")
-            .contains("export --rebuild --include-memories --memory-recovery-basis"),
+            .contains("export DIRECTORY --rebuild --include-memories --memory-recovery-basis"),
         "{refused:#}"
     );
     assert_eq!(folder_snapshot(&folder), before);
