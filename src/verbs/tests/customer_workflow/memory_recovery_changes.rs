@@ -353,3 +353,447 @@ fn pages_that_cannot_hold_every_row_read_continue_without_skipping_a_key() {
         "64-byte keys and long previews need several pages"
     );
 }
+
+#[test]
+fn current_reads_revise_receipts_and_coalesced_recovery_never_offer_older_revisions() {
+    let (_home, reader, path, project) = fixture();
+    let writer = AgentVerbs::new(
+        path,
+        project,
+        "writer".into(),
+        SessionId("writer".into()),
+        None,
+    );
+    let remember_verb = |text: &str,
+                         revise_flag: bool,
+                         expected_revision: Option<u64>,
+                         append: bool,
+                         now_ms: i64| {
+        writer.remember(
+            RememberInput {
+                text: text.into(),
+                key: Some("policy-head".into()),
+                revise: revise_flag,
+                expected_revision,
+                retires_with: None,
+                clear_retires_with: false,
+                append,
+                section: None,
+            },
+            at(now_ms),
+        )
+    };
+    let created = remember_verb(
+        "Initial guidance with legacy-r1-marker.",
+        false,
+        None,
+        false,
+        1,
+    )
+    .expect("create policy-head");
+    assert_eq!(
+        created.next,
+        [
+            "engram work memories policy-head --full",
+            "engram work memories",
+        ]
+    );
+    remember(&writer, "retired-rule", "Temporary rule r1.", 2);
+    recover(&reader, "termal-1", 3);
+
+    // Revise policy-head across whole-body and append edits and retire another key.
+    let rev2 = remember_verb(
+        "Superseded guidance with legacy-r2-marker.",
+        true,
+        Some(1),
+        false,
+        4,
+    )
+    .expect("revise to 2");
+    let rev3 = remember_verb(
+        "Current guidance with active-r3-marker.",
+        true,
+        Some(2),
+        false,
+        5,
+    )
+    .expect("revise to 3");
+    let rev4 = remember_verb(
+        "Appended detail for active-r4-marker.",
+        true,
+        Some(3),
+        true,
+        6,
+    )
+    .expect("append to 4");
+    for receipt in [&rev2, &rev3, &rev4] {
+        assert_eq!(
+            receipt.next,
+            [
+                "engram work memories policy-head --full",
+                "engram work memories",
+            ],
+            "revise receipts must not automatically link replaced revisions"
+        );
+        assert!(
+            receipt.value["replaced_revision"].is_u64(),
+            "revise receipt retains replaced_revision metadata"
+        );
+    }
+    revise(&writer, "retired-rule", 1, 7);
+    forget(&writer, "retired-rule", 8);
+
+    // Current full read (default and explicit current revision) never suggests an older revision.
+    for explicit_current in [None, Some(4)] {
+        let current = reader
+            .memories(
+                &MemoriesInput {
+                    query: Some("policy-head".into()),
+                    full: true,
+                    revision: explicit_current,
+                    ..MemoriesInput::default()
+                },
+                at(9),
+            )
+            .expect("current full read");
+        assert_eq!(current.value["revision"], 4);
+        assert_eq!(current.value["current_revision"], 4);
+        assert!(
+            current.value["body"]
+                .as_str()
+                .unwrap()
+                .contains("active-r4-marker")
+        );
+        assert_eq!(current.next, ["engram work memories"]);
+        assert!(
+            !current.text().contains("--revision"),
+            "current full read must not suggest older revisions: {}",
+            current.text()
+        );
+    }
+
+    // Explicit historical revision reads remain available and expose bounded history links.
+    let hist2 = reader
+        .memories(
+            &MemoriesInput {
+                query: Some("policy-head".into()),
+                full: true,
+                revision: Some(2),
+                ..MemoriesInput::default()
+            },
+            at(10),
+        )
+        .expect("historical revision 2");
+    assert_eq!(hist2.value["revision"], 2);
+    assert_eq!(hist2.value["current_revision"], 4);
+    assert_eq!(
+        hist2.value["body"],
+        "Superseded guidance with legacy-r2-marker."
+    );
+    assert_eq!(
+        hist2.next,
+        [
+            "engram work memories policy-head --full --revision 1",
+            "engram work memories policy-head --full",
+            "engram work memories",
+        ]
+    );
+    let hist1 = reader
+        .memories(
+            &MemoriesInput {
+                query: Some("policy-head".into()),
+                full: true,
+                revision: Some(1),
+                ..MemoriesInput::default()
+            },
+            at(11),
+        )
+        .expect("historical revision 1");
+    assert_eq!(
+        hist1.value["body"],
+        "Initial guidance with legacy-r1-marker."
+    );
+    assert_eq!(
+        hist1.next,
+        [
+            "engram work memories policy-head --full",
+            "engram work memories",
+        ]
+    );
+
+    // Peek, recovery, and advancing next coalesce multi-revision changes to one current entry per key.
+    let peeked = peek(&reader, Some("termal-2"), 12);
+    assert_eq!(peeked.value["memories"]["count"], 1);
+    assert_eq!(peeked.value["memories"]["changes"]["count"], 2);
+    assert_eq!(peeked.value["memories"]["changes"]["forgotten"], 1);
+    assert_eq!(
+        changed_keys(&peeked),
+        [
+            ("retired-rule".to_owned(), true),
+            ("policy-head".to_owned(), false),
+        ]
+    );
+    assert!(!peeked.text().contains("legacy-r1-marker"));
+    assert!(!peeked.text().contains("legacy-r2-marker"));
+
+    let recovery = reader
+        .memories(
+            &MemoriesInput {
+                context_generation: Some("termal-2".into()),
+                ..MemoriesInput::default()
+            },
+            at(13),
+        )
+        .expect("recovery listing");
+    assert_eq!(recovery.value["changes"]["count"], 2);
+    assert_eq!(
+        recovery.value["changes"]["keys"],
+        peeked.value["memories"]["changes"]["keys"]
+    );
+    let rows = recovery.value["memories"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "policy-head");
+    assert_eq!(rows[0]["revision"], 4);
+    assert!(
+        rows[0]["first_line"]
+            .as_str()
+            .unwrap()
+            .contains("active-r3-marker")
+    );
+    assert!(!recovery.text().contains("legacy-r1-marker"));
+    assert!(!recovery.text().contains("legacy-r2-marker"));
+
+    // Search only matches the current head, never superseded revisions.
+    for old_token in ["legacy-r1-marker", "legacy-r2-marker"] {
+        let search = reader
+            .memories(
+                &MemoriesInput {
+                    query: Some(old_token.into()),
+                    ..MemoriesInput::default()
+                },
+                at(14),
+            )
+            .expect("search old token");
+        assert_eq!(search.value["memories"].as_array().unwrap().len(), 0);
+    }
+    let current_search = reader
+        .memories(
+            &MemoriesInput {
+                query: Some("active-r4-marker".into()),
+                ..MemoriesInput::default()
+            },
+            at(15),
+        )
+        .expect("search current token");
+    let matched = current_search.value["memories"].as_array().unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["key"], "policy-head");
+    assert_eq!(matched[0]["revision"], 4);
+
+    // Advancing next also coalesces multi-revision changes across a cursor span.
+    revise(&writer, "policy-head", 4, 16);
+    revise(&writer, "policy-head", 5, 17);
+    let next_receipt = reader.next(&NextInput::default(), at(18)).expect("next");
+    assert_eq!(next_receipt.value["memories"]["count"], 1);
+    assert_eq!(next_receipt.value["memories"]["changes"]["count"], 1);
+    assert_eq!(
+        changed_keys(&next_receipt),
+        [("policy-head".to_owned(), false)]
+    );
+    let settled = reader.next(&NextInput::default(), at(19)).expect("settled");
+    assert_eq!(settled.value["memories"]["changed"], false);
+}
+
+#[test]
+fn imported_memory_chain_exposes_only_latest_head_including_after_restart() {
+    let (_source_home, source_verbs, source_path, project) = fixture();
+    let (_target_home, target_reader, target_path, target_project) = fixture();
+    assert_eq!(project, target_project);
+
+    // Record an initial cursor on the target before importing a 3-revision chain.
+    remember(&target_reader, "local-baseline", "Local baseline rule.", 1);
+    recover(&target_reader, "termal-1", 2);
+
+    // Author a 3-revision chain in the source store and export it cleanly.
+    remember(
+        &source_verbs,
+        "shared-policy",
+        "Imported v1 with chain-v1-only.",
+        10,
+    );
+    source_verbs
+        .service
+        .remember_project_memory(
+            "Imported v2 with chain-v2-only.".into(),
+            Some("shared-policy".into()),
+            true,
+            Some(1),
+            at(11),
+        )
+        .expect("source rev 2");
+    source_verbs
+        .service
+        .remember_project_memory(
+            "Imported v3 with chain-v3-head.".into(),
+            Some("shared-policy".into()),
+            true,
+            Some(2),
+            at(12),
+        )
+        .expect("source rev 3");
+
+    let source_store = crate::storage::SqliteStore::open(&source_path).expect("open source");
+    let exported = source_store
+        .export_project_memory_sync(&project, &std::collections::BTreeMap::new())
+        .expect("export source memories");
+    let shared = exported
+        .keys
+        .get("shared-policy")
+        .expect("exported shared-policy");
+
+    let importer_session = SessionId("importer".into());
+    let importer_actor = crate::domain::ActorContext {
+        actor_id: "importer".into(),
+        actor_kind: "agent".into(),
+        assurance: crate::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(importer_session.clone()),
+        source_tool: None,
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "import shared memory chain".into(),
+    };
+    let mut target_store = crate::storage::SqliteStore::open(&target_path).expect("open target");
+    let outcome = target_store
+        .import_project_memory_sync(&crate::task_sync::memories::ImportRequest {
+            selected: shared,
+            expected_local_head: None,
+            actor: &importer_actor,
+            session_id: &importer_session,
+            now: at(20),
+            dry_run: false,
+            merge: None,
+            seed: None,
+            mark_untagged_seed: false,
+        })
+        .expect("import memory chain");
+    assert_eq!(outcome.appended_revisions, 3);
+    assert!(!outcome.duplicate);
+    drop(target_store);
+    drop(source_store);
+
+    // Before restart: next and recovery coalesce the 3 imported revisions into one key change.
+    let peeked = peek(&target_reader, Some("termal-2"), 21);
+    assert_eq!(peeked.value["memories"]["count"], 2);
+    assert_eq!(peeked.value["memories"]["changes"]["count"], 1);
+    assert_eq!(changed_keys(&peeked), [("shared-policy".to_owned(), false)]);
+
+    // Simulate restart by dropping live handles and opening fresh store/verbs from disk.
+    drop(target_reader);
+    let reopened_store =
+        crate::storage::SqliteStore::open(&target_path).expect("reopen target store");
+    assert!(
+        reopened_store
+            .verify_all()
+            .expect("verify reopened store")
+            .is_healthy()
+    );
+    drop(reopened_store);
+
+    let reopened_reader = AgentVerbs::new(
+        target_path,
+        project,
+        "agent".into(),
+        SessionId("agent".into()),
+        None,
+    );
+    let recovery = reopened_reader
+        .memories(
+            &MemoriesInput {
+                context_generation: Some("termal-2".into()),
+                ..MemoriesInput::default()
+            },
+            at(22),
+        )
+        .expect("post-restart recovery listing");
+    assert_eq!(recovery.value["changes"]["count"], 1);
+    let rows = recovery.value["memories"].as_array().expect("rows");
+    let imported_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row["key"] == "shared-policy")
+        .collect();
+    assert_eq!(imported_rows.len(), 1);
+    assert_eq!(imported_rows[0]["revision"], 3);
+    assert_eq!(
+        imported_rows[0]["first_line"],
+        "Imported v3 with chain-v3-head."
+    );
+
+    let current = reopened_reader
+        .memories(
+            &MemoriesInput {
+                query: Some("shared-policy".into()),
+                full: true,
+                ..MemoriesInput::default()
+            },
+            at(23),
+        )
+        .expect("post-restart current full read");
+    assert_eq!(current.value["revision"], 3);
+    assert_eq!(current.value["current_revision"], 3);
+    assert_eq!(current.value["body"], "Imported v3 with chain-v3-head.");
+    assert_eq!(current.next, ["engram work memories"]);
+
+    // Superseded imported revisions are absent from ordinary search, yet remain explicitly readable.
+    for old_token in ["chain-v1-only", "chain-v2-only"] {
+        let search = reopened_reader
+            .memories(
+                &MemoriesInput {
+                    query: Some(old_token.into()),
+                    ..MemoriesInput::default()
+                },
+                at(24),
+            )
+            .expect("post-restart search old imported token");
+        assert_eq!(search.value["memories"].as_array().unwrap().len(), 0);
+    }
+    let rev1 = reopened_reader
+        .memories(
+            &MemoriesInput {
+                query: Some("shared-policy".into()),
+                full: true,
+                revision: Some(1),
+                ..MemoriesInput::default()
+            },
+            at(25),
+        )
+        .expect("post-restart explicit rev 1");
+    assert_eq!(rev1.value["body"], "Imported v1 with chain-v1-only.");
+    assert_eq!(
+        rev1.next,
+        [
+            "engram work memories shared-policy --full",
+            "engram work memories",
+        ]
+    );
+    let rev2 = reopened_reader
+        .memories(
+            &MemoriesInput {
+                query: Some("shared-policy".into()),
+                full: true,
+                revision: Some(2),
+                ..MemoriesInput::default()
+            },
+            at(26),
+        )
+        .expect("post-restart explicit rev 2");
+    assert_eq!(rev2.value["body"], "Imported v2 with chain-v2-only.");
+    assert_eq!(
+        rev2.next,
+        [
+            "engram work memories shared-policy --full --revision 1",
+            "engram work memories shared-policy --full",
+            "engram work memories",
+        ]
+    );
+}

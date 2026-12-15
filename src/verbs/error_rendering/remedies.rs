@@ -53,7 +53,7 @@ pub(crate) fn project_memory_remedy(error: &StoreError, names: ArgumentNames) ->
             Some(format!("{} and reconcile before revising", read(key)))
         }
         StoreError::ProjectMemoryRevisionNotFound { key, .. } => {
-            Some(format!("{} for history navigation", read(key)))
+            Some(format!("{} for the current version", read(key)))
         }
         _ => None,
     }

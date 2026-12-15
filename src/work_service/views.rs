@@ -29,14 +29,14 @@ impl ProjectMemoryFullResponse {
     ) -> Self {
         let mut next = Vec::new();
         let mut reminders = Vec::new();
-        if memory.revision > 1 {
-            next.push(format!(
-                "engram work memories {} --full --revision {}",
-                memory.key,
-                memory.revision - 1
-            ));
-        }
         if memory.revision != memory.current_revision {
+            if memory.revision > 1 {
+                next.push(format!(
+                    "engram work memories {} --full --revision {}",
+                    memory.key,
+                    memory.revision - 1
+                ));
+            }
             next.push(format!("engram work memories {} --full", memory.key));
         }
         if memory.revision == memory.current_revision

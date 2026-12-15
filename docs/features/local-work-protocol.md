@@ -1152,7 +1152,9 @@ marked section and keeping every other byte; the stored revision is still a
 full body, so history, replay and `forget` are unchanged (see
 [CLI and MCP](cli-and-mcp.md)).
 Use `memories KEY --full --revision N` to read one prior attributed version;
-each full read offers bounded previous-version navigation. There is no need
+only explicit reads of revisions older than the current head offer bounded
+previous-version navigation, while current full reads (including `--revision`
+at the current revision) and revise receipts point to the current head. There is no need
 for a companion key to correct a note. Without `--revise`, an existing live
 key still refuses `memory_exists` with revision guidance, except an identical
 creation retry. `forget` permanently retires the key, including all history
@@ -1277,8 +1279,10 @@ no `changes`. The changed keys are those of the newest memory assertions,
 one per change, counted back from the current position, so their cost
 follows the project's memory history rather than staying constant; they are
 read only while something changed. A rebuild of the memory state (graph
-restore, replay or projection repair), like an import, clears the recorded
-positions. In ordinary advancing `next`, when
+restore, replay or projection repair), like migration import, clears the
+recorded positions; task-sync memory-chain import instead advances the existing
+position with each admitted revision so the next peek or recovery names each
+imported key once. In ordinary advancing `next`, when
 even that does not fit, the signal is omitted without acknowledgement and
 reannounces later. Peek never sheds this signal or its memory navigation.
 `changed` is not evidence that notes are unread or unapplied. `memories`

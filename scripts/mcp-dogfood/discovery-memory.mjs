@@ -670,8 +670,8 @@ test("project memory revisions agree on CLI MCP history conflicts and terminal r
       [JSON.parse(cliMissing.stderr).error, `read memories ${key} --full`],
     ]) {
       assert.equal(error.code, "memory_revision_not_found");
-      assert.deepEqual(error.details, { key, revision: 4, current_revision: 3, remedy: `${read} for history navigation` });
-      assert.deepEqual(error.next, [`engram work memories ${key} --full --revision 3`]);
+      assert.deepEqual(error.details, { key, revision: 4, current_revision: 3, remedy: `${read} for the current version` });
+      assert.deepEqual(error.next, [`engram work memories ${key} --full`]);
       assert.deepEqual(error.reminders, [`project memory ${key} has no revision 4; valid revisions are 1..3`]);
     }
     const earlierReplay = receipt(await client.call("remember", args));
@@ -680,7 +680,7 @@ test("project memory revisions agree on CLI MCP history conflicts and terminal r
     const current = receipt(await client.call("memories", { query: key, full: true }));
     assert.equal(current.body, "Current body");
     assert.equal(current.revision, 3);
-    assert.ok(current.next.includes(`engram work memories ${key} --full --revision 2`));
+    assert.deepEqual(current.next, ["engram work memories"]);
     for (const [index, body] of ["Original body", "Corrected body", "Current body"].entries()) {
       const mcp = receipt(await client.call("memories", { query: key, full: true, revision: index + 1 }));
       const cli = cliJson(engramHome, "memory-revision-peer", "memories", key, "--full", "--revision", String(index + 1));
@@ -688,6 +688,17 @@ test("project memory revisions agree on CLI MCP history conflicts and terminal r
       assert.equal(mcp.body, body);
       assert.equal(mcp.current_revision, 3);
       assert.equal(mcp.session_id, index === 1 ? "memory-revision-peer" : "memory-revision-author");
+      if (index === 0) {
+        assert.deepEqual(mcp.next, [`engram work memories ${key} --full`, "engram work memories"]);
+      } else if (index === 1) {
+        assert.deepEqual(mcp.next, [
+          `engram work memories ${key} --full --revision 1`,
+          `engram work memories ${key} --full`,
+          "engram work memories",
+        ]);
+      } else {
+        assert.deepEqual(mcp.next, ["engram work memories"]);
+      }
     }
     const listed = receipt(await client.call("memories", {}));
     assert.equal(listed.memories.length, 1);

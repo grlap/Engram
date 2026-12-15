@@ -758,8 +758,8 @@ fn project_memory_refusals_name_their_arguments_for_the_caller() {
                 revision: 3,
                 current: 2,
             },
-            vec!["read memories kept --full for history navigation"],
-            vec!["read memories with query kept and full for history navigation"],
+            vec!["read memories kept --full for the current version"],
+            vec!["read memories with query kept and full for the current version"],
         ),
         (
             StoreError::ProjectMemoryRetired("kept".into()),
@@ -767,7 +767,7 @@ fn project_memory_refusals_name_their_arguments_for_the_caller() {
             vec!["retry remember with an explicit key"],
         ),
         (
-            StoreError::ProjectMemorySectionNotFound(Box::new(missing)),
+            StoreError::ProjectMemorySectionNotFound(Box::new(missing.clone())),
             vec!["add `part` with --append and its markers"],
             vec!["add `part` with append and its markers"],
         ),
@@ -786,6 +786,20 @@ fn project_memory_refusals_name_their_arguments_for_the_caller() {
         assert_eq!(
             surfaces.mcp.error_guidance(&error).next,
             surfaces.cli.error_guidance(&error).next
+        );
+    }
+    for error in [
+        StoreError::ProjectMemoryRevisionNotFound {
+            key: "kept".into(),
+            revision: 3,
+            current: 2,
+        },
+        StoreError::ProjectMemorySectionNotFound(Box::new(missing)),
+    ] {
+        let error = VerbError::from(error);
+        assert_eq!(
+            surfaces.cli.error_guidance(&error).next,
+            ["engram work memories kept --full"]
         );
     }
 }

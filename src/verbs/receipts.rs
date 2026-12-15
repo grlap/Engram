@@ -703,7 +703,7 @@ impl VerbError {
             ),
             StoreError::ProjectMemoryRevisionNotFound { key, revision, current } => (
                 vec![format!("project memory {key} has no revision {revision}; valid revisions are 1..{current}")],
-                vec![format!("engram work memories {key} --full --revision {current}")],
+                vec![format!("engram work memories {key} --full")],
             ),
             StoreError::ProjectMemorySectionNotFound(missing) => {
                 let super::super::storage::MissingMemorySection { key, revision, section, sections } =
@@ -723,7 +723,7 @@ impl VerbError {
                             sections.join(", ")
                         )
                     }],
-                    vec![format!("engram work memories {key} --full --revision {revision}")],
+                    vec![format!("engram work memories {key} --full")],
                 )
             }
             StoreError::ProjectMemoryBindingInvalid => (
