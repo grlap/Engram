@@ -100,13 +100,6 @@ fn omit_native_restore_defaults(store: &SqliteStore, work: WorkId) {
             .expect("bind episode bounds lifecycle event");
         store
             .connection
-            .execute(
-                "UPDATE work_native_completion_counts SET latest_lifecycle_event_id = ?1 WHERE latest_lifecycle_event_id = ?2",
-                params![new.as_str(), old],
-            )
-            .expect("bind native completion count lifecycle event");
-        store
-            .connection
             .execute("DELETE FROM objects WHERE object_id = ?1", [old])
             .expect("discard replaced synthetic object");
     }

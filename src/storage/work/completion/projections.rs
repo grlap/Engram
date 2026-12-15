@@ -583,13 +583,6 @@ impl SqliteStore {
             &mut checked,
             &mut invalid,
         )?;
-        verify_native_completion_counts(
-            connection,
-            &completion_rows,
-            &latest_lifecycle_rows,
-            &mut checked,
-            &mut invalid,
-        )?;
         verify_completion_episode_bounds(
             connection,
             &restored_episode_stats,
@@ -1307,78 +1300,6 @@ fn verify_completion_episode_bounds(
     for work_id in missing {
         *checked += 1;
         invalid.push(format!("work_completion_episode_bounds:{work_id}"));
-    }
-    Ok(())
-}
-
-fn verify_native_completion_counts(
-    connection: &Connection,
-    completion_rows: &HashMap<String, (String, String, String, serde_json::Value)>,
-    latest_lifecycle_rows: &HashMap<String, (i64, i64, ObjectId)>,
-    checked: &mut usize,
-    invalid: &mut Vec<String>,
-) -> Result<(), StoreError> {
-    let mut expected = HashMap::<String, (i64, i64, Option<i64>, Option<ObjectId>)>::new();
-    for (work_id, _, _, _) in completion_rows.values() {
-        expected
-            .entry(work_id.clone())
-            .and_modify(|(count, _, _, _)| *count += 1)
-            .or_insert((1, 0, None, None));
-    }
-    for (work_id, (lifecycle_count, position, event_id)) in latest_lifecycle_rows {
-        expected
-            .entry(work_id.clone())
-            .and_modify(|(_, count, pos, id)| {
-                *count = *lifecycle_count;
-                *pos = Some(*position);
-                *id = Some(event_id.clone());
-            })
-            .or_insert((0, *lifecycle_count, Some(*position), Some(event_id.clone())));
-    }
-    let stored = connection
-        .prepare(
-            "SELECT work_id, native_completed, native_lifecycle_count,
-                    latest_lifecycle_position, latest_lifecycle_event_id
-             FROM work_native_completion_counts
-             ORDER BY work_id",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut seen = HashSet::with_capacity(stored.len());
-    for (work_id, count, lifecycle_count, position, raw_event_id) in stored {
-        *checked += 1;
-        seen.insert(work_id.clone());
-        let parsed_event_id = match raw_event_id {
-            Some(raw) => {
-                if let Some(id) = ObjectId::from_stored(raw) {
-                    Some(id)
-                } else {
-                    invalid.push(format!("work_native_completion_counts:{work_id}"));
-                    continue;
-                }
-            }
-            None => None,
-        };
-        if expected.get(&work_id) != Some(&(count, lifecycle_count, position, parsed_event_id)) {
-            invalid.push(format!("work_native_completion_counts:{work_id}"));
-        }
-    }
-    let mut missing: Vec<&String> = expected
-        .keys()
-        .filter(|work_id| !seen.contains(*work_id))
-        .collect();
-    missing.sort();
-    for work_id in missing {
-        *checked += 1;
-        invalid.push(format!("work_native_completion_counts:{work_id}"));
     }
     Ok(())
 }

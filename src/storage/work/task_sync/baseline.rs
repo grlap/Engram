@@ -134,16 +134,6 @@ pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result
              work_id TEXT NOT NULL,
              note_id TEXT NOT NULL,
              PRIMARY KEY(project_id, work_id, note_id)
-         ) STRICT;
-         CREATE TABLE IF NOT EXISTS work_task_sync_note_first_admissions (
-             project_id TEXT NOT NULL,
-             work_id TEXT NOT NULL,
-             note_id TEXT NOT NULL,
-             record_id TEXT NOT NULL,
-             position INTEGER NOT NULL CHECK(position > 0),
-             note_index INTEGER NOT NULL CHECK(note_index >= 0),
-             note_json BLOB NOT NULL,
-             PRIMARY KEY(project_id, work_id, note_id)
          ) STRICT;",
     )?;
     Ok(())
@@ -658,7 +648,6 @@ pub(in crate::storage::work) fn rebuild(
     connection.execute("DELETE FROM work_task_sync_baseline_heads", [])?;
     connection.execute("DELETE FROM work_task_sync_last_noted", [])?;
     connection.execute("DELETE FROM work_task_sync_withdrawn_notes", [])?;
-    connection.execute("DELETE FROM work_task_sync_note_first_admissions", [])?;
     let mut view = SqlView(connection);
     for ((project, id), row) in &derived.rows {
         view.put_row(project, *id, row)?;
@@ -671,9 +660,6 @@ pub(in crate::storage::work) fn rebuild(
     }
     for ((project, id), withdrawn) in &derived.withdrawn_notes {
         view.apply_withdrawn_notes_delta(project, *id, withdrawn, &BTreeSet::new())?;
-    }
-    for ((project, id, note_id), row) in &derived.note_first_admissions {
-        view.put_first_note_admission(project, *id, note_id, row)?;
     }
     Ok(findings)
 }
@@ -746,20 +732,6 @@ pub(in crate::storage::work) fn verify(
             invalid.push(format!(
                 "work_task_sync_withdrawn_notes:{}:{}",
                 key.0, key.1.0
-            ));
-        }
-    }
-    let first_admission_keys = expected
-        .note_first_admissions
-        .keys()
-        .chain(actual.note_first_admissions.keys())
-        .collect::<BTreeSet<_>>();
-    for key in first_admission_keys {
-        *checked += 1;
-        if expected.note_first_admissions.get(key) != actual.note_first_admissions.get(key) {
-            invalid.push(format!(
-                "work_task_sync_note_first_admissions:{}:{}:{}",
-                key.0, key.1.0, key.2
             ));
         }
     }
@@ -1027,21 +999,6 @@ trait View {
         added: &BTreeSet<ObjectId>,
         restored: &BTreeSet<ObjectId>,
     ) -> Result<(), StoreError>;
-    fn put_first_note_admission(
-        &mut self,
-        project: &str,
-        id: WorkId,
-        note_id: &ObjectId,
-        row: &FirstNoteAdmissionRow,
-    ) -> Result<(), StoreError>;
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct FirstNoteAdmissionRow {
-    record: ObjectId,
-    position: i64,
-    note_index: usize,
-    note_json: Vec<u8>,
 }
 
 /// Applies one record: its predecessor must be the head, a departure must
@@ -1150,24 +1107,6 @@ fn apply(
                 .cloned()
                 .collect::<BTreeSet<_>>();
             view.apply_withdrawn_notes_delta(project, *id, &newly_withdrawn, &newly_present)?;
-            if !newly_present.is_empty() {
-                for (note_index, note) in document.notes.iter().enumerate() {
-                    if newly_present.contains(&note.id) {
-                        let note_json = serde_json::to_vec(note)?;
-                        view.put_first_note_admission(
-                            project,
-                            *id,
-                            &note.id,
-                            &FirstNoteAdmissionRow {
-                                record: record.clone(),
-                                position,
-                                note_index,
-                                note_json,
-                            },
-                        )?;
-                    }
-                }
-            }
             view.put_last_noted(project, *id, record, bytes)?;
         }
     }
@@ -1346,33 +1285,6 @@ impl View for SqlView<'_> {
         }
         Ok(())
     }
-
-    fn put_first_note_admission(
-        &mut self,
-        project: &str,
-        id: WorkId,
-        note_id: &ObjectId,
-        row: &FirstNoteAdmissionRow,
-    ) -> Result<(), StoreError> {
-        let note_index = i64::try_from(row.note_index)
-            .map_err(|_| invalid("shared note index exceeds SQLite range"))?;
-        self.0
-            .prepare_cached(
-                "INSERT OR IGNORE INTO work_task_sync_note_first_admissions
-                     (project_id, work_id, note_id, record_id, position, note_index, note_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?
-            .execute(params![
-                project,
-                id.0.to_string(),
-                note_id.as_str(),
-                row.record.as_str(),
-                row.position,
-                note_index,
-                row.note_json,
-            ])?;
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -1381,7 +1293,6 @@ struct MemoryView {
     heads: BTreeMap<String, BaselineHead>,
     last_noted: BTreeMap<(String, WorkId), (ObjectId, Vec<u8>)>,
     withdrawn_notes: BTreeMap<(String, WorkId), BTreeSet<ObjectId>>,
-    note_first_admissions: BTreeMap<(String, WorkId, ObjectId), FirstNoteAdmissionRow>,
 }
 
 impl View for MemoryView {
@@ -1451,19 +1362,6 @@ impl View for MemoryView {
                 self.withdrawn_notes.remove(&key);
             }
         }
-        Ok(())
-    }
-
-    fn put_first_note_admission(
-        &mut self,
-        project: &str,
-        id: WorkId,
-        note_id: &ObjectId,
-        row: &FirstNoteAdmissionRow,
-    ) -> Result<(), StoreError> {
-        self.note_first_admissions
-            .entry((project.to_owned(), id, note_id.clone()))
-            .or_insert_with(|| row.clone());
         Ok(())
     }
 }
@@ -1582,36 +1480,6 @@ fn stored(connection: &Connection) -> Result<MemoryView, StoreError> {
             .entry((project, parse_work_id(&work_id)?))
             .or_default()
             .insert(parse_record(note_id)?);
-    }
-    let first_rows = connection
-        .prepare(
-            "SELECT project_id, work_id, note_id, record_id, position, note_index, note_json
-             FROM work_task_sync_note_first_admissions",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Vec<u8>>(6)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (project, work_id, note_id, record, position, note_index, note_json) in first_rows {
-        let note_index = usize::try_from(note_index)
-            .map_err(|_| invalid("shared note first-admission index is negative"))?;
-        view.note_first_admissions.insert(
-            (project, parse_work_id(&work_id)?, parse_record(note_id)?),
-            FirstNoteAdmissionRow {
-                record: parse_record(record)?,
-                position,
-                note_index,
-                note_json,
-            },
-        );
     }
     Ok(view)
 }

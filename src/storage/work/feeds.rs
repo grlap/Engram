@@ -1286,12 +1286,6 @@ fn append_work_event_on(
             project_position,
             object.key(),
         )?;
-        super::query::record_projected_latest_lifecycle_event(
-            transaction,
-            event.work_id,
-            project_position,
-            object.key(),
-        )?;
     }
     Ok((object.key().clone(), positions))
 }

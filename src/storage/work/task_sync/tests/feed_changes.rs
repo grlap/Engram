@@ -225,10 +225,13 @@ fn the_doctor_names_a_changed_task_row_the_feed_does_not_derive() {
     );
 }
 
-// A position that changes no task still has a coverage row, so losing any
-// row refuses the capture by name instead of reading as "nothing changed".
+// Project-feed continuity is checked directly against `work_feed_entries` via
+// its covering primary key `(feed_kind, feed_id, position)`: positions with no
+// affected task still advance cleanly, losing any position refuses with
+// `task_sync_feed_projection_gap`, and missing `work_project_feed_tasks` rows
+// are detected by doctor and rebuilt by `feed_tasks::rebuild`.
 #[test]
-fn a_lost_coverage_row_refuses_change_capture_until_the_projections_are_repaired() {
+fn a_missing_project_feed_position_refuses_change_capture_and_lost_task_rows_repair() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     exchange(&mut store, &tree(vec![document(0)]), "enrol", 5);
     let cut = changes(&store, &start()).cut;
@@ -240,23 +243,156 @@ fn a_lost_coverage_row_refuses_change_capture_until_the_projections_are_repaired
         .unwrap();
     let head = changes(&store, &cut);
     assert_eq!(head.changed, BTreeSet::from([native.work_id]));
+
+    // Verify `REQUIRE_COVERAGE_SQL` uses a bounded covering PK range search with no temp sort.
+    let plan_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::storage::work::feed_tasks::REQUIRE_COVERAGE_SQL
+    );
+    let plan_lines: Vec<String> = store
+        .connection
+        .prepare(&plan_sql)
+        .unwrap()
+        .query_map(
+            rusqlite::params![PROJECT, cut.position, head.cut.position],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan_lines.iter().any(|line| {
+            line.contains("SEARCH work_feed_entries USING COVERING INDEX")
+                && line.contains("feed_kind=? AND feed_id=? AND position>? AND position<?")
+        }),
+        "expected bounded covering PK range SEARCH on work_feed_entries, got: {plan_lines:?}"
+    );
+    assert!(
+        !plan_lines.iter().any(|line| line.contains("TEMP B-TREE")),
+        "expected no TEMP B-TREE sort for REQUIRE_COVERAGE_SQL, got: {plan_lines:?}"
+    );
+
+    // A real project-feed entry that affects no task (a `work_checkpoint`)
+    // writes zero rows to `work_project_feed_tasks`, yet satisfies continuity
+    // via `work_feed_entries` and advances the cut cleanly.
+    let claimed = crate::storage::work::test_support::claim(
+        &mut store,
+        &native,
+        "s-feed-cov",
+        "feed-cov-claim",
+        8,
+        300,
+    );
+    let after_claim = changes(&store, &head.cut);
+    let ev = crate::storage::work::test_support::evidence(
+        &mut store,
+        &native,
+        &claimed,
+        "s-feed-cov",
+        "feed-cov-ev",
+        9,
+    );
+    let after_evidence = changes(&store, &after_claim.cut);
+    crate::storage::work::test_support::checkpoint(
+        &mut store,
+        &native,
+        &claimed,
+        "s-feed-cov",
+        "feed-cov-cp",
+        10,
+        std::slice::from_ref(&ev),
+    );
+    let checkpoint_pos: i64 = store
+        .connection
+        .query_row(
+            "SELECT position FROM work_feed_entries
+             WHERE feed_kind = 'project' AND feed_id = ?1 AND object_kind = 'work_checkpoint'
+             ORDER BY position DESC LIMIT 1",
+            rusqlite::params![PROJECT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let no_task_rows: i64 = store
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM work_project_feed_tasks WHERE project_id = ?1 AND position = ?2",
+            rusqlite::params![PROJECT, checkpoint_pos],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(no_task_rows, 0);
+    assert!(
+        crate::storage::work::feed_tasks::changed_between(
+            &store.connection,
+            &project(),
+            checkpoint_pos - 1,
+            checkpoint_pos,
+        )
+        .unwrap()
+        .is_empty(),
+        "a project-feed position with zero task rows must still pass continuity checks"
+    );
+
+    // Losing a project-feed position (even one with zero affected tasks)
+    // refuses `capture_task_changes` with `task_sync_feed_projection_gap`
+    // instead of reading as "nothing changed", and doctor flags the gap.
+    let (saved_work_id, saved_kind, saved_obj_id): (Option<String>, String, String) = store
+        .connection
+        .query_row(
+            "SELECT work_id, object_kind, object_id FROM work_feed_entries
+             WHERE feed_kind = 'project' AND feed_id = ?1 AND position = ?2",
+            rusqlite::params![PROJECT, checkpoint_pos],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
     store
         .connection
         .execute(
-            "DELETE FROM work_project_feed_coverage WHERE project_id = ?1 AND position = ?2",
-            rusqlite::params![PROJECT, head.cut.position],
+            "DELETE FROM work_feed_entries WHERE feed_kind = 'project' AND feed_id = ?1 AND position = ?2",
+            rusqlite::params![PROJECT, checkpoint_pos],
         )
         .unwrap();
-    let error = store.capture_task_changes(&project(), &cut).unwrap_err();
+    let error = store
+        .capture_task_changes(&project(), &after_evidence.cut)
+        .unwrap_err();
     assert_eq!(
         refusal_code(&error),
         "task_sync_feed_projection_gap",
         "{error:#}"
     );
     let report = store.verify_all().unwrap();
+    assert!(!report.is_healthy(), "{report:?}");
+    store
+        .connection
+        .execute(
+            "INSERT INTO work_feed_entries
+                 (feed_kind, feed_id, position, work_id, object_kind, object_id)
+             VALUES ('project', ?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                PROJECT,
+                checkpoint_pos,
+                saved_work_id,
+                saved_kind,
+                saved_obj_id,
+            ],
+        )
+        .unwrap();
+    assert_eq!(changes(&store, &cut).changed, head.changed);
+    assert!(store.verify_all().unwrap().is_healthy());
+
+    // Losing a `work_project_feed_tasks` row is detected by doctor and rebuilt
+    // by `feed_tasks::rebuild`.
+    store
+        .connection
+        .execute(
+            "DELETE FROM work_project_feed_tasks WHERE project_id = ?1 AND position = ?2",
+            rusqlite::params![PROJECT, head.cut.position],
+        )
+        .unwrap();
+    let task_gap_report = store.verify_all().unwrap();
     assert!(
-        format!("{report:?}").contains("work_project_feed_coverage"),
-        "{report:?}"
+        format!("{task_gap_report:?}").contains("work_project_feed_tasks"),
+        "{task_gap_report:?}"
     );
     assert_eq!(
         crate::storage::work::feed_tasks::rebuild(&store.connection).unwrap(),

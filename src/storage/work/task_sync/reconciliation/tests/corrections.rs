@@ -488,17 +488,30 @@ fn reconciliation_hold_fences_disposal_waiver_rejection_detach_and_planning() {
         &DevelopmentNoopRedactor,
     );
     refused(&store, &before, result);
+    let unresolved_resolve = super::super::active::resolve_on(&store.connection, &hold_id);
     assert!(
-        store
-            .connection
-            .execute(
-                "DELETE FROM work_task_sync_reconciliation_active WHERE work_id=?1",
-                [open.work_id.0.to_string()]
-            )
-            .is_err(),
-        "missing active membership cannot permit a fresh claim"
+        unresolved_resolve.is_err(),
+        "resolving an active hold without a canonical resolution must refuse: {unresolved_resolve:?}"
     );
     assert_eq!(state(&store), before);
+    assert_eq!(
+        super::super::active::lookup(&store.connection, open.work_id).unwrap(),
+        Some(hold_id.clone())
+    );
+    assert!(store.verify_all().unwrap().is_healthy());
+    store
+        .connection
+        .execute(
+            "DELETE FROM work_task_sync_reconciliation_active WHERE work_id=?1",
+            [open.work_id.0.to_string()],
+        )
+        .unwrap();
+    let drifted = store.verify_all().unwrap();
+    assert!(
+        !drifted.is_healthy(),
+        "doctor must detect missing active hold projection row: {drifted:?}"
+    );
+    crate::storage::work::schema::repair_rebuildable_schema_on(&store.connection).unwrap();
     assert_eq!(
         super::super::active::lookup(&store.connection, open.work_id).unwrap(),
         Some(hold_id)

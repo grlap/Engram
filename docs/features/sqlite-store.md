@@ -402,10 +402,7 @@ verification rewrites neither side.
 ## Rebuildable and durable projections
 
 Declared indexes, triggers, full-text search (FTS5) content, project-memory
-state (`project_memory_state`), the observation index `work_observations`, the
-native completion counter `work_native_completion_counts` (including its
-independently maintained `native_lifecycle_count`, `latest_lifecycle_position`,
-and `latest_lifecycle_event_id` mirror), and the
+state (`project_memory_state`), the observation index `work_observations`, and the
 restored-history projections `work_restored_records` (including its cumulative
 `max_explicit_episode` and `untagged_episode_slots` bounds),
 `work_restored_coverage` and `work_restored_binding_state` (per-work row and
@@ -414,13 +411,11 @@ valid-binding state maintained by `AFTER` triggers and verified by `engram docto
 rebuilt explicitly from verified durable rows and canonical objects.
 Task-sync projections follow the same rule: `work_project_feed_tasks`
 (including `is_planning` and its `work_project_feed_tasks_planning` partial
-index),
-`work_project_feed_coverage` (one row per classified project-feed position, so
-a change capture over a position the index lost refuses with
-`task_sync_feed_projection_gap` instead of reporting fewer changes),
+index; change capture checks project-feed position continuity directly on
+`work_feed_entries`, refusing with `task_sync_feed_projection_gap` if a position
+is missing),
 `work_task_sync_baseline`, `work_task_sync_baseline_heads`,
 `work_task_sync_last_noted`, `work_task_sync_withdrawn_notes`,
-`work_task_sync_note_first_admissions`,
 `work_task_sync_folder_heads` (the ordinary folder route's current head per
 project and note selection),
 `work_task_sync_reconciliation_active`, `work_task_sync_exchange_operations`,

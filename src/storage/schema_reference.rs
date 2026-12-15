@@ -658,11 +658,6 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
-        "work_native_completion_counts",
-        "CREATE TABLE work_native_completion_counts ( work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE, native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0), native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0), latest_lifecycle_position INTEGER, latest_lifecycle_event_id TEXT REFERENCES objects(object_id), CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL), CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)), CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0), CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)), CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL) ) STRICT, WITHOUT ROWID",
-    ),
-    (
-        "table",
         "work_note_fts",
         "CREATE VIRTUAL TABLE work_note_fts USING fts5( locator UNINDEXED, work_id UNINDEXED, family UNINDEXED, layer UNINDEXED, generation UNINDEXED, position UNINDEXED, fields_json UNINDEXED, search_text, tokenize='trigram remove_diacritics 0' )",
     ),
@@ -710,11 +705,6 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "table",
         "work_prerequisites",
         "CREATE TABLE work_prerequisites ( work_id TEXT NOT NULL REFERENCES work_items(work_id), prerequisite_id TEXT NOT NULL REFERENCES work_items(work_id), event_id TEXT NOT NULL REFERENCES objects(object_id), PRIMARY KEY(work_id, prerequisite_id), CHECK(work_id != prerequisite_id) ) STRICT",
-    ),
-    (
-        "table",
-        "work_project_feed_coverage",
-        "CREATE TABLE work_project_feed_coverage ( project_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position > 0), PRIMARY KEY(project_id, position) ) STRICT, WITHOUT ROWID",
     ),
     (
         "table",
@@ -903,11 +893,6 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
-        "work_task_sync_note_first_admissions",
-        "CREATE TABLE work_task_sync_note_first_admissions ( project_id TEXT NOT NULL, work_id TEXT NOT NULL, note_id TEXT NOT NULL, record_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position > 0), note_index INTEGER NOT NULL CHECK(note_index >= 0), note_json BLOB NOT NULL, PRIMARY KEY(project_id, work_id, note_id) ) STRICT",
-    ),
-    (
-        "table",
         "work_task_sync_origin_recovery_bindings",
         "CREATE TABLE work_task_sync_origin_recovery_bindings ( binding_id TEXT PRIMARY KEY REFERENCES objects(object_id), recovery_id TEXT NOT NULL REFERENCES objects(object_id) ) STRICT",
     ),
@@ -965,16 +950,6 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "trigger",
         "work_open_participation_prune_closed",
         "CREATE TRIGGER work_open_participation_prune_closed AFTER UPDATE OF lifecycle ON work_items WHEN NEW.lifecycle != 'open' BEGIN DELETE FROM work_open_participation WHERE work_id = NEW.work_id; END",
-    ),
-    (
-        "trigger",
-        "work_reconciliation_active_guard_delete",
-        "CREATE TRIGGER work_reconciliation_active_guard_delete BEFORE DELETE ON work_task_sync_reconciliation_active WHEN NOT EXISTS ( SELECT 1 FROM objects event JOIN objects held ON held.object_id=OLD.hold_id WHERE (event.object_kind='work_event' AND json_extract(event.canonical_json,'$.transition.kind')='reconciliation_hold_abandoned' AND json_extract(event.canonical_json,'$.transition.hold')=OLD.hold_id AND json_extract(event.canonical_json,'$.actor')=json_extract(held.canonical_json,'$.actor')) OR (event.object_kind='task_sync_exchange_event' AND json_extract(event.canonical_json,'$.transition.transition')='reconciled_import_applied' AND json_extract(event.canonical_json,'$.binding')=json_extract(held.canonical_json,'$.binding') AND json_extract(event.canonical_json,'$.transition.prepared')=json_extract(held.canonical_json,'$.prepared') AND json_extract(event.canonical_json,'$.transition.receipt.candidate_fingerprint')=json_extract(held.canonical_json,'$.candidate_fingerprint') AND OLD.hold_id IN (SELECT value FROM json_each(event.canonical_json,'$.transition.receipt.holds'))) OR (event.object_kind='task_sync_exchange_event' AND json_extract(event.canonical_json,'$.transition.transition')='planning_successor_applied' AND json_extract(event.canonical_json,'$.binding')=json_extract(held.canonical_json,'$.binding') AND OLD.hold_id IN (SELECT value FROM json_each(event.canonical_json,'$.transition.receipt.holds')) AND EXISTS(SELECT 1 FROM objects preparation WHERE preparation.object_id=json_extract(event.canonical_json,'$.transition.prepared') AND preparation.object_kind='task_sync_exchange_event' AND json_extract(preparation.canonical_json,'$.transition.transition')='planning_successor_prepared' AND json_extract(preparation.canonical_json,'$.binding')=json_extract(held.canonical_json,'$.binding') AND json_extract(preparation.canonical_json,'$.transition.recipe.request.hold')=OLD.hold_id AND json_extract(preparation.canonical_json,'$.transition.recipe.request.original_prepared')=json_extract(held.canonical_json,'$.prepared') AND json_extract(preparation.canonical_json,'$.transition.recipe.request.original_candidate')=json_extract(held.canonical_json,'$.candidate_fingerprint') AND json_extract(preparation.canonical_json,'$.transition.recipe.outcome')=event.object_id)) ) BEGIN SELECT RAISE(ABORT,'active reconciliation membership has no canonical resolution'); END",
-    ),
-    (
-        "trigger",
-        "work_reconciliation_active_no_update",
-        "CREATE TRIGGER work_reconciliation_active_no_update BEFORE UPDATE ON work_task_sync_reconciliation_active BEGIN SELECT RAISE(ABORT,'active reconciliation membership is immutable'); END",
     ),
     (
         "trigger",

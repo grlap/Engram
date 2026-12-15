@@ -476,15 +476,14 @@ projection tables (`work_restored_records` including its cumulative
 `max_explicit_episode` and `untagged_episode_slots` bounds,
 `work_restored_coverage` and `work_restored_binding_state` holding
 trigger-maintained per-work row and valid-binding state verified by `engram doctor`,
-`work_native_completion_counts` (including its `native_lifecycle_count`,
-`latest_lifecycle_position`, and `latest_lifecycle_event_id` mirror), `work_observations`, and
+`work_observations`, and
 `work_restored_evidence`) from verified retained state. Rebuildable task-sync
 views include affected tasks (`work_project_feed_tasks`, including
-`is_planning` and its `work_project_feed_tasks_planning` partial index) and their per-position
-coverage (`work_project_feed_coverage`), baseline members, heads, and note views
+`is_planning` and its `work_project_feed_tasks_planning` partial index; change
+capture checks project-feed position continuity directly on `work_feed_entries`),
+baseline members, heads, and note views
 (`work_task_sync_baseline`, `work_task_sync_baseline_heads`,
-`work_task_sync_last_noted`, `work_task_sync_withdrawn_notes`,
-`work_task_sync_note_first_admissions`), ordinary
+`work_task_sync_last_noted`, `work_task_sync_withdrawn_notes`), ordinary
 folder heads (`work_task_sync_folder_heads`), active holds
 (`work_task_sync_reconciliation_active`), exchange operation/head links
 (`work_task_sync_exchange_operations`, `work_task_sync_exchange_heads`),

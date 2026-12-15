@@ -1448,17 +1448,19 @@ fn projection_repair_derives_the_folder_heads_feed_coverage_and_custody_index_a_
             .unwrap()
             .collect::<Result<Vec<(String, String, String)>, _>>()
             .unwrap();
-        let coverage = connection
+        let tasks = connection
             .prepare(
-                "SELECT project_id, position FROM work_project_feed_coverage
-                 ORDER BY project_id, position",
+                "SELECT project_id, position, work_id, is_planning FROM work_project_feed_tasks
+                 ORDER BY project_id, position, work_id",
             )
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .unwrap()
-            .collect::<Result<Vec<(String, i64)>, _>>()
+            .collect::<Result<Vec<(String, i64, String, i64)>, _>>()
             .unwrap();
-        (heads, coverage)
+        (heads, tasks)
     };
     let index = |connection: &Connection| {
         connection
@@ -1478,7 +1480,7 @@ fn projection_repair_derives_the_folder_heads_feed_coverage_and_custody_index_a_
         connection
             .execute_batch(
                 "DROP TABLE work_task_sync_folder_heads;
-                 DROP TABLE work_project_feed_coverage;
+                 DROP TABLE work_project_feed_tasks;
                  DROP INDEX objects_task_sync_custody_checkpoint;",
             )
             .unwrap();

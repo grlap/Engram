@@ -31,11 +31,6 @@ pub(super) fn create_schema(connection: &Connection) -> Result<(), StoreError> {
          CREATE INDEX IF NOT EXISTS work_project_feed_tasks_planning
              ON work_project_feed_tasks(project_id, work_id, position DESC)
              WHERE is_planning = 1;
-         CREATE TABLE IF NOT EXISTS work_project_feed_coverage (
-             project_id TEXT NOT NULL,
-             position INTEGER NOT NULL CHECK(position > 0),
-             PRIMARY KEY(project_id, position)
-         ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS work_feed_entries_planning
              ON work_feed_entries(feed_id, position)
              WHERE feed_kind = 'project' AND object_kind = 'task_sync_import_planning';",
@@ -56,12 +51,6 @@ pub(super) fn record_on(
     let affected = affected(object_kind, Some(object), work_id)?;
     let is_planning = i64::from(object_kind == IMPORT_PLANNING_KIND);
     insert_rows(connection, project, position, &affected, is_planning)?;
-    // Every classified position is covered, also one that changes no task,
-    // so a missing row reads as a gap and never as "nothing changed".
-    connection.execute(
-        "INSERT INTO work_project_feed_coverage (project_id, position) VALUES (?1, ?2)",
-        params![project, position],
-    )?;
     Ok(())
 }
 
@@ -70,19 +59,13 @@ pub(super) fn record_on(
 /// whole repair with every such object listed.
 pub(super) fn rebuild(connection: &Connection) -> Result<Vec<String>, StoreError> {
     connection.execute("DELETE FROM work_project_feed_tasks", [])?;
-    connection.execute("DELETE FROM work_project_feed_coverage", [])?;
-    let (rows, covered, findings) = derive(connection)?;
+    let (rows, findings) = derive(connection)?;
     let mut insert_task = connection.prepare(
         "INSERT INTO work_project_feed_tasks (project_id, position, work_id, is_planning)
          VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (project, position, work_id, is_planning) in rows {
         insert_task.execute(params![project, position, work_id, is_planning])?;
-    }
-    let mut insert_coverage = connection
-        .prepare("INSERT INTO work_project_feed_coverage (project_id, position) VALUES (?1, ?2)")?;
-    for (project, position) in covered {
-        insert_coverage.execute(params![project, position])?;
     }
     Ok(findings)
 }
@@ -93,7 +76,7 @@ pub(super) fn verify(
     checked: &mut usize,
     invalid: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let (expected, expected_covered, findings) = derive(connection)?;
+    let (expected, findings) = derive(connection)?;
     invalid.extend(findings);
     let actual = connection
         .prepare("SELECT project_id, position, work_id, is_planning FROM work_project_feed_tasks")?
@@ -111,21 +94,14 @@ pub(super) fn verify(
             ));
         }
     }
-    let covered = connection
-        .prepare("SELECT project_id, position FROM work_project_feed_coverage")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<BTreeSet<(String, i64)>, _>>()?;
-    *checked += expected_covered.union(&covered).count();
-    for (project, position) in expected_covered.symmetric_difference(&covered) {
-        invalid.push(format!("work_project_feed_coverage:{project}:{position}"));
-    }
     Ok(())
 }
 
 /// The distinct tasks the project-feed interval `(after, through]` may have
-/// changed, read from the index alone. Every position of the interval must be
-/// covered, so an index that lost or never recorded a position refuses by name
-/// instead of reporting fewer changes.
+/// changed, read from `work_project_feed_tasks`. Every position of the
+/// interval must be present on `work_feed_entries`, so a missing project-feed
+/// position refuses by name instead of reporting fewer changes; missing
+/// `work_project_feed_tasks` rows are detected by `verify` (`engram doctor`).
 pub(super) fn changed_between(
     connection: &Connection,
     project: &ProjectId,
@@ -150,6 +126,10 @@ pub(super) fn changed_between(
         .collect()
 }
 
+pub(super) const REQUIRE_COVERAGE_SQL: &str = "SELECT count(*) FROM work_feed_entries
+     WHERE feed_kind = 'project' AND feed_id = ?1
+       AND position > ?2 AND position <= ?3";
+
 pub(super) fn require_coverage(
     connection: &Connection,
     project: &ProjectId,
@@ -157,16 +137,15 @@ pub(super) fn require_coverage(
     through: i64,
 ) -> Result<(), StoreError> {
     let covered: i64 = connection.query_row(
-        "SELECT count(*) FROM work_project_feed_coverage
-         WHERE project_id = ?1 AND position > ?2 AND position <= ?3",
+        REQUIRE_COVERAGE_SQL,
         params![project.0, after, through],
         |row| row.get(0),
     )?;
-    if covered != through.saturating_sub(after).max(0) {
+    let expected = through.saturating_sub(after).max(0);
+    if covered != expected {
         return Err(
             crate::task_sync::TaskSyncRefusal::FeedProjectionGap.invalid(format!(
-                "the changed-task index covers {covered} of the {} project-feed positions after {after}; repair the projections with `engram doctor --repair-projections`",
-                through.saturating_sub(after).max(0)
+                "the project feed covers {covered} of the {expected} project-feed positions after {after}; verify the store with `engram doctor`"
             )),
         );
     }
@@ -215,7 +194,7 @@ fn insert_rows(
 /// that cannot be classified. Only a database failure is an error. Rows are
 /// streamed, and a record's bytes are read only for the kinds whose
 /// classification needs them: a work event names its task in the feed entry.
-fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), StoreError> {
+fn derive(connection: &Connection) -> Result<(Rows, Vec<String>), StoreError> {
     let mut statement = connection.prepare(
         "SELECT entry.feed_id, entry.position, entry.object_kind, entry.object_id,
                 entry.work_id,
@@ -230,7 +209,6 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
     )?;
     let mut entries = statement.query([])?;
     let mut rows = BTreeSet::new();
-    let mut covered = BTreeSet::new();
     let mut findings = Vec::new();
     while let Some(entry) = entries.next()? {
         let project = entry.get::<_, String>(0)?;
@@ -245,7 +223,6 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
         match classified {
             Ok(affected) => {
                 let is_planning = i64::from(kind == IMPORT_PLANNING_KIND);
-                covered.insert((project.clone(), position));
                 rows.extend(
                     affected
                         .into_iter()
@@ -259,11 +236,10 @@ fn derive(connection: &Connection) -> Result<(Rows, Covered, Vec<String>), Store
             )),
         }
     }
-    Ok((rows, covered, findings))
+    Ok((rows, findings))
 }
 
 type Rows = BTreeSet<(String, i64, String, i64)>;
-type Covered = BTreeSet<(String, i64)>;
 
 /// The one field a subject-bound record contributes here. Reading only the
 /// subject keeps a feed append from decoding a whole record it does not use;

@@ -7793,11 +7793,11 @@ fn reported_completion_after_max_completion_episode_ordinal_falls_back_to_gap_se
     )
     .unwrap();
 
-    // Verify `work_native_completion_counts` doctor + repair on native completion.
+    // Verify durable `work_completion_episode_bounds` doctor + repair detection on native completion.
     let count: i64 = origin
         .connection
         .query_row(
-            "SELECT native_completed FROM work_native_completion_counts WHERE work_id = ?1",
+            "SELECT native_completed FROM work_completion_episode_bounds WHERE work_id = ?1",
             [item.work_id.0.to_string()],
             |row| row.get(0),
         )
@@ -7806,7 +7806,7 @@ fn reported_completion_after_max_completion_episode_ordinal_falls_back_to_gap_se
     origin
         .connection
         .execute(
-            "UPDATE work_native_completion_counts SET native_completed = 99 WHERE work_id = ?1",
+            "UPDATE work_completion_episode_bounds SET native_completed = 99 WHERE work_id = ?1",
             [item.work_id.0.to_string()],
         )
         .unwrap();
@@ -7816,10 +7816,17 @@ fn reported_completion_after_max_completion_episode_ordinal_falls_back_to_gap_se
         report
             .invalid_work_records
             .iter()
-            .any(|msg| msg.contains("work_native_completion_counts")),
-        "doctor must detect drifted work_native_completion_counts: {:?}",
+            .any(|msg| msg.contains("work_completion_episode_bounds")),
+        "doctor must detect drifted work_completion_episode_bounds: {:?}",
         report.invalid_work_records
     );
+    origin
+        .connection
+        .execute(
+            "UPDATE work_completion_episode_bounds SET native_completed = 1 WHERE work_id = ?1",
+            [item.work_id.0.to_string()],
+        )
+        .unwrap();
     crate::storage::work::schema::repair_rebuildable_schema_on(&origin.connection).unwrap();
     assert!(origin.verify_all().unwrap().is_healthy());
 
@@ -12387,12 +12394,12 @@ fn repair_without_verify_all_refuses_mismatched_feed_work_id_without_contaminati
     }
 
     // Default projection repair (without `--verify-all`) must refuse and roll back
-    // rather than committing A's completion into B's `work_native_completion_counts`.
+    // rather than committing an inconsistent projection repair.
     let err = SqliteStore::repair_rebuildable_projections_with_verify(&db, false)
         .expect_err("projection repair must refuse mismatched project-feed work_id binding");
     let err_msg = err.to_string();
     assert!(
-        err_msg.contains("work_native_completion_counts") && err_msg.contains("binding_mismatch"),
+        err_msg.contains("work_completion_episode_bounds") && err_msg.contains("binding_mismatch"),
         "expected binding_mismatch refusal from repair, got: {err_msg}"
     );
     assert!(
@@ -12401,7 +12408,7 @@ fn repair_without_verify_all_refuses_mismatched_feed_work_id_without_contaminati
     );
 
     // Task B must remain completely uncontaminated, and task A's pre-existing
-    // `work_native_completion_counts` row must survive the rolled-back DELETE.
+    // `work_completion_episode_bounds` row must survive the rolled-back repair.
     let store = SqliteStore::open_unresolved(&db).unwrap();
     let b_lifecycle =
         crate::storage::work::query::latest_completion_lifecycle_event_with_position_for_item(
@@ -12414,14 +12421,14 @@ fn repair_without_verify_all_refuses_mismatched_feed_work_id_without_contaminati
     let a_count: i64 = store
         .connection
         .query_row(
-            "SELECT native_completed FROM work_native_completion_counts WHERE work_id = ?1",
+            "SELECT native_completed FROM work_completion_episode_bounds WHERE work_id = ?1",
             [source_work_id.0.to_string()],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(
         a_count, 1,
-        "task A's pre-repair work_native_completion_counts row must survive rollback"
+        "task A's pre-repair work_completion_episode_bounds row must survive rollback"
     );
 }
 
@@ -12495,14 +12502,22 @@ fn repair_without_verify_all_refuses_durable_bounds_mismatch_invalid_event_and_m
     };
 
     // Case 1: Durable `work_completion_episode_bounds` rolled back to an older valid lifecycle
-    // event (or changed `native_completed`, or deleted durable row) must fail default repair
-    // without committing an inconsistent `work_native_completion_counts` mirror.
+    // event (or changed `native_completed`, or deleted durable row) must fail default repair.
     {
         let dir = crate::test_support::temp_home().unwrap();
         let db = dir.path().join("durable-bounds-head-mismatch.db");
         let (work_id, old_id, old_pos) = setup_completed(&db);
-        {
+        let (cur_pos, cur_id): (i64, String) = {
             let store = SqliteStore::open_unresolved(&db).unwrap();
+            let cur = store
+                .connection
+                .query_row(
+                    "SELECT latest_lifecycle_position, latest_lifecycle_event_id
+                     FROM work_completion_episode_bounds WHERE work_id = ?1",
+                    [work_id.0.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
             assert_eq!(
                 store
                     .connection
@@ -12515,7 +12530,8 @@ fn repair_without_verify_all_refuses_durable_bounds_mismatch_invalid_event_and_m
                     .unwrap(),
                 1
             );
-        }
+            cur
+        };
         let err = SqliteStore::repair_rebuildable_projections_with_verify(&db, false)
             .expect_err("default repair must refuse stale durable lifecycle head");
         assert!(
@@ -12527,15 +12543,6 @@ fn repair_without_verify_all_refuses_durable_bounds_mismatch_invalid_event_and_m
         // Changed `native_completed` alone must also refuse.
         {
             let store = SqliteStore::open_unresolved(&db).unwrap();
-            let (cur_pos, cur_id): (i64, String) = store
-                .connection
-                .query_row(
-                    "SELECT latest_lifecycle_position, latest_lifecycle_event_id
-                     FROM work_native_completion_counts WHERE work_id = ?1",
-                    [work_id.0.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
             assert_eq!(
                 store
                     .connection
@@ -12605,7 +12612,7 @@ fn repair_without_verify_all_refuses_durable_bounds_mismatch_invalid_event_and_m
         let err = SqliteStore::repair_rebuildable_projections_with_verify(&db, false)
             .expect_err("default repair must refuse missing project-feed entry");
         assert!(
-            err.to_string().contains("work_native_completion_counts")
+            err.to_string().contains("work_completion_episode_bounds")
                 && err.to_string().contains("missing_project_feed_entry"),
             "expected missing_project_feed_entry refusal, got: {err}"
         );
@@ -12645,7 +12652,7 @@ fn repair_without_verify_all_refuses_durable_bounds_mismatch_invalid_event_and_m
         let err = SqliteStore::repair_rebuildable_projections_with_verify(&db, false)
             .expect_err("default repair must refuse corrupt lifecycle event bytes");
         assert!(
-            err.to_string().contains("work_native_completion_counts")
+            err.to_string().contains("work_completion_episode_bounds")
                 && err.to_string().contains("invalid_event"),
             "expected invalid_event refusal, got: {err}"
         );
@@ -13661,10 +13668,10 @@ fn repair_without_verify_all_refuses_damaged_completed_event_naming_prior_run() 
     );
 
     // Repair without full verification (`verify_all = false`) must refuse the invalid
-    // completed-event run binding and roll back without committing tampered lifecycle counts.
+    // completed-event run binding and roll back without committing rebuilt projections.
     store
         .connection
-        .execute("DELETE FROM work_native_completion_counts", [])
+        .execute("DELETE FROM work_project_feed_tasks", [])
         .unwrap();
     drop(store);
     let repair_err = SqliteStore::repair_rebuildable_projections_with_verify(&db_path, false)
@@ -13676,22 +13683,22 @@ fn repair_without_verify_all_refuses_damaged_completed_event_naming_prior_run() 
         "expected lifecycle_boundary_invalid rollback finding, got: {repair_err}"
     );
     let reopened = SqliteStore::open(&db_path).unwrap();
-    let committed_counts: i64 = reopened
+    let committed_feed_tasks: i64 = reopened
         .connection
         .query_row(
-            "SELECT COUNT(*) FROM work_native_completion_counts WHERE work_id = ?1",
+            "SELECT COUNT(*) FROM work_project_feed_tasks WHERE work_id = ?1",
             [item.work_id.0.to_string()],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(
-        committed_counts, 0,
-        "rolled-back repair must not commit lifecycle counts derived from invalid completed event"
+        committed_feed_tasks, 0,
+        "rolled-back repair must not commit rebuilt projections when lifecycle boundary validation fails"
     );
 }
 
 #[test]
-fn rebuild_native_completion_counts_streams_without_sqlite_sort_across_multiple_works() {
+fn verify_completion_episode_bounds_streams_without_sqlite_sort_across_multiple_works() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("multi-work-rebuild.db");
     let mut store = SqliteStore::open(&db_path).unwrap();
@@ -13747,7 +13754,7 @@ fn rebuild_native_completion_counts_streams_without_sqlite_sort_across_multiple_
     let check_zero_sort = |conn: &rusqlite::Connection, phase: &str| {
         let plan_sql = format!(
             "EXPLAIN QUERY PLAN {}",
-            crate::storage::work::schema::REBUILD_NATIVE_COMPLETION_COUNTS_SQL
+            crate::storage::work::schema::VERIFY_COMPLETION_EPISODE_BOUNDS_SQL
         );
         let mut plan_stmt = conn.prepare(&plan_sql).unwrap();
         let plan_lines: Vec<String> = plan_stmt
@@ -13766,7 +13773,7 @@ fn rebuild_native_completion_counts_streams_without_sqlite_sort_across_multiple_
             "{phase}: expected zero TEMP B-TREE sort, got: {plan_lines:?}"
         );
         let mut stmt = conn
-            .prepare(crate::storage::work::schema::REBUILD_NATIVE_COMPLETION_COUNTS_SQL)
+            .prepare(crate::storage::work::schema::VERIFY_COMPLETION_EPISODE_BOUNDS_SQL)
             .unwrap();
         let count = stmt
             .query_map([], |row| row.get::<_, String>(1))
@@ -13776,7 +13783,7 @@ fn rebuild_native_completion_counts_streams_without_sqlite_sort_across_multiple_
         assert_eq!(
             stmt.get_status(rusqlite::StatementStatus::Sort),
             0,
-            "{phase}: rebuild_native_completion_counts_on must perform 0 SQLite sorts"
+            "{phase}: verify_completion_episode_bounds_on_repair must perform 0 SQLite sorts"
         );
     };
 
@@ -13788,18 +13795,18 @@ fn rebuild_native_completion_counts_streams_without_sqlite_sort_across_multiple_
     let report = SqliteStore::repair_rebuildable_projections(&db_path).unwrap();
     assert!(
         report.is_healthy(),
-        "multi-work rebuild must stay healthy: {report:?}"
+        "multi-work repair must stay healthy: {report:?}"
     );
     let reopened = SqliteStore::open(&db_path).unwrap();
-    let rebuilt_rows: i64 = reopened
+    let durable_rows: i64 = reopened
         .connection
         .query_row(
-            "SELECT COUNT(*) FROM work_native_completion_counts WHERE native_completed = 1",
+            "SELECT COUNT(*) FROM work_completion_episode_bounds WHERE native_completed = 1",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(rebuilt_rows, i64::try_from(work_count).unwrap());
+    assert_eq!(durable_rows, i64::try_from(work_count).unwrap());
 }
 
 #[test]
@@ -13954,13 +13961,13 @@ fn invalid_only_work_group_does_not_suppress_following_work_boundary_validation(
     let detail = repair_err.to_string();
     assert!(
         detail.contains(&format!(
-            "work_native_completion_counts:{corrupt_first_done_id}:invalid_event"
+            "work_completion_episode_bounds:{corrupt_first_done_id}:invalid_event"
         )),
         "expected Work A invalid_event finding, got: {detail}"
     );
     assert!(
         detail.contains(&format!(
-            "work_native_completion_counts:{}:lifecycle_boundary_invalid",
+            "work_completion_episode_bounds:{}:lifecycle_boundary_invalid",
             work_b.work_id.0
         )),
         "Work A invalid-only group must not suppress Work B lifecycle_boundary_invalid finding: {detail}"

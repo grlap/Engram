@@ -1120,3 +1120,94 @@ fn retired_shared_disposal_projections_repair_cleanly_while_unknown_or_wrong_typ
         "retired trigger name stored as a table must refuse as DifferentBuildSchema"
     );
 }
+
+#[test]
+fn retired_reconciliation_triggers_and_shadow_tables_repair_cleanly() {
+    // A store carrying all five retired objects (two reconciliation triggers
+    // and three redundant shadow tables) refuses ordinary open with
+    // InvalidWorkProjection (not DifferentBuildSchema), drops all five during
+    // repair_rebuildable_projections, never recreates them, and reopens healthy.
+    let temp = crate::test_support::temp_home().unwrap();
+    let db_path = temp.path().join("retired-task-sync-shadows.db");
+    {
+        let store = SqliteStore::open(&db_path).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER work_reconciliation_active_no_update
+                     BEFORE UPDATE ON work_task_sync_reconciliation_active
+                     BEGIN SELECT RAISE(ABORT, 'active hold cannot be overwritten'); END;
+                 CREATE TRIGGER work_reconciliation_active_guard_delete
+                     BEFORE DELETE ON work_task_sync_reconciliation_active
+                     BEGIN SELECT RAISE(ABORT, 'active hold cannot be deleted'); END;
+                 CREATE TABLE work_native_completion_counts (
+                     work_id TEXT PRIMARY KEY
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE TABLE work_project_feed_coverage (
+                     project_id TEXT NOT NULL,
+                     position INTEGER NOT NULL,
+                     PRIMARY KEY(project_id, position)
+                 ) STRICT;
+                 CREATE TABLE work_task_sync_note_first_admissions (
+                     project_id TEXT NOT NULL,
+                     work_id TEXT NOT NULL,
+                     note_id TEXT NOT NULL,
+                     PRIMARY KEY(project_id, work_id, note_id)
+                 ) STRICT;",
+            )
+            .unwrap();
+    }
+    let open_err = SqliteStore::open(&db_path)
+        .err()
+        .expect("store with retired triggers and shadow tables must refuse ordinary open");
+    assert!(
+        matches!(open_err, StoreError::InvalidWorkProjection(_)),
+        "retired triggers and shadow tables must require projection repair, got: {open_err:?}"
+    );
+    let repaired = SqliteStore::repair_rebuildable_projections(&db_path).unwrap();
+    assert!(
+        repaired.is_healthy(),
+        "repaired store must be healthy: {repaired:#?}"
+    );
+    let reopened = SqliteStore::open(&db_path).unwrap();
+    let remaining: i64 = reopened
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE name IN (
+                 'work_reconciliation_active_no_update',
+                 'work_reconciliation_active_guard_delete',
+                 'work_native_completion_counts',
+                 'work_project_feed_coverage',
+                 'work_task_sync_note_first_admissions'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "repair must drop all five retired triggers and shadow tables and never recreate them"
+    );
+    assert!(reopened.verify_all().unwrap().is_healthy());
+    drop(reopened);
+
+    // Wrong SQLite object type for a newly retired name still refuses as DifferentBuildSchema.
+    let wrong_type_path = temp.path().join("wrong-type-retired-shadow.db");
+    {
+        let store = SqliteStore::open(&wrong_type_path).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TABLE work_reconciliation_active_no_update (id TEXT PRIMARY KEY) STRICT;",
+            )
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            SqliteStore::repair_rebuildable_projections(&wrong_type_path).unwrap_err(),
+            StoreError::DifferentBuildSchema
+        ),
+        "retired trigger name stored as a table must refuse as DifferentBuildSchema"
+    );
+}

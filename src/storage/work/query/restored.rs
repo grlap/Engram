@@ -508,26 +508,6 @@ pub(in crate::storage) fn record_durable_latest_lifecycle_event(
     Ok(())
 }
 
-pub(in crate::storage) fn record_projected_latest_lifecycle_event(
-    connection: &Connection,
-    work_id: WorkId,
-    project_position: i64,
-    event_id: &ObjectId,
-) -> Result<(), StoreError> {
-    connection.execute(
-        "INSERT INTO work_native_completion_counts
-             (work_id, native_completed, native_lifecycle_count,
-              latest_lifecycle_position, latest_lifecycle_event_id)
-         VALUES (?1, 0, 1, ?2, ?3)
-         ON CONFLICT(work_id) DO UPDATE SET
-             native_lifecycle_count = native_lifecycle_count + 1,
-             latest_lifecycle_position = excluded.latest_lifecycle_position,
-             latest_lifecycle_event_id = excluded.latest_lifecycle_event_id",
-        params![work_id.0.to_string(), project_position, event_id.as_str()],
-    )?;
-    Ok(())
-}
-
 pub(in crate::storage) fn increment_durable_native_completion_bound(
     connection: &Connection,
     work_id: WorkId,

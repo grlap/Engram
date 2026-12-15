@@ -1940,13 +1940,6 @@ mod candidates {
                             .any(|record| record == &expected),
                         "{case}: expected {expected}, got {report:?}"
                     );
-                    assert!(
-                        !report
-                            .invalid_work_records
-                            .iter()
-                            .any(|record| record.starts_with("work_project_feed_coverage:")),
-                        "{case}: expected no work_project_feed_coverage finding, got {report:?}"
-                    );
                 }
                 _ => {}
             }

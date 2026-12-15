@@ -5000,7 +5000,7 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
         "reopened target decoded {decodes_after_reopen_edits} full planning records instead of reading planning_members directly (expected 0)"
     );
 
-    // 4. Doctor detects a missing work_project_feed_coverage row.
+    // 4. Doctor detects a missing work_project_feed_tasks row.
     let planning_pos: i64 = store
         .connection
         .query_row(
@@ -5014,7 +5014,7 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
     store
         .connection
         .execute(
-            "DELETE FROM work_project_feed_coverage WHERE project_id=?1 AND position=?2",
+            "DELETE FROM work_project_feed_tasks WHERE project_id=?1 AND position=?2",
             rusqlite::params![project_id.0.as_str(), planning_pos],
         )
         .unwrap();
@@ -5023,8 +5023,8 @@ fn unrelated_planning_history_does_not_inflate_single_task_completion_or_capture
         health
             .invalid_work_records
             .iter()
-            .any(|label| label.starts_with("work_project_feed_coverage:")),
-        "doctor must detect missing work_project_feed_coverage row: {health:?}"
+            .any(|label| label.starts_with("work_project_feed_tasks:")),
+        "doctor must detect missing work_project_feed_tasks row: {health:?}"
     );
 }
 

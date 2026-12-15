@@ -58,8 +58,6 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_reconciliation_active"),
     ("index", "work_task_sync_reconciliation_active_hold"),
     ("index", "work_task_sync_reconciliation_holds_by_hold"),
-    ("trigger", "work_reconciliation_active_no_update"),
-    ("trigger", "work_reconciliation_active_guard_delete"),
     ("table", "work_catalog_fts"),
     ("table", "work_note_fts"),
     ("index", "objects_work_evidence_gate_name"),
@@ -105,7 +103,6 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_restored_coverage"),
     ("index", "work_restored_records_with_notes"),
     ("table", "work_restored_records"),
-    ("table", "work_native_completion_counts"),
     ("table", "work_observations"),
     ("table", "work_restored_evidence"),
     ("index", "work_restored_evidence_work"),
@@ -117,7 +114,6 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_feed_entries_shared_disposal"),
     ("index", "work_project_feed_tasks_task"),
     ("index", "work_project_feed_tasks_planning"),
-    ("table", "work_project_feed_coverage"),
     ("trigger", "work_open_participation_prune_closed"),
     ("index", "work_open_participation_actor"),
     ("index", "work_open_participation_session"),
@@ -130,7 +126,6 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_task_sync_shared_disposals_replacement"),
     ("table", "work_task_sync_last_noted"),
     ("table", "work_task_sync_withdrawn_notes"),
-    ("table", "work_task_sync_note_first_admissions"),
     ("index", "work_task_sync_admitted_notes_by_note"),
     ("index", "work_task_sync_planning_members_record"),
     ("index", "work_task_sync_planning_members_withdrawals"),
@@ -147,9 +142,9 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_document_members"),
 ];
 
-/// Historical rebuildable shared-disposal projection objects retired from the
-/// current schema. Recognized only so `doctor --repair-projections` drops them
-/// cleanly during a projection repair; never recreated.
+/// Historical rebuildable work projection objects retired from the current
+/// schema. Recognized only so `doctor --repair-projections` drops them cleanly
+/// during a projection repair; never recreated.
 const RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("trigger", "work_feed_entries_shared_disposal_cov_delete"),
     ("trigger", "work_feed_entries_shared_disposal_cov_insert"),
@@ -169,6 +164,8 @@ const RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
         "trigger",
         "work_feed_entries_shared_disposal_cov_update_old",
     ),
+    ("trigger", "work_reconciliation_active_guard_delete"),
+    ("trigger", "work_reconciliation_active_no_update"),
     (
         "trigger",
         "work_task_sync_baseline_shared_disposal_cov_delete",
@@ -222,6 +219,9 @@ const RETIRED_REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("trigger", "work_task_sync_shared_disposals_cov_update"),
     ("index", "work_feed_entries_shared_disposal_project"),
     ("index", "work_task_sync_shared_disposals_invalid"),
+    ("table", "work_native_completion_counts"),
+    ("table", "work_project_feed_coverage"),
+    ("table", "work_task_sync_note_first_admissions"),
     ("table", "work_task_sync_shared_disposal_coverage"),
     ("table", "work_task_sync_shared_disposal_pending"),
     ("table", "work_task_sync_shared_disposal_verified"),
@@ -621,18 +621,6 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
              is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
              PRIMARY KEY(work_id, generation_index)
          ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS work_native_completion_counts (
-             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
-             native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
-             native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0),
-             latest_lifecycle_position INTEGER,
-             latest_lifecycle_event_id TEXT REFERENCES objects(object_id),
-             CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL),
-             CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)),
-             CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0),
-             CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)),
-             CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL)
-         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_restored_evidence (
              evidence_id TEXT PRIMARY KEY REFERENCES objects(object_id),
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
@@ -1010,18 +998,6 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
              is_valid INTEGER NOT NULL CHECK(is_valid IN (0, 1)),
              PRIMARY KEY(work_id, generation_index)
          ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS work_native_completion_counts (
-             work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE,
-             native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0),
-             native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0),
-             latest_lifecycle_position INTEGER,
-             latest_lifecycle_event_id TEXT REFERENCES objects(object_id),
-             CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL),
-             CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)),
-             CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0),
-             CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)),
-             CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL)
-         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS work_restored_evidence (
              evidence_id TEXT PRIMARY KEY REFERENCES objects(object_id),
              work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE,
@@ -1199,7 +1175,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     super::task_sync::closure::graph::create_schema(connection)?;
     super::task_sync::evidence::rebuild(connection)?;
     let mut restored_findings = rebuild_restored_projections_on(connection)?;
-    restored_findings.extend(rebuild_native_completion_counts_on(connection)?);
+    restored_findings.extend(verify_completion_episode_bounds_on_repair(connection)?);
     restored_findings.extend(super::task_sync::producing_origin::view::rebuild(
         connection,
     )?);
@@ -1990,7 +1966,7 @@ CREATE TRIGGER IF NOT EXISTS work_restored_objects_cov_after_delete
          WHERE record_id = OLD.object_id AND is_valid = 1;
     END;";
 
-pub(in crate::storage) const REBUILD_NATIVE_COMPLETION_COUNTS_SQL: &str = "SELECT entry.feed_id,
+pub(in crate::storage) const VERIFY_COMPLETION_EPISODE_BOUNDS_SQL: &str = "SELECT entry.feed_id,
             entry.work_id,
             entry.position,
             object.object_id,
@@ -2018,8 +1994,9 @@ pub(in crate::storage) const REBUILD_NATIVE_COMPLETION_COUNTS_SQL: &str = "SELEC
        )
      ORDER BY entry.work_id ASC, entry.position DESC";
 
-fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<String>, StoreError> {
-    connection.execute("DELETE FROM work_native_completion_counts", [])?;
+fn verify_completion_episode_bounds_on_repair(
+    connection: &Connection,
+) -> Result<Vec<String>, StoreError> {
     let mut findings = Vec::new();
     let mut flagged_objects = std::collections::BTreeSet::new();
     let mut rows = std::collections::BTreeMap::<String, (i64, i64, Option<(i64, String)>)>::new();
@@ -2056,7 +2033,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         let (object_id, bytes, is_imported) = row?;
         if is_imported {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:imported_custody_conflict"
+                "work_completion_episode_bounds:{object_id}:imported_custody_conflict"
             ));
             flagged_objects.insert(object_id);
             continue;
@@ -2066,11 +2043,11 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             .and_then(|_| crate::CanonicalObject::decode_bytes::<crate::WorkEvent>(&bytes));
         if decoded.is_err() {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:invalid_event"
+                "work_completion_episode_bounds:{object_id}:invalid_event"
             ));
         } else {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:binding_mismatch"
+                "work_completion_episode_bounds:{object_id}:binding_mismatch"
             ));
         }
         flagged_objects.insert(object_id);
@@ -2110,7 +2087,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             Ok(()) => Ok(()),
             Err(StoreError::InvalidWorkProjection(detail)) => {
                 findings.push(format!(
-                    "work_native_completion_counts:{}:lifecycle_boundary_invalid:{detail}",
+                    "work_completion_episode_bounds:{}:lifecycle_boundary_invalid:{detail}",
                     work_id.0
                 ));
                 Ok(())
@@ -2118,7 +2095,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             Err(err) => Err(err),
         }
     };
-    let mut statement = connection.prepare(REBUILD_NATIVE_COMPLETION_COUNTS_SQL)?;
+    let mut statement = connection.prepare(VERIFY_COMPLETION_EPISODE_BOUNDS_SQL)?;
     for row in statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -2142,7 +2119,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         }
         if is_imported {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:imported_custody_conflict"
+                "work_completion_episode_bounds:{object_id}:imported_custody_conflict"
             ));
             flagged_objects.insert(object_id);
             current_work_flagged = true;
@@ -2153,7 +2130,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             .and_then(|_| crate::CanonicalObject::decode_bytes::<crate::WorkEvent>(&bytes));
         let Ok(event) = decoded else {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:invalid_event"
+                "work_completion_episode_bounds:{object_id}:invalid_event"
             ));
             flagged_objects.insert(object_id);
             current_work_flagged = true;
@@ -2162,7 +2139,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
         let canonical_work_id = event.work_id.0.to_string();
         if entry_work_id != canonical_work_id || event.project_id.0 != feed_id || !item_exists {
             findings.push(format!(
-                "work_native_completion_counts:{object_id}:binding_mismatch"
+                "work_completion_episode_bounds:{object_id}:binding_mismatch"
             ));
             flagged_objects.insert(object_id);
             current_work_flagged = true;
@@ -2227,7 +2204,7 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             continue;
         }
         findings.push(format!(
-            "work_native_completion_counts:{object_id}:missing_project_feed_entry"
+            "work_completion_episode_bounds:{object_id}:missing_project_feed_entry"
         ));
     }
 
@@ -2294,32 +2271,11 @@ fn rebuild_native_completion_counts_on(connection: &Connection) -> Result<Vec<St
             let work_id_str = row?;
             if !rows.contains_key(&work_id_str) {
                 findings.push(format!(
-                    "work_native_completion_counts:{work_id_str}:missing_completed_lifecycle_boundary"
+                    "work_completion_episode_bounds:{work_id_str}:missing_completed_lifecycle_boundary"
                 ));
             }
         }
     }
 
-    if findings.is_empty() {
-        let mut insert = connection.prepare(
-            "INSERT INTO work_native_completion_counts
-                 (work_id, native_completed, native_lifecycle_count,
-                  latest_lifecycle_position, latest_lifecycle_event_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for (work_id, (native_completed, native_lifecycle_count, latest)) in rows {
-            let (pos, event_id) = match latest {
-                Some((pos, id)) => (Some(pos), Some(id)),
-                None => (None, None),
-            };
-            insert.execute(rusqlite::params![
-                work_id,
-                native_completed,
-                native_lifecycle_count,
-                pos,
-                event_id
-            ])?;
-        }
-    }
     Ok(findings)
 }
