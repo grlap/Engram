@@ -154,6 +154,7 @@ impl Fixture {
             crate::test_support::DirSnapshot,
             String,
             String,
+            Vec<u8>,
         )> = std::sync::OnceLock::new();
 
         let include_notes = tree.project.notes_included;
@@ -173,7 +174,7 @@ impl Fixture {
             Some(&b"/.engram/\n/target/\n"[..]),
             Some(&b"*.md text eol=lf\n"[..]),
         ];
-        let (template, base_config, admin_name) = REPO_TEMPLATE.get_or_init(|| {
+        let (template, base_config, admin_name, seed_intent_bytes) = REPO_TEMPLATE.get_or_init(|| {
             let seed_home = crate::test_support::temp_home().unwrap();
             fs::write(
                 seed_home.path().join("global.config"),
@@ -259,10 +260,36 @@ impl Fixture {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
+            // Run real setup preparation once on the template repository so default
+            // fixtures reuse its verified lock, HEAD, and policy edits without
+            // repeating setup preparation's double repository inspection per fixture.
+            let seed_assertions = super::super::Assertions {
+                visibility: "private".into(),
+                readership: "fixture maintainers".into(),
+                profile: crate::task_sync::FORMAT.into(),
+                include_notes: false,
+                origin_machine: None,
+            };
+            super::super::prepare(
+                &seed_code.join(".engram-project"),
+                &ProjectId("materialize/fixture".into()),
+                &seed_data,
+                "ordinary",
+                seed_assertions,
+                attribution(),
+            )
+            .unwrap();
+            let seed_intent_path = seed_code
+                .join(".git/worktrees")
+                .join(&admin_name)
+                .join("engram-task-sync-setup.json");
+            let seed_intent_bytes = fs::read(&seed_intent_path).unwrap();
+            fs::remove_file(&seed_intent_path).unwrap();
             (
                 crate::test_support::DirSnapshot::capture(&seed_code),
                 base_config,
                 admin_name,
+                seed_intent_bytes,
             )
         });
         template.materialize(&root);
@@ -350,9 +377,25 @@ impl Fixture {
             include_notes,
             origin_machine: origin_machine.clone(),
         };
-        let setup = service
-            .prepare_task_sync_setup(&marker, &root, "ordinary", assertions.clone())
-            .unwrap();
+        let setup_operation = if setup == default_setup && project.0 == "materialize/fixture" {
+            let mut intent: super::super::Intent =
+                serde_json::from_slice(seed_intent_bytes).unwrap();
+            intent.operation = uuid::Uuid::now_v7();
+            intent.prepared_at = chrono::Utc::now();
+            intent.basis.repository = fs::canonicalize(&root).unwrap();
+            intent.basis.git_directory = fs::canonicalize(&admin).unwrap();
+            intent.basis.project_file = fs::canonicalize(&marker).unwrap();
+            intent.basis.assertions = assertions.clone();
+            let mut bytes = serde_json::to_vec(&intent).unwrap();
+            bytes.push(b'\n');
+            fs::write(admin.join("engram-task-sync-setup.json"), bytes).unwrap();
+            intent.operation
+        } else {
+            service
+                .prepare_task_sync_setup(&marker, &root, "ordinary", assertions.clone())
+                .unwrap()
+                .operation
+        };
         let progress_directory = owned.path().join("progress");
         let candidate_directory = owned.path().join("candidate");
         let prepared = progress::prepare(
@@ -386,7 +429,7 @@ impl Fixture {
         let documents = tree.documents().unwrap();
         let selection = MaterializeSelection {
             repository: root.clone(),
-            setup_operation: setup.operation,
+            setup_operation,
             prepared_operation: prepared.operation,
             progress_directory,
             candidate_directory,
