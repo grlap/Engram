@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { dirname, join } from "node:path";
 import test, { after, describe } from "node:test";
 import { fileURLToPath } from "node:url";
-import { completionMetadata, createRun, executeRun, heartbeatStaleAfterMs, notifyRun, processHost, processIdentity, recoverRun, renameWithRetry, requiredStages, sameCreation, save, startDetached, summarize, systemProbes, wellFormedCreated, wmiFileTime } from "../test-launcher.mjs";
+import { completionMetadata, createRun, directChildrenOfPid, executeRun, formatWindowsSupervisorInspection, heartbeatStaleAfterMs, inspectWindowsSupervisor, notifyRun, processHost, processIdentity, recoverRun, renameWithRetry, requiredStages, sameCreation, save, startDetached, summarize, systemProbes, wellFormedCreated, wmiFileTime } from "../test-launcher.mjs";
 import { warningSink } from "../operation-warning.mjs";
 
 export function registerRecoveryLiveness(support) {
@@ -892,6 +892,419 @@ test("recover refuses a living launcher whose heartbeat has gone stale, changing
       if (completion) await completion;
       await broker.close();
     }
+  });
+});
+
+test("directChildrenOfPid queries all direct children without name or command-line filters and fails closed", () => {
+  const seenScripts = [];
+  const run = (status, stdout, stderr = "", extra = {}) => (script) => {
+    seenScripts.push(script);
+    return { status, stdout, stderr, signal: null, ...extra };
+  };
+  const empty = directChildrenOfPid(9596, {
+    platform: "win32",
+    probes: { powershell: run(0, '{"ok":true,"children":[]}\r\n') },
+  });
+  assert.deepEqual(empty, { state: "ok", children: [] });
+  assert.equal(seenScripts.length, 1);
+  assert.match(seenScripts[0], /\$PSModuleAutoloadingPreference = 'None'/u);
+  assert.match(seenScripts[0], /ManagementObjectSearcher\]::new\('SELECT ProcessId, ParentProcessId, Name, CreationDate FROM Win32_Process WHERE ParentProcessId = 9596'\)/u,
+    "WQL WHERE clause must consist solely of ParentProcessId without name or command-line filters");
+  assert.doesNotMatch(seenScripts[0], /CommandLine|powershell\.exe|ConvertTo-Json|New-Object/iu,
+    "never filter by process name or command line and never rely on auto-loaded cmdlets");
+
+  const populated = directChildrenOfPid(9596, {
+    platform: "win32",
+    probes: {
+      powershell: run(0, JSON.stringify({
+        ok: true,
+        children: [
+          { pid: 12340, parentPid: 9596, name: "powershell.exe", creationDate: "20260929182308.939671-420" },
+          { pid: 12341, parentPid: 9596, name: null, creationDate: null },
+        ],
+      })),
+    },
+  });
+  assert.deepEqual(populated, {
+    state: "ok",
+    children: [
+      { pid: 12340, parentPid: 9596, name: "powershell.exe", created: "win32:134352049889396710", coarse: true },
+      { pid: 12341, parentPid: 9596, name: null, created: null, coarse: false },
+    ],
+  });
+
+  for (const probe of [
+    run(1, "", "access denied"),
+    run(null, "", "", { signal: "SIGTERM" }),
+    () => ({ error: new Error("SystemRoot names no Windows directory") }),
+    run(0, JSON.stringify({ ok: false, error: "ManagementException" })),
+    run(0, "not-json"),
+    run(0, JSON.stringify({ ok: true, children: "not-an-array" })),
+    run(0, JSON.stringify({ ok: true, children: [{ pid: 12340, parentPid: 9999, name: "powershell.exe", creationDate: null }] })),
+    run(0, JSON.stringify({ ok: true, children: [{ pid: 0, parentPid: 9596, name: "powershell.exe", creationDate: null }] })),
+  ]) {
+    assert.equal(directChildrenOfPid(9596, { platform: "win32", probes: { powershell: probe } }).state, "unknown");
+  }
+  assert.equal(directChildrenOfPid(9596, { platform: "linux", probes: { powershell: () => assert.fail("not win32") } }).state, "unknown");
+  for (const badPid of [0, -1, 1.5, Number.NaN]) {
+    assert.equal(directChildrenOfPid(badPid, { platform: "win32", probes: { powershell: () => assert.fail("invalid pid") } }).state, "unknown");
+  }
+  assert.ok(systemProbes.readOnlyPowerShell("'ok'", {}).error, "missing SystemRoot fails closed");
+  if (process.platform === "win32") {
+    const probeEnv = {
+      ...process.env,
+      psmoduleanalysiscachepath: "C:\\should-not-be-used\\cache",
+      psmodulepath: "C:\\should-not-be-used\\modules",
+    };
+    const res = systemProbes.readOnlyPowerShell(
+      "$PSModuleAutoloadingPreference = 'None'; $env:PSModuleAnalysisCachePath + '|' + $env:PSModulePath",
+      probeEnv,
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), "NUL|");
+  }
+});
+
+test("Windows job supervisor inspection orders executor before direct children, flags surviving powershell.exe without run ID, and preserves interrupted evidence", async () => {
+  await repository(async (root) => {
+    const runDir = await createRun({ root, stages: [stage("fmt"), stage("mcp")], full: true, detached: true }, env);
+    const requestPath = join(runDir, "request.json");
+    const request = json(requestPath);
+    writeFileSync(requestPath, JSON.stringify({ ...request, stopProtocol: "windows-job-v1", full: true, detached: true }));
+    const executor = { pid: 9596, created: "win32:134417792024807578", host: fixtureHost };
+    const passedFmt = { name: "fmt", state: "passed", code: 0, signal: null, started: "2026-12-15T03:33:22.257Z", ended: "2026-12-15T03:34:00.000Z", log: "fmt.log" };
+    const interruptedMcp = { name: "mcp", state: "failed", outcome: "unknown", started: "2026-12-15T03:58:14.751Z", log: "mcp.log",
+      error: "interrupted: executor 9596 ended without saving a terminal result (no process has its id); this stage's outcome is unknown" };
+    rewriteResults(runDir, (result) => ({
+      ...result,
+      state: "failed",
+      exitCode: 1,
+      interrupted: true,
+      ended: "2026-12-15T04:02:40.557Z",
+      error: "interrupted: executor 9596 ended without saving a terminal result (no process has its id); no stage was rerun",
+      pid: executor.pid,
+      executor,
+      processCleanup: [{ method: "windows-job-v1", confirmed: true, activeProcesses: 0, receipt: join(runDir, "job-earlier.json") }],
+      recovered: { at: "2026-12-15T04:02:40.557Z", phase: "stage", stage: "mcp", executor, found: "no process has its id", lastHeartbeat: result.heartbeat.at },
+      stages: [passedFmt, interruptedMcp],
+    }));
+
+    const before = directoryBytes(runDir);
+    const calls = [];
+    // Surviving powershell.exe supervisor whose command line carries no run ID,
+    // worktree path, or stage name (bootstrap passes spec via environment).
+    const liveReport = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: (pid) => { calls.push(["identify", pid]); return { state: "gone" }; },
+      listDirectChildren: (pid) => {
+        calls.push(["children", pid]);
+        return {
+          state: "ok",
+          children: [{ pid: 12340, parentPid: 9596, name: "powershell.exe", created: "win32:134417792100000000", coarse: true }],
+        };
+      },
+    });
+    assert.deepEqual(calls, [["identify", 9596], ["children", 9596]], "executor check must precede direct-child lookup");
+    assert.equal(liveReport.decision, "hold");
+    assert.equal(liveReport.hold, true);
+    assert.equal(liveReport.reason, "live-supervisor-candidate");
+    assert.equal(liveReport.schedulerAction, "retain-hold");
+    assert.equal(liveReport.directChildren.count, 1);
+    assert.equal(liveReport.directChildren.candidates[0].isPowerShell, true);
+    assert.equal(liveReport.directChildren.candidates[0].association, "possible-original-child");
+    assert.equal(liveReport.preserved.verdict, "INTERRUPTED");
+    assert.deepEqual(liveReport.preserved.affectedStage, { name: "mcp", state: "failed", outcome: "unknown" });
+    assert.equal(liveReport.preserved.cleanupReceipt, "missing");
+    assert.equal(liveReport.preserved.sourceIdAfter, "unknown");
+    assert.equal(liveReport.gateCredit, "none");
+    assert.equal(liveReport.activeIndexSufficient, false);
+    assert.equal(liveReport.originalEvidenceUnmodified, true);
+    const liveText = formatWindowsSupervisorInspection(liveReport);
+    assert.match(liveText, /^WINDOWS_SUPERVISOR HOLD test-/mu);
+    assert.match(liveText, /^reason: live-supervisor-candidate$/mu);
+    assert.match(liveText, /^candidate: pid=12340 parentPid=9596 name="powershell\.exe" created="win32:134417792100000000" association=possible-original-child$/mu);
+    assert.match(liveText, /^cleanup-receipt: missing$/mu);
+    assert.match(liveText, /^source-id-after: unknown$/mu);
+    assert.match(liveText, /^gate-credit: none$/mu);
+    assert.match(liveText, /^active-index-sufficient: false$/mu);
+    assert.match(liveText, /^scheduler-action: retain-hold$/mu);
+    assert.doesNotMatch(liveText, /^(?:PASS|FAIL)\b|test-launcher\/v1/mu);
+    assert.deepEqual(directoryBytes(runDir), before, "inspection mutates no file");
+
+    // Complete negative check: gone executor followed by 0 unfiltered direct children.
+    calls.length = 0;
+    const absentReport = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: (pid) => { calls.push(["identify", pid]); return { state: "gone" }; },
+      listDirectChildren: (pid) => { calls.push(["children", pid]); return { state: "ok", children: [] }; },
+    });
+    assert.deepEqual(calls, [["identify", 9596], ["children", 9596]]);
+    assert.equal(absentReport.decision, "absent-owner");
+    assert.equal(absentReport.hold, false);
+    assert.equal(absentReport.reason, "executor-gone-no-children");
+    assert.equal(absentReport.scope, "original-executor-and-direct-children-only");
+    assert.equal(absentReport.schedulerAction, "check-resource-overlap-before-scheduling");
+    assert.equal(absentReport.preserved.verdict, "INTERRUPTED");
+    assert.deepEqual(absentReport.preserved.affectedStage, { name: "mcp", state: "failed", outcome: "unknown" });
+    assert.equal(absentReport.preserved.cleanupReceipt, "missing");
+    assert.equal(absentReport.preserved.sourceIdAfter, "unknown");
+    assert.equal(absentReport.gateCredit, "none");
+    assert.equal(absentReport.activeIndexSufficient, false);
+    const absentText = formatWindowsSupervisorInspection(absentReport);
+    assert.match(absentText, /^WINDOWS_SUPERVISOR ABSENT_OWNER test-/mu);
+    assert.match(absentText, /^reason: executor-gone-no-children$/mu);
+    assert.match(absentText, /^direct-children: count=0 filter=none$/mu);
+    assert.match(absentText, /^preserved-verdict: INTERRUPTED$/mu);
+    assert.match(absentText, /^affected-stage: mcp state=failed outcome=unknown$/mu);
+    assert.match(absentText, /^cleanup-receipt: missing$/mu);
+    assert.match(absentText, /^source-id-after: unknown$/mu);
+    assert.match(absentText, /^scheduler-action: check-resource-overlap-before-scheduling$/mu);
+    assert.doesNotMatch(absentText, /^(?:PASS|FAIL)\b|test-launcher\/v1/mu);
+    assert.deepEqual(directoryBytes(runDir), before, "negative check mutates no file");
+
+    // Pre-recovery non-terminal run with a running stage is also inspectable read-only.
+    rewriteResults(runDir, (result) => {
+      const { ended: _, exitCode: _code, interrupted: _int, error: _err, recovered: _rec, ...active } = result;
+      return { ...active, state: "running", stages: [passedFmt, { name: "mcp", state: "running", started: "2026-12-15T03:58:14.751Z", log: "mcp.log" }] };
+    });
+    const preRecoverBytes = directoryBytes(runDir);
+    const preRecoverReport = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "gone" }),
+      listDirectChildren: () => ({ state: "ok", children: [] }),
+    });
+    assert.equal(preRecoverReport.decision, "absent-owner");
+    assert.deepEqual(preRecoverReport.preserved.affectedStage, { name: "mcp", state: "running", outcome: "unknown" });
+    assert.equal(preRecoverReport.preserved.cleanupReceipt, "missing");
+    assert.equal(preRecoverReport.preserved.sourceIdAfter, "unknown");
+    assert.deepEqual(directoryBytes(runDir), preRecoverBytes, "pre-recovery inspection never writes recovery markers");
+  });
+});
+
+test("Windows job supervisor inspection accounts for coarse precision and PID reuse", async () => {
+  await repository(async (root) => {
+    const runDir = await createRun({ root, stages: [stage("mcp")], full: true, detached: true }, env);
+    const requestPath = join(runDir, "request.json");
+    writeFileSync(requestPath, JSON.stringify({ ...json(requestPath), stopProtocol: "windows-job-v1", full: true, detached: true }));
+    const executor = { pid: 9596, created: "win32:134417792024807578", host: fixtureHost };
+    rewriteResults(runDir, (result) => ({
+      ...result,
+      pid: executor.pid,
+      executor,
+      stages: [{ name: "mcp", state: "running", started: "2026-12-15T03:58:14.751Z", log: "mcp.log" }],
+    }));
+
+    // Coarse WMI match on the original executor stops immediately without querying children.
+    const coarseAlive = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "alive", created: "win32:134417792024807570", coarse: true }),
+      listDirectChildren: () => assert.fail("must not enumerate children while original executor is alive"),
+    });
+    assert.equal(coarseAlive.decision, "hold");
+    assert.equal(coarseAlive.reason, "executor-alive");
+    assert.equal(coarseAlive.queryOrder, "executor-only-stopped-before-children");
+    assert.equal(coarseAlive.directChildren.queried, false);
+
+    // Clock-anomalous alive process (earlier than recorded executor) holds before querying children.
+    const clockAnomalous = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "alive", created: "win32:134417791000000000", coarse: true }),
+      listDirectChildren: () => assert.fail("must not enumerate children on clock-anomalous executor"),
+    });
+    assert.equal(clockAnomalous.decision, "hold");
+    assert.equal(clockAnomalous.reason, "executor-clock-anomalous");
+
+    // Reused PID alone does not exclude a surviving supervisor of the older executor.
+    const reusedWithOlderSupervisor = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "alive", created: "win32:134417793000000000", coarse: true }),
+      listDirectChildren: () => ({
+        state: "ok",
+        children: [{ pid: 12340, parentPid: 9596, name: "powershell.exe", created: "win32:134417792100000000", coarse: true }],
+      }),
+    });
+    assert.equal(reusedWithOlderSupervisor.decision, "hold");
+    assert.equal(reusedWithOlderSupervisor.reason, "live-supervisor-candidate");
+    assert.equal(reusedWithOlderSupervisor.executor.status, "pid-reused");
+    assert.equal(reusedWithOlderSupervisor.directChildren.candidates[0].association, "possible-older-executor-child");
+
+    // Reused PID with a later or unverified child retains the hold due to ambiguous ownership.
+    for (const child of [
+      { pid: 22220, parentPid: 9596, name: "cmd.exe", created: "win32:134417793500000000", coarse: true },
+      { pid: 22221, parentPid: 9596, name: "powershell.exe", created: null, coarse: false },
+      { pid: 22222, parentPid: 9596, name: "powershell.exe", created: "win32:134417793500000000", coarse: true },
+    ]) {
+      const ambiguous = await inspectWindowsSupervisor(runDir, {
+        host: fixtureHost,
+        identify: () => ({ state: "alive", created: "win32:134417793000000000", coarse: true }),
+        listDirectChildren: () => ({ state: "ok", children: [child] }),
+      });
+      assert.equal(ambiguous.decision, "hold");
+      assert.equal(ambiguous.reason, "pid-reuse-ambiguous-child");
+      assert.equal(ambiguous.schedulerAction, "retain-hold");
+    }
+
+    // Reused PID with 0 direct children supports negative absent-owner finding.
+    const reusedNoChildren = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "alive", created: "win32:134417793000000000", coarse: true }),
+      listDirectChildren: () => ({ state: "ok", children: [] }),
+    });
+    assert.equal(reusedNoChildren.decision, "absent-owner");
+    assert.equal(reusedNoChildren.hold, false);
+    assert.equal(reusedNoChildren.reason, "executor-pid-reused-no-children");
+
+    // Executor recorded without creation time holds when PID is alive, but can proceed when PID is gone.
+    rewriteResults(runDir, (result) => ({ ...result, executor: { pid: 9596, created: null, host: fixtureHost, unidentified: "denied" } }));
+    const unidentifiableAlive = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "alive", created: "win32:134417793000000000" }),
+      listDirectChildren: () => assert.fail("must not enumerate children for unidentifiable alive executor"),
+    });
+    assert.equal(unidentifiableAlive.decision, "hold");
+    assert.equal(unidentifiableAlive.reason, "executor-unidentifiable");
+    const unidentifiableGone = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "gone" }),
+      listDirectChildren: () => ({ state: "ok", children: [] }),
+    });
+    assert.equal(unidentifiableGone.decision, "absent-owner");
+    assert.equal(unidentifiableGone.reason, "executor-gone-no-children");
+  });
+});
+
+test("Windows job supervisor inspection holds on inaccessible, partial, ambiguous, cross-host or malformed evidence without writes", async () => {
+  await repository(async (root) => {
+    const runDir = await createRun({ root, stages: [stage("mcp")], full: true, detached: true }, env);
+    const requestPath = join(runDir, "request.json");
+    const baseRequest = { ...json(requestPath), stopProtocol: "windows-job-v1", full: true, detached: true };
+    writeFileSync(requestPath, JSON.stringify(baseRequest));
+    const executor = { pid: 9596, created: "win32:134417792024807578", host: fixtureHost };
+    rewriteResults(runDir, (result) => ({
+      ...result,
+      pid: executor.pid,
+      executor,
+      stages: [{ name: "mcp", state: "running", started: "2026-12-15T03:58:14.751Z", log: "mcp.log" }],
+    }));
+    const before = directoryBytes(runDir);
+    const never = () => assert.fail("must not query OS processes");
+
+    const execUnknown = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "unknown", why: "private AccessDenied diagnostic" }),
+      listDirectChildren: never,
+    });
+    assert.equal(execUnknown.decision, "hold");
+    assert.equal(execUnknown.reason, "executor-unknown");
+    assert.doesNotMatch(formatWindowsSupervisorInspection(execUnknown), /private AccessDenied diagnostic/u);
+
+    for (const [label, childrenAnswer, expectedReason] of [
+      ["failed read", { state: "unknown", why: "private ManagementException diagnostic" }, "child-query-failed"],
+      ["partial read", { state: "ok", partial: true, children: [] }, "child-query-partial"],
+      ["malformed row", { state: "ok", children: [{ pid: 123, parentPid: 111, name: "powershell.exe" }] }, "child-query-malformed"],
+      ["non-powershell direct child", { state: "ok", children: [{ pid: 12345, parentPid: 9596, name: "conhost.exe", created: "win32:134417792100000000", coarse: true }] }, "live-child-candidate"],
+      ["powershell direct child with missing creation", { state: "ok", children: [{ pid: 12347, parentPid: 9596, name: "powershell.exe", created: null, coarse: false }] }, "live-supervisor-candidate"],
+      ["unnamed child with missing creation", { state: "ok", children: [{ pid: 12346, parentPid: 9596, name: null, created: null, coarse: false }] }, "ambiguous-child-evidence"],
+    ]) {
+      const report = await inspectWindowsSupervisor(runDir, {
+        host: fixtureHost,
+        identify: () => ({ state: "gone" }),
+        listDirectChildren: () => childrenAnswer,
+      });
+      assert.equal(report.decision, "hold", label);
+      assert.equal(report.reason, expectedReason, label);
+      assert.doesNotMatch(formatWindowsSupervisorInspection(report), /private ManagementException diagnostic/u);
+    }
+
+    // Production probe routing uses the write-free readOnlyPowerShell path for
+    // both executor identity and direct-child queries, never creating launcher
+    // PowerShell scratch directories under target/tmp/launcher-powershell.
+    const probeCalls = [];
+    const probeReport = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      root,
+      probes: {
+        powershell: () => assert.fail("must not call scratch-creating systemProbes.powershell"),
+        readOnlyPowerShell: (script) => {
+          probeCalls.push(script);
+          if (probeCalls.length === 1) return { status: 0, stdout: "gone\r\n", stderr: "", signal: null };
+          return { status: 0, stdout: '{"ok":true,"children":[]}\r\n', stderr: "", signal: null };
+        },
+      },
+    });
+    assert.equal(probeReport.decision, "absent-owner");
+    assert.equal(probeCalls.length, 2);
+    assert.equal(existsSync(join(root, "target", "tmp", "launcher-powershell")), false,
+      "read-only inspection must create no PowerShell scratch directory");
+
+    // Non-ENOENT errors when reading completion.request.json (such as EACCES)
+    // retain HOLD instead of silently falling back to the mutable request.json.
+    const snapshotDenied = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      readJson: (path) => {
+        if (path.endsWith("completion.request.json")) {
+          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        }
+        return json(path);
+      },
+      identify: never,
+      listDirectChildren: never,
+    });
+    assert.equal(snapshotDenied.decision, "hold");
+    assert.equal(snapshotDenied.reason, "request-unreadable");
+
+    // Missing completion.request.json (ENOENT) falls back cleanly to request.json.
+    unlinkSync(join(runDir, "completion.request.json"));
+    const snapshotAbsent = await inspectWindowsSupervisor(runDir, {
+      host: fixtureHost,
+      identify: () => ({ state: "gone" }),
+      listDirectChildren: () => ({ state: "ok", children: [] }),
+    });
+    assert.equal(snapshotAbsent.decision, "absent-owner");
+    assert.equal(snapshotAbsent.reason, "executor-gone-no-children");
+
+    // Wrong host refuses without touching OS probes.
+    const otherHost = await inspectWindowsSupervisor(runDir, {
+      host: { ...fixtureHost, hostname: "another-host" },
+      identify: never,
+      listDirectChildren: never,
+    });
+    assert.equal(otherHost.decision, "hold");
+    assert.equal(otherHost.reason, "executor-elsewhere");
+
+    // CLI inspect-supervisor on a record whose host is guaranteed to differ from
+    // the executing host exits 0 with structured HOLD and mutates no file,
+    // without running any live host process enumeration.
+    const guaranteedOtherHost = { platform: "win32", hostname: `${processHost().hostname}-different-host`, pidNamespace: null };
+    rewriteResults(runDir, (result) => ({ ...result, executor: { ...executor, host: guaranteedOtherHost } }));
+    const beforeCli = directoryBytes(runDir);
+    const cli = spawnSync(process.execPath, [launcher, "inspect-supervisor", runDir],
+      { cwd: root, env, encoding: "utf8", windowsHide: true });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /^WINDOWS_SUPERVISOR HOLD test-/mu);
+    assert.match(cli.stdout, /^reason: executor-elsewhere$/mu);
+    assert.match(cli.stdout, /^direct-children: not-queried$/mu);
+    assert.match(cli.stdout, /^original-evidence: unmodified$/mu);
+    assert.deepEqual(directoryBytes(runDir), beforeCli);
+    assert.equal(existsSync(join(root, "target", "tmp", "launcher-powershell")), false);
+
+    // Usage error on missing run directory argument.
+    const badUsage = spawnSync(process.execPath, [launcher, "inspect-supervisor"],
+      { cwd: root, env, encoding: "utf8", windowsHide: true });
+    assert.equal(badUsage.status, 1);
+    assert.match(badUsage.stderr, /inspect-supervisor requires one run directory/u);
+
+    // Unsupported protocol (non-windows-job-v1) holds without querying OS processes.
+    writeFileSync(requestPath, JSON.stringify({ ...baseRequest, stopProtocol: "posix-group-v1" }));
+    const unsupported = await inspectWindowsSupervisor(runDir, { host: fixtureHost, identify: never, listDirectChildren: never });
+    assert.equal(unsupported.decision, "hold");
+    assert.equal(unsupported.reason, "unsupported-run-protocol");
+
+    // Unreadable results.json holds without mutating the directory.
+    writeFileSync(join(runDir, "results.json"), "{");
+    const unreadable = await inspectWindowsSupervisor(runDir, { host: fixtureHost, identify: never, listDirectChildren: never });
+    assert.equal(unreadable.decision, "hold");
+    assert.equal(unreadable.reason, "results-unreadable");
   });
 });
 

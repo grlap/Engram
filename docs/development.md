@@ -860,6 +860,51 @@ A dead worker is not killed or declared stopped from stale disk PIDs; use the
 existing recovery procedure. Synchronous source identity reads may
 delay stop consumption, so there is no immediate-stop latency promise.
 
+When an interrupted detached Windows `windows-job-v1` full run is missing its
+cleanup receipt (before or after `recover`), inspect whether the original
+command owner could still be running without creating launcher scratch or
+mutating any file:
+
+```bash
+node scripts/test-launcher.mjs inspect-supervisor RUN_DIRECTORY
+```
+
+`recover` writes an interrupted result and is not a read-only inspection.
+`inspect-supervisor` performs a single write-free, side-effect-free check on
+the recorded Windows host (using `SystemRoot` PowerShell with
+`PSModuleAnalysisCachePath=NUL` and empty `PSModulePath` so no scratch or
+module-cache file is created even on a read-only checkout), with no polling,
+process termination, or gate start/retry.
+Because the fixed PowerShell job bootstrap receives the job specification
+through environment variables rather than command-line arguments, the absence
+of a run ID, worktree path, or stage name in a command line proves nothing.
+For a negative result, query ordering is mandatory: `inspect-supervisor` first
+confirms on the recorded host that the original executor cannot still spawn a
+supervisor (using the existing executor creation-time identity semantics,
+including coarse WMI microsecond precision), and only then issues one
+unfiltered WMI query for all direct children of the original executor PID
+(`Win32_Process WHERE ParentProcessId = <pid>`, with no process-name or
+command-line filter). Checking children first can miss a supervisor spawned
+before executor exit. A reused PID alone does not exclude a surviving child of
+the older executor; a live `powershell.exe` or other direct child candidate,
+ambiguous child ownership under PID reuse, a failed/partial/inaccessible read,
+a clock anomaly, or an unidentifiable/cross-host record prints
+`WINDOWS_SUPERVISOR HOLD` with closed cause tokens and retains the hold.
+When the original executor is gone (or its PID was strictly reused by a later
+process) and the subsequent unfiltered direct-child query completes with zero
+rows, `inspect-supervisor` prints `WINDOWS_SUPERVISOR ABSENT_OWNER` with
+`scope: original-executor-and-direct-children-only` and
+`scheduler-action: check-resource-overlap-before-scheduling`. That scoped
+negative finding covers the original executor and its direct children rather
+than indirect descendants or unnamed kernel job handles; together with the
+private non-inheritable kill-on-close job and separate workload and
+resource-overlap checks, it can support scheduling independent work without
+defaulting to a host reboot while the scheduler retains the release decision.
+In all cases, the runner preserves every original file unmodified, keeps a
+missing stage/MCP verdict, cleanup receipt, and `sourceIdAfter` unknown, never
+treats an empty active run index alone as sufficient to release a hold, and
+never grants gate credit or alters host restart verification or stop authority.
+
 Recover an existing run at completion, without rerunning its tests:
 
 ```bash

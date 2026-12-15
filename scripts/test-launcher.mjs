@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { captureCommitInputStatus, compareSourceIds, isolatedGitEnvironment, sourceBinaryPath, sourceIdDifference, sourceIdsEqual, sourceIdLimitations } from "./launcher-source-id.mjs";
 import { posixStopProtocol, powerShellEnvironment, requestStop, runJobCommand, runPosixCommand, stopController, stopProtocol, withStopLock } from "./launcher-stop.mjs";
+import { directChildrenOfPid as queryDirectChildrenOfPid, formatWindowsSupervisorInspection, inspectWindowsSupervisor as inspectWindowsSupervisorRun } from "./launcher-windows-supervisor.mjs";
 import { asOneOperation, endWithinWarningBound, namedIfSlow, nextAttempt, operationMinimumMs, warnAfterMs, warningSink, warnWhileBlocking, warnWhileRunning } from "./operation-warning.mjs";
 import { registerTestRun, confirmDetachedRegistration, registerOwnRunWait, ownRunWaitLine, registrationConfirmed, registrationLine,
   validateRequestMessageSelection } from "./test-run-registration.mjs";
@@ -1336,6 +1337,23 @@ export const systemProbes = {
     return spawnSync(executable, ["-NoProfile", "-NonInteractive", "-Command", script],
       { encoding: "utf8", windowsHide: true, ...(effectiveTimeout !== undefined ? { timeout: effectiveTimeout } : {}), env: childEnv });
   },
+  // Write-free Windows PowerShell probe for read-only inspection: redirects
+  // module cache to NUL and disables module-path discovery so no scratch
+  // directory or cache file is created on disk, even on a read-only checkout.
+  readOnlyPowerShell(script, env = process.env, { timeout } = {}) {
+    const executable = systemPowerShell(env);
+    if (!executable) return { error: new Error("SystemRoot names no Windows directory") };
+    const childEnv = { ...env };
+    for (const name of Object.keys(childEnv)) {
+      const upper = name.toUpperCase();
+      if (upper === "PSMODULEANALYSISCACHEPATH" || upper === "PSMODULEPATH") delete childEnv[name];
+    }
+    childEnv.PSModuleAnalysisCachePath = "NUL";
+    childEnv.PSModulePath = "";
+    const effectiveTimeout = timeout === null ? undefined : (timeout ?? identityQueryMs);
+    return spawnSync(executable, ["-NoProfile", "-NonInteractive", "-Command", script],
+      { encoding: "utf8", windowsHide: true, ...(effectiveTimeout !== undefined ? { timeout: effectiveTimeout } : {}), env: childEnv });
+  },
   // Signal 0 only asks whether the process exists; nothing is sent to it.
   exists(pid) {
     try { process.kill(pid, 0); return "exists"; }
@@ -1437,11 +1455,12 @@ function queryProcessIdentity(pid, { platform = process.platform, probes = syste
     // module loaded by name: WMI knows every running process and gives its
     // creation time to the microsecond, as local time with its offset.
     const script = `$ErrorActionPreference = 'Stop'
+$PSModuleAutoloadingPreference = 'None'
 try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}) } catch [System.ArgumentException] { 'gone'; exit 0 }
 try { if ($p.get_HasExited()) { 'gone' } else { 'alive ' + $p.get_StartTime().ToFileTimeUtc() } }
 catch {
   try {
-    $found = @((New-Object System.Management.ManagementObjectSearcher('SELECT CreationDate FROM Win32_Process WHERE ProcessId = ${pid}')).Get())
+    $found = @(([System.Management.ManagementObjectSearcher]::new('SELECT CreationDate FROM Win32_Process WHERE ProcessId = ${pid}')).Get())
     if ($found.Count -eq 0) { 'gone' } else { 'coarse ' + $found[0]['CreationDate'] }
   } catch { 'unknown ' + $_.Exception.GetType().Name }
 }`;
@@ -2494,6 +2513,55 @@ export async function recoverRun(runDir, {
   }
 }
 
+export { formatWindowsSupervisorInspection };
+
+export function directChildrenOfPid(parentPid, {
+  platform = process.platform, probes = systemProbes, env = process.env,
+  root = repository, cacheKey = identityScratchKey,
+} = {}) {
+  const readOnlyProbes = typeof probes?.readOnlyPowerShell === "function"
+    ? { ...probes, powershell: probes.readOnlyPowerShell }
+    : probes;
+  return queryDirectChildrenOfPid(parentPid, {
+    platform, probes: readOnlyProbes, wmiFileTime, warnWhileBlocking, env, root, cacheKey,
+  });
+}
+
+// One-shot, strictly read-only inspection for an interrupted detached Windows
+// FULL with a missing cleanup receipt. Never mutates run files, never creates
+// PowerShell scratch directories, never takes recovery locks, never kills
+// processes, and never grants gate credit.
+export async function inspectWindowsSupervisor(runDir, {
+  host = processHost(),
+  probes = systemProbes,
+  env = process.env,
+  root = repository,
+  readJson: readJsonFile = readJson,
+  identify,
+  listDirectChildren,
+  now = Date.now(),
+} = {}) {
+  const readOnlyProbes = typeof probes?.readOnlyPowerShell === "function"
+    ? { ...probes, powershell: probes.readOnlyPowerShell }
+    : probes;
+  const identifyExecutor = identify ?? ((pid) => processIdentity(pid, { platform: host.platform, probes: readOnlyProbes, env, root }));
+  const listChildren = listDirectChildren ?? ((pid) => directChildrenOfPid(pid, { platform: host.platform, probes: readOnlyProbes, env, root }));
+  return inspectWindowsSupervisorRun(runDir, {
+    readJson: readJsonFile,
+    recordedExecutor,
+    completionMetadata,
+    host,
+    sameHost,
+    wellFormedHost,
+    wellFormedCreated,
+    sameCreation,
+    identify: identifyExecutor,
+    listDirectChildren: listChildren,
+    stopProtocol,
+    now,
+  });
+}
+
 export async function notifyRun(runDir, env = process.env, send = runCommand, launchRequest) {
   const targetFile = join(runDir, "notification.target.json");
   const messageFile = join(runDir, "notification.message.txt");
@@ -2666,7 +2734,7 @@ async function main(args) {
       : `Stop requested; cleanup and terminal notification are pending. ${runId}\nrequest: ${join(stopped.runDir, "stop.request.json")}\n${stopped.warning ? `warning: ${stopped.warning}\n` : ""}`);
     return;
   }
-  if (["summary", "timings", "notify", "recover", "_run"].includes(mode)) {
+  if (["summary", "timings", "inspect-supervisor", "notify", "recover", "_run"].includes(mode)) {
     if (mode === "summary" && args.length > 1) {
       const runDir = resolve(args.shift());
       let selector, maxChars = diagnosticLimit;
@@ -2686,6 +2754,10 @@ async function main(args) {
     const runDir = resolve(args[0]);
     if (mode === "summary") { process.stdout.write(await summarize(runDir)); return; }
     if (mode === "timings") { process.stdout.write(await formatRunTimings(runDir)); return; }
+    if (mode === "inspect-supervisor") {
+      process.stdout.write(formatWindowsSupervisorInspection(await inspectWindowsSupervisor(runDir)));
+      return;
+    }
     if (mode === "recover") {
       // Only the summary follows: a recovered run is not a run to record again.
       let settled;
@@ -2710,7 +2782,7 @@ async function main(args) {
     catch (error) { throw workerFailure(runDir, error); }
     return;
   }
-  if (!["full", "focused"].includes(mode)) throw usageFailure("usage: test-launcher.mjs full|focused [--input commit] [--request-message-id MESSAGE_ID] [--notify SESSION] [--detach] [--item TEXT] [--next-owner SESSION --next-action TEXT] [--require-binary-env NAME] [-- COMMAND ARGS...] | summary RUN_DIR [--stage NAME --max-chars N] | notify|recover RUN_DIR | stop RUN_ID --reason TEXT --actor TEXT");
+  if (!["full", "focused"].includes(mode)) throw usageFailure("usage: test-launcher.mjs full|focused [--input commit] [--request-message-id MESSAGE_ID] [--notify SESSION] [--detach] [--item TEXT] [--next-owner SESSION --next-action TEXT] [--require-binary-env NAME] [-- COMMAND ARGS...] | summary RUN_DIR [--stage NAME --max-chars N] | inspect-supervisor RUN_DIR | notify|recover RUN_DIR | stop RUN_ID --reason TEXT --actor TEXT");
   let notifyTo, detach = false, item, nextOwner, nextAction, input, requestMessageId;
   const metadataFlags = new Set();
   const requiredBinaryEnv = [];
