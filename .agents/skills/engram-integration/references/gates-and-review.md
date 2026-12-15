@@ -7,21 +7,10 @@ These rules govern verification and review; they grant no commit, push, install,
 Before `READY`, the Coder obtains both reviews and, for changes beyond Markdown, selects [focused checks](../../coder-test-execution/SKILL.md) for the changed behavior. The Merger owns [landing validation](#required-landing-validation-by-changed-surface) on the final candidate. Only the Merger queues `FULL`, including for a single package.
 
 Use the [launcher](../../../../docs/development.md#test-launcher) on the clean commit for each stage.
-- **Merger landing gate:** `node scripts/test-launcher.mjs full --input commit` — runs the full sequence below on a clean candidate commit with complete `source_id` verified at admission, before, and after execution.
+- **Merger landing gate:** `node scripts/test-launcher.mjs full --input commit` — runs the full gate sequence on a clean candidate commit with complete `source_id` verified at admission, before, and after execution.
 - **Coder review check:** `node scripts/test-launcher.mjs focused --input commit -- COMMAND ARGS...` runs a targeted check.
 
-Full gate sequence (Windows replaces `scripts/test-rust.sh` with `pwsh -NoProfile -File scripts/test-rust.ps1`):
-```bash
-cargo fmt --check
-cargo check --all-targets --all-features
-cargo clippy --all-targets --all-features --message-format=json -- --cap-lints warn
-scripts/test-rust.sh
-node --test scripts/test-launcher.test.mjs
-node --test scripts/mcp-dogfood.test.mjs
-node --test scripts/control-dogfood.test.mjs
-node --test scripts/parity.test.mjs
-node scripts/check-doc-links.mjs
-```
+See [Quality gates](../../../../docs/development.md#quality-gates) for the current full-gate stage sequence (defined by `requiredStages()` in `scripts/test-launcher.mjs`).
 
 Run cargo check --all-targets --all-features early as a blocking check. Run Clippy early on each affected platform without promoting warnings to errors. Report its findings with file and line locations, assign their fixes, and fix them next round; Clippy warnings do not block a check-in or landing. Compile errors, nonzero tool failures, builds and tests still block. The Clippy step preserves its actual exit and the run continues after warnings.
 

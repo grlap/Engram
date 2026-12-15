@@ -144,28 +144,51 @@ assumed or measured changes and arrival order do not decide currency. An edit
 whose report names no located source is treated the same way: Git's read of
 the named root decides. An edit outside that root is not seen by this check;
 located foreign and displaced changes retain their separate guards. An edit
-reverted to the checked clean commit before the decision is accepted. Dirty,
-missing, unreachable or different-commit roots refuse, including after a passing
-evaluation and with a cached old completion fingerprint. Complete before removing
-the worktree. An endpoint check cannot prove the absence of transient edits.
+reverted to the checked source before the decision is accepted. For complete
+`source_id` checks, a passing check recorded on a dirty source still supports
+evaluation and completion when the live complete `source_id` matches, while any
+mismatch, missing or unreachable root refuses; for checks already recorded on
+the older commit-only basis, dirty, missing, unreachable or different-commit
+roots refuse, including after a passing evaluation and with a cached old
+completion fingerprint. Complete before removing the worktree. An endpoint
+check cannot prove the absence of transient edits.
 
-The bounded reader checks the registered committed input at the endpoint. It
-requires worktree-top-level equality and a SHA-1 root commit, isolates inherited
-Git redirection and global configuration, and refuses root and child filter
-drivers before the dirt comparison. `git submodule status --recursive` supplies
-initialization and pinned-commit checks, including nested submodules. Every row
-must be clean: an uninitialized, off-pin or conflicted child, or a failed Git
-query such as a missing `.gitmodules` mapping, refuses with its cause and path.
-One root `git status --ignore-submodules=none --untracked-files=all` judges dirt.
-The reader then rechecks root HEAD and worktree/admin paths. It never reads a
-complete file or index list. Ignored generated output stays outside the verdict,
-with no project-specific exception list. Git can hide edits under assume-unchanged
-or skip-worktree flags; this is an accepted limitation of the status check.
-SHA-256 repositories remain unsupported. Git's file-mode and line-ending rules,
-repository ignores, local excludes and attributes, and stat-cache limits remain
-part of this predicate; it is not a raw-byte identity claim. All queries share
-a one-minute deadline and a 1 MiB output bound. Exceeding either reports the
-root unavailable rather than clean.
+The bounded reader observes the registered input at one endpoint through the
+same Git-delta reader exposed by
+[the read-only committed-input command](../development.md#read-only-committed-input-command).
+It checks worktree-top-level equality, resolves an absolute Git executable
+outside the inspected root, removes inherited Git redirection while keeping
+Git's config scopes and effective line-ending, attribute and ignore settings
+(with the reader's fixed per-query overrides), and overrides configured filter
+drivers with `required=true` so active filters fail closed without running
+configured commands (inactive filters do not cause a blanket refusal). One
+porcelain v2 `git status` (`--ignore-submodules=dirty`,
+`--untracked-files=all`) supplies the observed SHA-1 commit that anchors both
+the staged diff comparison and the root tree lookup, with no separate start/end
+HEAD recheck pair, no second endpoint read, and no full file or index listing.
+Submodule checkouts (including nested ones) are selected from `.gitmodules`
+declarations (committed, staged or worktree) and each initialized declared
+child gets its own top-level, filter and status checks: clean on-pin declared
+children admit cleanly, dirty or off-pin declared children report `not_clean`
+with their `gitlinks` entry and digest delta, and a missing or uninitialized
+indexed declared checkout (or malformed `.gitmodules` metadata) refuses as
+`unavailable`. An undeclared gitlink without a `.gitmodules` mapping
+contributes its parent pointer (and parent Git diffs when that pointer changes)
+without inspecting the child checkout's contents or initialization. New checks
+and evaluations compare the full `source_id` (`commit`, `tree` and `git_delta`),
+admitting a matching dirty source when the live complete identity matches,
+while checks already recorded on a commit-only basis keep the older clean-commit
+rule from that same single observation. Ignored generated output stays outside
+the verdict with no project-specific exception list; edits hidden by
+`assume-unchanged` or `skip-worktree` flags and transient change-and-restore
+can be missed; SHA-256 repositories remain unsupported; and Git's file-mode,
+line-ending, ignore, exclude, attribute and stat-cache rules remain part of
+this predicate rather than a raw-byte identity claim. All queries share one
+deadline of up to 60 seconds (capped by any earlier enclosing operation
+deadline, with a 10-second slow-operation warning) and a 1 MiB metadata,
+diagnostic and JSON output bound (unstaged patch bytes stream directly into the
+digest within that same deadline); exceeding either reports the root
+`unavailable`.
 
 Original producer attribution and current operation authority remain separate.
 Work/run, root generation, producer, criterion, kind, pinned-check, evidence-cut,
