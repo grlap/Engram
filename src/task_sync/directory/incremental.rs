@@ -97,14 +97,27 @@ struct KeyedFolderWrite<T> {
 pub(crate) struct FolderWriteReader {
     file: File,
     owner: Option<ObjectId>,
+    path: PathBuf,
 }
 
 impl FolderWriteReader {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn head_key(&mut self) -> Result<Option<(ObjectId, String)>> {
         // Inspect only the bounded header. An older journal without one
         // falls back to the full reader and its original validation.
         let mut prefix = Vec::with_capacity(256);
-        (&mut self.file).take(256).read_to_end(&mut prefix)?;
+        (&mut self.file)
+            .take(256)
+            .read_to_end(&mut prefix)
+            .with_context(|| {
+                format!(
+                    "failed to read retained export journal header at {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                    self.path.display()
+                )
+            })?;
         let Some(prefix) = prefix.strip_prefix(KEYED_JOURNAL_PREFIX) else {
             return Ok(None);
         };
@@ -118,15 +131,37 @@ impl FolderWriteReader {
     }
 
     pub(crate) fn read(mut self) -> Result<FolderWrite> {
-        self.file.rewind()?;
+        self.file.rewind().with_context(|| {
+            format!(
+                "failed to rewind retained export journal at {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                self.path.display()
+            )
+        })?;
         #[cfg(test)]
         FOLDER_WRITE_PAYLOAD_READS.with(|count| count.set(count.get() + 1));
         let mut bytes = Vec::new();
-        self.file.read_to_end(&mut bytes)?;
+        self.file.read_to_end(&mut bytes).with_context(|| {
+            format!(
+                "failed to read retained export journal at {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                self.path.display()
+            )
+        })?;
         let mut write: FolderWrite = if bytes.starts_with(KEYED_JOURNAL_PREFIX) {
-            serde_json::from_slice::<KeyedFolderWrite<FolderWrite>>(&bytes)?.write
+            serde_json::from_slice::<KeyedFolderWrite<FolderWrite>>(&bytes)
+                .with_context(|| {
+                    format!(
+                        "retained export journal at {} is malformed; preserve any loose folder files, restore committed .engram/ from data HEAD if needed, and rebuild the folder export with your original export options (including --include-memories, --branch, or notes flags if used)",
+                        self.path.display()
+                    )
+                })?
+                .write
         } else {
-            serde_json::from_slice(&bytes)?
+            serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "retained export journal at {} is malformed; preserve any loose folder files, restore committed .engram/ from data HEAD if needed, and rebuild the folder export with your original export options (including --include-memories, --branch, or notes flags if used)",
+                    self.path.display()
+                )
+            })?
         };
         write.owner = self.owner;
         Ok(write)
@@ -183,21 +218,62 @@ impl FolderWrite {
         data: &DataWorktree,
         owner: Option<&ObjectId>,
     ) -> Result<Option<FolderWriteReader>> {
-        match File::open(journal_path(data, owner)) {
+        let path = journal_path(data, owner);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(anyhow::Error::from(error).context(format!(
+                    "failed to inspect retained export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                    path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "failed to open retained export journal {}: path is not an ordinary file; move or remove the non-file obstruction at that path and retry",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+        }
+        match File::open(&path) {
             Ok(file) => Ok(Some(FolderWriteReader {
                 file,
                 owner: owner.cloned(),
+                path,
             })),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(anyhow::Error::from(error).context(format!(
+                "failed to open retained export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                path.display()
+            ))),
         }
     }
 
     pub(crate) fn retained_bytes(&self, data: &DataWorktree) -> Result<Option<Vec<u8>>> {
-        match fs::read(journal_path(data, self.owner.as_ref())) {
+        let path = journal_path(data, self.owner.as_ref());
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(anyhow::Error::from(error).context(format!(
+                    "failed to inspect retained export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                    path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "failed to read retained export journal {}: path is not an ordinary file; move or remove the non-file obstruction at that path and retry",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+        }
+        match fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(anyhow::Error::from(error).context(format!(
+                "failed to read retained export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                path.display()
+            ))),
         }
     }
 
@@ -224,6 +300,12 @@ impl FolderWrite {
     pub(crate) fn require_no_unowned_journal(data: &DataWorktree) -> Result<()> {
         let path = journal_path(data, None);
         match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "failed to inspect unowned export journal {}: path is not an ordinary file; move or remove the non-file obstruction at that path and retry",
+                    path.display()
+                );
+            }
             Ok(_) => Err(TaskSyncRefusal::IncrementalBasisUnavailable
                 .invalid(format!(
                     "unowned export journal at {}; finish that interrupted export with its originating store and build",
@@ -231,7 +313,10 @@ impl FolderWrite {
                 ))
                 .into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(anyhow::Error::from(error).context(format!(
+                "failed to inspect unowned export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                path.display()
+            ))),
         }
     }
 
@@ -429,8 +514,14 @@ impl FolderWrite {
     /// # Errors
     /// Refuses I/O failures other than an absent journal.
     pub fn discard(data: &DataWorktree, owner: Option<&ObjectId>) -> Result<()> {
-        match fs::remove_file(journal_path(data, owner)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        let path = journal_path(data, owner);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow::Error::from(error).context(format!(
+                    "failed to remove retained export journal {}; check permissions or move/remove any non-file obstruction at that path and retry",
+                    path.display()
+                )))
+            }
             // The removal is made durable, so a crash cannot bring back a
             // journal of a write already finished or dropped.
             Ok(()) => sync_directory(&data.git_directory),

@@ -3653,3 +3653,86 @@ fn memory_sync_cli_detached_head_and_unknown_task_entry_refusals_name_check_and_
         "rebuild"
     );
 }
+
+#[test]
+fn memory_sync_cli_obstructed_folder_lock_and_journal_refusals_name_check_and_remedy() {
+    let (_owned, marker, home) = setup();
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+
+    work(&home, &marker, &["add", "Seed task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "Shared rule", "--key", "rule"],
+    );
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Initial memory-bearing tip"]);
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+
+    let git_dir_out = std::process::Command::new("git")
+        .current_dir(data)
+        .args(["rev-parse", "--path-format=absolute", "--git-dir"])
+        .output()
+        .unwrap();
+    assert!(git_dir_out.status.success());
+    let data_git_dir =
+        std::path::PathBuf::from(String::from_utf8(git_dir_out.stdout).unwrap().trim());
+
+    work(
+        &home,
+        &marker,
+        &["add", "Change blocked by lock obstruction"],
+    );
+
+    // 1. A directory obstructing `engram-task-sync-folder.lock` must name the
+    // task-sync folder publication lock, the obstructed path, the confirmed
+    // non-file obstruction, and the remedy to move or remove it and retry,
+    // without mutating `.engram/`.
+    let folder_lock = data_git_dir.join("engram-task-sync-folder.lock");
+    if folder_lock.exists() {
+        fs::remove_file(&folder_lock).unwrap();
+    }
+    fs::create_dir(&folder_lock).unwrap();
+    let before_lock = files(&folder);
+    let obstructed_lock = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!obstructed_lock.status.success());
+    let lock_stderr = String::from_utf8_lossy(&obstructed_lock.stderr);
+    assert!(
+        lock_stderr.contains("task-sync folder publication lock")
+            && lock_stderr.contains("engram-task-sync-folder.lock")
+            && lock_stderr.contains("obstructed by a non-file entry")
+            && lock_stderr.contains("move or remove that obstruction")
+            && lock_stderr.contains("retry"),
+        "{lock_stderr}"
+    );
+    assert_eq!(files(&folder), before_lock);
+    fs::remove_dir(&folder_lock).unwrap();
+
+    // 2. A directory obstructing the unowned export journal slot must name the
+    // journal check, obstructed path, and move/remove remedy, leaving `.engram/` intact.
+    let unowned_journal = data_git_dir.join("engram-task-sync-folder-write.json");
+    fs::create_dir(&unowned_journal).unwrap();
+    let before_journal = files(&folder);
+    let obstructed_journal = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!obstructed_journal.status.success());
+    let journal_stderr = String::from_utf8_lossy(&obstructed_journal.stderr);
+    assert!(
+        journal_stderr.contains("unowned export journal")
+            && journal_stderr.contains("engram-task-sync-folder-write.json")
+            && journal_stderr.contains("move or remove the non-file obstruction")
+            && journal_stderr.contains("retry"),
+        "{journal_stderr}"
+    );
+    assert_eq!(files(&folder), before_journal);
+    fs::remove_dir(&unowned_journal).unwrap();
+
+    // 3. Removing the obstructions unblocks the exact same combined refresh export.
+    let refreshed = success(sync_output(&home, &marker, "export", &folder, &export_args));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refreshed.stdout).unwrap()["route"],
+        "incremental"
+    );
+}

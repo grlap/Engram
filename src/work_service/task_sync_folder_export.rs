@@ -40,6 +40,7 @@ use crate::{
         },
         notes::NoteOmissions,
         progress::ExportProfile,
+        setup::PrivateDirectory,
     },
 };
 
@@ -54,23 +55,45 @@ pub(super) struct FolderLock {
 /// # Errors
 /// Refuses while another export or import holds it, and I/O failures.
 pub(super) fn lock_folder(data: &DataWorktree) -> Result<FolderLock> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data.git_directory.join("engram-task-sync-folder.lock"))?;
+    let lock_path = data.git_directory.join("engram-task-sync-folder.lock");
+    let admin = PrivateDirectory::open(&data.git_directory).with_context(|| {
+        format!(
+            "failed to open Git admin directory {} for task-sync folder publication lock; verify data-worktree Git directory permissions and retry",
+            data.git_directory.display()
+        )
+    })?;
+    let file = match admin.open_lock_file(Path::new("engram-task-sync-folder.lock")) {
+        Ok(file) => file,
+        Err(error) => {
+            let non_file = matches!(
+                admin.dir().symlink_metadata("engram-task-sync-folder.lock"),
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file()
+            ) || error.to_string().contains("reparse point");
+            if non_file {
+                return Err(error.context(format!(
+                    "task-sync folder publication lock {} is obstructed by a non-file entry (directory or symlink); move or remove that obstruction at that path and retry",
+                    lock_path.display()
+                )));
+            }
+            return Err(error.context(format!(
+                "failed to open or create task-sync folder publication lock {}; verify Git admin directory permissions and retry",
+                lock_path.display()
+            )));
+        }
+    };
     // Only contention is reported as busy; a lock the filesystem cannot take
     // fails with its own I/O error, which no retry clears.
     let lock = HeldLock::try_acquire(file).map_err(|error| -> anyhow::Error {
         match error {
             std::fs::TryLockError::WouldBlock => TaskSyncRefusal::FolderBusy
                 .invalid(
-                    "another task-sync export or import is running on this data worktree; run this one again when it finishes",
+                    "task-sync folder publication lock is held because another task-sync export or import is running on this data worktree; wait for it to finish and retry",
                 )
                 .into(),
-            std::fs::TryLockError::Error(error) => anyhow::Error::from(error)
-                .context("locking the data worktree's task-sync folder"),
+            std::fs::TryLockError::Error(error) => anyhow::Error::from(error).context(format!(
+                "locking the data worktree's task-sync folder publication lock at {}; verify file-locking access and retry",
+                lock_path.display()
+            )),
         }
     })?;
     Ok(FolderLock { _lock: lock })
@@ -1740,6 +1763,11 @@ impl LocalWorkService {
         export_profile: Option<&ExportProfile>,
         now: DateTime<Utc>,
     ) -> Result<OwnedExportSlot> {
+        let owner = self.folder_write_owner()?;
+        let Some(mut journal) = FolderWrite::open(data, Some(&owner))? else {
+            return Ok(OwnedExportSlot::Inactive);
+        };
+        let journal_path = journal.path().to_path_buf();
         let malformed = || {
             let malformed_memories = include_memories
                 || directory::read_folder_basis(
@@ -1757,12 +1785,9 @@ impl LocalWorkService {
                 )
             };
             OwnedExportSlot::RebuildRequired(changed_folder(&format!(
-                "preserve the malformed proof and run `engram task-sync export DIRECTORY --rebuild{flags}`"
+                "retained export journal at {} is malformed; preserve the malformed proof and run `engram task-sync export DIRECTORY --rebuild{flags}`",
+                journal_path.display()
             )))
-        };
-        let owner = self.folder_write_owner()?;
-        let Some(mut journal) = FolderWrite::open(data, Some(&owner))? else {
-            return Ok(OwnedExportSlot::Inactive);
         };
         let store = self.read_store_at(now)?;
         if let Some((id, fingerprint)) = journal.head_key()?
@@ -1854,10 +1879,15 @@ impl LocalWorkService {
                 tasks.push(document.clone());
             }
         }
+        let tasks_directory = require_tasks_directory(&folder)?;
         let mut missing = Vec::new();
         // A held task's file stays as the other host wrote it, at its size.
         let mut kept_bytes = 0_u64;
         for &id in &pending {
+            if tasks_directory.is_none() {
+                missing.push(id);
+                continue;
+            }
             match on_disk(&folder, id)? {
                 Some((incoming, stored)) => {
                     tasks.push(incoming);
@@ -1904,10 +1934,21 @@ impl LocalWorkService {
             .iter()
             .map(|task| task.id)
             .collect::<std::collections::BTreeSet<_>>();
-        let directory = folder.join("tasks");
-        if directory.try_exists()? {
-            for entry in std::fs::read_dir(&directory)? {
-                let raw_name = entry?.file_name();
+        if let Some(directory) = tasks_directory {
+            for entry in std::fs::read_dir(&directory).with_context(|| {
+                format!(
+                    "failed to list task directory .engram/tasks at {}; check permissions or restore .engram/tasks from data HEAD and retry export",
+                    directory.display()
+                )
+            })? {
+                let raw_name = entry
+                    .with_context(|| {
+                        format!(
+                            "failed to read entry in task directory .engram/tasks at {}; check permissions or restore .engram/tasks from data HEAD and retry export",
+                            directory.display()
+                        )
+                    })?
+                    .file_name();
                 let Some(name) = raw_name.to_str() else {
                     let display = escape_display_path(&raw_name.to_string_lossy());
                     return Err(TaskSyncRefusal::DestinationNonUtf8Name
@@ -2248,9 +2289,26 @@ fn require_unoccupied(
     memories: bool,
 ) -> Result<()> {
     let folder = data.checkout.join(".engram");
-    let tasks = folder.join("tasks");
-    let occupied = folder.join("project.json").try_exists()?
-        || (tasks.try_exists()? && std::fs::read_dir(&tasks)?.next().is_some());
+    let envelope = folder.join("project.json");
+    let has_envelope = envelope.try_exists().with_context(|| {
+        format!(
+            "failed to inspect export envelope .engram/project.json at {}; check permissions or restore .engram/project.json from data HEAD and retry export",
+            envelope.display()
+        )
+    })?;
+    let has_tasks = match require_tasks_directory(&folder)? {
+        Some(tasks) => std::fs::read_dir(&tasks)
+            .with_context(|| {
+                format!(
+                    "failed to list task directory .engram/tasks at {}; check permissions or restore .engram/tasks from data HEAD and retry export",
+                    tasks.display()
+                )
+            })?
+            .next()
+            .is_some(),
+        None => false,
+    };
+    let occupied = has_envelope || has_tasks;
     if !occupied {
         return Ok(());
     }
@@ -2528,7 +2586,9 @@ fn folder_file_bytes(folder: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     let display = escape_display_path(relative);
     match std::fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(anyhow::Error::from(error).context(format!(
+            "failed to inspect task folder file .engram/{display}; check permissions or restore the committed file from data HEAD and retry export"
+        ))),
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
             Err(TaskSyncRefusal::DestinationNotFile
                 .invalid(format!(
@@ -2545,7 +2605,11 @@ fn folder_file_bytes(folder: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
                 ))
                 .into())
         }
-        Ok(_) => Ok(Some(std::fs::read(&file)?)),
+        Ok(_) => Ok(Some(std::fs::read(&file).with_context(|| {
+            format!(
+                "failed to read task folder file .engram/{display}; check permissions or restore the committed file from data HEAD and retry export"
+            )
+        })?)),
     }
 }
 
@@ -2576,6 +2640,37 @@ fn path(id: WorkId) -> String {
     format!("tasks/{}.json", id.0)
 }
 
+fn require_tasks_directory(folder: &Path) -> Result<Option<std::path::PathBuf>> {
+    let directory = folder.join("tasks");
+    match std::fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::Error::from(error).context(format!(
+            "failed to inspect task directory .engram/tasks at {}; check permissions or restore .engram/tasks from data HEAD and retry export",
+            directory.display()
+        ))),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(
+            TaskSyncRefusal::DestinationNotDirectory
+                .invalid(
+                    "task folder .engram/tasks is not an ordinary directory; replace or remove the non-directory entry, commit the repair on the data branch if it is tracked, then retry export",
+                )
+                .into(),
+        ),
+        Ok(_) => Ok(Some(directory)),
+    }
+}
+
+fn task_file_exists(folder: &Path, id: WorkId) -> Result<bool> {
+    let relative = path(id);
+    let target = folder.join(&relative);
+    target.try_exists().with_context(|| {
+        format!(
+            "failed to inspect task file .engram/{} at {}; check permissions or restore the task file from data HEAD and retry export",
+            escape_display_path(&relative),
+            target.display()
+        )
+    })
+}
+
 /// On a rebuild, a held task another host removed, which this host kept
 /// because it worked on it, goes back into the folder with this host's
 /// version once a task the rebuild writes names it: the removal is held again
@@ -2595,9 +2690,10 @@ fn return_named_removals(
         return Ok(());
     };
     let folder = data.checkout.join(".engram");
+    let has_tasks_dir = require_tasks_directory(&folder)?.is_some();
     let mut missing = Vec::new();
     for &id in head.pending.keys() {
-        if !plan.conflicted.contains(&id) && !folder.join(path(id)).try_exists()? {
+        if !plan.conflicted.contains(&id) && (!has_tasks_dir || !task_file_exists(&folder, id)?) {
             missing.push(id);
         }
     }
@@ -2669,9 +2765,10 @@ fn withhold_targets_held_out(
         return Ok(());
     };
     let folder = data.checkout.join(".engram");
+    let has_tasks_dir = require_tasks_directory(&folder)?.is_some();
     let mut missing = Vec::new();
     for &id in head.pending.keys() {
-        if !plan.conflicted.contains(&id) && !folder.join(path(id)).try_exists()? {
+        if !plan.conflicted.contains(&id) && (!has_tasks_dir || !task_file_exists(&folder, id)?) {
             missing.push(id);
         }
     }
@@ -2813,9 +2910,15 @@ impl LocalWorkService {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let folder = data.checkout.join(".engram");
+        let has_tasks_dir = require_tasks_directory(&folder)?.is_some();
         let mut held_documents = BTreeMap::new();
         for &id in head.pending.keys() {
-            held_documents.insert(id, on_disk(&folder, id)?.map(|(document, _)| document));
+            let document = if has_tasks_dir {
+                on_disk(&folder, id)?.map(|(document, _)| document)
+            } else {
+                None
+            };
+            held_documents.insert(id, document);
         }
         let mut written = BTreeMap::new();
         for (relative, bytes) in files {
@@ -2920,13 +3023,17 @@ fn read_on_disk(
     let Some(bytes) = bytes else { return Ok(None) };
     #[cfg(test)]
     FILE_READS.with(|count| count.set(count.get() + 1));
-    let task: TaskDocument =
-        task_sync::parse(&bytes).map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
+    let display = escape_display_path(&relative);
+    let task: TaskDocument = task_sync::parse(&bytes).map_err(|error| {
+        TaskSyncRefusal::InvalidGraph
+            .invalid(format!(
+                "invalid task document at .engram/{display} ({error:#}); restore or repair the task file (commit the repair on the data branch if it is tracked) before retrying export"
+            ))
+    })?;
     if task.id != id {
-        let display = escape_display_path(&relative);
         return Err(TaskSyncRefusal::InvalidGraph
             .invalid(format!(
-                "task filename/id mismatch: .engram/{display} contains task {}; restore the committed task file from the data branch (and commit the repair if committed) or rebuild the folder before retrying export",
+                "task filename/id mismatch: .engram/{display} contains task {}; repair or restore the task file so its filename matches its id (commit the repair on the data branch if it is tracked) before retrying export",
                 task.id.0
             ))
             .into());
