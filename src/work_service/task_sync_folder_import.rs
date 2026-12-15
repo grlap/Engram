@@ -1237,22 +1237,93 @@ impl LocalWorkService {
         let confirmed_comparison = if let (Some(proof), DestinationBasis::Recorded(recorded)) =
             (confirmation, basis)
             && let Some(incremental) = &recorded.incremental
+            && proof.head.profile == recorded.profile
             && proof.head.inventory_root == incremental.inventory_root
             && proof.head.task_count == incremental.task_count
             && proof.head.cut == incremental.cut
         {
-            super::task_sync_folder_export::optional_git_witness(
-                git::read_task_snapshot_bounded(
-                    &data.checkout,
-                    &self.project_id,
-                    &proof.commit,
-                    GIT_DEADLINE,
-                )
-                .map(|snapshot| Some(snapshot.tree)),
-            )?
+            if committed.as_deref() == Some(proof.commit.as_str()) {
+                Some(tree.clone())
+            } else {
+                super::task_sync_folder_export::optional_git_witness(
+                    git::read_task_snapshot_bounded(
+                        &data.checkout,
+                        &self.project_id,
+                        &proof.commit,
+                        GIT_DEADLINE,
+                    )
+                    .map(|snapshot| Some(snapshot.tree)),
+                )?
+            }
         } else {
             None
         };
+        let held_rebuild_comparison = if let (
+            Some((_, expected_head, rebuild_commit)),
+            DestinationBasis::Recorded(recorded),
+        ) = (recovery.retained_rebuild_head.as_ref(), basis)
+            && rebuild
+            && committed.is_some()
+            && expected_head.reason == crate::storage::FolderHeadReason::Rebuild
+            && let Some(incremental) = &recorded.incremental
+            && expected_head.profile == recorded.profile
+            && expected_head.inventory_root == incremental.inventory_root
+            && expected_head.task_count == incremental.task_count
+            && expected_head.cut == incremental.cut
+        {
+            let snapshot_tree = if committed.as_deref() == Some(rebuild_commit.as_str()) {
+                Some(tree.clone())
+            } else {
+                super::task_sync_folder_export::optional_git_witness(
+                    git::read_task_snapshot_bounded(
+                        &data.checkout,
+                        &self.project_id,
+                        rebuild_commit,
+                        GIT_DEADLINE,
+                    )
+                    .map(|snapshot| Some(snapshot.tree)),
+                )?
+            };
+            snapshot_tree
+                .map(|candidate| -> Result<Option<crate::task_sync::TaskTree>> {
+                    let candidate_root = candidate
+                        .tasks
+                        .iter()
+                        .try_fold(InventoryRoot::ZERO, InventoryRoot::including)?;
+                    let count_matches = u64::try_from(candidate.tasks.len())?
+                        == incremental.task_count
+                        && candidate_root == incremental.inventory_root;
+                    Ok(count_matches.then_some(candidate))
+                })
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let owned_rebuild_basis =
+            if rebuild && committed.is_some() && matches!(basis, DestinationBasis::Recorded(_)) {
+                if let Some(tree) = confirmed_comparison.as_ref()
+                    && confirmation.is_some_and(|proof| proof.explicit_rebuild)
+                {
+                    Some(crate::storage::OwnedRebuildSource::Confirmed(tree))
+                } else if let (
+                    Some((expected_head_id, expected_head, _)),
+                    Some(committed_rebuild_tree),
+                ) = (
+                    recovery.retained_rebuild_head.as_ref(),
+                    held_rebuild_comparison.as_ref(),
+                ) {
+                    Some(crate::storage::OwnedRebuildSource::RecordedHead {
+                        expected_head_id,
+                        expected_head,
+                        tree: committed_rebuild_tree,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let empty_options = BTreeMap::new();
         let options = memories.map_or(&empty_options, |memory| memory.options);
         let (outcome, head) = self.import_task_sync_folder_with_head(
@@ -1266,6 +1337,7 @@ impl LocalWorkService {
                 include_memories: memories.is_some(),
                 previous: recorded.as_ref().map(|(id, _)| id),
                 confirmation,
+                owned_rebuild_basis,
                 uncertain_notes: &recovery.uncertain_notes,
                 comparison: confirmed_comparison
                     .as_ref()

@@ -315,6 +315,19 @@ pub fn plan<S: BuildHasher>(
     resolved: &TaskTree,
     membership: &HashSet<WorkId, S>,
 ) -> Result<DeltaPlan, StoreError> {
+    plan_preserving_local(current, resolved, membership, &BTreeSet::new())
+}
+
+/// Like [`plan`], except tasks in `preserve_local` stay untouched as
+/// [`TaskDelta::RetainedLocal`] because the incoming folder carries this
+/// store's own earlier rebuild document for them while local SQLite has
+/// newer post-rebuild edits.
+pub(crate) fn plan_preserving_local<S: BuildHasher>(
+    current: &TaskTree,
+    resolved: &TaskTree,
+    membership: &HashSet<WorkId, S>,
+    preserve_local: &BTreeSet<WorkId>,
+) -> Result<DeltaPlan, StoreError> {
     resolved
         .validate_stored()
         .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
@@ -329,10 +342,14 @@ pub fn plan<S: BuildHasher>(
         .collect::<BTreeMap<_, _>>();
     let mut deltas = BTreeMap::new();
     for held in &current.tasks {
-        let delta = match incoming.get(&held.id.0) {
-            Some(incoming) => compare(held, incoming)?,
-            None if membership.contains(&held.id) => TaskDelta::Deleted,
-            None => TaskDelta::RetainedLocal,
+        let delta = if preserve_local.contains(&held.id) {
+            TaskDelta::RetainedLocal
+        } else {
+            match incoming.get(&held.id.0) {
+                Some(incoming) => compare(held, incoming)?,
+                None if membership.contains(&held.id) => TaskDelta::Deleted,
+                None => TaskDelta::RetainedLocal,
+            }
         };
         deltas.insert(held.id.0, delta);
     }

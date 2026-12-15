@@ -411,6 +411,14 @@ pub(super) fn update_task_sync_folder_receipt_on(
     Ok(())
 }
 
+/// Verified snapshot of this store's own committed rebuild export, used only
+/// to distinguish post-rebuild local edits from genuine peer divergence on the
+/// same task.
+pub(super) struct OwnedRebuildBasis<'a> {
+    pub(super) tree: &'a TaskTree,
+    pub(super) pending: &'a BTreeMap<WorkId, Option<String>>,
+}
+
 /// Applies one complete folder inside the caller's transaction; the public
 /// method owns commit or rollback of that transaction.
 pub(super) fn apply_task_sync_folder_on(
@@ -419,7 +427,13 @@ pub(super) fn apply_task_sync_folder_on(
     idempotency_key: &str,
 ) -> Result<TaskSyncImportResult, StoreError> {
     let request_object = CanonicalObject::freeze(&request)?;
-    apply_task_sync_folder_with_hash_on(transaction, request, idempotency_key, request_object.key())
+    apply_task_sync_folder_with_hash_on(
+        transaction,
+        request,
+        idempotency_key,
+        request_object.key(),
+        None,
+    )
 }
 
 pub(super) fn apply_task_sync_folder_with_hash_on(
@@ -427,6 +441,7 @@ pub(super) fn apply_task_sync_folder_with_hash_on(
     request: TaskSyncFolderApply<'_>,
     idempotency_key: &str,
     request_hash: &ObjectId,
+    owned_basis: Option<&OwnedRebuildBasis<'_>>,
 ) -> Result<TaskSyncImportResult, StoreError> {
     if idempotency_key.trim().is_empty() {
         return Err(invalid("task folder idempotency key is required"));
@@ -487,6 +502,29 @@ pub(super) fn apply_task_sync_folder_with_hash_on(
     super::reconciliation::validate_current_heads_on(transaction, request.project, selected)
         .map_err(super::origin::classify_binding)?;
 
+    // Check any verified rebuild head's pending-task fingerprints inside the
+    // write transaction before accepting a matching live basis or unchanged
+    // fast-path: a local edit that happens to match the carried held document
+    // must still refuse as DivergentPlanning rather than admitting a peer
+    // descendant over the local revision.
+    if let Some(basis) = owned_basis
+        && !basis.pending.is_empty()
+    {
+        let changed_held = super::incremental::held_changed(
+            transaction,
+            request.project,
+            request.profile.include_notes,
+            basis.pending,
+            basis.pending.keys().copied(),
+        )?;
+        if !changed_held.is_empty() {
+            return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+                "task folder import refuses a locally changed planning inventory; resolve against the retained common data commit; {}",
+                conflicting_documents_for(&current.tree, request.tree, &changed_held)?,
+            )));
+        }
+    }
+
     // A head written by a strict delta records no full-folder basis. Its
     // absence never matches: the request's basis is then compared with this
     // folder's freshly computed one, and the head's membership with the tree.
@@ -525,12 +563,16 @@ pub(super) fn apply_task_sync_folder_with_hash_on(
         )?;
         return Ok(result);
     }
-    if current.export_basis != request.export_basis {
-        return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-            "task folder import refuses a locally changed planning inventory; resolve against the retained common data commit; {}",
-            conflicting_documents(&current.tree, request.tree)?,
-        )));
-    }
+    let preserve_local = if current.export_basis == request.export_basis {
+        std::collections::BTreeSet::new()
+    } else {
+        classify_owned_rebuild_local_edits(
+            &current.tree,
+            request.tree,
+            request.export_basis,
+            owned_basis,
+        )?
+    };
     // One folder admission path, including the first --empty-basis import.
     // With no prior baseline, every genuinely incoming identity is new and
     // omitted local work remains outside shared membership.
@@ -538,7 +580,12 @@ pub(super) fn apply_task_sync_folder_with_hash_on(
         .iter()
         .flat_map(|baseline| baseline.tree.tasks.iter().map(|task| task.id))
         .collect::<HashSet<_>>();
-    let plan = folder_plan::plan(&current.tree, request.tree, &membership)?;
+    let plan = folder_plan::plan_preserving_local(
+        &current.tree,
+        request.tree,
+        &membership,
+        &preserve_local,
+    )?;
     apply_planned_changes(
         transaction,
         request,
@@ -550,9 +597,110 @@ pub(super) fn apply_task_sync_folder_with_hash_on(
     )
 }
 
+/// When the store changed locally after its own committed rebuild, admit only
+/// tasks whose incoming document still matches that verified rebuild (leaving
+/// the newer local edit untouched and owed to the next export). Any task where
+/// both this store and a peer changed the task since the rebuild — or any
+/// unverified basis — is still refused as `DivergentPlanning`.
+fn classify_owned_rebuild_local_edits(
+    local: &TaskTree,
+    incoming: &TaskTree,
+    export_basis: &str,
+    owned_basis: Option<&OwnedRebuildBasis<'_>>,
+) -> Result<std::collections::BTreeSet<WorkId>, StoreError> {
+    let refuse_all = || -> Result<std::collections::BTreeSet<WorkId>, StoreError> {
+        Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+            "task folder import refuses a locally changed planning inventory; resolve against the retained common data commit; {}",
+            conflicting_documents(local, incoming)?,
+        )))
+    };
+    let Some(basis) = owned_basis else {
+        return refuse_all();
+    };
+    if basis.tree.project != local.project
+        || documents_fingerprint(&basis.tree.folder_documents()?) != export_basis
+    {
+        return refuse_all();
+    }
+    let local_map = local
+        .tasks
+        .iter()
+        .map(|task| (task.id, task))
+        .collect::<BTreeMap<_, _>>();
+    let basis_map = basis
+        .tree
+        .tasks
+        .iter()
+        .map(|task| (task.id, task))
+        .collect::<BTreeMap<_, _>>();
+    let incoming_map = incoming
+        .tasks
+        .iter()
+        .map(|task| (task.id, task))
+        .collect::<BTreeMap<_, _>>();
+    let mut divergent = std::collections::BTreeSet::new();
+    let mut preserve_local = std::collections::BTreeSet::new();
+    let all_ids = local_map
+        .keys()
+        .chain(basis_map.keys())
+        .chain(incoming_map.keys())
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    for id in all_ids {
+        if basis.pending.contains_key(&id) {
+            continue;
+        }
+        let local_doc = local_map.get(&id).copied();
+        let basis_doc = basis_map.get(&id).copied();
+        let incoming_doc = incoming_map.get(&id).copied();
+        if incoming_doc == basis_doc {
+            if local_doc != basis_doc {
+                if local_doc.is_some() {
+                    preserve_local.insert(id);
+                } else {
+                    divergent.insert(id);
+                }
+            }
+        } else if local_doc != basis_doc {
+            divergent.insert(id);
+        }
+    }
+    if !divergent.is_empty() {
+        return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+            "task folder import refuses a locally changed planning inventory; resolve against the retained common data commit; {}",
+            conflicting_documents_for(local, incoming, &divergent)?,
+        )));
+    }
+    Ok(preserve_local)
+}
+
 /// The stale-basis refusal retains both visible sides of each differing task.
 /// It grants no automatic merge or last-writer-wins policy.
 fn conflicting_documents(local: &TaskTree, incoming: &TaskTree) -> Result<String, StoreError> {
+    let local_map = local
+        .tasks
+        .iter()
+        .map(|task| (task.id, task))
+        .collect::<BTreeMap<_, _>>();
+    let incoming_map = incoming
+        .tasks
+        .iter()
+        .map(|task| (task.id, task))
+        .collect::<BTreeMap<_, _>>();
+    let ids = local_map
+        .keys()
+        .chain(incoming_map.keys())
+        .copied()
+        .filter(|id| local_map.get(id) != incoming_map.get(id))
+        .collect::<std::collections::BTreeSet<_>>();
+    conflicting_documents_for(local, incoming, &ids)
+}
+
+fn conflicting_documents_for(
+    local: &TaskTree,
+    incoming: &TaskTree,
+    ids: &std::collections::BTreeSet<WorkId>,
+) -> Result<String, StoreError> {
     let local = local
         .tasks
         .iter()
@@ -563,17 +711,9 @@ fn conflicting_documents(local: &TaskTree, incoming: &TaskTree) -> Result<String
         .iter()
         .map(|task| (task.id, task))
         .collect::<BTreeMap<_, _>>();
-    let ids = local
-        .keys()
-        .chain(incoming.keys())
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
     let mut count = 0;
     let mut conflicts = Vec::new();
-    for id in ids {
-        if local.get(&id) == incoming.get(&id) {
-            continue;
-        }
+    for &id in ids {
         count += 1;
         if conflicts.len() < super::folder_admission::NAMED_CONFLICT_LIMIT {
             conflicts.push(serde_json::json!({

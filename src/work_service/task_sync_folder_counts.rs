@@ -1026,3 +1026,82 @@ fn a_dropped_exchange_removes_its_home_after_both_hosts_have_used_their_stores()
     drop(exchange);
     assert!(!home.exists(), "{} was left behind", home.display());
 }
+
+#[test]
+fn ordinary_export_after_post_rebuild_basis_import_has_constant_git_starts() {
+    use crate::task_sync::{
+        TaskSyncRefusal::CommitContextRequired,
+        directory::{DestinationBasis, read_folder_basis, write_data_folder},
+    };
+    let mut export_queries = Vec::new();
+    for (size, changed) in [(2_usize, 1_usize), (8, 1), (8, 4)] {
+        let exchange = Exchange::unborn(size);
+        let now = fixture_now;
+        // Seed an existing commit on the data branch so A's first rebuild
+        // produces an unbound FolderHead requiring its saved basis.
+        write_data_folder(&exchange.data(), &exchange.tree, &profile()).unwrap();
+        exchange.commit("Seed existing branch commit");
+
+        let mut ids = Vec::with_capacity(size);
+        for index in 0..size {
+            ids.push(exchange.a.add(&format!("live task {index}")));
+        }
+        let rebuild = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuild.route, "rebuild");
+        let saved_basis = exchange
+            .home
+            .path()
+            .join(format!("basis-{size}-{changed}.json"));
+        fs::copy(exchange.checkout.join(".engram/project.json"), &saved_basis).unwrap();
+        let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved_basis).unwrap()));
+        exchange.commit("Publish rebuilt folder");
+
+        let pre_err = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap_err();
+        assert!(
+            matches!(
+                pre_err.downcast_ref::<crate::storage::StoreError>(),
+                Some(crate::storage::StoreError::TaskSyncRefused {
+                    refusal: CommitContextRequired,
+                    ..
+                })
+            ),
+            "{pre_err:#}"
+        );
+
+        // Local edits occur after the rebuild commit before the basis import.
+        exchange.a.rename(
+            &ids[..changed],
+            &format!("edited after rebuild ({changed})"),
+        );
+        let imported = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert_eq!(imported.route, "rebuild");
+
+        let (phase, queries) = counted_export(&exchange);
+        eprintln!(
+            "ordinary export after post-rebuild basis import: tasks={size} changed={changed} Git starts={queries:?}"
+        );
+        assert_eq!(
+            (phase.route.as_str(), phase.written, phase.removed),
+            ("incremental", changed, 0)
+        );
+        assert_eq!((phase.blob_reads, phase.file_reads), (0, changed));
+        assert!(!queries.contains_key("diff-tree"));
+        export_queries.push(queries);
+    }
+    assert!(
+        export_queries.windows(2).all(|pair| pair[0] == pair[1]),
+        "ordinary export Git starts varied across folder/change counts: {export_queries:?}"
+    );
+}

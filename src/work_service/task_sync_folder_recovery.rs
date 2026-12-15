@@ -1587,6 +1587,7 @@ fn an_interrupted_export_whose_starting_point_was_discarded_is_superseded_by_a_r
             .map(|commit| ExportParent::Commit(commit.to_owned())),
         commit_paths: None,
         published: false,
+        explicit_rebuild: false,
         memory_files: BTreeMap::new(),
         head: serde_json::to_value(&head).unwrap(),
         files,
@@ -5947,4 +5948,592 @@ fn a_competing_data_commit_during_memory_preflight_leaves_no_export_to_replay() 
     assert!(owned_write(&exchange.a.service, data).is_none());
     assert_eq!(preimages(&folder, paths.iter()), before);
     assert!(!folder.join("memories").exists());
+}
+
+#[test]
+fn committed_rebuild_basis_import_handles_dry_run_replay_and_held_tasks_with_post_rebuild_edits() {
+    use crate::{
+        storage::TaskSyncTaskStatus,
+        task_sync::{
+            TaskSyncRefusal::DivergentPlanning,
+            directory::{DestinationBasis, read_folder_basis, write_data_folder},
+        },
+    };
+
+    // Part 1: dry-run parity, real apply, and idempotent repeat on a first-store
+    // unbound rebuild with post-rebuild local edits.
+    {
+        let exchange = Exchange::unborn(1);
+        let service = &exchange.a.service;
+        write_data_folder(&exchange.data(), &exchange.tree, &profile()).unwrap();
+        exchange.commit("Seed prior branch commit");
+        let task = exchange.a.add("First-store rebuilt task");
+        let rebuilt = service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let basis = DestinationBasis::Recorded(Box::new(
+            read_folder_basis(&exchange.checkout.join(".engram/project.json")).unwrap(),
+        ));
+        exchange.commit("Commit first-store rebuild");
+        exchange.a.rename(&[task], "edited locally after rebuild");
+
+        let preview = service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, true, None, now())
+            .unwrap();
+        assert!(preview.result.dry_run);
+        assert!(preview.result.changed);
+        assert!(owned_write(service, &exchange.data()).is_some());
+
+        let applied = service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert!(!applied.result.dry_run);
+        assert_eq!(applied.result.changed, preview.result.changed);
+        assert!(owned_write(service, &exchange.data()).is_none());
+
+        let replayed = service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert_eq!(replayed.result, applied.result);
+        assert!(
+            exchange
+                .a
+                .title(task)
+                .ends_with("edited locally after rebuild")
+        );
+
+        let next = service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!((next.route, next.written), ("incremental", 1));
+    }
+
+    // Part 2: a held task kept during rebuild stays held (never dropped) when a
+    // different task is edited locally after rebuild; editing the held task
+    // itself still refuses as DivergentPlanning.
+    {
+        let (exchange, peer) = Exchange::with_peer(2);
+        let ids = exchange.ids();
+        let held = ids[0];
+        let other = ids[1];
+        let claim = exchange.a.claim(held, now());
+        peer.rename(&[held], "peer edit while held");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer edits held task");
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        let partial = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        assert_eq!(
+            partial
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+
+        let rebuilt = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let basis = DestinationBasis::Recorded(Box::new(
+            read_folder_basis(&exchange.checkout.join(".engram/project.json")).unwrap(),
+        ));
+        exchange.commit("Commit rebuild with held task");
+
+        // Edit the non-held task after rebuild: basis import succeeds, keeps
+        // the held task Held, and queues only `other` for incremental export.
+        exchange.a.rename(&[other], "edited other after rebuild");
+        let preview_ok = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, true, None, now())
+            .unwrap();
+        assert_eq!(
+            preview_ok
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+
+        // Editing the held task locally after rebuild MUST still refuse as
+        // DivergentPlanning on dry-run and real import.
+        let held_title_before = exchange.a.title(held);
+        let revise_held = |title: String, key: &str| {
+            let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+            let current = store.get_work_item(held).unwrap();
+            store
+                .revise_work(
+                    &crate::ReviseWorkRequest {
+                        work_id: held,
+                        expected_revision: current.revision,
+                        patch: crate::WorkRevisionPatch {
+                            title: Some(title),
+                            ..Default::default()
+                        },
+                        authority: crate::WorkPlanningAuthority::Claim {
+                            run_id: claim.run_id,
+                            holder: claim.holder.clone(),
+                            claim_id: claim.claim_id,
+                            claim_fence: claim.fence,
+                        },
+                        actor: crate::ActorContext {
+                            actor_id: "planner".into(),
+                            actor_kind: "test_agent".into(),
+                            assurance: crate::domain::AssuranceLevel::Asserted,
+                            run_id: Some(claim.run_id.0.to_string()),
+                            session_id: Some(claim.holder.clone()),
+                            source_tool: None,
+                            source_skill: None,
+                            provenance_chain: Vec::new(),
+                            reason: "holder planning revision on held task".into(),
+                        },
+                        idempotency_key: key.into(),
+                        updated_at: now(),
+                    },
+                    &crate::DevelopmentNoopRedactor,
+                )
+                .unwrap();
+        };
+        revise_held(
+            format!("{held_title_before} conflicting local edit on held"),
+            "edit-held-title",
+        );
+        let refused = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, DivergentPlanning, &held.0.to_string());
+        // Restore held task's title to verify the held-task preservation path
+        // commits cleanly and exports only `other` incrementally.
+        revise_held(held_title_before, "restore-held-title");
+
+        let imported = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert_eq!(imported.route, "rebuild");
+        assert_eq!(
+            imported
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+        let next = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!((next.route, next.written), ("incremental", 1));
+        assert!(
+            exchange
+                .a
+                .title(other)
+                .ends_with("edited other after rebuild")
+        );
+    }
+
+    // Part 3: an uncommitted (discarded) rebuild NEVER supplies an owned
+    // rebuild basis: an unpublished local edit on task A must not be
+    // overwritten by a peer edit on A when task B also changed locally.
+    {
+        let (exchange, peer) = Exchange::with_peer(2);
+        let ids = exchange.ids();
+        let task_a = ids[0];
+        let task_b = ids[1];
+        exchange.a.rename(&[task_a], "unpublished local edit on A");
+        let rebuilt = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let saved = exchange.root().join("discarded-rebuild-basis.json");
+        fs::copy(exchange.checkout.join(".engram/project.json"), &saved).unwrap();
+        let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+
+        // Discard the rebuild files without committing, advance the data branch
+        // with a peer commit that edits A only, and edit B locally.
+        exchange.git(&["checkout", "--", ".engram"]);
+        peer.rename(&[task_a], "peer edit on A");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer edits A while A's rebuild was discarded");
+        exchange.a.rename(&[task_b], "local edit on B");
+
+        let refused = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, DivergentPlanning, "locally changed planning");
+        assert!(
+            exchange
+                .a
+                .title(task_a)
+                .ends_with("unpublished local edit on A")
+        );
+        assert!(exchange.a.title(task_b).ends_with("local edit on B"));
+    }
+
+    // Part 4: an ordinary bootstrap export (without --rebuild) does NOT gain
+    // the rebuild-basis exception via `import --rebuild --basis`.
+    {
+        let exchange = Exchange::unborn(0);
+        let task = exchange.a.add("Bootstrap task");
+        let exported = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!(exported.route, "bootstrap");
+        let basis = DestinationBasis::Recorded(Box::new(
+            read_folder_basis(&exchange.checkout.join(".engram/project.json")).unwrap(),
+        ));
+        exchange.commit("Commit ordinary bootstrap export");
+        exchange.a.rename(&[task], "edited after bootstrap");
+
+        let refused = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, DivergentPlanning, "locally changed planning");
+        assert!(exchange.a.title(task).ends_with("edited after bootstrap"));
+    }
+}
+
+#[test]
+fn committed_rebuild_basis_import_enforces_git_provenance_for_held_and_unborn_rebuilds() {
+    use crate::{
+        storage::TaskSyncTaskStatus,
+        task_sync::{
+            TaskSyncRefusal::DivergentPlanning,
+            directory::{DestinationBasis, read_folder_basis},
+        },
+    };
+
+    // Part 5: a held-task rebuild that changed only project.json and was
+    // discarded without committing (leaving HEAD at the original parent with
+    // the same task tree) MUST refuse as DivergentPlanning.
+    {
+        let (exchange, peer) = Exchange::with_peer(2);
+        let ids = exchange.ids();
+        let held = ids[0];
+        let other = ids[1];
+        let _claim = exchange.a.claim(held, now());
+        peer.rename(&[held], "peer edit while held");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer edits held task");
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        let partial = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        assert_eq!(
+            partial
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+
+        let rebuilt = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let saved = exchange.root().join("discarded-held-rebuild-basis.json");
+        fs::copy(exchange.checkout.join(".engram/project.json"), &saved).unwrap();
+        let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+
+        // Discard the rebuild envelope without committing, then edit `other`.
+        exchange.git(&["checkout", "--", ".engram"]);
+        exchange
+            .a
+            .rename(&[other], "edited after discarded held rebuild");
+        let refused = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, DivergentPlanning, "locally changed planning");
+        assert!(
+            exchange
+                .a
+                .title(other)
+                .ends_with("edited after discarded held rebuild")
+        );
+    }
+
+    // Part 6: a committed held-task rebuild followed by a descendant peer
+    // commit touching a third unrelated task admits the peer edit, keeps the
+    // held task Held, and keeps this store's post-rebuild edit owed to the
+    // next incremental export.
+    {
+        let (exchange, peer) = Exchange::with_peer(3);
+        let ids = exchange.ids();
+        let held = ids[0];
+        let local_edited = ids[1];
+        let peer_only = ids[2];
+        let _claim = exchange.a.claim(held, now());
+        peer.rename(&[held], "peer edit while held");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer edits held task");
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        let partial = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        assert_eq!(
+            partial
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+
+        let rebuilt = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let saved = exchange.root().join("committed-held-rebuild-basis.json");
+        fs::copy(exchange.checkout.join(".engram/project.json"), &saved).unwrap();
+        let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+        exchange.commit("Commit held-task rebuild");
+
+        // Peer imports the rebuild commit and publishes a disjoint edit on
+        // `peer_only` on top of it, while host A edits `local_edited`.
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        peer.rename(&[peer_only], "peer edit on third task");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer edits unrelated third task on top of held rebuild");
+        exchange
+            .a
+            .rename(&[local_edited], "local edit after held rebuild");
+
+        let imported = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert_eq!(imported.route, "rebuild");
+        assert_eq!(
+            imported
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+        assert!(
+            exchange
+                .a
+                .title(peer_only)
+                .ends_with("peer edit on third task")
+        );
+        assert!(
+            exchange
+                .a
+                .title(local_edited)
+                .ends_with("local edit after held rebuild")
+        );
+        let next = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!((next.route, next.written), ("incremental", 1));
+    }
+
+    // Part 7: an explicit `export --rebuild` on an unborn data branch preserves
+    // explicit rebuild provenance even though its first head is recorded as
+    // `bootstrap`, so post-rebuild local edits still succeed on basis import.
+    {
+        let exchange = Exchange::unborn(0);
+        let task = exchange.a.add("Unborn explicit rebuild task");
+        let exported = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(exported.route, "bootstrap");
+        let basis = DestinationBasis::Recorded(Box::new(
+            read_folder_basis(&exchange.checkout.join(".engram/project.json")).unwrap(),
+        ));
+        exchange.commit("Commit explicit rebuild on unborn branch");
+        exchange
+            .a
+            .rename(&[task], "edited after unborn explicit rebuild");
+
+        let imported = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap();
+        assert_eq!(imported.route, "rebuild");
+        assert!(
+            exchange
+                .a
+                .title(task)
+                .ends_with("edited after unborn explicit rebuild")
+        );
+        let next = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        assert_eq!((next.route, next.written), ("incremental", 1));
+    }
+
+    // Part 8: locally renaming a held task to match the carried peer document
+    // B1 and releasing the claim MUST still fail held_changed as
+    // DivergentPlanning even when the live full-folder fingerprint matches B1
+    // and a peer publishes B2 as a descendant.
+    {
+        let (exchange, peer) = Exchange::with_peer(2);
+        let ids = exchange.ids();
+        let held = ids[0];
+        let claim = exchange.a.claim(held, now());
+        peer.rename(&[held], "B1");
+        let peer_b1_title = peer.title(held);
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer publishes B1 while held");
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        let partial = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        assert_eq!(
+            partial
+                .result
+                .tasks
+                .iter()
+                .find(|task| task.task == held)
+                .unwrap()
+                .status,
+            TaskSyncTaskStatus::Held
+        );
+
+        let rebuilt = exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), true, None, now())
+            .unwrap();
+        assert_eq!(rebuilt.route, "rebuild");
+        let saved = exchange.root().join("held-b1-match-basis.json");
+        fs::copy(exchange.checkout.join(".engram/project.json"), &saved).unwrap();
+        let basis = DestinationBasis::Recorded(Box::new(read_folder_basis(&saved).unwrap()));
+        exchange.commit("Commit held rebuild carrying B1");
+
+        // Peer imports the rebuild and publishes B2 on the same held task.
+        peer.service
+            .import_task_sync_data_folder(&exchange.data(), None, false, false, None, now())
+            .unwrap();
+        peer.rename(&[held], "B2");
+        peer.service
+            .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+            .unwrap();
+        exchange.commit("Peer publishes B2 descendant on held task");
+
+        // Local claim holder renames `held` to match B1, then releases the claim.
+        {
+            let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+            let current = store.get_work_item(held).unwrap();
+            store
+                .revise_work(
+                    &crate::ReviseWorkRequest {
+                        work_id: held,
+                        expected_revision: current.revision,
+                        patch: crate::WorkRevisionPatch {
+                            title: Some(peer_b1_title.clone()),
+                            ..Default::default()
+                        },
+                        authority: crate::WorkPlanningAuthority::Claim {
+                            run_id: claim.run_id,
+                            holder: claim.holder.clone(),
+                            claim_id: claim.claim_id,
+                            claim_fence: claim.fence,
+                        },
+                        actor: crate::ActorContext {
+                            actor_id: "planner".into(),
+                            actor_kind: "test_agent".into(),
+                            assurance: crate::domain::AssuranceLevel::Asserted,
+                            run_id: Some(claim.run_id.0.to_string()),
+                            session_id: Some(claim.holder.clone()),
+                            source_tool: None,
+                            source_skill: None,
+                            provenance_chain: Vec::new(),
+                            reason: "match carried held title locally".into(),
+                        },
+                        idempotency_key: "rename-held-to-b1".into(),
+                        updated_at: now(),
+                    },
+                    &crate::DevelopmentNoopRedactor,
+                )
+                .unwrap();
+        }
+        exchange.a.release(&claim, now());
+
+        let refused = exchange
+            .a
+            .service
+            .import_task_sync_data_folder(&exchange.data(), Some(&basis), true, false, None, now())
+            .unwrap_err();
+        assert_refused(&refused, DivergentPlanning, &held.0.to_string());
+        assert_eq!(exchange.a.title(held), peer_b1_title);
+    }
 }

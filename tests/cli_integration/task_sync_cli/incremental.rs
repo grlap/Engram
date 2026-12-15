@@ -2446,3 +2446,249 @@ fn task_sync_cli_takes_the_merged_choice_and_recovers_a_discarded_exact_export()
     );
     assert_eq!(a.task_file(shared)["title"], "Shared, edited again on A");
 }
+
+#[test]
+fn task_sync_cli_rebuild_basis_import_keeps_post_rebuild_local_edits_owed_for_incremental_export() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let a = Host::new(root, "a");
+    let b = Host::new(root, "b");
+
+    // Seed another store's commit on the data branch so A's first rebuild has
+    // an unbound FolderHead requiring its saved basis before ordinary export.
+    b.work(&["add", "Prior branch task"]);
+    let b_seed = b.sync("export", &[]);
+    assert!(
+        b_seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&b_seed.stderr)
+    );
+    b.commit("Seed prior branch commit");
+    a.merge_from(&b);
+
+    a.work(&["add", "First live task"]);
+    a.work(&["add", "Unchanged live task"]);
+
+    // Run real CLI `task-sync export --rebuild`, save OWN_EXPORT/project.json,
+    // and commit the rebuilt folder.
+    let rebuild_out = a.sync("export", &["--rebuild"]);
+    assert!(
+        rebuild_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let rebuild_receipt: Value = serde_json::from_slice(&rebuild_out.stdout).unwrap();
+    assert_eq!(rebuild_receipt["route"], "rebuild");
+    assert_eq!(rebuild_receipt["task_count"], 2);
+    let saved_basis = root.join("own-rebuild-project.json");
+    fs::copy(a.folder().join("project.json"), &saved_basis).unwrap();
+    let tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
+    let first_id = tasks
+        .iter()
+        .find(|task| task.title == "First live task")
+        .unwrap()
+        .id;
+    let unchanged_id = tasks
+        .iter()
+        .find(|task| task.title == "Unchanged live task")
+        .unwrap()
+        .id;
+    a.commit("Publish rebuilt folder from A");
+
+    // Before the basis import, ordinary export refuses with
+    // task_sync_commit_context_required.
+    let (pre_code, _) = a.refusal("export", &[]);
+    assert_eq!(pre_code, "task_sync_commit_context_required");
+
+    // Local edits happen on the live store after the rebuild is committed:
+    // edit an existing task and add a new task.
+    a.work(&[
+        "update",
+        &first_id.0.to_string(),
+        "--title",
+        "First live task, edited after rebuild",
+    ]);
+    a.work(&["add", "Added after rebuild"]);
+
+    // Real CLI basis import succeeds instead of refusing as divergent planning,
+    // and preserves both post-rebuild local changes untouched in SQLite.
+    let import_out = a.sync(
+        "import",
+        &["--rebuild", "--basis", saved_basis.to_str().unwrap()],
+    );
+    assert!(
+        import_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    let import_receipt: Value = serde_json::from_slice(&import_out.stdout).unwrap();
+    assert_eq!(import_receipt["route"], "rebuild");
+    assert_eq!(import_receipt["task_count"], 2);
+    assert_eq!(a.title(first_id), "First live task, edited after rebuild");
+
+    // The next ordinary CLI export takes the incremental route (no
+    // task_sync_commit_context_required) and writes only the edited + added tasks.
+    let export_out = a.sync("export", &[]);
+    assert!(
+        export_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported: Value = serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(
+        (
+            &exported["route"],
+            &exported["written"],
+            &exported["removed"],
+            &exported["task_count"]
+        ),
+        (&"incremental".into(), &2.into(), &0.into(), &3.into())
+    );
+    assert_eq!(
+        a.task_file(first_id)["title"],
+        "First live task, edited after rebuild"
+    );
+    assert_eq!(a.task_file(unchanged_id)["title"], "Unchanged live task");
+    let after_tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
+    let added = after_tasks
+        .iter()
+        .find(|task| task.title == "Added after rebuild")
+        .expect("added post-rebuild task written by incremental export");
+    assert_eq!(a.title(added.id), "Added after rebuild");
+
+    // Committing the incremental export confirms cleanly on the next export.
+    a.commit("Publish post-rebuild local edits incrementally");
+    let confirm_out = a.sync("export", &[]);
+    assert!(
+        confirm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirm_out.stderr)
+    );
+    let confirmed: Value = serde_json::from_slice(&confirm_out.stdout).unwrap();
+    assert_eq!(
+        (&confirmed["route"], &confirmed["written"]),
+        (&"unchanged".into(), &0.into())
+    );
+    let store =
+        SqliteStore::open(project_database_path(&a.home, &ProjectId(PROJECT.into()))).unwrap();
+    assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn task_sync_cli_rebuild_basis_import_still_refuses_genuine_peer_change_to_same_task() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let a = Host::new(root, "a");
+    let b = Host::new(root, "b");
+
+    a.work(&["add", "Contested task"]);
+    a.work(&["add", "Peer-only task"]);
+    assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
+    a.publish("Seed shared planning");
+    let tasks = directory::read_folder(&a.folder()).unwrap().tree.tasks;
+    let contested = tasks
+        .iter()
+        .find(|task| task.title == "Contested task")
+        .unwrap()
+        .id;
+    let peer_only = tasks
+        .iter()
+        .find(|task| task.title == "Peer-only task")
+        .unwrap()
+        .id;
+    b.merge_from(&a);
+    b.receipt("import", &["--empty-basis"]);
+
+    // Host A rebuilds, saves OWN_EXPORT/project.json, and commits the rebuild.
+    let rebuild_out = a.sync("export", &["--rebuild"]);
+    assert!(
+        rebuild_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let saved_basis = root.join("a-rebuild-project.json");
+    fs::copy(a.folder().join("project.json"), &saved_basis).unwrap();
+    a.commit("Publish rebuild from A");
+
+    // Host B pulls A's rebuild commit and edits Peer-only task first, then
+    // commits a second change editing Contested task.
+    b.merge_from(&a);
+    assert_eq!(b.receipt("import", &[])["route"], "incremental");
+    b.work(&[
+        "update",
+        &peer_only.0.to_string(),
+        "--title",
+        "Peer-only task, edited on B",
+    ]);
+    assert_eq!(b.receipt("export", &[])["route"], "incremental");
+    b.publish("Peer edits Peer-only task");
+    let peer_disjoint_commit = b.head();
+
+    b.work(&[
+        "update",
+        &contested.0.to_string(),
+        "--title",
+        "Contested task, edited on B",
+    ]);
+    assert_eq!(b.receipt("export", &[])["route"], "incremental");
+    b.publish("Peer edits Contested task");
+
+    // Host A edits Contested task locally after its rebuild.
+    a.work(&[
+        "update",
+        &contested.0.to_string(),
+        "--title",
+        "Contested task, edited locally on A",
+    ]);
+
+    // Pull B's commit touching the SAME task Contested: basis import MUST
+    // still refuse as task_sync_divergent_planning.
+    a.merge_from(&b);
+    let (code, message) = a.refusal(
+        "import",
+        &["--rebuild", "--basis", saved_basis.to_str().unwrap()],
+    );
+    assert_eq!(code, "task_sync_divergent_planning", "{message}");
+    assert!(
+        message.contains("Contested task, edited locally on A")
+            && message.contains("Contested task, edited on B"),
+        "{message}"
+    );
+    assert_eq!(a.title(contested), "Contested task, edited locally on A");
+    assert_eq!(a.title(peer_only), "Peer-only task");
+
+    // Resetting the data branch to B's earlier commit (which touched only the
+    // disjoint Peer-only task, leaving Contested equal to A's rebuild) allows
+    // the basis import to admit B's disjoint change while keeping A's local
+    // edit on Contested owed to the next incremental export.
+    a.git(&["reset", "--hard", &peer_disjoint_commit]);
+    let import_out = a.sync(
+        "import",
+        &["--rebuild", "--basis", saved_basis.to_str().unwrap()],
+    );
+    assert!(
+        import_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    assert_eq!(a.title(contested), "Contested task, edited locally on A");
+    assert_eq!(a.title(peer_only), "Peer-only task, edited on B");
+    let export_out = a.sync("export", &[]);
+    assert!(
+        export_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported: Value = serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(
+        (&exported["route"], &exported["written"]),
+        (&"incremental".into(), &1.into())
+    );
+    assert_eq!(
+        a.task_file(contested)["title"],
+        "Contested task, edited locally on A"
+    );
+    let store =
+        SqliteStore::open(project_database_path(&a.home, &ProjectId(PROJECT.into()))).unwrap();
+    assert!(store.verify_all().unwrap().is_healthy());
+}

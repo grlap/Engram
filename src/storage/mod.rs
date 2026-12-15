@@ -35,7 +35,7 @@ pub use work::task_sync::folder_import::{
     FolderCompleteApply, FolderDeltaApply, FolderDeltaOutcome, FolderImportApplied,
 };
 pub(crate) use work::task_sync::folder_import::{
-    FolderDeltaBasis, LegacyFolderWrites, is_local_planning_freshness_refusal,
+    FolderDeltaBasis, LegacyFolderWrites, OwnedRebuildSource, is_local_planning_freshness_refusal,
 };
 pub(crate) use work::task_sync::ledger::custody::Observed as TaskSyncCustodyObservation;
 pub(crate) use work::task_sync::ledger::origin_repositories_on as task_sync_origin_repositories_on;

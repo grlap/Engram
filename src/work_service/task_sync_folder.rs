@@ -390,6 +390,7 @@ impl LocalWorkService {
                         memory_options: options,
                     },
                     head.confirmation,
+                    head.owned_rebuild_basis.as_ref(),
                     matches!(basis, DestinationBasis::Empty).then_some(
                         crate::task_sync::data_worktree::saved_basis_import_command(
                             head.include_memories,
@@ -425,6 +426,7 @@ pub(super) struct CompleteHead<'a> {
     pub include_memories: bool,
     pub previous: Option<&'a crate::ObjectId>,
     pub confirmation: Option<&'a crate::storage::FolderExportConfirmation>,
+    pub owned_rebuild_basis: Option<crate::storage::OwnedRebuildSource<'a>>,
     pub uncertain_notes: &'a BTreeMap<crate::WorkId, BTreeSet<crate::ObjectId>>,
     pub comparison: Option<&'a TaskTree>,
     pub commit: Option<String>,

@@ -112,6 +112,7 @@ pub(crate) struct FolderExportConfirmation {
     pub(crate) commit: String,
     pub(crate) task_bytes: u64,
     pub(crate) changes: BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+    pub(crate) explicit_rebuild: bool,
 }
 
 impl FolderExportConfirmation {

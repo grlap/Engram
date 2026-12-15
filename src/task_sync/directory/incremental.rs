@@ -71,6 +71,10 @@ pub struct FolderWrite {
     /// A finished publication is retained until its commit is confirmed.
     #[serde(default)]
     pub published: bool,
+    /// Whether this export was requested with explicit `--rebuild`, preserved
+    /// even when an unborn branch records its first head as `bootstrap`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_rebuild: bool,
     /// Postimages already admitted by the separate memory publisher.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memory_files: BTreeMap<String, Option<String>>,
@@ -632,6 +636,7 @@ mod interrupted_remedy_tests {
             files: BTreeMap::new(),
             memory_files,
             published: false,
+            explicit_rebuild: false,
         }
     }
 

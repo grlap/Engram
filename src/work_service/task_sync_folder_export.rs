@@ -839,6 +839,7 @@ impl LocalWorkService {
             })),
             commit_paths: None,
             published: false,
+            explicit_rebuild: rebuild,
             memory_files,
         };
         let parent_paths = match parent_paths {
@@ -1072,15 +1073,14 @@ impl LocalWorkService {
         Ok(RetainedExport::Pending(write))
     }
 
-    fn prove_export_commit(
+    fn prove_written_commit(
         &self,
         data: &DataWorktree,
         dirty: &BTreeSet<String>,
         write: &FolderWrite,
-        id: &ObjectId,
         head: &FolderHead,
         allow_descendant: bool,
-    ) -> Result<Option<FolderExportConfirmation>> {
+    ) -> Result<Option<String>> {
         let (Some(tip), Some(parent), Some(paths)) = (
             data.head_commit().filter(|_| dirty.is_empty()),
             &write.parent,
@@ -1139,6 +1139,22 @@ impl LocalWorkService {
         // The proven commit becomes the comparison basis: like every data
         // commit it holds only `.engram/` at its root, inherited entries too.
         data.check_root_tree(commit)?;
+        Ok(Some(commit.to_owned()))
+    }
+
+    fn prove_export_commit(
+        &self,
+        data: &DataWorktree,
+        dirty: &BTreeSet<String>,
+        write: &FolderWrite,
+        id: &ObjectId,
+        head: &FolderHead,
+        allow_descendant: bool,
+    ) -> Result<Option<FolderExportConfirmation>> {
+        let Some(commit) = self.prove_written_commit(data, dirty, write, head, allow_descendant)?
+        else {
+            return Ok(None);
+        };
         let documents = write
             .files
             .iter()
@@ -1163,7 +1179,7 @@ impl LocalWorkService {
             head.reason,
             FolderHeadReason::Bootstrap | FolderHeadReason::Rebuild
         ) {
-            let (paths, bytes, _) = data.committed_task_files(commit)?;
+            let (paths, bytes, _) = data.committed_task_files(&commit)?;
             let count = paths
                 .iter()
                 .filter(|path| path.starts_with(".engram/tasks/"))
@@ -1182,9 +1198,10 @@ impl LocalWorkService {
         Ok(Some(FolderExportConfirmation {
             expected: id.clone(),
             head: head.clone(),
-            commit: commit.to_owned(),
+            commit,
             task_bytes,
             changes: documents,
+            explicit_rebuild: write.explicit_rebuild || head.reason == FolderHeadReason::Rebuild,
         }))
     }
 
@@ -1283,12 +1300,14 @@ impl LocalWorkService {
         } else {
             head.task_bytes
         };
+        let explicit_rebuild = write.explicit_rebuild || head.reason == FolderHeadReason::Rebuild;
         Ok(Some(FolderExportConfirmation {
             expected: id,
             head,
             commit: candidate.to_owned(),
             task_bytes,
             changes: documents,
+            explicit_rebuild,
         }))
     }
 
@@ -1318,6 +1337,7 @@ impl LocalWorkService {
                 replacement_profile,
                 uncertain_notes: BTreeMap::new(),
                 retained_comparison: None,
+                retained_rebuild_head: None,
             };
         let (write, id, head) = match self.owned_export_slot(
             data,
@@ -1387,6 +1407,7 @@ impl LocalWorkService {
                             replacement_profile: Some(head.profile.include_notes),
                             uncertain_notes: BTreeMap::new(),
                             retained_comparison: None,
+                            retained_rebuild_head: None,
                         });
                     }
                     if head.profile.include_notes && {
@@ -1451,6 +1472,13 @@ impl LocalWorkService {
                 );
                 recovery.retained_comparison =
                     self.retained_export_comparison(data, &write, basis)?;
+                let dirty = data.folder_changes_admitted(true)?;
+                if let Some(rebuild_commit) = optional_git_witness(
+                    self.prove_written_commit(data, &dirty, &write, &head, true),
+                )? {
+                    data.check_head()?;
+                    recovery.retained_rebuild_head = Some((id, head.clone(), rebuild_commit));
+                }
                 if head.profile.include_notes {
                     recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
                 }
@@ -1475,6 +1503,7 @@ impl LocalWorkService {
                     replacement_profile: None,
                     uncertain_notes: BTreeMap::new(),
                     retained_comparison: None,
+                    retained_rebuild_head: None,
                 });
             }
             let saved_basis = saved_basis_import_command_for(include_memories, data);
@@ -1503,6 +1532,7 @@ impl LocalWorkService {
                     replacement_profile: None,
                     uncertain_notes: BTreeMap::new(),
                     retained_comparison: None,
+                    retained_rebuild_head: None,
                 });
             }
         }
@@ -1526,6 +1556,7 @@ impl LocalWorkService {
             confirmation: None,
             uncertain_notes,
             retained_comparison,
+            retained_rebuild_head: None,
             owner: None,
             committed_basis: None,
             replacement_profile: None,
@@ -1937,6 +1968,7 @@ pub(super) struct FolderImportRecovery {
     pub(super) replacement_profile: Option<bool>,
     pub(super) uncertain_notes: BTreeMap<WorkId, BTreeSet<ObjectId>>,
     pub(super) retained_comparison: Option<TaskTree>,
+    pub(super) retained_rebuild_head: Option<(ObjectId, FolderHead, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3279,12 +3311,14 @@ impl LocalWorkService {
                 },
             )?;
         let (expected, head) = recorded_head.context("recorded sync export head missing")?;
+        let explicit_rebuild = head.reason == FolderHeadReason::Rebuild;
         Ok(FolderExportConfirmation {
             expected,
             head,
             commit: new_commit.to_owned(),
             task_bytes,
             changes,
+            explicit_rebuild,
         })
     }
 

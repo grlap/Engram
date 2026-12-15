@@ -1068,10 +1068,12 @@ impl LocalWorkService {
                     )?;
                     FolderExportConfirmation {
                         expected: existing_id,
-                        head: existing_head,
+                        head: existing_head.clone(),
                         commit: intent.planned_commit_oid.clone(),
                         task_bytes: intent.task_bytes,
                         changes,
+                        explicit_rebuild: existing_head.reason
+                            == crate::storage::FolderHeadReason::Rebuild,
                     }
                 }
                 Some((existing_id, existing_head))

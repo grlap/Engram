@@ -44,7 +44,7 @@ use crate::{
         TaskSyncTaskStatus,
     },
     task_sync::{
-        TaskDocument, TaskGraphComponent, TaskSyncRefusal,
+        TaskDocument, TaskGraphComponent, TaskSyncRefusal, TaskTree,
         folder_resolution::{
             ComparisonBudget, ComparisonLimit, TaskComparisonOutput, TaskTextOverlap,
         },
@@ -75,6 +75,26 @@ pub(crate) fn is_local_planning_freshness_refusal(error: &StoreError) -> bool {
                     && message.contains(LOCAL_PLANNING_FRESHNESS_MARKER)
         )
     )
+}
+
+/// Provenance for an owned committed rebuild tree passed into a complete
+/// import so post-rebuild local edits stay owed instead of refusing against
+/// this store's own rebuild.
+pub(crate) enum OwnedRebuildSource<'a> {
+    /// Backed by an explicit-rebuild `confirmation`: admitted only when
+    /// `confirm_folder_export_on` succeeds in this transaction for a proof
+    /// produced by an explicit `--rebuild` export.
+    Confirmed(&'a TaskTree),
+    /// Backed by an owned published rebuild `FolderHead` whose `pending` set
+    /// skipped exact journal confirmation, with `tree` read from a Git-verified
+    /// reachable rebuild commit: admitted only when SQLite's current
+    /// `FolderHead`, baseline cut, and feed continuity verify in this
+    /// transaction.
+    RecordedHead {
+        expected_head_id: &'a ObjectId,
+        expected_head: &'a FolderHead,
+        tree: &'a TaskTree,
+    },
 }
 
 /// One complete (enrolment or rebuild) folder import and the folder head it
@@ -410,6 +430,7 @@ impl SqliteStore {
             None,
             None,
             None,
+            None,
             &BTreeMap::new(),
             include_memories,
             false,
@@ -419,12 +440,13 @@ impl SqliteStore {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "complete folder import transaction inputs including optional confirmation, bootstrap guard, basis resolver, uncertain notes and dry-run"
+        reason = "complete folder import transaction inputs including optional confirmation, owned rebuild basis, bootstrap guard, basis resolver, uncertain notes and dry-run"
     )]
     pub(crate) fn apply_task_sync_folder_complete_checked<E: From<StoreError>>(
         &mut self,
         request: FolderCompleteApply<'_>,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
+        owned_rebuild_basis: Option<&OwnedRebuildSource<'_>>,
         empty_basis_recovery: Option<&str>,
         resolve_basis: Option<&dyn Fn() -> Result<String, StoreError>>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
@@ -559,6 +581,64 @@ impl SqliteStore {
             let key = request.operation_key(previous);
             let intent = CanonicalObject::freeze(&request.apply)?;
             let resolved = resolve_basis.map(|resolve| resolve()).transpose()?;
+            let owned_basis = match owned_rebuild_basis {
+                Some(OwnedRebuildSource::Confirmed(tree))
+                    if confirmed.is_some()
+                        && request.commit.is_some()
+                        && confirmation.is_some_and(|proof| proof.explicit_rebuild) =>
+                {
+                    confirmation.map(|proof| super::folder::OwnedRebuildBasis {
+                        tree,
+                        pending: &proof.head.pending,
+                    })
+                }
+                Some(OwnedRebuildSource::RecordedHead {
+                    expected_head_id,
+                    expected_head,
+                    tree,
+                }) if request.commit.is_some()
+                    && previous == Some(expected_head_id)
+                    && current.as_ref() == Some(expected_head)
+                    && expected_head.reason == FolderHeadReason::Rebuild =>
+                {
+                    let baseline_current = match super::folder_head::require_current_baseline_cut(
+                        &transaction,
+                        expected_head,
+                        include_memories,
+                    ) {
+                        Ok(()) => true,
+                        Err(StoreError::TaskSyncRefused {
+                            refusal: TaskSyncRefusal::IncrementalBasisUnavailable,
+                            ..
+                        }) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let continuous = if baseline_current {
+                        let current_cut = producing_origin::cut_on(&transaction, &project)?;
+                        match super::incremental::require_continuous(
+                            &transaction,
+                            &project,
+                            &expected_head.cut,
+                            current_cut.position,
+                            include_memories,
+                        ) {
+                            Ok(()) => true,
+                            Err(StoreError::TaskSyncRefused {
+                                refusal: TaskSyncRefusal::IncrementalBasisUnavailable,
+                                ..
+                            }) => false,
+                            Err(error) => return Err(error.into()),
+                        }
+                    } else {
+                        false
+                    };
+                    continuous.then_some(super::folder::OwnedRebuildBasis {
+                        tree,
+                        pending: &expected_head.pending,
+                    })
+                }
+                _ => None,
+            };
             let apply = TaskSyncFolderApply {
                 export_basis: resolved.as_deref().unwrap_or(request.apply.export_basis),
                 ..request.apply
@@ -568,6 +648,7 @@ impl SqliteStore {
                 apply,
                 &key,
                 intent.key(),
+                owned_basis.as_ref(),
             )?;
             applied_key = Some(key);
             result
