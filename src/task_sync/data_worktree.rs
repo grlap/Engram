@@ -40,6 +40,19 @@ pub(crate) fn custom_branch_flag(branch: Option<&str>) -> String {
     }
 }
 
+fn branch_not_attached_message(prefix: &str, reference: &str, observed: Option<&str>) -> String {
+    let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+    let safe_branch = format_cli_arg_or_placeholder(branch, "BRANCH");
+    match observed {
+        Some(current) => format!(
+            "{prefix}; data worktree is not attached to the selected data branch (expected {reference}, observed {current}); attach the selected project's `{DIRECTORY_NAME}` data worktree to `{safe_branch}` (for example `git -C DATA_WORKTREE checkout {safe_branch}`, where `DATA_WORKTREE` is the selected project checkout's `{DIRECTORY_NAME}` directory) and retry"
+        ),
+        None => format!(
+            "{prefix}; data worktree is not attached to the selected data branch (expected {reference}); reattach the selected project's `{DIRECTORY_NAME}` data worktree to `{safe_branch}` (for example `git -C DATA_WORKTREE checkout {safe_branch}`, where `DATA_WORKTREE` is the selected project checkout's `{DIRECTORY_NAME}` directory) and retry"
+        ),
+    }
+}
+
 /// Format CLI option suffixes for `engram task-sync export` remedies.
 ///
 /// Guarantees `--include-notes` is always paired with `--origin-machine`
@@ -924,7 +937,8 @@ impl DataWorktree {
                 DirectCommitResolution::Unborn => None,
                 DirectCommitResolution::HeadDetachedOrMoved(_) => {
                     anyhow::bail!(
-                        "selected branch changed; data worktree is not attached to the selected data branch"
+                        "{}",
+                        branch_not_attached_message("selected branch changed", &reference, None)
                     );
                 }
             };
@@ -1268,7 +1282,12 @@ impl DataWorktree {
             .as_bytes();
         ensure!(
             status_head == Some(expected_branch),
-            "selected branch changed; data worktree HEAD changed during observation; data worktree is not attached to the selected data branch"
+            "{}",
+            branch_not_attached_message(
+                "selected branch changed; data worktree HEAD changed during observation",
+                &self.reference,
+                None,
+            )
         );
         ensure!(
             status_oid == Some(expected_oid),
@@ -2595,11 +2614,17 @@ fn ensure_attached_head_target_within(
 ) -> Result<()> {
     match read_immediate_head_target_within(checkout, git_directory, budget)?.as_deref() {
         Some(current) if current == reference => Ok(()),
-        Some(_) => anyhow::bail!(
-            "selected branch changed; data worktree is not attached to the selected data branch"
+        Some(current) => anyhow::bail!(
+            "{}",
+            branch_not_attached_message("selected branch changed", reference, Some(current))
         ),
         None => anyhow::bail!(
-            "selected branch changed; data worktree HEAD is detached (symbolic-ref required); data worktree is not attached to the selected data branch"
+            "{}",
+            branch_not_attached_message(
+                "selected branch changed; data worktree HEAD is detached (symbolic-ref required)",
+                reference,
+                None,
+            )
         ),
     }
 }
@@ -3516,7 +3541,8 @@ fn resolve_direct_commit_ref_impl(
             ensure!(
                 read_immediate_head_target_within(root, git_directory, budget)?.as_deref()
                     == Some(reference),
-                "selected branch changed; data worktree is not attached to the selected data branch"
+                "{}",
+                branch_not_attached_message("selected branch changed", reference, None)
             );
         }
     }
@@ -3621,7 +3647,8 @@ fn verify_unborn_head_attachment_within(
             {
                 ensure!(
                     allow_reftable_retry,
-                    "HEAD changed since observation; data worktree is not attached to the selected data branch"
+                    "{}",
+                    branch_not_attached_message("HEAD changed since observation", reference, None)
                 );
                 let fresh_before =
                     read_reftable_tables_list(git_directory, common_directory, budget)?;
@@ -3630,7 +3657,8 @@ fn verify_unborn_head_attachment_within(
                         && read_immediate_head_target_within(root, git_directory, budget)?
                             .as_deref()
                             == Some(reference),
-                    "HEAD changed since observation; data worktree is not attached to the selected data branch"
+                    "{}",
+                    branch_not_attached_message("HEAD changed since observation", reference, None)
                 );
                 ensure!(
                     query_within(root, &["symbolic-ref", "--quiet", "HEAD"], false, budget)?
@@ -3654,7 +3682,8 @@ fn verify_unborn_head_attachment_within(
                 ensure!(
                     read_reftable_tables_list(git_directory, common_directory, budget)?.as_ref()
                         == fresh_before.as_ref(),
-                    "HEAD changed since observation; data worktree is not attached to the selected data branch"
+                    "{}",
+                    branch_not_attached_message("HEAD changed since observation", reference, None)
                 );
             }
         }
@@ -3665,7 +3694,8 @@ fn verify_unborn_head_attachment_within(
             ensure!(
                 read_immediate_head_target_within(root, git_directory, budget)?.as_deref()
                     == Some(reference),
-                "HEAD changed since observation; data worktree is not attached to the selected data branch"
+                "{}",
+                branch_not_attached_message("HEAD changed since observation", reference, None)
             );
         }
         HeadAttachment::Resolved {
@@ -4465,6 +4495,30 @@ mod remedy_flag_tests {
         assert_eq!(
             saved_basis_import_command_for(true, Some("team-data")),
             "engram task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json --include-memories --branch team-data"
+        );
+        let detached = branch_not_attached_message(
+            "selected branch changed; data worktree HEAD is detached (symbolic-ref required)",
+            "refs/heads/engram-data",
+            None,
+        );
+        assert!(
+            detached.contains("not attached to the selected data branch")
+                && detached.contains("expected refs/heads/engram-data")
+                && detached.contains("`git -C DATA_WORKTREE checkout engram-data`")
+                && detached.contains("`.engram-data` directory")
+                && detached.contains("and retry"),
+            "{detached}"
+        );
+        let wrong_branch = branch_not_attached_message(
+            "selected branch changed",
+            "refs/heads/@engramReviewBranch",
+            Some("refs/heads/other"),
+        );
+        assert!(
+            wrong_branch.contains("observed refs/heads/other")
+                && wrong_branch.contains("`git -C DATA_WORKTREE checkout BRANCH`")
+                && !wrong_branch.contains("checkout @engramReviewBranch"),
+            "{wrong_branch}"
         );
     }
 }

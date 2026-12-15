@@ -1876,16 +1876,25 @@ impl LocalWorkService {
         let directory = folder.join("tasks");
         if directory.try_exists()? {
             for entry in std::fs::read_dir(&directory)? {
-                let name = entry?.file_name();
-                let name = name.to_str().context("task file name is not UTF-8")?;
+                let raw_name = entry?.file_name();
+                let Some(name) = raw_name.to_str() else {
+                    let display = escape_display_path(&raw_name.to_string_lossy());
+                    return Err(TaskSyncRefusal::DestinationNonUtf8Name
+                        .invalid(format!(
+                            "task file name is not UTF-8 under .engram/tasks ({display}); remove or move the non-UTF-8 entry out of .engram/tasks, commit the removal on the data branch if it is tracked, then retry export"
+                        ))
+                        .into());
+                };
                 let id = name
                     .strip_suffix(".json")
                     .and_then(|id| uuid::Uuid::parse_str(id).ok())
                     .map(WorkId)
                     .filter(|id| name == format!("{}.json", id.0))
                     .ok_or_else(|| {
-                        TaskSyncRefusal::DestinationUnknownEntry
-                            .invalid("the task folder holds an entry the format does not define")
+                        let display = escape_display_path(name);
+                        TaskSyncRefusal::DestinationUnknownEntry.invalid(format!(
+                            "the task folder holds an entry the format does not define: .engram/tasks/{display}; remove or move that entry out of .engram/tasks (only canonical `<uuid>.json` task files are allowed), commit the removal on the data branch if it is tracked, then retry export"
+                        ))
                     })?;
                 if !kept.contains(&id) {
                     files.insert(path(id), None);
@@ -2470,19 +2479,38 @@ fn fingerprint_path(folder: &Path, relative: &str) -> Result<Option<String>> {
         .map(fingerprint))
 }
 
+fn escape_display_path(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn folder_file_bytes(folder: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     let file = folder.join(relative);
+    let display = escape_display_path(relative);
     match std::fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
             Err(TaskSyncRefusal::DestinationNotFile
-                .invalid("task folder entry must be an ordinary file")
+                .invalid(format!(
+                    "task folder entry must be an ordinary file: .engram/{display}; replace or remove the non-regular entry in the data worktree, commit the repair on the data branch if it is tracked, then retry export"
+                ))
                 .into())
         }
         Ok(meta) if meta.len() > directory::MAX_FILE_BYTES => {
             Err(TaskSyncRefusal::DestinationFileLimit
-                .invalid("task folder file is larger than the per-file limit")
+                .invalid(format!(
+                    "task folder file is larger than the per-file limit: .engram/{display} ({} bytes > {} bytes); restore or reduce the oversized file in the data worktree, commit the repair on the data branch if it is tracked, then retry export",
+                    meta.len(),
+                    directory::MAX_FILE_BYTES
+                ))
                 .into())
         }
         Ok(_) => Ok(Some(std::fs::read(&file)?)),
@@ -2863,8 +2891,12 @@ fn read_on_disk(
     let task: TaskDocument =
         task_sync::parse(&bytes).map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
     if task.id != id {
+        let display = escape_display_path(&relative);
         return Err(TaskSyncRefusal::InvalidGraph
-            .invalid("task filename/id mismatch")
+            .invalid(format!(
+                "task filename/id mismatch: .engram/{display} contains task {}; restore the committed task file from the data branch (and commit the repair if committed) or rebuild the folder before retrying export",
+                task.id.0
+            ))
             .into());
     }
     Ok(Some((task, u64::try_from(stored)?, fingerprint(&bytes))))
@@ -3433,10 +3465,14 @@ pub(super) fn stored_task_bytes(folder: &Path) -> Result<u64> {
     }
     let mut total = 0_u64;
     for entry in std::fs::read_dir(&tasks)? {
-        let meta = std::fs::symlink_metadata(entry?.path())?;
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
         if !meta.is_file() || meta.file_type().is_symlink() {
+            let display = escape_display_path(&entry.file_name().to_string_lossy());
             return Err(TaskSyncRefusal::DestinationNotFile
-                .invalid("task folder entry must be an ordinary file")
+                .invalid(format!(
+                    "task folder entry must be an ordinary file: .engram/tasks/{display}; restore or replace the non-regular entry in .engram/tasks, commit the repair on the data branch if it is tracked, then retry import"
+                ))
                 .into());
         }
         total = total.saturating_add(meta.len());

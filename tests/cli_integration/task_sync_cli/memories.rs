@@ -3557,3 +3557,99 @@ fn memory_sync_cli_command_admits_once_on_success_and_refusal_without_unrelated_
         assert!(count_head_revalidations(&import_starts) <= 2);
     }
 }
+
+#[test]
+fn memory_sync_cli_detached_head_and_unknown_task_entry_refusals_name_check_and_remedy() {
+    let (_owned, marker, home) = setup();
+    let folder = data_worktree::folder(&marker);
+    let data = folder.parent().unwrap();
+    let export_args = ["--include-memories", "--json"];
+
+    work(&home, &marker, &["add", "Seed task"]);
+    work(
+        &home,
+        &marker,
+        &["remember", "Shared rule", "--key", "rule"],
+    );
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Initial memory-bearing tip"]);
+    success(sync_output(&home, &marker, "export", &folder, &export_args));
+
+    // 1. Detached HEAD at the memory-bearing tip must name both the detached
+    // branch-attachment check and a concrete reattach-and-retry remedy.
+    work(&home, &marker, &["add", "Change while detached"]);
+    git(data, &["checkout", "--detach", "HEAD"]);
+    let before_detached = files(&folder);
+    let detached = sync_output(&home, &marker, "export", &folder, &export_args);
+    assert!(!detached.status.success());
+    let detached_stderr = String::from_utf8_lossy(&detached.stderr);
+    assert!(
+        detached_stderr.contains("data worktree HEAD is detached")
+            && detached_stderr.contains("not attached to the selected data branch")
+            && detached_stderr.contains("expected refs/heads/engram-data")
+            && detached_stderr.contains("git -C DATA_WORKTREE checkout engram-data")
+            && detached_stderr.contains("`.engram-data` directory")
+            && detached_stderr.contains("and retry"),
+        "{detached_stderr}"
+    );
+    assert_eq!(files(&folder), before_detached);
+
+    // Executing the printed reattach remedy against the selected data checkout unblocks export.
+    git(data, &["checkout", "engram-data"]);
+    let reattached = success(sync_output(&home, &marker, "export", &folder, &export_args));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reattached.stdout).unwrap()["route"],
+        "incremental"
+    );
+    git(data, &["add", "--", ".engram"]);
+    git(data, &["commit", "-m", "Commit refresh after reattaching"]);
+
+    // 2. Combined rebuild with a tracked unknown file under `.engram/tasks/`
+    // must name the offending path and direct removing it and committing the
+    // removal on the data branch before retrying export.
+    let stray_file = folder.join("tasks").join("stray.txt");
+    fs::write(&stray_file, b"unexpected task entry\n").unwrap();
+    git(data, &["add", "--", ".engram/tasks/stray.txt"]);
+    git(data, &["commit", "-m", "Commit stray task entry"]);
+    let before_stray = files(&folder);
+    let unknown = sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &["--rebuild", "--include-memories", "--json"],
+    );
+    assert!(!unknown.status.success());
+    let unknown_error = refusal_json(&unknown);
+    assert_eq!(
+        unknown_error["error"]["code"], "task_sync_destination_unknown_entry",
+        "{unknown_error}"
+    );
+    let unknown_reason = unknown_error["error"]["details"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        unknown_reason.contains(".engram/tasks/stray.txt")
+            && unknown_reason.contains("remove or move")
+            && unknown_reason.contains("commit the removal on the data branch if it is tracked")
+            && unknown_reason.contains("retry export"),
+        "{unknown_reason}"
+    );
+    assert_eq!(files(&folder), before_stray);
+
+    // Removing the offending tracked entry and committing the removal unblocks rebuild.
+    git(data, &["rm", "--", ".engram/tasks/stray.txt"]);
+    git(data, &["commit", "-m", "Remove stray task entry"]);
+    let rebuilt = success(sync_output(
+        &home,
+        &marker,
+        "export",
+        &folder,
+        &["--rebuild", "--include-memories", "--json"],
+    ));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rebuilt.stdout).unwrap()["route"],
+        "rebuild"
+    );
+}
