@@ -136,14 +136,18 @@ fn read_memory_snapshot_inner(
 )> {
     let reader = Reader::new(repository, project)?;
     let commit = reader.commit_object(commit, "memory export basis")?;
-    let roots = reader.entries(&commit.tree, &[".engram"])?;
+    let roots = reader
+        .entries(&commit.tree, &[".engram"])
+        .map_err(|error| augment_memory_basis_root_listing_error(error, &commit.oid))?;
     let Some(root) = roots.first() else {
         return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     };
     if root.kind != "tree" || root.mode != "040000" {
         return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     }
-    let children = reader.entries(&root.oid, &[])?;
+    let children = reader
+        .entries(&root.oid, &[])
+        .map_err(|error| augment_memory_basis_root_listing_error(error, &commit.oid))?;
     if !children.iter().any(|entry| entry.name == "memories") {
         return Ok((BTreeMap::default(), BTreeMap::default(), 0));
     }
@@ -259,7 +263,9 @@ pub(crate) fn validate_evidence_at(
 ) -> Result<()> {
     let reader = Reader::bounded(repository, project, deadline)?;
     let commit = reader.commit_object(commit, "fast-forward evidence validation")?;
-    let roots = reader.entries(&commit.tree, &[".engram"])?;
+    let roots = reader
+        .entries(&commit.tree, &[".engram"])
+        .map_err(|error| augment_memory_basis_root_listing_error(error, &commit.oid))?;
     let Some(root) = roots.first() else {
         return Ok(());
     };
@@ -286,7 +292,9 @@ fn read_selected(
     let commit = reader.commit_object(commit, "cold audit")?;
     let (envelope, mut metadata_bytes, memory_profile) =
         reader.metadata_with_size(&commit.tree, project)?;
-    let roots = reader.entries(&commit.tree, &[".engram"])?;
+    let roots = reader
+        .entries(&commit.tree, &[".engram"])
+        .map_err(|error| augment_memory_basis_root_listing_error(error, &commit.oid))?;
     // metadata_with_size has already checked this exact immutable root's mode.
     let root = roots.first().context("task snapshot root disappeared")?;
     let entries = reader.entries(&root.oid, &[])?;
@@ -372,4 +380,229 @@ fn read_selected(
         memories: histories,
         memory_bytes,
     })
+}
+
+fn augment_memory_basis_root_listing_error(
+    error: anyhow::Error,
+    commit_oid: &str,
+) -> anyhow::Error {
+    if let Some(crate::storage::StoreError::TaskSyncRefused {
+        refusal: TaskSyncRefusal::DestinationNonUtf8Name,
+        inner,
+    }) = error.downcast_ref::<crate::storage::StoreError>()
+    {
+        let text = inner.to_string();
+        let problem = text
+            .strip_suffix(delta::NON_UTF8_GIT_PATH_REMEDY_SUFFIX)
+            .unwrap_or(text.as_str());
+        return TaskSyncRefusal::DestinationNonUtf8Name
+            .invalid(format!(
+                "committed memory export basis check at {commit_oid}: {problem} while listing committed .engram/ tree; rename or remove the non-UTF-8 entry under .engram/ on the data branch, commit the repair, then retry"
+            ))
+            .into();
+    }
+    if let Some(crate::storage::StoreError::TaskSyncRefused {
+        refusal: TaskSyncRefusal::InvalidGraph,
+        inner,
+    }) = error.downcast_ref::<crate::storage::StoreError>()
+    {
+        let text = inner.to_string();
+        let problem = text
+            .strip_suffix(delta::INVALID_GRAPH_GIT_OBJECTS_REMEDY_SUFFIX)
+            .unwrap_or(text.as_str());
+        return TaskSyncRefusal::InvalidGraph
+            .invalid(format!(
+                "committed memory export basis check at {commit_oid} failed while listing committed .engram/ tree ({problem}); verify or repair the data branch Git objects, commit the repair if needed, then retry"
+            ))
+            .into();
+    }
+    if matches!(
+        error.downcast_ref::<super::QueryFailure>(),
+        Some(super::QueryFailure::OutputLimit)
+    ) {
+        return error.context(format!(
+            "committed memory export basis check at {commit_oid}: Git listing of committed .engram/ tree exceeded output byte bound; reduce committed entries directly under .engram/ on the data branch, commit the repair, then retry"
+        ));
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    fn git_output(repo: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> String {
+        let mut command = Command::new("git");
+        command.current_dir(repo).args(args);
+        if stdin_bytes.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn git");
+        if let Some(bytes) = stdin_bytes {
+            child
+                .stdin
+                .as_mut()
+                .expect("git stdin")
+                .write_all(bytes)
+                .expect("write stdin");
+        }
+        let output = child.wait_with_output().expect("wait git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git oid stdout")
+            .trim()
+            .to_owned()
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git_output(dir.path(), &["init", "-q"], None);
+        dir
+    }
+
+    fn hash_blob(repo: &Path, content: &[u8]) -> String {
+        git_output(repo, &["hash-object", "-w", "--stdin"], Some(content))
+    }
+
+    fn mktree(repo: &Path, entries: &[(&str, &str, &str, &[u8])]) -> String {
+        let mut payload = Vec::new();
+        for (mode, kind, oid, name) in entries {
+            payload.extend_from_slice(format!("{mode} {kind} {oid}\t").as_bytes());
+            payload.extend_from_slice(name);
+            payload.push(0);
+        }
+        git_output(repo, &["mktree", "-z"], Some(&payload))
+    }
+
+    fn commit_tree(repo: &Path, tree_oid: &str) -> String {
+        let mut command = Command::new("git");
+        command
+            .current_dir(repo)
+            .args(["commit-tree", tree_oid, "-m", "fixture"])
+            .env("GIT_AUTHOR_NAME", "Engram Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Engram Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com");
+        let output = command.output().expect("commit-tree");
+        assert!(
+            output.status.success(),
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("commit oid")
+            .trim()
+            .to_owned()
+    }
+
+    fn project_envelope_bytes(project: &ProjectId) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": crate::task_sync::FORMAT,
+            "project_id": project.0,
+            "export_profile": {
+                "include_notes": false,
+                "include_history": false
+            },
+            "memory_profile": {
+                "format": "engram.memory.directory.v1"
+            }
+        }))
+        .expect("project envelope json")
+    }
+
+    #[test]
+    fn committed_non_utf8_entry_under_engram_root_refuses_with_memory_basis_check_entry_and_remedy()
+    {
+        let repo = init_repo();
+        let project = ProjectId("test/project".into());
+        let project_blob = hash_blob(repo.path(), &project_envelope_bytes(&project));
+        let dummy_blob = hash_blob(repo.path(), b"{}\n");
+        let memories_tree = mktree(repo.path(), &[]);
+        let engram_tree = mktree(
+            repo.path(),
+            &[
+                ("100644", "blob", &project_blob, b"project.json"),
+                ("040000", "tree", &memories_tree, b"memories"),
+                ("100644", "blob", &dummy_blob, b"bad;x\xffentry"),
+            ],
+        );
+        let root_tree = mktree(repo.path(), &[("040000", "tree", &engram_tree, b".engram")]);
+        let commit_oid = commit_tree(repo.path(), &root_tree);
+
+        let error = read_memory_snapshot_with_blobs(repo.path(), &project, &commit_oid)
+            .expect_err("non-UTF-8 committed entry under .engram/ must refuse");
+        let store = error
+            .downcast_ref::<crate::storage::StoreError>()
+            .expect("TaskSyncRefused store error");
+        assert!(
+            matches!(
+                store,
+                crate::storage::StoreError::TaskSyncRefused {
+                    refusal: TaskSyncRefusal::DestinationNonUtf8Name,
+                    ..
+                }
+            ),
+            "{store}"
+        );
+        let text = store.to_string();
+        assert!(
+            text.contains(&format!(
+                "committed memory export basis check at {commit_oid}"
+            )) && text.contains("bad;x\\xffentry")
+                && text.contains(".engram/")
+                && text.contains("rename or remove")
+                && text.contains("commit the repair"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn committed_non_utf8_entry_under_memories_refuses_with_check_entry_and_remedy() {
+        let repo = init_repo();
+        let project = ProjectId("test/project".into());
+        let project_blob = hash_blob(repo.path(), &project_envelope_bytes(&project));
+        let dummy_blob = hash_blob(repo.path(), b"{}\n");
+        let memories_tree = mktree(repo.path(), &[("100644", "blob", &dummy_blob, b"key\xfe")]);
+        let engram_tree = mktree(
+            repo.path(),
+            &[
+                ("100644", "blob", &project_blob, b"project.json"),
+                ("040000", "tree", &memories_tree, b"memories"),
+            ],
+        );
+        let root_tree = mktree(repo.path(), &[("040000", "tree", &engram_tree, b".engram")]);
+        let commit_oid = commit_tree(repo.path(), &root_tree);
+
+        let error = read_memory_snapshot_with_blobs(repo.path(), &project, &commit_oid)
+            .expect_err("non-UTF-8 committed entry under .engram/memories/ must refuse");
+        let store = error
+            .downcast_ref::<crate::storage::StoreError>()
+            .expect("TaskSyncRefused store error");
+        assert!(
+            matches!(
+                store,
+                crate::storage::StoreError::TaskSyncRefused {
+                    refusal: TaskSyncRefusal::DestinationNonUtf8Name,
+                    ..
+                }
+            ),
+            "{store}"
+        );
+        let text = store.to_string();
+        assert!(
+            text.contains("committed memory basis check")
+                && text.contains("key\\xfe")
+                && text.contains(".engram/memories")
+                && text.contains("rename or remove")
+                && text.contains("commit the repair"),
+            "{text}"
+        );
+    }
 }

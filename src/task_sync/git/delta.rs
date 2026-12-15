@@ -2063,7 +2063,9 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     for record in nul_records(bytes)? {
-        let (header, name) = record.split_once('\t').context("invalid Git tree entry")?;
+        let (header, name) = record
+            .split_once('\t')
+            .ok_or_else(|| TaskSyncRefusal::InvalidGraph.invalid("invalid Git tree entry"))?;
         let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
         if !(3..=4).contains(&fields.len()) {
             return Err(TaskSyncRefusal::InvalidGraph
@@ -2239,19 +2241,53 @@ pub(super) fn task_path(path: &str) -> Result<WorkId> {
     }
 }
 
+pub(super) const NON_UTF8_GIT_PATH_REMEDY_SUFFIX: &str =
+    "; rename or remove the non-UTF-8 entry on the data branch, commit the repair, then retry";
+pub(super) const INVALID_GRAPH_GIT_OBJECTS_REMEDY_SUFFIX: &str =
+    "; verify the local data-branch Git objects and retry";
+
 fn nul_records(bytes: &[u8]) -> Result<Vec<&str>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = bytes
-        .strip_suffix(&[0])
-        .ok_or_else(|| TaskSyncRefusal::InvalidGraph.invalid("Git records must end with NUL"))?;
+    let bytes = bytes.strip_suffix(&[0]).ok_or_else(|| {
+        let tail = bytes
+            .rsplit(|byte| *byte == 0)
+            .next()
+            .unwrap_or(bytes);
+        let escaped = crate::task_sync::data_worktree::format_malformed_bytes(tail);
+        TaskSyncRefusal::InvalidGraph.invalid(format!(
+            "Git tree listing check failed: Git records must end with NUL (trailing bytes: {escaped}){INVALID_GRAPH_GIT_OBJECTS_REMEDY_SUFFIX}"
+        ))
+    })?;
     bytes
         .split(|byte| *byte == 0)
         .map(|part| {
             std::str::from_utf8(part).map_err(|_| {
+                if let Some(tab) = part.iter().position(|byte| *byte == b'\t') {
+                    let header = &part[..tab];
+                    let path = &part[tab + 1..];
+                    if std::str::from_utf8(header).is_err() {
+                        let escaped =
+                            crate::task_sync::data_worktree::format_malformed_bytes(header);
+                        return TaskSyncRefusal::InvalidGraph
+                            .invalid(format!(
+                                "Git tree listing check received a non-UTF-8 Git metadata header ({escaped}){INVALID_GRAPH_GIT_OBJECTS_REMEDY_SUFFIX}"
+                            ))
+                            .into();
+                    }
+                    let escaped = crate::task_sync::data_worktree::format_malformed_bytes(path);
+                    return TaskSyncRefusal::DestinationNonUtf8Name
+                        .invalid(format!(
+                            "Git task path is not UTF-8 ({escaped}){NON_UTF8_GIT_PATH_REMEDY_SUFFIX}"
+                        ))
+                        .into();
+                }
+                let escaped = crate::task_sync::data_worktree::format_malformed_bytes(part);
                 TaskSyncRefusal::DestinationNonUtf8Name
-                    .invalid("Git task path is not UTF-8")
+                    .invalid(format!(
+                        "Git task path is not UTF-8 ({escaped}){NON_UTF8_GIT_PATH_REMEDY_SUFFIX}"
+                    ))
                     .into()
             })
         })

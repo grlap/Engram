@@ -1646,7 +1646,7 @@ fn escape_status_path(bytes: &[u8]) -> String {
     out
 }
 
-fn format_malformed_bytes(bytes: &[u8]) -> String {
+pub(in crate::task_sync) fn format_malformed_bytes(bytes: &[u8]) -> String {
     if bytes.len() <= MAX_MALFORMED_RECORD_DISPLAY_BYTES {
         escape_status_path(bytes)
     } else {

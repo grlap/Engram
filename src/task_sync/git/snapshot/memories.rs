@@ -19,11 +19,38 @@ fn augment_memory_listing_error(error: anyhow::Error) -> anyhow::Error {
         inner,
     }) = error.downcast_ref::<StoreError>()
     {
+        let text = inner.to_string();
+        let problem = text
+            .strip_suffix(super::super::delta::NON_UTF8_GIT_PATH_REMEDY_SUFFIX)
+            .unwrap_or(text.as_str());
         return TaskSyncRefusal::DestinationNonUtf8Name
             .invalid(format!(
-                "{inner} while listing committed memory carrier .engram/memories; rename or remove the non-UTF-8 entry under .engram/memories/ on the data branch, commit the repair, then retry"
+                "committed memory basis check: {problem} while listing committed memory carrier .engram/memories; rename or remove the non-UTF-8 entry under .engram/memories/ on the data branch, commit the repair, then retry"
             ))
             .into();
+    }
+    if let Some(StoreError::TaskSyncRefused {
+        refusal: TaskSyncRefusal::InvalidGraph,
+        inner,
+    }) = error.downcast_ref::<StoreError>()
+    {
+        let text = inner.to_string();
+        let problem = text
+            .strip_suffix(super::super::delta::INVALID_GRAPH_GIT_OBJECTS_REMEDY_SUFFIX)
+            .unwrap_or(text.as_str());
+        return TaskSyncRefusal::InvalidGraph
+            .invalid(format!(
+                "committed memory basis check failed while listing committed memory carrier .engram/memories ({problem}); verify or repair the data branch Git objects, commit the repair if needed, then retry"
+            ))
+            .into();
+    }
+    if matches!(
+        error.downcast_ref::<super::super::QueryFailure>(),
+        Some(super::super::QueryFailure::OutputLimit)
+    ) {
+        return error.context(
+            "committed memory basis check: Git listing of committed memory carrier .engram/memories exceeded output byte bound; reduce committed entries under .engram/memories/ on the data branch, commit the repair, then retry",
+        );
     }
     error
 }

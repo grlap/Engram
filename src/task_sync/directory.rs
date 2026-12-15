@@ -329,8 +329,12 @@ pub(crate) fn committed_task_paths(selection: &impl ReadSelection) -> Result<BTr
                             .into());
                     }
                     let task = task?;
-                    let name = task.file_name().into_string().map_err(|_| {
-                        TaskSyncRefusal::DestinationNonUtf8Name.invalid("non-UTF8 task filename")
+                    let name = task.file_name().into_string().map_err(|raw| {
+                        let display =
+                            super::data_worktree::format_malformed_bytes(raw.as_encoded_bytes());
+                        TaskSyncRefusal::DestinationNonUtf8Name.invalid(format!(
+                            "data worktree task folder check found a non-UTF8 task filename (.engram/tasks/{display}); rename or remove the non-UTF-8 entry under .engram/tasks/ in the data worktree and retry"
+                        ))
                     })?;
                     regular_file(&task.path())?;
                     paths.insert(format!(".engram/tasks/{name}"));
@@ -584,8 +588,12 @@ fn read_documents_with_memory_mode(
             regular_directory(&entry.path())?;
             for task in fs::read_dir(entry.path())? {
                 let task = task?;
-                let name = task.file_name().into_string().map_err(|_| {
-                    TaskSyncRefusal::DestinationNonUtf8Name.invalid("non-UTF8 task filename")
+                let name = task.file_name().into_string().map_err(|raw| {
+                    let display =
+                        super::data_worktree::format_malformed_bytes(raw.as_encoded_bytes());
+                    TaskSyncRefusal::DestinationNonUtf8Name.invalid(format!(
+                        "data worktree task folder check found a non-UTF8 task filename (.engram/tasks/{display}); rename or remove the non-UTF-8 entry under .engram/tasks/ in the data worktree and retry"
+                    ))
                 })?;
                 task_count += 1;
                 if task_count > limits.tasks {
