@@ -515,3 +515,335 @@ fn the_managed_folder_policy_admits_new_task_files_and_an_excluding_rule_refuses
     );
     assert!(error.to_string().contains(name), "{error:#}");
 }
+
+#[test]
+fn folder_status_parser_refuses_non_utf8_and_malformed_records_with_check_and_remedy() {
+    for (record, operation, expected_entry) in [
+        (
+            b"?? .engram/tasks/bad-\xff.json\0".as_slice(),
+            "export",
+            ".engram/tasks/bad-\\xff.json",
+        ),
+        (
+            b" M .engram/memories/bad-\xfe/head.json\0".as_slice(),
+            "import",
+            ".engram/memories/bad-\\xfe/head.json",
+        ),
+    ] {
+        let error = parse_folder_status_records(record, false, true, operation)
+            .expect_err("non-UTF-8 status path must refuse");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::storage::StoreError>(),
+                Some(crate::storage::StoreError::TaskSyncRefused {
+                    refusal: crate::task_sync::TaskSyncRefusal::DestinationNonUtf8Name,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("{operation} status check")),
+            "{text}"
+        );
+        assert!(text.contains(expected_entry), "{text}");
+        assert!(text.contains("remove or move"), "{text}");
+        assert!(text.contains(&format!("retry {operation}")), "{text}");
+    }
+
+    for (raw, expected_snippet) in [
+        (b"??\0".as_slice(), "??"),
+        (b"!! \0".as_slice(), "!! "),
+        (b"!! /\0".as_slice(), "!! /"),
+        (b" M \0".as_slice(), " M "),
+        (
+            b"??.engram/tasks/a.json\0".as_slice(),
+            "??.engram/tasks/a.json",
+        ),
+        (
+            b"?? .engram/tasks/a.json".as_slice(),
+            "?? .engram/tasks/a.json",
+        ),
+    ] {
+        let malformed = parse_folder_status_records(raw, false, true, "export")
+            .expect_err("malformed or unterminated status record must refuse");
+        let text = malformed.to_string();
+        assert!(text.contains("export status check"), "{text}");
+        assert!(text.contains(expected_snippet), "{text}");
+        assert!(text.contains("git status"), "{text}");
+        assert!(text.contains("retry export"), "{text}");
+    }
+
+    let mut long_unterminated = Vec::new();
+    for i in 0..16 {
+        long_unterminated
+            .extend_from_slice(format!(" M .engram/tasks/task-{i:02}.json\0").as_bytes());
+    }
+    assert!(long_unterminated.len() > MAX_MALFORMED_RECORD_DISPLAY_BYTES);
+    long_unterminated.extend_from_slice(b"?? .engram/tasks/trailing-unterminated.json");
+    let long_err = parse_folder_status_records(&long_unterminated, false, true, "export")
+        .expect_err("long unterminated status listing must refuse with offending tail");
+    let long_text = long_err.to_string();
+    assert!(long_text.contains("export status check"), "{long_text}");
+    assert!(
+        long_text.contains("?? .engram/tasks/trailing-unterminated.json"),
+        "{long_text}"
+    );
+    assert!(long_text.contains("git status"), "{long_text}");
+}
+
+#[test]
+fn data_path_and_committed_inventory_checks_refuse_non_utf8_paths_with_check_and_remedy() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let tree_oid = "fedcba9876543210fedcba9876543210fedcba98";
+
+    let inventory_error = check_paths(b".engram/tasks/bad-\xff.json\0")
+        .expect_err("non-UTF-8 path inventory entry must refuse");
+    assert!(
+        matches!(
+            inventory_error.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::DestinationNonUtf8Name,
+                ..
+            })
+        ),
+        "{inventory_error:#}"
+    );
+    let inventory_text = inventory_error.to_string();
+    assert!(
+        inventory_text.contains("data worktree path inventory check"),
+        "{inventory_text}"
+    );
+    assert!(
+        inventory_text.contains(".engram/tasks/bad-\\xff.json"),
+        "{inventory_text}"
+    );
+    assert!(
+        inventory_text.contains("remove or move"),
+        "{inventory_text}"
+    );
+
+    let unterminated_inventory = check_paths(b".engram/tasks/a.json")
+        .expect_err("unterminated data path inventory must refuse");
+    let unterminated_text = unterminated_inventory.to_string();
+    assert!(
+        unterminated_text.contains("data worktree path inventory check"),
+        "{unterminated_text}"
+    );
+    assert!(
+        unterminated_text.contains(".engram/tasks/a.json"),
+        "{unterminated_text}"
+    );
+    assert!(
+        unterminated_text.contains("git status"),
+        "{unterminated_text}"
+    );
+
+    let committed_error = parse_committed_ls_tree_record(
+        b"100644 blob 0123456789abcdef0123456789abcdef01234567     12\t.engram/tasks/bad-\xff.json",
+        "committed task inventory check",
+        commit,
+        true,
+        "inspect commit 0123456789abcdef0123456789abcdef01234567 with git ls-tree; rename or remove the non-UTF-8 entry, then retry",
+    )
+    .expect_err("non-UTF-8 committed ls-tree path must refuse");
+    assert!(
+        matches!(
+            committed_error.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::DestinationNonUtf8Name,
+                ..
+            })
+        ),
+        "{committed_error:#}"
+    );
+    let committed_text = committed_error.to_string();
+    assert!(
+        committed_text.contains("committed task inventory check"),
+        "{committed_text}"
+    );
+    assert!(
+        committed_text.contains(".engram/tasks/bad-\\xff.json"),
+        "{committed_text}"
+    );
+    assert!(
+        committed_text.contains("rename or remove"),
+        "{committed_text}"
+    );
+
+    for (raw, expected_snippet) in [
+        (
+            b"100644 blob 0123456789abcdef0123456789abcdef01234567 12".as_slice(),
+            "100644 blob",
+        ),
+        (b"\t.engram/tasks/a.json".as_slice(), ".engram/tasks/a.json"),
+        (
+            b"100644 blob 0123456789abcdef0123456789abcdef01234567     12\t".as_slice(),
+            "100644 blob",
+        ),
+        (
+            b"100644\t.engram/.gitignore".as_slice(),
+            ".engram/.gitignore",
+        ),
+        (
+            b"100644 blob 0123456789abcdef0123456789abcdef01234567\t.engram/.gitignore".as_slice(),
+            ".engram/.gitignore",
+        ),
+        (
+            b"100644 blob 0123456789abcdef0123456789abcdef01234567 badsize\t.engram/.gitignore"
+                .as_slice(),
+            "badsize",
+        ),
+        (
+            b"100644 tree 0123456789abcdef0123456789abcdef01234567 -\t.engram/.gitignore"
+                .as_slice(),
+            "100644 tree",
+        ),
+        (
+            b"999999 blob 0123456789abcdef0123456789abcdef01234567 12\t.engram/.gitignore"
+                .as_slice(),
+            "999999 blob",
+        ),
+    ] {
+        let err = parse_committed_ls_tree_record(
+            raw,
+            "committed policy inventory check",
+            commit,
+            true,
+            "retry",
+        )
+        .expect_err("malformed ls-tree record must refuse");
+        let text = err.to_string();
+        assert!(text.contains("committed policy inventory check"), "{text}");
+        assert!(text.contains(commit), "{text}");
+        assert!(text.contains(expected_snippet), "{text}");
+        assert!(text.contains("git ls-tree"), "{text}");
+    }
+
+    let valid_tree = parse_committed_ls_tree_record(
+        b"040000 tree 0123456789abcdef0123456789abcdef01234567 -\t.engram/memories",
+        "committed policy inventory check",
+        commit,
+        true,
+        "retry",
+    )
+    .expect("well-formed non-blob long ls-tree record must parse");
+    assert_eq!(valid_tree.kind, "tree");
+    assert_eq!(valid_tree.size, None);
+
+    let unterminated_listing = split_nul_terminated_listing(
+        b"100644 blob 0123456789abcdef0123456789abcdef01234567     12\t.engram/project.json",
+        "committed policy inventory check",
+        commit,
+    )
+    .expect_err("unterminated ls-tree listing must refuse");
+    assert!(
+        unterminated_listing
+            .to_string()
+            .contains("committed policy inventory check")
+            && unterminated_listing.to_string().contains(commit)
+            && unterminated_listing.to_string().contains("git ls-tree"),
+        "{unterminated_listing:#}"
+    );
+
+    let mut raw_tree = Vec::new();
+    raw_tree.extend_from_slice(b"100644 bad-\xff.json\0");
+    raw_tree.extend_from_slice(&[0xab; 20]);
+    let raw_tree_err = visit_raw_git_tree_entries(
+        commit,
+        tree_oid,
+        "memories/key",
+        &raw_tree,
+        20,
+        |_, _, _| Ok(()),
+    )
+    .expect_err("non-UTF-8 raw Git tree entry must refuse with full path and revision");
+    assert!(
+        matches!(
+            raw_tree_err.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::DestinationNonUtf8Name,
+                ..
+            })
+        ),
+        "{raw_tree_err:#}"
+    );
+    let raw_tree_text = raw_tree_err.to_string();
+    assert!(raw_tree_text.contains(commit), "{raw_tree_text}");
+    assert!(raw_tree_text.contains(tree_oid), "{raw_tree_text}");
+    assert!(
+        raw_tree_text.contains(".engram/memories/key/bad-\\xff.json"),
+        "{raw_tree_text}"
+    );
+    assert!(
+        raw_tree_text.contains("clean data-branch history"),
+        "{raw_tree_text}"
+    );
+
+    let malformed_tree_err = visit_raw_git_tree_entries(
+        commit,
+        tree_oid,
+        "tasks",
+        b"100644missing-space",
+        20,
+        |_, _, _| Ok(()),
+    )
+    .expect_err("malformed raw Git tree entry must refuse with check and fsck remedy");
+    let malformed_tree_text = malformed_tree_err.to_string();
+    assert!(
+        malformed_tree_text.contains(commit),
+        "{malformed_tree_text}"
+    );
+    assert!(
+        malformed_tree_text.contains(tree_oid),
+        "{malformed_tree_text}"
+    );
+    assert!(
+        malformed_tree_text.contains("100644missing-space"),
+        "{malformed_tree_text}"
+    );
+    assert!(
+        malformed_tree_text.contains("git fsck"),
+        "{malformed_tree_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_folder_export_changes_admitted_refuses_untracked_non_utf8_task_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.data.join(".engram/tasks")).unwrap();
+    fs::write(fixture.data.join(".engram/project.json"), "{}\n").unwrap();
+    run(&fixture.data, &["add", ".engram/project.json"]);
+    run(&fixture.data, &["commit", "-m", "Seed data"]);
+
+    let admitted = DataWorktree::observe(&fixture.code, &fixture.data, "engram-data").unwrap();
+    let bad_path = fixture
+        .data
+        .join(".engram/tasks")
+        .join(OsStr::from_bytes(b"bad-\xff.json"));
+    fs::write(&bad_path, "{}\n").unwrap();
+
+    let error = admitted
+        .folder_export_changes_admitted(true)
+        .expect_err("untracked non-UTF-8 task filename must refuse");
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::storage::StoreError>(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: crate::task_sync::TaskSyncRefusal::DestinationNonUtf8Name,
+                ..
+            })
+        ),
+        "{error:#}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("export status check"), "{text}");
+    assert!(text.contains(".engram/tasks/bad-\\xff.json"), "{text}");
+    assert!(text.contains("remove or move"), "{text}");
+    assert!(text.contains("retry export"), "{text}");
+}

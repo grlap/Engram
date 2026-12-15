@@ -320,7 +320,7 @@ impl DataWorktree {
             return Ok((None, false));
         }
         let (paths, ignored_memories) =
-            self.folder_status(include_memories, include_memories, false)?;
+            self.folder_status(include_memories, include_memories, false, "import")?;
         self.revalidate()?;
         let commit = if paths.is_empty() && !ignored_memories {
             self.head.clone()
@@ -363,7 +363,7 @@ impl DataWorktree {
         &self,
         include_memories: bool,
     ) -> Result<std::collections::BTreeSet<String>> {
-        let (paths, _) = self.folder_status(include_memories, false, false)?;
+        let (paths, _) = self.folder_status(include_memories, false, false, "export")?;
         Ok(paths)
     }
 
@@ -375,7 +375,7 @@ impl DataWorktree {
         &self,
         include_memories: bool,
     ) -> Result<std::collections::BTreeSet<String>> {
-        let (paths, _) = self.folder_status(include_memories, false, true)?;
+        let (paths, _) = self.folder_status(include_memories, false, true, "export")?;
         Ok(paths)
     }
 
@@ -384,6 +384,7 @@ impl DataWorktree {
         include_memories: bool,
         include_ignored_memories: bool,
         include_policy: bool,
+        operation: &str,
     ) -> Result<(std::collections::BTreeSet<String>, bool)> {
         // The same bound as every other folder listing: a status over a folder
         // at its task limit on a slow disk must finish, not time out.
@@ -423,35 +424,12 @@ impl DataWorktree {
         args.push("--");
         args.extend_from_slice(&selected);
         let status = listing(args.as_slice())?;
-        let mut paths = std::collections::BTreeSet::new();
-        let mut ignored_memories = false;
-        let mut ignored_engram_root = false;
-        for record in status
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let path = record
-                .get(3..)
-                .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
-            if record.starts_with(b"!! ") {
-                // Git can report an ignored ancestor of a selected pathspec.
-                let path = path.strip_suffix(b"/").unwrap_or(path);
-                if include_ignored_memories {
-                    ignored_memories |= path == b".engram"
-                        || path == b".engram/memories"
-                        || path.starts_with(b".engram/memories/");
-                }
-                if include_policy {
-                    if path == b".engram/.gitattributes" || path == b".engram/.gitignore" {
-                        paths.insert(String::from_utf8(path.to_vec())?);
-                    } else if path == b".engram" {
-                        ignored_engram_root = true;
-                    }
-                }
-                continue;
-            }
-            paths.insert(String::from_utf8(path.to_vec())?);
-        }
+        let (mut paths, ignored_memories, ignored_engram_root) = parse_folder_status_records(
+            &status,
+            include_ignored_memories,
+            include_policy,
+            operation,
+        )?;
         if include_policy && ignored_engram_root {
             let root = PrivateDirectory::open(&self.checkout)?;
             if let Ok(engram_dir) = root.child(Path::new(".engram")) {
@@ -1212,25 +1190,35 @@ impl DataWorktree {
         )?;
         #[cfg(test)]
         status_probe::after_status();
-        ensure!(
-            !status.is_empty() && status.last() == Some(&0),
-            "unterminated data path inventory"
-        );
+        if status.is_empty() || status.last() != Some(&0) {
+            return Err(malformed_git_record(
+                "data worktree path inventory check",
+                "received an unterminated data path inventory",
+                unterminated_tail(&status),
+                "inspect the data worktree with git status and retry",
+            ));
+        }
         let mut status_oid: Option<&[u8]> = None;
         let mut status_head: Option<&[u8]> = None;
         let mut paths = Vec::with_capacity(status.len());
         let mut records = status[..status.len() - 1].split(|byte| *byte == 0);
+        let malformed_status = |record: &[u8]| {
+            malformed_git_record(
+                "data worktree path inventory check",
+                "received a malformed Git status record",
+                record,
+                "inspect the data worktree with git status and retry",
+            )
+        };
         while let Some(record) = records.next() {
             if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
-                ensure!(
-                    status_oid.replace(oid).is_none(),
-                    "malformed Git status record"
-                );
+                if status_oid.replace(oid).is_some() {
+                    return Err(malformed_status(record));
+                }
             } else if let Some(head) = record.strip_prefix(b"# branch.head ") {
-                ensure!(
-                    status_head.replace(head).is_none(),
-                    "malformed Git status record"
-                );
+                if status_head.replace(head).is_some() {
+                    return Err(malformed_status(record));
+                }
             } else if record.starts_with(b"# ") {
                 // Other branch/stash headers carry no path inventory.
             } else if record.starts_with(b"1 ") {
@@ -1238,7 +1226,7 @@ impl DataWorktree {
                     .splitn(9, |byte| *byte == b' ')
                     .nth(8)
                     .filter(|path| !path.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
+                    .ok_or_else(|| malformed_status(record))?;
                 paths.extend_from_slice(path);
                 paths.push(0);
             } else if record.starts_with(b"2 ") {
@@ -1246,11 +1234,11 @@ impl DataWorktree {
                     .splitn(10, |byte| *byte == b' ')
                     .nth(9)
                     .filter(|path| !path.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
+                    .ok_or_else(|| malformed_status(record))?;
                 let orig_path = records
                     .next()
                     .filter(|path| !path.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
+                    .ok_or_else(|| malformed_status(record))?;
                 paths.extend_from_slice(path);
                 paths.push(0);
                 paths.extend_from_slice(orig_path);
@@ -1260,18 +1248,20 @@ impl DataWorktree {
                     .splitn(11, |byte| *byte == b' ')
                     .nth(10)
                     .filter(|path| !path.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("malformed Git status record"))?;
+                    .ok_or_else(|| malformed_status(record))?;
                 paths.extend_from_slice(path);
                 paths.push(0);
             } else if let Some(path) = record
                 .strip_prefix(b"? ")
                 .or_else(|| record.strip_prefix(b"! "))
             {
-                ensure!(!path.is_empty(), "malformed Git status record");
+                if path.is_empty() {
+                    return Err(malformed_status(record));
+                }
                 paths.extend_from_slice(path);
                 paths.push(0);
             } else {
-                anyhow::bail!("malformed Git status record");
+                return Err(malformed_status(record));
             }
         }
         let expected_oid = self.head.as_deref().unwrap_or("(initial)").as_bytes();
@@ -1635,16 +1625,309 @@ fn verify_code_head_unchanged(
     check_budget_deadline(budget)
 }
 
-fn check_paths(bytes: &[u8]) -> Result<()> {
-    ensure!(
-        bytes.is_empty() || bytes.last() == Some(&0),
-        "unterminated data path inventory"
+const MAX_MALFORMED_RECORD_DISPLAY_BYTES: usize = 256;
+
+fn escape_status_path(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_control() {
+                out.extend(ch.escape_default());
+            } else {
+                out.push(ch);
+            }
+        }
+        for &byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
+fn format_malformed_bytes(bytes: &[u8]) -> String {
+    if bytes.len() <= MAX_MALFORMED_RECORD_DISPLAY_BYTES {
+        escape_status_path(bytes)
+    } else {
+        format!(
+            "{}... ({} bytes total)",
+            escape_status_path(&bytes[..MAX_MALFORMED_RECORD_DISPLAY_BYTES]),
+            bytes.len()
+        )
+    }
+}
+
+fn malformed_git_record(check: &str, problem: &str, bytes: &[u8], remedy: &str) -> anyhow::Error {
+    let display = format_malformed_bytes(bytes);
+    anyhow::anyhow!("{check} {problem} ({display}); {remedy}")
+}
+
+fn non_utf8_data_path(check: &str, bytes: &[u8], remedy: &str) -> anyhow::Error {
+    let display = escape_status_path(bytes);
+    super::TaskSyncRefusal::DestinationNonUtf8Name
+        .invalid(format!(
+            "{check} found a non-UTF-8 path ({display}); {remedy}"
+        ))
+        .into()
+}
+
+fn parse_folder_status_records(
+    status: &[u8],
+    include_ignored_memories: bool,
+    include_policy: bool,
+    operation: &str,
+) -> Result<(std::collections::BTreeSet<String>, bool, bool)> {
+    let check = format!("{operation} status check");
+    let inspect_remedy = format!("inspect the data worktree with git status and retry {operation}");
+    let non_utf8_remedy = format!(
+        "remove or move the non-UTF-8 entry out of the data worktree (and commit the removal on the data branch if it is tracked), then retry {operation}"
     );
+    let mut paths = std::collections::BTreeSet::new();
+    let mut ignored_memories = false;
+    let mut ignored_engram_root = false;
+    if status.is_empty() {
+        return Ok((paths, ignored_memories, ignored_engram_root));
+    }
+    if status.last() != Some(&0) {
+        return Err(malformed_git_record(
+            &check,
+            "received an unterminated Git status listing",
+            unterminated_tail(status),
+            &inspect_remedy,
+        ));
+    }
+    for record in status[..status.len() - 1].split(|byte| *byte == 0) {
+        if record.len() < 4 || record[2] != b' ' {
+            return Err(malformed_git_record(
+                &check,
+                "received a malformed Git status record",
+                record,
+                &inspect_remedy,
+            ));
+        }
+        let path = &record[3..];
+        if record.starts_with(b"!! ") {
+            // Git can report an ignored ancestor of a selected pathspec.
+            let path = path.strip_suffix(b"/").unwrap_or(path);
+            if path.is_empty() {
+                return Err(malformed_git_record(
+                    &check,
+                    "received a malformed Git status record with an empty ignored path",
+                    record,
+                    &inspect_remedy,
+                ));
+            }
+            if include_ignored_memories {
+                ignored_memories |= path == b".engram"
+                    || path == b".engram/memories"
+                    || path.starts_with(b".engram/memories/");
+            }
+            if include_policy {
+                if path == b".engram/.gitattributes" {
+                    paths.insert(".engram/.gitattributes".to_owned());
+                } else if path == b".engram/.gitignore" {
+                    paths.insert(".engram/.gitignore".to_owned());
+                } else if path == b".engram" {
+                    ignored_engram_root = true;
+                }
+            }
+            continue;
+        }
+        let decoded = std::str::from_utf8(path)
+            .map_err(|_| non_utf8_data_path(&check, path, &non_utf8_remedy))?;
+        paths.insert(decoded.to_owned());
+    }
+    Ok((paths, ignored_memories, ignored_engram_root))
+}
+
+fn unterminated_tail(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == 0)
+        .map_or(bytes, |pos| &bytes[pos + 1..])
+}
+
+#[derive(Debug)]
+struct LsTreeRecord<'a> {
+    mode: &'a str,
+    kind: &'a str,
+    oid: &'a str,
+    size: Option<u64>,
+    path: &'a str,
+}
+
+fn split_nul_terminated_listing<'a>(
+    listing: &'a [u8],
+    check: &str,
+    commit: &str,
+) -> Result<Vec<&'a [u8]>> {
+    if listing.is_empty() {
+        return Ok(Vec::new());
+    }
+    if listing.last() != Some(&0) {
+        return Err(malformed_git_record(
+            check,
+            &format!("received an unterminated Git ls-tree listing for {commit}"),
+            unterminated_tail(listing),
+            &format!("verify commit {commit} with git ls-tree and retry"),
+        ));
+    }
+    let mut records = Vec::new();
+    for record in listing[..listing.len() - 1].split(|byte| *byte == 0) {
+        if record.is_empty() {
+            return Err(malformed_git_record(
+                check,
+                &format!("received an empty Git ls-tree record for {commit}"),
+                record,
+                &format!("verify commit {commit} with git ls-tree and retry"),
+            ));
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn parse_committed_ls_tree_record<'a>(
+    record: &'a [u8],
+    check: &str,
+    commit: &str,
+    require_long_size: bool,
+    remedy: &str,
+) -> Result<LsTreeRecord<'a>> {
+    let inspect_remedy = || format!("verify commit {commit} with git ls-tree and retry");
+    let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+        return Err(malformed_git_record(
+            check,
+            &format!("received a Git ls-tree record missing its path separator for {commit}"),
+            record,
+            &inspect_remedy(),
+        ));
+    };
+    let header = std::str::from_utf8(&record[..tab]).map_err(|_| {
+        malformed_git_record(
+            check,
+            &format!("received a non-UTF-8 Git ls-tree header for {commit}"),
+            &record[..tab],
+            &inspect_remedy(),
+        )
+    })?;
+    let path = std::str::from_utf8(&record[tab + 1..])
+        .map_err(|_| non_utf8_data_path(check, &record[tab + 1..], remedy))?;
+    if path.is_empty() {
+        return Err(malformed_git_record(
+            check,
+            &format!("received a Git ls-tree record with an empty path for {commit}"),
+            record,
+            &inspect_remedy(),
+        ));
+    }
+    let mut fields = header.split_ascii_whitespace();
+    let (Some(mode), Some(kind), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(malformed_git_record(
+            check,
+            &format!("received a Git ls-tree record with an incomplete header for {commit}"),
+            record,
+            &inspect_remedy(),
+        ));
+    };
+    let valid_mode_kind = matches!(
+        (mode, kind),
+        ("100644" | "100755" | "120000", "blob") | ("040000", "tree") | ("160000", "commit")
+    );
+    if !valid_mode_kind || super::ledger::oid(oid).is_err() {
+        return Err(malformed_git_record(
+            check,
+            &format!("received a Git ls-tree record with an invalid header for {commit}"),
+            record,
+            &inspect_remedy(),
+        ));
+    }
+    let size = if require_long_size {
+        let Some(size_field) = fields.next() else {
+            return Err(malformed_git_record(
+                check,
+                &format!("received a Git ls-tree record missing its size field for {commit}"),
+                record,
+                &inspect_remedy(),
+            ));
+        };
+        if fields.next().is_some() {
+            return Err(malformed_git_record(
+                check,
+                &format!(
+                    "received a Git ls-tree record with unexpected extra header fields for {commit}"
+                ),
+                record,
+                &inspect_remedy(),
+            ));
+        }
+        if kind == "blob" {
+            let parsed = size_field.parse::<u64>().map_err(|_| {
+                malformed_git_record(
+                    check,
+                    &format!(
+                        "received a Git ls-tree blob record missing a valid size for {commit}"
+                    ),
+                    record,
+                    &inspect_remedy(),
+                )
+            })?;
+            Some(parsed)
+        } else if size_field == "-" {
+            None
+        } else {
+            return Err(malformed_git_record(
+                check,
+                &format!(
+                    "received a Git ls-tree non-blob record with an invalid size field for {commit}"
+                ),
+                record,
+                &inspect_remedy(),
+            ));
+        }
+    } else {
+        if fields.next().is_some() {
+            return Err(malformed_git_record(
+                check,
+                &format!(
+                    "received a Git ls-tree record with unexpected extra header fields for {commit}"
+                ),
+                record,
+                &inspect_remedy(),
+            ));
+        }
+        None
+    };
+    Ok(LsTreeRecord {
+        mode,
+        kind,
+        oid,
+        size,
+        path,
+    })
+}
+
+fn check_paths(bytes: &[u8]) -> Result<()> {
+    if !bytes.is_empty() && bytes.last() != Some(&0) {
+        return Err(malformed_git_record(
+            "data worktree path inventory check",
+            "received an unterminated data path inventory",
+            unterminated_tail(bytes),
+            "inspect the data worktree with git status and retry",
+        ));
+    }
     for path in bytes
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        let path = std::str::from_utf8(path).context("data path must be UTF-8")?;
+        let path = std::str::from_utf8(path).map_err(|_| {
+            non_utf8_data_path(
+                "data worktree path inventory check",
+                path,
+                "remove or move the non-UTF-8 entry out of the data worktree (and commit the removal on the data branch if it is tracked), then retry",
+            )
+        })?;
         ensure!(
             path.starts_with(".engram/")
                 && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
@@ -1682,36 +1965,38 @@ pub(crate) fn committed_task_files_in(
         QUERY_BOUND,
         git::MAX_LISTING_BYTES,
     )?;
+    let check = "committed task inventory check";
+    let non_utf8_remedy = format!(
+        "inspect commit {commit} with git ls-tree; rename or remove the non-UTF-8 entry and commit the repair if this is the branch tip, or sync from a clean data-branch history without that offending revision, then retry"
+    );
     let mut paths = std::collections::BTreeSet::new();
     let mut task_bytes = 0_u64;
     let mut metadata_bytes = 0_u64;
-    for record in listing
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let (header, path) = std::str::from_utf8(record)?
-            .split_once('\t')
-            .context("committed folder entry is missing its path")?;
-        let mut fields = header.split_ascii_whitespace();
-        let entry_type = (fields.next(), fields.next());
+    for record in split_nul_terminated_listing(&listing, check, commit)? {
+        let entry = parse_committed_ls_tree_record(record, check, commit, true, &non_utf8_remedy)?;
         if matches!(
-            (path, entry_type),
-            (".engram" | ".engram/tasks", (Some("040000"), Some("tree")))
+            (entry.path, entry.mode, entry.kind),
+            (".engram" | ".engram/tasks", "040000", "tree")
         ) {
             continue;
         }
-        if entry_type != (Some("100644"), Some("blob")) {
+        if (entry.mode, entry.kind) != ("100644", "blob") {
             return Err(super::TaskSyncRefusal::DestinationNotFile
                 .invalid(format!(
-                    "committed folder file {path} must be a regular Git blob with mode 100644"
+                    "committed folder file {} must be a regular Git blob with mode 100644",
+                    entry.path
                 ))
                 .into());
         }
-        let size = fields
-            .nth(1)
-            .context("committed folder entry is missing its size")?
-            .parse::<u64>()
-            .context("committed folder entry is missing its blob size")?;
+        let Some(size) = entry.size else {
+            return Err(malformed_git_record(
+                check,
+                &format!("received a Git ls-tree blob record missing a valid size for {commit}"),
+                record,
+                &format!("verify commit {commit} with git ls-tree and retry"),
+            ));
+        };
+        let path = entry.path;
         let limit = super::directory::MAX_FILE_BYTES;
         if size > limit {
             return Err(super::TaskSyncRefusal::DestinationFileLimit
@@ -1753,18 +2038,24 @@ pub(crate) fn policy_bytes_in(repo: &Path, commit: &str) -> Result<u64> {
         QUERY_BOUND,
         git::MAX_LISTING_BYTES,
     )?;
+    let check = "committed policy inventory check";
+    let non_utf8_remedy = format!(
+        "inspect commit {commit} with git ls-tree; rename or remove the non-UTF-8 policy entry and commit the repair if this is the branch tip, or sync from a clean data-branch history without that offending revision, then retry"
+    );
     let mut total = 0_u64;
-    for record in listing
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let (header, _) = std::str::from_utf8(record)?
-            .split_once('\t')
-            .context("committed policy entry is missing its path")?;
-        let mut fields = header.split_ascii_whitespace();
-        if (fields.next(), fields.next()) == (Some("100644"), Some("blob"))
-            && let Some(size) = fields.nth(1).and_then(|s| s.parse::<u64>().ok())
-        {
+    for record in split_nul_terminated_listing(&listing, check, commit)? {
+        let entry = parse_committed_ls_tree_record(record, check, commit, true, &non_utf8_remedy)?;
+        if (entry.mode, entry.kind) == ("100644", "blob") {
+            let Some(size) = entry.size else {
+                return Err(malformed_git_record(
+                    check,
+                    &format!(
+                        "received a Git ls-tree blob record missing a valid size for {commit}"
+                    ),
+                    record,
+                    &format!("verify commit {commit} with git ls-tree and retry"),
+                ));
+            };
             total = total.saturating_add(size);
         }
     }
@@ -1834,24 +2125,18 @@ pub(crate) fn committed_memories_tree_oid_in(repo: &Path, commit: &str) -> Resul
         QUERY_BOUND,
         git::MAX_LISTING_BYTES,
     )?;
-    for record in listing
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let (header, name) = std::str::from_utf8(record)?
-            .split_once('\t')
-            .context("committed .engram/memories entry is missing its name")?;
-        if name == "memories" {
-            let mut fields = header.split_ascii_whitespace();
-            let mode = fields.next().context("missing memories entry mode")?;
-            let kind = fields.next().context("missing memories entry kind")?;
-            let oid = fields.next().context("missing memories entry oid")?;
+    let check = "committed memories tree check";
+    let non_utf8_remedy = format!(
+        "inspect commit {commit} with git ls-tree; rename or remove the non-UTF-8 entry under .engram and commit the repair if this is the branch tip, or sync from a clean data-branch history without that offending revision, then retry"
+    );
+    for record in split_nul_terminated_listing(&listing, check, commit)? {
+        let entry = parse_committed_ls_tree_record(record, check, commit, false, &non_utf8_remedy)?;
+        if entry.path == "memories" {
             ensure!(
-                mode == "040000" && kind == "tree",
+                entry.mode == "040000" && entry.kind == "tree",
                 "data tree entry .engram/memories must be a tree"
             );
-            super::ledger::oid(oid)?;
-            return Ok(Some(oid.to_owned()));
+            return Ok(Some(entry.oid.to_owned()));
         }
     }
     Ok(None)
@@ -1879,34 +2164,81 @@ const MAX_TREE_BATCH_CHUNK: usize = 4_096;
 const MAX_BLOB_METADATA_CHUNK: usize = 500_000;
 
 fn visit_raw_git_tree_entries(
+    commit_or_tree: &str,
+    tree_oid: &str,
+    dir_prefix: &str,
     tree_bytes: &[u8],
     oid_byte_len: usize,
     mut visitor: impl FnMut(&str, &str, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    let check =
+        format!("committed data tree check for revision {commit_or_tree} (tree {tree_oid})");
+    let inspect_remedy = format!(
+        "verify revision {commit_or_tree} (tree {tree_oid}) with git fsck and git ls-tree, then retry"
+    );
     let mut cursor = 0_usize;
     while cursor < tree_bytes.len() {
-        let space = tree_bytes[cursor..]
-            .iter()
-            .position(|&b| b == b' ')
-            .context("malformed Git tree entry: missing mode separator")?;
-        let mode = std::str::from_utf8(&tree_bytes[cursor..cursor + space])
-            .context("non-UTF8 Git tree entry mode")?;
+        let Some(space) = tree_bytes[cursor..].iter().position(|&b| b == b' ') else {
+            return Err(malformed_git_record(
+                &check,
+                "received a malformed Git tree entry missing its mode separator",
+                &tree_bytes[cursor..],
+                &inspect_remedy,
+            ));
+        };
+        let mode = std::str::from_utf8(&tree_bytes[cursor..cursor + space]).map_err(|_| {
+            malformed_git_record(
+                &check,
+                "received a non-UTF-8 Git tree entry mode",
+                &tree_bytes[cursor..cursor + space],
+                &inspect_remedy,
+            )
+        })?;
         cursor += space + 1;
-        let nul = tree_bytes[cursor..]
-            .iter()
-            .position(|&b| b == 0)
-            .context("malformed Git tree entry: missing NUL separator")?;
-        let name = std::str::from_utf8(&tree_bytes[cursor..cursor + nul])
-            .context("non-UTF8 Git tree entry name")?;
-        ensure!(
-            !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
-            "unsafe Git tree entry name: {name}"
-        );
+        let Some(nul) = tree_bytes[cursor..].iter().position(|&b| b == 0) else {
+            return Err(malformed_git_record(
+                &check,
+                "received a malformed Git tree entry missing its NUL separator",
+                &tree_bytes[cursor..],
+                &inspect_remedy,
+            ));
+        };
+        let name_bytes = &tree_bytes[cursor..cursor + nul];
+        let name = std::str::from_utf8(name_bytes).map_err(|_| {
+            let mut full_path = Vec::with_capacity(
+                ".engram/".len() + dir_prefix.len() + 1 + name_bytes.len(),
+            );
+            full_path.extend_from_slice(b".engram/");
+            if !dir_prefix.is_empty() {
+                full_path.extend_from_slice(dir_prefix.as_bytes());
+                full_path.push(b'/');
+            }
+            full_path.extend_from_slice(name_bytes);
+            non_utf8_data_path(
+                &check,
+                &full_path,
+                &format!(
+                    "inspect revision {commit_or_tree} (tree {tree_oid}) with git ls-tree; rename or remove the non-UTF-8 entry and commit the repair if this is the branch tip, or sync from a clean data-branch history without that offending revision, then retry"
+                ),
+            )
+        })?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(malformed_git_record(
+                &check,
+                "received an unsafe Git tree entry name",
+                name_bytes,
+                &inspect_remedy,
+            ));
+        }
         cursor += nul + 1;
-        ensure!(
-            cursor + oid_byte_len <= tree_bytes.len(),
-            "truncated Git tree entry OID"
-        );
+        if cursor + oid_byte_len > tree_bytes.len() {
+            return Err(malformed_git_record(
+                &check,
+                "received a truncated Git tree entry OID",
+                &tree_bytes[cursor..],
+                &inspect_remedy,
+            ));
+        }
         let oid_bytes = &tree_bytes[cursor..cursor + oid_byte_len];
         cursor += oid_byte_len;
         visitor(mode, name, oid_bytes)?;
@@ -2002,48 +2334,55 @@ pub(crate) fn admit_tree_structure_and_bounds_in(
                 let body = &batch_out[offset..offset + size];
                 offset += size + 1;
 
-                visit_raw_git_tree_entries(body, oid_byte_len, |mode, name, oid_bytes| {
-                    // Charge the entry budget BEFORE allocating path or OID strings.
-                    total_entries = total_entries.saturating_add(1);
-                    ensure!(
-                        total_entries <= MAX_DATA_TREE_ENTRIES,
-                        "data tree exceeds entry count bound"
-                    );
-                    let rel = if prefix.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{prefix}/{name}")
-                    };
-                    if mode == "40000" {
-                        if prefix.is_empty() {
+                visit_raw_git_tree_entries(
+                    commit_or_tree,
+                    expected_oid,
+                    prefix,
+                    body,
+                    oid_byte_len,
+                    |mode, name, oid_bytes| {
+                        // Charge the entry budget BEFORE allocating path or OID strings.
+                        total_entries = total_entries.saturating_add(1);
+                        ensure!(
+                            total_entries <= MAX_DATA_TREE_ENTRIES,
+                            "data tree exceeds entry count bound"
+                        );
+                        let rel = if prefix.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        if mode == "40000" {
+                            if prefix.is_empty() {
+                                ensure!(
+                                    matches!(name, "tasks" | "memories" | "evidence"),
+                                    "unexpected entry .engram/{rel} in data tree"
+                                );
+                            } else {
+                                ensure!(
+                                    !rel.starts_with("tasks/"),
+                                    "unexpected subdirectory .engram/{rel} under .engram/tasks/"
+                                );
+                            }
                             ensure!(
-                                matches!(name, "tasks" | "memories" | "evidence"),
-                                "unexpected entry .engram/{rel} in data tree"
+                                depth + 1 < MAX_DATA_TREE_DEPTH,
+                                "data tree directory .engram/{rel} exceeds maximum directory nesting depth"
                             );
+                            next_level.push((rel, encode_oid_hex(oid_bytes)));
                         } else {
                             ensure!(
-                                !rel.starts_with("tasks/"),
-                                "unexpected subdirectory .engram/{rel} under .engram/tasks/"
+                                mode == "100644",
+                                "data tree entry .engram/{rel} must be an ordinary 100644 blob"
                             );
+                            ensure!(
+                                rel.split('/').count() <= MAX_DATA_TREE_DEPTH,
+                                "data tree entry .engram/{rel} exceeds maximum directory nesting depth"
+                            );
+                            blobs.push((rel, encode_oid_hex(oid_bytes)));
                         }
-                        ensure!(
-                            depth + 1 < MAX_DATA_TREE_DEPTH,
-                            "data tree directory .engram/{rel} exceeds maximum directory nesting depth"
-                        );
-                        next_level.push((rel, encode_oid_hex(oid_bytes)));
-                    } else {
-                        ensure!(
-                            mode == "100644",
-                            "data tree entry .engram/{rel} must be an ordinary 100644 blob"
-                        );
-                        ensure!(
-                            rel.split('/').count() <= MAX_DATA_TREE_DEPTH,
-                            "data tree entry .engram/{rel} exceeds maximum directory nesting depth"
-                        );
-                        blobs.push((rel, encode_oid_hex(oid_bytes)));
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
             }
             ensure!(
                 offset == batch_out.len(),
@@ -2185,22 +2524,28 @@ pub(crate) fn committed_envelope_and_memory_sizes_in(
         QUERY_BOUND,
         git::MAX_LISTING_BYTES,
     )?;
+    let check = "committed envelope and memory inventory check";
+    let non_utf8_remedy = format!(
+        "inspect commit {commit} with git ls-tree; rename or remove the non-UTF-8 entry and commit the repair if this is the branch tip, or sync from a clean data-branch history without that offending revision, then retry"
+    );
     let mut envelope_bytes = 0_u64;
     let mut memory_sizes = std::collections::BTreeMap::new();
-    for record in listing
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let (header, path) = std::str::from_utf8(record)?
-            .split_once('\t')
-            .context("committed .engram entry is missing its path")?;
-        let mut fields = header.split_ascii_whitespace();
-        if (fields.next(), fields.next()) == (Some("100644"), Some("blob"))
-            && let Some(size) = fields.nth(1).and_then(|s| s.parse::<u64>().ok())
-        {
-            if path == ".engram/project.json" {
+    for record in split_nul_terminated_listing(&listing, check, commit)? {
+        let entry = parse_committed_ls_tree_record(record, check, commit, true, &non_utf8_remedy)?;
+        if (entry.mode, entry.kind) == ("100644", "blob") {
+            let Some(size) = entry.size else {
+                return Err(malformed_git_record(
+                    check,
+                    &format!(
+                        "received a Git ls-tree blob record missing a valid size for {commit}"
+                    ),
+                    record,
+                    &format!("verify commit {commit} with git ls-tree and retry"),
+                ));
+            };
+            if entry.path == ".engram/project.json" {
                 envelope_bytes = size;
-            } else if let Some(rel) = path.strip_prefix(".engram/") {
+            } else if let Some(rel) = entry.path.strip_prefix(".engram/") {
                 memory_sizes.insert(rel.to_owned(), size);
             }
         }
