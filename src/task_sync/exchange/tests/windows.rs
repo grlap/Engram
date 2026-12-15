@@ -202,9 +202,10 @@ async fn task_exchange_windows_custody_probe_detects_and_cleans_up_surviving_des
             let read = tokio::io::AsyncBufReadExt::read_line(&mut stderr, &mut line)
                 .await
                 .expect("read grandchild readiness from inherited stderr");
-            if read == 0 {
-                panic!("inherited stderr reached EOF before grandchild signaled readiness");
-            }
+            assert!(
+                read != 0,
+                "inherited stderr reached EOF before grandchild signaled readiness"
+            );
             if line.trim_end_matches(['\r', '\n']) == expected_ready {
                 return;
             }

@@ -530,12 +530,11 @@ pub(super) fn process_fixture() {
     let mut state = lock_state_or_panic(&root, "grandchild");
     trace.stage(state.stage());
     while state != LockState::Held {
-        if state == LockState::Released {
-            panic!(
-                "grandchild lock was released before readiness: {}",
-                snapshot(&root)
-            );
-        }
+        assert!(
+            state != LockState::Released,
+            "grandchild lock was released before readiness: {}",
+            snapshot(&root)
+        );
         assert!(
             child.try_wait().unwrap().is_none(),
             "child exited before grandchild readiness ({state:?}): {}",

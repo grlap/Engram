@@ -105,7 +105,7 @@ pub(crate) async fn publish_delta_retry_remaining(
         cancel,
         operation: input.original.intent.operation,
     });
-    publish_with(store, &checked, &mut io).await
+    Box::pin(publish_with(store, &checked, &mut io)).await
 }
 
 enum Mode {
