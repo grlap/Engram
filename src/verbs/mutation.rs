@@ -180,46 +180,69 @@ impl super::AgentVerbs {
         match word(&mut committed) {
             Ok(receipt) => Ok(receipt),
             Err(error) => {
-                let Some(committed) = committed else {
+                let Some(mut committed) = committed else {
                     return Err(error);
                 };
-                let readback = full_detail(
-                    &committed.work_ref,
-                    &format!(" --note {}", committed.evidence),
-                );
-                let class = match &error.error {
-                    crate::storage::StoreError::WorkWriterAdmissionRefused { reason, .. } => {
-                        reason.as_str()
+                self.service.enrich_committed_on_failure(&mut committed);
+                let class = crate::work_service::CommittedMutation::error_class(&error.error);
+                let (readback, value, summary, reminder) = match committed.detail {
+                    crate::work_service::CommittedMutationDetail::NoteOrGate {
+                        evidence,
+                        checkpoint,
+                        non_holder,
+                    } => {
+                        let readback =
+                            full_detail(&committed.work_ref, &format!(" --note {evidence}"));
+                        let mut value = serde_json::json!({
+                            "operation": committed.operation,
+                            "work_ref": committed.work_ref,
+                            "outcome": "committed",
+                            "evidence": evidence,
+                            "response_unavailable": {"phase": committed.phase, "error_class": class},
+                            "readback": readback,
+                        });
+                        if let Some(checkpoint) = checkpoint {
+                            value["checkpoint"] = serde_json::json!(checkpoint);
+                        }
+                        if non_holder {
+                            value["non_holder"] = serde_json::json!(true);
+                        }
+                        let summary = format!(
+                            "{} committed on {}: {evidence}",
+                            committed.operation, committed.work_ref
+                        );
+                        (
+                            readback,
+                            value,
+                            summary,
+                            "the mutation committed; read its evidence before another write",
+                        )
                     }
-                    error => crate::work_service::advisory_error_class(error),
+                    crate::work_service::CommittedMutationDetail::Update(update) => {
+                        let (readback, value, summary) =
+                            crate::work_service::CommittedMutation::update_response_parts(
+                                &committed.operation,
+                                &committed.work_ref,
+                                committed.phase,
+                                class,
+                                &update,
+                            );
+                        (
+                            readback,
+                            value,
+                            summary,
+                            crate::work_service::UPDATE_COMMITTED_REMINDER,
+                        )
+                    }
                 };
-                let mut value = serde_json::json!({
-                    "operation": committed.operation,
-                    "work_ref": committed.work_ref,
-                    "outcome": "committed",
-                    "evidence": committed.evidence,
-                    "response_unavailable": {"phase": committed.phase, "error_class": class},
-                    "readback": readback,
-                });
-                if let Some(checkpoint) = committed.checkpoint {
-                    value["checkpoint"] = serde_json::json!(checkpoint);
-                }
-                if committed.non_holder {
-                    value["non_holder"] = serde_json::json!(true);
-                }
                 let lines = vec![
-                    format!(
-                        "{} committed on {}: {}",
-                        committed.operation, committed.work_ref, committed.evidence
-                    ),
+                    summary,
                     format!("{} unavailable ({class}); {readback}", committed.phase),
                 ];
                 Ok(self.finish_mutation(Receipt::assemble(
                     lines,
                     Guidance {
-                        reminders: vec![
-                            "the mutation committed; read its evidence before another write".into(),
-                        ],
+                        reminders: vec![reminder.into()],
                         next: vec![readback],
                     },
                     value,

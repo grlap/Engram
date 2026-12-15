@@ -280,23 +280,28 @@ deadline is unknown. A timeout after sending can leave a server operation
 running, so its outcome must be inspected before retrying.
 
 Every busy, locked or not-autocommit work-mutation acquisition refusal carries
-its SQLite primary and extended codes, reason,
-elapsed acquisition time and available wait budget. Its certainty says only
-that this transaction did not start: earlier transactions of the word may
-already have committed. Once a `note` or `gate` capture has committed, the
-agent word retains its exact evidence locator through response finalization.
-If result recording, guidance, focus selection or receipt enrichment then
-fails, it returns success with `outcome: committed`, the evidence locator,
-`response_unavailable` (phase and bounded error class), and an exact
-`engram work show REF --note LOCATOR` readback. It omits unavailable claim,
-obligation and focus assertions rather than substituting empty state. Core
-capture failures still return errors, and a registration or attempt alone
-never proves the requested mutation committed. The available budget is the
-remaining note window or the connection's ordinary timeout. Genuine SQLite
-lock text remains visible to relaying hosts. Replaying the same explicit note
-intent uses existing idempotency; a new call is not necessarily that intent.
-Inspect existing notes and state before a fresh retry. Waiting changes neither the caller's time nor its
-revision, claim or fence basis. No durable record or projection changes.
+its SQLite primary and extended codes, reason, elapsed acquisition time and
+available wait budget. Its certainty says only that this transaction did not
+start: earlier transactions of the word may already have committed. Once a
+`note`, `gate`, or `update` core mutation (including `engram work core update`)
+has committed, the command retains its actual durable identity through response
+finalization. If result recording, guidance, focus selection or receipt
+enrichment then fails, it returns success with `outcome: committed`, the
+committed identity (the evidence locator for `note`/`gate`, or the committed
+target ref and returned revision, raised or cleared blocker selector, reopened
+run and generation, claim/waiver, rejection, detached root, or
+evidence/checkpoint locator for `update`), `response_unavailable` (phase and
+bounded error class), and an exact supported readback (`engram work show REF
+--note LOCATOR` for `note`, `gate`, or `evidence`, or `engram work show REF`
+for other `update` operations). It omits unavailable claim, obligation and
+focus assertions rather than substituting empty state. Core mutation failures
+still return errors, and a registration or attempt alone never proves the
+requested mutation committed. The available budget is the remaining note window
+or the connection's ordinary timeout. Genuine SQLite lock text remains visible
+to relaying hosts. Replaying the same explicit note intent uses existing
+idempotency; a new call is not necessarily that intent. Inspect existing notes
+and state before a fresh retry. Waiting changes neither the caller's time nor
+its revision, claim or fence basis. No durable record or projection changes.
 
 Once both core and work schemas are current, open takes the read-only fast
 path: it verifies required durable objects, columns, policy rows, and host

@@ -469,7 +469,7 @@ impl LocalWorkService {
         )
     }
 
-    fn lock_validated_store(&self) -> Result<LockedStore<'_>, StoreError> {
+    pub(super) fn lock_validated_store(&self) -> Result<LockedStore<'_>, StoreError> {
         // Before opening, and before returning one already open.
         if self.read_only {
             return Err(StoreError::InvalidWork(

@@ -41,6 +41,7 @@ mod status_resume;
 mod stranded_children;
 mod terminal_safety;
 mod unlinked_before_seal;
+mod update_post_commit;
 mod verification_assessment;
 mod verification_rows;
 mod waiver;

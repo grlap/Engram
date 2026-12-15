@@ -488,10 +488,16 @@ pub(super) fn compact_mutation_receipt(
                 "waiver_recorded",
                 "work_revision",
             ];
+            let work_id_text = work.work_id.0.to_string();
             let selected = object
                 .into_iter()
                 .filter(|(key, value)| {
-                    allowed.contains(&key.as_str())
+                    // Preserve `work_id` only when the payload names a different
+                    // work item than the outer receipt (such as a waived child).
+                    let allowed_key = allowed.contains(&key.as_str())
+                        || (key == "work_id"
+                            && value.as_str().is_some_and(|id| id != work_id_text));
+                    allowed_key
                         && (value.is_string()
                             || value.is_number()
                             || value.is_boolean()

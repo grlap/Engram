@@ -2344,9 +2344,7 @@ fn run_core_work(context: WorkContext, operation: CoreWorkCommand) -> Result<Exi
                 "work update",
                 MAX_CORE_WORK_JSON_INPUT_BYTES,
             )?;
-            service
-                .work_update_on(work_ref.as_deref(), input, now)
-                .and_then(|value| serde_json::to_value(value).map_err(StoreError::from))
+            service.work_update_or_committed_value(work_ref.as_deref(), input, now)
         }
         CoreWorkCommand::Complete { work_ref, input } => {
             let input = parse_bounded_json_input::<WorkCompleteInput>(

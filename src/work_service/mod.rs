@@ -167,7 +167,9 @@ pub(crate) use projection::shed_work_next_focus;
 pub use status::WorkCurrentStatus;
 pub(crate) use status::shorten_status_previews;
 mod update;
-pub(crate) use update::committed::{CommittedMutation, WorkGateIntent};
+pub(crate) use update::committed::{
+    CommittedMutation, CommittedMutationDetail, UPDATE_COMMITTED_REMINDER, WorkGateIntent,
+};
 mod views;
 
 #[cfg(test)]
@@ -565,68 +567,58 @@ fn ignore_project_memory_advertisement_acknowledgement(
 }
 
 fn update_metadata(input: &WorkUpdateInput) -> (&'static str, &'static str, &str) {
-    match input {
+    let operation = update::committed::UpdateOperation::from_input(input).as_str();
+    let (core_operation, idempotency_key) = match input {
         WorkUpdateInput::Claim {
             idempotency_key, ..
-        } => ("claim", "claim_work", idempotency_key),
+        } => ("claim_work", idempotency_key.as_str()),
         WorkUpdateInput::ClaimNextReady {
             idempotency_key, ..
-        } => (
-            "claim_next_ready",
-            "claim_next_ready_child",
-            idempotency_key,
-        ),
+        } => ("claim_next_ready_child", idempotency_key.as_str()),
         WorkUpdateInput::Release {
             idempotency_key, ..
-        } => ("release", "release_work", idempotency_key),
+        } => ("release_work", idempotency_key.as_str()),
         WorkUpdateInput::Checkpoint {
             idempotency_key, ..
-        } => ("checkpoint", "checkpoint_work", idempotency_key),
+        } => ("checkpoint_work", idempotency_key.as_str()),
         WorkUpdateInput::Evidence {
             idempotency_key, ..
-        } => ("evidence", "record_work_evidence", idempotency_key),
+        } => ("record_work_evidence", idempotency_key.as_str()),
         WorkUpdateInput::Block {
             idempotency_key, ..
-        } => ("block", "add_work_blocker", idempotency_key),
+        } => ("add_work_blocker", idempotency_key.as_str()),
         WorkUpdateInput::Unblock {
             idempotency_key, ..
-        } => ("unblock", "clear_work_blocker", idempotency_key),
+        } => ("clear_work_blocker", idempotency_key.as_str()),
         WorkUpdateInput::Revise {
             idempotency_key, ..
-        } => ("revise", "revise_work", idempotency_key),
+        } => ("revise_work", idempotency_key.as_str()),
         WorkUpdateInput::AddPrerequisite {
             idempotency_key, ..
-        } => ("add_prerequisite", "add_work_prerequisite", idempotency_key),
+        } => ("add_work_prerequisite", idempotency_key.as_str()),
         WorkUpdateInput::RemovePrerequisite {
             idempotency_key, ..
-        } => (
-            "remove_prerequisite",
-            "remove_work_prerequisite",
-            idempotency_key,
-        ),
+        } => ("remove_work_prerequisite", idempotency_key.as_str()),
         WorkUpdateInput::Reopen {
             idempotency_key, ..
-        } => ("reopen", "reopen_work", idempotency_key),
+        } => ("reopen_work", idempotency_key.as_str()),
         WorkUpdateInput::Cancel {
             idempotency_key, ..
-        } => ("cancel", "dispose_work", idempotency_key),
+        }
+        | WorkUpdateInput::Supersede {
+            idempotency_key, ..
+        } => ("dispose_work", idempotency_key.as_str()),
         WorkUpdateInput::Reject {
             idempotency_key, ..
-        } => ("reject", "reject_required_child", idempotency_key),
-        WorkUpdateInput::Supersede {
-            idempotency_key, ..
-        } => ("supersede", "dispose_work", idempotency_key),
+        } => ("reject_required_child", idempotency_key.as_str()),
         WorkUpdateInput::Detach {
             idempotency_key, ..
-        } => ("detach", "detach_work", idempotency_key),
+        } => ("detach_work", idempotency_key.as_str()),
         WorkUpdateInput::WaiveRequiredChild {
             idempotency_key, ..
-        } => (
-            "waive_required_child",
-            "waive_required_child",
-            idempotency_key,
-        ),
-    }
+        } => ("waive_required_child", idempotency_key.as_str()),
+    };
+    (operation, core_operation, idempotency_key)
 }
 
 fn handoff_metadata(input: &WorkHandoffInput) -> (&'static str, &'static str, &str) {

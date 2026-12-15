@@ -692,15 +692,97 @@ impl LocalWorkService {
     ///
     /// Returns [`StoreError`] under the same conditions as [`Self::work_update`],
     /// or when `work_ref` does not resolve inside the project.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the tagged update union is translated in one exhaustive match so new variants cannot bypass ambient fence inference"
-    )]
     pub fn work_update_on(
         &self,
         work_ref: Option<&str>,
         input: WorkUpdateInput,
         now: DateTime<Utc>,
+    ) -> Result<WorkUpdateResult, StoreError> {
+        self.work_update_with_commit_on(work_ref, input, now, &mut None)
+    }
+
+    /// Runs an update against `work_ref`, returning the serialized
+    /// [`WorkUpdateResult`] on success or the degraded committed-outcome JSON
+    /// payload if the core mutation committed before response finalization
+    /// failed. Pre-core refusals remain `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the update was refused before a core
+    /// mutation committed or when serialization fails.
+    pub fn work_update_or_committed_value(
+        &self,
+        work_ref: Option<&str>,
+        input: WorkUpdateInput,
+        now: DateTime<Utc>,
+    ) -> Result<serde_json::Value, StoreError> {
+        let mut committed = None;
+        match self.work_update_with_commit_on(work_ref, input, now, &mut committed) {
+            Ok(value) => serde_json::to_value(value).map_err(StoreError::from),
+            Err(error) => {
+                if let Some(value) = committed.and_then(|proof| proof.into_core_update_json(&error))
+                {
+                    Ok(value)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Failure-only lazy enrichment when an outer agent `receipt_enrichment`
+    /// step fails after `work_update_with_commit_on` returned `Ok`. Never
+    /// called on successful mutations, and returns without touching storage
+    /// when no fallback key was attached.
+    pub(crate) fn enrich_committed_on_failure(&self, committed: &mut CommittedMutation) {
+        let Some(fallback) = committed.take_fallback() else {
+            return;
+        };
+        let needs_lookup = match &fallback {
+            committed::CommittedUpdateFallback::UnblockCleared { .. } => {
+                committed.needs_cleared_blocker()
+            }
+            committed::CommittedUpdateFallback::LegacyWaiver { .. } => {
+                committed.needs_waived_child()
+            }
+        };
+        if !needs_lookup {
+            return;
+        }
+        let Ok(store) = self.lock_validated_store() else {
+            return;
+        };
+        match fallback {
+            committed::CommittedUpdateFallback::UnblockCleared { work_id, revision } => {
+                if let Ok(Some(blocker)) = store.blocker_cleared_at(work_id, revision) {
+                    committed.attach_cleared_blocker(&blocker.blocker_id);
+                }
+            }
+            committed::CommittedUpdateFallback::LegacyWaiver {
+                core_operation,
+                scoped_key,
+            } => {
+                if let Ok(Some(core_value)) =
+                    store.work_operation_result_value(core_operation, &scoped_key)
+                    && let Ok(waiver) =
+                        serde_json::from_value::<crate::RequiredChildWaiver>(core_value)
+                {
+                    committed.attach_waived_child(waiver.work_id, waiver.work_revision);
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the tagged update union is translated in one exhaustive match so new variants cannot bypass ambient fence inference"
+    )]
+    pub(crate) fn work_update_with_commit_on(
+        &self,
+        work_ref: Option<&str>,
+        input: WorkUpdateInput,
+        now: DateTime<Utc>,
+        committed: &mut Option<CommittedMutation>,
     ) -> Result<WorkUpdateResult, StoreError> {
         validate_update_shape(&input, now)?;
         // The session registers at prepare_target, after every check below.
@@ -764,6 +846,7 @@ impl LocalWorkService {
             _ => {}
         }
         let target = self.prepare_target(&mut store, work_ref, now)?;
+        let operation_kind = committed::UpdateOperation::from_input(&input);
         let (operation, core_operation, raw_key) = update_metadata(&input);
         let protocol_operation = if matches!(&input, WorkUpdateInput::Reject { .. }) {
             REJECT_PROTOCOL_OPERATION.to_owned()
@@ -827,13 +910,34 @@ impl LocalWorkService {
                     &DevelopmentNoopRedactor,
                 )?;
                 let work_id = selection.work_id;
-                let result = self.work_update_result(
+                let raw_receipt = serde_json::to_value(&selection)?;
+                CommittedMutation::capture_update(
+                    committed,
+                    committed::UpdateOperation::ClaimNextReady,
+                    &work.short_ref,
+                    &raw_receipt,
+                );
+                let result = match self.work_update_result(
                     &store,
                     "claim_next_ready",
                     work_id,
-                    agent_update_receipt("claim_next_ready", serde_json::to_value(selection)?)?,
+                    agent_update_receipt("claim_next_ready", raw_receipt)?,
                     now,
-                )?;
+                ) {
+                    Ok(result) => {
+                        CommittedMutation::set_work_ref(committed, result.receipt.work_ref.clone());
+                        result
+                    }
+                    Err(error) => {
+                        if committed.is_some()
+                            && let Ok(item) = store.get_work_item(work_id)
+                        {
+                            CommittedMutation::set_work_ref(committed, item.short_ref);
+                        }
+                        return Err(error);
+                    }
+                };
+                CommittedMutation::phase(committed, "focus_selection");
                 return self.focus_result(&mut store, target, Ok(result), now);
             }
             let claim = store.claim_work_with_basis(
@@ -851,13 +955,16 @@ impl LocalWorkService {
                 basis.claim.as_ref(),
                 &DevelopmentNoopRedactor,
             )?;
-            let result = self.work_update_result(
-                &store,
-                "claim",
-                work.work_id,
-                serde_json::to_value(claim)?,
-                now,
-            )?;
+            let raw_receipt = serde_json::to_value(&claim)?;
+            CommittedMutation::capture_update(
+                committed,
+                committed::UpdateOperation::Claim,
+                &work.short_ref,
+                &raw_receipt,
+            );
+            let result =
+                self.work_update_result(&store, "claim", work.work_id, raw_receipt, now)?;
+            CommittedMutation::phase(committed, "focus_selection");
             return self.focus_result(&mut store, target, Ok(result), now);
         }
         // A selected clear is one intent for its one blocker, and a blocker
@@ -923,14 +1030,74 @@ impl LocalWorkService {
                 ));
             }
         }
+        let core_committed = !matches!(
+            &input,
+            WorkUpdateInput::Evidence {
+                attach: Some(_),
+                ..
+            }
+        );
         if let Some(result) = attempt.result {
             let mut result: WorkUpdateResult = serde_json::from_value(result)?;
-            replayed_obligation_page(
-                &store,
-                replayed_run_id(attempt.basis.as_ref(), &result.receipt),
-                &mut result.obligation_page,
-            )?;
-            return self.focus_result(&mut store, target, Ok(result), now);
+            let replay_operation = result.operation.clone();
+            let replay_work_id = result.receipt.work_id;
+            let replay_revision = result.receipt.revision;
+            if core_committed {
+                CommittedMutation::from_update_result(committed, &result);
+                if let WorkUpdateInput::Unblock {
+                    blocker_id: Some(ref blocker_id),
+                    ..
+                } = input
+                {
+                    // The matched selected-unblock intent already proves the
+                    // cleared blocker selector without scanning history.
+                    CommittedMutation::set_cleared_blocker(committed, blocker_id);
+                } else if replay_operation == "unblock" {
+                    let cleared_revision = CommittedMutation::update_identity_mut(committed)
+                        .and_then(|identity| identity.revision)
+                        .unwrap_or(replay_revision);
+                    CommittedMutation::set_fallback(
+                        committed,
+                        committed::CommittedUpdateFallback::UnblockCleared {
+                            work_id: replay_work_id,
+                            revision: cleared_revision,
+                        },
+                    );
+                } else if replay_operation == "waive_required_child"
+                    && committed
+                        .as_ref()
+                        .is_some_and(CommittedMutation::needs_waived_child)
+                {
+                    CommittedMutation::set_fallback(
+                        committed,
+                        committed::CommittedUpdateFallback::LegacyWaiver {
+                            core_operation,
+                            scoped_key: scoped_key.clone(),
+                        },
+                    );
+                }
+            }
+            let finalized = (|| -> Result<WorkUpdateResult, StoreError> {
+                replayed_obligation_page(
+                    &store,
+                    replayed_run_id(attempt.basis.as_ref(), &result.receipt),
+                    &mut result.obligation_page,
+                )?;
+                CommittedMutation::phase(committed, "focus_selection");
+                self.focus_result(&mut store, target, Ok(result), now)
+            })();
+            if finalized.is_err() {
+                enrich_committed_update_replay_on_failure(
+                    &store,
+                    committed,
+                    &replay_operation,
+                    replay_work_id,
+                    replay_revision,
+                    core_operation,
+                    &scoped_key,
+                );
+            }
+            return finalized;
         }
         let core_receipt = if auto_rejection {
             core_receipt
@@ -946,29 +1113,78 @@ impl LocalWorkService {
                         "core-committed update has no durable attempt basis".into(),
                     )
                 })?)?;
-            let current = durable_basis
-                .focused_work
-                .map(|work| work.work_id)
-                .ok_or_else(|| {
-                    StoreError::InvalidWorkProjection(
-                        "core-committed update basis has no focused work".into(),
-                    )
-                })?;
-            let result = self.work_update_result(
-                &store,
-                operation,
-                current,
-                agent_update_receipt(operation, receipt)?,
-                now,
-            )?;
-            store.finish_work_protocol_attempt(
-                &self.project_id,
-                &self.session_id,
-                &protocol_operation,
-                &raw_key,
-                &result,
-            )?;
-            return self.focus_result(&mut store, target, Ok(result), now);
+            let current_work = durable_basis.focused_work.ok_or_else(|| {
+                StoreError::InvalidWorkProjection(
+                    "core-committed update basis has no focused work".into(),
+                )
+            })?;
+            let selected_child_id =
+                matches!(operation_kind, committed::UpdateOperation::ClaimNextReady)
+                    .then(|| {
+                        serde_json::from_value::<crate::domain::NextReadyChildClaim>(
+                            receipt.clone(),
+                        )
+                        .ok()
+                    })
+                    .flatten()
+                    .map(|selection| selection.work_id);
+            if core_committed {
+                CommittedMutation::capture_update(
+                    committed,
+                    operation_kind,
+                    &current_work.short_ref,
+                    &receipt,
+                );
+                if let WorkUpdateInput::Unblock {
+                    blocker_id: Some(ref blocker_id),
+                    ..
+                } = input
+                {
+                    CommittedMutation::set_cleared_blocker(committed, blocker_id);
+                } else if matches!(operation_kind, committed::UpdateOperation::Unblock)
+                    && let Some(cleared_revision) =
+                        CommittedMutation::update_identity_mut(committed)
+                            .and_then(|identity| identity.revision)
+                {
+                    CommittedMutation::set_fallback(
+                        committed,
+                        committed::CommittedUpdateFallback::UnblockCleared {
+                            work_id: current_work.work_id,
+                            revision: cleared_revision,
+                        },
+                    );
+                }
+            }
+            let finalized = (|| -> Result<WorkUpdateResult, StoreError> {
+                let result = self.work_update_result(
+                    &store,
+                    operation,
+                    current_work.work_id,
+                    agent_update_receipt(operation, receipt)?,
+                    now,
+                )?;
+                CommittedMutation::set_work_ref(committed, result.receipt.work_ref.clone());
+                CommittedMutation::phase(committed, "protocol_result_recording");
+                store.finish_work_protocol_attempt(
+                    &self.project_id,
+                    &self.session_id,
+                    &protocol_operation,
+                    &raw_key,
+                    &result,
+                )?;
+                CommittedMutation::phase(committed, "focus_selection");
+                self.focus_result(&mut store, target, Ok(result), now)
+            })();
+            if finalized.is_err() {
+                enrich_committed_update_core_receipt_on_failure(
+                    &store,
+                    committed,
+                    operation_kind,
+                    current_work.work_id,
+                    selected_child_id,
+                );
+            }
+            return finalized;
         }
         if !basis_matches
             && matches!(
@@ -1045,6 +1261,7 @@ impl LocalWorkService {
                 COMPLETED_WORK_LATE_FINDING_REFUSAL.into(),
             ));
         }
+        let mut cleared_blocker_id: Option<String> = None;
         let (_, receipt) = match input {
             WorkUpdateInput::Claim {
                 ttl_seconds,
@@ -1238,7 +1455,7 @@ impl LocalWorkService {
                     &ClearWorkBlockerRequest {
                         work_id: work.work_id,
                         expected_work_revision: work.revision,
-                        blocker_id,
+                        blocker_id: blocker_id.clone(),
                         authority,
                         actor: self.actor("work_update", "clear an ambient work blocker"),
                         idempotency_key: scoped_key,
@@ -1248,7 +1465,10 @@ impl LocalWorkService {
                     selected_attempt.as_ref(),
                 );
                 let item = match cleared {
-                    Ok(item) => item,
+                    Ok(item) => {
+                        cleared_blocker_id = Some(blocker_id);
+                        item
+                    }
                     // A selected clear's identity outlives the item's
                     // revision, so an attempt the core refused, such as one
                     // under a peer's live claim, would otherwise refuse every
@@ -1468,16 +1688,45 @@ impl LocalWorkService {
                 ("waive_required_child", serde_json::to_value(waiver)?)
             }
         };
-        let receipt = agent_update_receipt(operation, receipt)?;
-        let result = self.work_update_result(&store, operation, work.work_id, receipt, now)?;
-        store.finish_work_protocol_attempt(
-            &self.project_id,
-            &self.session_id,
-            &protocol_operation,
-            &raw_key,
-            &result,
-        )?;
-        self.focus_result(&mut store, target, Ok(result), now)
+        let selected_child_id =
+            matches!(operation_kind, committed::UpdateOperation::ClaimNextReady)
+                .then(|| {
+                    serde_json::from_value::<crate::domain::NextReadyChildClaim>(receipt.clone())
+                        .ok()
+                })
+                .flatten()
+                .map(|selection| selection.work_id);
+        if core_committed {
+            CommittedMutation::capture_update(committed, operation_kind, &work.short_ref, &receipt);
+            if let Some(blocker_id) = cleared_blocker_id.as_deref() {
+                CommittedMutation::set_cleared_blocker(committed, blocker_id);
+            }
+        }
+        let finalized = (|| -> Result<WorkUpdateResult, StoreError> {
+            let shaped = agent_update_receipt(operation, receipt)?;
+            let result = self.work_update_result(&store, operation, work.work_id, shaped, now)?;
+            CommittedMutation::set_work_ref(committed, result.receipt.work_ref.clone());
+            CommittedMutation::phase(committed, "protocol_result_recording");
+            store.finish_work_protocol_attempt(
+                &self.project_id,
+                &self.session_id,
+                &protocol_operation,
+                &raw_key,
+                &result,
+            )?;
+            CommittedMutation::phase(committed, "focus_selection");
+            self.focus_result(&mut store, target, Ok(result), now)
+        })();
+        if finalized.is_err() && cleared_blocker_id.is_none() {
+            enrich_committed_update_core_receipt_on_failure(
+                &store,
+                committed,
+                operation_kind,
+                work.work_id,
+                selected_child_id,
+            );
+        }
+        finalized
     }
 
     pub(super) fn work_update_result(
@@ -1547,6 +1796,83 @@ impl LocalWorkService {
 
 #[cfg(test)]
 mod tests;
+
+/// Failure-only enrichment for a committed update proof recovered from a raw
+/// core receipt. Never called on successful finalization, so normal replays
+/// incur zero extra blocker-history or work-item queries.
+fn enrich_committed_update_core_receipt_on_failure(
+    store: &SqliteStore,
+    committed: &mut Option<CommittedMutation>,
+    operation: committed::UpdateOperation,
+    work_id: WorkId,
+    selected_child_id: Option<WorkId>,
+) {
+    if committed.is_none() {
+        return;
+    }
+    match operation {
+        committed::UpdateOperation::Unblock => {
+            if committed
+                .as_ref()
+                .is_some_and(CommittedMutation::needs_cleared_blocker)
+                && let Some(cleared_revision) = CommittedMutation::update_identity_mut(committed)
+                    .and_then(|identity| identity.revision)
+                && let Ok(Some(blocker)) = store.blocker_cleared_at(work_id, cleared_revision)
+            {
+                CommittedMutation::set_cleared_blocker(committed, &blocker.blocker_id);
+            }
+        }
+        committed::UpdateOperation::ClaimNextReady => {
+            if let Some(child_id) = selected_child_id
+                && let Ok(item) = store.get_work_item(child_id)
+            {
+                CommittedMutation::set_work_ref(committed, item.short_ref);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Failure-only enrichment for a committed update proof loaded from a replayed
+/// `WorkUpdateResult`. Never called on successful replay, and skipped when the
+/// caller did not supply a commit-proof slot.
+fn enrich_committed_update_replay_on_failure(
+    store: &SqliteStore,
+    committed: &mut Option<CommittedMutation>,
+    operation: &str,
+    work_id: WorkId,
+    receipt_revision: i64,
+    core_operation: &str,
+    scoped_key: &str,
+) {
+    if committed.is_none() {
+        return;
+    }
+    if operation == "unblock" {
+        if committed
+            .as_ref()
+            .is_some_and(CommittedMutation::needs_cleared_blocker)
+        {
+            let cleared_revision = CommittedMutation::update_identity_mut(committed)
+                .and_then(|identity| identity.revision)
+                .unwrap_or(receipt_revision);
+            if let Ok(Some(blocker)) = store.blocker_cleared_at(work_id, cleared_revision) {
+                CommittedMutation::set_cleared_blocker(committed, &blocker.blocker_id);
+            }
+        }
+    } else if operation == "waive_required_child"
+        && CommittedMutation::update_identity_mut(committed)
+            .is_some_and(|identity| identity.waived_child.is_none())
+        && let Ok(Some(core_value)) = store.work_operation_result_value(core_operation, scoped_key)
+        && let Ok(waiver) = serde_json::from_value::<crate::RequiredChildWaiver>(core_value)
+        && let Some(identity) = CommittedMutation::update_identity_mut(committed)
+    {
+        identity.waived_child = Some(waiver.work_id);
+        if identity.waived_child_revision.is_none() {
+            identity.waived_child_revision = Some(waiver.work_revision);
+        }
+    }
+}
 
 /// The run a stored receipt names, which decides a replayed page only when
 /// the page has no rows of its own to name their run. A claim's receipt

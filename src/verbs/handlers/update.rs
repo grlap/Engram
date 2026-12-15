@@ -53,10 +53,17 @@ impl AgentVerbs {
     ///
     /// Returns [`VerbError`] when no action applies or the core refuses it.
     pub fn update(&self, input: UpdateInput, now: DateTime<Utc>) -> Result<Receipt, VerbError> {
-        self.disclosing_focus(|| self.update_word(input, now))
+        self.disclosing_focus(|| {
+            self.committed_mutation(|committed| self.update_word(input, now, committed))
+        })
     }
 
-    fn update_word(&self, input: UpdateInput, now: DateTime<Utc>) -> Result<Receipt, VerbError> {
+    fn update_word(
+        &self,
+        input: UpdateInput,
+        now: DateTime<Utc>,
+        committed: &mut Option<crate::work_service::CommittedMutation>,
+    ) -> Result<Receipt, VerbError> {
         #[cfg(test)]
         crate::storage::work_cost::phase("word.before_target");
         let view = self.target_unfocused("update", input.work_ref.as_deref(), now)?;
@@ -94,7 +101,7 @@ impl AgentVerbs {
         crate::storage::work_cost::phase("word.before_service");
         let result = self
             .service
-            .work_update_on(Some(&target), core, now)
+            .work_update_with_commit_on(Some(&target), core, now, committed)
             .map_err(|error| {
                 if let Some((prerequisite_id, prerequisite_ref)) = &prerequisite_target
                     && match &error {
@@ -112,6 +119,7 @@ impl AgentVerbs {
                     VerbError::at(error, &work_ref)
                 }
             })?;
+        crate::work_service::CommittedMutation::phase(committed, "receipt_enrichment");
         #[cfg(test)]
         crate::storage::work_cost::phase("word.after_service");
         // What an unblock cleared is read from its committed clear, the one
@@ -128,9 +136,17 @@ impl AgentVerbs {
                 .get("revision")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(result.receipt.revision);
-            self.service
+            let cleared = self
+                .service
                 .blocker_cleared_at(result.receipt.work_id, cleared_at, now)
-                .map_err(|error| VerbError::at(error, &work_ref))?
+                .map_err(|error| VerbError::at(error, &work_ref))?;
+            if let Some(blocker) = &cleared {
+                crate::work_service::CommittedMutation::set_cleared_blocker(
+                    committed,
+                    &blocker.blocker_id,
+                );
+            }
+            cleared
         } else {
             None
         };
