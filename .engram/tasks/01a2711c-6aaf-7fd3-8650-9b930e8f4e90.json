@@ -1,0 +1,36 @@
+{
+  "id": "01a2711c-6aaf-7fd3-8650-9b930e8f4e90",
+  "external_ref": null,
+  "title": "Detail federated board storage, high-level work packages and a design review with Fable",
+  "outcome": "Revise the delivered Polish Markdown proposal at Greg's request. Explain where the board database lives and what crosses the host boundary, break the performance work into high-level deliverables, and review the proposed design with Termal::Fable. No product changes, operational assignments, or deployment.",
+  "acceptance": [
+    "The revised standalone Markdown for Greg explains current and proposed storage placement, event flow, loss of Central, and the trade-offs for I/O. High-level packages have outcomes, dependencies and verifiable criteria.",
+    "The identified Termal::Fable receives the current proposal for technical review and returns a substantive review. Record how each finding is addressed and share the reviewed document with Greg."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 1,
+  "labels": [
+    "cross-project",
+    "greg-directed",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Delivered Greg’s Polish federated-board v3 spec and 18 complete, dependency-checked task descriptions, with Fable’s substantive review of v2 and the dispositions in v3 §9. Independent evaluation 5977a69b2e914bed9c103ebbd4228abe passed both criteria. No product landing or operational assignments. No unique run artifacts in temporary board-review-25654. Retained user-facing .evidence/federated-coordination-board.md and federated-coordination-tasks.json for future decision. Companion .evidence/engram-test-health.md is a separate performance snapshot. Gemini returned the requested I/O attribution via mailbox-message-7d6acbd2-6c5d-4332-a68a-bcc2b29cc044. Continued attention to heavy tests and post-install measurements before implementation.",
+    "completed_at": "2026-12-13T21:05:06.638999900Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}
