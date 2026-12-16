@@ -6,7 +6,7 @@
   "acceptance": [
     "Replace the Engram data-branch condition in test-refs.md and align operative project instructions with canonical engram-use. No obligation to read, scan, classify, redact or attest to the contents at write, preparation, sync or retry. Keep the author instruction. No new review or scanner and no claim of filtering. No exchanged content in agent context except the specific ticket actually in conflict.",
     "Preserve existing branch, destination, profile and actor scope, fast-forward and structural integrity checks, deletion safeguards and operational holds. Treat the matching TermAl landing-authority.md and task-data-sync.md step 4 changes as one policy decision, with its own repository package after Engram. Document the handoff. No blanket authorization to publish stale exports or change live stores.",
-    "Handle as an authority change under Changes to authority text. Record Greg’s exact directive and source, the final frozen wording and effect for Greg, concurrence for both coordinator roles, the independent review pair and the Merger's exact-package comparison on the governing files before landing. Preserve any objections. Verify the Markdown change using the repository's normal review process."
+    "Record the exact basis and evidence for this one Engram authority-text publication. Include Greg’s verbatim task-sync decision and source, his decision assigning exact-wording authority to the affected project Architect, and his one-time direction authorizing the Engram Architect to correct and push the documentation outside the usual review and test cycle. Record the Architect’s decision on the final commit and governing files, the exact wording and consequence notice to Greg, any objections, the exact package comparison actually performed and the confirmed fast-forward publication. State which ordinary checks were omitted and preserve their historical records. The exception applies to this Engram documentation publication only."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -21,12 +21,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the Engram task-sync documentation and data-branch rule at 4f8feac2 under Greg’s one-time direct Architect publication exception. Exact English author warning, metadata-only exchange and one actual conflict ticket at a time are in the canonical instructions, with the technical safeguards preserved. The independent acceptance evaluation on this landed input passed all three revised criteria. The TermAl package received the exact published canonical directory. Explicit host readback was confirmed on Central, DL560, Windows B and S3. Effective discovery beyond Central and the TermAl adoption are separate follow-through. The final documentation commit did not run the ordinary review/test or Merger comparison cycle under the recorded exception.",
+    "completed_at": "2026-12-16T16:46:11.059063200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
