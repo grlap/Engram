@@ -159,6 +159,9 @@ Warnings on stderr do not override a valid exit-0 readiness receipt.
 
 ## Evidence boundary
 
+The [host upgrade design](host-upgrade.md) uses separate readiness results
+for each store and checks the running clients after cutover.
+
 The readiness regression deliberately changes an unrelated work projection:
 readiness still passes but full doctor fails. This is the intended distinction,
 not recovery or a claim that the work history is healthy. Other regressions pin

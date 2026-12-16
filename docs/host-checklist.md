@@ -21,6 +21,9 @@ to mediate turns or actions.
 
 ## Before upgrading: cut over each store
 
+The [planned host upgrade command](features/host-upgrade.md) would coordinate
+the steps below. Use the existing procedures until it ships.
+
 Installing a build does not make an existing store usable by that build.
 Running consumers keep their loaded executable until they restart. Inventory
 every live project store and every consumer of each store before upgrading;

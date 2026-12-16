@@ -434,6 +434,9 @@ capture, not a whole push. No fixed speedup or latency is promised.
 
 ### What a capture does to the live store
 
+The [host upgrade design](host-upgrade.md) calls for the same read-only
+capture mechanism for local rehearsal without publishing a backup.
+
 Agents keep writing while a copy is taken, so this is part of the contract.
 
 A `store` capture opens the store read-only and runs SQLite's `VACUUM INTO`

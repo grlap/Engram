@@ -29,6 +29,7 @@ references another.
 | [Security & trust](security-and-trust.md) | Asserted runtime identity with assurance levels; sensitivity labels; redaction; purge realism |
 | [CLI & MCP](cli-and-mcp.md) | Shipped agent-facing local-work tools and the host-private work-session channel over one core |
 | [Host readiness](host-readiness.md) | Scoped read-only enablement checks, separate from the explicit full-store doctor audit |
+| [Host upgrade](host-upgrade.md) | Planned operator command for inventory, rehearsal, cutover and recovery across stores |
 
 ## Conventions
 

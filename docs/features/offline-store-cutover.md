@@ -10,6 +10,9 @@ Engram consumers stopped. The coordinator must confirm that other hosts do not
 write these stores. Keep consumers stopped until the command completes or
 recovery finishes. A process census cannot prevent a new process from starting.
 
+The [host upgrade design](host-upgrade.md) proposes one operator command
+that reuses this procedure for supported Windows migrations.
+
 ## Paired TermAl build
 
 The paired TermAl build comes first. Before this build lands, is installed or

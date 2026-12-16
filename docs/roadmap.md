@@ -238,6 +238,7 @@ item is partly shipped:
 
 | Deferred capability | Revisit when |
 | --- | --- |
+| [Host upgrade command](features/host-upgrade.md) | Implement inventory and planning once hosts can report active client routes. Enable live cutover per platform after isolated rehearsal and interruption recovery are proven. |
 | Concurrent cross-host coordination | A future authorized scope needs global execution coordination beyond the selected optional Git task exchange; neither is needed for either pilot path. |
 | Proprietary tracker adapter | Work authorizes real publication |
 | Real DLP/redaction backend | A tool is mandated, or memory starts holding sensitive material |

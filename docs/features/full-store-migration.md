@@ -205,6 +205,9 @@ converts with the last build that could.
 
 ## Operator workflow
 
+The [planned host upgrade command](host-upgrade.md) would select this
+procedure for durable format changes and rehearse it on isolated copies.
+
 1. Stop every consumer of the store: hosts, agents and the CLI.
 2. `engram migration export` from the store file. It reads the store's
    write-ahead log too, so committed data a crashed consumer left there is in
