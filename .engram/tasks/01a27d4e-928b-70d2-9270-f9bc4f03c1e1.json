@@ -1,0 +1,32 @@
+{
+  "id": "01a27d4e-928b-70d2-9270-f9bc4f03c1e1",
+  "external_ref": null,
+  "title": "Let ordinary task sync publish a local memory revision following a reconciled shared head",
+  "outcome": "An authorized host that has confirmed a reconciled memory head can publish a subsequent local edit through normal two-way task sync, without manual export, ref repair or another merge of the same history. The other hosts can receive it with their planning intact.",
+  "acceptance": [
+    "Reproduce on an enrolled host after a compared memory merge. With a confirmed shared head and one strictly subsequent local revision, the standard no-push sync prepares that revision as the sole new memory head, preserves the shared prefix and leaves all task IDs, planning and other memory keys intact.",
+    "Demonstrate convergence on three independent stores with differing native revision numbers. After a reviewed fast-forward and two receiving imports, compare all active memory keys and bodies, retirement states and complete shared task plans. A subsequent ordinary sync on each host produces no further change.",
+    "Prove a true concurrent edit still requires comparison. On refusal or interruption, report what applied, the exact blocking key and recoverable inputs. A retry must neither erase local work nor duplicate the new revision."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "greg-directed",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
