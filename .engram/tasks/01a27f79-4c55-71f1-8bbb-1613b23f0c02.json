@@ -1,0 +1,31 @@
+{
+  "id": "01a27f79-4c55-71f1-8bbb-1613b23f0c02",
+  "external_ref": null,
+  "title": "Align task-sync CLI help with the author privacy rule",
+  "outcome": "Explain that --no-push prepares a local task exchange without publishing. Align the displayed task-sync help with the published author and sync guidance without changing behavior or adding a content-review condition.",
+  "acceptance": [
+    "After the canonical rule publishes, verify the effective help for `engram task-sync sync` and `--no-push` describes local preparation without publication. Remove wording that prescribes inspecting exported content. Preserve the author warning and the remote may be public notice where applicable.",
+    "Preserve arguments, defaults, local import behavior, publication rules and exit behavior. Verify help on the committed input without running data sync."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "cli",
+    "cross-project",
+    "docs",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

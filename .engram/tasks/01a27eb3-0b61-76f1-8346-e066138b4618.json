@@ -1,0 +1,31 @@
+{
+  "id": "01a27eb3-0b61-76f1-8346-e066138b4618",
+  "external_ref": null,
+  "title": "Recover task sync from a private local data history without publishing its ancestors or losing local work",
+  "outcome": "Let an enrolled host exchange eligible planning and memory changes with an existing public data branch when its local data history cannot be published. Preserve original identities, local-only records and unresolved edits. Give the operator a supported way to continue ordinary sync with a public history that descends only from the agreed public basis. Preserve existing authority and disclosure review.",
+  "acceptance": [
+    "Reproduce the divergent case with local legacy A, public B1 descended from B and one new task selected from a private M(A,B). Include a later local edit, independent work on both hosts, a private intermediate document, excluded attribution, an existing local seal and project memories. Verify that no attempted publication transfers private ancestry or excluded content, including on partial success, missing input, refusal and retry.",
+    "Provide a supported recovery with an inspectable result based on the current public tip. Account for every excluded local item and dependency, retain pending work and the original selected task with its later edit. Omission due to privacy must never count as removal, cancellation or a memory tombstone. Preserve host-local claims, seals and execution history. Refuse ambiguous scope without publication and explain the precise missing input. No database edits, forced ref updates or history rewrites.",
+    "Demonstrate two-host recovery on isolated fixtures with review of the actual outgoing range and metadata. Verify only eligible text on a fresh receiver, with no private commit or private-only blob transferred. Prove subsequent ordinary sync and an independent edit, including interruption or remote advancement before publication. Check resulting IDs, contents, remaining holds and pending edits, and an idempotent repeat. Document the operator procedure and limits without expanding authority."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Withdraw my P0 classification. I assumed unpublished project history was inherently confidential. No such content was established. Greg clarified on 2026-12-16 that ordinary sync must transfer recorded task data without loading it into the agent context. No separate history reconstruction feature or precondition follows. Apply write-time guidance and content-free sync reporting on w-17be55703464. Actual selective-import data loss and reconciliation remain separate under w-01e5401b3a58 and w-201f630cbdfd. This does not perform or approve a live push.",
+  "completion": null
+}

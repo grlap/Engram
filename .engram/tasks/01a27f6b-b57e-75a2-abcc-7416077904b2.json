@@ -1,0 +1,32 @@
+{
+  "id": "01a27f6b-b57e-75a2-abcc-7416077904b2",
+  "external_ref": null,
+  "title": "Remove content review requirements for task and memory writes and sync in Engram and align the rule with TermAl",
+  "outcome": "Apply Greg’s decision to the Engram project publication rule. Give authors a simple instruction to keep private data out of tasks and project memories. Ordinary saving and exchange, including retries, require no content inspection or attestation by a person, model or scanner. Coordinate the equivalent rule in TermAl, with canonical engram-use published in Engram before adoption.",
+  "acceptance": [
+    "Replace the Engram data-branch condition in test-refs.md and align operative project instructions with canonical engram-use. No obligation to read, scan, classify, redact or attest to the contents at write, preparation, sync or retry. Keep the author instruction. No new review or scanner and no claim of filtering. No exchanged content in agent context except the specific ticket actually in conflict.",
+    "Preserve existing branch, destination, profile and actor scope, fast-forward and structural integrity checks, deletion safeguards and operational holds. Treat the matching TermAl landing-authority.md and task-data-sync.md step 4 changes as one policy decision, with its own repository package after Engram. Document the handoff. No blanket authorization to publish stale exports or change live stores.",
+    "Handle as an authority change under Changes to authority text. Record Greg’s exact directive and source, the final frozen wording and effect for Greg, concurrence for both coordinator roles, the independent review pair and the Merger's exact-package comparison on the governing files before landing. Preserve any objections. Verify the Markdown change using the repository's normal review process."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "cross-project",
+    "docs",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

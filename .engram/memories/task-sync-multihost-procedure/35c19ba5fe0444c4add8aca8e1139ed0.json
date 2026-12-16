@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "task-sync-multihost-procedure",
+    "revision_id": "35c19ba5fe0444c4add8aca8e1139ed0",
+    "previous": "00254429ce2947d5955c384f2003d5f6",
+    "body_sha256": "0b8598e3000d9dcf3fddc400ac9d9845bfc3edc9bd0588c219a8084caa601cb5",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-16T15:04:32.094350700Z"
+    }
+  },
+  "body": "Team operating agreement. Exchange tasks and project memories through the dedicated engram-data branch using the engram-use procedure. Ordinary sync processes changes since the last local baseline. Each host keeps its own execution state. Authors put only information suitable for the project’s audience in synchronized fields when creating or editing a task or memory. Ordinary sync transfers the configured data without loading task text, memory bodies, patches or commit history into an agent’s context. Return only status, counts and affected identifiers, including whether anything was applied or pushed. For a real conflict expose only the fields needed to resolve it. Keep required publication checks outside the model. Do not record secrets, credentials or private personal data. AGENTS.md defines the grant. Follow each code push with a separate data sync. The public Engram and TermAl profiles keep work-note export disabled.\n\nThe procedure, conflict handling and sources are on w-6ea6f92ccffc / 06ac22764a0643f7a83282cb89fe94b6.\n\nThe agent responsible for the sync resolves ordinary conflicts as it would a source merge. Pause the affected operation and record the conflict. Compare the common base, local changes and incoming changes. Preserve independent edits and both histories. Validate the resolved task graph and memory history, validate the exact result locally and verify the apply from its receipt. Continue within the original scope without asking for routine approval. Escalate a specific unresolved choice, a missing basis, a risk of data loss or an action outside existing authority. Keep unrelated work moving. On a conflict reported by ordinary sync, use the recorded conflict ID and original options. A hold, partial import or refusal still stops the affected operation until resolved. Keep the existing disclosure and publication rules."
+}
