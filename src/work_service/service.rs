@@ -237,6 +237,8 @@ impl LocalWorkService {
             #[cfg(test)]
             advisory_read_hook: None,
             #[cfg(test)]
+            advisory_read_pause: None,
+            #[cfg(test)]
             focus_children_hook: None,
         }
     }

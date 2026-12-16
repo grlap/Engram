@@ -25,6 +25,7 @@ mod graph_snapshot_cli;
 mod input_cli;
 mod local_restore_cli;
 mod locked_phrase_refusal_cli;
+mod mcp_runtime_cli;
 mod migration_cli;
 mod project_selection_cli;
 mod readiness_cli;

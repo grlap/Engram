@@ -1114,12 +1114,11 @@ fn command_resolves_host_path_identity(command: &Command) -> bool {
     }
 }
 
-#[tokio::main]
 #[allow(
     clippy::too_many_lines,
     reason = "top-level CLI dispatch keeps every operator and agent surface exhaustive in one match"
 )]
-async fn run_cli() -> Result<ExitCode> {
+fn run_cli() -> Result<ExitCode> {
     let (invocation, warning_output) =
         parse_invocation(std::env::args_os().collect()).unwrap_or_else(|error| error.exit());
     if let Some(enabled) = warning_output {
@@ -1343,13 +1342,16 @@ async fn run_cli() -> Result<ExitCode> {
             )?;
         }
         Command::TaskSync(args) => {
-            return Box::pin(bin_support::task_sync::run(
-                database,
-                project_id,
-                &project_file,
-                args,
-            ))
-            .await;
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to build Engram task-sync Tokio runtime")?
+                .block_on(Box::pin(bin_support::task_sync::run(
+                    database,
+                    project_id,
+                    &project_file,
+                    args,
+                )));
         }
         Command::Mcp {
             actor_id,
@@ -1364,7 +1366,7 @@ async fn run_cli() -> Result<ExitCode> {
             } else {
                 McpServer::new_with_actor_context
             };
-            bin_support::mcp::serve(
+            bin_support::mcp::run(
                 server(
                     database,
                     project_id,
@@ -1375,8 +1377,7 @@ async fn run_cli() -> Result<ExitCode> {
                 ),
                 &home,
                 &session_id,
-            )
-            .await?;
+            )?;
         }
         Command::Control {
             work_session: _,

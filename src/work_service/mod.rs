@@ -291,6 +291,8 @@ pub struct LocalWorkService {
     #[cfg(test)]
     advisory_read_hook: Option<DeliveryStageTestHook>,
     #[cfg(test)]
+    advisory_read_pause: Option<AdvisoryReadPause>,
+    #[cfg(test)]
     focus_children_hook: Option<DeliveryStageTestHook>,
 }
 
@@ -316,6 +318,8 @@ impl Clone for LocalWorkService {
             delivery_stage_hook: self.delivery_stage_hook.clone(),
             #[cfg(test)]
             advisory_read_hook: self.advisory_read_hook.clone(),
+            #[cfg(test)]
+            advisory_read_pause: self.advisory_read_pause.clone(),
             #[cfg(test)]
             focus_children_hook: self.focus_children_hook.clone(),
         }
@@ -348,6 +352,55 @@ impl fmt::Debug for LocalWorkService {
 struct DeliveryStageTestHook {
     entered: Arc<Barrier>,
     release: Arc<Barrier>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct AdvisoryReadPause {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+impl AdvisoryReadPause {
+    pub(crate) fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let (entered, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                entered,
+                release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn release(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+
+    pub(crate) fn wait(&self) {
+        let _ = self.entered.send(());
+        let (lock, cvar) = &*self.release;
+        let mut released = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*released {
+            released = cvar
+                .wait(released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+#[cfg(test)]
+impl LocalWorkService {
+    pub(crate) fn set_advisory_read_pause(&mut self, pause: AdvisoryReadPause) {
+        self.advisory_read_pause = Some(pause);
+    }
 }
 
 struct WorkGuidance {

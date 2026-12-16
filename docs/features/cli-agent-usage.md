@@ -1198,15 +1198,23 @@ Rules that matter:
   the word, including admission and that prelude, but does not interrupt them
   mid-read. Keeping this ordinary prelude outside the catalog allowance avoids
   changing claim-lapse guidance when a search budget is exhausted.
-  Each MCP server admits one search worker, with no waiting queue; another
-  search receives `search_busy` while it is occupied. Ordinary verbs retain
-  their independent execution path. Search uses the existing read-only
-  snapshot connection, without holding the service's writable-store mutex
-  during the scan. Request cancellation reports `search_cancelled` when a
-  response can still be delivered. Caller destruction signals cancellation;
-  the server retains the worker handle until joined. Process shutdown closes
-  search admission, cancels and joins the worker before releasing the store
-  owner. A failed worker reports `search_worker_failed` without partial data.
+  Each MCP server runs on a bounded two-worker Tokio runtime (with an explicit
+  eight-thread blocking-pool cap) and admits one search worker, with no waiting
+  queue; another search receives `search_busy` while it is occupied. Ordinary
+  (non-search) synchronous calls retain an independent admission path capped at
+  two concurrent calls per server; additional calls wait asynchronously without
+  occupying scheduler workers, never start if cancelled or closed while waiting
+  (reporting `call_cancelled` or `server_shutting_down` as a structured tool
+  error if a response is still drained), and are not forcibly cancelled once
+  started. Search uses the existing read-only snapshot connection, without
+  holding the service's writable-store mutex during the scan. Request
+  cancellation and shutdown search refusal report `search_cancelled` when a
+  response can still be delivered. Caller destruction signals cancellation; the
+  server retains the worker handle until joined. Transport input EOF and
+  process shutdown close synchronous-call and search admission immediately,
+  join active synchronous calls, and cancel and join any search worker before
+  releasing the store owner. A failed worker reports `search_worker_failed`
+  without partial data.
   Native/filesystem stalls and
   the existing SQLite busy wait must return before a cooperative check can
   run, so one minute is not a hard response-time guarantee. The synchronous
