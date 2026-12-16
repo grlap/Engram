@@ -27,10 +27,10 @@
   "superseded_by": null,
   "disposal_reason": null,
   "completion": {
-    "summary": "Landed test-only task-sync fixture optimization. All three criteria pass in independent peer evidence review. Linux focused and Windows full outcomes retained; 49 changed-scope test passes and two ignored on both. DL560 summed libtest time 122.97s to 87.65s, with separate Git spawn measurement.",
-    "completed_at": "2026-12-07T21:11:25.297816437Z",
+    "summary": "Reduced costly task-sync materialization and storage test fixtures across two landed slices without weakening assertions, recovery coverage, or deadlines: Slice 1 (5732bf9f, src/task_sync/setup/materialize/tests.rs) templates real setup preparation (DL560 -16.4%, Central -53.8%); Slice 2 (071ee718, src/storage/work/task_sync/evidence/verification/tests.rs + ledger/operations/checkpoint_tests/data_bootstrap.rs) templates unmodified Git source inspection and wrapped worktree bootstrap (DL560 -21.7%, Central evidence::verification -37.6%, checkpoint_tests warm A/B -32.8%). Independent acceptance evaluation 3/3 PASS.",
+    "completed_at": "2026-12-15T21:01:37.136958Z",
     "actor": {
-      "actor_id": "dev/codex",
+      "actor_id": "greg/gemini",
       "actor_kind": "agent"
     }
   }

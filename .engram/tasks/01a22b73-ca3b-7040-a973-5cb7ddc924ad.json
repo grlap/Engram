@@ -27,10 +27,10 @@
   "superseded_by": null,
   "disposal_reason": null,
   "completion": {
-    "summary": "Delivered repeatable task-ID selection from a committed memory-capable folder on an enrolled receiver. Selection preserves the task identity, valid relations, unrelated local planning and pending memory changes. Unresolved or divergent endpoints refuse atomically; a corrected retry preserves local edits and allows ordinary import and export. Exact landed DL560 FULL passed 10/10 and preflight 3/3; the original focused run passed 20/20, including the two-store retirement case also observed in FULL. Installed and readiness verified 4/4. The active project policy has no evaluator modes (epoch 1); closure uses the linked verified evidence and makes no independent acceptance-evaluation or current-root check-credit claim.",
-    "completed_at": "2026-12-10T16:56:47.678924904Z",
+    "summary": "Verified and closed already-shipped selected task-sync import (engram task-sync import DIRECTORY --task UUID, commit 0af8ca8a4d9fc9f58c3d8acc539f722034d9f9f6 on live origin/master 8ab9c47990da6f50d858dc203dfdd05eac8b621b): imports specified existing task IDs from a committed memory-capable data folder without applying unrelated memory retirements or discarding local planning, refuses unresolved dependencies and conflicts atomically with idempotent retry, and passes two-host regression selected_import_keeps_pending_memory_retirement_for_ordinary_import (gate ad36d9a49fd94038bb9018ab99c10020, independent evaluation c6f90e4b23b34a7499e85b17cff10b20 3/3 PASS).",
+    "completed_at": "2026-12-15T11:06:28.788865100Z",
     "actor": {
-      "actor_id": "dev/codex",
+      "actor_id": "greg/gemini",
       "actor_kind": "agent"
     }
   }
