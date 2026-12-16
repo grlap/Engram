@@ -10,6 +10,7 @@ mod parameters;
 pub(crate) mod prose_sweep;
 mod read_only;
 mod search;
+mod sync_calls;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -22,7 +23,13 @@ use rmcp::{
     service::RequestContext,
     tool_handler,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// Immutable host context asserted for one MCP connection.
 #[derive(Clone, Debug)]
@@ -36,7 +43,9 @@ pub struct McpServer {
     /// The opt-in phase trace, when enabled at server start.
     phase_trace: Option<Arc<crate::phase_trace::PhaseTrace>>,
     diagnostics: Option<Arc<crate::diagnostics::mcp::Observer>>,
+    admission_closed: Arc<AtomicBool>,
     searches: Arc<search::Searches>,
+    sync_calls: Arc<sync_calls::SyncCalls>,
 }
 
 impl McpServer {
@@ -121,6 +130,7 @@ impl McpServer {
                 }
             }
         }
+        let admission_closed = Arc::new(AtomicBool::new(false));
         Self {
             actor_id,
             session_id,
@@ -129,7 +139,9 @@ impl McpServer {
             read_only,
             phase_trace: None,
             diagnostics: None,
-            searches: Arc::default(),
+            searches: Arc::new(search::Searches::new(Arc::clone(&admission_closed))),
+            sync_calls: Arc::new(sync_calls::SyncCalls::new(Arc::clone(&admission_closed))),
+            admission_closed,
         }
     }
 
@@ -147,15 +159,40 @@ impl McpServer {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_advisory_read_pause(
+        mut self,
+        pause: crate::work_service::AdvisoryReadPause,
+    ) -> Self {
+        Arc::get_mut(&mut self.work_service)
+            .expect("advisory read pause must be installed before sharing McpServer")
+            .set_advisory_read_pause(pause);
+        self
+    }
+
     /// Retains the service's cached store until the MCP loop has joined.
     #[must_use]
     pub fn shutdown_store_owner(&self) -> Arc<LocalWorkService> {
         Arc::clone(&self.work_service)
     }
 
-    /// Close search admission, cancel and join any worker before store teardown.
-    pub async fn shutdown_searches(&self) {
-        self.searches.shutdown().await;
+    /// Wraps a server transport so input EOF closes synchronous-call and
+    /// search admission immediately without retaining the store owner.
+    #[must_use]
+    pub fn close_on_eof<T>(&self, transport: T) -> EofCloseTransport<T> {
+        EofCloseTransport {
+            inner: transport,
+            admission_closed: Arc::clone(&self.admission_closed),
+            sync_calls: Arc::clone(&self.sync_calls),
+            searches: Arc::clone(&self.searches),
+        }
+    }
+
+    /// Close synchronous call and search admission and join all active work
+    /// before releasing the shared store owner.
+    pub async fn shutdown_workers(&self) {
+        self.admission_closed.store(true, Ordering::Release);
+        tokio::join!(self.sync_calls.shutdown(), self.searches.shutdown());
     }
 
     /// One tool call: the read-only admission, then the routed tool.
@@ -177,9 +214,21 @@ impl McpServer {
         if let Some(refusal) = action_fields::refusal(&request.name, request.arguments.as_ref()) {
             return Ok(refusal.into());
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        if is_blocking_search_call(&request) {
+            return self
+                .tool_router
+                .call(ToolCallContext::new(self, request, context))
+                .await;
+        }
+        let _guard = match self.sync_calls.admit(&context.ct).await {
+            Ok(guard) => guard,
+            Err(refusal) => return Ok(refusal.into_tool_result().into()),
+        };
+        let call = Box::pin(
+            self.tool_router
+                .call(ToolCallContext::new(self, request, context)),
+        );
+        sync_calls::BlockInPlacePoll::new(call).await
     }
 
     fn verb(&self, outcome: Result<Receipt, VerbError>) -> CallToolResult {
@@ -269,6 +318,72 @@ impl McpServer {
             crate::phase_trace::scoped(self.call_tool_untraced(request, context)).await;
         trace.handler_settled(ticket, &tool, started.elapsed(), &phases);
         result
+    }
+}
+
+/// Transport wrapper that closes synchronous-call and search admission as soon
+/// as input reaches EOF (`receive()` returns `None`), before `rmcp` drains
+/// in-flight handler responses. Holds only admission handles, never the store
+/// owner.
+pub struct EofCloseTransport<T> {
+    inner: T,
+    admission_closed: Arc<AtomicBool>,
+    sync_calls: Arc<sync_calls::SyncCalls>,
+    searches: Arc<search::Searches>,
+}
+
+impl<T: rmcp::transport::Transport<RoleServer>> rmcp::transport::Transport<RoleServer>
+    for EofCloseTransport<T>
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleServer>>> + Send
+    {
+        let admission_closed = Arc::clone(&self.admission_closed);
+        let sync_calls = Arc::clone(&self.sync_calls);
+        let searches = Arc::clone(&self.searches);
+        let receiving = self.inner.receive();
+        async move {
+            let message = receiving.await;
+            if message.is_none() {
+                // Publish one lock-free closed state visible to both
+                // synchronous-call and search admission before waking any
+                // waiters or cancelling tokens.
+                admission_closed.store(true, Ordering::Release);
+                sync_calls.close();
+                searches.close();
+            }
+            message
+        }
+    }
+
+    fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
+/// Returns true when the tool call routes to the dedicated blocking search
+/// worker (`search`, or `ls` with a string `search` filter). Ordinary `ls`
+/// (including `search: null`) and all other tools are synchronous calls gated
+/// by `SyncCalls`.
+fn is_blocking_search_call(request: &CallToolRequestParams) -> bool {
+    match request.name.as_ref() {
+        "search" => true,
+        "ls" => request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("search"))
+            .is_some_and(serde_json::Value::is_string),
+        _ => false,
     }
 }
 

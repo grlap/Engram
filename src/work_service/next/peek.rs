@@ -64,6 +64,10 @@ impl LocalWorkService {
                 hook.entered.wait();
                 hook.release.wait();
             }
+            #[cfg(test)]
+            if let Some(pause) = &self.advisory_read_pause {
+                pause.wait();
+            }
             let session = store.work_session_state(&self.project_id, &self.session_id, now)?;
             let sections = selected_work_next_sections(&query.sections);
             let wants_changes = sections.contains(&WorkNextSection::Changes);

@@ -3,6 +3,10 @@ use super::McpServer;
 use crate::storage::search_budget::Request;
 use crate::{AgentVerbs, Receipt, VerbError};
 use rmcp::model::CallToolResult;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -11,8 +15,9 @@ type Output = (
     Option<crate::phase_trace::Phases>,
 );
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Searches {
+    admission_closed: Arc<AtomicBool>,
     closed: CancellationToken,
     job: Mutex<Option<JoinHandle<Output>>>,
     #[cfg(test)]
@@ -20,15 +25,41 @@ pub(super) struct Searches {
         std::sync::Mutex<Option<std::sync::Arc<crate::storage::search_budget::TestPause>>>,
 }
 
+impl Default for Searches {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicBool::new(false)))
+    }
+}
+
 impl Drop for Searches {
     fn drop(&mut self) {
+        self.admission_closed.store(true, Ordering::Release);
         self.closed.cancel();
     }
 }
 
 impl Searches {
-    pub(super) async fn shutdown(&self) {
+    pub(super) fn new(admission_closed: Arc<AtomicBool>) -> Self {
+        Self {
+            admission_closed,
+            closed: CancellationToken::new(),
+            job: Mutex::new(None),
+            #[cfg(test)]
+            pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.admission_closed.load(Ordering::Acquire) || self.closed.is_cancelled()
+    }
+
+    pub(super) fn close(&self) {
+        self.admission_closed.store(true, Ordering::Release);
         self.closed.cancel();
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.close();
         let mut job = self.job.lock().await;
         if let Some(job) = job.take() {
             let _ = job.await;
@@ -49,6 +80,9 @@ impl McpServer {
         request_cancel: CancellationToken,
         read: impl FnOnce(AgentVerbs) -> Result<Receipt, VerbError> + Send + 'static,
     ) -> CallToolResult {
+        if self.searches.is_closed() {
+            return refusal("search_cancelled", "MCP server is shutting down");
+        }
         let Ok(mut slot) = self.searches.job.try_lock() else {
             return refusal(
                 "search_busy",
@@ -65,10 +99,13 @@ impl McpServer {
         if let Some(previous) = slot.take() {
             let _ = previous.await;
         }
-        if self.searches.closed.is_cancelled() {
+        if self.searches.is_closed() {
             return refusal("search_cancelled", "MCP server is shutting down");
         }
         let cancel = self.searches.closed.child_token();
+        if self.searches.is_closed() {
+            return refusal("search_cancelled", "MCP server is shutting down");
+        }
         if request_cancel.is_cancelled() {
             cancel.cancel();
         }

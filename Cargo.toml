@@ -51,6 +51,8 @@ windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
 # Enables fast in-memory schema template cloning in unit tests without expanding
 # the production dependency surface or compiling extra C code.
 rusqlite = { version = "0.40", default-features = false, features = ["serialize"] }
+# Enables Tokio paused-clock tests without expanding production runtime features.
+tokio = { version = "1.47", features = ["test-util"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2.1"
