@@ -722,7 +722,7 @@ fn plan_folder_export(
 
 fn selection_pending(id: WorkId, rebuild_command: &str) -> StoreError {
     TaskSyncRefusal::ImportConflict.invalid(format!(
-        "selected task {} is still pending ordinary admission. Sync the branch containing its selected commit, resolve any reported holds, then retry export. If the commit is lost, preserve both histories and reconcile them before using `{rebuild_command}`, which can overwrite held planning with local versions",
+        "selected task {} is still pending ordinary admission. Retry ordinary sync against the configured branch. If the selection stays held because its selected commit is missing, recover it locally and retry sync. Resolve any holds before exporting. If the commit is lost, preserve both histories and reconcile them before using `{rebuild_command}`, which can overwrite held planning with local versions",
         id.0
     ))
 }

@@ -1239,17 +1239,22 @@ different field. Sync holds those versions until the histories agree or
 you reconcile the branches. With multiple best common ancestors, a
 different sibling version can advance the task only if all those ancestors
 carry the selected planning. If the selected commit is unavailable locally,
-that selection and its dependents wait while unrelated changes can proceed.
+ordinary sync can admit a previously selected addition that has no ordinary
+baseline entry when the verified incoming task exactly matches the original
+document recorded at selection under the same project and notes profile.
+The normal import checks still apply, and later local edits stay owed to
+export. A missing task, a changed document or an unverified original leaves
+the selection and its dependents pending while unrelated changes can proceed.
 
 For each dependent local edit, `withheld_tasks` gives its UUID in `task`
 and the UUID of a pending dependency in `blocked_by`. The receipt lists
 memories missing their retirement targets in `withheld_memories`.
 Sync exits 3 when either `held_tasks` or `withheld_tasks` has entries.
 A successful push may include other changes while these remain local.
-If the preview commit is missing locally, recover it from its original
-repository or an available branch. A matching task on a different branch
-can still wait until the local repository has the selected commit. Retry
-the original sync once the incoming history can reconcile the selection.
+The confirmed addition can catch up without copying the preview commit.
+For selections that still wait because the preview commit is missing,
+recover that commit locally from its original repository or an available
+branch, then retry the original sync.
 If a dependent stayed held during an active run and the peer withdrew the
 unapplied change, sync keeps your local edit and exports it on retry.
 Reconcile the selection before manually exporting a dependent change.

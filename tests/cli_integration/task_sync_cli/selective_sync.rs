@@ -1,5 +1,210 @@
 use super::*;
 
+struct PrivateSelection {
+    local: Host,
+    peer: Host,
+    parent: engram::WorkId,
+    task: engram::WorkId,
+    private_commit: String,
+}
+
+fn select_from_private_merge(root: &Path) -> PrivateSelection {
+    let (local, peer) = published_on_a(root, |host| host.work(&["add", "Shared parent"]));
+    let parent = exported_id(&local, "Shared parent");
+    local.work(&["add", "Local-only task"]);
+    local.receipt("export", &[]);
+    local.publish("Commit local-only planning");
+    peer.work(&[
+        "add",
+        "Original selection",
+        "--under",
+        &parent.0.to_string(),
+    ]);
+    peer.receipt("export", &[]);
+    peer.publish("Commit the selected task on the publishing branch");
+    let task = exported_id(&peer, "Original selection");
+
+    let preview = Host::new(root, "preview");
+    preview.merge_from(&local);
+    preview.merge_from(&peer);
+    let private_commit = preview.head();
+    let selection = Host {
+        home: local.home.clone(),
+        marker: preview.marker,
+    };
+    let receipt = select_with_marker_attribution(&selection, &[task]);
+    assert_eq!(receipt["changed"], true);
+    assert_eq!(local.title(task), "Original selection");
+    assert_ref_unavailable(&local.data(), "refs/engram/data/engram-data");
+    assert_object_unavailable(&local.data(), &private_commit);
+    PrivateSelection {
+        local,
+        peer,
+        parent,
+        task,
+        private_commit,
+    }
+}
+
+fn select_with_marker_attribution(selection: &Host, tasks: &[engram::WorkId]) -> Value {
+    // Both attribution links use the selection source's spelling.
+    let mut select = command(&selection.home, &selection.marker);
+    select
+        .env("ENGRAM_ACTOR_CONTEXT", "task_sync_selected_commit")
+        .args([
+            "task-sync",
+            "--actor-id",
+            "task_sync_selected_commit",
+            "--session-id",
+            "sync-operator",
+            "import",
+        ])
+        .arg(selection.folder());
+    for task in tasks {
+        select.arg("--task").arg(task.0.to_string());
+    }
+    let output = select.arg("--json").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_object_unavailable(repo: &Path, oid: &str) {
+    assert_ref_unavailable(repo, &format!("{oid}^{{object}}"));
+}
+
+fn assert_ref_unavailable(repo: &Path, revision: &str) {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--verify", "--quiet", revision])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join(".gitconfig-absent"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{revision}: {output:?}");
+    assert!(output.stdout.is_empty(), "{revision}: {output:?}");
+}
+
+fn sync_private_selection(host: &Host, no_push: bool) -> engram::work_service::FolderSyncReceipt {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(host.service().sync_task_folder(
+            &host.marker,
+            &engram::work_service::FolderSyncOptions {
+                remote: "origin",
+                branch: "engram-data",
+                origin_machine: None,
+                no_push,
+                include_memories: false,
+                conflict_action: engram::work_service::SyncConflictAction::None,
+            },
+            |_| {},
+        ))
+        .unwrap()
+}
+
+#[test]
+fn ordinary_sync_adopts_the_original_selection_without_the_private_merge() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let PrivateSelection {
+        local,
+        peer,
+        parent,
+        task,
+        private_commit,
+    } = select_from_private_merge(root);
+    let reference = task.0.to_string();
+    let project = ProjectId(PROJECT.into());
+    let local_store = || SqliteStore::open(project_database_path(&local.home, &project)).unwrap();
+    local.work(&["claim", &reference]);
+    local.work(&["update", &reference, "--title", "Later local edit"]);
+    let active_run = local_store().get_work_item(task).unwrap().active_run_id;
+    assert!(active_run.is_some());
+
+    peer.work(&["add", "Independent peer task"]);
+    peer.receipt("export", &[]);
+    peer.publish("Advance the remote without editing the selected task");
+    push(&peer);
+
+    let receipt = sync_private_selection(&local, false);
+    assert!(
+        receipt.pushed && receipt.held_tasks.is_empty(),
+        "{receipt:?}"
+    );
+    assert!(receipt.withheld_tasks.is_empty(), "{receipt:?}");
+    let item = local_store().get_work_item(task).unwrap();
+    assert_eq!(item.title, "Later local edit");
+    assert_eq!(item.parent_id, Some(parent));
+    assert_eq!(item.active_run_id, active_run);
+    assert!(local_store().verify_all().unwrap().is_healthy());
+
+    let remote = root.join("data.git");
+    let receiver = Host::new(root, "receiver");
+    receiver.git(&["fetch", remote.to_str().unwrap(), "engram-data"]);
+    receiver.git(&["merge", "--ff-only", "FETCH_HEAD"]);
+    receiver.receipt("import", &["--empty-basis"]);
+    let receiver_store =
+        SqliteStore::open(project_database_path(&receiver.home, &project)).unwrap();
+    let item = receiver_store.get_work_item(task).unwrap();
+    assert_eq!(item.title, "Later local edit");
+    assert_eq!(item.parent_id, Some(parent));
+    assert!(item.active_run_id.is_none());
+    assert!(receiver_store.verify_all().unwrap().is_healthy());
+    assert_eq!(exported_id(&receiver, "Later local edit"), task);
+    exported_id(&receiver, "Local-only task");
+    exported_id(&receiver, "Independent peer task");
+
+    let repeat = sync_private_selection(&local, false);
+    assert!(!repeat.pushed && repeat.held_tasks.is_empty(), "{repeat:?}");
+    assert_eq!(repeat.local_head, receipt.local_head);
+    assert_eq!(
+        repeat.remote_head.as_deref(),
+        Some(receipt.local_head.as_str())
+    );
+    for repo in [local.data(), receiver.data(), remote] {
+        assert_object_unavailable(&repo, &private_commit);
+    }
+}
+
+#[test]
+fn ordinary_sync_holds_a_missing_or_different_selection_without_the_private_merge() {
+    let fixture = test_support::temp_home().unwrap();
+    let PrivateSelection {
+        local,
+        peer,
+        task,
+        private_commit,
+        ..
+    } = select_from_private_merge(fixture.path());
+    let reference = task.0.to_string();
+    local.work(&["update", &reference, "--title", "Later edit on both sides"]);
+    let check_hold = |receipt: engram::work_service::FolderSyncReceipt| {
+        assert!(!receipt.pushed, "{receipt:?}");
+        assert!(
+            receipt.held_tasks.iter().any(|row| {
+                row.task == task && row.reason.as_deref() == Some("selected_planning_pending")
+            }),
+            "{receipt:?}"
+        );
+        assert_eq!(local.title(task), "Later edit on both sides");
+    };
+    // The fixture has not published the peer's selection yet.
+    check_hold(sync_private_selection(&local, true));
+
+    // Matching the current local edit does not prove the original selection.
+    peer.work(&["update", &reference, "--title", "Later edit on both sides"]);
+    peer.receipt("export", &[]);
+    peer.publish("Publish a version different from the original selection");
+    push(&peer);
+    check_hold(sync_private_selection(&local, true));
+    local.work(&["add", "Independent local retry edit"]);
+    check_hold(sync_private_selection(&local, true));
+    assert_object_unavailable(&local.data(), &private_commit);
+}
+
 #[test]
 fn selective_import_survives_older_sync_ref_and_unrelated_hold() {
     let fixture = test_support::temp_home().unwrap();
@@ -64,19 +269,7 @@ fn selective_import_survives_older_sync_ref_and_unrelated_hold() {
         home: local.home.clone(),
         marker: peer.marker.clone(),
     };
-    let selection = preview.receipt(
-        "import",
-        &[
-            "--task",
-            &shared_id.0.to_string(),
-            "--task",
-            &parent.0.to_string(),
-            "--task",
-            &child.0.to_string(),
-            "--task",
-            &sibling.0.to_string(),
-        ],
-    );
+    let selection = select_with_marker_attribution(&preview, &[shared_id, parent, child, sibling]);
     assert_eq!(selection["changed"], true);
     let missing = local.sync("import", &["--dry-run", "--include-memories"]);
     assert_eq!(missing.status.code(), Some(3), "{missing:?}");

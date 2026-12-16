@@ -316,8 +316,11 @@ task that names it, and the rest of the import applies; export and commit
 that planning, and the next import retries them. Only tasks already held
 are held this way. If the rest would not form a valid graph without them,
 the import refuses as before. A selection ahead of the imported history
-has a separate hold, `selected_planning_pending`. Recover the selected commit
-locally if needed and retry sync when the incoming history catches up.
+has a separate hold, `selected_planning_pending`. Ordinary import can retry
+a new selected task without the selected commit when the verified incoming
+document exactly matches the recorded original. If another selection stays
+held because its selected commit is missing, recover that commit locally
+and retry sync when the incoming history catches up.
 The set-aside a divergence refusal names gets past its own import beside a
 held task. A removal another host made is held for good once this host has
 worked on the task. When a task this host changed

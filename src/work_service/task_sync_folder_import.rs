@@ -1649,9 +1649,8 @@ impl LocalWorkService {
         if pending.is_empty() {
             return Ok(PendingSelections::default());
         }
-        let commits = self
-            .read_store_at(now)?
-            .pending_selection_commits(&head.project_id, &pending)?;
+        let store = self.read_store_at(now)?;
+        let commits = store.pending_selection_commits(&head.project_id, &pending)?;
         let mut selections = PendingSelections::from_previous(
             commits.values().flatten().copied().collect(),
             head.pending
@@ -1662,6 +1661,14 @@ impl LocalWorkService {
                 }),
         );
         let incoming = &delta.incoming_commit;
+        let incoming_task = |task: &WorkId| {
+            delta
+                .changed
+                .get(task)
+                .map(|change| &change.after)
+                .or_else(|| retry_documents.get(task))
+                .context("missing pending task in committed folder comparison")
+        };
         let mut by_base = BTreeMap::<String, Vec<WorkId>>::new();
         let mut missing = BTreeMap::new();
         let mut differing = BTreeMap::new();
@@ -1669,8 +1676,30 @@ impl LocalWorkService {
             let Some(bases) =
                 crate::task_sync::data_worktree::selection_bases(repo, commit, incoming)?
             else {
+                // A failed ancestry lookup alone cannot distinguish a missing
+                // object from a non-commit or an unreadable repository.
+                let request = format!("{commit}\n");
+                let missing = format!("{commit} missing\n");
+                anyhow::ensure!(
+                    git::batch_path_metadata(repo, request.as_bytes(), GIT_DEADLINE, 128)?
+                        == missing.as_bytes(),
+                    "selected commit {commit} could not be verified as absent"
+                );
                 for &task in tasks {
-                    selections.deferred.insert(task, format!("selected commit {commit} is unavailable. Fetch the branch containing it and retry sync"));
+                    if let Some(document) = incoming_task(&task)?
+                        && head.matches_pending_planning(document)?
+                        && store.matches_original_selected_addition(
+                            &head.project_id,
+                            head.profile.include_notes,
+                            commit,
+                            document,
+                        )?
+                    {
+                        // Let ordinary admission check the graph and preserve
+                        // any local planning added after the selection.
+                        continue;
+                    }
+                    selections.deferred.insert(task, format!("selected commit {commit} is unavailable and the incoming task does not establish the original selected addition. Recover the selected commit locally and retry sync"));
                 }
                 continue;
             };
@@ -1685,13 +1714,7 @@ impl LocalWorkService {
             }
             let mut compare = Vec::new();
             for &task in tasks {
-                let change = delta
-                    .changed
-                    .get(&task)
-                    .map(|change| &change.after)
-                    .or_else(|| retry_documents.get(&task))
-                    .context("missing pending task in committed folder comparison")?;
-                match change {
+                match incoming_task(&task)? {
                     Some(doc) if head.matches_pending_planning(doc)? => continue,
                     Some(_) => {
                         differing.insert(task, commit);

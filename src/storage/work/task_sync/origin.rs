@@ -4,7 +4,10 @@ use super::{
     Connection, FORMAT, ImportOrigin, ORIGIN_KIND, ObjectId, ProjectDocument, SqliteStore,
     StoreError, TaskSyncRefusal, TaskTree, WorkItem, history, invalid,
 };
-use crate::RestoredRecord;
+use crate::{
+    RestoredRecord,
+    domain::{ACTOR_CONTEXT_PROVENANCE_REFERENCE, ProvenanceLink, ProvenanceRelation},
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -407,6 +410,26 @@ pub(super) fn selected_addition_on(
     Ok(selected_addition_commit_on(connection, project, task)?.is_some())
 }
 
+fn selected_commit_from_provenance(links: &[ProvenanceLink]) -> Result<Option<&str>, StoreError> {
+    // Actor IDs and actor context can use the selection source's spelling.
+    let mut commit = None;
+    for link in links.iter().filter(|link| {
+        link.source == crate::task_sync::SELECTED_COMMIT_PROVENANCE
+            && link.relation == ProvenanceRelation::DerivedFrom
+            && link.reference.as_deref() != Some(ACTOR_CONTEXT_PROVENANCE_REFERENCE)
+    }) {
+        let reference = link
+            .reference
+            .as_deref()
+            .ok_or_else(|| invalid("selected commit provenance is missing its reference"))?;
+        crate::task_sync::ledger::oid(reference)?;
+        if commit.replace(reference).is_some() {
+            return Err(invalid("ambiguous selected commit provenance"));
+        }
+    }
+    Ok(commit)
+}
+
 fn selected_addition_commit_on(
     connection: &Connection,
     project: &crate::ProjectId,
@@ -423,15 +446,7 @@ fn selected_addition_commit_on(
         return Ok(None);
     }
     let origin = lookup(connection, &super::origin_reference(&item.created_by)?)?;
-    let commit = origin
-        .actor
-        .provenance_chain
-        .iter()
-        .find(|link| {
-            link.source == crate::task_sync::SELECTED_COMMIT_PROVENANCE
-                && link.relation == crate::domain::ProvenanceRelation::DerivedFrom
-        })
-        .and_then(|link| link.reference.clone());
+    let commit = selected_commit_from_provenance(&origin.actor.provenance_chain)?;
     if commit.is_some()
         && (origin.project_id != *project
             || origin.task.id != task
@@ -439,7 +454,7 @@ fn selected_addition_commit_on(
     {
         return Err(invalid(BINDING_INVALID));
     }
-    Ok(commit)
+    Ok(commit.map(str::to_owned))
 }
 
 /// An addition records its selection at creation. For an existing task
@@ -455,21 +470,25 @@ pub(super) fn selected_commit_on(
     let Some(entry) = previous else {
         return selected_addition_commit_on(connection, project, task);
     };
-    Ok(connection
+    // Pick the latest selection event, then validate all of its candidate
+    // links together. An event with only actor context is not a selection.
+    let provenance_json: Option<String> = connection
         .query_row(
-            "SELECT json_extract(link.value, '$.reference')
+            "SELECT json_extract(object.canonical_json, '$.actor.provenance_chain')
          FROM work_project_feed_tasks task
          CROSS JOIN work_feed_entries entry
            ON entry.feed_kind = 'project' AND entry.feed_id = task.project_id
            AND entry.position = task.position AND entry.work_id = task.work_id
          CROSS JOIN objects object ON object.object_id = entry.object_id
-         CROSS JOIN json_each(object.canonical_json, '$.actor.provenance_chain') link
          WHERE task.project_id = ?1 AND task.work_id = ?2 AND task.position > ?3
            AND entry.object_kind = 'work_event'
            AND json_extract(object.canonical_json, '$.actor.source_tool') = ?4
-           AND json_extract(link.value, '$.source') = ?5
-           AND json_extract(link.value, '$.relation') = 'derived_from'
-           AND json_extract(link.value, '$.reference') IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM json_each(object.canonical_json, '$.actor.provenance_chain') link
+             WHERE json_extract(link.value, '$.source') = ?5
+               AND json_extract(link.value, '$.relation') = 'derived_from'
+               AND json_extract(link.value, '$.reference') IS NOT ?6
+           )
          ORDER BY task.position DESC LIMIT 1",
             rusqlite::params![
                 project.0,
@@ -477,10 +496,16 @@ pub(super) fn selected_commit_on(
                 entry.position,
                 super::IMPORT_TOOL,
                 crate::task_sync::SELECTED_COMMIT_PROVENANCE,
+                ACTOR_CONTEXT_PROVENANCE_REFERENCE,
             ],
             |row| row.get(0),
         )
-        .optional()?)
+        .optional()?;
+    let Some(provenance_json) = provenance_json else {
+        return Ok(None);
+    };
+    let links: Vec<ProvenanceLink> = serde_json::from_str(&provenance_json)?;
+    Ok(selected_commit_from_provenance(&links)?.map(str::to_owned))
 }
 
 impl SqliteStore {
@@ -502,6 +527,36 @@ impl SqliteStore {
                 }
             }
             Ok(commits)
+        })
+    }
+
+    /// Compare a committed incoming task with the immutable selected addition.
+    /// An existing ordinary baseline, including a retirement, rules this out.
+    pub(crate) fn matches_original_selected_addition(
+        &self,
+        project: &crate::ProjectId,
+        include_notes: bool,
+        commit: &str,
+        incoming: &crate::task_sync::TaskDocument,
+    ) -> Result<bool, StoreError> {
+        self.work_read_snapshot(|store| {
+            let connection = &store.connection;
+            if !super::baseline::entries(connection, project, [incoming.id])?.is_empty() {
+                return Ok(false);
+            }
+            let item = match super::super::query::load_work_item(connection, incoming.id) {
+                Ok(item) if item.project_id == *project => item,
+                Ok(_) | Err(StoreError::WorkNotFound(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let Some(origin) = for_item(connection, &item)? else {
+                return Ok(false);
+            };
+            Ok(
+                selected_commit_from_provenance(&origin.actor.provenance_chain)? == Some(commit)
+                    && origin.notes_included == include_notes
+                    && origin.task == *incoming,
+            )
         })
     }
 }
@@ -807,4 +862,27 @@ pub(super) fn validate_record(
         return Err(invalid(TASK_MISSING));
     }
     Ok(record.item.root_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_commit_provenance_rejects_missing_reference() {
+        let link = |reference| ProvenanceLink {
+            source: crate::task_sync::SELECTED_COMMIT_PROVENANCE.into(),
+            relation: ProvenanceRelation::DerivedFrom,
+            reference,
+        };
+        let commit = "a".repeat(40);
+        let mut links = [link(Some(commit.clone())), link(None)];
+        assert_eq!(
+            selected_commit_from_provenance(&links[..1]).unwrap(),
+            Some(commit.as_str())
+        );
+        assert!(selected_commit_from_provenance(&links).is_err());
+        links.reverse();
+        assert!(selected_commit_from_provenance(&links).is_err());
+    }
 }
