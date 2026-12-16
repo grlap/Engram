@@ -8,6 +8,8 @@ mod steps;
 
 mod any_host;
 
+mod basis;
+
 mod memories;
 
 mod incremental;

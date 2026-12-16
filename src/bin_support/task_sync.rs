@@ -1,4 +1,6 @@
-//! Thin planning interchange front door confined to the dedicated data checkout.
+//! Planning interchange commands and local receiver diagnostics.
+
+mod basis;
 
 use super::attribution::{ShellWorkAttribution, resolve_shell_work_attribution};
 use anyhow::{Context, Result};
@@ -168,6 +170,12 @@ enum TaskSyncCommand {
         operation: uuid::Uuid,
         #[arg(long)]
         predecessor: Option<engram::ObjectId>,
+    },
+    /// Inspect this receiver's recorded task folder heads without running an exchange.
+    Basis {
+        /// Emit compact JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Observe this project's host-local opt-in without opening SQLite.
     Status {
@@ -355,6 +363,10 @@ impl TaskSyncArgs {
 }
 
 pub(crate) fn settings_resolution_error(args: &TaskSyncArgs) -> Result<bool> {
+    if let TaskSyncCommand::Basis { json } = args.operation {
+        basis::print_error("project_selection_failed", json);
+        return Ok(true);
+    }
     let Some((action, json, _)) = args.settings_action() else {
         return Ok(false);
     };
@@ -469,11 +481,24 @@ pub(crate) async fn run(
     project_file: &Path,
     args: TaskSyncArgs,
 ) -> Result<ExitCode> {
-    Box::pin(engram::operation_time::observe(
+    let basis_json = match &args.operation {
+        TaskSyncCommand::Basis { json } => Some(*json),
+        _ => None,
+    };
+    let result = Box::pin(engram::operation_time::observe(
         "task-sync command",
         run_observed(database, project, project_file, args),
     ))
-    .await
+    .await;
+    // Basis handles all lookup failures itself. Only shell attribution can
+    // fail before dispatch, and its raw error must stay out of the report.
+    if let Some(json) = basis_json
+        && result.is_err()
+    {
+        basis::print_error("invalid_attribution", json);
+        return Ok(ExitCode::FAILURE);
+    }
+    result
 }
 
 async fn run_observed(
@@ -503,6 +528,9 @@ async fn run_observed(
         args.identity.actor_context.clone(),
         attribution.defaults,
     );
+    if let TaskSyncCommand::Basis { json } = args.operation {
+        return Ok(basis::run(&service.into_read_only(), json));
+    }
     if let TaskSyncCommand::SetupPrepare {
         repository,
         branch,
@@ -653,9 +681,10 @@ async fn run_observed(
             )?;
             println!("{}", serde_json::to_string_pretty(&origin)?);
         }
-        TaskSyncCommand::Status { .. }
+        TaskSyncCommand::Basis { .. }
+        | TaskSyncCommand::Status { .. }
         | TaskSyncCommand::Enable { .. }
-        | TaskSyncCommand::Disable { .. } => unreachable!("settings handled before store access"),
+        | TaskSyncCommand::Disable { .. } => unreachable!("handled before exchange dispatch"),
         TaskSyncCommand::Prepare {
             directory,
             progress_directory,

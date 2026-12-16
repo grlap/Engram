@@ -392,6 +392,12 @@ fn selective_import_survives_older_sync_ref_and_unrelated_hold() {
     };
     let selection = select_with_marker_attribution(&preview, &[shared_id, parent, child, sibling]);
     assert_eq!(selection["changed"], true);
+    // The preview checkout already contains the selection. The receiver still
+    // compares against its earlier export until ordinary admission.
+    let basis = super::super::basis::inspect(&local.home, &preview.marker, true);
+    assert_eq!(basis["plain"]["pending"], 4);
+    assert_eq!(basis["plain"]["disk"]["comparison_commit"], local.head());
+    assert_eq!(basis["memory_participation"], "unknown");
     let missing = local.sync("import", &["--dry-run", "--include-memories"]);
     assert_eq!(missing.status.code(), Some(3), "{missing:?}");
     let missing: Value = serde_json::from_slice(&missing.stdout).unwrap();

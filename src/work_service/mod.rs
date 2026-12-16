@@ -145,6 +145,8 @@ mod note_admission;
 mod service;
 mod status;
 mod task_sync_audit;
+mod task_sync_basis;
+pub use task_sync_basis::TaskSyncBasis;
 mod task_sync_conflict;
 mod task_sync_exchange;
 mod task_sync_folder;

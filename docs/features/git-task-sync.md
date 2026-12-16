@@ -329,6 +329,59 @@ its own alias with `--origin-machine` until it has recorded its first export.
 Subsequent syncs reuse that alias. When an alias is set, eligible machine
 activity can be shared under it even with notes disabled.
 
+## Inspect the receiving project's recorded basis
+
+To see the comparison commits and outstanding imports without reading task
+text, run this command with the receiving project's marker and local home.
+
+```sh
+engram task-sync basis --json
+```
+
+Check the exit status. Both modes print reports to stdout, including an
+`inconsistent` report on exit 1.
+
+- With `--json`, stdout contains one line with the report or an error code
+  in `error.code`.
+- Without `--json`, reports are indented. If the command cannot produce a
+  report, it writes the diagnostic to stderr and leaves stdout empty.
+
+The command reads the existing store once, even when sync is disabled or
+the data checkout is missing.
+It does not open Git, contact a remote, register a session or write database
+or WAL bytes. SQLite can create an empty WAL and create or update its
+shared-memory file to coordinate readers with writers.
+The project ID identifies the project within the selected local store.
+`store_id` is `unknown` because there is no portable store identifier here.
+
+Read `plain` and `notes` separately. A `missing` head only means this profile
+has no recorded head. Never choose `--empty-basis` on that evidence alone.
+For a `recorded` head, `record_id` and `reason` identify the record.
+`last_import_commit` is the retained import source, or null if unavailable.
+The receiver can confirm its own export after that import.
+
+- A `committed` disk has a `comparison_commit` for the recorded folder.
+- A `written` disk has pending writes. Its `from` identifies the earlier
+  commit. `written_files` counts affected task paths, including removals.
+- An `unbound` disk supplies no comparison commit.
+
+`rewritten` marks a complete rewrite. `pending` counts tasks awaiting ordinary
+import, including holds and selective imports. `unexported` counts tasks
+carried forward for export in this record. It excludes new edits since the
+recorded cut, so zero can still leave work for the next export.
+`exported` counts tasks written or removed and awaiting reconciliation.
+The sets can overlap. Even zero counts cannot establish a complete exchange,
+a push, or memory adoption. `memory_participation` remains `unknown` because
+these heads contain no independent proof for the same commit.
+
+Exit 0 means both lookups completed, including a missing profile. Exit 1
+with `inconsistent` identifies the affected profile. Stop the exchange and
+run `engram doctor` on the same project. Use
+`engram doctor --repair-projections` only for a diagnosed projection problem.
+Other failures report an error code, including `store_not_initialized` for
+an absent store and `store_unavailable` when it cannot be read. The basis
+command performs no repair.
+
 ## Reconciliation storage foundation
 
 The Model A storage slice retains immutable `task_sync_shared_import_version`
