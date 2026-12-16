@@ -1,0 +1,30 @@
+{
+  "id": "01a27005-2e6f-7513-9c72-cf0848ba6f3a",
+  "external_ref": null,
+  "title": "Clean up SQL trace filter and duplicate assertions in objects_tasks tests",
+  "outcome": "Tighten the SQL trace filter and deduplicate repeated assertions in src/storage/objects_tasks/tests.rs per Round 1 Low review findings on canonical object insertion tests.",
+  "acceptance": [
+    "Make the SQL trace filter in src/storage/objects_tasks/tests.rs case-insensitive (or capture all non-comment statements) so uppercase table references cannot bypass the fresh-insert statement count check.",
+    "Replace SQL text prefix assertions in fresh_insert_object_executes_one_objects_statement_without_lookup with statement-count assertions (retaining the count invariant without pinning exact SELECT column text).",
+    "Consolidate repeated ObjectKindMismatch, ImmutableCollision, and ProjectMemoryExists/ProjectMemoryRetired assertions in src/storage/objects_tasks/tests.rs into the existing test cases while retaining every unique regression check."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "area-testing",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

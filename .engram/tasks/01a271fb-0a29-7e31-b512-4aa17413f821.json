@@ -1,0 +1,27 @@
+{
+  "id": "01a271fb-0a29-7e31-b512-4aa17413f821",
+  "external_ref": null,
+  "title": "Document retired projection left_out export and import admission in docs/features/full-store-migration.md",
+  "outcome": "Document retired rebuildable projection table/trigger/index export left_out reporting and import admission in docs/features/full-store-migration.md so operators can interpret pre-repair export and parent-build import reports accurately.",
+  "acceptance": [
+    "Update docs/features/full-store-migration.md (around lines 80-84 and 112-114) to document that migration export records recognized retired projection tables, triggers, and indexes in left_out (without refusing recognized retired triggers) and migration import admits retired projection tables (under both REBUILT_PROJECTION and RETIRED_REBUILT_PROJECTION) and row-less retired triggers/indexes without recreating them."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "docs"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

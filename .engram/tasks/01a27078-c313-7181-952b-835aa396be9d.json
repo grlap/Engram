@@ -1,0 +1,28 @@
+{
+  "id": "01a27078-c313-7181-952b-835aa396be9d",
+  "external_ref": null,
+  "title": "Clarify Cargo build-jobs directive display and partial unconfirmed-cleanup peak-commit reporting on Windows",
+  "outcome": "Clarify Cargo build-jobs directive display and mark unconfirmed-cleanup peak-commit samples as partial lower bounds in Windows test launcher reporting.",
+  "acceptance": [
+    "Windows parallelism summary, timings, and test-rust.ps1 output either distinguish a Cargo directive (such as -1 or default) from a resolved numeric effective job count or label/document the field clearly as the Cargo build.jobs setting.",
+    "timings.json and formatRunTimings mark peak-commit samples captured from unconfirmed-cleanup workload receipts as partial lower bounds (preserving cleanup confirmation status) rather than presenting them identically to settled peaks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "tooling",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,37 @@
+{
+  "id": "01a278f9-5a82-7d43-a675-d9afdeab0a3d",
+  "external_ref": null,
+  "title": "Identify the Windows job supervisor after an interrupted Engram FULL with a missing cleanup receipt",
+  "outcome": "Give the runner and Merger a supported, one-shot, read-only way to determine whether the original command owner could still be running when the executor is gone and a Windows job receipt is missing. Distinguish eligibility to schedule independent work from the interrupted run's verdict. Avoid escalating a diagnostic gap to a machine reboot by default.",
+  "acceptance": [
+    "Recovery for a detached Windows FULL can identify a possible surviving powershell.exe supervisor of the recorded executor even when the command line contains neither the run ID nor the worktree or stage name. Use existing run and host evidence and account for PID reuse.",
+    "Demonstrate the recovery decision for a live matching supervisor, a gone executor with no remaining supervisor, and ambiguous or inaccessible process evidence. Uncertainty retains the hold. A complete negative check can support scheduler disposition after checking for resource overlap. No polling, process termination, or reboot is required for the demonstrated negative case.",
+    "The runner procedure preserves all original evidence and keeps a missing MCP verdict, cleanup receipt and sourceIdAfter unknown. An empty active index alone cannot release a hold. Recovery grants no credit and neither starts nor retries a gate."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "gate",
+    "greg-directed",
+    "winb-recovery"
+  ],
+  "assigned_to": null,
+  "deferred_until": "2026-12-15T14:00:00Z",
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Added read-only one-shot Windows job supervisor inspection (inspect-supervisor) for interrupted Engram FULL runs, preserving original artifacts and unknown verdicts while supporting safe negative-check scheduler disposition without polling, termination, or reboot. Landed a434413f8e9da1e71ed239d02b03a7b72df5b38d; independent acceptance evaluation e048d88a57a2442eb9f6511775f25266 passed 3/3.",
+    "completed_at": "2026-12-15T21:44:28.012601900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

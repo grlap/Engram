@@ -1,0 +1,33 @@
+{
+  "id": "01a26cf1-3225-7410-a9d9-6c7a58bd8db3",
+  "external_ref": null,
+  "title": "Prepare a team handoff that survives restart and verify recovery with real session roles",
+  "outcome": "Review the team instructions and preserve actionable ownership, results and next steps before retiring old sessions. Verify that a fresh team can resume from durable records and current host roles without reconstructing chat history. Coordinate with the original role integration work. This planning entry authorizes no shutdown, restart or roster change.",
+  "acceptance": [
+    "Before retiring a session, account for its results, open handoffs, next owner and next action. Confirm the successor can find each item and resume from recorded evidence. Record observed regressions, recovery time and manual interventions where available.",
+    "Team instructions keep reviews and corrections with the Coder and integration with the Merger. The Coordinator intervenes for missing ownership, a stalled handoff, a resource conflict or an escalated decision. Routine review reports require no additional wake or recheck.",
+    "Using the original role integration work, verify recovery with actual TermAl messages and the correct local team-roles skill on startup, after compaction and after a role change. Check full memory pagination and exact-key selection, clearing stale selections on unknown or empty roles, general orientation and an explicit gap with local guidance still usable when Engram is unavailable. Session roles and memories grant no authority. Preserve team-roster ownership."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "autonomy-p0",
+    "coordination",
+    "cross-project",
+    "greg-directed",
+    "team-roles",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

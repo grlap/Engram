@@ -1,0 +1,30 @@
+{
+  "id": "01a27287-7801-7340-aeea-fdeeae6cf804",
+  "external_ref": null,
+  "title": "Investigate and slim slow/flaky task_sync_folder_recovery git ls-tree timeout test",
+  "outcome": "Ensure work_service::task_sync_folder_recovery::bootstrap_proof_preserves_published_removal_and_retries_wholly_held_import (and sibling heavy multi-git-subprocess recovery tests) does not flake on the 60s git ls-tree deadline under FULL suite contention on Windows, either once the SQLite hot-path optimizations reduce read amplification or by trimming redundant full-git loop cost while keeping coverage intact.",
+  "acceptance": [
+    "Verify post-SQLite-optimization runtime and git subprocess count of work_service::task_sync_folder_recovery::bootstrap_proof_preserves_published_removal_and_retries_wholly_held_import under FULL Windows load.",
+    "Eliminate or reduce the root cause of the git ls-tree deadline flake (src/work_service/task_sync_folder_recovery.rs:2731, src/task_sync/git/delta.rs:37) without weakening recovery coverage or adding wall-clock timer/deadline tests.",
+    "Confirm the updated test passes cleanly inside focused and FULL Windows gates."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "area-testing",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

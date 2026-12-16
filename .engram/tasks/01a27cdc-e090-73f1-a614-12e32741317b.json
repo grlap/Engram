@@ -1,0 +1,32 @@
+{
+  "id": "01a27cdc-e090-73f1-a614-12e32741317b",
+  "external_ref": null,
+  "title": "Show linked execution on another host before recommending a duplicate claim",
+  "outcome": "When an execution handoff links a planning item to another host’s work, recovery on the originating host makes the reported execution and its freshness visible separately from the local claim state. Provide a supported way to record this when normal task sync is paused.",
+  "acceptance": [
+    "Demonstrate a locally unclaimed planning item linked to a running item on a second host under a different work ID. Show local state, originating host, linked work, responsible session and evidence provenance through supported reads. A reported start alone never creates or renews a claim.",
+    "For a current linked execution, the next suggested step for the source session is to inspect or coordinate the handoff. Cover stale or conflicting evidence, remote unavailability and completion or release. Expose uncertainty and a recovery path without permanently hiding eligible work.",
+    "Verify duplicate reports, restart and later reconciliation with synthetic two-host records. No implicit sync, claim transfer, remote session wake or authority follows from an advisory link. Ordinary local-only work keeps its existing behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 0,
+  "labels": [
+    "area-host-integration",
+    "context-recovery",
+    "greg-directed",
+    "handoff",
+    "multi-host"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

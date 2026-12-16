@@ -1,0 +1,26 @@
+{
+  "id": "01a2714c-285f-7073-913a-9f9a4cf3fb3a",
+  "external_ref": null,
+  "title": "Align assistant-advisor.md header formatting and line break with peer role references",
+  "outcome": "Align the header line formatting in assistant-advisor.md with peer team-roles reference files.",
+  "acceptance": [
+    "Restore consistent TermAl role-convention header formatting and line separation before **Standing:** in .agents/skills/team-roles/references/assistant-advisor.md (and align portable wording with TermAl if shared)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

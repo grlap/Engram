@@ -1,0 +1,37 @@
+{
+  "id": "01a26fdd-8a26-74e1-8bd7-7023338ec153",
+  "external_ref": null,
+  "title": "Remove operational objects cross-checks, json_each partition probes, and O(M)/O(P+B) re-hashing on hot work paths",
+  "outcome": "Remove operational canonical-vs-projection cross-checks, secondary json_each partition anti-tamper probes, and O(M)/O(P+B) re-hashing from hot work reads and writes, keeping exhaustive verification in doctor and aligning sqlite-store.md with security-and-trust.md.",
+  "acceptance": [
+    "Simplify operational load_work_item, work run/claim queries, root_state::projected_with_head, and planning/relations reads/appends to trust local projections operationally without 17-column SQL json_extract, secondary canonical WorkEvent/RestoredRecord decodes, O(M) double-decoded member re-hashing/checksums, or O(P+B) historical edge-event decodes.",
+    "Remove the secondary 3-table join + json_each anti-tamper query from require_native / is_imported_only on native typed object loads while preserving the primary-key partition check.",
+    "Keep exhaustive canonical-vs-projection cross-checks in doctor/verify_all, align docs/features/sqlite-store.md:349-351, 491-495 with docs/features/security-and-trust.md, and cover operational reads, writes, doctor, and rebuild with deterministic focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed on origin/master and installed on Central as 4d45271de04990d87556cb94d223c294bdf3746c (tree 2ff17d1a8aacf4339a05595bec7f4d034f808541, installed_build 926120777e08b576eb770cbc84b784f52b800c5c65f4a9047a94ee102bfaa1f5; all 7 live stores ready; Merger landing proof 34d83ec654eb455e9aecfc3eccbebbc1; WinB FULL test-e73ac610-f452-4fbb-84cc-f3876fef6221 PASS 10/10 + 3/3, proof 171466e7fde044808a4b07f6e51d8ce0; Round 6 independent reviews clean on 72fc0401 via Codex delegation-0af422c1 / review-result-69742e95 and Claude delegation-71e64aee / review-result-266fbff9; post-landing focused gate test-ab4ffa2d PASS 168/168, gate 9347a9dd; holder post-landing note 486388db; independent Claude Opus acceptance evaluation delegation-8eb042a3 / session-27074 passed 3/3). Removed operational canonical-vs-projection cross-checks, 17-column SQL json_extract checks, O(M) member re-hashing, O(P+B) historical edge-event decodes, and secondary json_each partition anti-tamper probes while preserving exhaustive doctor/verify_all, waiver-witness canonical proof, graph-save source verification, docs alignment with security-and-trust.md, and deterministic focused + MCP regression coverage. Non-blocking Low polish items remain tracked on w-2a88b1e69317.",
+    "completed_at": "2026-12-14T13:59:14.294395200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

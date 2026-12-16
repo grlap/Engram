@@ -1,0 +1,40 @@
+{
+  "id": "01a26cf0-904b-7571-a816-8540538a190f",
+  "external_ref": null,
+  "title": "Audit SQLite checks and tests for assumptions about manual edits in Engram, then TermAl",
+  "outcome": "First follow-up after the Central upgrade. Identify code and tests whose only purpose is detecting unsupported edits to local storage. Start with SQLite across the current Engram tree, then cover TermAl. Rank recurring read and write costs first, extra state and schema upkeep second, and test costs third. Limit this work to an audit using existing evidence. Keep code, schema and live databases unchanged. Skip FULL and new CI gates.",
+  "acceptance": [
+    "Each project report identifies its revision and coverage. Trace tests and helpers that change stored state through their assertions to production checks. Independently review tables, triggers, migrations, extra reads and repeated validation, including code without tests or the word tamper.",
+    "For each behavior, trace writers, consumers and Git history to identify the supported operation or promised check that would break if the mechanism disappeared. Account for concurrent and interrupted writes, input validation, import, sync, migration, restore, doctor and projection rebuild. Distinguish fixture shortcuts from product guarantees.",
+    "Each report has one entry per behavior with file and function or schema object, purpose, caller, recurring cost, remaining protection and a reason to keep, simplify, remove or clarify. Separate measurements from code-based estimates. Mark uncertain cases for clarification and state explicitly if no cases are confirmed. Leave any implementation for a separate decision."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "audit",
+    "autonomy-p0",
+    "cross-project",
+    "greg-directed",
+    "storage",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Completed read-only SQLite manual-edit and anti-tamper audit for Engram (104de9b4b734d517f6a7fbfe10876e26504220af: 43 Tier-1, 7 Tier-2, 3 Tier-3 entries) and TermAl (7d540d96fff0f3abc59372be57bfeee14d66eb57: 24 Tier-1, 9 Tier-2, 92-file raw-SQL test sweep), ranked strictly by recurring read/write cost, extra state/schema upkeep, and test cost. Clean Greg-facing report package (WorkRefMatches=0) delivered at C:/github/Personal/Engram/.evidence/sqlite-audit-2026-12-13/ (README.md, engram-sqlite-audit.md, termal-sqlite-audit.md). Independent evaluation 28b3668ad8374f139b1166da2e7d8aab passed 3/3 criteria. Zero source, schema, doc, or live-DB edits; no FULL run; no file hashing; implementation left for separate decision.",
+    "completed_at": "2026-12-13T06:42:58.118796300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

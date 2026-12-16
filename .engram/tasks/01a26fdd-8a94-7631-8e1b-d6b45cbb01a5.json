@@ -1,0 +1,37 @@
+{
+  "id": "01a26fdd-8a94-7631-8e1b-d6b45cbb01a5",
+  "external_ref": null,
+  "title": "Clarify uncertain Engram SQLite audit items (waiver ancestry proof, ReadBudget repeat-read, work schema marker)",
+  "outcome": "Resolve the three uncertain (clarify) SQLite audit items in Engram — live waiver delta-chain ancestry proof (E-RW-09h), ReadBudget::admit repeat-read checks (E-RW-10c), and require_work_schema_version per-write PK check (E-RW-12) — with explicit keep or simplify/remove decisions before any code or doc change.",
+  "acceptance": [
+    "Record an explicit keep-or-narrow decision for live required-child waiver delta-chain ancestry proof (E-RW-09h, docs/features/sqlite-store.md:47-55, commit 02314067), including whether sqlite-store.md should be amended if narrowed.",
+    "Record an explicit decision for ReadBudget::admit repeat-read checks (E-RW-10c, ledger/view/read.rs:25-85) and for require_work_schema_version per-write PK checks (E-RW-12, given no in-place upgrader currently exists).",
+    "File concrete follow-up implementation tasks only for items explicitly approved to change, leaving keep decisions documented on this research item."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Resolved all three uncertain Engram SQLite audit items as explicit keep decisions (E-RW-09h live required-child waiver delta-chain ancestry proof at docs/features/sqlite-store.md:47-55 / commit 02314067; E-RW-10e ReadBudget::admit repeat-read metadata check at ledger/view/read.rs:16-85 paired with E-TC-03 per Architect note a57dc404; E-RW-12 require_work_schema_version per-write PK check at schema.rs:327-348 / docs/features/sqlite-store.md:358-359) in holder note b16bf30b7d48465dae6f5f1250a01a42, with 0 new follow-up implementation tasks filed. Independent Claude Opus acceptance evaluation c7f4876f7ce94aa5a360c59b45cf5b3e (delegation-960fd0b7-69ed-40b5-95b9-a3622641d822, session-26881) passed 3/3 criteria; no landing required.",
+    "completed_at": "2026-12-14T04:15:57.776727Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

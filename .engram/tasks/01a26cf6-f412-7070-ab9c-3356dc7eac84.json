@@ -1,0 +1,37 @@
+{
+  "id": "01a26cf6-f412-7070-ab9c-3356dc7eac84",
+  "external_ref": null,
+  "title": "Complete the reviewed Engram rules for clean carry and compatible FULL batches",
+  "outcome": "Finish the Engram clean-carry and compatible FULL rules from Import's 066cb0f2 on current master. Resolve the formal review findings in the original seven files and the matching evidence-based-delivery checklist. Preserve the stricter requirements for changes to publication authority and avoid duplicate FULL runs for compatible changes.",
+  "acceptance": [
+    "The seven original instructions and the evidence-based-delivery checklist agree on unchanged carry, exact-input coverage for combined candidates, authority context and Coder and Merger responsibilities. Record original and current bases, path and contribution comparisons, committed link validation and both reviews.",
+    "Record concurrence from both project Coordinators, the exact text and consequences sent to Greg, any required widening authority and the Merger’s exact comparison. Establish the remote landing and required installation from original records."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "autonomy-p0",
+    "coordination",
+    "integration",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Published and installed the reviewed rules for carrying unchanged contributions and combining compatible FULL candidates, with exact contribution and authority checks and explicit recovery and failure handling.",
+    "completed_at": "2026-12-13T06:16:52.103521700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

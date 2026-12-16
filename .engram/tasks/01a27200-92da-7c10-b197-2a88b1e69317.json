@@ -1,0 +1,29 @@
+{
+  "id": "01a27200-92da-7c10-b197-2a88b1e69317",
+  "external_ref": null,
+  "title": "Defer prerequisite relation-basis load past no-op check and reuse on successor branch",
+  "outcome": "Avoid loading the full prerequisite/blocker relation basis on no-op prerequisite add/remove calls in `src/storage/work/planning/relations.rs` and reuse the basis on the successor branch, plus rename the stale detach test name in `src/storage/work/planning/detach/tests.rs`.",
+  "acceptance": [
+    "Defer the complete projected relation-basis load in `change_work_prerequisite_with_validation_on` until after the exact-edge no-op check, while keeping authority and plan-owner checks ahead of early return.",
+    "Reuse any loaded relation basis on the successor prerequisite append branch instead of reloading it during append.",
+    "Rename the stale `detach_catalog_is_projection_only_but_mutation_checks_canonical_ancestry` test in `src/storage/work/planning/detach/tests.rs` to match its catalog-tolerance and doctor assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

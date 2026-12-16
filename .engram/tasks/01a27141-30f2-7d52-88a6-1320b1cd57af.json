@@ -1,0 +1,37 @@
+{
+  "id": "01a27141-30f2-7d52-88a6-1320b1cd57af",
+  "external_ref": null,
+  "title": "Give Architect a dedicated design and handoff reference in the shared team roles",
+  "outcome": "Adopt Greg's design-only Architect role in Engram’s team-roles directory and Claude entry point. Align the portable role wording with TermAl through the shared Coordinator. Separate the Consultant entry. Preserve all role, authority, evidence and integration boundaries. No code, automation, model locks, or new approval gate.",
+  "acceptance": [
+    "Both local skill entry points lead to the dedicated Architect reference. The Consultant, Advisor and Assistant remain distinct and retain their existing responsibilities.",
+    "The role explains when to involve an architect, how to scope a design, handle trade-offs and performance evidence, review a cross-project decision and give a Coder a verifiable handoff. Implementation, test authorship, routine claims, scheduling, landing and acceptance remain with existing owners.",
+    "The exact Markdown-only package follows the authority text procedure and the coordinator has the portable wording for adoption on the TermAl side."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "authority-text",
+    "cross-project",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Adopted Greg's design-only Architect role in Engram's shared team-roles directory and Claude entry point, aligned verbatim with TermAl through the shared Coordinator, following full (a)/(b)/(c) authority-text procedure, independent Round 1 Codex+Claude reviews (1 cosmetic Low filed as w-9f9a4cf3fb3a), standalone md_only landing at e1771c594dfe6f99f5113df5c2f0fd861158746c (proof c5ec324bff4444dd95105f86a4e44203, installed build e6b8c0a6de51859aebae0b5b8ff3c3338aa25dc12a30552b64906d484384adfc, 7/7 live readiness), and passing independent post-landing acceptance evaluation (delegation-763ad2fb-393d-40d9-ad0b-c96468411cbc, all 3 criteria passed).",
+    "completed_at": "2026-12-13T23:07:30.363007300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

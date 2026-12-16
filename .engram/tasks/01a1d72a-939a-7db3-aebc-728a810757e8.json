@@ -4,9 +4,9 @@
   "title": "Make the task-sync integration tests pass on Windows: path expectations built with forward slashes never match the paths the product prints",
   "outcome": "Make the task-sync integration tests pass on Windows: path expectations built with forward slashes never match the paths the product prints",
   "acceptance": [
-    "`cargo test --test task_sync_refusal_codes` passes on Windows, including boundaries::task_sync_json_file_refusal_omits_the_plain_reading_path_context, with its assertion still checking the actual path the product reports",
-    "Every other Windows-only failure in the task_sync integration test binaries found by the inventory run is fixed or filed with its own evidence",
-    "No assertion is loosened to pass: expected paths are built the same way the product builds them, not matched more vaguely"
+    "On Windows the task_sync_refusal_codes module in cli_integration passes, including task_sync_refusal_codes::boundaries::task_sync_json_file_refusal_omits_the_plain_reading_path_context.",
+    "Account for all eight Windows task_sync integration suites in their current cli_integration successor. Record the unfiltered Windows inventory and map the filing-era cases to present coverage or documented dispositions. Every Windows failure found in the inventory or recovered earlier evidence must have a verified fix or an individual filing with evidence. Explicitly disclose any unavailable historical results.",
+    "Expected paths use full product-derived native paths. For the file-limit refusal, human stderr contains reading followed by the complete observed checkout file path in original or plain_path spelling. JSON excludes both path spellings and error.path and preserves exact code, message and details."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -19,14 +19,21 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Closed P0 w-728a810757e8 on settled evidence (acceptance revision 3 per Architect rulings 68caa834cff74020af5507793d13c29a, d80996841a0149a79529a50a72cdfa6f, and 335a3fad15d94582a1bd844b50c58000; zero code/test changes, zero repeat FULL). Independent acceptance evaluation 5651d3ce6c244a89923c603a02bf803b (session-27333, supersedes 7ced3f2a23d4435284d28def47b5ac96) passed 3/3 criteria citing holder evidence 012554e9f6f44de892bc37161fe4cac8 (original WinB FULL test-eb1ef452-4628-4514-8102-413a114c7aa9 on 1a91a0c0: 131/131 PASS across all 8 task_sync* suites in cli_integration + 5/5 isolated Windows HTTPS, 0 failures, rust.log:4951) and 36c61f22e2534ff884c7525e94dade7a (reproducible filing-era 69->72 mapping to 70 identical + 2 documented successors eecabd6a/d6280ba2, recovered historical Windows failure dispositions, correction of c16723ecd3564e4c8d80c1a19f016faf regarding post-filing 46cfd7e5 removals, and explicit disclosure of the unavailable original filing-era inventory failure list).",
+    "completed_at": "2026-12-15T01:51:33.736581500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "b6a0b2682a2a4286a976b4cd64ffbc59": {

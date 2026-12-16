@@ -1,0 +1,40 @@
+{
+  "id": "01a26cf1-3214-7c62-9a14-ed9226183561",
+  "external_ref": null,
+  "title": "Decide whether limited-impact Medium findings can move to a separate P0 from review round four",
+  "outcome": "Resolve the proposal for repeated reviews in Engram and TermAl. Existing publication requirements remain in force until an authorized decision changes them. Round count alone never grants permission to publish.",
+  "acceptance": [
+    "The proposal keeps Critical and High blocking, plus Medium affecting security, integrity, lost work, migration or an unmet acceptance criterion even for rare cases. Only bounded-impact cases or optimizations without material regression qualify for consideration starting in round four.",
+    "The proposal requires agreement from both reviewers and a separate P0 recording reproduction, impact, review source and owner before deferral. Show how disagreements and repeat findings are handled without weakening the current release rule.",
+    "Record the decision and rationale. Before adopting any change, secure agreement from both project coordinators on exact wording, present the wording and its consequences to Greg and record his confirmation under the authority rules. A rejected proposal leaves existing policy intact."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "autonomy-p0",
+    "cross-project",
+    "decision-needed",
+    "greg-directed",
+    "review",
+    "ustalenia-2026-12-12"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Decided and adopted limited-impact Medium deferral in Engram under prior authority rules. Both projects concurred on Engram wording, both reviews were clean, and all three decision criteria passed independently. No finding was deferred in this publication. TermAl adoption is separate.",
+    "completed_at": "2026-12-13T03:50:30.172604Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

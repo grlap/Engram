@@ -1,0 +1,37 @@
+{
+  "id": "01a27254-16b6-7213-8297-9e48d62b24a9",
+  "external_ref": null,
+  "title": "Simplify operational cross-checks across work evidence, obligations, completion, handoffs, protocol replay, restored evidence, and activity (E-RW-09a-g,i)",
+  "outcome": "Eliminate redundant operational cross-checks across work_run_evidence, work_run_obligations, complete_work subtree/self-revalidation, work_handoff_offers, work_protocol_attempts replay, restored_work_evidence_for_item, query/activity completion-lifecycle lookups, and work_completed_by_restored_record_on (E-RW-09a-g,i) while preserving all supported operational semantics and doctor verification.",
+  "acceptance": [
+    "Simplify work_run_evidence operational reads (E-RW-09a), work_run_obligations operational reads (E-RW-09b), and complete_work post-construction self-revalidation plus 2x recursive subtree child-seal re-audit (E-RW-09c) while preserving direct child completion semantics, live required-child waiver ancestry proof (E-RW-09h), atomic writes, and full doctor verification.",
+    "Simplify work_handoff_offers operational reads (E-RW-09d), work_protocol_attempts replay decoding (E-RW-09e, keeping write-time validate_work_protocol_result_binding at session.rs:1024-1029 and replay request_hash conflict checks), restored_work_evidence_for_item 1+7N queries (E-RW-09f), completion-lifecycle durable-vs-rebuildable cross-checks in query/activity.rs (E-RW-09g), and work_completed_by_restored_record_on canonical re-verification (E-RW-09i, preserving exact seal-free reported/restored vs native-sealed completion classification including post-Revised items).",
+    "Focused tests verify operational behavior, preserved write-time/reopen/late-finding/idempotency guarantees, and retained doctor tamper detection for all simplified paths without adding schema migrations."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Closed on settled landing evidence (`913a5394ee457c0691b2a5cd31413e283062f1f8`, tree `3c041c1b05fd18d873738d978f064c78ad0e7342`, sole parent `5d87241b4a2c50e200d4ffe680bdcfe37047d289`, `cutover_class=none`, zero schema migrations; installed Central binary `f36093002487ad0fa54536f55f1189fa000a7665878550011f9c1d009fc4755d`, 7/7 Central stores ready): Merger landing note `5aebfdc2200f43d8b76fb0cf2931a0b9`, carry proof `47a8f6c6e0f64fff9dff19b57b86d279`, Central focused run `test-2f1a429e-b709-4e9c-b077-2f8361e80686` (274/274 PASS, `57435420a21c4ff0bb92dd75c0b22a79`), aligned-root focused run `test-106fc9f6-7028-4233-9edf-3a9840767df2` (274/274 PASS, gate `d56e56e01bbb4f03bfafc4de86204dec`), WinB FULL `test-ca26067a-783a-41b2-9a6d-38955695b2ef` (PASS/0, 10/10 stages + 3/3 preflight, `c6920f15c7854c60bfbde76996f0bab5`), holder closure summary `0bb958b71a394b92a5a47ef6385ee823`, and fresh independent acceptance evaluation `541b301ac32746f287df9ca0142a47d7` (3/3 PASS, `session-27361`).",
+    "completed_at": "2026-12-15T02:58:43.648349500Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

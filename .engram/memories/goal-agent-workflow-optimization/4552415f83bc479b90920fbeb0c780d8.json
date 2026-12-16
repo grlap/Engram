@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "4552415f83bc479b90920fbeb0c780d8",
+    "previous": "10939e31ce6549faa5eff8da825da0e2",
+    "body_sha256": "c308dea9ef98e4adc950a56eb4f0934862cfba06a3c0591680340b6595c178ce",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-14T22:54:57.816178Z"
+    }
+  },
+  "body": "Deliver verified results with fewer interruptions, repeated runs and tokens spent on context. Keep questions to Greg short, send them in a regular message and continue independent work.\n\nThe Coordinator assigns work, schedules it and handles operational recovery. The Coordinator routes architectural choices to the responsible Architect without selecting a variant, including through acceptance criteria or review instructions. The Architect decides within the agreed scope, records the rationale and verification criteria on the work item and sends the decision directly to the Coder and Coordinator. Only work that depends on that decision waits. The Coder owns routine implementation choices. Decisions reserved to the human owner stay with that owner. This adds no approval step. Use one responsible Architect for a shared decision across projects and involve the counterpart in review.\n\nKeep current priorities, staffing and queues on work items. For role references see `.agents/skills/team-roles/SKILL.md`. The older role and recovery references in revision 11 are unavailable on Central."
+}

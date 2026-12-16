@@ -1,0 +1,24 @@
+{
+  "id": "01a274ca-a6cb-7cc3-830f-5f1dfdff70a1",
+  "external_ref": null,
+  "title": "Check whether Git executable lookup warnings can precede the old-Git fixture refusal",
+  "outcome": "Resolve the R2 Low from the launcher review using observed evidence. Determine whether the stat-only Git executable lookup warning can occur with the fixture while the old-Git refusal and resolved executable path remain exact. Preserve the warning thresholds and refusal contract.",
+  "acceptance": [
+    "Check whether Git executable lookup warnings can precede the old-Git fixture refusal is done"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

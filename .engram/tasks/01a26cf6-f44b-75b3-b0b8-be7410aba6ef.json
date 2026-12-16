@@ -1,0 +1,28 @@
+{
+  "id": "01a26cf6-f44b-75b3-b0b8-be7410aba6ef",
+  "external_ref": null,
+  "title": "Run the Central FULL gate on the installed Engram master 42b0dae6 after recovery",
+  "outcome": "Obtain an independent post-installation validation result on the unchanged master commit explicitly requested by Greg. Preserve the result for the shared task disposition change after the Central store restoration.",
+  "acceptance": [
+    "Run the standard full launcher on Central on clean 42b0dae631ae5132a610fe8326d21f8ef9f6ecf2. Record terminal verdict, original artifact location and source identity comparison. Surface any failures with their classification and next action."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "central",
+    "gate",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

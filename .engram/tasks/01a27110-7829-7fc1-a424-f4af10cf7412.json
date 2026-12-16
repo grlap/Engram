@@ -1,0 +1,36 @@
+{
+  "id": "01a27110-7829-7fc1-a424-f4af10cf7412",
+  "external_ref": null,
+  "title": "Specify a performance-first federated TermAl coordination board for Engram and hand the design to Fable",
+  "outcome": "Deliver a standalone Markdown design for the shared operator and agent view of packages and execution across hosts. Scope ends with the handoff. No source landing, runtime work, queue management or changes to authority.",
+  "acceptance": [
+    "The Markdown proposal explains ownership, shared state, freshness and recovery, a package and per-host evidence view, MCP and UI, bounded I/O and testable performance and correctness criteria.",
+    "Deliver the Markdown to Termal::Fable on Central, verify the mailbox receipt and preserve a readable local copy for Greg."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 1,
+  "labels": [
+    "cross-project",
+    "greg-directed",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Delivered the standalone Polish performance-first federated board proposal as requested. Durable Markdown, direct receipt and exact content readback for Termal::Fable message 59, and the user copy at C:/github/Personal/Engram/.evidence/federated-coordination-board.md are recorded. Independent evaluation 61987a945dea42abaac48ff24a70c7a8 passed both criteria. No product changes, test runs, operational takeover or recipient review claimed.",
+    "completed_at": "2026-12-13T20:25:54.086877500Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

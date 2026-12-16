@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "5d71757ca1234c30bc74ad38a3198bdf",
+    "previous": "f0211c4e93544facbed7889f911e925e",
+    "body_sha256": "73868a8c14a316df784a74f9b45bc26feac134d0d96a09d16623d5edcb4d9dd9",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=medium",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-15T07:57:26.649721900Z"
+    }
+  },
+  "body": "Default host selection for Engram, confirmed by Greg on 2026-12-14 UTC. Use Central for agent work, coordination and integration. Run heavy Windows FULL gates on Windows B. Run Linux gates on DL560.\n\nThe Coordinator checks runner availability and capacity. The Merger owns the integration queue and sends the eligible candidate to the appropriate native Runner. If the preferred host is unavailable or a check requires a particular machine, use an eligible host for that requirement and record the reason on the item. Reuse a qualifying result without repeating the same gate on Central. Platform requirements still apply.\n\nFollow .agents/skills/engram-integration/references/test-refs.md for remote FULL. Record the host, run ID and complete source_id at admission, before and after the run. All three must match the approved input. Placement does not change review, publication or installation authority.\n\nUse the project's registered native session and the approved Git route for remote work. Greg prohibits side-channel SSH or SCP. Report a broken connection to its owner. After a restart or address change, compatible hosts should recover the authenticated link using a stable hostname without manual pairing. See w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nSend the exact input and command to the runner. The author starts the read-only review on the frozen input. Reuse the original result. Local and remote runs carry equal weight for the same input and purpose under the platform and full-validation requirements in AGENTS.md. The DL560 installation grant is on w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b.\n\nGreg reaffirmed the placement rule in the Coordinator session on 2026-12-15 UTC. Windows B has 96 GB of RAM and is the default host for Windows FULL builds and integration gates for both Engram and TermAl. A blocked runner route is an operational blocker to resolve under the existing host-selection rule."
+}

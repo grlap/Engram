@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "team-roster",
+    "revision_id": "b64c158938024236bdfd0f4528a6b55d",
+    "previous": "3bf053efddf84003a74efa772a7794c9",
+    "body_sha256": "170d1301ab67c849e57b6169829eb4f9b208330f3c889c2506d7e430a67df2af",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-13T02:03:47.195481800Z"
+    }
+  },
+  "body": "# Formal designations\n\nGreg designated the existing Termal::Coordinator on Central, native session-22606 on host 8c5466d3-f0ef-4a01-99e9-b7b60c82b896, as the shared Coordinator for Engram and TermAl. This is Engram's single Coordinator and the sole ongoing writer of this memory. The live session belongs to TermAl project-6 with role Coordinator. Verified against termal_list_sessions and the Central host on 2026-12-13 UTC.\n\nGreg confirmed item 3 (one Termal::Coordinator for both projects) and authorized this entry in Central session-25654/message-3155625 on 2026-12-12 at 18:03:03 Pacific, 2026-12-13 02:03:03 UTC. His exact instruction was\n\n> w kolejnosci\n> 3. to juz jest, mozesz zapisac w Engram, powien byc specialny wpis kto jest kto\n> 1. zgoda\n> 2. zgoda\n> i zatrzymaj sie po zmergowaniu tych zmian\n\nThis succession entry by session-25654 records that decision once. The former IDs 21331 and 21968 are superseded. The designated Assistant seat is vacant after retirement of session-15908. Refer any human decision directly to Greg. Only Greg designates the Coordinator and Assistant. Verify the cited instruction and live native identity before relying on concurrence or relayed authority. Role labels confer no rights. All existing approval steps remain in effect. Preserve the single writer rule recorded in session-22606/message-2963011 and message-2963098.\n\n# Operational roster\n\nThe following snapshot was checked on 2026-12-13 UTC. Check live identities, availability and project bindings before routing. Use host-qualified names from termal_list_sessions for remote sessions.\n\n- Central Windows host 8c5466d3-f0ef-4a01-99e9-b7b60c82b896 has shared Coordinator Termal::Coordinator session-22606, Engram::Merger-Central session-26295 for integration and Codex::Astra6.3 session-25654 as Coder.\n- DL560 Ubuntu host e83d08f4-22ac-4655-a84d-941fc0eeb4f1 has DL560::Engram session-249 as Coder and DL560::EngramMerger-Current session-266 as Merger. Confirm any existing holds before assigning integration. Sessions 211 and 247 were archived.\n- S3 Mac host abf8bda6-1ac7-485c-91ce-5a06ac453653 has Engram Runner (Codex) session-6201. Session 6200 reported an error and 6203 was archived.\n- Windows B host 932a546b-4ab2-49a7-a5cb-499cbfac2eab has local contact WindowsB::Hello session-202. Other historical entries without live status require verification before use."
+}

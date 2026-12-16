@@ -1,0 +1,35 @@
+{
+  "id": "01a27708-145a-72b1-96de-b079dba3cc51",
+  "external_ref": null,
+  "title": "Reclaim Windows B disk space from retired Engram worktrees",
+  "outcome": "Remove verified retired Engram roots or unused build outputs on Windows B in a safe window, and record retained paths and space reclaimed.",
+  "acceptance": [
+    "Record exact paths, custody, original run settlement and verified retention or disposition.",
+    "Record actual removals and free bytes before and after, preserving active resources and retained evidence."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "cleanup",
+    "windows-b"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "WinB removed six verified retired Cargo debug profiles without errors. C: gained 50,308,550,656 bytes (61,229,522,944 to 111,538,073,600); all checkouts, sibling scratch, original run evidence, c9bf and 913a were preserved. Independent evaluation 6a554f8885e3443892f626ec7b9b893f passed both criteria on settled evidence.",
+    "completed_at": "2026-12-15T02:19:07.485891200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

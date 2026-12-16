@@ -1,0 +1,27 @@
+{
+  "id": "01a27219-f04c-7b81-b0b8-2a3854582e41",
+  "external_ref": null,
+  "title": "Use fts_query helper in project_memory_heads EXPLAIN QUERY PLAN test binding",
+  "outcome": "Use fts_query(\"searchable\") in the project_memory_heads EXPLAIN QUERY PLAN test binding so it stays aligned with production FTS normalization.",
+  "acceptance": [
+    "In src/storage/project_memory/tests.rs (project_memory_heads_queries_use_declared_indexes_without_memory_heads_scans), build the EXPLAIN QUERY PLAN FTS MATCH binding through fts_query(\"searchable\") instead of a raw literal so the test exercises the exact production FTS binding and tracks future query-normalization changes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "tests"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

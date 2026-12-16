@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "design-sqlite-access",
+    "revision_id": "198925af53484f519292e604cfe67ad6",
+    "previous": null,
+    "body_sha256": "6214f6e7b7684b31dfd28dfdbc40aaa9cd90ae931d0fc6014d9274ecc1a44dc0",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-13T22:56:58.986515800Z"
+    }
+  },
+  "body": "For a design that changes SQLite access, including new queries on existing tables, review the schema and indexes once operations and data volumes are known, before choosing DDL or handing off implementation. Map frequent reads, joins, ordering and cleanup to existing keys. Explain intentional scans, the impact of unrelated history and large rows, and the write cost of any proposed index. Confirm uncertain plans with a small isolated comparison and check the final SQL in ordinary review. This design guidance adds no runtime audit or extra approval."
+}

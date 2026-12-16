@@ -1,0 +1,37 @@
+{
+  "id": "01a2737c-23a7-7402-832b-942fdccd7ee9",
+  "external_ref": null,
+  "title": "Avoid per-item SQLite reads for rows in a work catalog page",
+  "outcome": "Reduce redundant per-item lookups when expanding the work IDs selected by ls. Preserve listing behavior and exact execution decisions. This work can proceed independently of a future cursor design.",
+  "acceptance": [
+    "Ordinary ls resolves the selected item projections, active blockers and prerequisite rows with a bounded number of statements per page or chunk. It skips projecting the limit+1 lookahead row. For an unclaimed page, showing holders no longer requires a separate claim query per active run.",
+    "Preserve current order, cursor semantics, page byte and search limits, holder visibility including blocked items with live claims, readiness reasons, expiry and snapshot consistency. Preserve canonical checks for execution and diagnostics.",
+    "Use existing small catalog fixtures to compare statement counts for a small and a larger page with the same kind of rows. Exercise empty and multi-edge rows and a continuation. Report the remaining calls separately. No elapsed-time tests or extra live scans."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "catalog",
+    "performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Batched work catalog expansion into three indexed page reads, including claim visibility, and skipped projection of the lookahead row. Preserved order, cursor, budgets, snapshot, readiness and canonical execution and doctor checks.",
+    "completed_at": "2026-12-14T10:32:54.374868700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

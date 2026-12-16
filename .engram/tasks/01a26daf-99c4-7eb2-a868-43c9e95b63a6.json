@@ -1,0 +1,37 @@
+{
+  "id": "01a26daf-99c4-7eb2-a868-43c9e95b63a6",
+  "external_ref": "termal:w-c31e1d6640e9",
+  "title": "Stop assigning FULL gate to the Coder in /review-changes and gates-and-review.md",
+  "outcome": "Align Engram's governing review instructions (.claude/commands/review-changes.md, .agents/skills/engram-integration/references/gates-and-review.md, and any conflicting reference in engram-integration/SKILL.md or AGENTS.md/CLAUDE.md) with Greg's 2026-12-12 P0 rule and team-roles/SKILL.md so the Coder runs focused/targeted checks and independent dual review while the Merger owns the final FULL integration gate queue (landing_surface: md_only, authority_text != none).",
+  "acceptance": [
+    ".claude/commands/review-changes.md and .agents/skills/engram-integration/references/gates-and-review.md no longer instruct the Coder (author) to run node scripts/test-launcher.mjs full --input commit during Coder review rounds; they assign focused/targeted committed-input checks (or the Markdown link check for md_only) plus independent dual /review-code to the Coder and reserve the final FULL integration gate for the Merger queue, consistent with .agents/skills/team-roles/SKILL.md and Greg's 2026-12-12 P0 directive (preserving the Merger's own combined-candidate execution rules).",
+    "No other governing Engram instruction file (engram-integration/SKILL.md, AGENTS.md, CLAUDE.md, or referenced role/review docs) overrides or contradicts that Coder-focused / Merger-FULL split; related restored card w-2da182136bad is checked and reconciled or superseded if fully covered.",
+    "Committed-input Markdown link check passes, independent Codex + Claude /review-code leaves pass clean, and authority-text conditions (a) both Coordinators' concurrences, (b) Greg exact-wording/consequence notice, and (c) Merger deterministic exact-package verification are recorded on the frozen candidate before landing."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "authority-text",
+    "cross-project",
+    "review"
+  ],
+  "assigned_to": "Codex::Astra6.3",
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Published and installed the Coder and Merger gate rules in d37876da. Both reviews and the committed-input Markdown link check passed. Independent post-landing acceptance passed all three criteria.",
+    "completed_at": "2026-12-13T05:10:26.068408100Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

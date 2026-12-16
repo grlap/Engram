@@ -1,0 +1,30 @@
+{
+  "id": "01a27c73-09c5-75b0-be78-3bee0dbdb1ca",
+  "external_ref": null,
+  "title": "Provide an operator-facing upgrade command for stores with a different build schema",
+  "outcome": "Guide an operator from a different_build_schema readiness result to a recoverable upgrade using the existing Engram migration export and import. Keep the current database and working executable available.",
+  "acceptance": [
+    "Report the source and target schema references and produce a read-only upgrade plan or a named refusal for an unsupported format.",
+    "For a supported offline upgrade, convert into a separate validated destination, preserve the original database with its SQLite sidecars, and report the exact activation and recovery steps. Leave activation and downtime under operator control.",
+    "An interruption or refusal preserves the previous runnable setup and reports how to resume safely. Document the macOS mismatch and distinguish projection repair from durable-format conversion."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "cli",
+    "macos",
+    "migration"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-post-completion-cleanup",
+    "revision_id": "7811c57e682d4336a218397bbff5c0b6",
+    "previous": "4fe0fa000aeb44a69436c41021b65ee0",
+    "body_sha256": "00846a639a4ada6c85df08be4773533943f012ac924169c8dee83c3e72dfa429",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-13T22:44:09.015408900Z"
+    }
+  },
+  "body": "The owner or integration owner arranges immediate cleanup when the last item using the material is completed, cancelled or superseded. No further approval from Greg is needed. Remove unneeded worktrees, builds, logs and raw artifacts after pending verification and post-push work settle. Hand exact paths to Codex for directory and worktree removal. Follow the path checks, stop conditions and permitted forms in .agents/skills/engram-workspace/references/cleanup.md.\n\nEach agent cleans up after its work. This includes disposable test databases, rehearsal copies and temporary exports. Keep the outcome and decisive evidence in Engram. For any exception, record the exact path, concrete reason, responsible owner, removal condition and a removal or review date on the open item. The owner removes the material as soon as the need ends and records the result. A date never overrides a safety stop. Protect live data, unique recovery copies and unpublished changes.\n\nGreg's instruction was relayed by Asistant in mailbox 588693a8, message #2781. The original wording and related decisions are on w-4797cc0ea45b / 7b0e19995b6449858b133b9ee1069e0b."
+}

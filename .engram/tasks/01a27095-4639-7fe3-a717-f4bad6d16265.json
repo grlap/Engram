@@ -1,0 +1,29 @@
+{
+  "id": "01a27095-4639-7fe3-a717-f4bad6d16265",
+  "external_ref": null,
+  "title": "Avoid scanning unrelated canonical objects for each task-sync exchange capacity check",
+  "outcome": "Keep capacity::require_on exact inside the writer transaction without visiting every unrelated object on keyed exchange appends. Coordinate with other storage and sync work. Compare the narrower SQL options with the cost of a new index or projection.",
+  "acceptance": [
+    "For a fixed exchange ledger, unrelated objects do not increase query work linearly. Confirm with the bundled SQLite planner and operation counts in an existing small fixture. Document residual cost as the ledger grows.",
+    "Preserve limits on record count, size, total bytes and BLOB type, including read-your-writes and atomic rollback on refusal. Assess index write costs and follow schema and repair rules if DDL changes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "performance",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

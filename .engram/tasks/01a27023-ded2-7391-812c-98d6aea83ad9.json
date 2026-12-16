@@ -1,0 +1,37 @@
+{
+  "id": "01a27023-ded2-7391-812c-98d6aea83ad9",
+  "external_ref": null,
+  "title": "Audit Engram's ready queue against shipped work, overlaps and remaining blockers",
+  "outcome": "Build a reproducible read-only inventory of ready work, distinguish planning rows from runnable work, verify stale and overlapping priorities from source and evidence and route actionable corrections before the autonomy follow-up.",
+  "acceptance": [
+    "Account for the full ready set at a recorded cut including priority, task type and duplicate screening, with pagination and scope stated.",
+    "Verify the leading P0 candidates against current evidence and code. Identify actionable gaps, overlaps and likely stale entries without silently disposing of any work or overriding holds.",
+    "Provide a prioritized action list for the Coordinator with traceable evidence and a concise user-facing summary, distinguishing proven results from candidates requiring further checks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "coordination",
+    "greg-directed",
+    "queue-audit"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Read-only audit of 943 ready items against 2685 catalog items. All 31 P0 decisions documented at 35c98c67 and routed to shared Coordinator session-22606 #82. 5 pending in 4 streams, 12 shipped or overlapping candidates for verification, 11 changed basis or dependencies, 3 operating-evidence gaps. No mass closure or changes to holds. Independent assessment 6da9808de4cc407f81912742a900e9e8 passed 3/3. No landing. Filterable Polish report in main .evidence/provisional/queue-audit-20261213/main/audyt.html supports the open handoff until successor and queue reconciliation.",
+    "completed_at": "2026-12-13T16:20:03.374744100Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

@@ -18,12 +18,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "superseded",
   "parent_id": "01a1e4c7-80b6-77a2-b790-fe6e61f91750",
   "child_requirement": "optional",
   "prerequisites": [],
   "blockers": [],
-  "superseded_by": null,
-  "disposal_reason": null,
+  "superseded_by": "01a27bad-9d81-7b13-bb1d-420b1afee5de",
+  "disposal_reason": "Reconcile already-landed Clippy fixes using original exact Windows evidence after parent completion",
   "completion": null
 }

@@ -1,0 +1,27 @@
+{
+  "id": "01a27aa8-f896-7bc3-95fe-7296aa26fceb",
+  "external_ref": null,
+  "title": "Refine task-folder preimage refusal wording in incremental.rs to advise restoring recorded prior contents",
+  "outcome": "Refine task-folder preimage refusal wording in src/task_sync/directory/incremental.rs so interrupted-export replay advises restoring recorded prior file contents when the target originally existed",
+  "acceptance": [
+    "When fingerprint_target refuses an obstructed or oversized file during task-folder replay preimage checking, the refusal directs operators to restore the file to its recorded prior contents when it originally existed, while keeping removal-only guidance for staging obstructions, verified by focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

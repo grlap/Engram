@@ -16,12 +16,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "superseded",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
-  "superseded_by": null,
-  "disposal_reason": null,
+  "superseded_by": "01a26daf-99c4-7eb2-a868-43c9e95b63a6",
+  "disposal_reason": "Fully covered by the active P0 and Greg's recorded decision in 431fa444020748eba99f71fd998d824f. The R1 candidate 0af7ba2d3946467c14eb78bdd2bc9d4a2855cea6 explicitly states the Coder's pre-READY focused checks and sole Merger FULL queue in AGENTS.md, CLAUDE.md and /review-changes. Integration and evaluation remain on the replacement.",
   "completion": null
 }

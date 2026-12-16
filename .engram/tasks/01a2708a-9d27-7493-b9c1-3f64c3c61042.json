@@ -1,0 +1,36 @@
+{
+  "id": "01a2708a-9d27-7493-b9c1-3f64c3c61042",
+  "external_ref": null,
+  "title": "Audit SQLite access plans and budget heavy Engram tests from retained Windows runs",
+  "outcome": "Use the shipped Engram schema and deterministic, in-memory measurements to identify concrete missing indexes and high-cost query shapes. Use retained Windows FULL and CLI evidence to prioritize smaller fixtures and avoid redundant runs during the TermAl incident. Diagnostic work only, no product landing or live data reads.",
+  "acceptance": [
+    "Inventory tables and indexes on the current schema, check representative operational query plans and at least one growth comparison on isolated synthetic data. Separate demonstrated gaps, already indexed cases and deliberate full scans.",
+    "Use retained evidence to identify the dominant heavy tests, state what can be reduced while preserving coverage, and record an actionable priority order, limitations and any separate follow-up."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "test-runtime"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Read-only audit at 509ee937. Documented 81 tables, 93 named indexes and 796 prepared plans, four candidate lookup improvements with synthetic operation counts, and growing FTS delete overhead for fresh imports. Cross-checked four retained Windows FULL runs and prioritized shared setup for the 9 service and 6 ordinary CLI tests over 60s in every run. Corrected HTTPS column and recommendations recorded on the relevant follow-ups. No product landing, live-store reads, new heavy tests or changes to gates. Independent assessment 53b4d73ca520405d8942c9154f49ccde passed 2/2.",
+    "completed_at": "2026-12-13T18:09:59.953254600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

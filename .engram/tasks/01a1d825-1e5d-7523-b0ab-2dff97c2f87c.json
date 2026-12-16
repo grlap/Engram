@@ -22,13 +22,13 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "superseded",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
-  "superseded_by": null,
-  "disposal_reason": null,
+  "superseded_by": "01a1b112-93f8-7a43-a01f-c0c19cedbd9c",
+  "disposal_reason": "Same obsolete recursive submodule cost. Successor covers Central measurements, current gitlink semantics, the unsafe HEAD batching decision and acceptance documentation.",
   "completion": null,
   "activity": {
     "central": {

@@ -1,0 +1,27 @@
+{
+  "id": "01a27624-97da-7721-9d31-4b8b3b3f4ebc",
+  "external_ref": null,
+  "title": "Correct misplaced export confirmation helper doc comment",
+  "outcome": "Keep the export confirmation helper documentation attached to the intended function.",
+  "acceptance": [
+    "On the landed export follow-up, place the doc comment on the helper it describes and preserve existing behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

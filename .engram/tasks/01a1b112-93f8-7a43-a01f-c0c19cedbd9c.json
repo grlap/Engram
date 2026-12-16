@@ -1,12 +1,13 @@
 {
   "id": "01a1b112-93f8-7a43-a01f-c0c19cedbd9c",
   "external_ref": "termal#diagnostic-bd32fe12",
-  "title": "Cut the Windows startup cost of the committed-input reader's recursive submodule status without weakening its checks",
-  "outcome": "Cut the Windows startup cost of the committed-input reader's recursive submodule status without weakening its checks",
+  "title": "Verify Windows source observation costs and align acceptance documentation with Git delta semantics",
+  "outcome": "Account for the removed recursive submodule command and the remaining Git calls on Windows Central. Reconcile the bounded reader paragraph in docs/features/acceptance-evaluation.md with the shipped source_id contract in docs/development.md. The only repository change is that Markdown correction. Preserve current behavior and use the existing measurements and test coverage.",
   "acceptance": [
-    "A recorded per-call timing on Windows Central shows where the reader's time goes, before and after, on a no-submodule fixture and on a repository with initialized nested submodules",
-    "The reader's verdicts are unchanged across the shared fixture table, including a gitlink without a .gitmodules mapping (still refused), off-pin, uninitialized and nested children, and no full file or index listing is added",
-    "If no safe faster route exists, the item records that measured conclusion and the existing recursive call stays"
+    "Record Central per-call timings and Git call counts on clean, nested-clean and Engram main. Distinguish the removed command measured alone on each input from current end-to-end engram source observations. Report whether main stays below the 10-second warning in these samples.",
+    "Document the current reader's submodule behavior in docs/features/acceptance-evaluation.md. An undeclared gitlink contributes its parent pointer without inspecting the child checkout. For declared children, including nested ones, distinguish clean on-pin, dirty or off-pin (not_clean) and missing or uninitialized indexed checkout (unavailable). Cite the existing fixture and regression coverage in the work evidence.",
+    "Describe the current endpoint in the guide. Status supplies the observed commit for the staged comparison and root tree lookup. Retain the distinction between full source_id comparison and the older clean-commit rule. In the work evidence explain why an early combined HEAD lookup was removed.",
+    "Verify the change is confined to docs/features/acceptance-evaluation.md. Preserve source_id production, filter and line-ending handling, the 10-second warning and 60-second public budget. No recursive submodule command, full file or index enumeration, extra endpoint read or timed test is introduced."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -20,14 +21,21 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Landed md_only docs alignment at 2b62ab1becacc0311704aff21ae345f366fe000e on origin/master (no binary install; Merger record dbfc936f231342168ab3e32ad241a097; Architect decision a5580a609b964a739d539dd60ea391b7; Central timings 192916dbd166418fabc20cd9d5f2a8b0; evidence 5098170e51b3440cb04937edf47dd7bb; READY manifest 9029668713594452a5a95877414de126; holder summary 2fd38a72c81d429c8ef7c97da4853674) and passed fresh post-landing independent acceptance evaluation f214ffb3790040978963de30064be035 (4/4 pass).",
+    "completed_at": "2026-12-15T17:50:51.046392200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "05e7d8bb73864e2cae60ffb0db3112c0": {

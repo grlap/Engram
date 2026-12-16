@@ -1,0 +1,29 @@
+{
+  "id": "01a26dc5-e22c-7791-a10a-095e64be2443",
+  "external_ref": null,
+  "title": "Clarify the detached launcher startup hint when review fan-in is still pending",
+  "outcome": "A detached test receipt can tell the Coder to yield before both formal reviews are started. Align the generic completion hint with the existing review procedure, keeping standalone use and host notifications clear.",
+  "acceptance": [
+    "When a Coder launches a detached check during review, the startup hint allows registration of the independent pair and its wait before yielding. A standalone caller can still yield directly.",
+    "Preserve the no-poll rule, retained run locator, wake mechanism and meaning of the terminal verdict. Verify via existing focused launcher evidence."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "agent-experience",
+    "launcher",
+    "review"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

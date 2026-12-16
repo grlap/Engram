@@ -1,0 +1,27 @@
+{
+  "id": "01a27633-a36f-7f91-bebf-a61983ff4d58",
+  "external_ref": null,
+  "title": "Verify PowerShell quoting in the data-init recovery diagnostic",
+  "outcome": "Verify PowerShell quoting in the data-init recovery diagnostic",
+  "acceptance": [
+    "Verify the reported PowerShell diagnostic quoting for paths containing a dollar sign on the landed LF-policy version and correct the rendered recovery command if it misquotes that path."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

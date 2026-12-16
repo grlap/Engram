@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a19999-11d5-7ab1-977b-ea9882b948c8",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed on origin/master at 3fe2eea586eb4252e4eee579a88d3001134c742a (WinB FULL 10/10 + preflight 3/3 test-96c76f11, Central install readiness 7/7 build 1145b7421698, post-landing focused 3-suite Node launcher 232/228/4/0 PASS test-14d61b70, independent evaluation fb187c1dd9f442dabe26776ac624f219 2/2 PASS). All 24 non-Git launcher fixture cases use guarded scratch directories with verbatim baseline assertions preserved and identical Node counts.",
+    "completed_at": "2026-12-14T21:44:03.724527100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

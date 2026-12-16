@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-8a02-7c11-b7f1-7a22b8650577",
+  "external_ref": null,
+  "title": "Retire WORK_RESTORED_COVERAGE_TRIGGERS_SQL and work_restored_{coverage,binding_state} tables",
+  "outcome": "Retire WORK_RESTORED_COVERAGE_TRIGGERS_SQL (6 triggers, 409 lines DDL) and work_restored_{coverage,binding_state} shadow tables following the shared_disposal retirement precedent, eliminating the WHEN EXISTS B-tree probe on every INSERT INTO objects store-wide while preserving doctor and projection-repair integrity directly against work_restored_records and objects.",
+  "acceptance": [
+    "Remove WORK_RESTORED_COVERAGE_TRIGGERS_SQL (6 triggers in src/storage/work/schema.rs:1609-2017) and the work_restored_coverage and work_restored_binding_state tables so INSERT INTO objects performs zero restored-coverage trigger lookups and capture paths drop redundant restored-coverage queries.",
+    "Replace coverage-table comparisons in seed_restored_projection_expectations (src/storage/work/completion/projections.rs:994-1070) with direct work_restored_records LEFT JOIN objects verification in doctor/projection-repair, following the shared_disposal retirement precedent (42b0dae6).",
+    "Update docs/features/sqlite-store.md:394-400 and docs/features/task-planning-text.md:1463-1464 to match the retired shadow tables/triggers and verify schema/migration, doctor, and projection-rebuild behavior with focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -22,12 +22,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed on origin/master as dadacec681399c854204f64b50b52add916d3206 (tree a569f3e2c298545e874efaf1134520862065b590) and installed on Central (installed_build a84b183722b5b6ad737e3b752080b7fe72fd4c456cc6f004a9e5ad557a348228, readiness 7/7). Ordinary memory reads and revise receipts stay on the current head without auto-linking older revisions, recovery/next coalesce multi-revision memory changes per key, and explicit historical revision reads plus imported memory chains preserve latest head semantics. Verified on landed dadacec6 (gate e124bc5462fc4d108350c89a3d8be4d0, 11/11 PASS) and passed fresh independent acceptance evaluation 15c4016e2ca3403cbbe454b3d3cef1f4 (3/3 PASS).",
+    "completed_at": "2026-12-15T23:09:38.397736900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

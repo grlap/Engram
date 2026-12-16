@@ -1,0 +1,36 @@
+{
+  "id": "01a2717c-b7fc-7691-8f88-e73c2a880880",
+  "external_ref": null,
+  "title": "Remove verify_work_receipt_on self-check from HostSessionAuthority::persist and simplify replay_host_operation",
+  "outcome": "Eliminate redundant doctor verify_work_receipt_on self-verification in HostSessionAuthority::persist and double-decode/doctor cross-table checks in SqliteStore::replay_host_operation while preserving idempotency conflict detection, legacy control_operation_results replay, and doctor verification.",
+  "acceptance": [
+    "HostSessionAuthority::persist writes the WorkHostReceipt directly without calling doctor verify_work_receipt_on self-verification; doctor verify_work_operation_results retains full cross-table receipt verification.",
+    "SqliteStore::replay_host_operation checks request_hash == intent_hash for idempotency conflict detection, decodes WorkHostReceipt once, validates envelope scope fields, and returns the stored result without calling doctor verify_work_receipt_on cross-table verification; legacy control_operation_results replay (including bind_named_root legacy project check) and all supported host-session idempotency/conflict/doctor guarantees are preserved and verified with focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Completed Slice 1 (E-RW-07a/b): removed redundant doctor verify_work_receipt_on self-check from HostSessionAuthority::persist and double-decode/cross-table checks from SqliteStore::replay_host_operation while preserving typed idempotency conflicts, legacy control_operation_results project isolation (covered by bind_named_root_legacy_replay_enforces_project_isolation), and full doctor verification. Landed and installed on origin/master at d9271bb72b6be1ae85ce5b6edad6105af49bcc51; independent acceptance passed 2/2.",
+    "completed_at": "2026-12-14T02:11:39.711424800Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

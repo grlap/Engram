@@ -5,7 +5,7 @@
   "outcome": "Keep task-sync materialization's staged attribute check working on Windows when the repository path is long",
   "acceptance": [
     "On Windows, `task-sync setup-materialize` approves a policy-safe .engram tree and still refuses an unsafe one; the staged attributes file handed to Git via core.attributesFile is a path Git for Windows can open (no \\\\?\\ verbatim prefix), and a test proves both outcomes",
-    "`cargo test --test task_sync_materialize_cli` passes on Windows from any checkout or linked worktree",
+    "`cargo test --test cli_integration task_sync_materialize_cli` passes on Windows from any checkout or linked worktree",
     "If Git cannot read the attributes file it is given, the check refuses with a named reason instead of reporting text unset"
   ],
   "acceptance_bindings": [],
@@ -19,14 +19,21 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Closed P0 w-a76fe0842d73 from landed & installed evidence on origin/master 64266de27d0a083dab2a5e356f250ecd3c55f42a (tree d1e7533ed9a76e993632569be53409454104dfbd; builds on initial landed fd084c7dfb7b1f679d5fafbf3d8a76766e04c6b6) and fresh independent acceptance evaluation 4a84dbb8fa1e40ff967bf13bf27e41dd (session-27169, supersedes 39d3ad19c7e34291bf86f3b254753746, 3/3 PASS on acceptance revision 2 saved 1fb71a352eb14d0c964bd7a68d1e7344):\n- Criterion 1 PASS: plain_path strips Windows verbatim prefix before Git runs core.attributesFile with core.longpaths=true; safe >260-char publication approves and unsafe overrides refuse (f1b27e45477c4e71830c054dda5d6e0b, 7fa23c5474ad4cc1b6110fa5b5b924cd, a1330b77b23d44c79a8ee27010fde1d9).\n- Criterion 2 PASS: `cargo test --test cli_integration task_sync_materialize_cli` passed 7/7 on Windows in linked worktree git-attrs-a76f-26500 on exact landed 64266de2 (test-56bfe378-c34a-46e0-80a2-56577c9e1647, 7fa23c5474ad4cc1b6110fa5b5b924cd) and in Merger final focused test-981cde87-d761-4992-9505-eac9a0d20f6f (60d6479f2cf34083a45521e06f580efc) + WinB FULL test-887790c9-067d-44c9-9c2a-bc2c145a9416 (7eb198d607624fed9a4a2c031546befa).\n- Criterion 3 PASS: verify_paths_with_override_arg runs git_can_read_staged_attributes unconditionally whenever override_arg.is_some(), refusing unreadable staged attributes files with a named staged-policy reason even when info/attributes supplies all 7 expected values (57fc4f777997475ea482950a602859c7, f1b27e45477c4e71830c054dda5d6e0b, landing a6bd911aac9d404e8222d390aa52e9e8).",
+    "completed_at": "2026-12-14T19:56:29.012299Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "0162b0328f584efeb65bfcf1bfe8d7d2": {

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-autonomous-team-execution",
+    "revision_id": "cd0c5843b1054d3e875b1bb61e021c4a",
+    "previous": "8148c3c7ad414398b6ca0d0a9133a461",
+    "body_sha256": "3437721dea0a396e6d4fa57d46107ead87ce3cb5c23f2182a2a96732e40e86a3",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-14T02:56:27.882657Z"
+    }
+  },
+  "body": "Greg’s direction for the Engram and TermAl teams: “zapisz to sobie gdzies i dla wszystkich pracujecie autonomicznie”.\n\nAll roles carry authorized work forward without waiting for Greg to prompt them or approve routine steps. The current owner takes the next in-scope action, records the result, and hands it directly to the next owner. The Coordinator is accountable for progress through delivery and closure. When a step stalls, identify the concrete blocker, use a supported route within existing authority, and continue independent work in parallel. Ask Greg only for a specific decision or operator action that actually requires him, with the exact request and why it is required. Existing project authority applies.\n\nWhen finishing a task or becoming free during a wait, check the current assignment and any agreed order. Continue the next eligible step or task within that scope without asking for permission. Before starting a new item, verify the project, ownership, holds, dependencies and overlap, then claim it. A ready P0 alone does not establish an assignment.\n\nIf no eligible next task is assigned or the choice needs scheduling, send the project Coordinator one actionable request for a decision. Recommend one candidate and give the reason or conflict. The Coordinator can assign the next task or a short ordered sequence in advance. Continue independent assigned work. If waiting is necessary, name the decision and the Coordinator as the source of the wake. Respect explicit pauses. Never ask Greg a routine “should I continue?” question."
+}

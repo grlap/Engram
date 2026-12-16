@@ -4,7 +4,7 @@
   "title": "Admit a rebuild's basis on a live store: local edits made after the rebuild must stay owed, not refuse the basis import",
   "outcome": "Admit a rebuild's basis on a live store: local edits made after the rebuild must stay owed, not refuse the basis import",
   "acceptance": [
-    "After `task-sync export --rebuild` is committed, `task-sync import --basis OWN_EXPORT/project.json` succeeds even when tasks were edited locally after the rebuild; those later local edits stay owed to the next export and are never treated as divergent planning against the store's own rebuild",
+    "After this store commits `task-sync export DIRECTORY --rebuild`, `task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json` admits the saved basis despite later local edits to tasks whose own exported versions still match the incoming data. Those edits survive and remain owed to the next export. An unrelated unchanged held entry permits admission (exit 3 if still held). A local planning change to an entry carried as pending from a peer must still refuse this import as `DivergentPlanning`.",
     "The next ordinary `task-sync export` after that basis import takes the incremental route (no task_sync_commit_context_required) with a constant Git launch count",
     "A behavioural CLI test reproduces it: rebuild, commit, a local edit, the basis import (passes), then an incremental export that writes the edited task",
     "A genuine peer change to the same task between the rebuild and the import is still refused as divergent; this is not loosened"
@@ -27,12 +27,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified committed rebuild basis admission on live stores (origin/master ce75d4f44e2aa1eeb4abec16015b147b47bd8375, installed Central build 58b5a42f9e837beca21eb716afa7ddf83b7451499931bc7806f7d5f1d82e69b2): task-sync import DIRECTORY --rebuild --basis OWN_EXPORT/project.json admits the saved rebuild basis while keeping post-rebuild local edits to store-owned tasks owed for the next constant-Git-launch incremental export, preserves peer-held pending task divergence protection and genuine peer divergence refusal, and passed independent evaluation ea5320fbc929406eafd8d3aee7d1f05e (4/4 PASS).",
+    "completed_at": "2026-12-15T16:10:02.627043Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

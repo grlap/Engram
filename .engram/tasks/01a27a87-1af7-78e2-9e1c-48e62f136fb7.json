@@ -1,0 +1,27 @@
+{
+  "id": "01a27a87-1af7-78e2-9e1c-48e62f136fb7",
+  "external_ref": null,
+  "title": "Evaluate a Windows-only behavioral WMI test for directChildrenOfPid against no-live-enumeration policy",
+  "outcome": "Reconcile controlled WQL script assertions vs a Windows-only behavioral WMI child-query test for directChildrenOfPid.",
+  "acceptance": [
+    "Decide with Architect whether a Windows-only behavioral WMI test for directChildrenOfPid (spawning controlled short-lived children of the test process) is permitted under host-enumeration policy, and if approved replace the WQL script-text assertions in scripts/test-launcher-tests/recovery.mjs."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "review-low",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

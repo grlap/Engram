@@ -1,0 +1,38 @@
+{
+  "id": "01a26e20-4ce6-7853-9082-739b087092b8",
+  "external_ref": null,
+  "title": "Avoid repeated SQLite schema inventory work when opening an established Engram store",
+  "outcome": "Reduce repeated schema reads and full comparisons on healthy opens of an existing store. Keep the compatibility and recovery behavior of each open mode. Limit this package to the established-store path and its evidence, with no change to stored formats, policy history, locks or diagnostic promises.",
+  "acceptance": [
+    "Show a reduction in full sqlite_schema enumeration and repeated comparison with the current build for unchanged, already initialized stores. Identify the number of scans and comparisons before and after by tracing the same supported open modes. Do not count cold creation of the reference or test infrastructure as an existing store scan.",
+    "Preserve the durable versus rebuildable refusal classifications, work schema marker, current policy verification, read-only behavior, atomic host-path binding and concurrent first-open recovery. Never rely on a prior schema snapshot when changes may invalidate it.",
+    "Exercise the affected open and refusal paths with focused tests on the committed input and include deterministic regression evidence for the reduction. Keep the stored schema and projection definitions unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "autonomy-p0",
+    "performance",
+    "sqlite"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Reused the exact schema comparison on established SQLite opens when the schema version still matches. Both writable and read-only opens now perform one inventory read and one full comparison, down from two and five by base trace. Recheck the work marker in every final snapshot, fall back after DDL and validate before first host binding. Stored formats are unchanged.",
+    "completed_at": "2026-12-13T07:59:22.915227600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

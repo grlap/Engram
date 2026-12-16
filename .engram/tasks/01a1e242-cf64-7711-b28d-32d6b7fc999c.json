@@ -1,12 +1,12 @@
 {
   "id": "01a1e242-cf64-7711-b28d-32d6b7fc999c",
   "external_ref": null,
-  "title": "Run launcher test families in isolated Node processes with bounded concurrency",
-  "outcome": "The full gate runs all launcher test families through standard Node test entry files at bounded concurrency two, preserving compatible all-family focused entry, process isolation and complete fixture audits.",
+  "title": "Preserve isolated launcher test families at Node's default concurrency and document FULL",
+  "outcome": "Keep the five isolated launcher entries in the existing eight-file FULL freeze invocation at Node's default file concurrency. Document the actual FULL sequence. Preserve the all-family focused entry, test coverage, process isolation and safe fixture cleanup. Keep temporary-directory residue out of the verdict.",
   "acceptance": [
-    "The full gate selects all four process-isolated core/counts/committed-input/request-message entries at concurrency two without selecting the compatibility aggregator too; every existing test, assertion, platform skip and timeout remains and the compatibility aggregator still runs every family",
-    "Git/TermAl environment isolation, checkout-built source binary, original entry URL semantics, private fixture roots, child-completion ownership and final per-process temp audits remain correct, including inherited run-root handling and global timer/fetch mocks",
-    "AGENTS.md and CLAUDE.md remain byte-identical and update the gate command together with the review-changes command and docs/development.md in the same reviewed candidate; original before-and-after Node total/pass/skip/todo counts account for every case and measured durations are observations pending the parent's Windows FULL comparison"
+    "FULL freeze selects the registration, execution, completion, recovery and stop-commit launcher entries once each, together with both EO entries and source-input, with Node process isolation and default file concurrency (no explicit --test-concurrency override). It excludes the compatibility aggregator. The focused aggregator continues to run every launcher family. Preserve parity as a separate stage and retain all cases, assertions, platform skips and timeouts.",
+    "Each launcher entry retains Git and TermAl environment isolation, the checkout-built source binary, original entry URL semantics, private fixtures, timer and fetch mock isolation and child completion ownership. Validate inherited run roots and leave them to their owner. Clean up owned roots after children settle. No directory inventory or residue-based verdict returns. Preserve child failures, interruptions and source_id checks.",
+    "Document the actual FULL command and stage order in docs/development.md and retain the focused compatibility examples. Keep AGENTS.md and CLAUDE.md identical. Instructions that do not list the stage need no edit. Account for every case with original before/after Node total, pass, fail, skip and todo counts for like selections on the same platform. Compare the five launcher files to the aggregator separately from EO and source-input. Durations are observations for the parent Windows FULL comparison."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,
@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a19999-11d5-7ab1-977b-ea9882b948c8",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Completed P1 w-32d6b7fc999c (revision 3 / acceptance_basis 3 per Architect decision b05659f86b964e55ac912a39c56466db). Landed md_only docs/development.md alignment at 3a0107174b42036237f005df3cfbea105865a5b6 (tree 22fd46e9d11fc95f7212933ffb7b16976ac7e5f3, Merger note 24e607f743904a49bfcb76ccd0307174, no binary install), preserving the eight-file FULL freeze sequence at Node's default file concurrency (rejected R1 --test-concurrency=2 experiment 1c9ac99c never landed after measuring +409.1s slowdown in c485926d4f2b456998d20ff15a45d866). Post-landing committed-input parity check 23ca8db959a5412991d9862e431dc62f (test-a0e6b040-571c-4e62-9763-f87f2bb58ed1, 57/57 PASS) and independent acceptance evaluation ececd2b69c3b4f439f690c68ca577baa (session-27572) passed 3/3 criteria.",
+    "completed_at": "2026-12-15T17:00:24.402163600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,31 @@
+{
+  "id": "01a26fdd-8aba-7d31-b1ab-5251f0fc92d7",
+  "external_ref": null,
+  "title": "Prune or convert operational manual-SQLite-edit tests to doctor tests in Engram",
+  "outcome": "Prune or convert operational manual-SQLite-edit test bloat in repair2.rs and across Engram storage test suites into doctor tests in step with operational SQLite simplifications, keeping all genuine doctor, repair, migration, fault-injection, and advisory-preview coverage intact.",
+  "acceptance": [
+    "Remove or convert to doctor/verify_all tests the ~40 pure operational manual-SQLite-edit tests (~7,600 lines) in repair2.rs once the corresponding operational checks are simplified.",
+    "Remove or convert to doctor tests the operational manual-edit refusal assertions across restored_round_trip.rs, work/integrity/tests.rs:23-251, typed_integrity.rs, obligations.rs, acceptance_evaluation/tests/, root_state/tests/, execution/tests/, origin_links.rs, disclosure.rs, project_memory/tests.rs:1350-1568, and service/tests.rs.",
+    "Preserve all genuine doctor, repair, migration, fault-injection, advisory-preview (E-RW-14), and backup-boundary tests, and report exact test-count and line-count reductions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "area-testing",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

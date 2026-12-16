@@ -6,7 +6,7 @@
   "acceptance": [
     "When the committed data HEAD holds a memory component and local tasks differ from it, one documented export command (with --include-memories) rewrites the task component and updates the memory component in the data worktree, under the publication lock, without refusing; uncommitted edits in the worktree still refuse with a named reason",
     "A behavioural test covers: host A publishes memories; A changes a task; the documented refresh export succeeds and A's later import on host B applies both the task change and the memories",
-    "Refusals on this path name the deciding check and the remedy (refusals explain themselves)"
+    "For the combined refresh in C1, refusals about publication locks, export basis or pending publication, task, memory, envelope or policy content, limits and uncommitted edits identify the deciding check, the observed problem and a corrective action when one exists. This also applies to each refusal introduced or changed for this refresh, including branch attachment. Pre-existing project, Git configuration and worktree admission failures independent of the combined refresh are separate unless this work changed or regressed them."
   ],
   "acceptance_bindings": [],
   "evaluation_mode": null,

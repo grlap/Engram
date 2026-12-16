@@ -1,0 +1,27 @@
+{
+  "id": "01a278c7-1278-7bc1-8b0c-b4a7bcd88642",
+  "external_ref": null,
+  "title": "Explain recovery for a committed held-task filename and ID mismatch",
+  "outcome": "Explain recovery for a committed held-task filename and ID mismatch",
+  "acceptance": [
+    "The malformed committed held-task filename/ID mismatch refusal identifies the affected task entry and gives the operator a concrete recovery action."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

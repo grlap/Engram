@@ -1,0 +1,27 @@
+{
+  "id": "01a277ca-76e3-71d3-90bd-b9d0834873df",
+  "external_ref": null,
+  "title": "Preserve custom task-sync branches in saved-basis import remedies",
+  "outcome": "Previously existing recovery and refusal paths print saved-basis import remedies for the selected custom data branch and profile.",
+  "acceptance": [
+    "When the affected saved-basis import remedies are produced for a custom data branch, they retain the directory and profile and show a shell-safe --branch value or documented placeholder."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

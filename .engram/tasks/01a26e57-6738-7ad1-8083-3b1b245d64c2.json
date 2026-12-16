@@ -1,0 +1,38 @@
+{
+  "id": "01a26e57-6738-7ad1-8083-3b1b245d64c2",
+  "external_ref": null,
+  "title": "Reuse validated SQLite control objects across policy and rule-set reads",
+  "outcome": "Remove duplicate JSON syntax validation and full byte-vector copies when reading one policy version, its authority and the active obligation rule set. Eliminate the repeated version lookup when the requested rule set is already active. Keep existing verification, history traversal and error classifications.",
+  "acceptance": [
+    "On a successful policy-version read, validate each stored control object once for syntax and decode it once into its typed value. Reuse owned canonical data for projection equality, authority size and obligation-rule-set reads. Document deterministic before/after work and avoid unnecessary copies.",
+    "An unchanged obligation rule set reuses the policy already loaded on the same transaction. Preserve the active and previous policy identifiers, receipt replay, exact byte comparison, authority and history checks, error order and store format.",
+    "Verify the affected read, administration, restart, refusal and no-op paths using focused checks on a clean commit. Reuse existing tests and give deterministic evidence of reduced work."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "autonomy-p0",
+    "performance",
+    "sqlite"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Reused validated control objects and the active policy verified in the same SQLite transaction. A policy and its authority now take four parses instead of six and zero full byte-vector copies instead of three. A rule-set read takes two parses instead of three with no extra byte copy. In the two-epoch no-op fixture each setter loads two versions, previously four and three by trace. Full history, exact bytes, refusal order, receipt replay and stored formats are preserved.",
+    "completed_at": "2026-12-13T08:42:47.995544300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

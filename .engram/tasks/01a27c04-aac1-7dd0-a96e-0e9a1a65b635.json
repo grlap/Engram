@@ -1,0 +1,27 @@
+{
+  "id": "01a27c04-aac1-7dd0-a96e-0e9a1a65b635",
+  "external_ref": null,
+  "title": "Reassess deterministic coverage for bare-unblock receipt fallback",
+  "outcome": "Resolve the R4 Low about a deterministic check for a read-only receipt-enrichment failure after a successful bare-unblock replay using available evidence.",
+  "acceptance": [
+    "Record whether an existing deterministic failure seam can exercise outer-receipt fallback after a successful bare-unblock replay, and retain the reason if a supported check cannot be written without a synthetic production fault hook."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "area-testing",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
