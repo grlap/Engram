@@ -50,9 +50,12 @@ remote.
 `engram task-sync sync` runs a full two-way exchange, the task-data equivalent of `git pull` plus `git push`.
 
 After initializing the dedicated data worktree and importing its committed
-task folder once to enroll this host, run `engram task-sync sync --no-push --json`
-and follow the [disclosure check](../skills/engram-use/SKILL.md#disclosure-check)
-to publish the reviewed commit.
+task folder once to enroll this host, run `engram task-sync sync` when project
+rules authorize it. Follow the
+[task sync output and conflict rules](../skills/engram-use/SKILL.md#task-sync-output-and-conflict-handling)
+in both directions and [verify the configured destination](../skills/engram-use/SKILL.md#verify-the-sync-destination)
+before any sync that can push, including opt-in, conflict resume and retries.
+Use `--no-push` to prepare locally without publishing.
 Ordinary `sync` must be invoked from the main code checkout (linked code
 worktrees are refused). It publishes and reconciles exclusively on the direct
 detached local reference `refs/engram/data/<branch>` via compare-and-swap while
@@ -79,12 +82,10 @@ It incrementally exports and commits local planning directly into Git objects,
 fetches the configured data branch, and imports the incoming changes from the
 committed tree. It fast-forwards when it can.
 On a branch with a memory profile, sync also exchanges project memories.
-To publish memories for the first time on an enrolled task-only branch, run
-`engram task-sync sync --no-push --json --include-memories` and review the
-prepared commits before publishing. Subsequent syncs include memories
+To opt in to exchanging memories on an enrolled task-only branch, run
+`engram task-sync sync --include-memories`. Subsequent syncs include memories
 automatically. A host that fetches the commit enabling memories also exports
-its eligible project memories in that run. Use `--no-push` to review those
-outgoing commits before publishing.
+its eligible project memories in that run.
 When the tips diverge, `sync` computes the merge tree in memory (`git merge-tree --write-tree`),
 keeps both parents in an exact Git merge commit, imports the resulting committed
 task files, and exports any remaining local changes. Divergent merges require
@@ -99,8 +100,9 @@ validation) occurs, `sync` materializes editable text files inside an isolated
 directory under `MAIN/.engram-conflicts/<conflict-id>/` pinned to the exact
 local parent, reports `conflict_id`, `conflict_worktree`, `local_parent`,
 `incoming_parent`, and any `git_task_conflicts`, and leaves `MAIN/.engram-data`
-untouched. Edit the conflicted files as plain text in that isolated directory
-without committing, then run `engram task-sync sync --resolve-conflict <conflict-id>`
+untouched. Load and edit only the reported conflicting ticket, one task ID at a
+time, as plain text in the isolated directory without committing. Then run
+`engram task-sync sync --resolve-conflict <conflict-id>`
 (keeping your original flags such as `--no-push`, `--remote`, and `--branch`).
 Opening or resolving a conflict with `--no-push` binds subsequent recovery of
 that conflict to `--no-push` until the prepare-only invocation finishes cleanly.
@@ -110,12 +112,11 @@ advancing `refs/engram/data/<branch>`, imports the result, closes the conflict
 record after the invocation completes, and preserves the plain editable directory on disk for inspection or
 manual removal (never auto-deleting user files). `sync` verifies effective ignore before creating `MAIN/.engram-conflicts/`, installs (or requires an existing catch-all `*` rule without later negations in) `MAIN/.engram-conflicts/.gitignore` so concurrent edits to the root `.gitignore` or `info/exclude` cannot expose conflict files to `git add -A`, and refuses if effective ignore is overridden before materialization. If opening a conflict was
 interrupted before materialization finished, `sync` reports the incomplete
-conflict directory and refuses `--resolve-conflict`; inspect any partial files
-and cancel with `engram task-sync sync --abort-conflict <conflict-id> --keep-files`
+conflict directory and refuses `--resolve-conflict`. Preserve the files and
+cancel with `engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`
 (or `--discard-edits`) before rerunning sync. To cancel an open conflict
-instead, run `engram task-sync sync --abort-conflict <conflict-id> --keep-files`
-to close it while preserving files on disk, or `--abort-conflict <conflict-id> --discard-edits`
-to delete the isolated directory explicitly.
+instead, use the same branch-qualified command to preserve files or replace
+`--keep-files` with `--discard-edits` to delete the isolated directory explicitly.
 When the only unapplied tasks are already pending and set aside for
 unpublished local planning, sync can export and publish the applicable changes
 after the normal task graph and memory checks. A task from that set can remain
@@ -124,10 +125,18 @@ advances, including after a rejected push, that allowance survives the merge
 only for previously held task files whose contents or absence are unchanged
 from the pre-merge local tip. Fresh imports still stop on other hold reasons.
 If holds remain after sync, it exits 3 and lists
-them in `held_tasks` in the JSON receipt. The `pushed` field says whether
-the remote advanced, and `--no-push` leaves it unchanged. To publish prepared
-changes, use the [disclosure check](../skills/engram-use/SKILL.md#disclosure-check)
-with the receipt's exact `local_head` and `remote_head`. A new sync starts by
+them in `held_tasks` in the JSON receipt. If the final local candidate matches
+the fetched remote commit, sync skips the push and reports `pushed: false`.
+Equal `local_head` and `remote_head` leave no commit to push for that receipt.
+`--no-push` also skips the push. If sync runs a push and Git reports success,
+`pushed: true` records that result. Git can report success when it discovers
+at push time that the destination has already caught up. Use destination
+readback when attribution of a remote advance matters. Even on exit `0` with
+`pushed: true`, check `withheld_memories`. Report only the count and key IDs
+and leave those keys pending. Before an authorized
+manual push after successful preparation, follow the
+[destination checks](../skills/engram-use/SKILL.md#verify-a-manual-push-destination)
+using the receipt's exact `local_head` and `remote_head`. A new sync starts by
 retrying the held tasks. If that import reports an active run, resolve the hold
 before preparing further changes.
 When resolving a Git conflict, preserve each fetched memory's revision history
@@ -135,12 +144,12 @@ and keep its tombstone if it was retired (when both sides independently retired
 the same key with different tombstones, adopt the incoming parent's exact
 tombstone). Sync accepts new revisions that
 extend the fetched history and retirements of active histories the local store
-has seen. Keep each existing revision file's bytes intact. To retire unseen
-revisions, use the explicit memory retirement procedure below. Use the
-[manual exchange](../skills/engram-use/SKILL.md#manual-recovery) for an explicit
-compared-input memory merge, then review and push the resolved commit there.
-For an incomplete import, sync lists the affected tasks or memory keys and
-their reasons.
+has seen. Keep each existing revision file's bytes intact.
+For a memory conflict, stop the affected operation and report only status,
+counts and IDs to the exchange owner. Preserve both histories. Any explicit
+memory maintenance takes separate authority and a recorded resolution before
+retrying sync. For an incomplete import, sync lists the affected tasks or
+memory keys and their reasons.
 Sync prints each applied memory retirement and its affected local revision
 IDs to standard error as the import commits, even if sync later stops.
 After resolving the issues, repeat your original sync command with all its
@@ -157,12 +166,16 @@ remotes. Configure the identity and host trust in OpenSSH before running the
 command. Git calls made by the command have a 60-second limit each.
 
 Sync pushes to the configured remote by default. That remote may be public.
-Use `--no-push` to prepare local commits for review and check the outgoing
-history for secrets, credentials and private data. Follow the
-[disclosure check](../skills/engram-use/SKILL.md#disclosure-check) to push the
-exact reviewed commit. The folder import applies committed task-file deletions
-that reconcile without conflict and permanently retires the task IDs. Use the
-explicit folder import preview to inspect incoming removals before applying them.
+The [author guidance](../skills/engram-use/SKILL.md) applies when writing tasks
+and project memories. Saving, preparation, sync and retry require no content
+inspection or attestation. The folder import applies committed task-file
+deletions that reconcile without conflict and permanently retires the task IDs.
+When removals need confirmation before apply, use the
+[manual exchange route](../skills/engram-use/references/task-sync-manual.md#manual-refresh-bidirectional-exchange-and-recovery).
+Compare changed paths and statuses against the last imported commit, confirm
+authorization for every removal ID, and dry-run the same committed import
+before applying it. The import preview alone does not identify the removals.
+Even with `--no-push`, ordinary sync can apply changes before returning.
 A fetched commit must match the enrolled project and notes profile before
 sync merges it. If this host has only imported a notes-enabled folder, supply
 its own alias with `--origin-machine` until it has recorded its first export.
@@ -1295,26 +1308,31 @@ authored local versions and retains the selected shared prefix. An unchanged
 relay writes no native revision. Foreign times do not control local timestamps;
 the ordinary refusal of a backward local clock remains.
 
-Concurrent heads require an explicit agent merge. The chosen chain is the common
-shared prefix plus one freshly authored merged result, retaining both original
-branches in Git and their authoring stores. Independent same-key creation has
-an empty common prefix. A structurally clean Git union is still refused when
-it is not one predecessor chain. `--memory-resolution FILE` supplies per-key
+Concurrent heads require an explicit authoring decision in separately authorized
+memory maintenance. During task sync, report the affected key and revision IDs
+and wait for a recorded resolution. Keep memory bodies out of agent context.
+The chosen chain is the common shared prefix plus one freshly authored merged
+result, retaining both original branches in Git and their authoring stores.
+Independent same-key creation has an empty common prefix. A structurally clean
+Git union is still refused when it is not one predecessor chain.
+`--memory-resolution FILE` supplies per-key
 `ImportOptions` JSON: compared `common`, `local` and `incoming` histories under
 `merge`, or an exact `seed` manifest. The selected result and current local input
-are checked against that evidence; a stale input requires a new agent merge.
+are checked against that evidence. If the input moved, preserve the compared
+inputs and obtain a resolution for the new basis through the same maintenance
+route.
 Compared local inputs may include a losing-side relay's imported suffix when
 its flat tags form the exact predecessor chain from the common prefix. The
 merge result then appends locally while those imported revisions remain in
-native history. An unreviewed native edit still refuses a stale comparison.
+native history. A native edit outside the compared input still causes refusal.
 On the authoring host, record the chosen result as an ordinary local revise,
 then export with `--include-memories --memory-resolution FILE`.
 Use `--expected-revision` for that revise so an identical chosen body still
 records the intended new merge revision. The export's compared
 inputs bind the local history before that newly authored head. Export proceeds
 only while the current selection equals one of the exact compared inputs or
-the identical already-published result for a retry; a newer incoming suffix
-requires another agent merge. Export writes
+the identical already-published result for a retry. A newer incoming suffix
+requires a new comparison and resolution. Export writes
 the fresh native version UUID with the common-prefix predecessor on its first
 materialization, rather than first publishing a divergent predecessor and later
 rewriting immutable bytes. Receiving hosts select their own local compared
@@ -1341,19 +1359,26 @@ import instead reports per-key status `memory_concurrent_retirement`, the exact
 `unseen_revisions`, and a remedy. This is partial input (exit 3), including in
 `--dry-run`; it neither resurrects the key nor appends beneath its tombstone.
 
-To choose retirement explicitly, inspect those revisions and preserve the
-committed shared history that contains their bodies. Then run:
+For explicit retirement, obtain the operator's decision on the reported key,
+exact unseen revision IDs and committed input tip. Use IDs and status for the
+decision and preserve the committed shared history. Verify that tip is still
+current before export. Then run:
 
 ```text
-engram task-sync export MAIN/.engram-data/.engram --include-memories --retire-unseen KEY
+engram task-sync export MAIN/.engram-data/.engram --include-memories --retire-unseen KEY --json
 ```
 
 Repeat `--retire-unseen` for each selected key. It requires that key to be
 locally retired, acknowledges the current fenced committed selection, and
-reports the exact newly acknowledged ids in `memories.retired_unseen`.
+reports the exact newly acknowledged IDs in `memories.retired_unseen`.
+Before committing the export, verify that `git -C .engram-data rev-parse HEAD`
+still identifies the approved input tip and the receipt's IDs match the approved set for each key. Publish
+only the exact resulting export commit prepared on that approved input. If the
+input or set differs, preserve the pending export, stop and obtain a fresh
+decision.
 Normal data-branch commit and publication preserve the prior revisions in Git
-history. This explicit export acknowledgement is the resolution record; the
-unseen bodies are not copied into the already terminal local SQLite chain.
+history. The export acknowledgement records the resolution. The unseen
+bodies stay outside the already terminal local SQLite chain.
 The flag does not authorize rewriting that chain, resurrecting the key or
 changing immutable revision bytes. Preserve both the receipt and the prior
 shared commit. A resolution file's `retire_unseen` field alone does not enable
@@ -1682,10 +1707,10 @@ and ordinary non-fast-forward
 refusal. A rejected push fetches and reconciles the competing commits; this
 workflow does not require force-push or remote writer ownership.
 
-For pull, fetch and inspect committed task-tree differences against the last
-imported commit. Diff the old and new trees, not just the final commit's patch:
-this includes all intervening commits and merge commits. A fetched commit is
-not an imported commit. The main checkout preserves any pending task-file and
+For pull, fetch and calculate changed paths and statuses against the last
+imported commit. Compare the old and new trees to cover all intervening
+commits, including merges. Confirm the import separately from the fetch.
+The main checkout preserves any pending task-file and
 SQLite edits before Git integration. Export pending local task changes to a
 recoverable candidate before resolving overlaps, or capture equivalent local
 text and its exact read basis without advancing export progress.
@@ -1696,37 +1721,46 @@ common task tree and both current sides. If that base is unavailable, require
 an explicit full re-baseline with all local state preserved; never guess a
 base or force-push. The successful receipt records the newly resolved commit.
 
-Provide the agent with base, local and incoming documents for overlapping
-changes. Distinct ids and one-sided changes can be carried forward mechanically;
-the agent resolves meaning, including terminal/open and graph conflicts, and
-writes final task documents alongside its code merge. It can inspect any
-affected dependencies, not just the files with textual conflict markers.
+Give the agent base, local and incoming documents only for the reported
+conflicting ticket, one ID at a time. Distinct IDs and one-sided changes can
+be carried forward mechanically. The agent resolves the ticket and keeps
+other ticket and memory bodies out of context.
 Engram validates the resulting graph and applies the selected final state.
 The resolved task tree must be committed; import progress names exactly that
 commit, including a locally created merge commit, not an arbitrary fetched tip.
 
-When Git stops the merge with an unmerged task file, ordinary sync includes
+When Git reports an unmerged task file during ordinary sync, stderr includes
 `git_task_conflicts=` followed by a JSON array. Each row names the task UUID
-and carries the exact file text from index stages 1, 2 and 3 as `base`,
-`local` and `incoming`. An absent stage is JSON null. The merge remains
-open so you can select the final files and commit with both parents.
+and carries the isolated index operands as `base`, `local` and `incoming`.
+An absent stage is JSON null. Select conflict IDs outside the model and open
+operands only for the reported ticket being resolved. The attached data
+worktree is untouched. Edit that ticket in the isolated conflict directory
+and resume with `engram task-sync sync --resolve-conflict <conflict-id>` and
+the original options. Engram creates the two-parent commit after validation.
+If the recorded conflict basis prevents resume, preserve the edits using
+`engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`
+with the original data branch, then reopen against the new basis.
+The manual Git commit route applies to manual merges and the compared import
+below.
 
 When unpublished SQLite planning and incoming Git planning both differ from
-the agreed base, run `engram task-sync sync --comparison-dir COMPARISONS`
-to write the exact comparisons to a new directory outside the data worktree.
+the agreed base, prefer `--comparison-dir COMPARISONS` on the authorized sync
+command. It writes the exact comparisons to a new directory outside the data
+worktree so bulk operands stay outside agent context.
 Each compared commit has a subdirectory with `base`, `local`, and `incoming`
 task files named by task UUID. They use the same multiline JSON as exported
 tasks, so an agent can compare or merge them with `git merge-file`.
 Its `resolution.json` records each comparison
 and uses JSON null for an absent operand, which has no file.
 Without the directory option, the refusal or held row includes
-`task_text_overlaps=` followed by the exact comparison documents.
+`task_text_overlaps=` followed by the exact comparison documents. Keep the
+raw diagnostic outside agent context. Select the reported conflict IDs
+locally, then open operands only for the one conflicting ticket being resolved.
 A dependent hold instead reports a path of local,
 baseline, or incoming relations to the task whose planning is unpublished.
 For a long path, the receipt shows its first eight edges and the exact
-blocking task UUID. Each held task has its own entry. Follow the labeled
-edges in the local task graph, the last agreed folder, or the incoming
-commit to trace the rest.
+blocking task UUID. Each held task has its own entry. Use status, counts and IDs
+for dependency holds. A dependency hold by itself does not allow loading a ticket.
 Comparison rows use the recorded local note alias. If this host has never selected an
 alias by exporting, its unpublished notes wait for its first export.
 Comparisons and manifests allow up to 100,000 rows, 2 MiB of compact JSON
@@ -1735,15 +1769,19 @@ escaping and row identifiers, so saving the emitted text keeps it readable.
 If a comparison exceeds a limit, its diagnostic points to the ordinary
 set-aside and Git workflow. A held task still lets unrelated changes apply.
 
-Resolve the selected task files and commit them with Git directly on the
+Resolve the selected ticket's files and commit them with Git directly on the
 compared incoming commit as the resolution's sole parent. If the selected
 files already have the desired bytes, use `git commit --allow-empty` to
 record that choice. Put the full new commit ID in `resolved_commit` in the
 generated `resolution.json`. Keep the selected comparison rows unchanged
-and remove any rows you did not resolve. From the project run
-`engram task-sync import .engram-data/.engram --task-resolution COMPARISONS/INCOMING_COMMIT/resolution.json`.
-Use the usual memory option for a memory-enabled folder. If any compared
-operand moved, inspect the new comparison before importing the resolution.
+and remove any rows you did not resolve. Follow the
+[exact-candidate import steps](../skills/engram-use/references/task-sync-manual.md#preview-and-import-an-exact-candidate)
+for the full import, including the removal checks. Pass
+`--task-resolution COMPARISONS/INCOMING_COMMIT/resolution.json` to both
+preview and apply. Keep the resolution file, commit, branch and memory
+profile unchanged between them. If a compared
+operand moved, stop and resolve the new reported conflict for that ticket
+before importing the resolution.
 Existing graph and execution checks still decide whether the compared task
 can apply. If a selected task is held or refused, the import rolls back so
 you can retry the same committed resolution after addressing the refusal.
