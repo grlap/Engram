@@ -1,0 +1,29 @@
+{
+  "id": "01a28020-df62-7e91-a3e9-2d01e117e14d",
+  "external_ref": "operator-directive:2026-12-16:engram-fleet-upgrade",
+  "title": "Roll out and verify the current Engram release across all four hosts",
+  "outcome": "Upgrade the operational Engram installation on Central, DL560, Windows B and S3 to the same exact landed release, with auditable per-store admission and consumer verification.",
+  "acceptance": [
+    "Every live Engram store on the four hosts has a recorded old executable/consumer inventory, mechanically classified change interval, and exact candidate readiness result before activation.",
+    "Each admitted host has the exact same landed source revision installed via its existing supported owner and route, with previous executable retained and installed build read back. Any host blocked before admission records the underlying refusal and actionable recovery.",
+    "Every intended CLI, MCP or control consumer is verified against its approved store on the new build after activation, with the applicable read-only smoke checks. Report actual adoption per host and keep separate production sync holds intact."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "greg-directed",
+    "rollout"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
