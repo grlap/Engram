@@ -1,0 +1,28 @@
+{
+  "id": "01a271e4-9ddc-77d3-84f5-bc88a3542e35",
+  "external_ref": null,
+  "title": "Handle embedded-LF attached flag values and 64-bit usize CLI --test-threads in test-rust.ps1 banner",
+  "outcome": "Handle embedded-LF attached flag values and 64-bit usize CLI --test-threads counts in scripts/test-rust.ps1 banner parsing.",
+  "acceptance": [
+    "scripts/test-rust.ps1 captures attached --jobs=/--test-threads= values with singleline regex matching so embedded newlines are classified as invalid rather than falling back to env/default.",
+    "scripts/test-rust.ps1 parses CLI --test-threads values as 64-bit unsigned integers (matching libtest usize on 64-bit Windows) while keeping env parsing unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "tooling",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

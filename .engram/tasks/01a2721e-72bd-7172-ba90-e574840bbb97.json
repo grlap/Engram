@@ -1,0 +1,37 @@
+{
+  "id": "01a2721e-72bd-7172-ba90-e574840bbb97",
+  "external_ref": null,
+  "title": "Eliminate CanonicalObject double parse, redundant control_policy walks, and duplicate same-process restore verify_all passes",
+  "outcome": "Eliminate CanonicalObject::stored double JSON parse on typed loads, replay_control_policy_operation pre-parse, post-CAS second verify_control_policy_history walk (moving transition check pre-CAS in O(1)), and redundant same-process verify_all() passes during engram restore while preserving doctor, policy refusal ordering, and cross-process recovery checks.",
+  "acceptance": [
+    "Eliminate the double JSON parse in CanonicalObject::stored / typed object loads while preserving canonical byte/hash verification and strict typed deserialization (E-RW-11c).",
+    "Remove the redundant intent pre-parse on matching replay. In both setters validate the serialized policy and authority transition pre-CAS with O(1) additional memory relative to history, before the version INSERT and state UPDATE, without a second history walk. Keep full doctor/recovery checks and the exact order of policy and validation refusals, including replay, stale expected policy and selected rule-set checks. Propagate storage failures from operations actually attempted and roll back failed changes. An invalid transition preempts errors from the version insert or CAS it prevents.",
+    "Eliminate redundant same-process 2nd and 3rd verify_all() passes during engram restore while preserving cross-process recovery checks in restore/local.rs:148-189 and restore.rs:557, verified with focused committed-input tests (E-RW-13)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Closed on settled landing evidence (`77cbc7ba9e23f8b1cc304b9ca71b026c8615f10d`, tree `5db8a54400f43439c3f59bbaacbbbca20c6dbb0c`, sole parent `913a5394ee457c0691b2a5cd31413e283062f1f8`, `cutover_class=none`; installed Central binary `431a07cf543585cf16c3b3b7efaa16f5f96fc0e7def8818e8413f1eb45126e01`, 7/7 Central stores ready): Merger landing note `3e5af799a2d84859a8a3aaa9be315e18`, exact Central FULL `test-1ae0fe12-6c86-472e-b8b1-b5fdcf1340f3` (PASS 10/10 + 3/3), READY MANIFEST `749b97e5d8a34121937a714251bf1bd1` (focused `test-365990ab-cfac-4ce4-89a4-2db28b927f9d` 53/53 PASS + dual R1 Codex/Claude reviews), aligned-root committed-input focused run `test-af44d427-98b6-4f09-ba91-fb2cce560343` (PASS on `77cbc7ba`, gate `0b176297ece5465d9bb9916c5a0881d6`), holder closure summary `2aac6fb030cf4a90aefd34acdae984e5`, and fresh independent acceptance evaluation `46cba17d4cf84c2eadced8f21d37e989` (rev 2, 3/3 PASS, `session-27455`, superseding `7551c19003864439853cb5e6f6f248ca`).",
+    "completed_at": "2026-12-15T07:59:51.088461400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

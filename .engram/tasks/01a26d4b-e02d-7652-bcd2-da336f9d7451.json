@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Optimized the ordinary CLI sync fixtures, retaining all 14 tests, isolated stores, repositories, real sync scenarios and existing process-count limits. On Central Windows with 8 test threads, the focused suite fell from 150.30s with six over-60s warnings to 67.22s with none, under variable shared load. Joint FULL passed 10/10 plus 3/3 preflight on 0595b4f1bac88841f560187889eccac9a4cd9972. All six named cases passed without warnings. Verified installation readiness 7/7 and a registered retained-edit test on the same landed input.",
+    "completed_at": "2026-12-13T23:32:34.866051Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,28 @@
+{
+  "id": "01a27488-4693-7a91-8291-be03758b082b",
+  "external_ref": null,
+  "title": "Drop pre-existing unused git/launcher destructuring in launcher test helpers",
+  "outcome": "Remove pre-existing unused destructured `git`/`launcher` bindings across five test-registration helpers in `scripts/test-launcher-tests/{completion,counts,execution}.mjs`.",
+  "acceptance": [
+    "Remove the pre-existing unused destructured helper bindings (`git` in `registerCompletionDiagnostics`, `launcher` and `git` in `registerCompletionReceipts`, `launcher` in `registerCountTests`, and `launcher` and `git` in `registerExecutionFixtures` and `registerExecutionEnvironment`) in `scripts/test-launcher-tests/{completion,counts,execution}.mjs`.",
+    "Focused committed-input launcher test suite (`launcher-registration.test.mjs`, `launcher-execution.test.mjs`, `launcher-completion.test.mjs`) passes with unchanged test counts."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-testing",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

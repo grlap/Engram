@@ -21,14 +21,21 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null,
+  "completion": {
+    "summary": "Closed on settled delivery evidence (`e3ca0fcbfb165528cc9cde9286d822e12348f833`, ancestor of landed `origin/master` `913a5394ee457c0691b2a5cd31413e283062f1f8` / tree `3c041c1b05fd18d873738d978f064c78ad0e7342`, installed Central binary `f36093002487ad0fa54536f55f1189fa000a7665878550011f9c1d009fc4755d` confirmed in `w-9e48d62b24a9` `5aebfdc2200f43d8b76fb0cf2931a0b9` & `e91dd24138084025aed62ad04aac837a`, WinB FULL `test-ca26067a-783a-41b2-9a6d-38955695b2ef` PASS/0; no code/timeout/acceptance changes and no duplicate FULL run): recovery audit `dda4807e3b4941019fa579e5f2bec666`, Architect measurement & ruling `2650098d7c3b4c4f87b1308a76377f27`, holder settled evidence summary `a8471961cd0942afa218e6ef80f5ae5c`, and fresh independent acceptance evaluation `214d81cfc45c4f9a8f344ccfd29c301d` (3/3 PASS, `session-27389`, `delegation-4c551fea-d291-4a7c-8b8b-f8fc279503d9`).",
+    "completed_at": "2026-12-15T03:49:58.002376600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  },
   "activity": {
     "central": {
       "032eac7c48bd4b9ab7c101f268577527": {

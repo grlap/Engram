@@ -1,0 +1,27 @@
+{
+  "id": "01a27803-2d3d-7dd1-a2b6-bc6a4d5859cd",
+  "external_ref": null,
+  "title": "Clear two Clippy empty assertion advisories in catalog cost tests",
+  "outcome": "Clear two Clippy empty assertion advisories in catalog cost tests",
+  "acceptance": [
+    "The Windows Clippy run emits neither assert_is_empty warning in the catalog label_cost tests and their behavior is preserved."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-testing",
+    "clippy"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

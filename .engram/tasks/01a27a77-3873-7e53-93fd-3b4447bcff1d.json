@@ -1,0 +1,34 @@
+{
+  "id": "01a27a77-3873-7e53-93fd-3b4447bcff1d",
+  "external_ref": null,
+  "title": "Align manual full-gate sequence in gates-and-review.md with docs/development.md and requiredStages()",
+  "outcome": "Remove stale duplicated manual full-gate sequence from .agents/skills/engram-integration/references/gates-and-review.md so it stays aligned with scripts/test-launcher.mjs and docs/development.md#quality-gates",
+  "acceptance": [
+    "The manual full-gate sequence in .agents/skills/engram-integration/references/gates-and-review.md either matches scripts/test-launcher.mjs requiredStages() or links to docs/development.md#quality-gates without omitting the EO cutover or source-input entries or duplicating stale commands"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed md_only docs update at 2b62ab1becacc0311704aff21ae345f366fe000e on origin/master (no binary install; Merger record 932b0b87e1e442d991f0a162bc97bc9d; READY manifest 0fcbbc04bd594043917656de5b870481; holder summary 997250b044aa495682e8d2a68224166c) and passed fresh post-landing independent acceptance evaluation 992b198bd8344b04be0535d8b0610b36 (1/1 pass).",
+    "completed_at": "2026-12-15T17:48:45.448502400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

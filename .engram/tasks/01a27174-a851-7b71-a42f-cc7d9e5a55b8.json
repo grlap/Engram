@@ -1,0 +1,31 @@
+{
+  "id": "01a27174-a851-7b71-a42f-cc7d9e5a55b8",
+  "external_ref": null,
+  "title": "Check what SQLite checksums cover in Engram and what can be recovered from Git sync or backup",
+  "outcome": "Document the protection actually available in the SQLite build and database configuration shipped by Engram. Determine whether page checksums would address a demonstrated failure beyond the existing recovery guarantees. Use existing source, documentation and evidence. This is a decision record only. No new baseline, database changes or implementation.",
+  "acceptance": [
+    "Identify the SQLite version and configuration used by Engram from the build and open paths. Cite SQLite primary documentation and distinguish WAL or journal checksums, optional per-page checksums (cksumvfs) and structural integrity checks. State what is enabled, what is optional and what remains unverified.",
+    "Explain detection and recovery for accidental page corruption, interrupted writes and a valid external SQL UPDATE. Identify which published state the Git data branch can recover, which unsynced or host-local state it cannot, and when a verified SQLite backup, doctor or projection repair applies.",
+    "Record a recommendation to retain the current configuration or justify a change with a concrete failure, expected benefit, format and compatibility implications, potential I/O cost and any migration requirements. Keep arbitrary local edits outside ordinary read guarantees."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "recovery",
+    "sqlite"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

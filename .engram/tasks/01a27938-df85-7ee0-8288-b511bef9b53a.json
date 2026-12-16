@@ -1,0 +1,32 @@
+{
+  "id": "01a27938-df85-7ee0-8288-b511bef9b53a",
+  "external_ref": null,
+  "title": "Tell operators how to recover when sparse checkout prevents task-sync data-worktree admission",
+  "outcome": "Keep refusing incomplete data worktrees. Give export and import callers an actionable remedy when the selected data worktree has sparse checkout enabled.",
+  "acceptance": [
+    "The shared refusal identifies the affected data worktree and enabled core.sparseCheckout. It directs the operator to preserve local edits, disable sparse checkout in that data worktree or select a complete checkout, then retry the original operation. The command itself changes no Git configuration or files.",
+    "Existing admission cases cover the remedy for enabled settings, retain acceptance for disabled settings and keep the same Git query counts. Reuse the existing fixture and preserve the current refusal channel."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "diagnostics",
+    "follow-up",
+    "greg-directed",
+    "project-memory",
+    "ready-to-land",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a1dea0-71bd-7512-9c79-443806ecaf50",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

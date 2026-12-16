@@ -1,0 +1,28 @@
+{
+  "id": "01a27a87-1aa9-7991-942f-b9cd3a325826",
+  "external_ref": null,
+  "title": "Narrow inspect-supervisor write-free wording in docs/development.md to run, checkout, and launcher-scratch files",
+  "outcome": "Scope inspect-supervisor write-free wording in docs/development.md to run artifacts, checkout files, and launcher scratch.",
+  "acceptance": [
+    "docs/development.md scopes the inspect-supervisor write-free wording to writing no run artifact, checkout file, or launcher-scratch directory (noting Windows PowerShell host startup profile/event-log behavior) and clarifies the child-before-executor race phrasing.",
+    "node scripts/check-doc-links.mjs passes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

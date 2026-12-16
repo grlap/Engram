@@ -1,0 +1,36 @@
+{
+  "id": "01a27bb4-c7d4-7d02-b9fe-a20062957474",
+  "external_ref": null,
+  "title": "Recover DL560 workspace space from obsolete Engram builds and released worktrees",
+  "outcome": "Free space for Engram and TermAl work on DL560 by cleaning up the old Engram project artifacts that can be released now. Preserve active work, recoverable data and other projects. TermAl cleanup is handled separately by its own team.",
+  "acceptance": [
+    "Report the DL560 Engram workspace location, filesystem available bytes before and after, and actual sizes of removed artifacts without double counting the other project's cleanup.",
+    "Remove eligible old outputs, worktrees and run artifacts via the existing owner and cleanup rules. Record removals and concrete exceptions with owner and release condition on the relevant work."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "cleanup",
+    "dl560",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Closed Central P1 w-a20062957474 on DL560 executor session-266 evidence (5 Cargo caches removed: 14,526,619,648 B exclusive Engram blocks; shared df 521,758,416,896 B -> 536,271,220,736 B; all safety checks & retained exceptions with owners/release conditions recorded). Independent evaluation febd96114c8b425ab438ffb15585450b passed 2/2.",
+    "completed_at": "2026-12-15T22:11:12.196822200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

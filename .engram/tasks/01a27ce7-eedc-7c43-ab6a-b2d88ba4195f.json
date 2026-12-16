@@ -1,0 +1,30 @@
+{
+  "id": "01a27ce7-eedc-7c43-ab6a-b2d88ba4195f",
+  "external_ref": null,
+  "title": "Reduce engram mcp memory fragmentation, excess Tokio threads, and cold-cache SQLite read I/O",
+  "outcome": "Reduce per-process thread count, Windows ProcessHeap fragmentation, and cold-cache SQLite read I/O amplification in long-lived engram mcp processes while preserving read-only isolation, snapshot semantics, and WAL behavior.",
+  "acceptance": [
+    "Long-lived engram mcp processes use a minimal bounded Tokio runtime thread count instead of spawning num_cpus workers via bare #[tokio::main], measurably reducing per-process thread count and runtime/stack overhead.",
+    "Bundled SQLite allocations and read-connection/cache lifecycle in engram mcp avoid severe Windows ProcessHeap fragmentation and repeated cold-cache 4 KB read amplification across consecutive calls while preserving read-only safety, snapshot semantics, and WAL checkpoint behavior.",
+    "Targeted verification and multi-call engram mcp measurement confirm reduced thread count, private/committed heap retention, and read I/O bytes without regressions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "mcp"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

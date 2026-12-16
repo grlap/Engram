@@ -1,0 +1,27 @@
+{
+  "id": "01a27a9a-e03b-7911-a678-9ab35a0d3392",
+  "external_ref": null,
+  "title": "Match live 0600 Unix mode for cloned setup lock and intent in materialize test fixtures",
+  "outcome": "Match live setup preparation Unix 0600 permissions for cloned lock and rebound intent files in materialize test fixtures.",
+  "acceptance": [
+    "Materialize test fixture creates copied engram-task-sync-setup.lock and rebound engram-task-sync-setup.json with Unix mode 0600 matching Directory::open_file in live preparation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-low",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

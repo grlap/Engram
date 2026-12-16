@@ -1,0 +1,28 @@
+{
+  "id": "01a272e7-87bf-7630-95fe-c7c9726c9fa0",
+  "external_ref": null,
+  "title": "Drop unused repository destructuring in registerExecutionEnvironment",
+  "outcome": "Drop unused destructured `repository` binding in `registerExecutionEnvironment` (`scripts/test-launcher-tests/execution.mjs:1546`).",
+  "acceptance": [
+    "Remove the unused destructured `repository` binding from `registerExecutionEnvironment` in `scripts/test-launcher-tests/execution.mjs` after the link-chain tests moved to `scratch`.",
+    "Focused `scripts/test-launcher-tests/launcher-execution.test.mjs` run passes cleanly with unchanged test counts."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-testing",
+    "review-follow-up"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

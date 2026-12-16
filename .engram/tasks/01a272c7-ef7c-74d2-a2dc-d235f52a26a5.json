@@ -1,0 +1,28 @@
+{
+  "id": "01a272c7-ef7c-74d2-a2dc-d235f52a26a5",
+  "external_ref": null,
+  "title": "Add SQLite step-bound regression test for task_sync shared note and activity witness lookups",
+  "outcome": "Add a deterministic SQLite progress-handler step-bound regression check for shared note and activity known-change refusal lookups under growing unrelated origin history.",
+  "acceptance": [
+    "Extend origin_links.rs (or sibling task_sync test) with a SQLite progress-handler / VM-step bound check around notes::refuse_known_changes and activity::refuse_known_changes with growing unrelated origin history so SQL-only store-wide scans cannot regress silently.",
+    "Verify the new check passes cleanly inside focused and FULL gates without adding wall-clock timer assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "area-testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

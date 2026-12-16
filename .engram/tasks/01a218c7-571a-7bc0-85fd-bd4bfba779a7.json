@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Verified and closed P0 w-bd4bfba779a7 on settled evidence: 9ebd6275 shipped memory-aware `engram task-sync sync`, two-host memory add/revise and conflict-stop-before-publication tests (14/14 PASS in test-7950f5a5 on a434413f), and docs/engram-use skill updates. Independent evaluation 1c7f1a752cd64580b01de9db7c521abd passed 3/3.",
+    "completed_at": "2026-12-15T22:00:29.906951300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

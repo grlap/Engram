@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-autonomous-team-execution",
+    "revision_id": "e188346bf3b8409581d6829c2f3e7a44",
+    "previous": "cd0c5843b1054d3e875b1bb61e021c4a",
+    "body_sha256": "ea64a1578e0770102bc3b7d865b1b759c20eb21e3240f45c35016f28402b22ea",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-14T02:58:09.031380900Z"
+    }
+  },
+  "body": "Greg’s direction for the Engram and TermAl teams: “zapisz to sobie gdzies i dla wszystkich pracujecie autonomicznie”.\n\nAll roles carry authorized work forward without waiting for Greg to prompt them or approve routine steps. The current owner takes the next in-scope action, records the result, and hands it directly to the next owner. The Coordinator is accountable for progress through delivery and closure. When a step stalls, identify the concrete blocker, use a supported route within existing authority, and continue independent work in parallel. Ask Greg only for a specific decision or operator action that actually requires him, with the exact request and why it is required. Existing project authority applies.\n\nAt completion or when a wait frees capacity, continue the current assignment or agreed sequence first. If there is no runnable assignment, a Coder can pick the highest-priority ready, unassigned item within the team's agreed scope. At equal priority, prefer continuity with the current work. Check the project, role, ownership, holds, dependencies and overlapping work. Claim the item in Engram before execution. If another owner wins the claim, choose another eligible item. Record START and the reason for the choice on the item and proceed without waiting for a Coordinator reply. Follow the existing source-root and verification rules.\n\nThe Coordinator can redirect or pause work at any time. On a stop, pause the affected work, preserve progress and record the next action. Respect existing holds. Ask the Coordinator for a decision only when there is no eligible work or a real conflict requires scheduling. Give a recommendation if possible and identify who will wake the waiting owner. Never ask Greg a routine “should I continue?” question."
+}

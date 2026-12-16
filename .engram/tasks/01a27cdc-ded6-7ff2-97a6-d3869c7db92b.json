@@ -1,0 +1,32 @@
+{
+  "id": "01a27cdc-ded6-7ff2-97a6-d3869c7db92b",
+  "external_ref": null,
+  "title": "Make recovery suggestions match the current session’s role and actual responsibilities",
+  "outcome": "After startup or compaction, work next helps a session resume what it owns or owes. An Architect can tell which decisions need attention without getting a Coder’s claim checklist for an item merely inspected or annotated.",
+  "acceptance": [
+    "Distinguish current-session obligations, assignments shared by the same actor across sessions and the general ready queue. Keep explicit assignments, held work, incoming handoffs, blockers and necessary decisions discoverable even when the default preview is short.",
+    "An observation on another session’s work or an unclaimed planning item does not turn into a directive for an observer to execute it. Demonstrate an Architect and a Coder sharing an actor, a changed role and an absent role. Treat a role hint only as guidance and preserve existing authorization checks.",
+    "Exercise CLI and MCP recovery on synthetic records before and after a context change. Full details and continuation still reach omitted work. Peek changes neither delivery nor focus."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 0,
+  "labels": [
+    "agent-ergonomics",
+    "area-host-integration",
+    "context-recovery",
+    "greg-directed",
+    "orientation"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

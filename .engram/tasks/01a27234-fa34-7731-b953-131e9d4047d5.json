@@ -1,0 +1,29 @@
+{
+  "id": "01a27234-fa34-7731-b953-131e9d4047d5",
+  "external_ref": null,
+  "title": "Tighten same-process restore I/O classification, staging verify binding, and decode-count test",
+  "outcome": "Tighten same-process restore error codes, local SHA-256/staging verification binding, and CanonicalObject::stored parse-count test coverage.",
+  "acceptance": [
+    "In src/bin_support/backup/restore.rs (check_same_process_installed), map metadata/open/read I/O failures to backup_restore_path_unopenable with pending context and compare installed_sha256 != verified.manifest.file_sha256 locally (and likewise in src/bin_support/backup/restore/local.rs).",
+    "In src/bin_support/backup/restore/local.rs, run the single full verify_backup on the private staging copy rather than the external caller path while preserving the refusal order of 'store already exists' vs 'not a current Engram store'.",
+    "Count CanonicalObject::stored's IgnoredAny JSON parse in CANONICAL_DECODE_COUNT (or update src/storage/objects_tasks/tests.rs) so typed_and_raw_object_loads_decode_once_and_preserve_kind_and_json_errors fails if an IgnoredAny pre-parse is reintroduced."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "backup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

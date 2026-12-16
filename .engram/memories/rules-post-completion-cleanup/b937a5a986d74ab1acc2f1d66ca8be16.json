@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-post-completion-cleanup",
+    "revision_id": "b937a5a986d74ab1acc2f1d66ca8be16",
+    "previous": "56de3e835376431e8d70f783cb837b75",
+    "body_sha256": "d42bb955464a186c98d6b023616bfde42e1f47e9d6b7f3f2b1c40b028d836e78",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-15T22:42:41.968761700Z"
+    }
+  },
+  "body": "For Engram, the project's Codex Merger on the host that owns the files is the designated executor for routine directory and worktree removal. Send cleanup requests directly to that Merger. The Architect has no routine cleanup duties. If no eligible Merger is available on that host, the Coordinator handles routing under the existing workspace rules.\n\nThe owner or closer arranges immediate cleanup once the last item using the material is completed, cancelled or superseded and pending verification and post-push work have settled. The owner provides the Merger with the exact verified paths, the closure record and any shared use or retention conditions. The Merger checks the paths and dependencies, removes unneeded worktrees, builds, logs and raw artifacts, and records the result on the served item. No further approval from Greg is needed for ordinary permitted cleanup. Follow the path checks, stop conditions and permitted forms in .agents/skills/engram-workspace/references/cleanup.md.\n\nEach agent accounts for its disposable test databases, rehearsal copies and temporary exports. Keep the outcome and decisive evidence in Engram. For any exception, record the exact path, concrete reason, responsible owner, removal condition and a removal or review date on the open item. When the need ends, the owner routes removal to the Merger. A date never overrides a safety stop. Protect live data, unique recovery copies and unpublished changes.\n\nGreg's instruction was relayed by Asistant in mailbox 588693a8, message #2781. The original wording and related decisions are on w-4797cc0ea45b / 7b0e19995b6449858b133b9ee1069e0b.\n\nGreg clarified the cleanup assignment in Central session-25654, 2026-12-14 UTC, following the closed SQLite host-session worktree cleanup. His words were “wiesz co ? niech merger usuwa, sprzatanie nie jest dla architekta :)”.\n\nA target-only cleanup frees build space. It leaves the checkout and its run files for the integration owner to account for. Include the exact temporary integration checkout and run IDs in the existing landing handoff. At closure, record the tested input, outcome and decisive findings in Engram. Include those integration paths when arranging immediate removal of the finished work, together with its logs and raw copies. A link to an old run alone is no reason to retain the files. Record any remaining dependency and its end event under the existing rules. Use the existing handoff and closure record without another gate or a new scan."
+}

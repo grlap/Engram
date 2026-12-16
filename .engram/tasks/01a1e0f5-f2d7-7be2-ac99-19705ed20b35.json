@@ -24,12 +24,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Closed on settled landing evidence (`77cbc7ba9e23f8b1cc304b9ca71b026c8615f10d`, tree `5db8a54400f43439c3f59bbaacbbbca20c6dbb0c`, sole parent `913a5394ee457c0691b2a5cd31413e283062f1f8`, `cutover_class=none`; installed Central binary `431a07cf543585cf16c3b3b7efaa16f5f96fc0e7def8818e8413f1eb45126e01`, 7/7 Central stores ready): Merger landing note `bde6573f464a46058996590a6e816a0b`, exact Central FULL `test-1ae0fe12-6c86-472e-b8b1-b5fdcf1340f3` (PASS 10/10 + 3/3), READY MANIFEST `e61502fa900942f6962f050b3d420929` (Freeze R6 `c61b20803f2a4ed98baa243dc2a834d9`, focused `test-486dc282-7839-4851-b2ac-4ee2c41e9dd7` 87/87 PASS + dual R6 Codex/Claude reviews), aligned-root committed-input focused run `test-4c980ab9-4fad-4f01-b396-ad2063f0953c` (41/41 PASS on `77cbc7ba`, gate `b9091d823dd84eae8073a10df1ff5173`), holder closure summary `a170d34f35454281a1d7460a5bea66ea`, and fresh independent acceptance evaluation `5af49e0f510049deb14f64b3e9ce7067` (3/3 PASS, `session-27458`).",
+    "completed_at": "2026-12-15T08:00:36.700725600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

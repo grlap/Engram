@@ -1,0 +1,28 @@
+{
+  "id": "01a27a87-1a62-79a1-bf45-adc187000847",
+  "external_ref": null,
+  "title": "Avoid mutable request.json fallback for preserved-verdict on unreadable completion snapshot in Windows supervisor inspection",
+  "outcome": "Keep preserved-verdict provenance aligned with summarize when completion.request.json is unreadable or mismatched during Windows job supervisor inspection.",
+  "acceptance": [
+    "Unreadable (non-ENOENT) or mismatched completion.request.json in inspectWindowsSupervisor computes preservedRunFacts without falling back to mutable request.json so preserved-verdict matches summarize (UNKNOWN instead of PASS) while retaining HOLD.",
+    "Unit tests cover the unreadable/mismatched completion.request.json preserved-verdict case without live host process enumeration."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "launcher",
+    "review-low"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -10,7 +10,7 @@
   "acceptance_bindings": [],
   "evaluation_mode": null,
   "kind": "bug",
-  "priority": 1,
+  "priority": 0,
   "labels": [
     "greg-directed",
     "task-sync",
@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Reduced setup_sync_exchange and task-sync Git overhead across the 9 target tests via shared OnceLock seed templates with isolated private copies (154 -> 11 recurring init calls; 1-thread 9-case runtime 827.78s -> 223.29s; 8-thread 9-case 59.98s with 0 warnings; WinB FULL test-c6f26a76 9/9 PASS with 0 warnings), landed on origin/master as 650d80b586130eff973f80656e2fabafb9d1b418 and installed on Central.",
+    "completed_at": "2026-12-14T13:35:34.617460600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

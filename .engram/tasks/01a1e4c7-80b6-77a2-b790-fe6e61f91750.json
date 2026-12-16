@@ -5,7 +5,7 @@
   "outcome": "Make the task_sync_cli test binary pass on Windows master: eight failures from leftover state between tests",
   "acceptance": [
     "Identify the reproduced Windows JSON refusal failure from actual stderr and status, preserve diagnostics for source-observation failures, and distinguish separately tracked Git-launch slowness from warning pollution.",
-    "`cargo test --test task_sync_cli` with one test thread passes on Windows, with every assertion unchanged in strength and no deadline raised",
+    "On Windows with one test thread, the original standalone `cargo test --test task_sync_cli -- --test-threads=1` suite passes on the warning fix. Neither the fix nor its integration weakens any assertion or raises any deadline relative to its own parent. On the assessed master, the consolidated `cargo test --test cli_integration task_sync_cli -- --test-threads=1` suite also passes, retaining strict whole-stderr JSON parsing, failed exit, the expected refusal code and unchanged files. Account separately for independent contract and fixture changes without crediting a result to an untested revision.",
     "A behavioral test fails on the defect and passes with the fix, for example a process or handle that outlives its owning operation"
   ],
   "acceptance_bindings": [],
@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Verified and closed P0 w-fe6e61f91750 on settled evidence: original Windows JSON-refusal warning pollution fixed in 6790bb95 (30/30 PASS test-f05c591f) and integrated in 6b480888; current origin/master a434413f passed 71/71 single-threaded task_sync_cli (test-37af00d9) plus 4/4 slow_warning_tests (test-47caf372) and 2/2 lib behavioral tests (test-8367177c). Independent evaluation 4047a518663b49518b646539e9ccd8e6 passed 3/3.",
+    "completed_at": "2026-12-15T21:47:34.394212200Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

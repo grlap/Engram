@@ -1,0 +1,28 @@
+{
+  "id": "01a2718d-e24b-7f23-af05-00bec65e6743",
+  "external_ref": null,
+  "title": "Refine synthetic host_session unit test and replay_host_operation_with_source doc comments",
+  "outcome": "Tighten synthetic host_session unit test hygiene and clarify replay_host_operation_with_source docs.",
+  "acceptance": [
+    "Refine the synthetic host_session unit test in src/storage/host_session.rs to remove the redundant doctor assertion (relying on named_root/integrity.rs:49) and avoid pinning persist acceptance of a dangling event object.",
+    "Optionally clarify replay_host_operation_with_source/HostReplaySource doc comments and the scope-mismatch error text in src/storage/host_session.rs without altering doctor messages."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "tests"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

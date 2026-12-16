@@ -1,0 +1,37 @@
+{
+  "id": "01a27717-4a22-70d2-b392-5f1388e13c37",
+  "external_ref": null,
+  "title": "Windows B TermAl cleanup recipient cannot accept a handoff through Engram CLI under workspace-write",
+  "outcome": "Identify the supported write boundary for a Windows B cleanup recipient and distinguish an unavailable writer from incorrect Engram open mode or a store-level fault. Keep existing access policy and custody intact. This is separate from cleanup.",
+  "acceptance": [
+    "Correlate the exact failed handoff, recipient session and project with recorded owner readback. Verify the CLI and store open path against the available build evidence, identify which access policy is known and state what causation evidence is missing.",
+    "Identify a supported route for future assignments consistent with the existing policy. If the failure cannot be attributed, name the smallest missing native evidence and its owner. Do not change permissions, enable sync, issue probe writes or replay the historical offer."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "coordination",
+    "cross-project",
+    "handoff",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Resolved the WinB handoff refusal from existing evidence. Session 206 could read the project but its workspace-write scope excluded its configured ENGRAM_HOME. Session 205 retained ownership and cancelled the outstanding offer. Future transfers require a recipient with an established write route to the same project store. Cleanup remains separately with 205.",
+    "completed_at": "2026-12-15T00:33:15.055807600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

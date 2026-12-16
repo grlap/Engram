@@ -1,0 +1,30 @@
+{
+  "id": "01a271a7-31ba-7362-be06-6106e95e3de4",
+  "external_ref": null,
+  "title": "Tighten repair2.rs pre-damage doctor baseline and post-withdrawal note-identity test coverage",
+  "outcome": "Add the pre-damage doctor health baseline in build_corrected_store and compact healthy-store post-withdrawal note-reintroduction folder-apply assertions in repair2.rs.",
+  "acceptance": [
+    "Add a pre-damage `verify_all().is_healthy()` assertion in `build_corrected_store` (and before tampering in `doctor_detects_locally_linked_correction_proof_with_disagreeing_planning_summary`) in `src/storage/work/task_sync/tests/folder_apply/any_host/repair2.rs`.",
+    "Add compact healthy-store folder-apply assertions for reintroducing a withdrawn late peer note with changed text on its original task and reusing its ID on another task in `src/storage/work/task_sync/tests/folder_apply/any_host/repair2.rs`, reusing the existing withdrawal setup.",
+    "Run the affected `repair2` unit tests cleanly."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "area-testing",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

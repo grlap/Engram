@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Verified all 3 acceptance criteria already landed on origin/master via 6b48088823ac80b492c1e683217ccfdda7c721e8 (verified intact on current origin/master 6cba7244260b82bc4433e76039b2a2285567757f, 7/7 committed-input task_sync_materialize_cli PASS test-06d629b5-a232-4238-9c90-4d4a177f4711, 47/47 task_sync::setup:: PASS) and passed 3/3 independent acceptance evaluation d2bcd3cead1546d4a4dc9a64dc172948 (session-27095) per Termal::Coordinator2 #37 Decision B. Separate remaining C3 unreadable-attributes-file gap is tracked under w-a76fe0842d73.",
+    "completed_at": "2026-12-14T16:14:03.675247300Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

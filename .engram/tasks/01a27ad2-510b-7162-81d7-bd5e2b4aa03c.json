@@ -1,0 +1,27 @@
+{
+  "id": "01a27ad2-510b-7162-81d7-bd5e2b4aa03c",
+  "external_ref": null,
+  "title": "Clarify task-sync memory position and eight-key naming bound in local-work-protocol.md",
+  "outcome": "Clarify docs/features/local-work-protocol.md around task-sync memory-chain import so project change position vs recorded session positions and the eight-key naming bound are unambiguous.",
+  "acceptance": [
+    "docs/features/local-work-protocol.md distinguishes the project change position advanced by task-sync memory-chain import from sessions' recorded memory positions, and preserves the stated eight-key naming bound on advisory change summaries"
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "project-memory"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

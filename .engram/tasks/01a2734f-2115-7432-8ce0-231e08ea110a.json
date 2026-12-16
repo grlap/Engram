@@ -1,0 +1,38 @@
+{
+  "id": "01a2734f-2115-7432-8ce0-231e08ea110a",
+  "external_ref": null,
+  "title": "Remove temporary-directory audits that override successful Engram test runs",
+  "outcome": "Remove the before/after directory inventory and residue-based failure from Engram Rust and Node test paths. Keep source_id before and after as the only comparison of the source input, with ordinary fixture cleanup and real command outcomes intact. Keep fast cached builds.",
+  "acceptance": [
+    "Rust wrappers and Node callers no longer snapshot, compare or audit temporary directory entries for the verdict. With a harmless leftover in the owned test root the child success remains success. Real failures, launch errors and interruptions remain visible. No replacement hash, sweep, ignore list or sccache bypass.",
+    "Owned fixture cleanup still runs after children settle, confined to owned paths. No recursive deletion of arbitrary or inherited paths. A nonempty root alone cannot fail a test through an empty-directory removal either. Existing source_id boundaries and source-change refusal remain in force.",
+    "Update affected behavioral tests and documentation. Demonstrate successful and failed commands with residual temp entries, ordinary cleanup and preservation of source-change detection via focused evidence. Obtain normal reviews and FULL on the eligible input."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "cross-project",
+    "gate",
+    "greg-directed",
+    "test-performance"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Landed and installed exact commit c9bfcf070f4432a4011c0a9919bbddd020eae83c (tree a7f0269650c7ead7a5baab618b0026d70c15d25b) removing before/after temporary-directory residue audits from scripts/test-temp.mjs and all eight Node callers while preserving owned fixture cleanup, link-refusal safety, source_id source-change detection, and behavioral tests/docs. Verified by focused committed-input test-93b5f5f7-a66e-447a-b80a-99e11f3fd482 (277/277 PASS), R3 independent Codex + Claude static reviews (0/0/0/0), WinB repository FULL test-948397b4-542e-491e-9883-333c3a45e927 (10/10 + 3/3 PASS), and fresh independent acceptance evaluation (all 3 criteria passed).",
+    "completed_at": "2026-12-14T12:05:16.471289700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
+}

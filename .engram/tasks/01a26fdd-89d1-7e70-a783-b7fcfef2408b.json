@@ -19,12 +19,19 @@
   ],
   "assigned_to": "greg/gemini",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Delivered E-RW-01a (static normalized schema_reference() replacing per-process :memory: SQLite DDL compilation) and E-RW-01c (O(1) active control policy head on ordinary SqliteStore::open while retaining full verify_control_policy_history in doctor, --recover-policy, readiness, activation, and projection maintenance, plus preserving conditional IMMEDIATE host-path policy rebind). Landed on origin/master as 0595b4f1bac88841f560187889eccac9a4cd9972 (Merger proof 8fd9b6f1bb87474baa5e747fed84e6bb, Central FULL test-3afc7f45-8c20-4971-8e22-7101f17e04e5 PASS 10/10 + 3/3, readiness 7/7 before/after install, installed build 09b0028426b0659ab8a8b36ca7002508ed5082630292337b47c7d4d897a6c9ae), landed focused gate focused-open-schema-landed (551754da6b9f489f91c7b8fb9d59cc73, 38/38 passed), and post-landing independent acceptance evaluation delegation-c7266e60-8791-4823-b1c2-ee7d3ca16414 (Claude Opus) passed 3/3 criteria.",
+    "completed_at": "2026-12-14T00:41:36.243885100Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

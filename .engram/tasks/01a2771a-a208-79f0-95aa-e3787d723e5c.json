@@ -1,0 +1,27 @@
+{
+  "id": "01a2771a-a208-79f0-95aa-e3787d723e5c",
+  "external_ref": null,
+  "title": "Check failed repair2 rollback through supported APIs",
+  "outcome": "Check failed repair2 rollback through supported APIs",
+  "acceptance": [
+    "The failed-repair rollback test verifies the rollback guarantee through supported observations without directly asserting rows in the affected test case."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 4,
+  "labels": [
+    "area-testing",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

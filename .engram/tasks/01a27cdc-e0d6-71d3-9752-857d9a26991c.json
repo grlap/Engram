@@ -1,0 +1,32 @@
+{
+  "id": "01a27cdc-e0d6-71d3-9752-857d9a26991c",
+  "external_ref": null,
+  "title": "Reduce repeated recovery text after compaction while retaining complete navigation and fresh memory reads",
+  "outcome": "Give the model a concise first view of active work and consequential changes after a context reset. Keep complete project memory discovery and permit reliable recovery even when the previous conversation is gone.",
+  "acceptance": [
+    "Measure the existing and revised recovery payload in bytes and requests for the same synthetic project, including a new session, a repeated peek and a context reset with unchanged and changed memory heads. Show a reduction in repeated non-actionable content without removing necessary recovery cues.",
+    "Keep the focus, current obligations, exact approval or STOP note locators, relevant changes and usable navigation. Long continuations and repeated inactive history should not crowd out actions. A host can fetch omitted detail and page to the end without losing data or advancing delivery on peek.",
+    "Preserve full unfiltered memory enumeration and full relevant reads on recovery. Test separate read-only and writable routes, truncated or interrupted delivery, no prior cache and a changed memory after compaction. A prior listing or an unchanged signal never substitutes for having the current contents."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "agent-ergonomics",
+    "area-host-integration",
+    "context-budget",
+    "context-recovery",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
