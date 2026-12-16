@@ -1,0 +1,34 @@
+{
+  "id": "01a27d7d-7aa8-7fe1-9415-201f630cbdfd",
+  "external_ref": null,
+  "title": "Make engram sync reconcile local work and incoming tasks in one operation and offer editable text for genuine conflicts",
+  "outcome": "Give agents one ordinary workflow for enrolled projects. Engram owns the Git exchange, preserving unpublished planning and memories against the last agreed basis, incorporating independent incoming changes and importing the validated result into the active SQLite project. Only genuine competing edits call for an agent to choose the final text. The operator does not orchestrate temporary commits, manual exports, reverts, branch repairs or database edits.",
+  "acceptance": [
+    "`engram sync` is the short entry to the existing two-way operation. Support the existing command and profile, including --no-push, memory opt-in and the project's disclosure rules. No implicit opt-in or new publication authority. Document the normal command, conflict and resume in the portable Engram skill and verify the command examples against the CLI.",
+    "Reproduce the DL560 case on isolated stores, both with the local data branch at the admitted base and after its clean fast-forward ahead of SQLite. One sync preserves the local sealed required child's UUID, completion and parent, admits the two new siblings with their prerequisite and the unrelated reported completion, and keeps other local-only work and memory history. No application of intermediate removals, manual set-aside, rebuild or conflict editing for one-sided changes. Retrying converges without duplicate records or credit for another host's seal.",
+    "On genuinely incompatible edits, return the conflicting items, readable base, local and incoming text, editable resolved files and one exact continuation command. After the agent edits the text, that command validates against current inputs, imports the accepted result and reports what happened. Cover an actual text conflict, an invalid graph and a stale resolution. Reuse the existing isolated conflict mechanism and keep host-local claims, seals and verification local.",
+    "Prove recovery after interruption and remote advancement. Preserve edits, identify any prior applied subset and distinguish a temporary active-run hold or missing basis from an editable conflict. A failed validation leaves the pending resolution recoverable and cannot publish the invalid choice. Show that a second host can receive the final result through the ordinary command."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "agent-ergonomics",
+    "area-storage",
+    "cross-project",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
