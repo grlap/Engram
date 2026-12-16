@@ -1,0 +1,27 @@
+{
+  "id": "01a278d3-31c0-7003-af83-56ec23c559ee",
+  "external_ref": null,
+  "title": "Clear the catalog and ordinary Git Clippy advisories from the DL560 full gate",
+  "outcome": "Clear the catalog and ordinary Git Clippy advisories from the DL560 full gate",
+  "acceptance": [
+    "All-target/all-feature Clippy on Linux reports neither clippy::assert_is_empty at the two catalog label-cost assertions nor clippy::unused_async for the ordinary Git function, with their existing test and production behavior preserved."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "clippy",
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

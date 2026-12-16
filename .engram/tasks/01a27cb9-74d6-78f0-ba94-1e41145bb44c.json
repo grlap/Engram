@@ -1,0 +1,31 @@
+{
+  "id": "01a27cb9-74d6-78f0-ba94-1e41145bb44c",
+  "external_ref": "Central Engram w-2d530712c1ac (acceptance revision 1)",
+  "title": "Serve published portable Engram skills over MCP",
+  "outcome": "Expose canonical portable skills through Engram MCP, starting with engram-use. Keep local import for older hosts and leave activation and authority with the consuming project.",
+  "acceptance": [
+    "On a compatible connection, advertise the Skills extension and Resources. skills/list discovers the skill name and description without fetching instructions, and skills/get by URI returns the same entry and its version.",
+    "resources/read serves the canonical SKILL.md and resolves the relative references/task-sync-manual.md from the same published version. A changed version is recognizable and revisions cannot mix. The manifest and responses conform to the documented extension revision.",
+    "Reads work in read-only mode, are limited to the published package, and do not mutate the store, host files, active instructions or authority. Unknown, unlisted and out-of-package paths disclose no other content. Existing tools-only clients and local import keep working.",
+    "Demonstrate discovery and on-demand reads of the entry and reference from a consumer without an Engram checkout. Cover missing resources, version changes and tools-only clients with synthetic fixtures rather than prose-pinning tests. Document the protocol revision and TermAl adoption route."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 0,
+  "labels": [
+    "cross-project",
+    "greg-directed",
+    "mcp"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

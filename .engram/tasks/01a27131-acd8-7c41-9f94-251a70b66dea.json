@@ -1,0 +1,27 @@
+{
+  "id": "01a27131-acd8-7c41-9f94-251a70b66dea",
+  "external_ref": null,
+  "title": "Clear the Clippy advisories from the Unix Git exchange Windows gate",
+  "outcome": "Resolve the five advisory warnings reported by the Windows FULL for 6285d9d0 while preserving Git exchange and test behavior.",
+  "acceptance": [
+    "The five recorded advisory instances are absent from the corresponding Windows all-targets/all-features Clippy checks on the follow-up input without weakening behavior or test coverage."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "clippy",
+    "task-sync"
+  ],
+  "assigned_to": "session-249",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

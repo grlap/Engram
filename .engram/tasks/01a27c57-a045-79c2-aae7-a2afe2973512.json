@@ -1,0 +1,30 @@
+{
+  "id": "01a27c57-a045-79c2-aae7-a2afe2973512",
+  "external_ref": null,
+  "title": "Make engram-use portable and teach agents to resolve ordinary task sync conflicts",
+  "outcome": "Adopting projects can import the canonical docs/skills/engram-use/ directory with its references from one published Engram revision and use it without an Engram checkout. Keep project authority local.",
+  "acceptance": [
+    "The canonical engram-use skill and its runbook explain how the authorized agent resolves ordinary Git conflicts using base, local and incoming, preserves independent edits and both histories, validates the resolved result and resumes with original options. Cover ordinary sync --resolve-conflict with its exact ID and the separate manual Git path. Avoid an unconditional stop-and-report or blind retry.",
+    "Distinguish ordinary Git conflicts from holds, refused or partial imports, divergent SQLite planning, missing bases, unsafe disclosure and destructive changes. Retain the existing profile, checks, authority and fast-forward-only publication. Raise specific unresolved choices while continuing independent work.",
+    "The portable directory has working internal links and no dependency on missing sibling repository paths for adopting projects. Explain how to take the complete directory at a published revision and expose it to agents. Use upstream documentation links for outside references. Do not ship Engram developer policy as adopter authority."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "cross-project",
+    "docs",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

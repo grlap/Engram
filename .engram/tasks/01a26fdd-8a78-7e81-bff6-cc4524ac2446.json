@@ -1,0 +1,30 @@
+{
+  "id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "external_ref": null,
+  "title": "Eliminate O(K*R) memories replay and redundant operational checks in host_session, work lifecycle, control_policy, and restore",
+  "outcome": "Eliminate remaining operational anti-tamper leaks across host_session, project_memory, work lifecycle/evidence/obligations/handoffs/protocol-attempts, canonical object/policy writes, and same-process restore re-verification while preserving all supported write-time, snapshot-load, and cross-process recovery invariants.",
+  "acceptance": [
+    "Remove doctor verify_work_receipt_on self-verification from HostSessionAuthority::persist and simplify replay_host_operation (E-RW-07a-b); project revision, actor fields, and retiring_target_dropped to eliminate O(K*R) canonical history replay on engram memories list, current --full, and forget, drop the absent-head fallback probe, and remove duplicate live project_memory_history_on replays while preserving graph_snapshot/load.rs:2137-2148 complete-chain validation, historical-basis partial edits/replays, and response-size admission (E-RW-08a-c).",
+    "Simplify operational cross-checks on evidence, obligations, completion self-revalidation/subtree re-audit, handoffs, protocol-attempt replay, restored-evidence 1+7N queries, completion-lifecycle lookups, and reported/restored completion classification (E-RW-09a-g,i) while keeping write-time validate_work_protocol_result_binding (session.rs:1024-1029) and exact seal-free vs native completion classification.",
+    "Remove insert_object pre-SELECT, CanonicalObject::stored double JSON parse on typed loads, replay_control_policy_operation pre-parse, post-CAS second verify_control_policy_history walk (moving validate_control_policy_transition pre-CAS in O(1) memory), and redundant same-process 2nd/3rd verify_all() passes during engram restore while preserving cross-process recovery checks in restore/local.rs:148-189 and restore.rs:557 (E-RW-11b-e, E-RW-13), verified with focused tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": "greg/gemini",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

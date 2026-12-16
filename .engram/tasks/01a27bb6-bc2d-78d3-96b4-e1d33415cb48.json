@@ -1,0 +1,34 @@
+{
+  "id": "01a27bb6-bc2d-78d3-96b4-e1d33415cb48",
+  "external_ref": null,
+  "title": "Reclaim DL560 Engram space from released closed-work artifacts",
+  "outcome": "Reclaim DL560 Engram space from released closed-work artifacts",
+  "acceptance": [
+    "Reconcile the largest Engram-runner target, run, log and worktree locations with terminal work and retention, remove eligible owned paths, and return measured filesystem and Engram-only accounting to the coordinator."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "cleanup",
+    "dl560"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Reclaimed 14,526,619,648 allocated bytes through five explicitly released private Cargo cache directories, with all six original terminal results retained. Recorded the exact paths, before/after df and blocked retention inventory, then returned the result to Codex::Astra6.3 for the Central tracker.",
+    "completed_at": "2026-12-15T22:01:49.019429167Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}
