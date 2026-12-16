@@ -47,15 +47,15 @@ remote.
 
 ## Run the ordinary sync command
 
-`engram task-sync sync` runs a full two-way exchange, the task-data equivalent of `git pull` plus `git push`.
+`engram sync` (also available as `engram task-sync sync`) runs a full two-way exchange, the task-data equivalent of `git pull` plus `git push`.
 
 After initializing the dedicated data worktree and importing its committed
-task folder once to enroll this host, run `engram task-sync sync` when project
+task folder once to enroll this host, run `engram sync` when project
 rules authorize it. Follow the
 [task sync output and conflict rules](../skills/engram-use/SKILL.md#task-sync-output-and-conflict-handling)
 in both directions and [verify the configured destination](../skills/engram-use/SKILL.md#verify-the-sync-destination)
 before any sync that can push, including opt-in, conflict resume and retries.
-Use `--no-push` to prepare locally without publishing.
+Use `engram sync --no-push --json` to prepare locally without publishing.
 Ordinary `sync` must be invoked from the main code checkout (linked code
 worktrees are refused). It publishes and reconciles exclusively on the direct
 detached local reference `refs/engram/data/<branch>` via compare-and-swap while
@@ -72,18 +72,42 @@ open merge, uncommitted files, or unowned or unconfirmable export journal (a
 pending export from this host is proven against its exact committed postimages,
 confirmed atomically, and cleared), validates the legacy commit against the
 recorded basis and remote tip, and atomically creates
-`refs/engram/data/<branch>` from `refs/heads/<branch>` so any unpublished local
-commits are preserved. Subsequent syncs automatically adopt clean descendant
-commits created on `refs/heads/<branch>` (for example via manual exchange in
-`MAIN/.engram-data`) after full commit validation, refuse if `refs/heads/<branch>`
-diverges from `refs/engram/data/<branch>`, and refuse manual `engram task-sync import`
-from a stale `MAIN/.engram-data` checkout behind `refs/engram/data/<branch>`.
-It incrementally exports and commits local planning directly into Git objects,
+`refs/engram/data/<branch>` from the admitted data history. Subsequent syncs
+adopt clean descendant commits after validation. If the attached checkout
+removes tasks and a later fetched commit restores them, sync checks the
+restoration before importing. This keeps the original IDs. A pending
+manual export still requires confirmation against its exact committed files.
+Manual `engram task-sync import` refuses a stale attached checkout behind
+the private ref. A divergent checkout with unpublished commits still
+requires reconciliation.
+
+If the checkout and remote diverged, sync checks their combined tree
+before importing checkout removals. When a checkout removal conflicts
+with a remote edit, the local operand is absent. Keep or edit the incoming
+file to retain the task, or remove the isolated file to choose deletion.
+The resolution joins both commits without changing the attached checkout.
+
+When local work depends on a task whose removal is pending, sync can
+export independent changes first. It keeps dependents owed until the
+merge restores the task. If the peer also changed a dependent or the
+combined graph fails validation, the private export can include those
+edits alongside a temporary copy of the agreed task. The merge excludes
+that temporary copy so the peer supplies the restoration. Graph checks
+use local planning, including new children still awaiting export.
+
+If an interruption left the private ref ahead of SQLite, sync checks
+the current remote before applying removals. If reconciliation of that
+gap requires a conflicting merge, sync can refuse while preserving the
+ref and any pending resolution. Report the commit IDs to the exchange
+owner. Retry with the original options once the incoming branch owner
+has prepared and published a compatible successor under project rules.
+
+Sync incrementally exports and commits local planning directly into Git objects,
 fetches the configured data branch, and imports the incoming changes from the
 committed tree. It fast-forwards when it can.
 On a branch with a memory profile, sync also exchanges project memories.
 To opt in to exchanging memories on an enrolled task-only branch, run
-`engram task-sync sync --include-memories`. Subsequent syncs include memories
+`engram sync --include-memories`. Subsequent syncs include memories
 automatically. A host that fetches the commit enabling memories also exports
 its eligible project memories in that run.
 When the tips diverge, `sync` computes the merge tree in memory (`git merge-tree --write-tree`),
@@ -100,12 +124,62 @@ validation) occurs, `sync` materializes editable text files inside an isolated
 directory under `MAIN/.engram-conflicts/<conflict-id>/` pinned to the exact
 local parent, reports `conflict_id`, `conflict_worktree`, `local_parent`,
 `incoming_parent`, and any `git_task_conflicts`, and leaves `MAIN/.engram-data`
-untouched. Load and edit only the reported conflicting ticket, one task ID at a
-time, as plain text in the isolated directory without committing. Then run
-`engram task-sync sync --resolve-conflict <conflict-id>`
-(keeping your original flags such as `--no-push`, `--remote`, and `--branch`).
-Opening or resolving a conflict with `--no-push` binds subsequent recovery of
-that conflict to `--no-push` until the prepare-only invocation finishes cleanly.
+untouched. For task edits, load only the reported conflicting ticket, one
+task ID at a time, and edit it as plain text in the isolated directory
+without committing.
+
+If both hosts exported changes, Git can also mark `.engram/project.json`.
+When `edit=.engram/project.json` appears alongside a task conflict and the
+file contains markers, restore the whole envelope outside model context.
+Use the reported `local_parent` unless only `incoming_parent` carries the
+authorized memory profile. From the main checkout, capture the bytes of
+`git show PARENT:.engram/project.json` for that exact commit outside the
+model. On success, replace only `conflict_worktree/.engram/project.json`
+with those bytes. Keep the same project, notes settings and required
+memory capability. Leave a cleanly merged envelope alone. If neither
+parent matches or other non-task conflicts remain, preserve the files
+and report the conflict and parent IDs to the exchange owner.
+
+When Git merges cleanly but graph validation fails, comparison rows can
+include unchanged context. For an interrupted merge, a conflicting task
+can have a nested `held` comparison of its agreed, SQLite and private
+versions alongside the Git stages. Select only the reported ticket
+outside the model. An ordinary retry can redisplay the original comparison
+and continuation without overwriting edits.
+
+Use the printed command from the original directory. For a prepare-only
+exchange, run `engram sync --resolve-conflict <conflict-id> --no-push --json`
+with the same destination and profile. Explicit `--home` and `--project-file`
+precede `sync`. Explicit attribution flags follow it. Keep the original
+environment for any defaults. Opening, resolving or retrying a conflict
+with `--no-push` binds recovery to that option until preparation completes,
+including after a failed validation. Repeat explicit `--include-memories`
+and `--origin-machine` options even on an ordinary retry after interruption.
+
+Resolution fetches again and checks local choices, the remote history
+and the combined graph. It can incorporate independent remote advances.
+When removals require confirmation, check removal IDs across the whole
+exchange, including cleanly merged paths. Coordinate to keep the verified
+`incoming_parent` fixed through resume. If that is impossible, preserve
+the files and both parents for manual recovery. Even `--no-push` can
+permanently retire an ID. If a stale choice blocks resume, use the
+branch-qualified cancellation below with `--keep-files` and reopen on
+fresh inputs. An interrupted plan can be rolled back only while the
+private ref and recorded SQLite history still prove it unapplied. Once
+imported, resume the exchange to finish cleanup.
+
+Sync reports earlier committed imports on a later refusal and on
+successful recovery. The JSON receipt includes `prior_imports` when
+SQLite confirms imports from earlier attempts. Each entry names the
+commit and gives task and memory counts, task IDs and memory keys.
+The list covers up to 16 imports and shows up to 64 IDs and 64 keys
+per import. It excludes changes applied during the current invocation.
+
+The local Git journal also saves the export cut and IDs
+of deferred tasks for interrupted restoration. A retry checks the private
+commit, SQLite head and intervening edits. Success or cancellation clears
+the journal.
+
 Engram validates the resolved files with the importer's full commit admission and
 both-parent memory checks, records its planned merge commit before atomically
 advancing `refs/engram/data/<branch>`, imports the result, closes the conflict
@@ -1791,19 +1865,33 @@ Engram validates the resulting graph and applies the selected final state.
 The resolved task tree must be committed; import progress names exactly that
 commit, including a locally created merge commit, not an arbitrary fetched tip.
 
-When Git reports an unmerged task file during ordinary sync, stderr includes
-`git_task_conflicts=` followed by a JSON array. Each row names the task UUID
-and carries the isolated index operands as `base`, `local` and `incoming`.
+By default, ordinary sync reports isolated comparisons on stderr as
+`git_task_conflicts=` followed by a JSON array. With `--comparison-dir COMPARISONS`,
+Engram writes the array to `COMPARISONS/git_task_conflicts.json` and any
+validation detail to `COMPARISONS/validation.json`. The operands stay off
+stderr even if writing fails. The printed continuation selects a fresh
+comparison directory beside the original one. If an edit fails validation,
+use the new command in the diagnostic after correcting the file. For a
+manual retry, supply a fresh directory each time.
+Each row names the task UUID and carries the isolated index operands
+as `base`, `local` and `incoming`.
 An absent stage is JSON null. Select conflict IDs outside the model and open
 operands only for the reported ticket being resolved. The attached data
 worktree is untouched. Edit that ticket in the isolated conflict directory
-and resume with `engram task-sync sync --resolve-conflict <conflict-id>` and
-the original options. Engram creates the two-parent commit after validation.
+and resume with `engram sync --resolve-conflict <conflict-id>` and
+the original options. After validation, the resolution commit has both
+exchange tips as parents. If the tips coincide, as they can after a claim
+ends, the commit has one parent.
 If the recorded conflict basis prevents resume, preserve the edits using
 `engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`
 with the original data branch, then reopen against the new basis.
 The manual Git commit route applies to manual merges and the compared import
 below.
+
+After a claim ends, retry ordinary sync. It compares local planning and
+the peer's version against the last agreed task. Compatible edits merge
+automatically. Competing edits open the isolated editor. The private
+comparison commits stay out of the published history.
 
 When unpublished SQLite planning and incoming Git planning both differ from
 the agreed base, prefer `--comparison-dir COMPARISONS` on the authorized sync

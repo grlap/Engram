@@ -252,7 +252,8 @@ impl Host {
                     reason: "finish the claim before retrying the import".into(),
                     waiver_reason: Some("the fixture records no task contribution".into()),
                     actor: actor(),
-                    idempotency_key: format!("release-{}", claim.claim_id.0),
+                    // Reacquiring a run keeps its claim ID and advances the fence.
+                    idempotency_key: format!("release-{}-{}", claim.claim_id.0, claim.fence),
                     released_at,
                 },
                 &DevelopmentNoopRedactor,

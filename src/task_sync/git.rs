@@ -14,10 +14,11 @@ pub use delta::{
     read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use delta::{
-    ExportParentPaths, FolderTaskSelection, GitTaskConflict, divergent_memory_retirements,
-    matches_export_commit, memory_fast_forward_retirements, memory_merge_local_parent_retirements,
-    memory_publication_retirements, read_folder_task_delta, read_legacy_writes,
-    read_unmerged_task_text_in_env, require_immutable_memory_revisions, require_sole_parent,
+    ExportParentPaths, FolderTaskSelection, GitTaskConflict, absent_task_ids,
+    divergent_memory_retirements, matches_export_commit, memory_fast_forward_retirements,
+    memory_merge_local_parent_retirements, memory_publication_retirements, read_folder_task_delta,
+    read_legacy_writes, read_unmerged_task_text_in_env, require_immutable_memory_revisions,
+    require_sole_parent, task_path,
 };
 pub(crate) use delta::{ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at};
 #[cfg(test)]

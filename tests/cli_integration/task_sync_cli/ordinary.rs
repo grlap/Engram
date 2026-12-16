@@ -145,14 +145,17 @@ fn run_sync(host: &Host, extra: &[&str]) -> Value {
 }
 
 fn ordinary_sync_output(host: &Host, extra: &[&str]) -> Output {
+    sync_cli(host, &["task-sync", "sync"], extra)
+}
+
+fn sync_cli(host: &Host, command_path: &[&str], extra: &[&str]) -> Output {
     command(&host.home, &host.marker)
+        .args(command_path)
         .args([
-            "task-sync",
             "--actor-id",
             "operator",
             "--session-id",
             "sync-operator",
-            "sync",
             "--json",
         ])
         .args(extra)
@@ -238,6 +241,119 @@ fn publish_seed(local: &Host, peer: &Host, include_memories: bool) {
     assert_eq!(local.head(), peer.head());
 }
 
+fn complete(host: &Host, task: &str, summary: &str) {
+    host.work(&["claim", task]);
+    host.verbs()
+        .done(
+            engram::DoneInput {
+                work_ref: Some(task.into()),
+                summary: Some(summary.into()),
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+}
+
+fn seal_ids(host: &Host, task: engram::WorkId) -> Vec<String> {
+    let database = project_database_path(&host.home, &ProjectId(PROJECT.into()));
+    let db = rusqlite::Connection::open(database).unwrap();
+    db.prepare("SELECT seal_id FROM work_completion_seals WHERE work_id=?1")
+        .unwrap()
+        .query_map([task.0.to_string()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn one_command_reconciles_sealed_child_and_incoming_siblings_before_and_after_checkout_ff() {
+    let seed = test_support::temp_home().unwrap();
+    let (local, peer, _) = new_hosts(seed.path());
+    let root = local.add_ref("Parent");
+    let child_ref = local.add_ref_under("Required child", Some(&root));
+    let other_ref = local.add_ref("Independent");
+    publish_seed(&local, &peer, true);
+    let [parent, child, other] = sync_task_ids(&local, ["Parent", "Required child", "Independent"]);
+    complete(&local, &child_ref, "Completed locally");
+    let seals = seal_ids(&local, child);
+    assert_eq!(seals.len(), 1);
+    let private = local.add_ref("Local addition");
+    local.work(&["remember", "First", "--key", "local-rule"]);
+    local.work(&["remember", "Second", "--key", "local-rule", "--revise"]);
+
+    let first = peer.add_ref_under("First sibling", Some(&root));
+    let second = peer.add_ref_under("Second sibling", Some(&root));
+    peer.work(&["update", &second, "--after", &first]);
+    complete(&peer, &other_ref, "Completed on peer");
+    publish_peer_edit(
+        &peer,
+        true,
+        "Add siblings and report independent completion",
+    );
+    assert_eq!(peer.task_file(child), local.task_file(child));
+    let [first, second] = sync_task_ids(&peer, ["First sibling", "Second sibling"]);
+    let snapshot = test_support::DirSnapshot::capture(seed.path());
+
+    for advanced in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = restore_hosts(fixture.path(), &snapshot);
+        if advanced {
+            local.merge_from(&peer);
+            assert_eq!(local.head(), peer.head());
+        }
+        let attached = local.head();
+        let output = sync_cli(&local, &["sync"], &["--no-push"]);
+        assert!(
+            output.status.success(),
+            "advanced={advanced}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["pushed"], false);
+        assert_eq!(receipt["remote_head"], remote_tip(&remote));
+        assert_eq!(local.head(), attached);
+        let database = project_database_path(&local.home, &ProjectId(PROJECT.into()));
+        let store = SqliteStore::open(&database).unwrap();
+        for id in [child, first, second] {
+            let item = store.get_work_item(id).unwrap();
+            assert_eq!(item.parent_id, Some(parent));
+            assert_eq!(item.child_requirement, engram::ChildRequirement::Required);
+        }
+        let required = store.work_prerequisites(second).unwrap();
+        assert_eq!(required.len(), 1);
+        assert_eq!(required[0].work_id, first);
+        assert_eq!(
+            store.get_work_item(child).unwrap().lifecycle,
+            engram::WorkLifecycle::Completed
+        );
+        let reported = store.get_work_item(other).unwrap();
+        assert_eq!(reported.lifecycle, engram::WorkLifecycle::Completed);
+        assert!(reported.restored && reported.active_run_id.is_none());
+        drop(store);
+        assert_eq!(seal_ids(&local, child), seals);
+        assert_eq!(seal_ids(&local, other), Vec::<String>::new());
+        assert_eq!(title_ref(&local, &private), "Local addition");
+        assert_eq!(memory_body(&local, "local-rule"), "Second");
+        assert_eq!(
+            sync_task_file(&local, child)["completion"]["summary"],
+            "Completed locally"
+        );
+        let before = feed_rows(&database, true);
+        let retry = run_sync(&local, &[]);
+        assert_eq!(retry["local_head"], receipt["local_head"]);
+        assert_eq!(feed_rows(&database, true), before);
+        assert_eq!(seal_ids(&local, child), seals);
+        if advanced {
+            run_sync(&peer, &[]);
+            assert_eq!(title_ref(&peer, &private), "Local addition");
+            assert_eq!(memory_body(&peer, "local-rule"), "Second");
+            assert_eq!(memory_revision(&peer, "local-rule", Some(1)), "First");
+            assert_eq!(seal_ids(&peer, child), Vec::<String>::new());
+        }
+    }
+}
+
 fn memory_flags(enabled: bool) -> &'static [&'static str] {
     if enabled {
         &["--include-memories"]
@@ -276,11 +392,16 @@ fn first_publisher(root: &Path, export_flags: &[&str]) -> Hosts {
 }
 
 fn memory_body(host: &Host, key: &str) -> String {
+    memory_revision(host, key, None)
+}
+
+fn memory_revision(host: &Host, key: &str, revision: Option<u64>) -> String {
     let receipt = host
         .verbs()
         .memories(
             &engram::verbs::MemoriesInput {
                 query: Some(key.into()),
+                revision,
                 full: true,
                 ..engram::verbs::MemoriesInput::default()
             },
@@ -335,6 +456,7 @@ fn prepare_peer_edit(root: &Path, include_memories: bool) -> PlanningHosts {
         "--after",
         &sibling.0.to_string(),
     ]);
+    peer.add_ref("Admitted beside the hold");
     publish_peer_edit(&peer, include_memories, "Edit held task on peer");
     (local, peer, remote, held, sibling)
 }
@@ -368,6 +490,13 @@ fn retained_planning_hosts(root: &Path, include_memories: bool) -> PlanningHosts
         !first.status.success() && error.contains("active_run"),
         "{error}"
     );
+    assert!(
+        error.contains(&sync_head(&local)) && !error.contains("--resolve-conflict"),
+        "{error}"
+    );
+    let admitted = sync_task_id(&peer, "Admitted beside the hold");
+    assert!(error.contains(&format!("task {}", admitted.0)), "{error}");
+    assert_eq!(local.title(admitted), "Admitted beside the hold");
     assert_eq!(first.stdout, b"");
     assert_eq!(sync_head(&local), remote_tip(&remote));
     assert_eq!(local.title(held), "Held");
@@ -465,9 +594,761 @@ fn one_command_preserves_retained_planning_while_advancing_with_memories_no_push
 }
 
 #[test]
-fn one_command_keeps_the_comparison_for_a_retained_task_edited_on_both_hosts() {
+fn one_command_retries_released_hold_beside_unchanged_local_child() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, _, remote, held, _) = retained_planning_hosts(fixture.path(), true);
+    let (local, peer, _) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let parent = local.add_ref("Parent");
+    let child = local.add_ref_under("Required child", Some(&parent));
+    local.work(&["claim", &held]);
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [held_id, child_id] = sync_task_ids(&local, ["Held", "Required child"]);
+    peer.work(&["update", &held, "--title", "Peer edit"]);
+    publish_peer_edit(&peer, false, "Edit held task");
+    let blocked = ordinary_sync_output(&local, &["--no-push"]);
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), peer.head());
+    local.work(&["update", &held, "--release", "--reason", "Ready for import"]);
+    complete(&local, &child, "Completed during hold");
+    let seals = seal_ids(&local, child_id);
+    let private = local.add_ref_under("Local sibling", Some(&parent));
+    let sibling = peer.add_ref_under("New sibling", Some(&parent));
+    publish_peer_edit(&peer, false, "Add sibling beside unchanged child");
+    local.merge_from(&peer);
+
+    let retry = sync_cli(&local, &["sync"], &["--no-push"]);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(local.title(held_id), "Peer edit");
+    assert_eq!(title_ref(&local, &sibling), "New sibling");
+    assert_eq!(title_ref(&local, &private), "Local sibling");
+    let [parent_id, private_id] = sync_task_ids(&local, ["Parent", "Local sibling"]);
+    assert_eq!(
+        sync_task_file(&local, private_id)["parent_id"],
+        parent_id.0.to_string()
+    );
+    assert_eq!(seal_ids(&local, child_id), seals);
+    assert_eq!(
+        sync_task_file(&local, child_id)["completion"]["summary"],
+        "Completed during hold"
+    );
+}
+
+#[test]
+fn one_command_exports_new_dependents_after_the_peer_restores_a_held_task() {
+    for rename in [None, Some("Incoming second"), Some("Local second")] {
+        check_restored_dependencies(rename, false);
+    }
+    check_restored_dependencies(Some("Incoming second"), true);
+    check_restored_dependencies(None, true);
+}
+
+// With no rename, only the dependent graph needs to wait. When the peer
+// renames Second, Git needs the local graph edit on that same file too.
+fn check_restored_dependencies(expected_title: Option<&str>, cycle: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let first = local.add_ref("First");
+    let second = local.add_ref("Second");
+    local.work(&["update", &first, "--after", &second]);
+    local.work(&["claim", &held]);
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [held_id, first_id, second_id] = sync_task_ids(&local, ["Held", "First", "Second"]);
+    let path = format!(".engram/tasks/{}.json", held_id.0);
+    peer.git(&["rm", "--", &path]);
+    peer.commit("Remove held task");
+    push(&peer);
+    let blocked = sync_cli(&local, &["sync"], &["--no-push"]);
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), peer.head());
+    local.work(&["update", &held, "--release", "--reason", "Ready for import"]);
+    // The two versions are valid separately. Exporting the new Second
+    // alone would leave First and Second waiting on each other.
+    local.work(&["update", &first, "--drop-after", &second]);
+    local.work(&["update", &first, "--after", &held]);
+    local.work(&["update", &second, "--after", &first]);
+    let dependent = local.add_ref("Dependent");
+    local.work(&["update", &dependent, "--after", &held]);
+    local.add_ref_under("Child", Some(&dependent));
+    // This independent file advances the export cut before the merge.
+    local.add_ref("Independent");
+    peer.git(&["restore", "--source=HEAD^", "--", &path]);
+    let second_path = format!(".engram/tasks/{}.json", second_id.0);
+    if expected_title.is_some() {
+        let file = peer.data().join(&second_path);
+        let incoming = fs::read_to_string(&file)
+            .unwrap()
+            .replace(r#""title": "Second""#, r#""title": "Incoming second""#);
+        fs::write(file, incoming).unwrap();
+    }
+    if expected_title.is_some() || cycle {
+        // The incoming version alone supplies this new relationship,
+        // including when an isolated conflict must be opened for Second.
+        let mut restored = peer.task_file(held_id);
+        let mut prerequisite = restored.clone();
+        let added = uuid::Uuid::now_v7();
+        prerequisite["id"] = added.to_string().into();
+        prerequisite["title"] = "Peer prerequisite".into();
+        prerequisite.as_object_mut().unwrap().remove("activity");
+        fs::write(
+            peer.data().join(format!(".engram/tasks/{added}.json")),
+            serde_json::to_vec_pretty(&prerequisite).unwrap(),
+        )
+        .unwrap();
+        restored["prerequisites"] = if cycle {
+            // Valid on the peer, but First now requires Held locally.
+            serde_json::json!([added, first_id.0])
+        } else {
+            serde_json::json!([added])
+        };
+        fs::write(
+            peer.data().join(&path),
+            serde_json::to_vec(&restored).unwrap(),
+        )
+        .unwrap();
+    }
+    if expected_title == Some("Local second") {
+        local.work(&["update", &second, "--title", "Local second"]);
+    }
+    peer.commit("Restore held task");
+    push(&peer);
+
+    let sync = || {
+        let result = sync_cli(&local, &["sync"], &["--no-push"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        sync_head(&local)
+    };
+    if cycle {
+        let open = sync_cli(&local, &["sync"], &["--no-push"]);
+        let message = String::from_utf8(open.stderr).unwrap();
+        assert!(
+            !open.status.success() && message.contains("--resolve-conflict"),
+            "{message}"
+        );
+        let conflict = conflict_id_from_stderr(&message);
+        let (_, details) = message.split_once("git_task_conflicts=").unwrap();
+        let rows: Vec<Value> = serde_json::from_str(details).unwrap();
+        let held_row = rows
+            .iter()
+            .find(|row| row["task"] == held_id.0.to_string())
+            .unwrap();
+        // The agreed copy in the private parent is not a local addition.
+        assert_eq!(held_row["base"], Value::Null);
+        assert_eq!(held_row["local"], Value::Null);
+        let mut incoming: Value =
+            serde_json::from_str(held_row["incoming"].as_str().unwrap()).unwrap();
+        assert_eq!(incoming, peer.task_file(held_id));
+        incoming["prerequisites"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|id| *id != first_id.0.to_string());
+        let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+        fs::write(
+            dir.join(&path),
+            serde_json::to_vec_pretty(&incoming).unwrap(),
+        )
+        .unwrap();
+        // Reconstruct the original graph operands even after editing.
+        // The private parent has a temporary copy of Held, the local
+        // operand did not. The retry must leave our edit in place.
+        let retry = sync_cli(&local, &["sync"], &["--no-push"]);
+        let report = String::from_utf8(retry.stderr).unwrap();
+        assert!(
+            !retry.status.success() && report.contains("--resolve-conflict"),
+            "{report}"
+        );
+        assert_eq!(conflict_id_from_stderr(&report), conflict);
+        assert_eq!(report.split_once("git_task_conflicts=").unwrap().1, details);
+        assert_eq!(
+            fs::read(dir.join(&path)).unwrap(),
+            serde_json::to_vec_pretty(&incoming).unwrap()
+        );
+        let resolved = sync_cli(
+            &local,
+            &["sync"],
+            &["--resolve-conflict", &conflict, "--no-push"],
+        );
+        assert!(
+            resolved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+    } else if expected_title == Some("Local second") {
+        let open = sync_cli(&local, &["sync"], &["--no-push"]);
+        let message = String::from_utf8(open.stderr).unwrap();
+        assert!(
+            !open.status.success() && message.contains("--resolve-conflict"),
+            "{message}"
+        );
+        let conflict = conflict_id_from_stderr(&message);
+        let (_, details) = message.split_once("git_task_conflicts=").unwrap();
+        let rows: Value = serde_json::from_str(details).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1, "{message}");
+        assert_eq!(rows[0]["task"], second_id.0.to_string());
+        for (side, title) in [
+            ("base", "Second"),
+            ("local", "Local second"),
+            ("incoming", "Incoming second"),
+        ] {
+            let document: Value = serde_json::from_str(rows[0][side].as_str().unwrap()).unwrap();
+            assert_eq!(document["title"], title);
+            if side == "local" {
+                assert_eq!(document["prerequisites"], serde_json::json!([first_id.0]));
+            }
+        }
+        let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+        fs::write(dir.join(&second_path), rows[0]["local"].as_str().unwrap()).unwrap();
+        fs::write(
+            dir.join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+        let resolve = || {
+            sync_cli(
+                &local,
+                &["sync"],
+                &["--resolve-conflict", &conflict, "--no-push"],
+            )
+        };
+        let before = sync_head(&local);
+        local.work(&["update", &second, "--title", "Newer local title"]);
+        let stale = resolve();
+        let error = String::from_utf8_lossy(&stale.stderr);
+        assert!(
+            !stale.status.success() && error.contains("stale conflict resolution"),
+            "{error}"
+        );
+        assert_eq!(sync_head(&local), before);
+        assert_eq!(local.title(second_id), "Newer local title");
+        local.work(&["update", &second, "--title", "Local second"]);
+        let resolved = resolve();
+        assert!(
+            resolved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+    }
+    let prepared = sync();
+    assert_eq!(local.title(second_id), expected_title.unwrap_or("Second"));
+    let [restored, owner, child, independent] =
+        sync_task_ids(&local, ["Held", "Dependent", "Child", "Independent"]);
+    assert_eq!(restored, held_id);
+    if expected_title.is_some() || cycle {
+        let added = sync_task_id(&local, "Peer prerequisite");
+        assert_eq!(local.title(added), "Peer prerequisite");
+        assert_eq!(
+            sync_task_file(&local, held_id)["prerequisites"],
+            serde_json::json!([added.0])
+        );
+    }
+    assert_eq!(
+        sync_task_file(&local, owner)["prerequisites"],
+        serde_json::json!([held_id.0])
+    );
+    assert_eq!(
+        sync_task_file(&local, child)["parent_id"],
+        owner.0.to_string()
+    );
+    assert_eq!(
+        sync_task_file(&local, first_id)["prerequisites"],
+        serde_json::json!([held_id.0])
+    );
+    assert_eq!(
+        sync_task_file(&local, second_id)["prerequisites"],
+        serde_json::json!([first_id.0])
+    );
+
+    // Inspect the local side of the merge before the final export.
+    let parents = data_worktree::git(
+        local.checkout(),
+        &["log", "-1", "--merges", "--format=%P", &prepared],
+    );
+    let parents = std::str::from_utf8(&parents)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    assert_eq!(parents.len(), 2, "{parents:?}");
+    assert_eq!(parents[1], peer.head());
+    let interim = engram::task_sync::git::read_task_snapshot(
+        local.checkout(),
+        &ProjectId(PROJECT.into()),
+        parents[0],
+    )
+    .unwrap();
+    let tasks = &interim.tree.tasks;
+    assert!(tasks.iter().any(|task| task.id == independent));
+    if expected_title.is_some() || cycle {
+        assert!(tasks.iter().any(|task| task.id == held_id));
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.id == second_id)
+                .unwrap()
+                .prerequisites,
+            vec![first_id]
+        );
+    } else {
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.id == first_id)
+                .unwrap()
+                .prerequisites,
+            vec![second_id]
+        );
+        assert!(
+            tasks
+                .iter()
+                .find(|task| task.id == second_id)
+                .unwrap()
+                .prerequisites
+                .is_empty()
+        );
+    }
+    assert_eq!(sync(), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn one_command_opens_an_editable_conflict_after_an_unrelated_hold_is_released() {
+    check_released_hold_conflict(false, None);
+    check_released_hold_conflict(true, None);
+    check_released_hold_conflict(true, Some("New dependent"));
+    check_released_hold_conflict(true, Some("Edited during conflict"));
+}
+
+fn check_released_hold_conflict(removal: bool, dependent_title: Option<&str>) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let disputed = local.add_ref("Shared");
+    local.work(&["claim", &held]);
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [held_id, task] = sync_task_ids(&local, ["Held", "Shared"]);
+    let held_path = format!(".engram/tasks/{}.json", held_id.0);
+    if removal {
+        peer.git(&["rm", "--", &held_path]);
+        peer.commit("Remove held task");
+        push(&peer);
+    } else {
+        peer.work(&["update", &held, "--title", "Released edit"]);
+        publish_peer_edit(&peer, false, "Edit held task");
+    }
+    let blocked = sync_cli(&local, &["sync"], &["--no-push"]);
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(local.title(held_id), "Held");
+    local.work(&["update", &held, "--release", "--reason", "Ready for import"]);
+    local.work(&["update", &disputed, "--title", "Local"]);
+    if removal {
+        // Restore the same ID on the peer's successor while competing
+        // with an unrelated, as yet unexported edit on this host.
+        peer.git(&["restore", "--source=HEAD^", "--", &held_path]);
+        for (id, title) in [(task, "Incoming"), (held_id, "Released edit")] {
+            let mut document = peer.task_file(id);
+            document["title"] = title.into();
+            fs::write(
+                peer.data().join(format!(".engram/tasks/{}.json", id.0)),
+                serde_json::to_vec_pretty(&document).unwrap(),
+            )
+            .unwrap();
+        }
+        peer.commit("Restore held task and edit disputed task");
+        push(&peer);
+    } else {
+        peer.work(&["update", &disputed, "--title", "Incoming"]);
+        publish_peer_edit(&peer, false, "Edit disputed task");
+    }
+    let deferred = if dependent_title.is_some() {
+        // This new file stays local until Held is restored. Resolving the
+        // independent title must also finish exporting this dependency.
+        let dependent = local.add_ref("New dependent");
+        local.work(&["update", &dependent, "--after", &held]);
+        Some(dependent)
+    } else {
+        local.merge_from(&peer);
+        None
+    };
+
+    let open = sync_cli(&local, &["sync"], &["--no-push"]);
+    let message = String::from_utf8(open.stderr).unwrap();
+    assert!(
+        !open.status.success() && message.contains("--resolve-conflict"),
+        "{message}"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    let (_, details) = message.split_once("git_task_conflicts=").unwrap();
+    let rows: Value = serde_json::from_str(details).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["task"], task.0.to_string());
+    for (side, title) in [
+        ("base", "Shared"),
+        ("local", "Local"),
+        ("incoming", "Incoming"),
+    ] {
+        let document: Value = serde_json::from_str(rows[0][side].as_str().unwrap()).unwrap();
+        assert_eq!(document["title"], title);
+    }
+    assert_eq!(
+        local.title(held_id),
+        if removal { "Held" } else { "Released edit" }
+    );
+    let resolve = |conflict: &str| {
+        let dir = local.checkout().join(".engram-conflicts").join(conflict);
+        let path = format!(".engram/tasks/{}.json", task.0);
+        fs::write(dir.join(&path), sync_file(&local, &path)).unwrap();
+        fs::write(
+            dir.join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+        sync_cli(
+            &local,
+            &["sync"],
+            &["--resolve-conflict", conflict, "--no-push"],
+        )
+    };
+    let retry = if let (Some(dependent), Some(title)) = (deferred, dependent_title)
+        && title != "New dependent"
+    {
+        // The saved deferral covers only the version planned before
+        // opening. A later edit must block until sync plans it again.
+        let before = sync_head(&local);
+        local.work(&["update", &dependent, "--title", title]);
+        let stale = resolve(&conflict);
+        let error = String::from_utf8_lossy(&stale.stderr);
+        assert!(
+            !stale.status.success() && error.contains("local_planning_unpublished"),
+            "{error}"
+        );
+        assert_eq!(sync_head(&local), before);
+        let cancel = sync_cli(
+            &local,
+            &["sync"],
+            &["--abort-conflict", &conflict, "--keep-files"],
+        );
+        assert!(
+            cancel.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancel.stderr)
+        );
+        let reopened = sync_cli(&local, &["sync"], &["--no-push"]);
+        let report = String::from_utf8(reopened.stderr).unwrap();
+        assert!(
+            !reopened.status.success() && report.contains("--resolve-conflict"),
+            "{report}"
+        );
+        resolve(&conflict_id_from_stderr(&report))
+    } else {
+        resolve(&conflict)
+    };
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(local.title(task), "Local");
+    assert_eq!(local.title(held_id), "Released edit");
+    assert_eq!(sync_task_file(&local, held_id)["title"], "Released edit");
+    if let Some(title) = dependent_title {
+        let dependent = sync_task_id(&local, title);
+        assert_eq!(
+            sync_task_file(&local, dependent)["prerequisites"],
+            serde_json::json!([held_id.0])
+        );
+        let prepared = sync_head(&local);
+        let again = sync_cli(&local, &["sync"], &["--no-push"]);
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(sync_head(&local), prepared);
+    }
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn released_conflict_exports_a_child_beside_another_pending_edit() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let parent = local.add_ref("Parent");
+    for task in [&held, &parent] {
+        local.work(&["claim", task]);
+    }
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [held_id, parent_id] = sync_task_ids(&local, ["Held", "Parent"]);
+    peer.work(&["update", &held, "--title", "Peer title"]);
+    peer.work(&["update", &parent, "--title", "Peer parent"]);
+    publish_peer_edit(&peer, false, "Edit two claimed tasks");
+    let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
+    let blocked = sync();
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), peer.head());
+    for task in [&held, &parent] {
+        local.work(&["update", task, "--release", "--reason", "Ready for sync"]);
+    }
+    local.work(&["update", &held, "--title", "Local title"]);
+    local.add_ref_under("Unpublished child", Some(&parent));
+
+    let opened = sync();
+    let message = String::from_utf8_lossy(&opened.stderr);
+    assert!(
+        !opened.status.success() && message.contains("--resolve-conflict"),
+        "{message}"
+    );
+    let id = conflict_id_from_stderr(&message);
+    let rows: Vec<Value> =
+        serde_json::from_str(message.split_once("git_task_conflicts=").unwrap().1).unwrap();
+    assert_eq!(rows.len(), 1, "{message}");
+    assert_eq!(rows[0]["task"], held_id.0.to_string());
+    let mut choice: Value = serde_json::from_str(rows[0]["incoming"].as_str().unwrap()).unwrap();
+    assert_eq!(choice["title"], "Peer title");
+    choice["title"] = "Chosen title".into();
+    let path = local
+        .checkout()
+        .join(".engram-conflicts")
+        .join(&id)
+        .join(format!(".engram/tasks/{}.json", held_id.0));
+    fs::write(path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+    let resumed = sync_cli(&local, &["sync"], &["--resolve-conflict", &id, "--no-push"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(local.title(held_id), "Chosen title");
+    assert_eq!(local.title(parent_id), "Peer parent");
+    let child = sync_task_id(&local, "Unpublished child");
+    assert_eq!(
+        sync_task_file(&local, child)["parent_id"],
+        parent_id.0.to_string()
+    );
+    assert_eq!(sync_task_file(&local, held_id)["title"], "Chosen title");
+    let prepared = sync_head(&local);
+    assert!(sync().status.success());
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn released_title_and_peer_prerequisite_merge_without_an_editor() {
+    check_released_prerequisite(false, false);
+}
+
+#[test]
+fn released_restricted_task_uses_exportable_history_and_rechecks_the_original_capture() {
+    for competing in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        let held = local.add_ref("Held");
+        let prerequisite = local.add_ref("Prerequisite");
+        local.work(&["claim", &held]);
+        local.work(&["note", &held, "Previously shared"]);
+        local.receipt("export", &NOTES_A);
+        local.publish("Seed a shared note");
+        push(&local);
+        start_at_confirmed_head(&local);
+        let [id, required] = sync_task_ids(&local, ["Held", "Prerequisite"]);
+        peer.merge_from(&local);
+        peer.receipt("import", &["--empty-basis"]);
+        peer.work(&["update", &held, "--after", &prerequisite]);
+        if competing {
+            peer.work(&["update", &held, "--title", "Peer title"]);
+        }
+        peer.receipt("export", &NOTES_B);
+        peer.publish("Change planning while the task is claimed");
+        push(&peer);
+        let blocked = sync_cli(&local, &["sync"], &["--no-push"]);
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            !blocked.status.success() && error.contains("active_run"),
+            "{error}"
+        );
+        assert_eq!(sync_head(&local), peer.head());
+        assert_eq!(
+            sync_task_file(&local, id)["notes"][0]["body"],
+            "Previously shared"
+        );
+        super::super::work(
+            &local.home,
+            &local.marker,
+            &["update", &held, "--label", "restricted"],
+        );
+        if competing {
+            local.work(&["update", &held, "--title", "Local title"]);
+        }
+        release_restoration(&local, &held);
+
+        let mut output = sync_cli(&local, &["sync"], &["--no-push"]);
+        if competing {
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && message.contains("--resolve-conflict"),
+                "{message}"
+            );
+            let conflict = conflict_id_from_stderr(&message);
+            let rows: Vec<Value> =
+                serde_json::from_str(message.split_once("git_task_conflicts=").unwrap().1).unwrap();
+            let mut choice: Value =
+                serde_json::from_str(rows[0]["local"].as_str().unwrap()).unwrap();
+            assert_eq!(choice["title"], "Local title");
+            assert!(choice.get("notes").is_none() && choice.get("activity").is_none());
+            choice["prerequisites"] = serde_json::json!([required.0]);
+            let file = local
+                .checkout()
+                .join(".engram-conflicts")
+                .join(&conflict)
+                .join(format!(".engram/tasks/{}.json", id.0));
+            fs::write(file, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+            output = sync_cli(
+                &local,
+                &["sync"],
+                &["--resolve-conflict", &conflict, "--no-push"],
+            );
+        }
+        assert!(
+            output.status.success(),
+            "competing={competing} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = sync_task_file(&local, id);
+        assert_eq!(doc["title"], if competing { "Local title" } else { "Held" });
+        assert_eq!(doc["labels"], serde_json::json!(["restricted"]));
+        assert_eq!(doc["prerequisites"], serde_json::json!([required.0]));
+        assert!(doc.get("notes").is_none() && doc.get("activity").is_none());
+        let prepared = sync_head(&local);
+        assert_eq!(run_sync(&local, &["--no-push"])["local_head"], prepared);
+        assert_eq!(remote_tip(&remote), peer.head());
+    }
+}
+
+#[test]
+fn released_planning_accepts_first_peer_memory_enablement() {
+    check_released_prerequisite(true, false);
+    check_released_prerequisite(true, true);
+}
+
+fn check_released_prerequisite(enable_memories: bool, competing_title: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let prerequisite = local.add_ref("Prerequisite");
+    local.work(&["claim", &held]);
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [held_id, prerequisite_id] = sync_task_ids(&local, ["Held", "Prerequisite"]);
+    peer.work(&["update", &held, "--after", &prerequisite]);
+    publish_peer_edit(&peer, false, "Add prerequisite during the claim");
+    let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
+    let blocked = sync();
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), peer.head());
+    local.work(&["update", &held, "--title", "Local title"]);
+    local.work(&["update", &held, "--release", "--reason", "Ready for sync"]);
+
+    if enable_memories {
+        peer.work(&["remember", "First peer rule", "--key", "peer-rule"]);
+        if competing_title {
+            peer.work(&["update", &held, "--title", "Peer title"]);
+        }
+        assert_eq!(run_sync(&peer, &["--include-memories"])["pushed"], true);
+    }
+    let peer_tip = sync_head(&peer);
+    let mut merged = sync();
+    if competing_title {
+        let message = String::from_utf8_lossy(&merged.stderr);
+        assert!(
+            !merged.status.success() && message.contains("--resolve-conflict"),
+            "{message}"
+        );
+        let conflict = conflict_id_from_stderr(&message);
+        let path = local
+            .checkout()
+            .join(".engram-conflicts")
+            .join(&conflict)
+            .join(format!(".engram/tasks/{}.json", held_id.0));
+        let markers = fs::read_to_string(&path).unwrap();
+        assert!(
+            markers.contains("Local title") && markers.contains("Peer title"),
+            "{markers}"
+        );
+        let mut choice = sync_task_file(&peer, held_id);
+        choice["title"] = Value::from("Resolved title");
+        fs::write(path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+        merged = sync_cli(
+            &local,
+            &["sync"],
+            &["--resolve-conflict", &conflict, "--no-push"],
+        );
+    }
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    if enable_memories {
+        assert_eq!(memory_body(&local, "peer-rule"), "First peer rule");
+        let head = ".engram/memories/peer-rule/head.json";
+        assert_eq!(sync_file(&local, head), sync_file(&peer, head));
+    }
+    let title = if competing_title {
+        "Resolved title"
+    } else {
+        "Local title"
+    };
+    assert_eq!(local.title(held_id), title);
+    let doc = sync_task_file(&local, held_id);
+    assert_eq!(doc["title"], title);
+    assert_eq!(doc["prerequisites"], serde_json::json!([prerequisite_id.0]));
+    let prepared = sync_head(&local);
+    assert!(sync().status.success());
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer_tip);
+}
+
+#[test]
+fn one_command_keeps_the_comparison_for_a_retained_task_edited_on_both_hosts() {
+    for advanced in [false, true] {
+        check_retained_comparison(advanced);
+    }
+}
+
+fn check_retained_comparison(advanced: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(fixture.path(), true);
     let held_ref = held.0.to_string();
     let tip = remote_tip(&remote);
     local.work(&["update", &held_ref, "--title", "Local  title"]);
@@ -489,14 +1370,731 @@ fn one_command_keeps_the_comparison_for_a_retained_task_edited_on_both_hosts() {
     assert_eq!(inline[0]["incoming"]["title"], "Held on peer");
 
     let directory = fixture.path().join("comparison");
-    let output = ordinary_sync_output(&local, &["--comparison-dir", directory.to_str().unwrap()]);
+    let output = sync_cli(
+        &local,
+        &["sync"],
+        &["--no-push", "--comparison-dir", directory.to_str().unwrap()],
+    );
     assert!(!output.status.success(), "{output:?}");
+    for diagnostic in [error.as_str(), &String::from_utf8_lossy(&output.stderr)] {
+        assert!(diagnostic.contains("release"), "{diagnostic}");
+        assert!(!diagnostic.contains("--task-resolution"), "{diagnostic}");
+    }
     let manifest = directory.join(&tip).join("resolution.json");
     let comparison: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
     assert_eq!(comparison["overlaps"], serde_json::json!(inline));
     assert_eq!(remote_tip(&remote), tip);
     assert_eq!(sync_head(&local), tip);
     assert_eq!(local.title(held), "Local  title");
+    assert!(!error.contains("--resolve-conflict"), "{error}");
+
+    local.work(&[
+        "update",
+        &held_ref,
+        "--release",
+        "--reason",
+        "Compare the edits",
+    ]);
+    if advanced {
+        peer.add_ref("Peer addition after release");
+        publish_peer_edit(&peer, true, "Advance the checkout beside the held edit");
+        local.merge_from(&peer);
+    }
+    let open = |ours: &str, name: &str| {
+        let saved = fixture.path().join(name);
+        let output = sync_cli(
+            &local,
+            &["sync"],
+            &["--no-push", "--comparison-dir", saved.to_str().unwrap()],
+        );
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success() && message.contains("--resolve-conflict"),
+            "{message}"
+        );
+        let id = conflict_id_from_stderr(&message);
+        let private_rows = |directory: &Path, diagnostic: &str| {
+            assert!(diagnostic.contains(&id) && diagnostic.contains(&held_ref));
+            for body in [
+                ours,
+                "Held on peer",
+                "git_task_conflicts=",
+                "task_text_overlaps=",
+            ] {
+                assert!(!diagnostic.contains(body), "{diagnostic}");
+            }
+            let bytes = fs::read(directory.join("git_task_conflicts.json")).unwrap();
+            serde_json::from_slice::<Vec<Value>>(&bytes).unwrap()
+        };
+        let rows = private_rows(&saved, &message);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task"], held_ref);
+        for (side, title) in [
+            ("base", "Held"),
+            ("local", ours),
+            ("incoming", "Held on peer"),
+        ] {
+            let doc: Value = serde_json::from_str(rows[0][side].as_str().unwrap()).unwrap();
+            assert_eq!(doc["title"], title);
+        }
+        let mut choice: Value =
+            serde_json::from_str(rows[0]["incoming"].as_str().unwrap()).unwrap();
+        choice["title"] = Value::from("Resolved planning");
+        let file = local
+            .checkout()
+            .join(".engram-conflicts")
+            .join(&id)
+            .join(format!(".engram/tasks/{held_ref}.json"));
+        fs::write(&file, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+        let retry_dir = saved.with_extension("retry");
+        let mut flags = vec!["--no-push"];
+        if advanced {
+            flags.extend(["--comparison-dir", retry_dir.to_str().unwrap()]);
+        }
+        let retry = sync_cli(&local, &["sync"], &flags);
+        assert!(!retry.status.success());
+        let report = String::from_utf8(retry.stderr).unwrap();
+        let redisplayed = if advanced {
+            private_rows(&retry_dir, &report)
+        } else {
+            serde_json::from_str(report.split_once("git_task_conflicts=").unwrap().1).unwrap()
+        };
+        assert_eq!(redisplayed, rows);
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            serde_json::to_vec_pretty(&choice).unwrap()
+        );
+        id
+    };
+    let resolve = |id: &str| sync_cli(&local, &["sync"], &["--resolve-conflict", id, "--no-push"]);
+    let id = open("Local  title", "released");
+    local.work(&["update", &held_ref, "--title", "Later local title"]);
+    let stale = resolve(&id);
+    let message = String::from_utf8(stale.stderr).unwrap();
+    assert!(
+        !stale.status.success() && message.contains("--keep-files"),
+        "{message}"
+    );
+    assert_eq!(sync_head(&local), tip);
+    assert_eq!(local.title(held), "Later local title");
+    let abort = sync_cli(
+        &local,
+        &["sync"],
+        &["--abort-conflict", &id, "--keep-files"],
+    );
+    assert!(
+        abort.status.success(),
+        "{}",
+        String::from_utf8_lossy(&abort.stderr)
+    );
+    let resolved = resolve(&open("Later local title", "reopened"));
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    assert_eq!(local.title(held), "Resolved planning");
+    assert_eq!(
+        sync_task_file(&local, held)["prerequisites"],
+        serde_json::json!([sibling.0])
+    );
+    sync_task_id(&local, "Independent change");
+    let prepared = sync_head(&local);
+    let retry = sync_cli(&local, &["sync"], &["--no-push"]);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+    if advanced {
+        let added = sync_task_id(&local, "Peer addition after release");
+        assert_eq!(local.title(added), "Peer addition after release");
+    }
+}
+
+fn stage_pending_restoration(
+    local: &Host,
+    peer: &Host,
+    held: &str,
+    local_title: Option<&str>,
+) -> engram::WorkId {
+    local.work(&["claim", held]);
+    publish_seed(local, peer, false);
+    start_at_confirmed_head(local);
+    let id = sync_task_id(local, "Held");
+    let path = format!(".engram/tasks/{}.json", id.0);
+    peer.git(&["rm", "--", &path]);
+    peer.commit("Remove held task");
+    push(peer);
+    let blocked = sync_cli(local, &["sync"], &["--no-push"]);
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success() && error.contains("active_run"),
+        "{error}"
+    );
+    assert_eq!(sync_head(local), peer.head());
+
+    if let Some(title) = local_title {
+        local.work(&["update", held, "--title", title]);
+    }
+    peer.git(&["restore", "--source=HEAD^", "--", &path]);
+    id
+}
+
+fn release_restoration(local: &Host, held: &str) {
+    local.work(&["update", held, "--release", "--reason", "Ready for sync"]);
+}
+
+#[test]
+fn resolving_a_cycle_preserves_an_untouched_restoration_and_local_edit() {
+    check_cycle_beside_restoration(Some("Local edit"), None);
+}
+
+#[test]
+fn resolving_a_cycle_admits_a_peer_rename_of_an_untouched_restoration() {
+    check_cycle_beside_restoration(None, Some("New peer title"));
+}
+
+fn check_cycle_beside_restoration(local_title: Option<&str>, peer_advance: Option<&str>) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    let first = local.add_ref("First");
+    let second = local.add_ref("Second");
+    let id = stage_pending_restoration(&local, &peer, &held, local_title);
+    release_restoration(&local, &held);
+    let [first_id, second_id] = sync_task_ids(&local, ["First", "Second"]);
+    local.work(&["update", &first, "--after", &second]);
+    let second_path = format!(".engram/tasks/{}.json", second_id.0);
+    let mut doc = peer.task_file(second_id);
+    doc["prerequisites"] = serde_json::json!([first_id.0]);
+    fs::write(
+        peer.data().join(&second_path),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+    peer.commit("Restore Held and introduce the opposite prerequisite");
+    push(&peer);
+
+    let directory = fixture.path().join("graph");
+    let open = sync_cli(
+        &local,
+        &["sync"],
+        &["--no-push", "--comparison-dir", directory.to_str().unwrap()],
+    );
+    let message = String::from_utf8_lossy(&open.stderr);
+    assert!(
+        !open.status.success() && message.contains("--resolve-conflict"),
+        "{message}"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    assert!(!message.contains("git_task_conflicts="), "{message}");
+    assert!(
+        message.contains("failed validation") && message.contains("validation.json"),
+        "{message}"
+    );
+    let detail: String =
+        serde_json::from_slice(&fs::read(directory.join("validation.json")).unwrap()).unwrap();
+    assert!(
+        !detail.is_empty() && !message.contains(&detail),
+        "{message}"
+    );
+    let rows: Vec<Value> =
+        serde_json::from_slice(&fs::read(directory.join("git_task_conflicts.json")).unwrap())
+            .unwrap();
+    for task in [id, first_id, second_id] {
+        assert!(
+            rows.iter().any(|row| row["task"] == task.0.to_string()),
+            "{message}"
+        );
+    }
+    // Fix only Second. Held is visible for graph review but has no
+    // operator choice that could compete with either host's title.
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    fs::copy(local.data().join(&second_path), dir.join(&second_path)).unwrap();
+    if local_title.is_some() {
+        // Redisplay the original constraint even after the edit fixed it.
+        let retry_dir = fixture.path().join("graph-retry");
+        let retry = sync_cli(
+            &local,
+            &["sync"],
+            &["--no-push", "--comparison-dir", retry_dir.to_str().unwrap()],
+        );
+        let report = String::from_utf8_lossy(&retry.stderr);
+        assert!(
+            !retry.status.success() && report.contains(&conflict),
+            "{report}"
+        );
+        let reason: String =
+            serde_json::from_slice(&fs::read(retry_dir.join("validation.json")).unwrap()).unwrap();
+        assert!(
+            reason.contains("cycle") && !report.contains(&reason),
+            "{reason} {report}"
+        );
+        assert_eq!(
+            fs::read(dir.join(&second_path)).unwrap(),
+            fs::read(local.data().join(&second_path)).unwrap()
+        );
+    }
+    if let Some(title) = peer_advance {
+        let mut restored = peer.task_file(id);
+        restored["title"] = title.into();
+        fs::write(
+            peer.data().join(format!(".engram/tasks/{}.json", id.0)),
+            serde_json::to_vec_pretty(&restored).unwrap(),
+        )
+        .unwrap();
+        peer.commit("Rename the restored task while the cycle is being resolved");
+        push(&peer);
+    }
+    let resolved = sync_cli(
+        &local,
+        &["sync"],
+        &["--resolve-conflict", &conflict, "--no-push"],
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let expected = local_title.or(peer_advance).unwrap();
+    assert_eq!(local.title(id), expected);
+    assert_eq!(sync_task_id(&local, expected), id);
+    assert_eq!(
+        sync_task_file(&local, first_id)["prerequisites"],
+        serde_json::json!([second_id.0])
+    );
+    assert_eq!(
+        sync_task_file(&local, second_id)["prerequisites"],
+        local.task_file(second_id)["prerequisites"]
+    );
+    let prepared = sync_head(&local);
+    assert!(sync_cli(&local, &["sync"], &["--no-push"]).status.success());
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn released_restoration_merges_compatible_edits_and_exports_a_deferred_dependent() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held = local.add_ref("Held");
+    local.add_ref("Prerequisite");
+    let id = stage_pending_restoration(&local, &peer, &held, Some("Local title"));
+    release_restoration(&local, &held);
+    let dependent = local.add_ref("Dependent");
+    local.work(&["update", &dependent, "--after", &held]);
+
+    let prerequisite = sync_task_id(&peer, "Prerequisite");
+    // Keep the exporter's field order so Git sees only the new edge.
+    let path = peer.data().join(format!(".engram/tasks/{}.json", id.0));
+    let mut restored: engram::task_sync::TaskDocument =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    restored.prerequisites.push(prerequisite);
+    let mut bytes = serde_json::to_vec_pretty(&restored).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, bytes).unwrap();
+    peer.commit("Restore held task with a prerequisite");
+    push(&peer);
+
+    let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
+    let merged = sync();
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    let [renamed, child] = sync_task_ids(&local, ["Local title", "Dependent"]);
+    assert_eq!(renamed, id);
+    assert_eq!(local.title(id), "Local title");
+    assert_eq!(
+        sync_task_file(&local, id)["prerequisites"],
+        serde_json::json!([prerequisite.0])
+    );
+    assert_eq!(
+        sync_task_file(&local, child)["prerequisites"],
+        serde_json::json!([id.0])
+    );
+    let prepared = sync_head(&local);
+    assert!(sync().status.success());
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn released_edit_survives_a_peer_restoration_after_pending_deletion() {
+    for (competing, advanced) in [(false, false), (true, false), (true, true)] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        let held = local.add_ref("Held");
+        let id = stage_pending_restoration(&local, &peer, &held, Some("Local edit"));
+        let dependent = local.add_ref("Dependent");
+        local.work(&["update", &dependent, "--after", &held]);
+        let path = format!(".engram/tasks/{}.json", id.0);
+        if competing {
+            let mut doc = peer.task_file(id);
+            doc["title"] = "Peer edit".into();
+            fs::write(
+                peer.data().join(&path),
+                serde_json::to_vec_pretty(&doc).unwrap(),
+            )
+            .unwrap();
+        }
+        peer.commit("Restore the pending task");
+        push(&peer);
+
+        if advanced {
+            local.merge_from(&peer);
+        }
+        // The restoration is already available, but SQLite still has
+        // a live claimant and its unpublished title. Retry after release
+        // with the same two operands, including a competing peer edit.
+        let before = sync_head(&local);
+        let mut flags = vec!["--no-push"];
+        let directory = fixture.path().join("private-hold");
+        if competing {
+            flags.extend(["--comparison-dir", directory.to_str().unwrap()]);
+        }
+        let blocked = sync_cli(&local, &["sync"], &flags);
+        let message = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            !blocked.status.success()
+                && message.contains("active_run")
+                && message.contains("release")
+                && message.contains(&id.0.to_string())
+                && !message.contains("--rebuild")
+                && !message.contains("--resolve-conflict")
+                && !message.contains("Local edit")
+                && !message.contains("Peer edit"),
+            "{message}"
+        );
+        assert!(!message.contains("--task-resolution"), "{message}");
+        assert!(blocked.stdout.is_empty());
+        if competing {
+            let folder = directory.join(peer.head());
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(folder.join("resolution.json")).unwrap()).unwrap();
+            let overlaps = manifest["overlaps"].as_array().unwrap();
+            assert_eq!(overlaps.len(), 1);
+            let row = &overlaps[0];
+            assert_eq!(row["task"], id.0.to_string());
+            assert_eq!(row["incoming_commit"], peer.head());
+            for (side, title) in [
+                ("base", "Held"),
+                ("local", "Local edit"),
+                ("incoming", "Peer edit"),
+            ] {
+                let bytes = fs::read(folder.join(side).join(format!("{}.json", id.0))).unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(doc["title"], title);
+                assert_eq!(doc, row[side]);
+            }
+            // With no comparison directory, both paths report the same
+            // bounded operands inline while the claim is still live.
+            let retry = sync_cli(&local, &["sync"], &["--no-push"]);
+            let report = String::from_utf8_lossy(&retry.stderr);
+            assert!(
+                !retry.status.success()
+                    && report.contains("active_run")
+                    && report.contains("release")
+                    && !report.contains("--task-resolution")
+                    && !report.contains("--resolve-conflict")
+                    && !report.contains("--rebuild"),
+                "{report}"
+            );
+            let (_, json) = report.split_once("task_text_overlaps=").unwrap();
+            let inline: Vec<Value> =
+                serde::Deserialize::deserialize(&mut serde_json::Deserializer::from_str(json))
+                    .unwrap();
+            assert_eq!(&inline, overlaps);
+        } else {
+            assert!(!message.contains("task_text_overlaps="), "{message}");
+        }
+        assert_eq!(sync_head(&local), before);
+        assert_eq!(local.title(id), "Local edit");
+        assert_eq!(remote_tip(&remote), peer.head());
+        release_restoration(&local, &held);
+
+        let mut output = sync_cli(&local, &["sync"], &["--no-push"]);
+        let expected = if competing {
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && message.contains("--resolve-conflict"),
+                "{message}"
+            );
+            let conflict = conflict_id_from_stderr(&message);
+            let details = message.split_once("git_task_conflicts=").unwrap().1;
+            let rows: Vec<Value> = serde_json::from_str(details).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["task"], id.0.to_string());
+            let doc = |side: &str| {
+                serde_json::from_str::<Value>(rows[0][side].as_str().unwrap()).unwrap()
+            };
+            assert_eq!(doc("base")["title"], "Held");
+            assert_eq!(doc("local")["title"], "Local edit");
+            let mut choice = doc("incoming");
+            assert_eq!(choice["title"], "Peer edit");
+            choice["title"] = "Resolved edit".into();
+            let file = local
+                .checkout()
+                .join(".engram-conflicts")
+                .join(&conflict)
+                .join(&path);
+            fs::write(file, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+            output = sync_cli(
+                &local,
+                &["sync"],
+                &["--resolve-conflict", &conflict, "--no-push"],
+            );
+            "Resolved edit"
+        } else {
+            "Local edit"
+        };
+        assert!(
+            output.status.success(),
+            "competing={competing} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(local.title(id), expected);
+        assert_eq!(sync_task_file(&local, id)["title"], expected);
+        assert_eq!(
+            sync_task_file(&local, sync_task_id(&local, "Dependent"))["prerequisites"],
+            serde_json::json!([id.0])
+        );
+        let prepared = sync_head(&local);
+        assert!(sync_cli(&local, &["sync"], &["--no-push"]).status.success());
+        assert_eq!(sync_head(&local), prepared);
+        assert_eq!(remote_tip(&remote), peer.head());
+    }
+}
+
+#[test]
+fn released_overlap_and_private_conflict_share_one_editable_continuation() {
+    for reverted in [false, true] {
+        check_released_overlap_and_private_conflict(reverted, true);
+    }
+}
+
+#[test]
+fn released_retry_includes_unexported_sibling_conflicts_before_import() {
+    for reverted in [false, true] {
+        check_released_overlap_and_private_conflict(reverted, false);
+    }
+}
+
+fn check_released_overlap_and_private_conflict(reverted: bool, prepare_first: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(fixture.path(), false);
+    let sibling_id = sibling;
+    let sibling = sibling.0.to_string();
+    local.work(&["update", &sibling, "--title", "Private sibling"]);
+    if prepare_first {
+        let prepared = sync_cli(&local, &["sync"], &["--no-push"]);
+        assert_eq!(prepared.status.code(), Some(3), "{prepared:?}");
+    }
+    let before = sync_head(&local);
+    assert_eq!(before != peer.head(), prepare_first);
+
+    let id = held.0.to_string();
+    local.work(&["update", &id, "--title", "Local edit"]);
+    local.work(&["update", &id, "--release", "--reason", "Ready for sync"]);
+    peer.work(&["update", &sibling, "--title", "Incoming sibling"]);
+    publish_peer_edit(&peer, false, "Compete with private sibling edit");
+
+    if reverted {
+        let path = format!(".engram/tasks/{id}.json");
+        fs::copy(local.data().join(&path), peer.data().join(&path)).unwrap();
+        peer.commit("Retract the held change alongside the sibling conflict");
+        push(&peer);
+    }
+    let output = sync_cli(&local, &["sync"], &["--no-push"]);
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{message}");
+    assert!(message.contains("--resolve-conflict"), "{message}");
+    let tip = sync_head(&local);
+    assert_eq!(tip == before, prepare_first);
+    assert_eq!(
+        sync_task_file(&local, sibling_id)["title"],
+        "Private sibling"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    let details = message.split_once("git_task_conflicts=").unwrap().1;
+    let rows: Vec<Value> = serde_json::from_str(details).unwrap();
+    assert_eq!(rows.len(), if reverted { 1 } else { 2 }, "{message}");
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    for (task, base, ours, theirs, chosen) in [
+        (&id, "Held", "Local edit", "Held on peer", "Resolved held"),
+        (
+            &sibling,
+            "Sibling",
+            "Private sibling",
+            "Incoming sibling",
+            "Resolved sibling",
+        ),
+    ] {
+        if reverted && task == &id {
+            continue;
+        }
+        let row = rows
+            .iter()
+            .find(|row| row["task"] == task.as_str())
+            .unwrap();
+        let doc = |side: &str| serde_json::from_str::<Value>(row[side].as_str().unwrap()).unwrap();
+        assert_eq!(doc("base")["title"], base);
+        assert_eq!(doc("local")["title"], ours);
+        let mut choice = doc("incoming");
+        assert_eq!(choice["title"], theirs);
+        choice["title"] = Value::from(chosen);
+        let path = dir.join(format!(".engram/tasks/{task}.json"));
+        let markers = fs::read_to_string(&path).unwrap();
+        assert!(
+            markers.contains(ours) && markers.contains(theirs),
+            "{markers}"
+        );
+        fs::write(path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+    }
+    // Both exports can also change the project envelope. Resolve that
+    // listed file just as in an ordinary private-branch text conflict.
+    let envelope = ".engram/project.json";
+    if fs::read_to_string(dir.join(envelope))
+        .unwrap()
+        .contains("<<<<<<<")
+    {
+        assert!(message.contains(&format!("edit={envelope}")), "{message}");
+        let parent = message
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("local_parent="))
+            .unwrap();
+        assert_eq!(parent, tip);
+        let bytes =
+            data_worktree::git(local.checkout(), &["show", &format!("{parent}:{envelope}")]);
+        fs::write(dir.join(envelope), bytes).unwrap();
+    }
+    assert_eq!(local.title(held), "Local edit");
+    assert_eq!(sync_head(&local), tip);
+    let retry = sync_cli(&local, &["sync"], &["--no-push"]);
+    let report = String::from_utf8_lossy(&retry.stderr);
+    assert_eq!(report.split_once("git_task_conflicts=").unwrap().1, details);
+    let resolved = sync_cli(
+        &local,
+        &["sync"],
+        &["--resolve-conflict", &conflict, "--no-push"],
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    assert_eq!(local.title(sibling_id), "Resolved sibling");
+    let expected_title = if reverted {
+        "Local edit"
+    } else {
+        "Resolved held"
+    };
+    assert_eq!(local.title(held), expected_title);
+    let document = sync_task_file(&local, held);
+    assert_eq!(document["title"], expected_title);
+    if reverted {
+        assert_eq!(
+            document["prerequisites"],
+            local.task_file(held)["prerequisites"]
+        );
+    } else {
+        assert_eq!(document["prerequisites"], serde_json::json!([sibling_id.0]));
+    }
+    let prepared = sync_head(&local);
+    assert!(sync_cli(&local, &["sync"], &["--no-push"]).status.success());
+    assert_eq!(sync_head(&local), prepared);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn released_resolution_rechecks_a_choice_back_to_the_import_parent() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote, held, _) = retained_planning_hosts(fixture.path(), false);
+    let independent = sync_task_id(&local, "Admitted beside the hold");
+    let before = sync_head(&local);
+    let id = held.0.to_string();
+    local.work(&["update", &id, "--title", "Local edit"]);
+    local.work(&["update", &id, "--release", "--reason", "Ready for sync"]);
+    let other = independent.0.to_string();
+    peer.work(&["update", &other, "--title", "Peer rename"]);
+    publish_peer_edit(&peer, false, "Rename an independent task beside Held");
+
+    let open = sync_cli(&local, &["sync"], &["--no-push"]);
+    let message = String::from_utf8_lossy(&open.stderr);
+    assert!(
+        !open.status.success() && message.contains("--resolve-conflict"),
+        "{message}"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    let path = format!(".engram/tasks/{other}.json");
+    let staged: Value = serde_json::from_slice(&fs::read(dir.join(&path)).unwrap()).unwrap();
+    assert_eq!(staged["title"], "Peer rename");
+    // Accept the held peer edit, but deliberately undo the independent
+    // rename. This choice leaves no delta from the actual private parent.
+    let held_path = format!(".engram/tasks/{id}.json");
+    fs::copy(peer.data().join(&held_path), dir.join(&held_path)).unwrap();
+    let selected = sync_file(&local, &path);
+    fs::write(dir.join(&path), &selected).unwrap();
+    local.work(&["update", &other, "--title", "Concurrent local rename"]);
+    let stale = sync_cli(
+        &local,
+        &["sync"],
+        &["--resolve-conflict", &conflict, "--no-push"],
+    );
+    let error = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        !stale.status.success()
+            && error.contains("stale conflict resolution")
+            && error.contains(&other),
+        "{error}"
+    );
+    assert_eq!(fs::read(dir.join(&path)).unwrap(), selected);
+    assert_eq!(local.title(independent), "Concurrent local rename");
+    assert_eq!(local.title(held), "Local edit");
+    assert_eq!(sync_head(&local), before);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn one_command_keeps_local_planning_when_peer_reverts_a_released_edit() {
+    for advanced in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote, held, _) = retained_planning_hosts(fixture.path(), false);
+        let id = held.0.to_string();
+        local.work(&["update", &id, "--title", "Local edit"]);
+        local.work(&["update", &id, "--release", "--reason", "Ready for sync"]);
+        let path = format!(".engram/tasks/{id}.json");
+        fs::copy(local.data().join(&path), peer.data().join(&path)).unwrap();
+        peer.commit("Restore the agreed task file");
+        push(&peer);
+        if advanced {
+            local.merge_from(&peer);
+        }
+        let sync = || {
+            let output = sync_cli(&local, &["sync"], &["--no-push"]);
+            assert!(
+                output.status.success(),
+                "advanced={advanced} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            sync_head(&local)
+        };
+        let prepared = sync();
+        assert_eq!(local.title(held), "Local edit");
+        let document = sync_task_file(&local, held);
+        assert_eq!(document["title"], "Local edit");
+        assert_eq!(
+            document["prerequisites"],
+            local.task_file(held)["prerequisites"]
+        );
+        assert_eq!(sync(), prepared);
+        assert_eq!(remote_tip(&remote), peer.head());
+    }
 }
 
 #[test]
@@ -640,10 +2238,546 @@ fn conflict_with_memory_enablement(
     )
 }
 
+fn sync_cli_in(root: &Path, local: &Host) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_engram"));
+    command
+        .current_dir(root)
+        .env_remove("ENGRAM_HOME")
+        .env_remove("ENGRAM_ACTOR_CONTEXT")
+        .env_remove("ENGRAM_ACTOR_ID")
+        .env_remove("ENGRAM_SESSION_ID")
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("ENGRAM_TEST_DISABLE_SOURCE_DEADLINE", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            local.checkout().join(".gitconfig-absent"),
+        );
+    command
+}
+
+fn printed_sync_args(message: &str) -> Vec<String> {
+    // The formatter quotes the whole --flag=value word. These fixed
+    // fixture paths have no embedded quotes, whitespace or escapes.
+    printed_command(message, "engram ")
+        .into_iter()
+        .map(
+            |arg| match arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                Some(value) => value.to_owned(),
+                None => arg,
+            },
+        )
+        .collect()
+}
+
+#[test]
+fn one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_advance() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = confirmed_hosts(fixture.path());
+    let task = sync_task_id(&local, "Shared task");
+    let id = task.0.to_string();
+    let path = format!(".engram/tasks/{id}.json");
+    local.work(&["update", &id, "--title", "Local"]);
+    peer.work(&["update", &id, "--title", "Incoming"]);
+    publish_peer_edit(&peer, false, "Peer edit");
+    local.merge_from(&peer);
+    assert!(
+        !String::from_utf8(data_worktree::git(
+            local.checkout(),
+            &["for-each-ref", "refs/engram/data/engram-data"]
+        ))
+        .unwrap()
+        .contains("refs/engram/data/engram-data")
+    );
+    // Relative selectors remain shell-independent in the printed command.
+    // No implicit home or marker is available when running it verbatim.
+    let cli = || sync_cli_in(fixture.path(), &local);
+    let open = || {
+        let out = cli()
+            .args([
+                "--home",
+                "home-local",
+                "--project-file",
+                "local/.engram-project",
+                "sync",
+                "--actor-id",
+                "operator",
+                "--session-id",
+                "sync-operator",
+                "--actor-context",
+                "fixture-context",
+                "--source-skill",
+                "fixture-skill",
+                "--origin-machine=-lab",
+                "--no-push",
+                "--include-memories",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{message}");
+        let conflict = conflict_id_from_stderr(&message);
+        let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+        assert!(message.contains(&path), "{message}");
+        let resume = printed_sync_args(&message);
+        assert!(
+            resume.iter().any(|arg| arg == "--home=home-local"),
+            "{message}"
+        );
+        assert!(
+            resume
+                .iter()
+                .any(|arg| arg == "--project-file=local/.engram-project")
+        );
+        for expected in [
+            "--actor-id=operator",
+            "--session-id=sync-operator",
+            "--actor-context=fixture-context",
+            "--source-skill=fixture-skill",
+            "--origin-machine=-lab",
+        ] {
+            assert!(resume.iter().any(|arg| arg == expected), "{message}");
+        }
+        assert!(resume.iter().any(|arg| arg == "--no-push"));
+        assert!(resume.iter().any(|arg| arg == "--include-memories"));
+        let (_, details) = message.split_once("git_task_conflicts=").unwrap();
+        let rows: Value = serde_json::from_str(details).unwrap();
+        assert_eq!(rows[0]["task"], id);
+        for (side, title) in [
+            ("base", "Shared task"),
+            ("local", "Local"),
+            ("incoming", &peer.title(task)),
+        ] {
+            let document: Value = serde_json::from_str(rows[0][side].as_str().unwrap()).unwrap();
+            assert_eq!(document["title"], title);
+        }
+        fs::write(
+            dir.join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+        (conflict, dir.join(&path), resume)
+    };
+    let (conflict, file, args) = open();
+    let local_tip = sync_head(&local);
+    let mut choice = sync_task_file(&local, task);
+    choice["title"] = "Combined".into();
+    let edited = serde_json::to_vec_pretty(&choice).unwrap();
+    choice["prerequisites"] = serde_json::json!([id]);
+    fs::write(&file, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+    let resume = |args: &[String]| cli().args(args).output().unwrap();
+    let invalid = resume(&args);
+    assert!(!invalid.status.success());
+    assert_eq!(sync_head(&local), local_tip);
+    assert_eq!(remote_tip(&remote), peer.head());
+    assert_eq!(local.title(task), "Local");
+    // Choosing the original local bytes makes the resolved Git delta
+    // empty, but a newer local edit still invalidates that decision.
+    let original = sync_file(&local, &path);
+    fs::write(&file, &original).unwrap();
+    local.work(&["update", &id, "--title", "New local edit"]);
+    let stale_local = resume(&args);
+    let error = String::from_utf8_lossy(&stale_local.stderr);
+    assert!(
+        !stale_local.status.success()
+            && error.contains("stale conflict resolution")
+            && error.contains(&id),
+        "{error}"
+    );
+    assert_eq!(local.title(task), "New local edit");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(sync_head(&local), local_tip);
+    local.work(&["update", &id, "--title", "Local"]);
+    fs::write(&file, &edited).unwrap();
+    peer.work(&["update", &id, "--title", "Incoming revised"]);
+    publish_peer_edit(&peer, false, "Revise before resolution");
+    let stale = resume(&args);
+    let error = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        !stale.status.success() && error.contains("stale conflict resolution"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), edited);
+    assert_eq!(sync_head(&local), local_tip);
+    assert_eq!(local.title(task), "Local");
+    let abort = sync_cli(
+        &local,
+        &["sync"],
+        &["--abort-conflict", &conflict, "--keep-files"],
+    );
+    assert!(
+        abort.status.success(),
+        "{}",
+        String::from_utf8_lossy(&abort.stderr)
+    );
+
+    // Retrying after abort sees the confirmed local export and the
+    // checkout still naming the other parent, exactly as before merge.
+    assert_eq!(sync_head(&local), local_tip);
+    assert_ne!(local.head(), local_tip);
+    let (_, next, args) = open();
+    // The new file has no path overlap with a removal, but it needs the
+    // ID about to be retired. The rejected choice must remain editable.
+    fs::remove_file(&next).unwrap();
+    let extra = peer.add_ref("New dependent");
+    peer.work(&["update", &extra, "--after", &id]);
+    publish_peer_edit(&peer, false, "Add task requiring the conflicted task");
+    let incompatible = resume(&args);
+    let error = String::from_utf8_lossy(&incompatible.stderr);
+    assert!(
+        !incompatible.status.success()
+            && error.contains("stale conflict resolution")
+            && error.contains("incompatible with the resolved graph"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), local_tip);
+    assert_eq!(local.title(task), "Local");
+    assert!(!next.exists());
+
+    // A new local child read during graph validation has no Git
+    // operand. Keeping its parent makes the same advance compatible.
+    let local_child = local.add_ref_under("Added during resolution", Some(&id));
+    fs::copy(&file, next).unwrap();
+    let resolved = resume(&args);
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(receipt["pushed"], false);
+    assert_eq!(remote_tip(&remote), peer.head());
+    assert_eq!(local.title(task), "Combined");
+    assert_eq!(title_ref(&local, &extra), "New dependent");
+    assert_eq!(fs::read(&file).unwrap(), edited);
+    run_sync(&local, &[]);
+    let received = sync_cli(&peer, &["sync"], &[]);
+    assert!(
+        received.status.success(),
+        "{}",
+        String::from_utf8_lossy(&received.stderr)
+    );
+    let peer_receipt: Value = serde_json::from_slice(&received.stdout).unwrap();
+    assert!(peer_receipt.get("held_tasks").is_none(), "{peer_receipt}");
+    assert_eq!(peer.title(task), "Combined");
+    assert_eq!(title_ref(&peer, &local_child), "Added during resolution");
+}
+
+#[test]
+fn one_command_skips_intermediate_checkout_removal_on_migration_and_adoption() {
+    for established in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        local.add_ref("Restored task");
+        // Exercise both task-only fetch and the existing memory prefetch.
+        let memories = established;
+        publish_seed(&local, &peer, memories);
+        if established {
+            start_at_confirmed_head(&local);
+        }
+        let id = sync_task_id(&local, "Restored task");
+        let path = format!(".engram/tasks/{}.json", id.0);
+        peer.git(&["rm", "--", &path]);
+        peer.commit("Remove task at the intermediate checkout");
+        push(&peer);
+        local.merge_from(&peer);
+        let checkout = local.head();
+        peer.git(&["restore", "--source=HEAD^", "--", &path]);
+        peer.commit("Restore the original UUID at the remote tip");
+        push(&peer);
+
+        let prepared = sync_cli(&local, &["sync"], &["--no-push"]);
+        assert!(
+            prepared.status.success(),
+            "established={established}: {}",
+            String::from_utf8_lossy(&prepared.stderr)
+        );
+        assert_eq!(local.head(), checkout);
+        assert_eq!(sync_head(&local), peer.head());
+        assert_eq!(remote_tip(&remote), peer.head());
+        let database = project_database_path(&local.home, &ProjectId(PROJECT.into()));
+        let item = SqliteStore::open(&database)
+            .unwrap()
+            .get_work_item(id)
+            .unwrap();
+        assert_eq!(item.lifecycle, engram::WorkLifecycle::Open);
+        assert_eq!(item.title, "Restored task");
+        assert_eq!(
+            sync_file(&local, &path),
+            fs::read(peer.data().join(&path)).unwrap()
+        );
+        assert_eq!(run_sync(&local, &["--no-push"])["local_head"], peer.head());
+    }
+}
+
+#[test]
+fn one_command_rechecks_an_edit_reverting_a_clean_merge_to_incoming() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let a = local.add_ref("A");
+    let b = local.add_ref("B");
+    publish_seed(&local, &peer, false);
+    let [first, second] = sync_task_ids(&local, ["A", "B"]);
+    local.work(&["update", &a, "--title", "Local A"]);
+    local.work(&["update", &b, "--title", "Local B"]);
+    peer.work(&["update", &a, "--title", "Peer A"]);
+    publish_peer_edit(&peer, false, "Compete only on A");
+    let stopped = sync_cli(&local, &["sync"], &["--no-push"]);
+    let message = String::from_utf8(stopped.stderr).unwrap();
+    assert!(!stopped.status.success(), "{message}");
+    let id = conflict_id_from_stderr(&message);
+    let dir = local.checkout().join(".engram-conflicts").join(&id);
+    let before = sync_head(&local);
+    let clean = format!(".engram/tasks/{}.json", second.0);
+    assert_eq!(
+        fs::read(dir.join(&clean)).unwrap(),
+        sync_file(&local, &clean)
+    );
+    let original = fs::read(peer.data().join(&clean)).unwrap();
+    assert_ne!(original, sync_file(&local, &clean));
+    for path in [
+        format!(".engram/tasks/{}.json", first.0),
+        clean.clone(),
+        ".engram/project.json".to_owned(),
+    ] {
+        fs::copy(peer.data().join(&path), dir.join(path)).unwrap();
+    }
+    peer.work(&["update", &b, "--title", "New peer B"]);
+    publish_peer_edit(&peer, false, "Change B while the agent is editing");
+    let refused = sync_cli(&local, &["sync"], &["--no-push", "--resolve-conflict", &id]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && error.contains("stale conflict resolution")
+            && error.contains(&clean),
+        "{error}"
+    );
+    assert_eq!(fs::read(dir.join(clean)).unwrap(), original);
+    assert_eq!(sync_head(&local), before);
+    assert_eq!(local.title(second), "Local B");
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn private_replay_keeps_invalid_peer_memory_state_out_of_both_streams() {
+    check_invalid_peer_memory(MemoryTransition::Replay);
+}
+
+#[test]
+fn private_checkout_keeps_invalid_peer_memory_state_out_of_both_streams() {
+    check_invalid_peer_memory(MemoryTransition::Migration);
+    check_invalid_peer_memory(MemoryTransition::Adoption);
+}
+
+#[derive(Clone, Copy)]
+enum MemoryTransition {
+    Replay,
+    Migration,
+    Adoption,
+}
+
+fn check_invalid_peer_memory(transition: MemoryTransition) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = memory_hosts(fixture.path());
+    let reference = "refs/engram/data/engram-data";
+    for host in [&local, &peer] {
+        host.git(&["merge", "--ff-only", reference]);
+    }
+    let task = sync_task_id(&local, "Warmup task");
+    match transition {
+        MemoryTransition::Replay => {
+            // Recreate the gap after the ref update but before SQLite commits.
+            local.git(&["rm", "--", &format!(".engram/tasks/{}.json", task.0)]);
+            local.commit("Remove task");
+            local.git(&["update-ref", reference, "HEAD"]);
+        }
+        MemoryTransition::Migration => {
+            // This isolated store has the confirmed import but no private ref.
+            local.git(&["update-ref", "-d", reference, "HEAD"]);
+        }
+        MemoryTransition::Adoption => {}
+    }
+    let pending = local.head();
+    let private_ref = || data_worktree::git(local.checkout(), &["for-each-ref", reference]);
+    let before = private_ref();
+    let path = peer.data().join(".engram/memories/rule/head.json");
+    let mut head: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let private = "private-invalid-remote-state";
+    head["head"]["state"] = private.into();
+    fs::write(path, serde_json::to_vec_pretty(&head).unwrap()).unwrap();
+    peer.commit("Invalid peer memory state");
+    push(&peer);
+    if !matches!(transition, MemoryTransition::Replay) {
+        local.merge_from(&peer);
+        assert_eq!(local.head(), peer.head());
+    }
+
+    let directory = fixture.path().join("private");
+    let result = sync_cli(
+        &local,
+        &["sync"],
+        &["--no-push", "--comparison-dir", directory.to_str().unwrap()],
+    );
+    let report = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success()
+            && report.contains(&pending)
+            && report.contains(&peer.head())
+            && report.contains("validation.json")
+            && !report.contains(private)
+            && !String::from_utf8_lossy(&result.stdout).contains(private),
+        "{report}"
+    );
+    let detail: String =
+        serde_json::from_slice(&fs::read(directory.join("validation.json")).unwrap()).unwrap();
+    assert!(
+        detail.contains(private) && detail.contains("invalid memory head JSON"),
+        "{detail}"
+    );
+    assert_eq!(local.title(task), "Warmup task");
+    assert_eq!(memory_body(&local, "rule"), "steady rule v1");
+    assert_eq!(private_ref(), before);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn private_sync_keeps_a_rejected_peer_value_out_of_the_first_comparison_error() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = enrolled_hosts(fixture.path());
+    let task = sync_task_id(&local, "Shared task");
+    let refuse = |name: &str, private: &str| {
+        let directory = fixture.path().join(name);
+        let result = sync_cli(
+            &local,
+            &["sync"],
+            &["--no-push", "--comparison-dir", directory.to_str().unwrap()],
+        );
+        let report = String::from_utf8_lossy(&result.stderr);
+        let prepared = sync_head(&local);
+        assert!(
+            !result.status.success()
+                && report.contains(&prepared)
+                && report.contains(&peer.head())
+                && report.contains("validation.json")
+                && !report.contains("--resolve-conflict")
+                && !report.contains(private)
+                && !String::from_utf8_lossy(&result.stdout).contains(private),
+            "{report}"
+        );
+        let detail: String =
+            serde_json::from_slice(&fs::read(directory.join("validation.json")).unwrap()).unwrap();
+        assert!(detail.contains(private), "{detail}");
+        assert_eq!(local.title(task), "Shared task");
+        assert_eq!(remote_tip(&remote), peer.head());
+    };
+    // A fast-forward checks the project envelope before choosing an
+    // importer. A subsequent divergent merge decodes the task itself.
+    let seed = sync_head(&local);
+    let envelope = ".engram/project.json";
+    let mut invalid: Value = serde_json::from_slice(&sync_file(&peer, envelope)).unwrap();
+    let private = "private-invalid-notes-flag";
+    invalid["profile"]["include_notes"] = private.into();
+    fs::write(
+        peer.data().join(envelope),
+        serde_json::to_vec_pretty(&invalid).unwrap(),
+    )
+    .unwrap();
+    peer.commit("Malformed peer envelope");
+    push(&peer);
+    refuse("profile", private);
+    assert_eq!(sync_head(&local), seed);
+    local.merge_from(&peer);
+    refuse("attached", private);
+    assert_eq!(sync_head(&local), seed);
+    peer.git(&["restore", "--source=HEAD^", "--", envelope]);
+    peer.commit("Repair peer envelope");
+    push(&peer);
+    local.merge_from(&peer);
+    run_sync(&local, &["--no-push"]);
+
+    let path = format!(".engram/tasks/{}.json", task.0);
+    local.add_ref("Independent local addition");
+    let mut invalid = peer.task_file(task);
+    let private = "private-invalid-first-lifecycle";
+    invalid["lifecycle"] = private.into();
+    fs::write(
+        peer.data().join(&path),
+        serde_json::to_vec_pretty(&invalid).unwrap(),
+    )
+    .unwrap();
+    peer.commit("Malformed peer task");
+    push(&peer);
+    refuse("task", private);
+    let added = sync_task_id(&local, "Independent local addition");
+    peer.git(&["restore", "--source=HEAD^", "--", &path]);
+    peer.commit("Repair peer task");
+    push(&peer);
+    run_sync(&local, &["--no-push"]);
+    assert_eq!(sync_task_id(&local, "Independent local addition"), added);
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn one_command_refuses_retiring_a_clean_removal_restored_during_resolution() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let edited = local.add_ref("Edited");
+    local.add_ref("Retained");
+    publish_seed(&local, &peer, false);
+    let [task, retained] = sync_task_ids(&local, ["Edited", "Retained"]);
+    let removed = format!(".engram/tasks/{}.json", retained.0);
+    let path = format!(".engram/tasks/{}.json", task.0);
+    local.work(&["update", &edited, "--title", "Local choice"]);
+    peer.work(&["update", &edited, "--title", "Incoming choice"]);
+    peer.receipt("export", &[]);
+    peer.git(&["rm", "--", &removed]);
+    peer.commit("Change one task and remove another");
+    push(&peer);
+
+    let stopped = sync_cli(&local, &["sync"], &["--no-push"]);
+    let diagnostic = String::from_utf8(stopped.stderr).unwrap();
+    assert!(!stopped.status.success(), "{diagnostic}");
+    let id = conflict_id_from_stderr(&diagnostic);
+    let dir = local.checkout().join(".engram-conflicts").join(&id);
+    assert!(!dir.join(&removed).exists());
+    let before = sync_head(&local);
+    // Resolving to incoming makes incoming..candidate empty for tasks.
+    for file in [path.as_str(), ".engram/project.json"] {
+        fs::copy(peer.data().join(file), dir.join(file)).unwrap();
+    }
+    peer.git(&["restore", "--source=HEAD^", "--", &removed]);
+    peer.commit("Restore task before resolution");
+    push(&peer);
+    let refused = sync_cli(&local, &["sync"], &["--no-push", "--resolve-conflict", &id]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && error.contains(&removed)
+            && error.contains("before its local retirement"),
+        "{error}"
+    );
+    assert_eq!(sync_head(&local), before);
+    assert_eq!(local.title(task), "Local choice");
+    assert_eq!(local.title(retained), "Retained");
+    assert_eq!(remote_tip(&remote), peer.head());
+    assert_eq!(
+        fs::read(dir.join(&path)).unwrap(),
+        fs::read(peer.data().join(&path)).unwrap()
+    );
+}
+
 #[test]
 fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
     let fixture = test_support::temp_home().unwrap();
-    let (local, peer, _) = enrolled_hosts(fixture.path());
+    let (local, peer, _) = confirmed_hosts(fixture.path());
+    // The checkout receives an independent addition before a second
+    // remote commit conflicts with local text. Migration commits the first
+    // import even though the later merge cannot complete.
+    peer.add_ref("Earlier arrival");
+    publish_peer_edit(&peer, false, "First peer advance");
+    let earlier = sync_task_id(&peer, "Earlier arrival");
+    local.merge_from(&peer);
     let task = sync_task_id(&local, "Shared task");
     let task_ref = task.0.to_string();
     let path = format!(".engram/tasks/{task_ref}.json");
@@ -659,6 +2793,32 @@ fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
     let output = ordinary_sync_output(&local, &["--no-push"]);
     let refusal = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{refusal}");
+    assert_eq!(local.title(earlier), "Earlier arrival");
+    let (applied, _) = refusal.split_once("the data merge has conflicts").unwrap();
+    assert!(
+        applied.contains(&legacy_head_before) && applied.contains(&format!("task {}", earlier.0)),
+        "{refusal}"
+    );
+    assert!(!applied.contains(&format!("task {task_ref}")), "{refusal}");
+    // Treat the first response as lost. The durable open conflict must
+    // identify the earlier committed subset again on ordinary retry.
+    // Hide the shared ancestor in the checkout without moving either tip.
+    // Redisplay must still use the complete history seen at opening.
+    let shallow = local.checkout().join(".git/shallow");
+    assert!(!shallow.exists());
+    fs::write(&shallow, format!("{peer_tip}\n")).unwrap();
+    let retry = ordinary_sync_output(&local, &["--no-push"]);
+    fs::remove_file(shallow).unwrap();
+    let report = String::from_utf8(retry.stderr).unwrap();
+    assert!(
+        !retry.status.success() && report.contains("--resolve-conflict"),
+        "{report}"
+    );
+    assert!(
+        report.contains(&legacy_head_before) && report.contains(&format!("task {}", earlier.0)),
+        "{report}"
+    );
+    assert!(!report.contains(&format!("task {task_ref}")), "{report}");
     let conflict_id = conflict_id_from_stderr(&refusal);
     let conflict_wt = local
         .checkout()
@@ -678,6 +2838,8 @@ fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
     assert!(!Path::new(&legacy_git_dir).join("MERGE_HEAD").exists());
 
     let (_, details) = refusal.split_once("git_task_conflicts=").unwrap();
+    assert_eq!(report.split_once("git_task_conflicts=").unwrap().1, details);
+    assert_eq!(conflict_id_from_stderr(&report), conflict_id);
     assert!(details.contains("Local  change"));
     assert!(!details.contains('\u{7f}'));
     assert!(
@@ -727,6 +2889,216 @@ fn one_command_reports_the_unmerged_task_stages_and_keeps_the_git_merge() {
 }
 
 #[test]
+fn one_command_keeps_verified_imports_across_a_second_interrupted_conflict() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = confirmed_hosts(fixture.path());
+    peer.add_ref("Earlier arrival");
+    peer.add_ref("Second dispute");
+    publish_peer_edit(&peer, false, "Earlier arrivals");
+    local.merge_from(&peer);
+    let adopted = local.head();
+    let [first, second, earlier] =
+        sync_task_ids(&peer, ["Shared task", "Second dispute", "Earlier arrival"]);
+    let edit = |id: engram::WorkId, ours: &str, theirs: &str| {
+        let id = id.0.to_string();
+        local.work(&["update", &id, "--title", ours]);
+        peer.work(&["update", &id, "--title", theirs]);
+        publish_peer_edit(&peer, false, theirs);
+    };
+    let stop = |out: Output| {
+        let report = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && report.contains("--resolve-conflict"),
+            "{report}"
+        );
+        assert!(report.contains(&adopted), "{report}");
+        assert_eq!(
+            report.matches(&format!("task {}", earlier.0)).count(),
+            1,
+            "{report}"
+        );
+        report
+    };
+    let choose = |conflict: &str, task: engram::WorkId| {
+        let dir = local.checkout().join(".engram-conflicts").join(conflict);
+        let path = format!(".engram/tasks/{}.json", task.0);
+        fs::write(dir.join(&path), sync_file(&local, &path)).unwrap();
+        fs::write(
+            dir.join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+    };
+    edit(first, "Local first", "Incoming first");
+    let invoke = |args: &[String]| {
+        sync_cli_in(fixture.path(), &local)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let opening = stop(invoke(
+        &[
+            "--home=home-local",
+            "--project-file=local/.engram-project",
+            "sync",
+            "--actor-id=operator",
+            "--session-id=sync-operator",
+            "--json",
+            "--no-push",
+            "--comparison-dir=initial",
+        ]
+        .map(str::to_owned),
+    ));
+    let first_conflict = conflict_id_from_stderr(&opening);
+    let destination = |args: &[String]| {
+        fixture.path().join(
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("--comparison-dir="))
+                .unwrap(),
+        )
+    };
+    let resume = printed_sync_args(&opening);
+    let first_dir = destination(&resume);
+    assert!(!first_dir.exists());
+    choose(&first_conflict, first);
+    let file = local
+        .checkout()
+        .join(".engram-conflicts")
+        .join(&first_conflict)
+        .join(format!(".engram/tasks/{}.json", first.0));
+    let mut invalid = sync_task_file(&local, first);
+    let private_value = "private-invalid-lifecycle";
+    invalid["lifecycle"] = private_value.into();
+    fs::write(&file, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
+    let before = sync_head(&local);
+    let refused = stop(invoke(&resume));
+    assert_eq!(sync_head(&local), before);
+    assert!(
+        !refused.contains(private_value) && refused.contains("validation.json"),
+        "{refused}"
+    );
+    let detail: String =
+        serde_json::from_slice(&fs::read(first_dir.join("validation.json")).unwrap()).unwrap();
+    assert!(detail.contains(private_value), "{detail}");
+    let corrected = printed_sync_args(&refused);
+    let next_dir = destination(&corrected);
+    assert!(!next_dir.exists());
+    choose(&first_conflict, first);
+    edit(second, "Local second", "Incoming second");
+    let followup = stop(invoke(&corrected));
+    for body in ["git_task_conflicts=", "Local second", "Incoming second"] {
+        assert!(!followup.contains(body), "{followup}");
+    }
+    let second_conflict = conflict_id_from_stderr(&followup);
+    assert_ne!(second_conflict, first_conflict);
+    choose(&second_conflict, second);
+    // The new opening replaced the first record before its response was
+    // received. The earlier import and the original stages survive.
+    let retry = stop(sync_cli(&local, &["sync"], &["--no-push"]));
+    assert_eq!(conflict_id_from_stderr(&retry), second_conflict);
+    let details = retry.split_once("git_task_conflicts=").unwrap().1;
+    let rows: Vec<Value> = serde_json::from_str(details).unwrap();
+    let private_rows: Vec<Value> =
+        serde_json::from_slice(&fs::read(next_dir.join("git_task_conflicts.json")).unwrap())
+            .unwrap();
+    assert_eq!(rows, private_rows);
+    assert_eq!(rows[0]["task"], second.0.to_string());
+    let resolved = sync_cli(
+        &local,
+        &["sync"],
+        &["--resolve-conflict", &second_conflict, "--no-push"],
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    let prior = receipt["prior_imports"].as_array().unwrap();
+    let arrivals = prior
+        .iter()
+        .filter(|row| row["commit"] == adopted)
+        .collect::<Vec<_>>();
+    assert_eq!(arrivals.len(), 1, "{prior:?}");
+    assert_eq!(arrivals[0]["task_count"], 2);
+    assert_eq!(arrivals[0]["memory_count"], 0);
+    let tasks = arrivals[0]["tasks"].as_array().unwrap();
+    assert!(tasks.contains(&Value::from(earlier.0.to_string())));
+    assert!(tasks.contains(&Value::from(second.0.to_string())));
+    assert!(
+        prior
+            .iter()
+            .all(|row| row["commit"] != receipt["local_head"])
+    );
+    assert!(
+        run_sync(&local, &["--no-push"])
+            .get("prior_imports")
+            .is_none()
+    );
+    assert_eq!(local.title(first), "Local first");
+    assert_eq!(local.title(second), "Local second");
+    assert_eq!(local.title(earlier), "Earlier arrival");
+    assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn successful_push_reports_a_prior_memory_import_without_its_body() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = memory_hosts(fixture.path());
+    for host in [&local, &peer] {
+        host.git(&["merge", "--ff-only", "refs/engram/data/engram-data"]);
+    }
+    let body = "Earlier private rule body";
+    peer.work(&["remember", body, "--key", "earlier-rule"]);
+    publish_peer_edit(&peer, true, "Independent memory");
+    local.merge_from(&peer);
+    let adopted = local.head();
+    let task = sync_task_id(&local, "Shared task");
+    let id = task.0.to_string();
+    local.work(&["update", &id, "--title", "Local title"]);
+    peer.work(&["update", &id, "--title", "Incoming title"]);
+    publish_peer_edit(&peer, true, "Competing edit");
+
+    let opening = sync_cli(&local, &["sync"], &[]);
+    let report = String::from_utf8(opening.stderr).unwrap();
+    assert!(
+        !opening.status.success() && report.contains(&adopted),
+        "{report}"
+    );
+    let conflict = conflict_id_from_stderr(&report);
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    for path in [
+        format!(".engram/tasks/{id}.json"),
+        ".engram/project.json".into(),
+    ] {
+        fs::write(dir.join(&path), sync_file(&local, &path)).unwrap();
+    }
+    let result = sync_cli_in(fixture.path(), &local)
+        .args([
+            "--home=home-local",
+            "--project-file=local/.engram-project",
+            "sync",
+            "--actor-id=operator",
+            "--session-id=sync-operator",
+            "--resolve-conflict",
+            &conflict,
+        ])
+        .output()
+        .unwrap();
+    let report = String::from_utf8(result.stdout).unwrap();
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        result.status.success() && report.contains(&adopted),
+        "{report} {err}"
+    );
+    assert_eq!(report.matches("memory earlier-rule").count(), 1, "{report}");
+    assert!(!report.contains(body) && !err.contains(body));
+    assert_eq!(memory_body(&local, "earlier-rule"), body);
+    assert_eq!(remote_tip(&remote), sync_head(&local));
+    assert_ne!(remote_tip(&remote), peer.head());
+}
+
+#[test]
 fn one_command_refuses_to_publish_a_merge_that_drops_the_memory_profile() {
     let fixture = test_support::temp_home().unwrap();
     let (local, _, remote, task, enabled_tip, conflict_id, conflict_wt) =
@@ -768,8 +3140,8 @@ fn one_command_refuses_to_publish_a_merge_that_drops_the_memory_profile() {
     assert_eq!(sync_head(&local), local_parent);
 }
 
-// Both the conflicting revisions and process-count scenarios start after a
-// real memory-enabled push and fast-forward, ahead of the legacy branch.
+// Start after a real memory-enabled push and fast-forward, ahead of the
+// attached data branches.
 fn memory_hosts(root: &Path) -> Hosts {
     static WARM: OnceLock<test_support::DirSnapshot> = OnceLock::new();
     let snapshot = WARM.get_or_init(|| {
@@ -1110,7 +3482,10 @@ fn one_command_resumes_a_committed_export_and_refuses_an_unenrolled_host() {
     let output = ordinary_sync_output(&host, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("enroll this host"), "{stderr}");
+    assert!(
+        stderr.contains("enroll this host") && !stderr.contains("--resolve-conflict"),
+        "{stderr}"
+    );
 }
 
 fn ordinary_sync_git_root_starts(

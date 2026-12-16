@@ -4,6 +4,7 @@ use super::folder_head::FolderExportTarget;
 use super::{SqliteStore, StoreError, export_on_snapshot, with_origin_scope};
 use crate::task_sync::{
     TaskSyncRefusal,
+    folder_resolution::PendingPlanning,
     notes::NoteOmissions,
     progress::{ExportCapture, ExportCut, ExportProfile, FeedAnchor, TaskChangeCapture},
 };
@@ -166,7 +167,7 @@ impl SqliteStore {
                     store,
                     project,
                     profile,
-                    rebuild,
+                    FolderExportMode::Standard { rebuild },
                     confirmation,
                     include_memories,
                     target,
@@ -239,6 +240,50 @@ impl SqliteStore {
                 )?,
                 store.export_task_sync_memories(project, profile, selected, resolutions)?,
             ))
+        })
+    }
+
+    /// Keep released edits owed alongside a pending deletion until the
+    /// peer's restoring commit has been compared. Capture memory changes
+    /// on the same cut as the independent files exported before the merge.
+    pub(crate) fn plan_task_sync_pending_export(
+        &self,
+        project: &ProjectId,
+        profile: &ExportProfile,
+        selected: Option<&BTreeMap<String, crate::task_sync::memories::KeyHistory>>,
+        now: chrono::DateTime<chrono::Utc>,
+        held: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+        planning: &mut PendingPlanning,
+    ) -> Result<
+        (
+            super::folder_head::FolderExportPlan,
+            Option<crate::task_sync::memories::ExportOutcome>,
+        ),
+        StoreError,
+    > {
+        profile.options().validate()?;
+        self.work_read_snapshot(|store| {
+            let plan = with_origin_scope(&store.connection, || {
+                plan_folder_export(
+                    store,
+                    project,
+                    profile,
+                    FolderExportMode::BeforeMerge {
+                        now,
+                        held,
+                        planning,
+                    },
+                    None,
+                    selected.is_some(),
+                    FolderExportTarget::SyncRef(&BTreeSet::new()),
+                )
+            })?;
+            let memories = selected
+                .map(|selected| {
+                    store.export_task_sync_memories(project, profile, selected, &BTreeMap::new())
+                })
+                .transpose()?;
+            Ok((plan, memories))
         })
     }
 
@@ -482,11 +527,22 @@ fn rebuild_export_command(
     )
 }
 
+enum FolderExportMode<'a> {
+    Standard {
+        rebuild: bool,
+    },
+    BeforeMerge {
+        now: chrono::DateTime<chrono::Utc>,
+        held: &'a BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+        planning: &'a mut PendingPlanning,
+    },
+}
+
 fn plan_folder_export(
     store: &SqliteStore,
     project: &ProjectId,
     profile: &ExportProfile,
-    rebuild: bool,
+    mode: FolderExportMode<'_>,
     confirmation: Option<&super::folder_head::FolderExportConfirmation>,
     include_memories: bool,
     target: FolderExportTarget<'_>,
@@ -508,7 +564,7 @@ fn plan_folder_export(
     }
     // The bootstrap and an explicit, named rebuild export every task; the
     // rebuild keeps the recorded head as the predecessor it replaces.
-    if recorded.is_none() || rebuild {
+    if recorded.is_none() || matches!(mode, FolderExportMode::Standard { rebuild: true }) {
         let full = super::folder::folder_export_on(connection, project, profile)?;
         let conflicted = match &recorded {
             Some((_, head)) => held_changed(
@@ -604,7 +660,11 @@ fn plan_folder_export(
         changed.intersection(&pending_tasks).copied(),
     )?;
     let mut selected = BTreeSet::new();
-    if let FolderExportTarget::SyncRef(holds) = target {
+    // Before a merge there is no fresh import receipt. Check selection
+    // provenance against the stored basis as for a checkout export.
+    if let FolderExportTarget::SyncRef(holds) = target
+        && !matches!(mode, FolderExportMode::BeforeMerge { .. })
+    {
         selected.extend(holds.intersection(&pending_tasks).copied());
     } else if !pending_tasks.is_empty() && !changed.is_empty() {
         let previous =
@@ -618,12 +678,36 @@ fn plan_folder_export(
             }
         }
     }
+    // The last import also held dependents of an older selected tree.
+    // Recover those holds from its Git documents before classifying
+    // local edits. The fetched version may withdraw the dependency.
+    if let FolderExportMode::BeforeMerge { held, .. } = &mode {
+        let dependents =
+            super::closure::graph::selection_dependents(held.values().flatten(), &selected);
+        selected.extend(dependents.into_keys());
+    }
     if let Some(id) = conflicting.intersection(&selected).next()
         && matches!(target, FolderExportTarget::Checkout(_))
     {
         return Err(selection_pending(*id, &rebuild_command));
     }
     conflicting.retain(|id| !selected.contains(id));
+    if !conflicting.is_empty()
+        && let FolderExportMode::BeforeMerge {
+            now,
+            held,
+            planning,
+        } = mode
+    {
+        super::folder_import::capture_released_planning(
+            connection,
+            &head,
+            held,
+            now,
+            &mut conflicting,
+            planning,
+        )?;
+    }
     if !conflicting.is_empty() {
         let conflicting = conflicting
             .into_iter()

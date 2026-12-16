@@ -15,7 +15,7 @@ use engram::{
     terminal_error_line,
     work_service::{
         AbortConflictMode, FolderGitConflict, FolderSyncOptions, FolderSyncReceipt,
-        SyncConflictAction,
+        SyncCliInvocation, SyncConflictAction,
     },
 };
 use std::process::ExitCode;
@@ -31,7 +31,7 @@ const PARTIAL_IMPORT_EXIT: u8 = 3;
 const REDACTOR_NOTICE: &str = "REDACTOR: development no-op; task planning fields are shared text";
 
 #[derive(Debug, clap::Args)]
-pub(crate) struct TaskSyncArgs {
+pub(crate) struct SyncIdentity {
     #[arg(long, env = "ENGRAM_ACTOR_ID", global = true)]
     actor_id: Option<String>,
     #[arg(long, env = "ENGRAM_SESSION_ID", global = true)]
@@ -40,8 +40,58 @@ pub(crate) struct TaskSyncArgs {
     actor_context: Option<String>,
     #[arg(long, global = true)]
     source_skill: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct TaskSyncArgs {
+    /// Explicit global selectors for a copyable conflict continuation.
+    #[arg(skip)]
+    invocation: Box<SyncCliInvocation>,
+    #[command(flatten)]
+    identity: SyncIdentity,
     #[command(subcommand)]
     operation: TaskSyncCommand,
+}
+
+#[derive(Debug, clap::Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "both CLI spellings share the same flat switches and clap constraints"
+)]
+pub(crate) struct SyncOptions {
+    #[arg(long, default_value = "origin")]
+    remote: String,
+    #[arg(long, default_value = "engram-data")]
+    branch: String,
+    /// This host's export alias. Required for its first notes-enabled export.
+    /// Eligible machine activity can be shared under this alias even with notes off.
+    #[arg(long)]
+    origin_machine: Option<String>,
+    /// Opt an enrolled data branch into sharing project memories.
+    /// Sync includes memories automatically once the branch carries them.
+    #[arg(long)]
+    include_memories: bool,
+    /// Prepare the exchange locally without publishing.
+    #[arg(long)]
+    no_push: bool,
+    /// Write true task-text comparison files to a new directory outside
+    /// the shared data worktree instead of embedding operands in errors.
+    #[arg(long)]
+    comparison_dir: Option<PathBuf>,
+    /// Validate and publish a text-resolved isolated conflict by its conflict id.
+    #[arg(long, conflicts_with = "abort_conflict")]
+    resolve_conflict: Option<String>,
+    /// Cancel an open isolated conflict by its conflict id.
+    #[arg(long, conflicts_with = "resolve_conflict")]
+    abort_conflict: Option<String>,
+    /// With --abort-conflict: keep agent-edited files on disk while closing the conflict.
+    #[arg(long, requires = "abort_conflict", conflicts_with = "discard_edits")]
+    keep_files: bool,
+    /// With --abort-conflict: discard agent-edited files and remove the conflict worktree.
+    #[arg(long, requires = "abort_conflict", conflicts_with = "keep_files")]
+    discard_edits: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -51,41 +101,7 @@ enum TaskSyncCommand {
     /// Pushes to the configured remote, which may be public. Keep private
     /// information out of tasks and project memories. Use --no-push to prepare
     /// the exchange locally without publishing.
-    Sync {
-        #[arg(long, default_value = "origin")]
-        remote: String,
-        #[arg(long, default_value = "engram-data")]
-        branch: String,
-        /// This host's export alias. Required for its first notes-enabled export.
-        /// Eligible machine activity can be shared under this alias even with notes off.
-        #[arg(long)]
-        origin_machine: Option<String>,
-        /// Opt an enrolled data branch into sharing project memories.
-        /// Sync includes memories automatically once the branch carries them.
-        #[arg(long)]
-        include_memories: bool,
-        /// Prepare the exchange locally without publishing.
-        #[arg(long)]
-        no_push: bool,
-        /// Write true task-text comparison files to a new directory outside
-        /// the shared data worktree instead of embedding operands in errors.
-        #[arg(long)]
-        comparison_dir: Option<PathBuf>,
-        /// Validate and publish a text-resolved isolated conflict by its conflict id.
-        #[arg(long, conflicts_with = "abort_conflict")]
-        resolve_conflict: Option<String>,
-        /// Cancel an open isolated conflict by its conflict id.
-        #[arg(long, conflicts_with = "resolve_conflict")]
-        abort_conflict: Option<String>,
-        /// With --abort-conflict: keep agent-edited files on disk while closing the conflict.
-        #[arg(long, requires = "abort_conflict", conflicts_with = "discard_edits")]
-        keep_files: bool,
-        /// With --abort-conflict: discard agent-edited files and remove the conflict worktree.
-        #[arg(long, requires = "abort_conflict", conflicts_with = "keep_files")]
-        discard_edits: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Sync(SyncOptions),
     /// Execute one explicit ledger/data step; never dispatches network or merges.
     Step {
         /// Typed action as JSON or @FILE; retain it unchanged for exact retries.
@@ -283,6 +299,42 @@ enum TaskSyncCommand {
 }
 
 impl TaskSyncArgs {
+    pub(crate) fn sync(identity: SyncIdentity, options: SyncOptions) -> Self {
+        Self {
+            invocation: Box::default(),
+            identity,
+            operation: TaskSyncCommand::Sync(options),
+        }
+    }
+
+    pub(crate) fn record_invocation(
+        &mut self,
+        command: &clap::ArgMatches,
+        home: Option<&Path>,
+        project_file: Option<&Path>,
+    ) {
+        if !matches!(self.operation, TaskSyncCommand::Sync(_)) {
+            return;
+        }
+        // The same clap flags also accept environment defaults. Never
+        // echo ambient identity or context into a recovery command.
+        let explicit = |name: &str| {
+            if command.value_source(name) == Some(clap::parser::ValueSource::CommandLine) {
+                command.get_one::<String>(name).cloned()
+            } else {
+                None
+            }
+        };
+        *self.invocation = SyncCliInvocation {
+            home: home.map(Path::to_owned),
+            project_file: project_file.map(Path::to_owned),
+            actor_id: explicit("actor_id"),
+            session_id: explicit("session_id"),
+            actor_context: explicit("actor_context"),
+            source_skill: explicit("source_skill"),
+        };
+    }
+
     pub(crate) fn settings_action(
         &self,
     ) -> Option<(engram::task_sync::settings::Action, bool, Option<&str>)> {
@@ -328,9 +380,10 @@ fn run_settings(database: PathBuf, project: ProjectId, args: &TaskSyncArgs) -> R
     let (action, json, instruction) = args.settings_action().expect("settings command selected");
     let attribution = if action == Action::Status {
         None
-    } else if let Ok(attribution) =
-        resolve_shell_work_attribution(args.actor_id.clone(), args.session_id.clone())
-    {
+    } else if let Ok(attribution) = resolve_shell_work_attribution(
+        args.identity.actor_id.clone(),
+        args.identity.session_id.clone(),
+    ) {
         Some(attribution)
     } else {
         let error = Error::new(
@@ -354,8 +407,8 @@ fn run_settings(database: PathBuf, project: ProjectId, args: &TaskSyncArgs) -> R
                 .as_ref()
                 .map_or_else(String::new, |value| value.session_id.clone()),
         ),
-        args.source_skill.clone(),
-        args.actor_context.clone(),
+        args.identity.source_skill.clone(),
+        args.identity.actor_context.clone(),
         attribution
             .as_ref()
             .map_or_else(engram::WorkAttributionDefaults::default, |value| {
@@ -435,15 +488,16 @@ async fn run_observed(
             }
         });
     }
-    let attribution = resolve_shell_work_attribution(args.actor_id, args.session_id)?;
+    let attribution =
+        resolve_shell_work_attribution(args.identity.actor_id, args.identity.session_id)?;
     let selected_project = project.clone();
     let service = LocalWorkService::new_with_attribution(
         database,
         project,
         attribution.actor_id.clone(),
         SessionId(attribution.session_id.clone()),
-        args.source_skill.clone(),
-        args.actor_context.clone(),
+        args.identity.source_skill.clone(),
+        args.identity.actor_context.clone(),
         attribution.defaults,
     );
     if let TaskSyncCommand::SetupPrepare {
@@ -472,7 +526,7 @@ async fn run_observed(
         return Ok(ExitCode::SUCCESS);
     }
     match args.operation {
-        TaskSyncCommand::Sync {
+        TaskSyncCommand::Sync(SyncOptions {
             remote,
             branch,
             origin_machine,
@@ -484,7 +538,7 @@ async fn run_observed(
             keep_files,
             discard_edits,
             json,
-        } => {
+        }) => {
             let abort_mode = if keep_files {
                 AbortConflictMode::KeepFiles
             } else if discard_edits {
@@ -497,6 +551,7 @@ async fn run_observed(
                 project_file,
                 &attribution,
                 SyncCommandArgs {
+                    invocation: args.invocation,
                     remote,
                     branch,
                     origin_machine,
@@ -687,6 +742,7 @@ async fn run_observed(
 }
 
 struct SyncCommandArgs {
+    invocation: Box<SyncCliInvocation>,
     remote: String,
     branch: String,
     origin_machine: Option<String>,
@@ -717,7 +773,7 @@ async fn run_sync_command(
         SyncConflictAction::None
     };
     let mut comparisons = args.comparison_dir.clone().map(TaskComparisonOutput::new);
-    let result = Box::pin(service.sync_task_folder_with_comparisons(
+    let mut result = Box::pin(service.sync_task_folder_from_cli(
         project_file,
         &FolderSyncOptions {
             remote: &args.remote,
@@ -729,9 +785,16 @@ async fn run_sync_command(
         },
         print_memory_retirement,
         comparisons.as_mut(),
+        &args.invocation,
+        args.json,
     ))
     .await;
-    if let Some((directory, output)) = args.comparison_dir.as_ref().zip(comparisons.as_ref()) {
+    if let Some((directory, output)) = args.comparison_dir.as_ref().zip(comparisons.as_mut()) {
+        if let Err(error) = &mut result
+            && let Some(conflict) = error.downcast_mut::<FolderGitConflict>()
+        {
+            conflict.move_comparisons_to(output);
+        }
         match output.write() {
             Ok(true) => eprintln!(
                 "Task comparison files written to {}",
@@ -753,13 +816,16 @@ async fn run_sync_command(
             let mut output = io::BufWriter::new(io::stderr().lock());
             write!(
                 output,
-                "error: {conflict} conflict_id={} conflict_worktree={} local_parent={} incoming_parent={} git_task_conflicts=",
+                "error: {conflict} conflict_id={} conflict_worktree={} local_parent={} incoming_parent={}",
                 conflict.conflict_id(),
                 engram::terminal_error_command(&conflict.conflict_worktree().display().to_string()),
                 conflict.local_parent(),
                 conflict.incoming_parent(),
             )?;
-            conflict.write_json(&mut output)?;
+            if comparisons.is_none() {
+                write!(output, " git_task_conflicts=")?;
+                conflict.write_json(&mut output)?;
+            }
             writeln!(output)?;
             output.flush()?;
             return Ok(ExitCode::FAILURE);
@@ -829,6 +895,11 @@ fn print_sync_receipt(
         );
     } else {
         println!("Project task data synchronized at {}", receipt.local_head);
+    }
+    if !json {
+        for prior in &receipt.prior_imports {
+            print!("{prior}");
+        }
     }
     if !receipt.held_tasks.is_empty() || !receipt.withheld_tasks.is_empty() {
         return Ok(ExitCode::from(PARTIAL_IMPORT_EXIT));

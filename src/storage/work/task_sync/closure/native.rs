@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 
-use super::super::{capture, origin, query};
+use super::super::{baseline, capture, origin, query};
 use super::graph::document_edges;
 use crate::{
     ProjectId, WorkId,
     storage::{SqliteStore, StoreError},
     task_sync::{
-        TaskGraphComponent, TaskSyncRefusal, notes::NoteOmissions, progress::ExportProfile,
+        ProjectDocument, TaskDocument, TaskGraphComponent, TaskSyncRefusal, notes::NoteOmissions,
+        progress::ExportProfile,
     },
 };
 
@@ -91,6 +92,69 @@ impl SqliteStore {
         held: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
         written: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
     ) -> Result<(), StoreError> {
+        self.task_sync_folder_export_tree(project, profile, held, written)?
+            .validate_stored()
+            .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))
+    }
+
+    /// Read only pending endpoints needed by a private export. The folder
+    /// baseline covers both locally published and imported tasks. Native
+    /// edits made during a hold must stay out of this intermediate tree.
+    pub(crate) fn pending_export_dependencies(
+        &self,
+        project: &ProjectDocument,
+        retained: &BTreeMap<WorkId, Option<TaskDocument>>,
+        edits: &BTreeMap<WorkId, Option<TaskDocument>>,
+    ) -> Result<BTreeMap<WorkId, TaskDocument>, StoreError> {
+        self.work_read_snapshot(|store| {
+            let connection = &store.connection;
+            baseline::validate_note_selection(
+                connection,
+                &project.project_id,
+                project.notes_included,
+            )?;
+            let mut missing = retained
+                .iter()
+                .filter_map(|(&id, doc)| doc.is_none().then_some(id))
+                .collect::<BTreeSet<_>>();
+            let mut targets = BTreeSet::new();
+            let mut agreed = BTreeMap::new();
+            let mut follow = |doc: &TaskDocument, targets: &mut BTreeSet<WorkId>| {
+                for (_, target) in document_edges(doc) {
+                    if missing.remove(&target) {
+                        targets.insert(target);
+                    }
+                }
+            };
+            for doc in edits.values().flatten() {
+                follow(doc, &mut targets);
+            }
+            while !targets.is_empty() {
+                let entries = baseline::entries(
+                    connection,
+                    &project.project_id,
+                    std::mem::take(&mut targets),
+                )?;
+                for (id, entry) in entries {
+                    if let Some(doc) = entry.document {
+                        follow(&doc, &mut targets);
+                        agreed.insert(id, doc);
+                    }
+                }
+            }
+            Ok(agreed)
+        })
+    }
+
+    /// The proposed components, before graph validation. A partial export
+    /// can use the rejected tree to identify edits that must stay together.
+    pub(crate) fn task_sync_folder_export_tree(
+        &self,
+        project: &ProjectId,
+        profile: &ExportProfile,
+        held: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+        written: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+    ) -> Result<crate::task_sync::TaskTree, StoreError> {
         let mut seeds = BTreeSet::new();
         for (id, document) in held.iter().chain(written) {
             seeds.insert(*id);
@@ -106,7 +170,7 @@ impl SqliteStore {
             origin::with_origin_scope(&store.connection, || {
                 let component = capture_on(&store.connection, project, profile, seeds)?;
                 // A task retired from exchange membership is in no folder.
-                let entries = super::super::baseline::entries(
+                let entries = baseline::entries(
                     &store.connection,
                     project,
                     component.documents.keys().copied(),
@@ -128,16 +192,14 @@ impl SqliteStore {
                 }
             }
         }
-        crate::task_sync::TaskTree {
+        Ok(crate::task_sync::TaskTree {
             project: crate::task_sync::ProjectDocument {
                 format: crate::task_sync::FORMAT.into(),
                 project_id: project.clone(),
                 notes_included: profile.include_notes,
             },
             tasks: documents.into_values().collect(),
-        }
-        .validate_stored()
-        .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))
+        })
     }
 }
 

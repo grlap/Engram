@@ -156,6 +156,7 @@ struct SelectedImport {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RefImportPreCommitMeta {
     pub(super) structural_changes: bool,
+    pub(super) git_removals: bool,
     pub(super) has_task_removals: bool,
     pub(super) pre_tx_diverged: bool,
 }
@@ -444,6 +445,22 @@ impl LocalWorkService {
         )
     }
 
+    /// A pending incremental write still has a verified predecessor.
+    /// Replay and import must compare against exactly the same source.
+    pub(super) fn folder_import_source(
+        &self,
+        head: &FolderHead,
+        now: DateTime<Utc>,
+    ) -> Result<Option<FolderSource>> {
+        if matches!(head.disk, FolderDisk::Written { .. }) && !head.rewritten {
+            Ok(self
+                .read_store_at(now)?
+                .task_sync_folder_import_basis(head)?)
+        } else {
+            Ok(head.import_basis())
+        }
+    }
+
     /// Incrementally import an exact commit from a detached sync reference
     /// (`refs/engram/data/<branch>`) directly from Git objects without reading
     /// or mutating any shared data worktree on disk.
@@ -459,9 +476,9 @@ impl LocalWorkService {
         include_memories: bool,
         read_memories: bool,
         verified_memory_bytes: Option<u64>,
-        known_basis: Option<&directory::FolderBasis>,
+        known_basis: Option<(&directory::FolderBasis, &crate::ObjectId)>,
         captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut super::task_sync_sync::SyncProgress<impl Fn(&ImportOutcome)>,
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
         now: DateTime<Utc>,
@@ -473,13 +490,14 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             verified_memory_bytes,
-            known_basis,
+            known_basis.map(|(basis, _)| basis),
             captured_memories,
-            on_retirement,
+            progress,
             confirmation,
             comparisons,
             None,
             None,
+            known_basis.map(|(_, head)| head),
             None,
             None,
             now,
@@ -503,8 +521,10 @@ impl LocalWorkService {
         incoming: &str,
         include_memories: bool,
         captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut super::task_sync_sync::SyncProgress<impl Fn(&ImportOutcome)>,
         comparisons: Option<&mut TaskComparisonOutput>,
+        decisions: Option<&BTreeSet<WorkId>>,
+        expected_head_id: &crate::ObjectId,
         mut before_commit: impl FnMut(&crate::storage::FolderDeltaOutcome) -> Result<()>,
         now: DateTime<Utc>,
     ) -> Result<(FolderImportReceipt, u64)> {
@@ -521,11 +541,12 @@ impl LocalWorkService {
             None,
             None,
             captured_memories,
-            on_retirement,
+            progress,
             None,
             comparisons,
             Some(expected_ref_tip),
-            None,
+            decisions,
+            Some(expected_head_id),
             None,
             Some(&mut adapted),
             now,
@@ -552,7 +573,7 @@ impl LocalWorkService {
         include_memories: bool,
         read_memories: bool,
         verified_memory_bytes: Option<u64>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut super::task_sync_sync::SyncProgress<impl Fn(&ImportOutcome)>,
         confirmation: Option<&FolderExportConfirmation>,
         expected_head_id: Option<&crate::ObjectId>,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -572,10 +593,11 @@ impl LocalWorkService {
             verified_memory_bytes,
             None,
             None,
-            on_retirement,
+            progress,
             confirmation,
             comparisons,
             Some(expected_ref_tip),
+            None,
             expected_head_id,
             Some(&mut before_lock),
             Some(&mut before_commit),
@@ -598,10 +620,11 @@ impl LocalWorkService {
         verified_memory_bytes: Option<u64>,
         known_basis: Option<&directory::FolderBasis>,
         captured_memories: Option<&mut Option<(String, BTreeMap<String, KeyHistory>)>>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut super::task_sync_sync::SyncProgress<impl Fn(&ImportOutcome)>,
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
         expected_ref_tip: Option<&str>,
+        decisions: Option<&BTreeSet<WorkId>>,
         expected_head_id: Option<&crate::ObjectId>,
         before_lock: Option<BeforeLockHook<'_>>,
         before_commit: Option<BeforeCommitHook<'_>>,
@@ -658,15 +681,19 @@ impl LocalWorkService {
                 .invalid("SQLite folder head moved after memory continuity validation; retry sync")
                 .into());
         }
+        // A provisional export can account for a task as shared even
+        // though the agent chose its old committed bytes. Never publish
+        // a decision through that recovery path.
+        if decisions.is_some() && matches!(head.disk, FolderDisk::Written { .. }) {
+            return Err(TaskSyncRefusal::DivergentPlanning.invalid(
+                "a manual export is still pending. Preserve and confirm that export before resolving against fresh inputs",
+            ).into());
+        }
         if head.rebuild_needs_complete_import() {
             return Err(unbound_rebuild_basis_required(include_memories, None));
         }
         let recovery = saved_basis_import_command(include_memories);
-        let source = if matches!(head.disk, FolderDisk::Written { .. }) && !head.rewritten {
-            self.read_store_at(now)?.task_sync_folder_import_basis(&head)?
-        } else {
-            head.import_basis()
-        }
+        let source = self.folder_import_source(&head, now)?
         .ok_or_else(|| {
             TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
                 "the export has no confirmed commit, or the folder has no committed comparison basis. Preserve the data, confirm the exact export before merging, or run `{recovery}` with your saved envelope",
@@ -825,13 +852,27 @@ impl LocalWorkService {
                 return Err(error);
             }
         }
+        // The Git count is inventory arithmetic only. An absent pending
+        // task can retire on this retry without a new deletion in Git.
+        let has_task_removals =
+            selection.removed > 0 || selection.changes.values().any(Option::is_none);
+        // The committed graph and its memory targets were already checked
+        // for an unchanged absence. Only the Git delta can change them.
+        // The native import and ref fence still cover every pending removal.
         let structural_changes = selection.structural_changes;
-        let has_task_removals = selection.removed > 0;
         let actor = self.actor("task-sync:import", "import reported task planning state");
         let basis = if selection.legacy.is_some() {
             FolderDeltaBasis::Recovered
         } else {
-            FolderDeltaBasis::Verified(&selection.prior_members)
+            FolderDeltaBasis::Sync {
+                prior_members: &selection.prior_members,
+                decisions,
+                deferred: progress
+                    .opening
+                    .deferred
+                    .as_ref()
+                    .map(|edits| (&edits.cut, &edits.tasks)),
+            }
         };
         let writes = selection.legacy.unwrap_or_default();
         let empty_options = BTreeMap::new();
@@ -849,6 +890,7 @@ impl LocalWorkService {
         };
         let meta = RefImportPreCommitMeta {
             structural_changes,
+            git_removals: selection.removed > 0,
             has_task_removals,
             pre_tx_diverged,
         };
@@ -861,6 +903,8 @@ impl LocalWorkService {
         {
             hook()?;
         }
+        let resolving = std::mem::take(&mut progress.resolving);
+        let resolutions = resolving.iter().map(|entry| (entry.task, entry)).collect();
         let outcome = self
             .lock_store_at(now)?
             .apply_task_sync_folder_delta_with_confirmation(
@@ -888,23 +932,69 @@ impl LocalWorkService {
                 basis,
                 include_memories,
                 None,
-                &BTreeMap::new(),
+                &resolutions,
                 comparisons,
                 &writes.uncertain_notes,
                 &selection.selections,
                 |outcome| {
-                    verify_sync_ref()?;
+                    progress.prepare_import(incoming, outcome)?;
+                    if known_basis.is_some() && has_task_removals {
+                        // Direct replay has no publication hook. Its private
+                        // tip still needs the same fence as a new merge.
+                        super::task_sync_sync::commit_sync_tip(
+                            repo, sync_ref, incoming, incoming, true,
+                        )?;
+                    } else {
+                        verify_sync_ref()?;
+                    }
                     if let Some(hook) = before_commit {
                         hook(outcome, meta)?;
                     }
                     Ok::<(), anyhow::Error>(())
                 },
             )?;
+        progress.committed(incoming, &outcome);
+        // Independent unpublished planning can be exported before
+        // opening the comparison. Live claims and refused memories
+        // still have to be reported first.
+        let retry_unpublished = |row: &crate::storage::TaskSyncTaskResult| {
+            super::task_sync_sync::task_hold_admitted(row, None)
+        };
+        if !outcome.released.is_empty()
+            && outcome
+                .head
+                .import_basis()
+                .is_some_and(|source| source.commit == incoming)
+            && !super::task_sync_sync::memory_refused(&outcome.memories)
+            && outcome.released.len()
+                == outcome
+                    .result
+                    .tasks
+                    .iter()
+                    .filter(|row| {
+                        row.status != crate::storage::TaskSyncTaskStatus::Applied
+                            && !retry_unpublished(row)
+                    })
+                    .count()
+        {
+            progress.released = Some(super::task_sync_sync::ReleasedPlanning {
+                head: outcome.head_id,
+                overlaps: outcome.released,
+                retry_unpublished: outcome.result.tasks.iter().any(retry_unpublished),
+                unexported: outcome
+                    .head
+                    .unexported
+                    .iter()
+                    .filter(|id| !outcome.head.pending.contains_key(*id))
+                    .copied()
+                    .collect(),
+            });
+        }
         for result in &outcome.memories {
             if let KeyImportResult::Applied { outcome, .. } = result
                 && outcome.retired
             {
-                on_retirement(outcome);
+                (progress.on_retirement)(outcome);
             }
         }
         if read_memories && let Some(slot) = captured_memories {
@@ -1076,13 +1166,7 @@ impl LocalWorkService {
         }
         let basis = match (rebuild, basis, recorded.as_ref()) {
             (false, None, Some((id, head))) => {
-                let source = if matches!(head.disk, FolderDisk::Written { .. }) && !head.rewritten {
-                    // The retained-journal path already confirmed the exact
-                    // export or refused. Only older heads reach this branch.
-                    self.read_store_at(now)?.task_sync_folder_import_basis(head)?
-                } else {
-                    head.import_basis()
-                }
+                let source = self.folder_import_source(head, now)?
                 .ok_or_else(|| {
                     TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
                         "the export has no confirmed commit, or the folder has no committed comparison basis. Preserve the data, confirm the exact export before merging, or run `{recovery_command}` with your saved envelope",

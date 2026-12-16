@@ -26,8 +26,8 @@ pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use verified::{
-    FolderTaskSelection, GitTaskConflict, read_folder_task_delta, read_unmerged_task_text_in_env,
-    require_sole_parent,
+    FolderTaskSelection, GitTaskConflict, absent_task_ids, read_folder_task_delta,
+    read_unmerged_task_text_in_env, require_sole_parent,
 };
 pub(crate) use verified::{
     ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at,
@@ -2226,7 +2226,7 @@ fn memory_path(path: &str, directory: bool) -> bool {
     }
 }
 
-pub(super) fn task_path(path: &str) -> Result<WorkId> {
+pub(crate) fn task_path(path: &str) -> Result<WorkId> {
     let id = path
         .strip_prefix(".engram/tasks/")
         .and_then(|tail| tail.strip_suffix(".json"))

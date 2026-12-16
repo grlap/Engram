@@ -1248,6 +1248,7 @@ replacement.
 | `task_sync_inventory_root_mismatch` | The membership root a verified Git delta derives differs from the one the exchange declared or recorded. Import the complete folder with `--rebuild --basis OWN_EXPORT/project.json` and this host's saved export envelope. |
 | `task_sync_git_query_failed` | A local Git read could not complete, including repository/process failures or the query deadline. Correct that failure and retry; this does not request a rebuild. A response over its bound instead uses the file or tree limit code, and a blob refusal names the document path. |
 | `task_sync_baseline_head_moved` | An exchange baseline names a previous baseline that is no longer the project's latest one: another exchange was recorded after the one it was planned against. Each baseline continues exactly one predecessor, so the later exchange is refused and nothing is written; plan it again against the current baseline. |
+| `task_sync_active_run` | A live local run holds a task with unpublished edits during sync. Both versions remain available. Retry the original sync after the run releases the task. |
 | `task_sync_folder_busy` | Another `task-sync export` or `import` holds the data worktree's folder. Nothing is written; run this one again when that one finishes. |
 
 ## Reading a commit delta

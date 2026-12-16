@@ -2671,6 +2671,14 @@ fn task_file_exists(folder: &Path, id: WorkId) -> Result<bool> {
     })
 }
 
+fn task_references(document: &TaskDocument) -> impl Iterator<Item = WorkId> + '_ {
+    document
+        .parent_id
+        .into_iter()
+        .chain(document.prerequisites.iter().copied())
+        .chain(document.superseded_by)
+}
+
 /// On a rebuild, a held task another host removed, which this host kept
 /// because it worked on it, goes back into the folder with this host's
 /// version once a task the rebuild writes names it: the removal is held again
@@ -2711,14 +2719,6 @@ fn return_named_removals(
     .filter(|(_, document)| document.is_none())
     .map(|(id, _)| id)
     .collect::<BTreeSet<_>>();
-    let references = |document: &TaskDocument| {
-        document
-            .parent_id
-            .into_iter()
-            .chain(document.prerequisites.iter().copied())
-            .chain(document.superseded_by)
-            .collect::<Vec<_>>()
-    };
     // Every task the rebuild writes with this host's version: one not held,
     // and a held one whose planning changed here too.
     let mut to_return = plan
@@ -2726,7 +2726,7 @@ fn return_named_removals(
         .iter()
         .filter(|(id, _)| !head.pending.contains_key(*id) || plan.conflicted.contains(*id))
         .filter_map(|(_, document)| document.as_ref())
-        .flat_map(references)
+        .flat_map(task_references)
         .filter(|id| removed.contains(id))
         .collect::<Vec<_>>();
     let mut returned = BTreeSet::new();
@@ -2734,11 +2734,7 @@ fn return_named_removals(
         if let Some(Some(document)) = plan.changes.get(&id)
             && returned.insert(id)
         {
-            to_return.extend(
-                references(document)
-                    .into_iter()
-                    .filter(|id| removed.contains(id)),
-            );
+            to_return.extend(task_references(document).filter(|id| removed.contains(id)));
         }
     }
     plan.conflicted.extend(&returned);
@@ -2930,51 +2926,22 @@ impl LocalWorkService {
                 .transpose()?;
             written.insert(task_id(relative)?, document);
         }
-        // A task this export writes that names a task whose removal the last
-        // import held. That removal is held again at every import, and no
-        // local command takes every such reference out of a document; a
-        // rebuild writes this host's version of the removed task back.
-        let naming_removed = written
-            .iter()
-            .filter_map(|(id, document)| document.as_ref().map(|document| (*id, document)))
-            .flat_map(|(id, document)| {
-                let removed = |target: &WorkId| matches!(held_documents.get(target), Some(None));
-                let parent = document
-                    .parent_id
-                    .filter(removed)
-                    .map(|target| format!("{} is under {}", id.0, target.0));
-                let prerequisites = document
-                    .prerequisites
-                    .iter()
-                    .filter(move |target| removed(target))
-                    .map(move |target| format!("{} waits on {}", id.0, target.0));
-                let replacement = document
-                    .superseded_by
-                    .filter(removed)
-                    .map(|target| format!("{} is replaced by {}", id.0, target.0));
-                parent.into_iter().chain(prerequisites).chain(replacement)
-            })
-            .collect::<Vec<_>>();
         self.read_store_at(now)?
-            .check_task_sync_folder_beside_held(&self.project_id, profile, &held_documents, &written)
+            .check_task_sync_folder_beside_held(
+                &self.project_id,
+                profile,
+                &held_documents,
+                &written,
+            )
             .map_err(|error| {
-                let export_flags = export_profile_flags(profile, include_memories, Some(data));
-                let generic = format!(
-                    "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
-                );
-                let remedy = if naming_removed.is_empty() {
-                    generic
-                } else {
-                    format!(
-                        "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",
-                        naming_removed.join("; ")
-                    )
-                };
-                TaskSyncRefusal::InvalidGraph
-                    .invalid(format!(
-                        "this export, together with the tasks the last import held, would publish an inconsistent task graph ({error}); {remedy}"
-                    ))
-                    .into()
+                invalid_held_export(
+                    error,
+                    &held_documents,
+                    profile,
+                    &written,
+                    include_memories,
+                    Some(data),
+                )
             })
     }
 }
@@ -3050,6 +3017,15 @@ pub(super) struct SyncRefExportPlan {
     pub(super) withheld_tasks: Vec<super::WithheldTask>,
     pub(super) withheld: Vec<task_sync::memories::WithheldKey>,
     pub(super) admitted: Option<PlannedSyncRefCommit>,
+    pub(super) deferred: Option<DeferredPlanning>,
+}
+
+/// Edits the export intentionally left for the restoring merge. This
+/// includes plans whose other files already matched the private tip.
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
+pub(super) struct DeferredPlanning {
+    pub(super) cut: task_sync::progress::ExportCut,
+    pub(super) tasks: BTreeSet<WorkId>,
 }
 
 /// Exact file postimages and head metadata ready to be committed to a detached
@@ -3085,6 +3061,7 @@ impl LocalWorkService {
             None,
             None,
             &BTreeSet::new(),
+            None,
             now,
         )
     }
@@ -3103,6 +3080,7 @@ impl LocalWorkService {
         known_basis: Option<&directory::FolderBasis>,
         known_memories: Option<&BTreeMap<String, crate::task_sync::memories::KeyHistory>>,
         selection_holds: &BTreeSet<WorkId>,
+        pending_merge: Option<(&str, &mut task_sync::folder_resolution::PendingPlanning)>,
         now: DateTime<Utc>,
     ) -> Result<SyncRefExportPlan> {
         self.require_task_sync_writer()?;
@@ -3141,46 +3119,52 @@ impl LocalWorkService {
             )
         })?;
 
-        let (plan, memory_bytes, memory_files, withheld) = if include_memories {
-            let committed_memories = match known_memories {
+        let committed_memories = if include_memories {
+            Some(match known_memories {
                 Some(cached) => std::borrow::Cow::Borrowed(cached),
                 None => std::borrow::Cow::Owned(task_sync::git::read_memory_snapshot(
                     repo,
                     &self.project_id,
                     tip,
                 )?),
-            };
-            let resolutions = BTreeMap::new();
-            let (plan, mut captured) = self
+            })
+        } else {
+            None
+        };
+        let read_held = || {
+            task_sync::git::read_tasks_at(
+                repo,
+                &self.project_id,
+                tip,
+                previous_head.pending.keys().copied(),
+                GIT_DEADLINE,
+            )
+        };
+        let mut retained = BTreeMap::new();
+        let (pending_merge, planning) = pending_merge.unzip();
+        let (mut plan, captured) = if let Some(planning) = planning {
+            retained = read_held()?;
+            self.read_store_at(now)?.plan_task_sync_pending_export(
+                &self.project_id,
+                profile,
+                committed_memories.as_deref(),
+                now,
+                &retained,
+                planning,
+            )?
+        } else if let Some(known) = &committed_memories {
+            let (plan, captured) = self
                 .read_store_at(now)?
                 .plan_task_sync_folder_export_with_memory_confirmation(
                     &self.project_id,
                     profile,
                     false,
-                    &committed_memories,
-                    &resolutions,
+                    known,
+                    &BTreeMap::new(),
                     None,
                     FolderExportTarget::SyncRef(selection_holds),
                 )?;
-            withhold_targets_held_out_in_commit(
-                &plan,
-                repo,
-                &self.project_id,
-                tip,
-                &committed_memories,
-                &mut captured,
-            )?;
-            let mut complete = committed_memories.as_ref().clone();
-            complete.extend(captured.keys.clone());
-            let bytes = memory_directory::preflight_component_in_memory(
-                &committed_memories,
-                &complete,
-                &self.project_id,
-                None,
-            )?;
-            let files =
-                memory_directory::publication_changes_in_memory(&committed_memories, &complete)?;
-            (plan, Some(bytes), files, captured.withheld)
+            (plan, Some(captured))
         } else {
             let plan = self
                 .read_store_at(now)?
@@ -3191,8 +3175,13 @@ impl LocalWorkService {
                     None,
                     FolderExportTarget::SyncRef(selection_holds),
                 )?;
-            (plan, None, BTreeMap::new(), Vec::new())
+            (plan, None)
         };
+        let memories = committed_memories.zip(captured);
+        anyhow::ensure!(
+            plan.head.as_ref().is_some_and(|(id, _)| id == &previous_id),
+            "SQLite basis moved during export. Retry sync"
+        );
 
         anyhow::ensure!(
             !plan.complete,
@@ -3211,15 +3200,149 @@ impl LocalWorkService {
                 GIT_DEADLINE,
             )?
         };
+        plan.changes.retain(|id, document| {
+            old_tasks
+                .get(id)
+                .and_then(Option::as_ref)
+                .map(|(doc, _)| doc)
+                != document.as_ref()
+        });
+        // The graph validator starts from native planning. Overlay every
+        // held or deferred file with its actual parent version (including
+        // absence), just as the export will leave it. Memory targets must
+        // see the same membership.
+        if pending_merge.is_none() && (!plan.changes.is_empty() || memories.is_some()) {
+            retained = read_held()?;
+        }
+        // A local edit withheld behind a selection need not itself be
+        // pending. The export still leaves its parent version in Git.
+        if !plan.withheld_tasks.is_empty() {
+            retained.extend(task_sync::git::read_tasks_at(
+                repo,
+                &self.project_id,
+                tip,
+                plan.withheld_tasks.keys().copied(),
+                GIT_DEADLINE,
+            )?);
+        }
+        let mut deferred = match pending_merge {
+            Some(incoming) => defer_until_restored(
+                &mut plan.changes,
+                &old_tasks,
+                &retained,
+                repo,
+                &self.project_id,
+                incoming,
+            )?,
+            None => BTreeMap::new(),
+        };
+        for &id in deferred.keys() {
+            let parent = old_tasks.get(&id).and_then(Option::as_ref);
+            retained.insert(id, parent.map(|(doc, _)| doc.clone()));
+        }
+        if !retained.is_empty() && (!plan.changes.is_empty() || !deferred.is_empty()) {
+            let store = self.read_store_at(now)?;
+            let mut recheck = false;
+            if !plan.changes.is_empty() {
+                let proposed = store.task_sync_folder_export_tree(
+                    &self.project_id,
+                    profile,
+                    &retained,
+                    &plan.changes,
+                )?;
+                if let Err(error) = proposed.validate_stored() {
+                    if deferred.is_empty()
+                        || !defer_interacting_edits(
+                            &proposed,
+                            &old_tasks,
+                            &mut plan.changes,
+                            &mut retained,
+                            &mut deferred,
+                        )
+                    {
+                        return Err(invalid_held_export(
+                            error,
+                            &retained,
+                            profile,
+                            &plan.changes,
+                            include_memories,
+                            None,
+                        ));
+                    }
+                    recheck = true;
+                }
+            }
+            if let Some(incoming) = pending_merge
+                && !deferred.is_empty()
+            {
+                let changed = super::task_sync_sync::changed_task_paths(repo, tip, incoming)?;
+                // A restoration can close a cycle through a deferred edge
+                // without touching the same file. Check the changed peer
+                // paths against those local edits before taking a fast
+                // forward. On incompatibility the ordinary merge needs both
+                // operands to offer an editable graph conflict.
+                let changed = changed
+                    .iter()
+                    .map(|path| task_sync::git::task_path(path))
+                    .collect::<Result<Vec<_>>>()?;
+                let needs_merge = if changed.iter().any(|id| deferred.contains_key(id)) {
+                    true
+                } else {
+                    let incoming_tasks = task_sync::git::read_tasks_at(
+                        repo,
+                        &self.project_id,
+                        incoming,
+                        changed,
+                        GIT_DEADLINE,
+                    )?;
+                    store
+                        .task_sync_folder_export_tree(
+                            &self.project_id,
+                            profile,
+                            &incoming_tasks,
+                            &deferred,
+                        )?
+                        .validate_stored()
+                        .is_err()
+                };
+                if needs_merge {
+                    include_restoration_edits(
+                        &store,
+                        repo,
+                        incoming,
+                        &mut plan,
+                        &mut retained,
+                        std::mem::take(&mut deferred),
+                    )?;
+                    recheck = true;
+                }
+            }
+            if recheck {
+                store
+                    .check_task_sync_folder_beside_held(
+                        &self.project_id,
+                        profile,
+                        &retained,
+                        &plan.changes,
+                    )
+                    .map_err(|error| {
+                        invalid_held_export(
+                            error,
+                            &retained,
+                            profile,
+                            &plan.changes,
+                            include_memories,
+                            None,
+                        )
+                    })?;
+            }
+        }
         let mut files: Files = BTreeMap::new();
         let mut root = previous_head.inventory_root;
         let mut count = previous_head.task_count;
         let mut task_bytes = previous_head.task_bytes;
         for (&id, document) in &plan.changes {
             let old = old_tasks.get(&id).and_then(|entry| entry.as_ref());
-            if old.map(|(doc, _)| doc) == document.as_ref() {
-                continue;
-            }
             if let Some((old_doc, old_bytes)) = old {
                 root = root.excluding(old_doc)?;
                 count = count
@@ -3241,23 +3364,25 @@ impl LocalWorkService {
             files.insert(path(id), bytes);
         }
 
-        if !files.is_empty() && !previous_head.pending.is_empty() {
-            self.validate_beside_held_in_commit(
-                previous_head
-                    .pending
-                    .keys()
-                    .chain(&plan.held_owed)
-                    .copied()
-                    .collect(),
-                profile,
-                repo,
-                tip,
-                &files,
-                memory_bytes.is_some(),
-                now,
-            )?;
-        }
-
+        let (memory_bytes, memory_files, withheld) =
+            if let Some((committed_memories, mut captured)) = memories {
+                withhold_targets_held_out_in_commit(&retained, &committed_memories, &mut captured)?;
+                let mut complete = committed_memories.as_ref().clone();
+                complete.extend(captured.keys.clone());
+                let bytes = memory_directory::preflight_component_in_memory(
+                    &committed_memories,
+                    &complete,
+                    &self.project_id,
+                    None,
+                )?;
+                let files = memory_directory::publication_changes_in_memory(
+                    &committed_memories,
+                    &complete,
+                )?;
+                (Some(bytes), files, captured.withheld)
+            } else {
+                (None, BTreeMap::new(), Vec::new())
+            };
         let route_unchanged = files.is_empty();
         let disk = written_disk(source, &files)?;
         let mut exported = previous_head.exported.clone();
@@ -3267,6 +3392,10 @@ impl LocalWorkService {
                 bytes.as_deref().map(|b| fingerprint(b.as_bytes())),
             );
         }
+        let deferred = (!deferred.is_empty()).then(|| DeferredPlanning {
+            cut: plan.cut.clone(),
+            tasks: deferred.into_keys().collect(),
+        });
         let next_head = FolderHead {
             project_id: self.project_id.clone(),
             profile: profile.clone(),
@@ -3284,7 +3413,15 @@ impl LocalWorkService {
                 .filter(|(id, _)| !plan.conflicted.contains(id))
                 .map(|(id, fp)| (*id, fp.clone()))
                 .collect(),
-            unexported: plan.held_owed.clone(),
+            unexported: plan
+                .held_owed
+                .into_iter()
+                .chain(
+                    deferred
+                        .iter()
+                        .flat_map(|edits| edits.tasks.iter().copied()),
+                )
+                .collect(),
             rewritten: previous_head.rewritten,
             exported,
         };
@@ -3388,12 +3525,14 @@ impl LocalWorkService {
         if admitted_paths.is_empty() {
             return Ok(SyncRefExportPlan {
                 withheld_tasks,
+                deferred,
                 withheld,
                 admitted: None,
             });
         }
         Ok(SyncRefExportPlan {
             withheld_tasks,
+            deferred,
             withheld,
             admitted: Some(PlannedSyncRefCommit {
                 paths: admitted_paths,
@@ -3471,103 +3610,192 @@ impl LocalWorkService {
             },
         )
     }
+}
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "validates incremental commit-target export files beside held tasks at a specific tip"
-    )]
-    fn validate_beside_held_in_commit(
-        &self,
-        held_ids: BTreeSet<WorkId>,
-        profile: &ExportProfile,
-        repo: &Path,
-        tip: &str,
-        files: &Files,
-        include_memories: bool,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let held_documents =
-            task_sync::git::read_tasks_at(repo, &self.project_id, tip, held_ids, GIT_DEADLINE)?;
-        let mut written = BTreeMap::new();
-        for (relative, bytes) in files {
-            let document = bytes
-                .as_deref()
-                .map(|bytes| task_sync::parse::<TaskDocument>(bytes.as_bytes()))
-                .transpose()?;
-            written.insert(task_id(relative)?, document);
+// If an old task still requires B, exporting B's new dependency on that
+// task alone can form a cycle. Follow both the proposed and parent edges,
+// including unchanged intermediates. Leave disconnected edits in the merge.
+fn defer_interacting_edits(
+    proposed: &TaskTree,
+    old_tasks: &BTreeMap<WorkId, Option<(TaskDocument, u64)>>,
+    written: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    retained: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    deferred: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+) -> bool {
+    let mut neighbours = BTreeMap::<WorkId, Vec<WorkId>>::new();
+    for doc in proposed
+        .tasks
+        .iter()
+        .chain(old_tasks.values().flatten().map(|(doc, _)| doc))
+    {
+        for target in task_references(doc) {
+            neighbours.entry(doc.id).or_default().push(target);
+            neighbours.entry(target).or_default().push(doc.id);
         }
-        let naming_removed = written
-            .iter()
-            .filter_map(|(id, document)| document.as_ref().map(|document| (*id, document)))
-            .flat_map(|(id, document)| {
-                let removed = |target: &WorkId| matches!(held_documents.get(target), Some(None));
-                let parent = document
-                    .parent_id
-                    .filter(removed)
-                    .map(|target| format!("{} is under {}", id.0, target.0));
-                let prerequisites = document
-                    .prerequisites
-                    .iter()
-                    .filter(move |target| removed(target))
-                    .map(move |target| format!("{} waits on {}", id.0, target.0));
-                let replacement = document
-                    .superseded_by
-                    .filter(removed)
-                    .map(|target| format!("{} is replaced by {}", id.0, target.0));
-                parent.into_iter().chain(prerequisites).chain(replacement)
-            })
-            .collect::<Vec<_>>();
-        self.read_store_at(now)?
-            .check_task_sync_folder_beside_held(&self.project_id, profile, &held_documents, &written)
-            .map_err(|error| {
-                let export_flags = export_profile_flags(profile, include_memories, None);
-                let generic = format!(
-                    "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
-                );
-                let remedy = if naming_removed.is_empty() {
-                    generic
-                } else {
-                    format!(
-                        "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",
-                        naming_removed.join("; ")
-                    )
-                };
-                TaskSyncRefusal::InvalidGraph
-                    .invalid(format!(
-                        "this export, together with the tasks the last import held, would publish an inconsistent task graph ({error}); {remedy}"
-                    ))
-                    .into()
-            })
     }
+    let mut connected = deferred.keys().copied().collect::<BTreeSet<_>>();
+    let mut stack = deferred.keys().copied().collect::<Vec<_>>();
+    while let Some(id) = stack.pop() {
+        for &other in neighbours.get(&id).into_iter().flatten() {
+            if connected.insert(other) {
+                stack.push(other);
+            }
+        }
+    }
+    let before = written.len();
+    written.retain(|id, next| {
+        if !connected.contains(id) {
+            return true;
+        }
+        let prior = old_tasks
+            .get(id)
+            .and_then(Option::as_ref)
+            .map(|(doc, _)| doc);
+        // Keep independent text edits eligible for conflict resolution.
+        if let (Some(old), Some(new)) = (prior, next.as_ref())
+            && old.parent_id == new.parent_id
+            && old.child_requirement == new.child_requirement
+            && old.prerequisites == new.prerequisites
+            && old.superseded_by == new.superseded_by
+            && old.lifecycle == new.lifecycle
+            && old.blockers == new.blockers
+        {
+            return true;
+        }
+        retained.insert(*id, prior.cloned());
+        deferred.insert(*id, next.take());
+        false
+    });
+    written.len() != before
+}
+
+fn invalid_held_export(
+    error: crate::storage::StoreError,
+    held_documents: &BTreeMap<WorkId, Option<TaskDocument>>,
+    profile: &ExportProfile,
+    written: &BTreeMap<WorkId, Option<TaskDocument>>,
+    include_memories: bool,
+    data: Option<&DataWorktree>,
+) -> anyhow::Error {
+    let naming_removed = written
+        .iter()
+        .filter_map(|(id, document)| document.as_ref().map(|document| (*id, document)))
+        .flat_map(|(id, document)| {
+            let removed = |target: &WorkId| matches!(held_documents.get(target), Some(None));
+            let parent = document
+                .parent_id
+                .filter(removed)
+                .map(|target| format!("{} is under {}", id.0, target.0));
+            let prerequisites = document
+                .prerequisites
+                .iter()
+                .filter(move |target| removed(target))
+                .map(move |target| format!("{} waits on {}", id.0, target.0));
+            let replacement = document
+                .superseded_by
+                .filter(removed)
+                .map(|target| format!("{} is replaced by {}", id.0, target.0));
+            parent.into_iter().chain(prerequisites).chain(replacement)
+        })
+        .collect::<Vec<_>>();
+    let export_flags = export_profile_flags(profile, include_memories, data);
+    let generic = format!(
+        "resolve the held tasks first, for example by releasing their claims and importing again, or apply their held edits here and write this host's version with `engram task-sync export DIRECTORY --rebuild{export_flags}`"
+    );
+    let remedy = if naming_removed.is_empty() {
+        generic
+    } else {
+        format!(
+            "a task this host changed names a task another host removed, whose removal every import holds again because this host worked on it ({}); run this export again with `--rebuild` added, which writes this host's version of that task back into the folder beside them, then commit and publish it. For any other inconsistency, {generic}",
+            naming_removed.join("; ")
+        )
+    };
+    TaskSyncRefusal::InvalidGraph
+        .invalid(format!(
+            "this export, together with the tasks the last import held, would publish an inconsistent task graph ({error}); {remedy}"
+        ))
+        .into()
+}
+
+// Pre-merge export must form a valid tree even if a locally retained
+// task is missing from the Git parent. Keep edits that need a restoration
+// owed for the normal post-merge export. Independent edits can still take
+// part in the three-way merge.
+fn defer_until_restored(
+    written: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    old_tasks: &BTreeMap<WorkId, Option<(TaskDocument, u64)>>,
+    held: &BTreeMap<WorkId, Option<TaskDocument>>,
+    repo: &Path,
+    project: &ProjectId,
+    incoming: &str,
+) -> Result<BTreeMap<WorkId, Option<TaskDocument>>> {
+    let mut deferred = BTreeMap::new();
+    // Follow dependencies through missing files. Existing tasks can stay
+    // at their parent versions unless the resulting graph is invalid.
+    let mut dependents = BTreeMap::<WorkId, Vec<WorkId>>::new();
+    for doc in written.values().flatten() {
+        for target in task_references(doc) {
+            if matches!(held.get(&target), Some(None))
+                || matches!(old_tasks.get(&target), Some(None))
+            {
+                dependents.entry(target).or_default().push(doc.id);
+            }
+        }
+    }
+    let mut restored = dependents
+        .keys()
+        .filter(|id| held.contains_key(*id))
+        .copied()
+        .collect::<Vec<_>>();
+    let missing = task_sync::git::absent_task_ids(repo, project, incoming, &restored)?;
+    restored.retain(|id| !missing.contains(id));
+    while let Some(target) = restored.pop() {
+        for id in dependents.remove(&target).unwrap_or_default() {
+            if let Some(document) = written.remove(&id) {
+                deferred.insert(id, document);
+                restored.push(id);
+            }
+        }
+    }
+    Ok(deferred)
+}
+
+// Git needs the complete local edits for text and graph conflicts.
+// Keep the private parent valid with the last agreed documents of
+// its missing endpoints, never the peer's new graph or native held edits.
+// They stay pending and are omitted from the scratch merge operand.
+fn include_restoration_edits(
+    store: &crate::storage::SqliteStore,
+    repo: &Path,
+    incoming: &str,
+    plan: &mut FolderExportPlan,
+    retained: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    deferred: BTreeMap<WorkId, Option<TaskDocument>>,
+) -> Result<()> {
+    for id in deferred.keys() {
+        retained.remove(id);
+    }
+    let agreed = store.pending_export_dependencies(&plan.project, retained, &deferred)?;
+    plan.changes.extend(deferred);
+    let ids = agreed.keys().copied().collect::<Vec<_>>();
+    let missing = task_sync::git::absent_task_ids(repo, &plan.project.project_id, incoming, &ids)?;
+    for (id, doc) in agreed {
+        // A still-absent task stays absent. The usual held-graph check
+        // names the reference and gives the operator the recovery command.
+        if !missing.contains(&id) {
+            retained.insert(id, Some(doc.clone()));
+            plan.changes.insert(id, Some(doc));
+        }
+    }
+    Ok(())
 }
 
 fn withhold_targets_held_out_in_commit(
-    plan: &FolderExportPlan,
-    repo: &Path,
-    project: &ProjectId,
-    tip: &str,
+    retained: &BTreeMap<WorkId, Option<TaskDocument>>,
     selected: &BTreeMap<String, task_sync::memories::KeyHistory>,
     memories: &mut task_sync::memories::ExportOutcome,
 ) -> Result<()> {
-    let Some((_, head)) = &plan.head else {
-        return Ok(());
-    };
-    let held_ids = head
-        .pending
-        .keys()
-        .chain(&plan.held_owed)
-        .copied()
-        .filter(|id| !plan.conflicted.contains(id))
-        .collect::<BTreeSet<_>>();
-    if held_ids.is_empty() {
-        return Ok(());
-    }
-    let absent = task_sync::git::read_tasks_at(repo, project, tip, held_ids, GIT_DEADLINE)?
-        .into_iter()
-        .filter(|(_, doc)| doc.is_none())
-        .map(|(id, _)| id)
-        .collect::<BTreeSet<_>>();
-    if absent.is_empty() {
+    if retained.values().all(Option::is_some) {
         return Ok(());
     }
     let target_held_out = |history: &task_sync::memories::KeyHistory| {
@@ -3576,7 +3804,7 @@ fn withhold_targets_held_out_in_commit(
             .values()
             .find_map(|revision| match &revision.provenance.retiring_target {
                 Some(crate::domain::ProjectMemoryRetiringTarget::Local { work_id, .. })
-                    if absent.contains(work_id) =>
+                    if matches!(retained.get(work_id), Some(None)) =>
                 {
                     Some(*work_id)
                 }

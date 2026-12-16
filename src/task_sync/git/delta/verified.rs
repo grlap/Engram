@@ -45,6 +45,111 @@ pub(crate) struct GitTaskConflict {
     base: Option<String>,
     local: Option<String>,
     incoming: Option<String>,
+    // When an interrupted private merge conflicts again on a held
+    // task, the Git stages and SQLite comparison have distinct bases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held: Option<Box<GitTaskConflict>>,
+}
+
+impl GitTaskConflict {
+    /// A clean text merge can still violate a document constraint (e.g.
+    /// criterion positions) or a relationship between tasks. There are no
+    /// unmerged stages, so compare the parents to their base in batches.
+    pub(crate) fn validation_inputs(
+        repo: &Path,
+        project: &ProjectId,
+        base: &str,
+        local: &str,
+        incoming: &str,
+        paths: &BTreeSet<String>,
+    ) -> Result<Vec<Self>> {
+        Self::comparison_inputs(repo, project, base, local, incoming, paths, false)
+    }
+
+    // Every selected task is an explicit decision, even if the peer
+    // advanced again and now agrees with one of the earlier operands.
+    pub(crate) fn held_inputs(
+        repo: &Path,
+        project: &ProjectId,
+        base: &str,
+        local: &str,
+        incoming: &str,
+        paths: &BTreeSet<String>,
+    ) -> Result<Vec<Self>> {
+        Self::comparison_inputs(repo, project, base, local, incoming, paths, true)
+    }
+
+    fn comparison_inputs(
+        repo: &Path,
+        project: &ProjectId,
+        base: &str,
+        local: &str,
+        incoming: &str,
+        paths: &BTreeSet<String>,
+        all: bool,
+    ) -> Result<Vec<Self>> {
+        let ids = paths
+            .iter()
+            .map(|path| task_path(path))
+            .collect::<Result<Vec<_>>>()?;
+        let read = |commit| {
+            read_tasks_at(
+                repo,
+                project,
+                commit,
+                ids.iter().copied(),
+                crate::operation_time::MINIMUM,
+            )
+        };
+        let local = read(local)?;
+        let incoming = read(incoming)?;
+        let base = read(base)?;
+        let render =
+            |doc: &Option<TaskDocument>| doc.as_ref().map(serde_json::to_string_pretty).transpose();
+        base.into_iter()
+            .filter(|(id, before)| {
+                all || match (&local[id], &incoming[id]) {
+                    (Some(a), Some(b)) => {
+                        // Include any task edited on both sides. One-sided
+                        // changes can also interact via edges or shared IDs.
+                        before.as_ref().is_none_or(|old| a != old && b != old)
+                            || a.parent_id != b.parent_id
+                            || a.child_requirement != b.child_requirement
+                            || a.prerequisites != b.prerequisites
+                            || a.superseded_by != b.superseded_by
+                            || a.lifecycle != b.lifecycle
+                            || a.blockers != b.blockers
+                            || a.external_ref != b.external_ref
+                            || a.notes != b.notes
+                            || a.activity != b.activity
+                    }
+                    _ => true,
+                }
+            })
+            .map(|(task, before)| {
+                Ok(Self {
+                    task,
+                    base: render(&before)?,
+                    local: render(&local[&task])?,
+                    incoming: render(&incoming[&task])?,
+                    held: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn attach_held_inputs(stages: &mut [Self], inputs: Vec<Self>) -> Result<()> {
+        let mut held: BTreeMap<_, _> = inputs.into_iter().map(|row| (row.task, row)).collect();
+        for stage in stages {
+            stage.held = held.remove(&stage.task).map(Box::new);
+        }
+        ensure!(held.is_empty(), "missing private stages for a held task");
+        Ok(())
+    }
+
+    pub(crate) fn path(&self) -> String {
+        format!(".engram/tasks/{}.json", self.task.0)
+    }
 }
 
 /// Read the exact task blobs named by the unmerged index stages strictly
@@ -185,6 +290,7 @@ pub(crate) async fn read_unmerged_task_text_in_env(
             base,
             local,
             incoming,
+            held: None,
         })
         .collect())
 }
@@ -733,8 +839,9 @@ impl VerifiedTaskDelta {
     }
 }
 
-/// Read selected task documents at one commit by path, `None` for an absent
-/// one. Only the named paths are listed and opened, never the whole tree.
+/// Read selected task documents at one commit by path. The map contains
+/// every requested ID, with `None` for an absent file. Only the named
+/// paths are listed and opened, never the whole tree.
 ///
 /// # Errors
 /// Refuses a missing commit, unsafe modes, malformed documents, the byte
@@ -825,7 +932,32 @@ pub(crate) fn read_import_task_selection(
     })
 }
 
-fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
+/// Sync must see pending removals before retrying them, even when the
+/// comparison commit has not moved. List only the pending paths, without
+/// opening their documents a second time.
+pub(crate) fn absent_task_ids(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    ids: &[WorkId],
+) -> Result<BTreeSet<WorkId>> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let reader = Reader::new(repository, project)?;
+    let tree = reader.commit_tree(commit, "pending tasks")?;
+    let mut missing = ids.iter().map(|&id| (id, ())).collect::<BTreeMap<_, _>>();
+    for (id, _) in list_task_paths(&reader, &tree, &missing)? {
+        missing.remove(&id);
+    }
+    Ok(missing.into_keys().collect())
+}
+
+fn list_task_paths<T>(
+    reader: &Reader<'_>,
+    tree: &str,
+    selected: &BTreeMap<WorkId, T>,
+) -> Result<Vec<(WorkId, super::Entry)>> {
     let paths = selected
         .keys()
         .map(|id| format!(".engram/tasks/{}.json", id.0))
@@ -852,6 +984,11 @@ fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) ->
             listed.push((id, entry));
         }
     }
+    Ok(listed)
+}
+
+fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
+    let listed = list_task_paths(reader, tree, selected)?;
     let wanted = listed
         .iter()
         .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str()))

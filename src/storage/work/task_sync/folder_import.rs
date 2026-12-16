@@ -46,7 +46,8 @@ use crate::{
     task_sync::{
         TaskDocument, TaskGraphComponent, TaskSyncRefusal, TaskTree,
         folder_resolution::{
-            ComparisonBudget, ComparisonLimit, TaskComparisonOutput, TaskTextOverlap,
+            ComparisonBudget, ComparisonLimit, PendingPlanning, ReleasedTask, TaskComparisonOutput,
+            TaskTextOverlap,
         },
         inventory::InventoryRoot,
         progress::ExportProfile,
@@ -194,12 +195,27 @@ pub(crate) enum FolderDeltaBasis<'a> {
     Recovered,
     /// Exact prior Git leaves to verify against the keyed membership.
     Verified(&'a BTreeMap<WorkId, [u8; 32]>),
+    /// Ref-only sync also owes unchanged neighbours to the next export.
+    /// A resolution must recheck local choices even when Git has no delta.
+    Sync {
+        prior_members: &'a BTreeMap<WorkId, [u8; 32]>,
+        decisions: Option<&'a BTreeSet<WorkId>>,
+        deferred: Option<(
+            &'a crate::task_sync::progress::ExportCut,
+            &'a BTreeSet<WorkId>,
+        )>,
+    },
 }
 
 /// What an incremental folder import applied, and the head it recorded.
 #[derive(Debug)]
 pub struct FolderDeltaOutcome {
     pub result: TaskSyncImportResult,
+    /// The head selected or appended in this transaction. A pre-commit
+    /// observer must verify the record exists before reporting it on retry.
+    pub head_id: ObjectId,
+    /// Governing edits to pending tasks whose execution hold has ended.
+    pub(crate) released: Vec<ReleasedTask>,
     pub head: FolderHead,
     pub memories: Vec<crate::task_sync::memories::KeyImportResult>,
     pub memory_partial: bool,
@@ -279,6 +295,95 @@ impl SqliteStore {
         self.work_read_snapshot(|store| {
             require_empty_basis_on(&store.connection, project, recovery)
         })
+    }
+
+    /// A later export or follow-up merge may already have moved the current
+    /// head. Only a committed import leaves this exact record in SQLite.
+    pub(crate) fn recorded_sync_import(
+        &self,
+        project: &ProjectId,
+        include_notes: bool,
+        id: &ObjectId,
+        commit: &str,
+    ) -> Result<bool, StoreError> {
+        self.work_read_snapshot(|store| {
+            let record: Option<FolderHead> =
+                Self::get_typed_object_on(&store.connection, id, folder_head::FOLDER_HEAD_KIND)?;
+            Ok(record.is_some_and(|head| {
+                head.project_id == *project
+                    && head.profile.include_notes == include_notes
+                    && head.reason == FolderHeadReason::Import
+                    && matches!(head.disk, FolderDisk::Committed { commit: oid } if oid == commit)
+            }))
+        })
+    }
+
+    /// Hold the exact SQLite basis through a private ref transaction.
+    pub(crate) fn with_folder_import_basis(
+        &mut self,
+        project: &ProjectId,
+        profile: &ExportProfile,
+        expected: &ObjectId,
+        local_parent: &str,
+        allow_exports: bool,
+        update: impl FnOnce(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let transaction = self.begin_work_mutation()?;
+        let changed =
+            || anyhow::anyhow!("cannot update the sync ref after its SQLite basis changed");
+        let (mut id, mut head) =
+            folder_head::head_on(&transaction, project, profile)?.ok_or_else(changed)?;
+        // Only keep-files cancellation with a saved publication ID may
+        // cross subsequent manual exports. An import of the plan would
+        // leave an Import head in this chain, even after another export.
+        let mut confirmed = None;
+        while &id != expected {
+            if !allow_exports || head.reason != FolderHeadReason::Export || head.rewritten {
+                return Err(changed());
+            }
+            id = head.previous.ok_or_else(changed)?;
+            let previous: FolderHead =
+                Self::get_typed_object_on(&transaction, &id, folder_head::FOLDER_HEAD_KIND)?
+                    .ok_or_else(changed)?;
+            if previous.project_id != *project
+                || previous.profile.include_notes != profile.include_notes
+            {
+                return Err(changed());
+            }
+            match head.disk {
+                FolderDisk::Written { from, .. } => {
+                    let same_base = match &previous.disk {
+                        FolderDisk::Written { from: prior, .. } => prior == &from,
+                        _ => previous.import_basis().as_ref() == Some(&from),
+                    };
+                    if !same_base {
+                        return Err(changed());
+                    }
+                }
+                FolderDisk::Committed { commit }
+                    if matches!(previous.disk, FolderDisk::Written { .. }) =>
+                {
+                    confirmed.get_or_insert(commit);
+                }
+                _ => return Err(changed()),
+            }
+            head = previous;
+        }
+        // Older writers could pin the exact pending export itself.
+        let matches = match &head.disk {
+            FolderDisk::Committed { commit } => commit == local_parent,
+            FolderDisk::Written { .. } if allow_exports && !head.rewritten => {
+                folder_head::import_basis_on(&transaction, &head)?
+                    .is_some_and(|source| source.commit == local_parent)
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(changed());
+        }
+        update(confirmed.as_deref().unwrap_or(local_parent))?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn check_task_sync_folder_unchanged(
@@ -948,7 +1053,9 @@ fn selected_head(
                 && matches!(head.disk, FolderDisk::Written { .. })
                 && folder_head::import_basis_on(connection, &head)?.is_some()
         }
-        FolderDeltaBasis::Verified(_) => head.import_basis().is_some(),
+        FolderDeltaBasis::Verified(_) | FolderDeltaBasis::Sync { .. } => {
+            head.import_basis().is_some()
+        }
     };
     if !admitted {
         return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid(format!(
@@ -1065,7 +1172,9 @@ fn apply_on(
     )?;
     let previous = baseline::entries(transaction, project, request.changes.keys().copied())?;
     let incoming = request.incoming.clone();
-    if let FolderDeltaBasis::Verified(prior_members) = basis {
+    if let FolderDeltaBasis::Verified(prior_members)
+    | FolderDeltaBasis::Sync { prior_members, .. } = basis
+    {
         for (id, leaf) in prior_members {
             let matching = previous.get(id).is_some_and(|entry| {
                 entry.position <= head.cut.position && entry.leaf.as_ref() == Some(leaf)
@@ -1140,6 +1249,25 @@ fn apply_on(
     )?;
     let mut selected_resolutions = BTreeSet::new();
     for (&task, expected) in resolutions {
+        // A run can start after sync captured the released operands. Its
+        // activity can change the local document too. Return the hold to
+        // the pre-publication hook before comparing or applying that choice.
+        if matches!(basis, FolderDeltaBasis::Sync { .. })
+            && head.pending.contains_key(&task)
+            && let Some(run) = super::folder_admission::engaged_run(transaction, task, request.now)?
+        {
+            changes.remove(&task);
+            set_aside.push(TaskSyncTaskResult {
+                task,
+                status: TaskSyncTaskStatus::Held,
+                reason: Some("active_run".into()),
+                detail: Some(format!(
+                    "run {} holds this task. Retry sync after release",
+                    run.0
+                )),
+            });
+            continue;
+        }
         let entry = comparison_basis.get(&task);
         let current = comparison_document(transaction, &head.profile, task, entry)?;
         // A plain import can have recorded this commit without selecting this
@@ -1190,6 +1318,8 @@ fn apply_on(
                 dry_run: request.dry_run,
                 tasks: Vec::new(),
             },
+            head_id: request.head.clone(),
+            released: Vec::new(),
             head,
             memories: Vec::new(),
             memory_partial: false,
@@ -1198,6 +1328,7 @@ fn apply_on(
     // A held task changed here too conflicts with the other host's bytes. It
     // stays held with its fingerprint at hold time and owed to the export,
     // which names how to resolve it; the rest of the import goes ahead.
+    let mut released = Vec::new();
     let mut preserve_planning = BTreeSet::new();
     // A hold may survive its original selection. Keep independently
     // compatible retries as roots for local-only dependents as well.
@@ -1225,9 +1356,9 @@ fn apply_on(
                 origin::selected_commit_on(transaction, project, task, comparison_basis.get(&task))?
                     .is_some()
             }
-            FolderDeltaBasis::Recovered | FolderDeltaBasis::Verified(_) => {
-                selection_holds.selected.contains(&task)
-            }
+            FolderDeltaBasis::Recovered
+            | FolderDeltaBasis::Verified(_)
+            | FolderDeltaBasis::Sync { .. } => selection_holds.selected.contains(&task),
         };
         // An execution hold can outlive the selection that blocked this
         // dependent. Its original fingerprint still witnesses the agreed
@@ -1262,16 +1393,45 @@ fn apply_on(
             retry_roots.insert(task);
             continue;
         }
+        let active = if current.is_some() && matches!(basis, FolderDeltaBasis::Sync { .. }) {
+            super::folder_admission::engaged_run(transaction, task, request.now)?
+        } else {
+            None
+        };
+        // A peer can retract a held change or catch up with our edit
+        // before release. Recheck the actual incoming document under the
+        // writer, keeping one-sided local planning owed to the next export.
+        if let FolderDeltaBasis::Sync { decisions, .. } = basis
+            && decisions.is_none_or(|ids| !ids.contains(&task))
+            && incoming.is_some()
+            && current.is_some()
+            && !real_overlap(base, current.as_ref(), incoming)
+            && active.is_none()
+        {
+            if governing_equal(base, incoming) {
+                preserve_planning.insert(task);
+            }
+            continue;
+        }
         let incoming = changes.remove(&task).flatten();
-        let rebuild_flags = crate::task_sync::data_worktree::export_command_flags(
-            include_memories,
-            head.profile.include_notes,
-            head.profile.origin_machine.as_deref(),
-            custom_branch,
-        );
-        let mut detail = format!(
-            "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and any held edit not applied here is lost"
-        );
+        // A live run is a temporary hold even if planning also changed.
+        // Still collect the comparison below for an explicit inspection.
+        let mut detail = if let Some(run) = &active {
+            format!(
+                "Task {} is held by run {}. After release, rerun your original sync invocation with the same options",
+                task.0, run.0
+            )
+        } else {
+            let rebuild_flags = crate::task_sync::data_worktree::export_command_flags(
+                include_memories,
+                head.profile.include_notes,
+                head.profile.origin_machine.as_deref(),
+                custom_branch,
+            );
+            format!(
+                "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and any held edit not applied here is lost"
+            )
+        };
         if real_overlap(base, current.as_ref(), incoming.as_ref()) {
             let overlap = TaskTextOverlap {
                 task,
@@ -1281,16 +1441,41 @@ fn apply_on(
                 incoming,
             };
             match retain_comparison(&mut comparison_budget, &overlap, inline_comparisons)? {
+                Some(_) if active.is_some() => {
+                    detail.push_str(". The comparison exceeds its output limit")
+                }
                 Some(limit) => detail.push_str(&limit),
                 None => {
-                    detail.push_str(&overlap_detail(vec![overlap], comparisons.as_deref_mut())?);
+                    if matches!(
+                        basis,
+                        FolderDeltaBasis::Sync {
+                            decisions: None,
+                            ..
+                        }
+                    ) && overlap.local.is_some()
+                        && active.is_none()
+                    {
+                        released.push(released_task(transaction, &head, overlap.clone())?);
+                    }
+                    detail.push_str(&overlap_detail(
+                        vec![overlap],
+                        comparisons.as_deref_mut(),
+                        active.is_some(),
+                    )?);
                 }
             }
         }
         set_aside.push(TaskSyncTaskResult {
             task,
             status: TaskSyncTaskStatus::Held,
-            reason: Some("local_planning_changed".into()),
+            reason: Some(
+                if active.is_some() {
+                    "active_run"
+                } else {
+                    "local_planning_changed"
+                }
+                .into(),
+            ),
             detail: Some(detail),
         });
     }
@@ -1393,7 +1578,16 @@ fn apply_on(
         FolderDeltaBasis::Caller | FolderDeltaBasis::Recovered => {
             Some(legacy::join(transaction, request, &head)?)
         }
-        FolderDeltaBasis::Verified(_) => None,
+        FolderDeltaBasis::Verified(_) | FolderDeltaBasis::Sync { .. } => None,
+    };
+    let decisions = match basis {
+        FolderDeltaBasis::Sync { decisions, .. } => decisions,
+        _ => None,
+    };
+    let unchanged_neighbour = |id: &WorkId| {
+        matches!(basis, FolderDeltaBasis::Sync { .. })
+            && decisions.is_none_or(|ids| !ids.contains(id))
+            && !request.changes.contains_key(id)
     };
     let beside_retry = local_beside_retry(
         transaction,
@@ -1418,6 +1612,35 @@ fn apply_on(
             })
             .copied()
             .collect::<BTreeSet<_>>();
+        // Only the pre-merge export knows which edits it deliberately
+        // deferred until a pending task returns. A later change, a Git
+        // delta or an explicit choice still requires normal admission.
+        // Unchanged deferred neighbours stay owed and undergo graph
+        // validation with the restored task in admit_on below.
+        // The same proof applies when the peer restored the agreed
+        // version and there is no explicit choice or merge resolution.
+        if let FolderDeltaBasis::Sync {
+            deferred: Some((planned, tasks)),
+            ..
+        } = basis
+            && !refusing.is_disjoint(tasks)
+        {
+            super::incremental::require_continuous(
+                transaction,
+                project,
+                planned,
+                cut.position,
+                include_memories,
+            )?;
+            let later = super::super::feed_tasks::changed_between(
+                transaction,
+                project,
+                planned.position,
+                cut.position,
+            )?;
+            refusing
+                .retain(|id| !tasks.contains(id) || later.contains(id) || !unchanged_neighbour(id));
+        }
         if !refusing.is_empty() {
             let baseline_agreed =
                 baseline::entries(transaction, project, refusing.iter().copied())?;
@@ -1487,7 +1710,10 @@ fn apply_on(
         seeds,
         &published,
         preserve_planning.clone(),
-        |read| {
+        |mut read| {
+            if let Some(ids) = decisions {
+                read.extend(ids.intersection(&local).copied());
+            }
             let compared = read
                 .intersection(&local)
                 .filter(|id| {
@@ -1515,6 +1741,16 @@ fn apply_on(
                     Some(written) => written.as_ref(),
                     None => entry.and_then(|entry| entry.document.as_ref()),
                 };
+                // An exact Git delta distinguishes an absent path from an
+                // explicit removal. A neighbour read to validate the graph
+                // keeps its local planning and stays owed in `unexported`,
+                // including a new local task with no baseline entry yet.
+                // Pending IDs are excluded from `compared` above. Their
+                // dependencies were checked by hold_back_beside_unpublished.
+                // An unrelated pending ID does not change this comparison.
+                if unchanged_neighbour(&id) {
+                    continue;
+                }
                 let incoming_doc = changes.get(&id).and_then(Option::as_ref);
                 if before.is_none() && incoming_doc.is_none() {
                     touched.push(id);
@@ -1558,11 +1794,16 @@ fn apply_on(
                 .map(|id| id.0.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
+            if decisions.is_some() {
+                return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+                    "stale conflict resolution. Local planning changed for {names} while editing. The resolution has not been applied"
+                )));
+            }
             let overlaps = touched
                 .iter()
                 .filter_map(|id| overlaps.remove(id))
                 .collect::<Vec<_>>();
-            let mut comparison = overlap_detail(overlaps, comparisons)?;
+            let mut comparison = overlap_detail(overlaps, comparisons, false)?;
             if let Some(limit) = touched.iter().find_map(|id| withheld_comparisons.get(id)) {
                 comparison.insert_str(0, limit);
             }
@@ -1776,8 +2017,10 @@ fn apply_on(
         exported: BTreeMap::new(),
         rewritten: false,
     };
-    folder_head::append_on(transaction, &next)?;
+    let head_id = folder_head::append_on(transaction, &next)?;
     Ok(FolderDeltaOutcome {
+        head_id,
+        released,
         result: TaskSyncImportResult {
             task_count: usize::try_from(request.incoming.task_count).unwrap_or(usize::MAX),
             changed: !applied.is_empty(),
@@ -1830,8 +2073,82 @@ fn resolution_held(task: WorkId, detail: &str) -> StoreError {
     ))
 }
 
+// A private export before a restoring merge keeps the pending files
+// unchanged. Capture the operands on its read snapshot so the merge can
+// compare the actual peer tip before deciding whether to open an editor.
+// Live claims and unrepresentable comparisons still refuse the export.
+pub(super) fn capture_released_planning(
+    connection: &rusqlite::Connection,
+    head: &FolderHead,
+    held: &BTreeMap<WorkId, Option<TaskDocument>>,
+    now: DateTime<Utc>,
+    conflicting: &mut BTreeSet<WorkId>,
+    planning: &mut PendingPlanning,
+) -> Result<(), StoreError> {
+    let Some(source) = head.import_basis() else {
+        return Ok(());
+    };
+    let entries = baseline::entries(connection, &head.project_id, conflicting.iter().copied())?;
+    let mut budget = ComparisonBudget::default();
+    for task in conflicting.clone() {
+        let Some(incoming) = held.get(&task) else {
+            continue;
+        };
+        let entry = entries.get(&task);
+        let Some(current) = comparison_document(connection, &head.profile, task, entry)? else {
+            continue;
+        };
+        let overlap = TaskTextOverlap {
+            task,
+            incoming_commit: source.commit.clone(),
+            base: entry.and_then(|e| e.document.clone()),
+            local: Some(current),
+            incoming: incoming.clone(),
+        };
+        if super::folder_admission::engaged_run(connection, task, now)?.is_some() {
+            // A private pre-merge export cannot select either version while
+            // the claim is live. Leave the pending fingerprint untouched.
+            planning.active = Some(Box::new(overlap));
+            return Err(TaskSyncRefusal::ActiveRun.invalid(format!(
+                "Task {} is held (active_run). After release, rerun your original sync invocation with the same options",
+                task.0
+            )));
+        }
+        if governing_equal(overlap.base.as_ref(), overlap.local.as_ref()) {
+            conflicting.remove(&task);
+        } else if retain_comparison(&mut budget, &overlap, true)?.is_none() {
+            planning
+                .released
+                .push(released_task(connection, head, overlap)?);
+            conflicting.remove(&task);
+        }
+    }
+    Ok(())
+}
+
+fn released_task(
+    connection: &rusqlite::Connection,
+    head: &FolderHead,
+    comparison: TaskTextOverlap,
+) -> Result<ReleasedTask, StoreError> {
+    let item = super::super::query::load_work_item(connection, comparison.task)?;
+    let (publication, _) = super::capture::capture_document_on(
+        connection,
+        item,
+        head.profile.include_notes,
+        head.profile.origin_machine.as_deref(),
+        false,
+        &mut crate::task_sync::notes::NoteOmissions::default(),
+        &mut crate::task_sync::notes::NoteOmissions::default(),
+    )?;
+    Ok(ReleasedTask {
+        comparison,
+        publication,
+    })
+}
+
 fn comparison_document(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &rusqlite::Connection,
     profile: &ExportProfile,
     task: WorkId,
     baseline: Option<&baseline::BaselineEntry>,
@@ -1875,9 +2192,37 @@ fn real_overlap(
         && !governing_equal(current, incoming)
 }
 
+impl TaskTextOverlap {
+    /// A refused pre-merge export has no import result row. Give its
+    /// single held task the same comparison limits and output as a row.
+    pub(crate) fn active_run_detail(
+        self,
+        comparisons: Option<&mut TaskComparisonOutput>,
+    ) -> Result<String, StoreError> {
+        if !real_overlap(
+            self.base.as_ref(),
+            self.local.as_ref(),
+            self.incoming.as_ref(),
+        ) {
+            return Ok(String::new());
+        }
+        if retain_comparison(
+            &mut ComparisonBudget::default(),
+            &self,
+            comparisons.is_none(),
+        )?
+        .is_some()
+        {
+            return Ok(". The comparison exceeds its output limit".into());
+        }
+        overlap_detail(vec![self], comparisons, true)
+    }
+}
+
 fn overlap_detail(
     overlaps: Vec<TaskTextOverlap>,
     comparisons: Option<&mut TaskComparisonOutput>,
+    active_run: bool,
 ) -> Result<String, StoreError> {
     use crate::task_sync::folder_resolution::terminal_json;
 
@@ -1890,6 +2235,11 @@ fn overlap_detail(
         terminal_json(&overlaps).map(Some)
     };
     match rendered {
+        Ok(Some(escaped)) if active_run => Ok(format!(". task_text_overlaps={escaped}")),
+        Ok(None) if active_run => Ok(String::new()),
+        Err(error) if active_run && error.is::<ComparisonLimit>() => {
+            Ok(". The comparison exceeds its output limit".into())
+        }
         Ok(Some(escaped)) => Ok(format!(
             ". To resolve the compared task text, commit the selected final text and import it with --task-resolution. task_text_overlaps={escaped}"
         )),

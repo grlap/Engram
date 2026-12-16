@@ -104,7 +104,15 @@ fn parse_invocation(
         .any(|arg| arg == "--warn-slow");
     match Cli::command().try_get_matches_from(args) {
         Ok(matches) => {
-            let cli = Cli::from_arg_matches(&matches)?;
+            let mut cli = Cli::from_arg_matches(&matches)?;
+            if let Command::Sync { identity, options } = cli.command {
+                cli.command = Command::TaskSync(TaskSyncArgs::sync(identity, options));
+            }
+            if let Command::TaskSync(args) = &mut cli.command
+                && let Some((_, command)) = matches.subcommand()
+            {
+                args.record_invocation(command, cli.home.as_deref(), cli.project_file.as_deref());
+            }
             let warning_output = cli_warning_output(&matches, cli.warn_slow);
             Ok((Invocation::Run(Box::new(cli)), warning_output))
         }
@@ -259,6 +267,17 @@ enum Command {
     },
     /// Explicit directory interchange of inert shared task planning.
     TaskSync(TaskSyncArgs),
+    /// Exchange task data.
+    ///
+    /// Pushes to the configured remote, which may be public. Keep private
+    /// information out of tasks and project memories. Use --no-push to prepare
+    /// the exchange locally without publishing.
+    Sync {
+        #[command(flatten)]
+        identity: bin_support::task_sync::SyncIdentity,
+        #[command(flatten)]
+        options: bin_support::task_sync::SyncOptions,
+    },
     /// Serve the coding-agent local-work tools over MCP stdio.
     Mcp {
         /// Actor identity asserted by the host integration.
@@ -1108,6 +1127,7 @@ fn command_resolves_host_path_identity(command: &Command) -> bool {
         | Command::Work { .. }
         | Command::Mcp { .. }
         | Command::Graph { .. }
+        | Command::Sync { .. }
         | Command::TaskSync(..)
         | Command::Backup { .. }
         | Command::Restore { .. } => false,
@@ -1224,6 +1244,7 @@ async fn run_cli() -> Result<ExitCode> {
     drop(project_setup);
     match cli.command {
         Command::Source { .. } => unreachable!("source dispatched before project resolution"),
+        Command::Sync { .. } => unreachable!("parse_invocation normalizes sync to task-sync"),
         Command::Migration { operation } => return bin_support::migration::run(&operation),
         Command::Import {
             actor_id,

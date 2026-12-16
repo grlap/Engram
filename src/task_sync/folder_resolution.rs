@@ -33,6 +33,22 @@ pub struct TaskTextOverlap {
     pub incoming: Option<TaskDocument>,
 }
 
+/// One pre-merge export snapshot. A live claim stops the plan, but
+/// keeps the local and agreed operands for comparison after the read.
+#[derive(Default)]
+pub(crate) struct PendingPlanning {
+    pub released: Vec<ReleasedTask>,
+    pub active: Option<Box<TaskTextOverlap>>,
+}
+
+/// Captured together on one SQLite snapshot. Comparison can retain
+/// notes and activity that the export profile excludes.
+#[derive(Debug)]
+pub(crate) struct ReleasedTask {
+    pub comparison: TaskTextOverlap,
+    pub publication: TaskDocument,
+}
+
 /// The ordinary Git commit containing the agent's resolved task documents
 /// and the comparisons that authorise replacing the corresponding local text.
 #[derive(Debug, Deserialize)]
@@ -47,6 +63,8 @@ pub struct TaskTextResolution {
 pub struct TaskComparisonOutput {
     directory: PathBuf,
     groups: BTreeMap<String, ComparisonGroup>,
+    pub(crate) git_conflicts: Option<Vec<super::git::GitTaskConflict>>,
+    pub(crate) validation_detail: Option<String>,
 }
 
 #[derive(Default)]
@@ -62,7 +80,16 @@ impl TaskComparisonOutput {
         Self {
             directory,
             groups: BTreeMap::new(),
+            git_conflicts: None,
+            validation_detail: None,
         }
+    }
+
+    // A continuation must never overwrite a previous comparison. Use
+    // the same caller-selected parent, with a fresh name for each retry.
+    pub(crate) fn next_directory(&self) -> PathBuf {
+        self.directory
+            .with_file_name(format!("engram-comparison-{}", uuid::Uuid::new_v4()))
     }
 
     pub(crate) fn validate_destination(&mut self, data_root: &Path) -> Result<()> {
@@ -124,6 +151,7 @@ impl TaskComparisonOutput {
     /// Write each captured comparison as base, local and incoming files,
     /// followed by a resolution manifest template for that incoming commit.
     /// An absent document has no file and is null in the manifest.
+    /// Isolated Git comparisons and validation details go at the root.
     ///
     /// # Errors
     /// Refuses an existing destination and propagates file or encoding errors.
@@ -134,7 +162,10 @@ impl TaskComparisonOutput {
             overlaps: Vec<&'a TaskTextOverlap>,
         }
 
-        if self.groups.values().all(|group| group.overlaps.is_empty()) {
+        if self.git_conflicts.is_none()
+            && self.validation_detail.is_none()
+            && self.groups.values().all(|group| group.overlaps.is_empty())
+        {
             return Ok(false);
         }
         let base = std::path::absolute(&self.directory)?;
@@ -144,6 +175,12 @@ impl TaskComparisonOutput {
             base.file_name()
                 .context("comparison output directory name missing")?,
         ))?;
+        if let Some(rows) = &self.git_conflicts {
+            write_json(&output, "git_task_conflicts.json", rows)?;
+        }
+        if let Some(detail) = &self.validation_detail {
+            write_json(&output, "validation.json", detail)?;
+        }
         for (commit, group) in self
             .groups
             .iter()

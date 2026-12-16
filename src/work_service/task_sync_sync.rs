@@ -10,18 +10,17 @@
 use super::{
     LocalWorkService, SyncConflictAction,
     task_sync_conflict::{
-        CONFLICTS_DIR_NAME, ConflictPhase, SyncConflictState, SyncExportIntent,
-        SyncLegacyJournalMarker, abort_isolated_conflict, acquire_sync_lock,
+        CONFLICTS_DIR_NAME, ConflictPhase, ImportJournal, ResolutionCheckout, SyncConflictState,
+        SyncExportIntent, SyncLegacyJournalMarker, abort_isolated_conflict, acquire_sync_lock,
         admit_fast_forward_layout_and_evidence, admit_memory_retirement_targets_in,
-        admit_sync_candidate_commit, branch_staging_dir, export_intent_path,
-        finish_published_conflict_cleanup, format_abort_conflict_command,
-        format_resolve_conflict_command, has_export_intent, legacy_journal_marker_path,
-        load_conflict_state, load_export_intent, load_legacy_journal_marker,
-        open_isolated_conflict, parse_merge_tree_conflicted_paths, pin_export_planned_commit,
-        publish_conflict_resolution, read_repo_shallow_bytes, remove_export_intent,
-        remove_legacy_journal_marker, save_conflict_state_atomic, save_export_intent_atomic,
+        admit_sync_candidate_commit, branch_staging_dir, check_sync_candidate_profile,
+        export_intent_path, finish_published_conflict_cleanup, has_export_intent,
+        legacy_journal_marker_path, load_conflict_state, load_export_intent,
+        load_legacy_journal_marker, open_isolated_conflict, parse_merge_tree_conflicted_paths,
+        pin_export_planned_commit, publish_conflict_resolution, read_repo_shallow_bytes,
+        remove_export_intent, remove_legacy_journal_marker, save_export_intent_atomic,
         save_legacy_journal_marker_atomic, sweep_unreferenced_conflict_staging_and_pins,
-        sync_admin_dir, unpin_export_planned_commit,
+        sync_admin_dir, sync_invocation, unpin_export_planned_commit,
     },
 };
 use crate::{
@@ -38,7 +37,7 @@ use crate::{
             is_ancestor_in, replace_tree_envelope_in, resolve_ref_oid, resolve_sync_repository,
         },
         directory,
-        folder_resolution::TaskComparisonOutput,
+        folder_resolution::{PendingPlanning, ReleasedTask, TaskComparisonOutput, TaskTextOverlap},
         git::{self, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey},
         progress::ExportProfile,
@@ -46,13 +45,503 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fmt::{self, Write},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
+
+/// A preview proves only the immutable tree of these exact parents.
+/// SQLite admission and publication checks still run on the final commit.
+#[derive(Debug)]
+struct AdmittedMerge {
+    local: String,
+    incoming: String,
+    tree: String,
+    memories: bool,
+}
+
+/// Observations belong to one invocation. Only the committed import path
+/// calls this observer, including legacy migration and recovery.
+pub(super) struct SyncProgress<F> {
+    pub(super) on_retirement: F,
+    applied: String,
+    reported: BTreeSet<crate::ObjectId>,
+    journal: Option<ImportJournal>,
+    pub(super) released: Option<ReleasedPlanning>,
+    pub(super) resolving: Vec<TaskTextOverlap>,
+    pub(super) opening: ConflictOpening,
+    preview: Option<AdmittedMerge>,
+    // Only for this invocation, after the destination and profile checks.
+    private_recovery: Option<PrivateRecovery>,
+}
+
+enum PrivateRecovery {
+    Resolution(String),
+    Checkout(String),
+    Comparison { local: String, incoming: String },
+}
+
+// Memory checks can decode fetched or attached documents before a merge
+// or editor exists. Carry the actual comparison pair on failure.
+#[derive(Debug, thiserror::Error)]
+#[error("check memory revisions at {local} against {incoming}")]
+struct MemoryComparison {
+    local: String,
+    incoming: String,
+}
+
+impl MemoryComparison {
+    fn new(local: &str, incoming: &str) -> Self {
+        Self {
+            local: local.to_owned(),
+            incoming: incoming.to_owned(),
+        }
+    }
+}
+
+/// Classify the operation without interpolating the underlying diagnostic.
+/// Even a decoder or importer error can quote arbitrary document text.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResolutionIssue {
+    #[error("could not fetch or verify the remote data branch")]
+    Remote,
+    #[error("the resolution no longer matches the peer")]
+    Stale,
+    #[error("a local hold or import refusal blocked the resolution")]
+    Held,
+    #[error("could not verify the checkout or publish the resolution")]
+    Publication,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "cannot safely replay {local} against {incoming}. Preserve the private ref and any pending resolution. Relay both commit IDs to the incoming branch owner to reconcile the competing edits. Once the remote is compatible, rerun your original sync invocation with --no-push and all original store, destination and profile options. Use a fresh comparison directory if selected."
+)]
+struct ReplayRefusal {
+    local: String,
+    incoming: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Task {0} is held (active_run). Retry sync after release")]
+struct ActiveRunHold(uuid::Uuid);
+
+fn private_sync_error(
+    error: &anyhow::Error,
+    output: &mut TaskComparisonOutput,
+    recovery: &PrivateRecovery,
+) -> anyhow::Error {
+    output.validation_detail = Some(format!("{error:#}"));
+    let message = private_sync_message(error, recovery);
+    // Keep the machine-readable family, but never attach the original
+    // cause chain to an error that will be rendered on the terminal.
+    if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) = error.downcast_ref()
+    {
+        refusal.invalid(message).into()
+    } else {
+        anyhow::Error::msg(message)
+    }
+}
+
+fn private_sync_message(error: &anyhow::Error, recovery: &PrivateRecovery) -> String {
+    if let Some(refusal) = error.downcast_ref::<ReplayRefusal>() {
+        return refusal.to_string();
+    }
+    let recovery = match recovery {
+        PrivateRecovery::Resolution(commands) => commands,
+        PrivateRecovery::Checkout(commit) => {
+            return format!(
+                "Invalid project envelope at data checkout {commit}. See validation.json in the comparison output. Restore a valid envelope before rerunning the original sync with a fresh --comparison-dir"
+            );
+        }
+        PrivateRecovery::Comparison { local, incoming } => {
+            if let Some(hold) = error.downcast_ref::<ActiveRunHold>() {
+                return format!(
+                    "{hold} with a fresh --comparison-dir. local_parent={local} incoming_parent={incoming}. See validation.json in the comparison output"
+                );
+            }
+            let reason = if is_local_merge_contention_error(error) {
+                "Local planning is busy or changed"
+            } else if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) =
+                error.downcast_ref()
+            {
+                refusal.code()
+            } else {
+                "Could not reconcile the data commits"
+            };
+            return format!(
+                "{reason}. local_parent={local} incoming_parent={incoming}. See validation.json in the comparison output. Preserve local work and report both commit IDs to the exchange owner. After correction, rerun the original sync with all its options and a fresh --comparison-dir"
+            );
+        }
+    };
+    let reason = match error.downcast_ref::<ResolutionIssue>() {
+        Some(ResolutionIssue::Remote) => {
+            "Remote verification failed. Check the connection and branch before retrying"
+        }
+        Some(ResolutionIssue::Stale) => {
+            "Peer validation failed. For a stale conflict resolution, cancel with --keep-files and reopen on fresh inputs"
+        }
+        Some(ResolutionIssue::Held) => "Import blocked. Resolve any active hold before retrying",
+        Some(ResolutionIssue::Publication) => {
+            "Publication failed. Check the branch and private ref before retrying"
+        }
+        None => match error.downcast_ref::<crate::storage::StoreError>() {
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: TaskSyncRefusal::DivergentPlanning,
+                ..
+            }) => "Stale conflict resolution. Cancel with --keep-files and reopen on fresh inputs",
+            _ if is_local_merge_contention_error(error) => {
+                "Local planning is busy or changed. Check active holds before retrying"
+            }
+            _ => "Resolution validation or recovery failed",
+        },
+    };
+    format!("{reason}. See validation.json in the comparison output. {recovery}")
+}
+
+/// The import that reported released overlaps also recorded which
+/// independent local edits are still owed on that exact head.
+pub(super) struct ReleasedPlanning {
+    pub(super) head: crate::ObjectId,
+    pub(super) overlaps: Vec<ReleasedTask>,
+    pub(super) retry_unpublished: bool,
+    pub(super) unexported: BTreeSet<WorkId>,
+}
+
+impl ReleasedPlanning {
+    fn needs_export(&self, repo: &Path, tip: &str, incoming: &str) -> Result<bool> {
+        if self.unexported.is_empty() || tip == incoming {
+            return Ok(false);
+        }
+        let changed = changed_task_paths(repo, tip, incoming)?;
+        Ok(self
+            .unexported
+            .iter()
+            .any(|id| changed.contains(&format!(".engram/tasks/{}.json", id.0))))
+    }
+}
+
+/// Evidence captured before materializing the isolated merge.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(super) struct ConflictOpening {
+    receipts: Vec<(String, ImportSummary)>,
+    // Private comparison commit containing the released local edits. Its
+    // parent contains the corresponding agreed versions, then the real tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) held: Option<HeldOperands>,
+    pub(super) deferred: Option<super::task_sync_folder_export::DeferredPlanning>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct HeldOperands {
+    pub(super) local: String,
+    // When export omitted retained history, a child of the staging
+    // commit keeps the exact comparison for the writer's stale check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) captured: Option<String>,
+    pub(super) incoming: String,
+    // Older openings contained only held decisions. A mixed opening
+    // also has ordinary Git decisions, which must never authorize
+    // replacing unpublished SQLite planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private: Option<PrivateComparison>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PrivateComparison {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operand: Option<String>,
+    held_tasks: BTreeSet<WorkId>,
+    // The preview contains Git markers on these paths. The private
+    // parent retains the pending document SQLite compared against.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unmerged_held: BTreeSet<WorkId>,
+    validation_base: Option<String>,
+    shallow: Option<String>,
+}
+
+impl<F> SyncProgress<F> {
+    fn new(on_retirement: F) -> Self {
+        Self {
+            on_retirement,
+            applied: String::new(),
+            reported: BTreeSet::new(),
+            journal: None,
+            released: None,
+            resolving: Vec::new(),
+            opening: ConflictOpening::default(),
+            preview: None,
+            private_recovery: None,
+        }
+    }
+
+    // Building an initial comparison can fail before an editor exists.
+    // Retain only the real exchange IDs for the public diagnostic. A
+    // follow-up merge must keep the pending resolution's exact commands.
+    fn comparison_failed(&mut self, local: &str, incoming: &str) {
+        self.private_recovery
+            .get_or_insert_with(|| PrivateRecovery::Comparison {
+                local: local.to_owned(),
+                incoming: incoming.to_owned(),
+            });
+    }
+
+    // A clean checkout can already contain the peer's envelope. On
+    // first migration there may be no private parent to report yet.
+    fn checkout_profile_error(
+        &mut self,
+        error: &anyhow::Error,
+        local: Option<&str>,
+        checkout: &str,
+    ) {
+        if matches!(
+            error.downcast_ref(),
+            Some(crate::storage::StoreError::TaskSyncRefused {
+                refusal: TaskSyncRefusal::MemoryExportBasisInvalid,
+                ..
+            })
+        ) {
+            if let Some(local) = local {
+                self.comparison_failed(local, checkout);
+            } else {
+                self.private_recovery
+                    .get_or_insert_with(|| PrivateRecovery::Checkout(checkout.to_owned()));
+            }
+        }
+    }
+
+    // An import can commit before a conflict even starts opening. Save
+    // the proposed receipt inside the writer transaction. Recovery only
+    // credits an exact Import head that survived SQLite COMMIT.
+    pub(super) fn prepare_import(
+        &self,
+        commit: &str,
+        outcome: &crate::storage::FolderDeltaOutcome,
+    ) -> Result<()> {
+        if let Some(journal) = &self.journal {
+            let mut summary = ImportSummary::from_outcome(outcome);
+            // The ref may land before SQLite commits. Keep the export cut
+            // with this proposal even when a replay only records holds.
+            if let (Some(plan), Some(previous)) = (&self.opening.deferred, &outcome.head.previous) {
+                summary.deferred = Some((previous.clone(), plan.clone()));
+            }
+            if summary.task_count != 0 || summary.memory_count != 0 || summary.deferred.is_some() {
+                journal.prepare(&self.opening.receipts, commit, summary)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn committed(&mut self, commit: &str, outcome: &crate::storage::FolderDeltaOutcome) {
+        let summary = ImportSummary::from_outcome(outcome);
+        if !outcome.result.tasks.is_empty() || summary.memory_count != 0 || outcome.memory_partial {
+            self.record_import(commit, summary);
+        }
+    }
+
+    // A follow-up conflict replaces the first conflict record. Carry
+    // verified prior imports into its opening alongside fresh commits.
+    fn record_import(&mut self, commit: &str, summary: ImportSummary) {
+        // The journal and the conflict record can overlap even after a
+        // later commit evicted the oldest entry from the saved window.
+        if !self.reported.insert(summary.head_id.clone()) {
+            return;
+        }
+        let receipts = &mut self.opening.receipts;
+        if summary.task_count != 0 || summary.memory_count != 0 {
+            let _ = write_import_report(
+                &mut self.applied,
+                commit,
+                summary.task_count,
+                summary.memory_count,
+                &summary.tasks,
+                &summary.memories,
+            );
+            if receipts.len() == ImportSummary::MAX_RECEIPTS {
+                receipts.remove(0);
+            }
+            receipts.push((commit.to_owned(), summary));
+        }
+    }
+}
+
+// Preserve the same bounded identifiers across a crash as on an ordinary
+// refusal. Never retain document text or replay the retirement callback.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct ImportSummary {
+    head_id: crate::ObjectId,
+    #[serde(default)]
+    include_notes: bool,
+    task_count: usize,
+    memory_count: usize,
+    tasks: Vec<WorkId>,
+    memories: Vec<String>,
+    // Only the journal's final proposal carries this recovery hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred: Option<(
+        crate::ObjectId,
+        super::task_sync_folder_export::DeferredPlanning,
+    )>,
+}
+
+impl ImportSummary {
+    const SAMPLE: usize = 64;
+    // Covers migration, recovery and both passes through the exchange.
+    const MAX_RECEIPTS: usize = 16;
+
+    fn from_outcome(outcome: &crate::storage::FolderDeltaOutcome) -> Self {
+        let tasks = outcome
+            .result
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskSyncTaskStatus::Applied)
+            .map(|task| task.task);
+        let memories = outcome.memories.iter().filter_map(|entry| match entry {
+            KeyImportResult::Applied { key, outcome } if !outcome.duplicate => Some(key),
+            _ => None,
+        });
+        Self {
+            head_id: outcome.head_id.clone(),
+            include_notes: outcome.head.profile.include_notes,
+            task_count: tasks.clone().count(),
+            memory_count: memories.clone().count(),
+            tasks: tasks.take(Self::SAMPLE).collect(),
+            memories: memories.take(Self::SAMPLE).cloned().collect(),
+            deferred: None,
+        }
+    }
+}
+
+fn write_import_report(
+    output: &mut impl fmt::Write,
+    commit: &str,
+    task_count: usize,
+    memory_count: usize,
+    tasks: &[WorkId],
+    memories: &[String],
+) -> fmt::Result {
+    writeln!(
+        output,
+        "SQLite recorded data commit {commit}. Applied {task_count} {} and {memory_count} {}.",
+        if task_count == 1 { "task" } else { "tasks" },
+        if memory_count == 1 {
+            "memory"
+        } else {
+            "memories"
+        }
+    )?;
+    for task in tasks.iter().take(ImportSummary::SAMPLE) {
+        writeln!(output, "task {}", task.0)?;
+    }
+    for key in memories.iter().take(ImportSummary::SAMPLE) {
+        writeln!(output, "memory {}", super::terminal_error_line(key))?;
+    }
+    if task_count > ImportSummary::SAMPLE || memory_count > ImportSummary::SAMPLE {
+        writeln!(
+            output,
+            "Showing the first {} entries of each kind.",
+            ImportSummary::SAMPLE
+        )?;
+    }
+    Ok(())
+}
+
+struct SyncEnrollment {
+    basis: directory::FolderBasis,
+    profile: ExportProfile,
+    recorded: RecordedSyncBasis,
+}
+
+struct RecordedSyncBasis {
+    head_id: crate::ObjectId,
+    commit: Option<String>,
+    last_import: Option<String>,
+    pending: Vec<WorkId>,
+}
+
+impl RecordedSyncBasis {
+    // Export advances the comparison commit but preserves the last import
+    // and its pending IDs. A pending file added since that import keeps the
+    // exported graph valid. The incoming side still supplies its contents.
+    fn pending_additions(
+        &self,
+        repo: &Path,
+        project: &crate::ProjectId,
+        tip: &str,
+    ) -> Result<BTreeSet<WorkId>> {
+        let Some(source) = self.last_import.as_deref().filter(|source| *source != tip) else {
+            return Ok(BTreeSet::new());
+        };
+        let absent = git::absent_task_ids(repo, project, source, &self.pending)?;
+        let ids = absent.iter().copied().collect::<Vec<_>>();
+        let missing = git::absent_task_ids(repo, project, tip, &ids)?;
+        Ok(absent.difference(&missing).copied().collect())
+    }
+
+    fn removal_paths(
+        &self,
+        repo: &Path,
+        project: &crate::ProjectId,
+        tip: &str,
+    ) -> Result<BTreeSet<String>> {
+        let mut paths = match self.commit.as_deref() {
+            Some(base) if base != tip => task_delta_paths(repo, base, tip, "--diff-filter=D")?,
+            _ => BTreeSet::new(),
+        };
+        paths.extend(
+            git::absent_task_ids(repo, project, tip, &self.pending)?
+                .into_iter()
+                .map(|id| format!(".engram/tasks/{}.json", id.0)),
+        );
+        Ok(paths)
+    }
+}
+
+enum ExportImport<'a> {
+    RetryHolds(&'a mut Vec<TaskSyncTaskResult>),
+    DeferUntilMerge {
+        head: &'a crate::ObjectId,
+        incoming: &'a str,
+        planning: &'a mut PendingPlanning,
+    },
+}
+
+// Pending tasks at an admitted tip still need an exact head fence. Only
+// a gap between SQLite and Git lacks an agreed parent for an editable merge.
+#[derive(Clone, Copy)]
+enum MergeBasis<'a> {
+    Ordinary(&'a [TaskSyncTaskResult]),
+    Pending(
+        &'a crate::ObjectId,
+        &'a BTreeSet<WorkId>,
+        &'a [ReleasedTask],
+    ),
+    Replay(&'a crate::ObjectId),
+}
+
+impl<'a> MergeBasis<'a> {
+    fn expected_head(self) -> Option<&'a crate::ObjectId> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Pending(id, ..) | Self::Replay(id) => Some(id),
+        }
+    }
+
+    fn unchanged_holds(
+        self,
+        repo: &Path,
+        before: &str,
+        after: &str,
+    ) -> Result<Option<BTreeSet<WorkId>>> {
+        match self {
+            Self::Ordinary(held) => unchanged_held_tasks(repo, before, after, held).map(Some),
+            Self::Pending(..) | Self::Replay(_) => Ok(None),
+        }
+    }
+}
 
 enum PrefetchedRemote {
     Unfetched,
@@ -66,6 +555,67 @@ const DROPPED_MEMORY_PROFILE: &str =
 #[must_use]
 pub(crate) fn sync_ref_name(branch: &str) -> String {
     format!("refs/engram/data/{branch}")
+}
+
+/// Fence the attached branch and private tip together under the SQLite
+/// writer when importing removals. A replay with no new merge only
+/// verifies the private tip. It can retire IDs just like a new merge.
+pub(super) fn commit_sync_tip(
+    repo: &Path,
+    sync_ref: &str,
+    expected: &str,
+    target: &str,
+    removes_tasks: bool,
+) -> Result<()> {
+    let private = if expected == target {
+        RefTxOp::Verify {
+            reference: sync_ref,
+            oid: expected,
+        }
+    } else {
+        RefTxOp::Update {
+            reference: sync_ref,
+            old_oid: expected,
+            new_oid: target,
+        }
+    };
+    if !removes_tasks {
+        return atomic_sync_ref_tx_sync(repo, &[private]);
+    }
+    let branch = sync_ref
+        .strip_prefix("refs/engram/data/")
+        .context("invalid private sync ref")?;
+    let reference = format!("refs/heads/{branch}");
+    let tip = data_worktree::resolve_ref_oid_sync(repo, &reference)?;
+    let checkout = if let Some(oid) = tip.as_deref() {
+        ensure!(
+            data_worktree::is_ancestor_sync(repo, oid, target)?,
+            "legacy data branch {reference} ({oid}) has commits outside {target}. Preserve both commits and reconcile the legacy changes before retrying sync"
+        );
+        RefTxOp::Verify {
+            reference: &reference,
+            oid,
+        }
+    } else {
+        RefTxOp::VerifyMissing {
+            reference: &reference,
+            oid_len: target.len(),
+        }
+    };
+    atomic_sync_ref_tx_sync(repo, &[checkout, private])
+        .context("legacy data branch or sync ref changed before task retirement. Retry sync")
+}
+
+/// Explicit CLI inputs used only to print recovery commands. Never saved
+/// with the conflict or used to authorize the current operation.
+#[derive(Clone, Debug, Default)]
+pub struct SyncCliInvocation {
+    pub home: Option<std::path::PathBuf>,
+    pub project_file: Option<std::path::PathBuf>,
+    pub actor_id: Option<String>,
+    pub session_id: Option<String>,
+    pub actor_context: Option<String>,
+    pub source_skill: Option<String>,
 }
 
 /// Parameters for an ordinary sync.
@@ -85,12 +635,38 @@ pub struct WithheldTask {
     pub blocked_by: WorkId,
 }
 
+/// A previous invocation's committed import, verified against its SQLite
+/// head. Only identifiers and totals belong in the public receipt.
+#[derive(Debug, Serialize)]
+pub struct PriorSyncImport {
+    pub commit: String,
+    pub task_count: usize,
+    pub memory_count: usize,
+    pub tasks: Vec<WorkId>,
+    pub memories: Vec<String>,
+}
+
+impl fmt::Display for PriorSyncImport {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_import_report(
+            output,
+            &self.commit,
+            self.task_count,
+            self.memory_count,
+            &self.tasks,
+            &self.memories,
+        )
+    }
+}
+
 /// Terminal observation of an ordinary sync.
 #[derive(Debug, Serialize)]
 pub struct FolderSyncReceipt {
     pub local_head: String,
     pub remote_head: Option<String>,
     pub pushed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prior_imports: Vec<PriorSyncImport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub held_tasks: Vec<TaskSyncTaskResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -105,28 +681,23 @@ pub struct FolderSyncReceipt {
 /// An isolated Git merge conflict prepared for text resolution outside any
 /// shared checkout.
 pub struct FolderGitConflict {
-    conflict_id: String,
-    conflict_worktree: PathBuf,
-    remote: String,
-    branch: String,
-    no_push: bool,
-    local_parent: String,
-    incoming_parent: String,
+    state: SyncConflictState,
     tasks: Vec<git::GitTaskConflict>,
     validation_detail: Option<String>,
+    prior_imports: String,
 }
 
 impl fmt::Debug for FolderGitConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FolderGitConflict")
-            .field("conflict_id", &self.conflict_id)
-            .field("conflict_worktree", &self.conflict_worktree)
-            .field("remote", &self.remote)
-            .field("branch", &self.branch)
-            .field("no_push", &self.no_push)
-            .field("local_parent", &self.local_parent)
-            .field("incoming_parent", &self.incoming_parent)
+            .field("conflict_id", &self.state.conflict_id)
+            .field("conflict_worktree", &self.state.conflict_worktree)
+            .field("remote", &self.state.remote)
+            .field("branch", &self.state.branch)
+            .field("no_push", &self.state.no_push)
+            .field("local_parent", &self.state.local_parent)
+            .field("incoming_parent", &self.state.incoming_parent)
             .field("task_count", &self.tasks.len())
             .field("validation_detail", &self.validation_detail)
             .finish()
@@ -135,30 +706,41 @@ impl fmt::Debug for FolderGitConflict {
 
 impl fmt::Display for FolderGitConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.prior_imports)?;
         let dir = crate::terminal_error_command(
-            &self.conflict_worktree.join(".engram").display().to_string(),
+            &self
+                .state
+                .conflict_worktree
+                .join(".engram")
+                .display()
+                .to_string(),
         );
-        let resolve_cmd = format_resolve_conflict_command(
-            &self.conflict_id,
-            &self.remote,
-            &self.branch,
-            self.no_push,
-        );
-        let abort_keep_cmd = format_abort_conflict_command(&self.conflict_id, &self.branch, false);
-        let abort_discard_cmd =
-            format_abort_conflict_command(&self.conflict_id, &self.branch, true);
+        let resolve_cmd = self.state.resolve_command(false);
+        let abort_keep_cmd = self.state.abort_command(false);
+        let abort_discard_cmd = self.state.abort_command(true);
         if let Some(detail) = &self.validation_detail {
             write!(
                 formatter,
                 "the merged data tree failed validation ({}); edit the files under {dir} and resume with `{resolve_cmd}` (or cancel with `{abort_keep_cmd}` or `{abort_discard_cmd}`).",
                 super::terminal_error_line(detail),
-            )
+            )?;
         } else {
             write!(
                 formatter,
-                "the data merge has conflicts; edit the conflicted files under {dir} and resume with `{resolve_cmd}` (or cancel with `{abort_keep_cmd}` or `{abort_discard_cmd}`).",
-            )
+                "the data merge has conflicts. Edit the isolated sync conflict files under {dir} and resume with `{resolve_cmd}` (or cancel with `{abort_keep_cmd}` or `{abort_discard_cmd}`)."
+            )?;
         }
+        for path in &self.state.conflicted_paths {
+            write!(formatter, " edit={}", crate::terminal_error_command(path))?;
+        }
+        if self.state.conflicted_path_count > self.state.conflicted_paths.len() {
+            write!(
+                formatter,
+                " ({} conflicted paths in total)",
+                self.state.conflicted_path_count
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -167,25 +749,38 @@ impl std::error::Error for FolderGitConflict {}
 impl FolderGitConflict {
     #[must_use]
     pub fn conflict_id(&self) -> &str {
-        &self.conflict_id
+        &self.state.conflict_id
     }
 
     #[must_use]
     pub fn conflict_worktree(&self) -> &Path {
-        &self.conflict_worktree
+        &self.state.conflict_worktree
     }
 
     #[must_use]
     pub fn local_parent(&self) -> &str {
-        &self.local_parent
+        &self.state.local_parent
     }
 
     #[must_use]
     pub fn incoming_parent(&self) -> &str {
-        &self.incoming_parent
+        &self.state.incoming_parent
     }
 
-    /// Stream the exact stage text as a single JSON array.
+    /// Transfer the operands and validation detail to the file output.
+    /// The remaining diagnostic reports paths and recovery commands even
+    /// if the caller cannot write the directory.
+    pub fn move_comparisons_to(&mut self, output: &mut TaskComparisonOutput) {
+        output.git_conflicts = Some(std::mem::take(&mut self.tasks));
+        if let Some(detail) = &mut self.validation_detail {
+            output.validation_detail = Some(std::mem::replace(
+                detail,
+                "see validation.json in the comparison output".to_owned(),
+            ));
+        }
+    }
+
+    /// Stream unmerged stages or validation inputs as a single JSON array.
     ///
     /// # Errors
     /// Returns serialization or output errors.
@@ -246,13 +841,84 @@ impl LocalWorkService {
     /// # Errors
     /// Refuses an unusable output directory and the same conflicts and
     /// publication failures as an ordinary sync.
-    #[allow(clippy::too_many_lines)]
     pub async fn sync_task_folder_with_comparisons(
         &self,
         marker: &Path,
         options: &FolderSyncOptions<'_>,
         on_retirement: impl Fn(&ImportOutcome),
+        comparisons: Option<&mut TaskComparisonOutput>,
+    ) -> Result<FolderSyncReceipt> {
+        self.sync_task_folder_from_cli(
+            marker,
+            options,
+            on_retirement,
+            comparisons,
+            &SyncCliInvocation::default(),
+            false,
+        )
+        .await
+    }
+
+    /// Use the caller's explicit CLI store selectors in recovery commands.
+    /// These paths affect only the diagnostic, never store selection.
+    ///
+    /// # Errors
+    /// Returns the same failures as `sync_task_folder_with_comparisons`.
+    pub async fn sync_task_folder_from_cli(
+        &self,
+        marker: &Path,
+        options: &FolderSyncOptions<'_>,
+        on_retirement: impl Fn(&ImportOutcome),
         mut comparisons: Option<&mut TaskComparisonOutput>,
+        selectors: &SyncCliInvocation,
+        json: bool,
+    ) -> Result<FolderSyncReceipt> {
+        let mut progress = SyncProgress::new(on_retirement);
+        let mut invocation = sync_invocation(selectors, json);
+        if let Some(output) = &comparisons {
+            let mut arg = std::ffi::OsString::from("--comparison-dir=");
+            arg.push(output.next_directory());
+            invocation.push(arg);
+        }
+        self.sync_with_progress(
+            marker,
+            options,
+            &mut progress,
+            comparisons.as_deref_mut(),
+            &invocation,
+        )
+        .await
+        .map_err(|mut error| {
+            if let Some(conflict) = error.downcast_mut::<FolderGitConflict>() {
+                conflict.state.invocation = invocation;
+                conflict.prior_imports = progress.applied;
+            } else {
+                // Cover failures before a ticket exists as well as edited
+                // files, pinned plans and the follow-up exchange.
+                if let Some(output) = comparisons {
+                    if let Some(pair) = error.downcast_ref::<MemoryComparison>() {
+                        progress.comparison_failed(&pair.local, &pair.incoming);
+                    }
+                    if let Some(recovery) = progress.private_recovery {
+                        error = private_sync_error(&error, output, &recovery);
+                    }
+                }
+                if !progress.applied.is_empty() {
+                    return error.context(progress.applied);
+                }
+            }
+            error
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn sync_with_progress(
+        &self,
+        marker: &Path,
+        options: &FolderSyncOptions<'_>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
+        mut comparisons: Option<&mut TaskComparisonOutput>,
+        invocation: &[std::ffi::OsString],
     ) -> Result<FolderSyncReceipt> {
         self.require_task_sync_writer()?;
         self.require_task_sync_enabled()?;
@@ -275,29 +941,114 @@ impl LocalWorkService {
 
         let _sync_lock = acquire_sync_lock(&common_git_dir, &self.project_id, options.branch)?;
 
+        let journal = ImportJournal::new(
+            &common_git_dir,
+            &self.project_id,
+            options.branch,
+            &self.folder_write_owner()?,
+        );
+
         // Handle explicit `--abort-conflict` before touching remote or running sync.
         if let SyncConflictAction::Abort { id, mode } = options.conflict_action {
-            let state = load_conflict_state(
+            let mut state = load_conflict_state(
                 &code_checkout,
                 &common_git_dir,
                 &self.project_id,
                 options.branch,
             )?
             .context("no open sync conflict is recorded for this project and branch")?;
+            state.invocation = invocation.to_owned();
+            state.no_push |= options.no_push;
             ensure!(
                 state.conflict_id == id,
                 "open conflict id is {}, not {id}",
                 state.conflict_id
             );
+            // A crash can leave only the private ref advanced. Explicit
+            // keep-files cancellation can release this exact plan, never
+            // a successor or a resolution already imported into SQLite.
+            if mode == super::AbortConflictMode::KeepFiles
+                && matches!(
+                    state.phase,
+                    ConflictPhase::Publishing | ConflictPhase::PublishedAwaitingImport
+                )
+                && let Some(planned) = &state.planned_merge_oid
+                && resolve_ref_oid(&code_checkout, &sync_ref).await?.as_ref() == Some(planned)
+            {
+                ensure_direct_ref_in(&code_checkout, &sync_ref).await?;
+                let pin = super::task_sync_conflict::conflict_planned_pin_ref(
+                    &self.project_id,
+                    options.branch,
+                    id,
+                );
+                let profile = ExportProfile {
+                    include_notes: state.include_notes,
+                    origin_machine: None,
+                };
+                // Earlier records have neither the initial index nor a
+                // publication head. Capture the current ID only for those
+                // plans. The writer must still prove both that exact ID
+                // and Committed(local_parent) through the ref transaction.
+                let head_id = match &state.publication_head {
+                    Some(saved) => saved.clone(),
+                    None if state.initial_task_changes.is_none() => {
+                        self.task_sync_folder_head(&profile, Utc::now())?
+                            .context("missing SQLite basis for the interrupted resolution")?
+                            .0
+                    }
+                    None => bail!("missing publication head for conflict {id}"),
+                };
+                self.lock_store_at(Utc::now())?
+                    .with_folder_import_basis(
+                        &self.project_id,
+                        &profile,
+                        &head_id,
+                        state.import_parent(),
+                        state.publication_head.is_some(),
+                        |confirmed| {
+                            let mut ops = vec![
+                                RefTxOp::Verify { reference: &pin, oid: planned },
+                                RefTxOp::Update {
+                                    reference: &sync_ref,
+                                    old_oid: planned,
+                                    new_oid: state.import_parent(),
+                                },
+                            ];
+                            // A later confirmed export must still be on the
+                            // attached branch, independently of this plan.
+                            let checkout;
+                            if confirmed != state.import_parent() {
+                                checkout = data_worktree::resolve_ref_oid_sync(&code_checkout, &legacy_ref)?
+                                    .context("the branch holding the later manual export is missing")?;
+                                ensure!(
+                                    data_worktree::is_ancestor_sync(&code_checkout, state.import_parent(), confirmed)?
+                                        && data_worktree::is_ancestor_sync(&code_checkout, confirmed, &checkout)?
+                                        && !data_worktree::is_ancestor_sync(&code_checkout, planned, &checkout)?,
+                                    "cannot separate the confirmed manual export from the interrupted plan"
+                                );
+                                ops.push(RefTxOp::Verify { reference: &legacy_ref, oid: &checkout });
+                            }
+                            atomic_sync_ref_tx_sync(&code_checkout, &ops)
+                        },
+                    )
+                    .with_context(|| {
+                        format!(
+                            "conflict {id} was already published as {planned}. If SQLite imported it, resume with `{}`. Otherwise preserve your files and check the changed basis before retrying",
+                            state.resolve_command(false)
+                        )
+                    })?;
+            }
             let notice =
                 abort_isolated_conflict(&code_checkout, &common_git_dir, &state, mode).await?;
             let local_head = resolve_ref_oid(&code_checkout, &sync_ref)
                 .await?
                 .unwrap_or_else(|| state.local_parent.clone());
+            journal.clear()?;
             return Ok(FolderSyncReceipt {
                 local_head,
                 remote_head: None,
                 pushed: false,
+                prior_imports: Vec::new(),
                 held_tasks: Vec::new(),
                 withheld_memories: Vec::new(),
                 withheld_tasks: Vec::new(),
@@ -305,14 +1056,29 @@ impl LocalWorkService {
             });
         }
 
-        // Validate remote configuration immediately after the abort path,
-        // BEFORE export-intent recovery, legacy migration/adoption, or conflict
-        // resolution can mutate any ref, SQLite state, or conflict record.
-        ordinary::checked(
-            git::command(&code_checkout, &["remote", "get-url", "--", options.remote]),
-            "read the configured data remote",
-        )
-        .await?;
+        let mut receipts = journal.read()?;
+        // A proposed import may have advanced just Git, or both Git and
+        // SQLite with a released overlap still pending. Strip the hint
+        // before carrying verified receipts into later conflict records.
+        let deferred = receipts.last_mut().and_then(|(commit, summary)| {
+            let (previous, plan) = summary.deferred.take()?;
+            Some((commit.clone(), previous, summary.head_id.clone(), plan))
+        });
+        if !receipts.is_empty() {
+            let store = self.read_store_at(Utc::now())?;
+            // Up to one provisional entry beyond the verified window.
+            for (commit, summary) in receipts.into_iter().take(ImportSummary::MAX_RECEIPTS + 1) {
+                if store.recorded_sync_import(
+                    &self.project_id,
+                    summary.include_notes,
+                    &summary.head_id,
+                    &commit,
+                )? {
+                    progress.record_import(&commit, summary);
+                }
+            }
+        }
+        progress.journal = Some(journal);
 
         // Reject tampered symbolic sync refs before reading or recovering
         // pending conflict/export state against `sync_ref`.
@@ -322,12 +1088,103 @@ impl LocalWorkService {
         // adoption or export recovery so remote/no-push/action mismatches fail
         // closed without mutating `sync_ref`, and unresolved conflicts defer
         // legacy adoption rather than moving `sync_ref` away from `local_parent`.
-        let existing_conflict = load_conflict_state(
+        let mut existing_conflict = load_conflict_state(
             &code_checkout,
             &common_git_dir,
             &self.project_id,
             options.branch,
         )?;
+        if let Some(state) = &mut existing_conflict {
+            state.invocation = invocation.to_owned();
+            // Opening can be durable before the first diagnostic reaches
+            // the caller. An export may have advanced the head since then.
+            if !state.opening.receipts.is_empty() {
+                let store = self.read_store_at(Utc::now())?;
+                for (commit, summary) in state
+                    .opening
+                    .receipts
+                    .iter()
+                    .take(ImportSummary::MAX_RECEIPTS)
+                {
+                    if store.recorded_sync_import(
+                        &self.project_id,
+                        state.include_notes,
+                        &summary.head_id,
+                        commit,
+                    )? {
+                        progress.record_import(commit, summary.clone());
+                    }
+                }
+            }
+            // A saved plan can precede SQLite COMMIT. Check its exact import
+            // record before attributing any progress to a previous invocation.
+            if let (Some(planned), Some(summary)) =
+                (&state.planned_merge_oid, &state.planned_import)
+                && self.read_store_at(Utc::now())?.recorded_sync_import(
+                    &self.project_id,
+                    state.include_notes,
+                    &summary.head_id,
+                    planned,
+                )?
+            {
+                progress.record_import(planned, summary.clone());
+            } else if let (Some(planned), None) = (&state.planned_merge_oid, &state.planned_import)
+            {
+                // Older plans have no per-item receipt. Report only what
+                // the recorded basis proves, even on an early mode refusal.
+                let now = Utc::now();
+                let profile = ExportProfile {
+                    include_notes: state.include_notes,
+                    origin_machine: None,
+                };
+                if let Some((_, head)) = self.task_sync_folder_head(&profile, now)?
+                    && let Some(source) = self.folder_import_source(&head, now)?
+                    && (source.commit == *planned
+                        || (commit_exists_in(&code_checkout, planned).await?
+                            && commit_exists_in(&code_checkout, &source.commit).await?
+                            && is_ancestor_in(&code_checkout, planned, &source.commit).await?))
+                {
+                    let _ = writeln!(
+                        progress.applied,
+                        "SQLite basis {} includes resolution {planned}. The earlier version did not retain item counts.",
+                        source.commit
+                    );
+                }
+            }
+        }
+        // Snapshot only the verified, deduplicated window from earlier
+        // invocations. New imports can replace its entries during this run.
+        let prior_imports = progress
+            .opening
+            .receipts
+            .iter()
+            .map(|(commit, summary)| PriorSyncImport {
+                commit: commit.clone(),
+                task_count: summary.task_count,
+                memory_count: summary.memory_count,
+                tasks: summary
+                    .tasks
+                    .iter()
+                    .take(ImportSummary::SAMPLE)
+                    .copied()
+                    .collect(),
+                memories: summary
+                    .memories
+                    .iter()
+                    .take(ImportSummary::SAMPLE)
+                    .cloned()
+                    .collect(),
+            })
+            .collect();
+        // Validate remote configuration after reading prior progress,
+        // BEFORE export-intent recovery, legacy migration/adoption, or conflict
+        // resolution can mutate any ref, SQLite state, or conflict record.
+        ordinary::checked(
+            git::command(&code_checkout, &["remote", "get-url", "--", options.remote]),
+            "read the configured data remote",
+        )
+        .await?;
+
         match (options.conflict_action, existing_conflict.as_ref()) {
             (SyncConflictAction::Resolve(id), None) => {
                 bail!("no open sync conflict {id} is recorded for this project and branch");
@@ -338,14 +1195,8 @@ impl LocalWorkService {
                     "open conflict id is {}, not {id}",
                     state.conflict_id
                 );
-                let resolve_cmd = format_resolve_conflict_command(
-                    &state.conflict_id,
-                    &state.remote,
-                    &state.branch,
-                    state.no_push,
-                );
-                let abort_keep_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, false);
+                let resolve_cmd = state.resolve_command(options.no_push);
+                let abort_keep_cmd = state.abort_command(false);
                 ensure!(
                     options.remote == state.remote,
                     "open conflict {} is bound to remote {}, not {}; rerun with `{resolve_cmd}`",
@@ -353,6 +1204,7 @@ impl LocalWorkService {
                     crate::terminal_error_command(&state.remote),
                     crate::terminal_error_command(options.remote),
                 );
+                state.require_resume_profile(options)?;
                 ensure!(
                     !state.no_push || options.no_push,
                     "open conflict {} is bound to `--no-push` (opened or resolved prepare-only); rerun with `{resolve_cmd}` so resolution stays prepare-only, or cancel with `{abort_keep_cmd}`",
@@ -364,17 +1216,11 @@ impl LocalWorkService {
                     state.phase,
                     ConflictPhase::Publishing | ConflictPhase::PublishedAwaitingImport
                 ) && state.planned_merge_oid.is_some();
-                let resolve_cmd = format_resolve_conflict_command(
-                    &state.conflict_id,
-                    &state.remote,
-                    &state.branch,
-                    state.no_push,
-                );
-                let abort_keep_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, false);
-                let abort_discard_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, true);
+                let resolve_cmd = state.resolve_command(options.no_push);
+                let abort_keep_cmd = state.abort_command(false);
+                let abort_discard_cmd = state.abort_command(true);
                 if already_published {
+                    state.require_resume_profile(options)?;
                     ensure!(
                         options.remote == state.remote,
                         "published conflict {} is bound to remote {}, not {}; rerun with `{resolve_cmd}` to finish recovery",
@@ -398,15 +1244,13 @@ impl LocalWorkService {
                         state.incoming_parent,
                     );
                 } else {
-                    bail!(
-                        "an isolated sync conflict ({}) is open at {} (local_parent={}, incoming_parent={}); resolve the files and run `{resolve_cmd}` or cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`)",
+                    ensure!(
+                        options.remote == state.remote,
+                        "open conflict {} is bound to remote {}. Resume with `{resolve_cmd}`",
                         state.conflict_id,
-                        crate::terminal_error_command(
-                            &state.conflict_worktree.display().to_string()
-                        ),
-                        state.local_parent,
-                        state.incoming_parent,
+                        crate::terminal_error_command(&state.remote)
                     );
+                    state.require_resume_profile(options)?;
                 }
             }
             (SyncConflictAction::None, None) => {}
@@ -416,8 +1260,8 @@ impl LocalWorkService {
         let mut verified_memory_tree: Option<(Option<String>, u64)> = None;
         let mut first_fetch = PrefetchedRemote::Unfetched;
         let mut admitted: Option<(String, String)> = None;
-        let mut validated_sync: Option<(String, (directory::FolderBasis, ExportProfile))> = None;
-        let mut sync_tip = if existing_conflict.is_some() {
+        let mut validated_sync = None;
+        let mut sync_tip = if let Some(state) = &mut existing_conflict {
             // While an unresolved or awaiting-import conflict owns `sync_ref`,
             // defer legacy descendant adoption so `sync_ref` stays pinned at
             // `state.local_parent` until conflict resolution or recovery closes.
@@ -429,6 +1273,59 @@ impl LocalWorkService {
                 &tip,
                 options.origin_machine,
             )?;
+            // Once the destination and profile match, a stronger disclosure
+            // hold must survive even a failed edit check or offline fetch.
+            if ((options.no_push && !state.no_push)
+                || options.include_memories != state.include_memories
+                || options.origin_machine != state.origin_machine.as_deref())
+                && state.phase != ConflictPhase::Opening
+            {
+                state.no_push |= options.no_push;
+                state.include_memories = options.include_memories;
+                state.origin_machine = options.origin_machine.map(str::to_owned);
+                super::task_sync_conflict::save_conflict_state_atomic(&common_git_dir, state)?;
+            }
+            if comparisons.is_some() {
+                progress.private_recovery = Some(PrivateRecovery::Resolution(format!(
+                    "Conflict {}. Retry with `{}` or preserve the edits and cancel with `{}`",
+                    state.conflict_id,
+                    state.resolve_command(options.no_push),
+                    state.abort_command(false),
+                )));
+            }
+            if matches!(options.conflict_action, SyncConflictAction::None)
+                && (state.phase == ConflictPhase::Open
+                    || (state.phase == ConflictPhase::Publishing
+                        && state.planned_merge_oid.is_some()
+                        && tip == state.import_parent()))
+            {
+                let resolve_cmd = state.resolve_command(options.no_push);
+                let abort_keep_cmd = state.abort_command(false);
+                let abort_discard_cmd = state.abort_command(true);
+                if let Some(comparison) = &state.comparison {
+                    let (tasks, validation_detail) = Box::pin(retry_comparison(
+                        &code_checkout, &common_git_dir, state, comparison,
+                    )).await.with_context(|| format!(
+                        "could not reconstruct isolated sync conflict {}. Keep the edited files and retry or cancel with {abort_keep_cmd}",
+                        state.conflict_id
+                    ))?;
+                    return Err(FolderGitConflict {
+                        state: state.clone(),
+                        tasks,
+                        validation_detail,
+                        prior_imports: String::new(),
+                    }
+                    .into());
+                }
+                // Earlier records lack the scratch operand provenance.
+                bail!(
+                    "an isolated sync conflict ({}) is open at {} (local_parent={}, incoming_parent={}); resolve the files and run `{resolve_cmd}` or cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`)",
+                    state.conflict_id,
+                    crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+                    state.local_parent,
+                    state.incoming_parent,
+                );
+            }
             let recovered_intent = self
                 .recover_pending_export_intent(
                     &code_checkout,
@@ -436,8 +1333,6 @@ impl LocalWorkService {
                     options.branch,
                     &sync_ref,
                     &tip,
-                    &on_retirement,
-                    comparisons.as_deref_mut(),
                 )
                 .await?;
             if !recovered_intent {
@@ -462,8 +1357,6 @@ impl LocalWorkService {
                         options.branch,
                         &sync_ref,
                         existing_tip,
-                        &on_retirement,
-                        comparisons.as_deref_mut(),
                     )
                     .await?;
                 if !recovered_intent {
@@ -480,13 +1373,11 @@ impl LocalWorkService {
                 &code_checkout,
                 &common_git_dir,
                 &legacy_checkout,
-                options.remote,
-                options.branch,
+                options,
                 &sync_ref,
                 &legacy_ref,
                 existing_sync_tip,
-                options.origin_machine,
-                &on_retirement,
+                progress,
                 comparisons.as_deref_mut(),
                 &mut verified_memory_tree,
                 &mut first_fetch,
@@ -503,8 +1394,6 @@ impl LocalWorkService {
                     options.branch,
                     &sync_ref,
                     &tip,
-                    &on_retirement,
-                    comparisons.as_deref_mut(),
                 )
                 .await?;
             if recovered_legacy || recovered_intent_after {
@@ -529,7 +1418,11 @@ impl LocalWorkService {
         )
         .await?;
 
-        let (mut basis, profile) = match validated_sync {
+        let SyncEnrollment {
+            mut basis,
+            profile,
+            recorded: enrolled,
+        } = match validated_sync {
             Some((validated_tip, pair)) if validated_tip == sync_tip => pair,
             _ => self.validate_sync_enrollment_and_profile(
                 &code_checkout,
@@ -537,6 +1430,17 @@ impl LocalWorkService {
                 options.origin_machine,
             )?,
         };
+        // An open conflict owns its own cut. Otherwise only the exact
+        // private commit and either side of its SQLite transaction can
+        // reuse the plan. The writer still checks continuity, later edits
+        // and the incoming paths before validating the native graph.
+        if existing_conflict.is_none()
+            && let Some((commit, previous, proposed, plan)) = deferred
+            && commit == sync_tip
+            && (enrolled.head_id == previous || enrolled.head_id == proposed)
+        {
+            progress.opening.deferred = Some(plan);
+        }
         let sync_tip_before_conflict = sync_tip.clone();
         let mut conflict_already_imported = false;
         let mut cached_memories: Option<(
@@ -544,20 +1448,323 @@ impl LocalWorkService {
             std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
         )> = None;
 
-        match (options.conflict_action, existing_conflict) {
-            (SyncConflictAction::Resolve(_), Some(mut state)) => {
-                let abort_keep_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, false);
-                // Persist the effective prepare-only intent in the Publishing
-                // record BEFORE CAS so a post-CAS crash followed by plain sync
-                // never pushes a resolution invoked with `--no-push`.
-                state.no_push |= options.no_push;
-                let expected_local_parent = state.local_parent.clone();
-                let validated_incoming_parent = state.incoming_parent.clone();
+        if let Some(mut state) = existing_conflict {
+            let abort_keep_cmd = state.abort_command(false);
+            let landed = if let Some(plan) = &state.planned_merge_oid {
+                sync_tip == *plan
+                    || (commit_exists_in(&code_checkout, plan).await?
+                        && is_ancestor_in(&code_checkout, plan, &sync_tip).await?)
+            } else {
+                false
+            };
+            if !landed {
+                ensure!(
+                    matches!(options.conflict_action, SyncConflictAction::Resolve(_)),
+                    "an isolated sync conflict ({}) is open at {}. Resolve the files and run `{}` or cancel with `{abort_keep_cmd}`",
+                    state.conflict_id,
+                    crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
+                    state.resolve_command(false)
+                );
+                ensure!(
+                    sync_tip == state.import_parent(),
+                    "sync reference {sync_ref} moved from expected local_parent {} to {sync_tip} while resolving conflict {}. Preserve your files with `{abort_keep_cmd}` and rerun sync",
+                    state.import_parent(),
+                    state.conflict_id
+                );
+            }
+
+            let (
+                RecordedSyncBasis {
+                    head_id,
+                    commit,
+                    pending,
+                    ..
+                },
+                _,
+            ) = self.read_recorded_legacy_basis(
+                &code_checkout,
+                &sync_tip,
+                &profile,
+                basis.memory_capable,
+            )?;
+            let recorded = commit.context("missing SQLite basis for conflict resolution")?;
+            let expected_local_parent = state.import_parent().to_owned();
+            let validated_incoming_parent = state.incoming_parent.clone();
+            progress
+                .opening
+                .deferred
+                .clone_from(&state.opening.deferred);
+            let mut decisions = conflict_task_ids(&code_checkout, &state)?;
+            if let Some(held) = &state.opening.held
+                && recorded == expected_local_parent
+            {
+                let base = state
+                    .comparison
+                    .as_ref()
+                    .and_then(|c| c.validation_base.as_deref())
+                    .context("missing agreed versions for held tasks")?;
+                let released = held.private.as_ref().map_or(&decisions, |p| &p.held_tasks);
+                let read = |commit, ids: &BTreeSet<WorkId>| {
+                    git::read_tasks_at(
+                        &code_checkout,
+                        &self.project_id,
+                        commit,
+                        ids.iter().copied(),
+                        crate::operation_time::MINIMUM,
+                    )
+                };
+                let mut agreed = read(base, released)?;
+                let mut captured = read(held.captured.as_deref().unwrap_or(&held.local), released)?;
+                // Authorize replacing only the original pending overlap.
+                // The newly fetched tip is checked separately before CAS.
+                let mut peer = if let Some(private) = &held.private {
+                    let clean = released
+                        .difference(&private.unmerged_held)
+                        .copied()
+                        .collect();
+                    let mut docs = read(&held.incoming, &clean)?;
+                    docs.extend(read(&state.local_parent, &private.unmerged_held)?);
+                    docs
+                } else {
+                    read(&held.incoming, released)?
+                };
+                progress.resolving = released
+                    .iter()
+                    .map(|&task| TaskTextOverlap {
+                        task,
+                        incoming_commit: state.local_parent.clone(),
+                        base: agreed.remove(&task).flatten(),
+                        local: captured.remove(&task).flatten(),
+                        incoming: peer.remove(&task).flatten(),
+                    })
+                    .collect();
+            }
+            let mut remote_decisions = decisions.clone();
+            let mut automatic_peer = BTreeSet::new();
+            if let Some(initial) = &state.initial_task_changes {
+                // A choice matching a parent has no final delta on that
+                // side. It is still an edit if the automatic merge was
+                // different. Keep the two comparisons independent.
+                // Graph validation displays even one-sided changes for
+                // context. Those rows carry no explicit choice unless
+                // edited. Keep real Git conflicts and released overlaps
+                // fenced, including when both kinds share an editor.
+                let validation_row = |id: &WorkId| match &state.opening.held {
+                    None => state
+                        .comparison
+                        .as_ref()
+                        .is_some_and(|c| c.validation_base.is_some()),
+                    Some(held) => held.private.as_ref().is_some_and(|private| {
+                        private.validation_base.is_some() && !private.held_tasks.contains(id)
+                    }),
+                };
+                automatic_peer.extend(pending.iter().copied().filter(|id| {
+                    !initial.from_incoming.contains(id)
+                        && if decisions.contains(id) {
+                            validation_row(id)
+                        } else {
+                            initial.from_local.contains(id)
+                        }
+                }));
+                decisions.extend(&initial.from_local);
+                // For graph context, the initial index catches a choice
+                // back to incoming. check_resolution_tip also compares
+                // the final candidate with incoming, so a row is free to
+                // advance only when both versions matched the peer.
+                remote_decisions.retain(|id| !validation_row(id));
+                remote_decisions.extend(&initial.from_incoming);
+            }
+            // An untouched automatic peer version of a pending task can
+            // retract a hold. Let the writer check its three versions just
+            // as on ordinary import. A file edited since opening (even
+            // back to the private parent) still needs the decision fence.
+            let local_decisions = |candidate: &str| -> Result<BTreeSet<WorkId>> {
+                let mut checked = decisions.clone();
+                if !automatic_peer.is_empty() {
+                    let edited =
+                        changed_task_paths(&code_checkout, &validated_incoming_parent, candidate)?;
+                    for task in &automatic_peer {
+                        if !edited.contains(&format!(".engram/tasks/{}.json", task.0)) {
+                            checked.remove(task);
+                        }
+                    }
+                }
+                Ok(checked)
+            };
+
+            let with_cancellation = |error: anyhow::Error| {
+                if matches!(
+                    error.downcast_ref::<crate::storage::StoreError>(),
+                    Some(crate::storage::StoreError::TaskSyncRefused {
+                        refusal: TaskSyncRefusal::DivergentPlanning,
+                        ..
+                    })
+                ) {
+                    error.context(format!("Keep your edits with `{abort_keep_cmd}` and rerun sync to compare new inputs"))
+                } else {
+                    error
+                }
+            };
+            let remote_for_resolve = options.remote;
+            let branch_for_resolve = options.branch;
+            let mut resolution_preview = None;
+            let preview_slot = &mut resolution_preview;
+            let fetched_slot = &mut first_fetch;
+            let admission_slot = &mut admitted;
+            let validate_remote = |candidate: String, include_memories: bool| {
+                let code_checkout = code_checkout.clone();
+                let common_git_dir = common_git_dir.clone();
+                let validated_incoming_parent = validated_incoming_parent.clone();
+                let local_parent = expected_local_parent.as_str();
+                let abort_keep_cmd = &abort_keep_cmd;
+                let pending = &pending;
+                let mut decisions = remote_decisions;
+
+                async move {
+                    let (fetched, prefetched_admitted) = if include_memories {
+                        self.fetch_and_check_memory_revisions(
+                            &code_checkout,
+                            &common_git_dir,
+                            remote_for_resolve,
+                            branch_for_resolve,
+                            &candidate,
+                            Some(validated_incoming_parent.as_str()),
+                            true,
+                        )
+                        .await
+                        .context(ResolutionIssue::Remote)?
+                    } else {
+                        (
+                            fetch(
+                                &code_checkout,
+                                &common_git_dir,
+                                remote_for_resolve,
+                                branch_for_resolve,
+                                &candidate,
+                            )
+                            .await
+                            .context(ResolutionIssue::Remote)?,
+                            None,
+                        )
+                    };
+                    // A pending deletion can also be restored by a new
+                    // remote commit while a resolution is open.
+                    if fetched.as_deref() != Some(validated_incoming_parent.as_str()) {
+                        decisions.extend(git::absent_task_ids(
+                            &code_checkout,
+                            &self.project_id,
+                            &candidate,
+                            pending,
+                        )?);
+                    }
+                    *preview_slot = check_resolution_tip(
+                        &code_checkout,
+                        &common_git_dir,
+                        branch_for_resolve,
+                        &decisions,
+                        (local_parent, &validated_incoming_parent),
+                        fetched.as_deref(),
+                        &candidate,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "stale conflict resolution. Keep your edits with `{abort_keep_cmd}`, rerun the original sync and compare the new inputs"
+                        )
+                    }).context(ResolutionIssue::Stale)?;
+                    *fetched_slot = PrefetchedRemote::Fetched(fetched);
+                    *admission_slot = prefetched_admitted;
+                    Ok(())
+                }
+            };
+
+            if landed {
+                // The durable phase can precede either outcome of SQLite
+                // COMMIT. Replay the pinned plan only after checking the
+                // actual import basis, without reading mutable edited files.
+                let planned = state
+                    .planned_merge_oid
+                    .as_deref()
+                    .context("missing conflict plan")?;
+                let unapplied = recorded != planned
+                    && !is_ancestor_in(&code_checkout, planned, &recorded).await?;
+                let import_memories = basis.memory_capable;
+                if unapplied {
+                    ensure!(
+                        recorded == expected_local_parent && planned == sync_tip,
+                        "the interrupted resolution no longer matches its SQLite basis or pinned sync ref. Preserve the files and inspect {sync_ref}. If you exported manually, cancel with `{abort_keep_cmd}` before retrying"
+                    );
+                    let legacy = ResolutionCheckout::observe(&code_checkout, &state)
+                        .await
+                        .context(ResolutionIssue::Publication)?;
+                    let pin = super::task_sync_conflict::conflict_planned_pin_ref(
+                        &self.project_id,
+                        options.branch,
+                        &state.conflict_id,
+                    );
+                    validate_remote(sync_tip.clone(), import_memories).await?;
+                    let (receipt, memory_bytes) =
+                        self.import_and_publish_conflict_resolution_from_ref(
+                            &code_checkout,
+                            &sync_ref,
+                            &sync_tip,
+                            &sync_tip,
+                            import_memories,
+                            Some(&mut cached_memories),
+                            progress,
+                            comparisons.as_deref_mut(),
+                            Some(&local_decisions(&sync_tip)?),
+                            &head_id,
+                            |outcome| {
+                                let rejected: Vec<&TaskSyncTaskResult> = outcome
+                                    .result
+                                    .tasks
+                                    .iter()
+                                    .filter(|task| task.status != TaskSyncTaskStatus::Applied)
+                                    .collect();
+                                if outcome.memory_partial || !rejected.is_empty() {
+                                    let reason =
+                                        first_outcome_unapplied_reason(&outcome.memories, rejected);
+                                    return Err(anyhow::anyhow!(
+                                        "published conflict commit {sync_tip} could not finish importing into SQLite: {reason}"
+                                    ).context(ResolutionIssue::Held));
+                                }
+                                // Admission ran again after rollback. The new
+                                // transaction owns its own head and outcomes.
+                                state.planned_import = Some(ImportSummary::from_outcome(outcome));
+                                super::task_sync_conflict::save_conflict_state_atomic(&common_git_dir, &state)?;
+                                atomic_sync_ref_tx_sync(&code_checkout, &[
+                                    legacy.verify(),
+                                    RefTxOp::Verify { reference: &sync_ref, oid: &sync_tip },
+                                    RefTxOp::Verify { reference: &pin, oid: &sync_tip },
+                                ]).with_context(|| format!(
+                                    "the legacy data branch, private ref or plan changed during recovery. Preserve your files with `{abort_keep_cmd}` and reconcile the changed inputs"
+                                )).context(ResolutionIssue::Publication)
+                            },
+                            Utc::now(),
+                        ).map_err(with_cancellation)?;
+                    if import_memories && !receipt.memory_partial {
+                        let oid = committed_memories_tree_oid_in(&code_checkout, &sync_tip)?;
+                        verified_memory_tree = Some((oid, memory_bytes));
+                    }
+                    conflict_already_imported = true;
+                } else {
+                    // The plan committed. A later CAS can still be ahead
+                    // of SQLite. Replay that gap with ordinary hold rules.
+                    ensure!(
+                        head_id == enrolled.head_id
+                            && enrolled.commit.as_deref() == Some(&recorded),
+                        "SQLite basis moved during recovery. Retry sync"
+                    );
+                }
+            } else {
+                ensure!(
+                    recorded == expected_local_parent,
+                    "SQLite basis changed while resolving the conflict. Preserve your edits with `{abort_keep_cmd}` and rerun sync"
+                );
+                state.publication_head = Some(head_id.clone());
                 let resolve_comparisons = comparisons.as_deref_mut();
-                let remote_for_resolve = options.remote;
-                let branch_for_resolve = options.branch;
-                let (published, resolved_memories, already_imported_in_tx) =
+                sync_tip =
                     Box::pin(publish_conflict_resolution(
                         &code_checkout,
                         &common_git_dir,
@@ -570,29 +1777,7 @@ impl LocalWorkService {
                                 candidate,
                             )
                         },
-                        |candidate| {
-                            let code_checkout = code_checkout.clone();
-                            let common_git_dir = common_git_dir.clone();
-                            let validated_incoming_parent = validated_incoming_parent.clone();
-                            let first_fetch = &mut first_fetch;
-                            let admitted = &mut admitted;
-                            async move {
-                                let (fetched, prefetched_admitted) = self
-                                    .fetch_and_check_memory_revisions(
-                                        &code_checkout,
-                                        &common_git_dir,
-                                        remote_for_resolve,
-                                        branch_for_resolve,
-                                        &candidate,
-                                        Some(validated_incoming_parent.as_str()),
-                                        true,
-                                    )
-                                    .await?;
-                                *first_fetch = PrefetchedRemote::Fetched(fetched);
-                                *admitted = prefetched_admitted;
-                                Ok(())
-                            }
-                        },
+                        validate_remote,
                         |candidate, include_memories, publish_on_admitted| {
                             let (receipt, memory_bytes) =
                                 self.import_and_publish_conflict_resolution_from_ref(
@@ -602,8 +1787,10 @@ impl LocalWorkService {
                                     candidate,
                                     include_memories,
                                     Some(&mut cached_memories),
-                                    &on_retirement,
+                                    progress,
                                     resolve_comparisons,
+                                    Some(&local_decisions(candidate)?),
+                                    &head_id,
                                     |outcome| {
                                         let rejected: Vec<&TaskSyncTaskResult> = outcome
                                             .result
@@ -616,14 +1803,14 @@ impl LocalWorkService {
                                                 &outcome.memories,
                                                 rejected,
                                             );
-                                            bail!(
+                                            return Err(anyhow::anyhow!(
                                                 "merge candidate commit {candidate} failed pre-CAS importer admission: {reason}; release any blocking claim or cancel with `{abort_keep_cmd}` and rerun sync so unpublished local edits export before re-merging"
-                                            );
+                                            ).context(ResolutionIssue::Held));
                                         }
-                                        publish_on_admitted()
+                                        publish_on_admitted(ImportSummary::from_outcome(outcome)).context(ResolutionIssue::Publication)
                                     },
                                     Utc::now(),
-                                )?;
+                                ).map_err(with_cancellation)?;
                             if include_memories && !receipt.memory_partial {
                                 let oid =
                                     committed_memories_tree_oid_in(&code_checkout, candidate)?;
@@ -633,127 +1820,15 @@ impl LocalWorkService {
                         },
                     ))
                     .await?;
-                sync_tip = published;
-                if !already_imported_in_tx {
-                    let published_basis =
-                        directory::committed_folder_basis_in(&code_checkout, &sync_tip)?
-                            .context("published conflict commit missing .engram/project.json")?;
-                    let import_memories = resolved_memories || published_basis.memory_capable;
-                    let (receipt, memory_bytes) =
-                        self.import_and_publish_conflict_resolution_from_ref(
-                            &code_checkout,
-                            &sync_ref,
-                            &sync_tip,
-                            &sync_tip,
-                            import_memories,
-                            Some(&mut cached_memories),
-                            &on_retirement,
-                            comparisons.as_deref_mut(),
-                            |outcome| {
-                                let rejected: Vec<&TaskSyncTaskResult> = outcome
-                                    .result
-                                    .tasks
-                                    .iter()
-                                    .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-                                    .collect();
-                                if outcome.memory_partial || !rejected.is_empty() {
-                                    let reason =
-                                        first_outcome_unapplied_reason(&outcome.memories, rejected);
-                                    bail!(
-                                        "published conflict commit {sync_tip} could not finish importing into SQLite: {reason}"
-                                    );
-                                }
-                                Ok(())
-                            },
-                            Utc::now(),
-                        )?;
-                    if import_memories && !receipt.memory_partial {
-                        let oid = committed_memories_tree_oid_in(&code_checkout, &sync_tip)?;
-                        verified_memory_tree = Some((oid, memory_bytes));
-                    }
-                }
-                // Retain the published conflict state (including its bound
-                // `remote` and `no_push` policy) until this invocation finishes
-                // its follow-up fetch/import/export/push cleanly, so an offline
-                // `ls-remote`/`fetch` failure after a `--no-push` resolution
-                // never drops the `--no-push` guard before the next sync.
                 conflict_already_imported = true;
-                pending_conflict_cleanup = Some(state);
             }
-            (SyncConflictAction::None, Some(mut state)) => {
-                // If an earlier `--resolve-conflict` already published its planned
-                // commit before crashing, idempotently finish importing and cleanup;
-                // otherwise refuse ordinary sync while the conflict is open.
-                let resolve_cmd = format_resolve_conflict_command(
-                    &state.conflict_id,
-                    &state.remote,
-                    &state.branch,
-                    state.no_push,
-                );
-                let abort_keep_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, false);
-                let abort_discard_cmd =
-                    format_abort_conflict_command(&state.conflict_id, &state.branch, true);
-                if let Some(planned) = state.planned_merge_oid.clone()
-                    && (sync_tip == planned
-                        || (commit_exists_in(&code_checkout, &planned).await?
-                            && is_ancestor_in(&code_checkout, &planned, &sync_tip).await?))
-                {
-                    state.phase = ConflictPhase::PublishedAwaitingImport;
-                    save_conflict_state_atomic(&common_git_dir, &state)?;
-                    let published_basis =
-                        directory::committed_folder_basis_in(&code_checkout, &sync_tip)?
-                            .context("published conflict commit missing .engram/project.json")?;
-                    let (receipt, memory_bytes) =
-                        self.import_and_publish_conflict_resolution_from_ref(
-                            &code_checkout,
-                            &sync_ref,
-                            &sync_tip,
-                            &sync_tip,
-                            published_basis.memory_capable,
-                            Some(&mut cached_memories),
-                            &on_retirement,
-                            comparisons.as_deref_mut(),
-                            |outcome| {
-                                let rejected: Vec<&TaskSyncTaskResult> = outcome
-                                    .result
-                                    .tasks
-                                    .iter()
-                                    .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-                                    .collect();
-                                if outcome.memory_partial || !rejected.is_empty() {
-                                    let reason =
-                                        first_outcome_unapplied_reason(&outcome.memories, rejected);
-                                    bail!(
-                                        "published conflict commit {sync_tip} could not finish importing into SQLite: {reason}"
-                                    );
-                                }
-                                Ok(())
-                            },
-                            Utc::now(),
-                        )?;
-                    if published_basis.memory_capable && !receipt.memory_partial {
-                        let oid = committed_memories_tree_oid_in(&code_checkout, &sync_tip)?;
-                        verified_memory_tree = Some((oid, memory_bytes));
-                    }
-                    conflict_already_imported = true;
-                    pending_conflict_cleanup = Some(state);
-                } else {
-                    bail!(
-                        "an isolated sync conflict ({}) is open at {} (local_parent={}, incoming_parent={}); resolve the files and run `{resolve_cmd}` or cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`)",
-                        state.conflict_id,
-                        crate::terminal_error_command(
-                            &state.conflict_worktree.display().to_string()
-                        ),
-                        state.local_parent,
-                        state.incoming_parent,
-                    );
-                }
-            }
-            (SyncConflictAction::None, None) => {}
-            (SyncConflictAction::Resolve(_), None) | (SyncConflictAction::Abort { .. }, _) => {
-                unreachable!()
-            }
+            progress.preview = resolution_preview;
+            // Retain the published conflict state (including its bound
+            // `remote` and `no_push` policy) until this invocation finishes
+            // its follow-up fetch/import/export/push cleanly, so an offline
+            // `ls-remote`/`fetch` failure after a `--no-push` resolution
+            // never drops the `--no-push` guard before the next sync.
+            pending_conflict_cleanup = Some(state);
         }
 
         if sync_tip != sync_tip_before_conflict {
@@ -762,9 +1837,28 @@ impl LocalWorkService {
                 .context("initialize and import the committed data folder before syncing")?;
         }
 
-        // Check an already resolved memory commit against the fetched tip
-        // before importing the resolution into SQLite (reusing any prefetch
-        // already validated during legacy-descendant adoption).
+        // Any ref CAS can precede a rolled-back SQLite transaction,
+        // including an unpushed merge after a committed resolution.
+        // Reconcile a destructive gap with the current remote first:
+        // its restoring commit may descend from just the incoming parent.
+        // A refused removal can stay pending at an already recorded
+        // commit. The importer retries it even when there is no Git diff.
+        let replay_gap = !conflict_already_imported
+            && enrolled
+                .commit
+                .as_deref()
+                .is_some_and(|base| base != sync_tip);
+        let provisional = if !conflict_already_imported && !replay_gap {
+            enrolled.pending_additions(&code_checkout, &self.project_id, &sync_tip)?
+        } else {
+            BTreeSet::new()
+        };
+        let replay_removals = !conflict_already_imported
+            && (!provisional.is_empty()
+                || !enrolled
+                    .removal_paths(&code_checkout, &self.project_id, &sync_tip)?
+                    .is_empty());
+
         if matches!(first_fetch, PrefetchedRemote::Unfetched) && basis.memory_capable {
             let (fetched, prefetched_admitted) = self
                 .fetch_and_check_memory_revisions(
@@ -774,30 +1868,201 @@ impl LocalWorkService {
                     options.branch,
                     &sync_tip,
                     None,
-                    false,
+                    replay_gap || replay_removals,
                 )
                 .await?;
             first_fetch = PrefetchedRemote::Fetched(fetched);
             admitted = prefetched_admitted;
+        } else if matches!(first_fetch, PrefetchedRemote::Unfetched) && replay_removals {
+            first_fetch = PrefetchedRemote::Fetched(
+                fetch(
+                    &code_checkout,
+                    &common_git_dir,
+                    options.remote,
+                    options.branch,
+                    &sync_tip,
+                )
+                .await?,
+            );
+        }
+
+        if !provisional.is_empty() {
+            let PrefetchedRemote::Fetched(Some(incoming)) = &first_fetch else {
+                bail!(
+                    "pending task restoration needs the incoming branch. Restore it and retry sync"
+                );
+            };
+            ensure!(
+                !is_ancestor_in(&code_checkout, incoming, &sync_tip).await?,
+                "the incoming branch no longer contains the pending restoration. Restore the branch and retry sync"
+            );
+        }
+
+        let mut replayed_holds = None;
+        if replay_removals
+            && let PrefetchedRemote::Fetched(Some(incoming)) = &first_fetch
+            && incoming != &sync_tip
+        {
+            let mut released = Vec::new();
+            let pending = if !replay_gap
+                && pending_conflict_cleanup.is_none()
+                && !is_ancestor_in(&code_checkout, incoming, &sync_tip).await?
+            {
+                self.prepare_pending_merge(
+                    &code_checkout,
+                    &common_git_dir,
+                    options.branch,
+                    &sync_ref,
+                    &mut sync_tip,
+                    incoming,
+                    &profile,
+                    &basis,
+                    &enrolled.head_id,
+                    &mut released,
+                    comparisons.as_deref_mut(),
+                    progress,
+                    &mut verified_memory_tree,
+                )
+                .await?
+            } else {
+                None
+            };
+            let additions;
+            let merge_basis = match &pending {
+                Some(id) => {
+                    additions = if enrolled.commit.as_deref() == Some(&sync_tip) {
+                        provisional
+                    } else {
+                        enrolled.pending_additions(&code_checkout, &self.project_id, &sync_tip)?
+                    };
+                    MergeBasis::Pending(id, &additions, &released)
+                }
+                None => MergeBasis::Replay(&enrolled.head_id),
+            };
+            if let Some((_, held)) = Box::pin(self.merge_sync_ref(
+                &code_checkout,
+                &common_git_dir,
+                options,
+                &sync_ref,
+                &mut sync_tip,
+                incoming,
+                &basis,
+                basis.memory_capable,
+                merge_basis,
+                progress,
+                comparisons.as_deref_mut(),
+                &mut verified_memory_tree,
+            ))
+            .await
+            .inspect_err(|_| progress.comparison_failed(&sync_tip, incoming))?
+            {
+                replayed_holds = Some(held);
+                basis = directory::committed_folder_basis_in(&code_checkout, &sync_tip)?
+                    .context("missing replay target envelope")?;
+            }
         }
 
         let mut sync_memories = basis.memory_capable;
-        let mut held_tasks = if conflict_already_imported {
+        let mut held_tasks = if let Some(held) = replayed_holds {
+            held
+        } else if conflict_already_imported {
             Vec::new()
         } else {
-            self.import_sync_commit_with_basis(
+            progress.released = None;
+            let result = self.import_sync_commit_with_basis(
                 &code_checkout,
                 &sync_ref,
                 &sync_tip,
                 sync_memories,
-                Some(&basis),
+                Some((&basis, &enrolled.head_id)),
                 Some(&mut cached_memories),
-                &on_retirement,
+                progress,
                 None,
                 None,
                 comparisons.as_deref_mut(),
                 Some(&mut verified_memory_tree),
-            )?
+            );
+            // Even after a ref-before-SQLite interruption, this import
+            // has now committed the exact private tip. Reconcile only
+            // the released overlaps reported from that confirmed head.
+            if let Err(ref refusal) = result
+                && let Some(mut released) = progress.released.take()
+            {
+                let context = || format!("{refusal:#}. Could not reconcile released planning");
+                if matches!(first_fetch, PrefetchedRemote::Unfetched) {
+                    first_fetch = PrefetchedRemote::Fetched(
+                        fetch(
+                            &code_checkout,
+                            &common_git_dir,
+                            options.remote,
+                            options.branch,
+                            &sync_tip,
+                        )
+                        .await
+                        .with_context(context)?,
+                    );
+                }
+                let PrefetchedRemote::Fetched(Some(incoming)) = &first_fetch else {
+                    bail!("{}. The remote data branch was removed", context());
+                };
+                // The peer may retract the hold while competing with a
+                // different task in SQLite. Export that work before either
+                // opening the held comparison or importing the advance.
+                // A pending neighbour can also require an independent
+                // export even when the peer has not advanced at all.
+                if released.retry_unpublished
+                    || (released
+                        .needs_export(&code_checkout, &sync_tip, incoming)
+                        .with_context(context)?
+                        && !is_ancestor_in(&code_checkout, incoming, &sync_tip)
+                            .await
+                            .with_context(context)?)
+                {
+                    released.head = self
+                        .prepare_pending_merge(
+                            &code_checkout,
+                            &common_git_dir,
+                            options.branch,
+                            &sync_ref,
+                            &mut sync_tip,
+                            incoming,
+                            &profile,
+                            &basis,
+                            &released.head,
+                            &mut released.overlaps,
+                            comparisons.as_deref_mut(),
+                            progress,
+                            &mut verified_memory_tree,
+                        )
+                        .await
+                        .with_context(context)?
+                        .context("missing confirmed basis for released planning")?;
+                }
+                let (memories, held) = Box::pin(self.merge_sync_ref(
+                    &code_checkout,
+                    &common_git_dir,
+                    options,
+                    &sync_ref,
+                    &mut sync_tip,
+                    incoming,
+                    &basis,
+                    sync_memories,
+                    MergeBasis::Pending(&released.head, &BTreeSet::new(), &released.overlaps),
+                    progress,
+                    comparisons.as_deref_mut(),
+                    &mut verified_memory_tree,
+                ))
+                .await
+                .inspect_err(|_| progress.comparison_failed(&sync_tip, incoming))
+                .with_context(context)?
+                .context("missing peer advance for released planning")?;
+                basis = directory::committed_folder_basis_in(&code_checkout, &sync_tip)?
+                    .context("missing merged data envelope")?;
+                sync_memories = memories;
+                held
+            } else {
+                result?
+            }
         };
         let known_memories = cached_memories
             .as_ref()
@@ -820,8 +2085,8 @@ impl LocalWorkService {
                 sync_memories,
                 Some(&basis),
                 known_memories,
-                &on_retirement,
-                &mut held_tasks,
+                progress,
+                ExportImport::RetryHolds(&mut held_tasks),
                 comparisons.as_deref_mut(),
                 &mut verified_memory_tree,
             )
@@ -849,31 +2114,29 @@ impl LocalWorkService {
                             &self.project_id,
                             remote_tip,
                             &sync_tip,
-                        )?;
+                        )
+                        .with_context(|| MemoryComparison::new(&sync_tip, remote_tip))?;
                     }
                     incoming
                 }
             };
             let merged_outcome = match incoming.as_deref() {
-                Some(incoming) => {
-                    Box::pin(self.merge_sync_ref(
-                        &code_checkout,
-                        &common_git_dir,
-                        options.remote,
-                        options.branch,
-                        options.no_push,
-                        &sync_ref,
-                        &mut sync_tip,
-                        incoming,
-                        &basis,
-                        sync_memories,
-                        &on_retirement,
-                        &held_tasks,
-                        comparisons.as_deref_mut(),
-                        &mut verified_memory_tree,
-                    ))
-                    .await?
-                }
+                Some(incoming) => Box::pin(self.merge_sync_ref(
+                    &code_checkout,
+                    &common_git_dir,
+                    options,
+                    &sync_ref,
+                    &mut sync_tip,
+                    incoming,
+                    &basis,
+                    sync_memories,
+                    MergeBasis::Ordinary(&held_tasks),
+                    progress,
+                    comparisons.as_deref_mut(),
+                    &mut verified_memory_tree,
+                ))
+                .await
+                .inspect_err(|_| progress.comparison_failed(&sync_tip, incoming))?,
                 None => None,
             };
             if let (Some((merged_memories, imported_held)), Some(incoming)) =
@@ -881,13 +2144,14 @@ impl LocalWorkService {
             {
                 sync_memories = *merged_memories;
                 if incoming != &sync_tip {
-                    self.require_sync_memory_publication(&code_checkout, incoming, &sync_tip)?;
+                    self.require_sync_memory_publication(&code_checkout, incoming, &sync_tip)
+                        .with_context(|| MemoryComparison::new(&sync_tip, incoming))?;
                     admitted = Some((incoming.clone(), sync_tip.clone()));
                 }
                 held_tasks = imported_held.clone();
             }
             if held_tasks.iter().any(changed_held_planning) {
-                return Err(format_unapplied_import_error(&[], false, &held_tasks)?);
+                return refuse_unapplied(&[], false, &held_tasks);
             }
             if merged_outcome.is_some() || (options.include_memories && !sync_memories) {
                 sync_memories |= options.include_memories;
@@ -902,8 +2166,8 @@ impl LocalWorkService {
                         sync_memories,
                         None,
                         None,
-                        &on_retirement,
-                        &mut held_tasks,
+                        progress,
+                        ExportImport::RetryHolds(&mut held_tasks),
                         comparisons.as_deref_mut(),
                         &mut verified_memory_tree,
                     )
@@ -915,7 +2179,8 @@ impl LocalWorkService {
                     remote != remote_tip || candidate != &sync_tip
                 })
             {
-                self.require_sync_memory_publication(&code_checkout, remote_tip, &sync_tip)?;
+                self.require_sync_memory_publication(&code_checkout, remote_tip, &sync_tip)
+                    .with_context(|| MemoryComparison::new(&sync_tip, remote_tip))?;
             }
             if options.no_push || same {
                 if let Some(published_state) = pending_conflict_cleanup.take() {
@@ -926,10 +2191,14 @@ impl LocalWorkService {
                     )
                     .await?;
                 }
+                if let Some(journal) = &progress.journal {
+                    journal.clear()?;
+                }
                 return Ok(FolderSyncReceipt {
                     local_head: sync_tip,
                     remote_head: incoming,
                     pushed: false,
+                    prior_imports,
                     held_tasks,
                     withheld_memories,
                     withheld_tasks,
@@ -944,12 +2213,7 @@ impl LocalWorkService {
                 && !is_ancestor_in(&code_checkout, &legacy_tip, &sync_tip).await?
             {
                 if let Some(published_state) = pending_conflict_cleanup.as_ref() {
-                    let clear_cmd = format_resolve_conflict_command(
-                        &published_state.conflict_id,
-                        &published_state.remote,
-                        &published_state.branch,
-                        true,
-                    );
+                    let clear_cmd = published_state.resolve_command(true);
                     bail!(
                         "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); run `{clear_cmd}` to close the published conflict record first, then reconcile or rerun sync before pushing"
                     );
@@ -968,10 +2232,14 @@ impl LocalWorkService {
                     )
                     .await?;
                 }
+                if let Some(journal) = &progress.journal {
+                    journal.clear()?;
+                }
                 return Ok(FolderSyncReceipt {
                     local_head: sync_tip.clone(),
                     remote_head: Some(sync_tip),
                     pushed: true,
+                    prior_imports,
                     held_tasks,
                     withheld_memories,
                     withheld_tasks,
@@ -980,11 +2248,42 @@ impl LocalWorkService {
             }
         }
         bail!(
-            "the data branch rejected two pushes; the local commit is preserved on {sync_ref}. Check the remote branch and run task-sync sync again"
+            "the data branch rejected two pushes. The local commit is preserved on {sync_ref}. Check the remote branch and rerun your original sync invocation"
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // A landed export proves only its own postimages. Confirm those under
+    // the writer and leave pending tasks for the normal sync import, which
+    // checks the fetched tip before retrying any irreversible removals.
+    fn confirm_export_without_retrying_pending(
+        &self,
+        repo: &Path,
+        sync_ref: &str,
+        proof: &FolderExportConfirmation,
+        include_memories: bool,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<()> {
+        let basis = directory::committed_folder_basis_in(repo, &proof.commit)?
+            .context("the recovered export is missing .engram/project.json")?;
+        ensure!(
+            basis.project_id == self.project_id
+                && proof.head.project_id == self.project_id
+                && basis.profile.include_notes == proof.head.profile.include_notes,
+            "the recovered export does not match the project's recorded profile"
+        );
+        ensure!(
+            !basis.memory_capable || include_memories,
+            "the recovered export requires its memory profile"
+        );
+        self.lock_store_at(now)?.confirm_task_sync_folder_export(
+            proof,
+            false,
+            include_memories,
+            now,
+            || data_worktree::check_ref_contains_commit(repo, sync_ref, &proof.commit),
+        )
+    }
+
     async fn recover_pending_export_intent(
         &self,
         code_checkout: &Path,
@@ -992,8 +2291,6 @@ impl LocalWorkService {
         branch: &str,
         sync_ref: &str,
         sync_tip: &str,
-        on_retirement: &impl Fn(&ImportOutcome),
-        comparisons: Option<&mut TaskComparisonOutput>,
     ) -> Result<bool> {
         let Some(intent) = load_export_intent(common_git_dir, &self.project_id, branch)? else {
             return Ok(false);
@@ -1027,15 +2324,9 @@ impl LocalWorkService {
         };
         let recorded = self.task_sync_folder_head(&lookup, now)?;
         let recorded_commit = match recorded.as_ref() {
-            Some((_, head))
-                if matches!(head.disk, crate::storage::FolderDisk::Written { .. })
-                    && !head.rewritten =>
-            {
-                self.read_store_at(now)?
-                    .task_sync_folder_import_basis(head)?
-                    .map(|basis| basis.commit)
-            }
-            Some((_, head)) => head.import_basis().map(|basis| basis.commit),
+            Some((_, head)) => self
+                .folder_import_source(head, now)?
+                .map(|basis| basis.commit),
             None => None,
         };
         let already_confirmed = match recorded_commit.as_deref() {
@@ -1142,16 +2433,12 @@ impl LocalWorkService {
                         )
                     })?,
             };
-            let _ = self.import_sync_commit(
+            self.confirm_export_without_retrying_pending(
                 code_checkout,
                 sync_ref,
-                &intent.planned_commit_oid,
+                &confirmation,
                 intent.include_memories,
-                on_retirement,
-                Some(&intent.confirming_holds),
-                Some(&confirmation),
-                comparisons,
-                None,
+                now,
             )?;
         }
         remove_export_intent(common_git_dir, &self.project_id, branch)?;
@@ -1164,16 +2451,19 @@ impl LocalWorkService {
         code_checkout: &Path,
         commit_oid: &str,
         origin_machine: Option<&str>,
-    ) -> Result<(directory::FolderBasis, ExportProfile)> {
+    ) -> Result<SyncEnrollment> {
         check_commit_in(code_checkout, commit_oid)?;
         let basis = directory::committed_folder_basis_in(code_checkout, commit_oid)?
             .context("initialize and import the committed data folder before syncing")?;
-        let (_, head) = self
+        let (head_id, head) = self
             .task_sync_folder_head(&basis.profile, Utc::now())?
             .filter(|(_, head)| {
                 head.source.is_some() || !matches!(head.disk, crate::storage::FolderDisk::Unbound)
             })
             .context("import the committed data folder to enroll this host before syncing")?;
+        let recorded_commit = self
+            .folder_import_source(&head, Utc::now())?
+            .map(|source| source.commit);
         let mut profile = head.profile;
         if let Some(alias) = origin_machine {
             ensure!(
@@ -1190,7 +2480,16 @@ impl LocalWorkService {
             "supply this host's export alias with --origin-machine to sync a notes-enabled folder"
         );
         profile.validate()?;
-        Ok((basis, profile))
+        Ok(SyncEnrollment {
+            basis,
+            profile,
+            recorded: RecordedSyncBasis {
+                head_id,
+                commit: recorded_commit,
+                last_import: head.source.map(|source| source.commit),
+                pending: head.pending.into_keys().collect(),
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1214,48 +2513,181 @@ impl LocalWorkService {
                 return Ok((Some(incoming.clone()), admitted));
             }
             let base = merge_base(code_checkout, candidate_tip, incoming).await?;
+            self.check_fetched_memory_revisions(
+                code_checkout,
+                candidate_tip,
+                incoming,
+                &base,
+                check_divergent_retirements,
+            )
+            .with_context(|| MemoryComparison::new(candidate_tip, incoming))?;
             if base == *incoming {
-                self.require_sync_memory_publication(code_checkout, incoming, candidate_tip)?;
                 admitted = Some((incoming.clone(), candidate_tip.to_owned()));
-            } else if base == candidate_tip {
-                // Pure fast-forward: the remote tip is strictly ahead of
-                // `candidate_tip`, so forward fast-forward admission validates
-                // incoming additions and peer retirements directly.
-                git::require_immutable_memory_revisions(
-                    code_checkout,
-                    &self.project_id,
-                    incoming,
-                    candidate_tip,
-                )?;
-            } else {
-                if check_divergent_retirements {
-                    let retired = git::divergent_memory_retirements(
-                        code_checkout,
-                        &self.project_id,
-                        incoming,
-                        candidate_tip,
-                    )?;
-                    if !retired.is_empty() {
-                        self.read_store_at(Utc::now())?
-                            .require_known_memory_retirements(&self.project_id, &retired)?;
-                    }
-                } else {
-                    git::require_immutable_memory_revisions(
-                        code_checkout,
-                        &self.project_id,
-                        incoming,
-                        candidate_tip,
-                    )?;
-                }
-                git::require_immutable_memory_revisions(
-                    code_checkout,
-                    &self.project_id,
-                    &base,
-                    candidate_tip,
-                )?;
             }
         }
         Ok((incoming, admitted))
+    }
+
+    fn check_fetched_memory_revisions(
+        &self,
+        repo: &Path,
+        local: &str,
+        incoming: &str,
+        base: &str,
+        check_divergent_retirements: bool,
+    ) -> Result<()> {
+        if base == incoming {
+            return self.require_sync_memory_publication(repo, incoming, local);
+        }
+        if base == local || !check_divergent_retirements {
+            // Fast-forward admission checks peer additions and retirements.
+            git::require_immutable_memory_revisions(repo, &self.project_id, incoming, local)?;
+        } else {
+            let retired =
+                git::divergent_memory_retirements(repo, &self.project_id, incoming, local)?;
+            if !retired.is_empty() {
+                self.read_store_at(Utc::now())?
+                    .require_known_memory_retirements(&self.project_id, &retired)?;
+            }
+        }
+        if base != local {
+            git::require_immutable_memory_revisions(repo, &self.project_id, base, local)?;
+        }
+        Ok(())
+    }
+
+    // A clean attached checkout can be an intermediate remote commit.
+    // Importing a deletion from it first would permanently retire an ID
+    // which is present again at the fetched tip. The import target must
+    // contain the checkout, even when a merge restores a pending task.
+    #[allow(clippy::too_many_arguments)]
+    async fn legacy_import_target(
+        &self,
+        repo: &Path,
+        common_git_dir: &Path,
+        options: &FolderSyncOptions<'_>,
+        recorded: &RecordedSyncBasis,
+        checkout: &str,
+        include_notes: bool,
+        include_memories: bool,
+        confirming_write: bool,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
+        first_fetch: &mut PrefetchedRemote,
+        admitted: &mut Option<(String, String)>,
+    ) -> Result<(String, bool)> {
+        const CONFIRM_EXPORT: &str = "Preserve the pending export. From the exporting store, follow \
+            'Preview and import an exact candidate' in docs/skills/engram-use/references/task-sync-manual.md \
+            for the exact committed files. Import permanently retires removed IDs. Stop if any removal \
+            is unapproved or a restored ID must be kept.";
+        let (remote, branch) = (options.remote, options.branch);
+        let removals = recorded.removal_paths(repo, &self.project_id, checkout)?;
+        let fetched = if include_memories || !removals.is_empty() {
+            let (tip, checked) = if include_memories {
+                self.fetch_and_check_memory_revisions(
+                    repo,
+                    common_git_dir,
+                    remote,
+                    branch,
+                    checkout,
+                    None,
+                    true,
+                )
+                .await?
+            } else {
+                (
+                    fetch(repo, common_git_dir, remote, branch, checkout).await?,
+                    None,
+                )
+            };
+            *first_fetch = PrefetchedRemote::Fetched(tip.clone());
+            *admitted = checked;
+            tip
+        } else {
+            None
+        };
+        let peer = fetched.filter(|tip| !removals.is_empty() && tip != checkout);
+        // A restoring descendant supersedes the attached checkout before
+        // we need to decode the checkout's task bodies. Both transitions
+        // still require their own profile and memory continuity checks.
+        if let Some(tip) = peer.as_ref()
+            && is_ancestor_in(repo, checkout, tip).await?
+        {
+            // A pending journal proves one specific commit only. Never
+            // apply that proof to a successor or clear it on refusal.
+            ensure!(
+                !confirming_write,
+                "the legacy checkout {checkout} removes tasks and the remote advanced to {tip}. {CONFIRM_EXPORT}"
+            );
+            let memories = admit_sync_candidate_commit(
+                repo,
+                &self.project_id,
+                tip,
+                include_notes,
+                include_memories,
+            )
+            .inspect_err(|_| progress.comparison_failed(checkout, tip))?
+            .memory_capable;
+            if memories {
+                self.require_sync_fast_forward_memory_publication(repo, checkout, tip)?;
+            }
+            return Ok((tip.clone(), memories));
+        }
+        // The checkout itself will be imported or used as an independent
+        // merge operand. Validate it before constructing any preview.
+        admit_sync_candidate_commit(
+            repo,
+            &self.project_id,
+            checkout,
+            include_notes,
+            include_memories,
+        )
+        .inspect_err(|_| {
+            progress.comparison_failed(recorded.commit.as_deref().unwrap_or(checkout), checkout)
+        })?;
+        if let Some(tip) = peer
+            && !is_ancestor_in(repo, &tip, checkout).await?
+        {
+            // A competing modification, restoration or new dependent
+            // must be considered before importing a local deletion.
+            let editable = recorded
+                .commit
+                .as_deref()
+                .filter(|_| !confirming_write)
+                .map(|base| CheckoutPreview {
+                    service: self,
+                    options,
+                    base,
+                    head: &recorded.head_id,
+                    opening: &progress.opening,
+                });
+            let (preview, proof) = Box::pin(preview_sync_merge(
+                repo,
+                common_git_dir,
+                branch,
+                checkout,
+                &tip,
+                PreviewPurpose::Checkout(editable.as_ref()),
+            ))
+            .await
+            .inspect_err(|_| progress.comparison_failed(checkout, &tip))?;
+            let changes = changed_task_paths(repo, checkout, &preview)?;
+            if let Some(path) = removals.intersection(&changes).next() {
+                ensure!(
+                    !confirming_write,
+                    "the merge of legacy checkout {checkout} with remote {tip} restores {}. {CONFIRM_EXPORT}",
+                    super::terminal_error_line(path)
+                );
+                // Import both sides at once. Retrying the pending
+                // deletion at checkout would retire the restored ID.
+                if proof.memories {
+                    self.require_sync_merge_memory_publication(repo, checkout, &tip, &preview)
+                        .with_context(|| MemoryComparison::new(checkout, &tip))?;
+                }
+                return Ok((preview, proof.memories));
+            }
+            progress.preview = Some(proof);
+        }
+        Ok((checkout.to_owned(), include_memories))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1265,18 +2697,18 @@ impl LocalWorkService {
         code_checkout: &Path,
         common_git_dir: &Path,
         legacy_checkout: &Path,
-        remote: &str,
-        branch: &str,
+        options: &FolderSyncOptions<'_>,
         sync_ref: &str,
         legacy_ref: &str,
         existing_sync: Option<String>,
-        origin_machine: Option<&str>,
-        on_retirement: &impl Fn(&ImportOutcome),
-        mut comparisons: Option<&mut TaskComparisonOutput>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
+        comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
         first_fetch: &mut PrefetchedRemote,
         admitted: &mut Option<(String, String)>,
     ) -> Result<(String, bool)> {
+        let (remote, branch) = (options.remote, options.branch);
+        let origin_machine = options.origin_machine;
         let (foreign_marker, recovered_legacy) = self
             .recover_settled_legacy_journal(
                 marker,
@@ -1286,67 +2718,217 @@ impl LocalWorkService {
                 branch,
                 sync_ref,
                 existing_sync.as_deref(),
-                on_retirement,
-                comparisons.as_deref_mut(),
-                verified_memory_tree,
             )
             .await?;
 
-        if let Some(sync_tip) = existing_sync {
+        let mut diverged = false;
+        let result = if let Some(sync_tip) = &existing_sync {
             let existing_legacy = resolve_ref_oid(code_checkout, legacy_ref).await?;
             if let Some(legacy_tip) = existing_legacy
-                && legacy_tip != sync_tip
-                && !is_ancestor_in(code_checkout, &legacy_tip, &sync_tip).await?
+                && legacy_tip != *sync_tip
+                && !is_ancestor_in(code_checkout, &legacy_tip, sync_tip).await?
             {
-                if is_ancestor_in(code_checkout, &sync_tip, &legacy_tip).await? {
-                    let adopted = Box::pin(self.adopt_legacy_descendant_commit(
+                if is_ancestor_in(code_checkout, sync_tip, &legacy_tip).await? {
+                    Box::pin(self.adopt_legacy_descendant_commit(
                         marker,
                         code_checkout,
                         common_git_dir,
                         legacy_checkout,
-                        remote,
-                        branch,
+                        options,
                         sync_ref,
                         legacy_ref,
-                        sync_tip,
+                        sync_tip.clone(),
                         legacy_tip,
-                        origin_machine,
                         foreign_marker.as_ref(),
-                        on_retirement,
+                        progress,
                         comparisons,
                         verified_memory_tree,
                         first_fetch,
                         admitted,
                     ))
-                    .await?;
-                    return Ok((adopted, true));
+                    .await
+                } else {
+                    // A previous local export can already have landed while
+                    // the checkout still names the other, fetched parent.
+                    diverged = true;
+                    Err(anyhow::anyhow!(
+                        "legacy data branch {legacy_ref} ({legacy_tip}) has commits not contained in {sync_ref} ({sync_tip}); reconcile the diverged legacy branch before syncing"
+                    ))
                 }
-                bail!(
-                    "legacy data branch {legacy_ref} ({legacy_tip}) has commits not contained in {sync_ref} ({sync_tip}); reconcile the diverged legacy branch before syncing"
-                );
+            } else {
+                return Ok((sync_tip.clone(), recovered_legacy));
             }
-            return Ok((sync_tip, recovered_legacy));
+        } else {
+            Box::pin(self.migrate_legacy_branch_to_sync_ref(
+                marker,
+                code_checkout,
+                common_git_dir,
+                legacy_checkout,
+                options,
+                sync_ref,
+                legacy_ref,
+                foreign_marker.as_ref(),
+                progress,
+                comparisons,
+                verified_memory_tree,
+                first_fetch,
+                admitted,
+            ))
+            .await
+        };
+        let error = match result {
+            Ok(tip) => return Ok((tip, true)),
+            Err(error) => error,
+        };
+        if foreign_marker.is_some()
+            || !legacy_checkout.try_exists()?
+            || !(diverged
+                || error.is::<LegacyPlanningConflict>()
+                || error
+                    .downcast_ref::<crate::storage::StoreError>()
+                    .is_some_and(crate::storage::is_local_planning_freshness_refusal))
+        {
+            return Err(error);
         }
 
-        let migrated = Box::pin(self.migrate_legacy_branch_to_sync_ref(
+        let retry = Box::pin(self.reconcile_fetched_checkout(
             marker,
             code_checkout,
             common_git_dir,
-            legacy_checkout,
             remote,
             branch,
             sync_ref,
             legacy_ref,
+            existing_sync.as_deref(),
             origin_machine,
-            foreign_marker.as_ref(),
-            on_retirement,
-            comparisons,
-            verified_memory_tree,
             first_fetch,
             admitted,
+            diverged,
         ))
-        .await?;
-        Ok((migrated, true))
+        .await;
+        match retry {
+            Ok(Some(base)) => Ok((base, true)),
+            Ok(None) => Err(error),
+            Err(cause) => Err(cause.context(error.to_string())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_fetched_checkout(
+        &self,
+        marker: &Path,
+        code_checkout: &Path,
+        common_git_dir: &Path,
+        remote: &str,
+        branch: &str,
+        sync_ref: &str,
+        legacy_ref: &str,
+        existing_sync: Option<&str>,
+        origin_machine: Option<&str>,
+        first_fetch: &mut PrefetchedRemote,
+        admitted: &mut Option<(String, String)>,
+        diverged: bool,
+    ) -> Result<Option<String>> {
+        // A clean checkout can already point at the remote change that
+        // conflicts with unpublished SQLite text. Export from the confirmed
+        // commit first, then use the ordinary isolated merge. Never treat an
+        // unpublished legacy commit or an unfinished journal as remote data.
+        let data = DataWorktree::observe_project(marker, &self.project_id, branch)?;
+        let _lock = super::task_sync_folder_export::lock_folder(&data)?;
+        self.require_clean_legacy_worktree_for_migration(&data, branch)
+            .await?;
+        let Some(legacy) = data.head_commit() else {
+            return Ok(None);
+        };
+        if directory::FolderWrite::pending(&data, Some(&self.folder_write_owner()?))?.is_some()
+            || load_legacy_journal_marker(common_git_dir, &self.project_id, branch)?.is_some()
+        {
+            return Ok(None);
+        }
+        let SyncEnrollment {
+            basis: legacy_basis,
+            profile,
+            ..
+        } = self.validate_sync_enrollment_and_profile(code_checkout, legacy, origin_machine)?;
+        let Some((id, head)) = self.task_sync_folder_head(&profile, Utc::now())? else {
+            return Ok(None);
+        };
+        let Some(base) = head.import_basis() else {
+            return Ok(None);
+        };
+        if base.commit == legacy
+            || existing_sync.is_some_and(|tip| tip != base.commit)
+            || (!diverged && !is_ancestor_in(code_checkout, &base.commit, legacy).await?)
+        {
+            return Ok(None);
+        }
+        if diverged {
+            merge_base(code_checkout, &base.commit, legacy).await?;
+        }
+        let SyncEnrollment {
+            basis: base_basis, ..
+        } =
+            self.validate_sync_enrollment_and_profile(code_checkout, &base.commit, origin_machine)?;
+        ensure!(
+            base_basis.project_id == self.project_id
+                && legacy_basis.project_id == self.project_id
+                && base_basis.profile.include_notes == legacy_basis.profile.include_notes,
+            "data checkout and confirmed sync basis have different projects or notes profiles"
+        );
+        let base = base.commit;
+        let (fetched, checked) = if base_basis.memory_capable {
+            self.fetch_and_check_memory_revisions(
+                code_checkout,
+                common_git_dir,
+                remote,
+                branch,
+                &base,
+                None,
+                true,
+            )
+            .await?
+        } else {
+            (
+                fetch(code_checkout, common_git_dir, remote, branch, &base).await?,
+                None,
+            )
+        };
+        let Some(tip) = fetched.as_deref() else {
+            return Ok(None);
+        };
+        if tip != legacy && !is_ancestor_in(code_checkout, legacy, tip).await? {
+            return Ok(None);
+        }
+        if existing_sync.is_none() {
+            // Establish only the confirmed ref here. The ordinary import
+            // retries pending tasks (including the fetched-tip check for
+            // pending removals) before exporting unpublished planning.
+            self.lock_store_at(Utc::now())?.with_folder_import_basis(
+                &self.project_id,
+                &profile,
+                &id,
+                &base,
+                false,
+                |_| {
+                    atomic_sync_ref_tx_sync(
+                        code_checkout,
+                        &[
+                            RefTxOp::Verify {
+                                reference: legacy_ref,
+                                oid: legacy,
+                            },
+                            RefTxOp::Create {
+                                reference: sync_ref,
+                                oid: &base,
+                            },
+                        ],
+                    )
+                },
+            )?;
+        }
+        *first_fetch = PrefetchedRemote::Fetched(fetched);
+        *admitted = checked;
+        Ok(Some(base))
     }
 
     /// Finish any interrupted legacy `FolderWrite` migration/adoption whose ref
@@ -1366,9 +2948,6 @@ impl LocalWorkService {
         branch: &str,
         sync_ref: &str,
         existing_sync: Option<&str>,
-        on_retirement: &impl Fn(&ImportOutcome),
-        comparisons: Option<&mut TaskComparisonOutput>,
-        verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> Result<(Option<SyncLegacyJournalMarker>, bool)> {
         let Some(pending_marker) =
             load_legacy_journal_marker(common_git_dir, &self.project_id, branch)?
@@ -1439,16 +3018,12 @@ impl LocalWorkService {
                                         crate::terminal_error_command(&marker_path.display().to_string())
                                     )
                                 })?;
-                            let _ = self.import_sync_commit(
+                            self.confirm_export_without_retrying_pending(
                                 code_checkout,
                                 sync_ref,
-                                &pending_marker.candidate_commit,
+                                &proof,
                                 pending_marker.include_memories,
-                                on_retirement,
-                                None,
-                                Some(&proof),
-                                comparisons,
-                                Some(verified_memory_tree),
+                                now,
                             )?;
                             directory::FolderWrite::discard(&legacy_data, Some(&owner))?;
                             confirmed = true;
@@ -1513,20 +3088,20 @@ impl LocalWorkService {
         code_checkout: &Path,
         common_git_dir: &Path,
         legacy_checkout: &Path,
-        remote: &str,
-        branch: &str,
+        options: &FolderSyncOptions<'_>,
         sync_ref: &str,
         legacy_ref: &str,
         sync_tip: String,
         legacy_tip: String,
-        origin_machine: Option<&str>,
         foreign_marker: Option<&SyncLegacyJournalMarker>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
         first_fetch: &mut PrefetchedRemote,
         admitted: &mut Option<(String, String)>,
     ) -> Result<String> {
+        let branch = options.branch;
+        let origin_machine = options.origin_machine;
         let sync_basis = directory::committed_folder_basis_in(code_checkout, &sync_tip)?
             .context("sync reference commit is missing .engram/project.json")?;
         let (legacy_data, _legacy_lock, candidate_legacy) = if legacy_checkout.try_exists()? {
@@ -1548,29 +3123,33 @@ impl LocalWorkService {
         if candidate_legacy == sync_tip {
             return Ok(sync_tip);
         }
-        let (recorded_head_id, recorded_basis_commit, recorded_memory_capable) = self
-            .read_recorded_legacy_basis(
-                code_checkout,
-                &candidate_legacy,
-                &sync_basis.profile,
-                sync_basis.memory_capable,
-            )?;
-        let required_memory_capable = sync_basis.memory_capable || recorded_memory_capable;
-        let adopted_memories = admit_sync_candidate_commit(
+        let (recorded, recorded_memory_capable) = self.read_recorded_legacy_basis(
             code_checkout,
-            &self.project_id,
             &candidate_legacy,
+            &sync_basis.profile,
+            sync_basis.memory_capable,
+        )?;
+        let required_memory_capable = sync_basis.memory_capable || recorded_memory_capable;
+        let checkout_basis = self
+            .validate_sync_enrollment_and_profile(code_checkout, &candidate_legacy, origin_machine)
+            .inspect_err(|error| {
+                progress.checkout_profile_error(error, Some(&sync_tip), &candidate_legacy)
+            })?
+            .basis;
+        check_sync_candidate_profile(
+            &checkout_basis,
+            &self.project_id,
             sync_basis.profile.include_notes,
             required_memory_capable,
         )?;
-        let include_memories = required_memory_capable || adopted_memories;
+        let include_memories = checkout_basis.memory_capable;
         if include_memories {
             self.require_sync_fast_forward_memory_publication(
                 code_checkout,
                 &sync_tip,
                 &candidate_legacy,
             )?;
-            if let Some(recorded_commit) = recorded_basis_commit.as_deref()
+            if let Some(recorded_commit) = recorded.commit.as_deref()
                 && recorded_commit != sync_tip
                 && recorded_commit != candidate_legacy
             {
@@ -1581,11 +3160,6 @@ impl LocalWorkService {
                 )?;
             }
         }
-        let _ = self.validate_sync_enrollment_and_profile(
-            code_checkout,
-            &candidate_legacy,
-            origin_machine,
-        )?;
         let legacy_recovery = self.prepare_legacy_journal_recovery(
             legacy_data.as_ref(),
             legacy_ref,
@@ -1596,21 +3170,22 @@ impl LocalWorkService {
         // Check fetched-tip memory immutability BEFORE the fenced
         // SQLite import and CAS so a legacy successor that forks a
         // remote revision is rejected without mutating SQLite.
-        if include_memories {
-            let (fetched, prefetched_admitted) = self
-                .fetch_and_check_memory_revisions(
-                    code_checkout,
-                    common_git_dir,
-                    remote,
-                    branch,
-                    &candidate_legacy,
-                    None,
-                    true,
-                )
-                .await?;
-            *first_fetch = PrefetchedRemote::Fetched(fetched);
-            *admitted = prefetched_admitted;
-        }
+        let checkout_tip = candidate_legacy;
+        let (candidate_legacy, include_memories) = self
+            .legacy_import_target(
+                code_checkout,
+                common_git_dir,
+                options,
+                &recorded,
+                &checkout_tip,
+                sync_basis.profile.include_notes,
+                include_memories,
+                legacy_recovery.is_some() || foreign_marker.is_some(),
+                progress,
+                first_fetch,
+                admitted,
+            )
+            .await?;
         let candidate_memories_oid = if include_memories {
             Some(committed_memories_tree_oid_in(
                 code_checkout,
@@ -1655,35 +3230,22 @@ impl LocalWorkService {
             include_memories,
             include_memories,
             None,
-            on_retirement,
+            progress,
             legacy_recovery
                 .as_ref()
                 .and_then(|(recovery, _, _)| recovery.confirmation.as_ref()),
-            Some(&recorded_head_id),
+            Some(&recorded.head_id),
             comparisons,
             |_meta| Ok(()),
             |outcome, _meta| {
-                let rejected_tasks: Vec<&TaskSyncTaskResult> = outcome
-                    .result
-                    .tasks
-                    .iter()
-                    .filter(|task| {
-                        task.status != TaskSyncTaskStatus::Applied
-                            && !task_hold_admitted(task, None)
-                    })
-                    .collect();
-                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
-                    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
-                    bail!(
-                        "legacy descendant commit {candidate_legacy} failed pre-CAS importer admission: {reason}"
-                    );
-                }
+                admit_legacy_outcome(outcome)
+                    .with_context(|| format!("legacy descendant commit {candidate_legacy} failed pre-CAS importer admission"))?;
                 atomic_sync_ref_tx_sync(
                     code_checkout,
                     &[
                         RefTxOp::Verify {
                             reference: legacy_ref,
-                            oid: &candidate_legacy,
+                            oid: &checkout_tip,
                         },
                         RefTxOp::Update {
                             reference: sync_ref,
@@ -1740,18 +3302,18 @@ impl LocalWorkService {
         code_checkout: &Path,
         common_git_dir: &Path,
         legacy_checkout: &Path,
-        remote: &str,
-        branch: &str,
+        options: &FolderSyncOptions<'_>,
         sync_ref: &str,
         legacy_ref: &str,
-        origin_machine: Option<&str>,
         foreign_marker: Option<&SyncLegacyJournalMarker>,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
         first_fetch: &mut PrefetchedRemote,
         admitted: &mut Option<(String, String)>,
     ) -> Result<String> {
+        let branch = options.branch;
+        let origin_machine = options.origin_machine;
         let (legacy_data, _legacy_lock, tip) = if legacy_checkout.try_exists()? {
             let legacy_data = DataWorktree::observe_project(marker, &self.project_id, branch)?;
             let legacy_lock = super::task_sync_folder_export::lock_folder(&legacy_data)?;
@@ -1767,27 +3329,25 @@ impl LocalWorkService {
                 .context("initialize and import the committed data folder before syncing")?;
             (None, None, tip)
         };
-        let legacy_basis = directory::committed_folder_basis_in(code_checkout, &tip)?
-            .context("initialize and import the committed data folder before syncing")?;
-        let (recorded_head_id, recorded_basis_commit, recorded_memory_capable) = self
-            .read_recorded_legacy_basis(
-                code_checkout,
-                &tip,
-                &legacy_basis.profile,
-                legacy_basis.memory_capable,
-            )?;
-        let required_memory_capable = recorded_memory_capable || legacy_basis.memory_capable;
-        let migrated_memories = admit_sync_candidate_commit(
+        let legacy_basis = self
+            .validate_sync_enrollment_and_profile(code_checkout, &tip, origin_machine)
+            .inspect_err(|error| progress.checkout_profile_error(error, None, &tip))?
+            .basis;
+        let (recorded, recorded_memory_capable) = self.read_recorded_legacy_basis(
             code_checkout,
-            &self.project_id,
             &tip,
-            legacy_basis.profile.include_notes,
-            required_memory_capable,
+            &legacy_basis.profile,
+            legacy_basis.memory_capable,
         )?;
-        let _ = self.validate_sync_enrollment_and_profile(code_checkout, &tip, origin_machine)?;
-        let include_memories = required_memory_capable || migrated_memories;
+        check_sync_candidate_profile(
+            &legacy_basis,
+            &self.project_id,
+            legacy_basis.profile.include_notes,
+            recorded_memory_capable,
+        )?;
+        let include_memories = legacy_basis.memory_capable;
         if include_memories
-            && let Some(recorded_commit) = recorded_basis_commit.as_deref()
+            && let Some(recorded_commit) = recorded.commit.as_deref()
             && recorded_commit != tip
         {
             self.require_sync_fast_forward_memory_publication(
@@ -1803,21 +3363,22 @@ impl LocalWorkService {
             legacy_basis.profile.include_notes,
             include_memories,
         )?;
-        if include_memories {
-            let (fetched, prefetched_admitted) = self
-                .fetch_and_check_memory_revisions(
-                    code_checkout,
-                    common_git_dir,
-                    remote,
-                    branch,
-                    &tip,
-                    None,
-                    true,
-                )
-                .await?;
-            *first_fetch = PrefetchedRemote::Fetched(fetched);
-            *admitted = prefetched_admitted;
-        }
+        let checkout_tip = tip;
+        let (tip, include_memories) = self
+            .legacy_import_target(
+                code_checkout,
+                common_git_dir,
+                options,
+                &recorded,
+                &checkout_tip,
+                legacy_basis.profile.include_notes,
+                include_memories,
+                legacy_recovery.is_some() || foreign_marker.is_some(),
+                progress,
+                first_fetch,
+                admitted,
+            )
+            .await?;
         let tip_memories_oid = if include_memories {
             Some(committed_memories_tree_oid_in(code_checkout, &tip)?)
         } else {
@@ -1854,40 +3415,28 @@ impl LocalWorkService {
         let (receipt, memory_bytes) = self.import_and_publish_merge_from_ref(
             code_checkout,
             legacy_ref,
-            &tip,
+            &checkout_tip,
             &tip,
             include_memories,
             include_memories,
             None,
-            on_retirement,
+            progress,
             legacy_recovery
                 .as_ref()
                 .and_then(|(recovery, _, _)| recovery.confirmation.as_ref()),
-            Some(&recorded_head_id),
+            Some(&recorded.head_id),
             comparisons,
             |_meta| Ok(()),
             |outcome, _meta| {
-                let rejected_tasks: Vec<&TaskSyncTaskResult> = outcome
-                    .result
-                    .tasks
-                    .iter()
-                    .filter(|task| {
-                        task.status != TaskSyncTaskStatus::Applied
-                            && !task_hold_admitted(task, None)
-                    })
-                    .collect();
-                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
-                    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
-                    bail!(
-                        "legacy migration commit {tip} failed pre-CAS importer admission: {reason}"
-                    );
-                }
+                admit_legacy_outcome(outcome).with_context(|| {
+                    format!("legacy migration commit {tip} failed pre-CAS importer admission")
+                })?;
                 atomic_sync_ref_tx_sync(
                     code_checkout,
                     &[
                         RefTxOp::Verify {
                             reference: legacy_ref,
-                            oid: &tip,
+                            oid: &checkout_tip,
                         },
                         RefTxOp::Create {
                             reference: sync_ref,
@@ -1935,7 +3484,7 @@ impl LocalWorkService {
         candidate_commit: &str,
         profile: &ExportProfile,
         candidate_memory_capable: bool,
-    ) -> Result<(crate::ObjectId, Option<String>, bool)> {
+    ) -> Result<(RecordedSyncBasis, bool)> {
         let now = Utc::now();
         let (recorded_head_id, head) = self
             .task_sync_folder_head(profile, now)?
@@ -1943,14 +3492,9 @@ impl LocalWorkService {
                 head.source.is_some() || !matches!(head.disk, crate::storage::FolderDisk::Unbound)
             })
             .context("import the committed data folder to enroll this host before syncing")?;
-        let recorded_basis_commit =
-            if matches!(head.disk, crate::storage::FolderDisk::Written { .. }) && !head.rewritten {
-                self.read_store_at(now)?
-                    .task_sync_folder_import_basis(&head)?
-                    .map(|basis| basis.commit)
-            } else {
-                head.import_basis().map(|basis| basis.commit)
-            };
+        let recorded_basis_commit = self
+            .folder_import_source(&head, now)?
+            .map(|basis| basis.commit);
         let recorded_memory_capable =
             if let Some(recorded_commit) = recorded_basis_commit.as_deref() {
                 if recorded_commit == candidate_commit {
@@ -1964,8 +3508,12 @@ impl LocalWorkService {
                 false
             };
         Ok((
-            recorded_head_id,
-            recorded_basis_commit,
+            RecordedSyncBasis {
+                head_id: recorded_head_id,
+                commit: recorded_basis_commit,
+                last_import: head.source.map(|source| source.commit),
+                pending: head.pending.into_keys().collect(),
+            },
             recorded_memory_capable,
         ))
     }
@@ -2065,11 +3613,14 @@ impl LocalWorkService {
         previous_tip: &str,
         incoming: &str,
     ) -> Result<()> {
+        let context = || MemoryComparison::new(previous_tip, incoming);
         let retired =
-            git::memory_fast_forward_retirements(repo, &self.project_id, previous_tip, incoming)?;
+            git::memory_fast_forward_retirements(repo, &self.project_id, previous_tip, incoming)
+                .with_context(context)?;
         if !retired.is_empty() {
             self.read_store_at(Utc::now())?
-                .require_known_memory_retirements(&self.project_id, &retired)?;
+                .require_known_memory_retirements(&self.project_id, &retired)
+                .with_context(context)?;
         }
         Ok(())
     }
@@ -2139,7 +3690,9 @@ impl LocalWorkService {
             .filter(|task| task.status != TaskSyncTaskStatus::Applied)
             .collect::<Vec<_>>();
         if !receipt.memory_partial
-            && unapplied_tasks_admitted(unapplied_tasks.iter(), confirming_holds)
+            && unapplied_tasks
+                .iter()
+                .all(|task| task_hold_admitted(task, confirming_holds))
         {
             return Ok(unapplied_tasks);
         }
@@ -2153,7 +3706,7 @@ impl LocalWorkService {
         sync_ref: &str,
         commit_oid: &str,
         include_memories: bool,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         confirming_holds: Option<&BTreeSet<WorkId>>,
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -2166,7 +3719,7 @@ impl LocalWorkService {
             include_memories,
             None,
             None,
-            on_retirement,
+            progress,
             confirming_holds,
             confirmation,
             comparisons,
@@ -2181,14 +3734,14 @@ impl LocalWorkService {
         sync_ref: &str,
         commit_oid: &str,
         include_memories: bool,
-        known_basis: Option<&directory::FolderBasis>,
+        known_basis: Option<(&directory::FolderBasis, &crate::ObjectId)>,
         captured_memories: Option<
             &mut Option<(
                 String,
                 std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
             )>,
         >,
-        on_retirement: &impl Fn(&ImportOutcome),
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         confirming_holds: Option<&BTreeSet<WorkId>>,
         confirmation: Option<&FolderExportConfirmation>,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -2216,7 +3769,7 @@ impl LocalWorkService {
             cached_bytes,
             known_basis,
             captured_memories,
-            on_retirement,
+            progress,
             confirmation,
             comparisons,
             Utc::now(),
@@ -2227,25 +3780,128 @@ impl LocalWorkService {
         {
             *slot = Some((oid, memory_bytes));
         }
-        let unapplied_tasks = receipt
-            .result
-            .tasks
-            .into_iter()
-            .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-            .collect::<Vec<_>>();
-        if !memory_refused(&receipt.memories)
-            && unapplied_tasks.iter().all(|task| {
-                task_hold_admitted(task, confirming_holds)
-                    || (known_basis.is_some() && changed_held_planning(task))
-            })
+        report_committed_import(
+            receipt,
+            confirming_holds,
+            known_basis.is_some() && progress.released.is_none(),
+        )
+    }
+
+    // Export independent planning against the confirmed Git tree.
+    // Keep held edits and removals pending until the merge can compare
+    // them with the peer's current versions.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_pending_merge(
+        &self,
+        repo: &Path,
+        common_git_dir: &Path,
+        branch: &str,
+        sync_ref: &str,
+        sync_tip: &mut String,
+        incoming: &str,
+        profile: &ExportProfile,
+        basis: &directory::FolderBasis,
+        expected: &crate::ObjectId,
+        released: &mut Vec<ReleasedTask>,
+        comparisons: Option<&mut TaskComparisonOutput>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
+        verified_memory_tree: &mut Option<(Option<String>, u64)>,
+    ) -> Result<Option<crate::ObjectId>> {
+        let now = Utc::now();
+        let (id, head) = self
+            .task_sync_folder_head(profile, now)?
+            .context("missing SQLite basis for pending tasks")?;
+        ensure!(
+            &id == expected,
+            "SQLite basis moved during sync. Retry sync"
+        );
+        let Some(parent) = head
+            .import_basis()
+            .filter(|source| source.commit == *sync_tip)
+        else {
+            // A provisional manual write still needs its recovery import.
+            return Ok(None);
+        };
+        if head.unexported.is_empty()
+            && self
+                .read_store_at(now)?
+                .task_sync_project_cut(&self.project_id)?
+                == head.cut
         {
-            return Ok(unapplied_tasks);
+            return Ok(Some(id));
         }
-        Err(format_unapplied_import_error(
-            &receipt.memories,
-            receipt.memory_partial,
-            &unapplied_tasks,
-        )?)
+        let mut planning = PendingPlanning::default();
+        let result = self
+            .export_sync_ref(
+                repo,
+                common_git_dir,
+                branch,
+                sync_ref,
+                sync_tip,
+                profile,
+                basis.memory_capable,
+                Some(basis),
+                None,
+                progress,
+                ExportImport::DeferUntilMerge {
+                    head: &id,
+                    incoming,
+                    planning: &mut planning,
+                },
+                None,
+                verified_memory_tree,
+            )
+            .await;
+        if let Err(error) = result {
+            let Some(overlap) = planning.active.filter(|_| {
+                matches!(
+                    error.downcast_ref(),
+                    Some(crate::storage::StoreError::TaskSyncRefused {
+                        refusal: TaskSyncRefusal::ActiveRun,
+                        ..
+                    })
+                )
+            }) else {
+                progress.comparison_failed(sync_tip, incoming);
+                return Err(error);
+            };
+            let id = overlap.task;
+            let detail =
+                match compare_active_task(repo, sync_tip, incoming, basis, overlap, comparisons)
+                    .await
+                {
+                    Ok(detail) if detail.is_empty() => return Err(error),
+                    Ok(detail) => format!("the pre-merge export is paused{detail}"),
+                    Err(cause) => {
+                        progress.comparison_failed(sync_tip, incoming);
+                        format!("could not compare the held task: {cause:#}")
+                    }
+                };
+            return Err(
+                anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(detail))
+                    .context(ActiveRunHold(id.0)),
+            );
+        }
+        *released = planning.released;
+        if *sync_tip == parent.commit {
+            return Ok(Some(id));
+        }
+        let (id, confirmed) = self
+            .task_sync_folder_head(profile, Utc::now())?
+            .context("missing confirmed export head")?;
+        ensure!(
+            confirmed
+                .import_basis()
+                .is_some_and(|source| source.commit == *sync_tip),
+            "SQLite basis moved after export. Retry sync"
+        );
+        // Independent exports advance the private parent. The pending
+        // files remain held and any temporary additions are omitted
+        // from the merge operand.
+        for entry in released {
+            entry.comparison.incoming_commit.clone_from(sync_tip);
+        }
+        Ok(Some(id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2262,17 +3918,20 @@ impl LocalWorkService {
         known_memories: Option<
             &std::collections::BTreeMap<String, crate::task_sync::memories::KeyHistory>,
         >,
-        on_retirement: &impl Fn(&ImportOutcome),
-        held_tasks: &mut Vec<TaskSyncTaskResult>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
+        mut import: ExportImport<'_>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> Result<(Vec<WithheldKey>, Vec<WithheldTask>)> {
         let now = Utc::now();
-        let selection_holds = held_tasks
-            .iter()
-            .filter(|row| row.reason.as_deref() == Some("selected_planning_pending"))
-            .map(|row| row.task)
-            .collect();
+        let selection_holds = match &import {
+            ExportImport::RetryHolds(tasks) => tasks
+                .iter()
+                .filter(|row| row.reason.as_deref() == Some("selected_planning_pending"))
+                .map(|row| row.task)
+                .collect(),
+            ExportImport::DeferUntilMerge { .. } => BTreeSet::new(),
+        };
         let plan = self.plan_sync_ref_export_with_basis(
             repo,
             sync_ref,
@@ -2282,11 +3941,46 @@ impl LocalWorkService {
             known_basis,
             known_memories,
             &selection_holds,
+            match &mut import {
+                ExportImport::DeferUntilMerge {
+                    incoming, planning, ..
+                } => Some((*incoming, &mut **planning)),
+                ExportImport::RetryHolds(_) => None,
+            },
             now,
         )?;
+        progress.opening.deferred = plan.deferred;
         let Some(planned) = plan.admitted else {
             return Ok((plan.withheld, plan.withheld_tasks));
         };
+        let confirming_holds = match &import {
+            ExportImport::RetryHolds(tasks) => tasks.iter().map(|task| task.task).collect(),
+            ExportImport::DeferUntilMerge { head: id, .. } => {
+                ensure!(
+                    planned.next_head.previous.as_ref() == Some(*id),
+                    "SQLite basis moved before export. Retry sync"
+                );
+                BTreeSet::new()
+            }
+        };
+        if let ExportImport::DeferUntilMerge { incoming, .. } = &import
+            && planned
+                .changes
+                .keys()
+                .any(|id| planned.next_head.pending.contains_key(id))
+        {
+            // A temporary parent with pending endpoints must be followed
+            // by an isolated merge with a compatible peer.
+            require_sync_git_version(repo).await?;
+            let bases = all_merge_bases(repo, sync_tip, incoming).await?;
+            check_merge_profiles(
+                repo,
+                known_basis.context("missing pending merge basis")?,
+                include_memories,
+                incoming,
+                &bases,
+            )?;
+        }
         let admin_dir = sync_admin_dir(common_git_dir)?;
         // Enforce effective committed `.engram/.gitignore` and repo ignore
         // rules on every newly added path BEFORE building or publishing blobs.
@@ -2320,10 +4014,6 @@ impl LocalWorkService {
             "Export project task data",
         )
         .await?;
-        let confirming_holds = held_tasks
-            .iter()
-            .map(|task| task.task)
-            .collect::<BTreeSet<_>>();
 
         // Pin `new_commit` before writing the intent so `git gc` cannot prune
         // it while a post-CAS-error recovery is pending, then persist the
@@ -2404,17 +4094,28 @@ impl LocalWorkService {
         {
             hook()?;
         }
-        *held_tasks = self.import_sync_commit(
-            repo,
-            sync_ref,
-            &new_commit,
-            include_memories,
-            on_retirement,
-            Some(&confirming_holds),
-            Some(&confirmation),
-            comparisons,
-            Some(verified_memory_tree),
-        )?;
+        match import {
+            ExportImport::DeferUntilMerge { .. } => self.confirm_export_without_retrying_pending(
+                repo,
+                sync_ref,
+                &confirmation,
+                include_memories,
+                Utc::now(),
+            )?,
+            ExportImport::RetryHolds(held_tasks) => {
+                *held_tasks = self.import_sync_commit(
+                    repo,
+                    sync_ref,
+                    &new_commit,
+                    include_memories,
+                    progress,
+                    Some(&confirming_holds),
+                    Some(&confirmation),
+                    comparisons,
+                    Some(verified_memory_tree),
+                )?
+            }
+        }
         remove_export_intent(common_git_dir, &self.project_id, branch)?;
         let _ = unpin_export_planned_commit(repo, &self.project_id, branch).await;
         Ok((plan.withheld, plan.withheld_tasks))
@@ -2429,7 +4130,8 @@ impl LocalWorkService {
         incoming: &str,
         expected_include_notes: bool,
         local_memories: bool,
-        on_retirement: &impl Fn(&ImportOutcome),
+        merge_basis: MergeBasis<'_>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         confirming_holds: Option<&BTreeSet<WorkId>>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
@@ -2453,7 +4155,7 @@ impl LocalWorkService {
         };
         // A previous partial import may have deferred a key until its
         // task arrives. Unchanged Git bytes alone cannot confirm admission.
-        let cached_bytes = if memories_changed {
+        let cached_bytes = if memories_changed || matches!(merge_basis, MergeBasis::Replay(_)) {
             None
         } else {
             incoming_memories_oid.as_ref().and_then(|oid| {
@@ -2474,15 +4176,17 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             cached_bytes,
-            on_retirement,
+            progress,
             None,
-            None,
+            merge_basis.expected_head(),
             comparisons,
             |meta| {
                 // Run known snapshot-level Git checks BEFORE acquiring SQLite's
                 // write lock so concurrent local writers do not wait on O(tree)
                 // Git blob reads.
-                if meta.structural_changes && meta.pre_tx_diverged {
+                // Replay spans more than the final Git step. Admit its
+                // entire target here once, including retirement targets.
+                if matches!(merge_basis, MergeBasis::Replay(_)) || (meta.structural_changes && meta.pre_tx_diverged) {
                     admit_sync_candidate_commit(
                         repo,
                         &self.project_id,
@@ -2492,7 +4196,7 @@ impl LocalWorkService {
                     )?;
                     full_admitted.set(true);
                     retirement_checked.set(true);
-                } else if include_memories && (memories_changed || meta.has_task_removals) {
+                } else if include_memories && (memories_changed || meta.git_removals) {
                     admit_memory_retirement_targets_in(repo, &self.project_id, incoming)?;
                     retirement_checked.set(true);
                 }
@@ -2542,18 +4246,11 @@ impl LocalWorkService {
                 } else if !full_admitted.get()
                     && !retirement_checked.get()
                     && include_memories
-                    && (memories_changed || meta.has_task_removals)
+                    && (memories_changed || meta.git_removals)
                 {
                     admit_memory_retirement_targets_in(repo, &self.project_id, incoming)?;
                 }
-                atomic_sync_ref_tx_sync(
-                    repo,
-                    &[RefTxOp::Update {
-                        reference: sync_ref,
-                        new_oid: incoming,
-                        old_oid: previous_tip,
-                    }],
-                )
+                commit_sync_tip(repo, sync_ref, previous_tip, incoming, meta.has_task_removals)
                 .context("advance the sync branch reference")
             },
             Utc::now(),
@@ -2564,22 +4261,7 @@ impl LocalWorkService {
         {
             *verified_memory_tree = Some((oid, memory_bytes));
         }
-        let unapplied_tasks = receipt
-            .result
-            .tasks
-            .into_iter()
-            .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-            .collect::<Vec<_>>();
-        if !memory_refused(&receipt.memories)
-            && unapplied_tasks_admitted(unapplied_tasks.iter(), confirming_holds)
-        {
-            return Ok(unapplied_tasks);
-        }
-        Err(format_unapplied_import_error(
-            &receipt.memories,
-            receipt.memory_partial,
-            &unapplied_tasks,
-        )?)
+        report_committed_import(receipt, confirming_holds, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2589,12 +4271,33 @@ impl LocalWorkService {
         sync_ref: &str,
         expected_ref_tip: &str,
         candidate: &str,
-        include_memories: bool,
-        on_retirement: &impl Fn(&ImportOutcome),
+        admission: MergeAdmission<'_>,
+        replay_head: Option<&crate::ObjectId>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         confirming_holds: Option<&BTreeSet<WorkId>>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> std::result::Result<Vec<TaskSyncTaskResult>, MergeDryRunFailure> {
+        let include_memories = admission.memories();
+        let memories_changed = if let MergeAdmission::FromTip { source, basis } = admission {
+            let (memories, changed) = admit_fast_forward_layout_and_evidence(
+                repo,
+                &self.project_id,
+                expected_ref_tip,
+                candidate,
+                basis.profile.include_notes,
+                include_memories,
+            )
+            .map_err(MergeDryRunFailure::Other)?;
+            if memories != include_memories || (changed && source == expected_ref_tip) {
+                return Err(MergeDryRunFailure::Other(anyhow::anyhow!(
+                    "released task planning changed the memory component"
+                )));
+            }
+            changed
+        } else {
+            false
+        };
         let candidate_memories_oid = if include_memories {
             Some(
                 committed_memories_tree_oid_in(repo, candidate)
@@ -2603,6 +4306,27 @@ impl LocalWorkService {
         } else {
             None
         };
+        if let MergeAdmission::FromTip { source, .. } = admission
+            && source != expected_ref_tip
+            && let Some(oid) = &candidate_memories_oid
+        {
+            // A held task merge over a fast-forward must retain the
+            // descendant's exact memory tree. Check its history just
+            // as on an ordinary fast-forward, including retirements.
+            if source != candidate
+                && &committed_memories_tree_oid_in(repo, source)
+                    .map_err(MergeDryRunFailure::Other)?
+                    != oid
+            {
+                return Err(MergeDryRunFailure::Other(anyhow::anyhow!(
+                    "released task planning changed the peer memory tree"
+                )));
+            }
+            if memories_changed {
+                self.require_sync_fast_forward_memory_publication(repo, expected_ref_tip, source)
+                    .map_err(classify_merge_admission_error)?;
+            }
+        }
         let cached_bytes = candidate_memories_oid.as_ref().and_then(|oid| {
             verified_memory_tree
                 .as_ref()
@@ -2628,12 +4352,23 @@ impl LocalWorkService {
             include_memories,
             read_memories,
             cached_bytes,
-            on_retirement,
+            progress,
             None,
-            None,
+            replay_head,
             comparisons,
-            |_meta| Ok(()),
-            |outcome, _meta| {
+            |meta| {
+                if let MergeAdmission::FromTip { basis, .. } = admission {
+                    if meta.structural_changes {
+                        admit_sync_candidate_commit(
+                            repo, &self.project_id, candidate, basis.profile.include_notes, include_memories,
+                        )?;
+                    } else if memories_changed {
+                        admit_memory_retirement_targets_in(repo, &self.project_id, candidate)?;
+                    }
+                }
+                Ok(())
+            },
+            |outcome, meta| {
                 let rejected_tasks: Vec<&TaskSyncTaskResult> = outcome
                     .result
                     .tasks
@@ -2648,24 +4383,28 @@ impl LocalWorkService {
                         && rejected_tasks
                             .iter()
                             .all(|task| task.status == TaskSyncTaskStatus::Held);
-                    let reason =
-                        first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
-                    bail!(
-                        "merge candidate commit {candidate} failed pre-CAS importer admission: {reason}"
-                    );
+                    let active = rejected_tasks.iter()
+                        .find(|task| task.reason.as_deref() == Some("active_run"))
+                        .map(|task| task.task.0);
+                    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
+                    let message = format!("merge candidate commit {candidate} failed pre-CAS importer admission: {reason}");
+                    if direct_failure && let Some(id) = active {
+                        return Err(anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(message))
+                            .context(ActiveRunHold(id)));
+                    }
+                    bail!(message);
                 }
-                if let Err(err) = atomic_sync_ref_tx_sync(
-                    repo,
-                    &[RefTxOp::Update {
-                        reference: sync_ref,
-                        new_oid: candidate,
-                        old_oid: expected_ref_tip,
-                    }],
-                )
+                if let Err(err) = commit_sync_tip(repo, sync_ref, expected_ref_tip, candidate, meta.has_task_removals)
                 .context("advance the sync branch reference")
                 {
                     direct_failure = true;
                     return Err(err);
+                }
+                #[cfg(test)]
+                if let Some(hook) =
+                    super::task_sync_conflict::AFTER_DIVERGENT_MERGE_CAS.with(std::cell::Cell::take)
+                {
+                    hook()?;
                 }
                 Ok(())
             },
@@ -2705,19 +4444,66 @@ impl LocalWorkService {
         &self,
         code_checkout: &Path,
         common_git_dir: &Path,
-        remote: &str,
-        branch: &str,
-        no_push: bool,
+        options: &FolderSyncOptions<'_>,
         sync_ref: &str,
         sync_tip: &mut String,
         incoming: &str,
         local_basis: &directory::FolderBasis,
         local_memories: bool,
-        on_retirement: &impl Fn(&ImportOutcome),
-        held_tasks: &[TaskSyncTaskResult],
+        merge_basis: MergeBasis<'_>,
+        progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> Result<Option<(bool, Vec<TaskSyncTaskResult>)>> {
+        let mut comparisons = comparisons;
+        if let MergeBasis::Pending(head, omitted, released) = merge_basis
+            && !released.is_empty()
+        {
+            let opening = progress.opening.clone();
+            let tip = sync_tip.as_str();
+            let outcome = Box::pin(reconcile_released_planning(
+                code_checkout,
+                common_git_dir,
+                options,
+                tip,
+                incoming,
+                local_basis,
+                &opening,
+                released,
+                omitted,
+                |candidate, admission, resolutions| {
+                    if admission.memories()
+                        && !matches!(admission, MergeAdmission::FromTip { source, .. } if source != tip)
+                    {
+                        self.require_sync_merge_memory_publication(
+                            code_checkout,
+                            tip,
+                            incoming,
+                            candidate,
+                        )
+                        .map_err(classify_merge_admission_error)?;
+                    }
+                    progress.resolving = resolutions;
+                    self.admit_and_publish_merge_commit(
+                        code_checkout,
+                        sync_ref,
+                        tip,
+                        candidate,
+                        admission,
+                        Some(head),
+                        progress,
+                        None,
+                        comparisons.as_deref_mut(),
+                        verified_memory_tree,
+                    )
+                },
+            ))
+            .await?;
+            if let Some((candidate, memories, held)) = outcome {
+                *sync_tip = candidate;
+                return Ok(Some((memories, held)));
+            }
+        }
         if sync_tip == incoming {
             return Ok(None);
         }
@@ -2736,26 +4522,12 @@ impl LocalWorkService {
             );
             return Ok(None);
         }
-        let incoming_basis = directory::committed_folder_basis_in(code_checkout, incoming)?
-            .context("the fetched data commit has no project envelope")?;
-        ensure!(
-            incoming_basis.project_id == local_basis.project_id
-                && incoming_basis.profile.include_notes == local_basis.profile.include_notes,
-            "the fetched data commit belongs to a different project or uses a different notes profile"
-        );
-        let incoming_memories = incoming_basis.memory_capable;
-        if local_memories != incoming_memories {
-            for base_oid in &bases {
-                ensure!(
-                    !directory::committed_folder_basis_in(code_checkout, base_oid)?
-                        .is_some_and(|basis| basis.memory_capable),
-                    DROPPED_MEMORY_PROFILE
-                );
-            }
-        }
+        let incoming_memories =
+            check_merge_profiles(code_checkout, local_basis, local_memories, incoming, &bases)?
+                .memory_capable;
         if base == *sync_tip {
             let unchanged =
-                unchanged_held_tasks(code_checkout, sync_tip.as_str(), incoming, held_tasks)?;
+                merge_basis.unchanged_holds(code_checkout, sync_tip.as_str(), incoming)?;
             let imported_held = self.admit_and_publish_fast_forward_commit(
                 code_checkout,
                 sync_ref,
@@ -2763,8 +4535,9 @@ impl LocalWorkService {
                 incoming,
                 local_basis.profile.include_notes,
                 local_memories,
-                on_retirement,
-                Some(&unchanged),
+                merge_basis,
+                progress,
+                unchanged.as_ref(),
                 comparisons,
                 verified_memory_tree,
             )?;
@@ -2772,19 +4545,20 @@ impl LocalWorkService {
             return Ok(Some((incoming_memories, imported_held)));
         }
 
-        let mut comparisons = comparisons;
+        let opening = progress.opening.clone();
         let imported_held = merge_divergent_ref(
             code_checkout,
             common_git_dir,
-            remote,
-            branch,
-            no_push,
+            options,
             sync_ref,
             sync_tip,
             incoming,
             local_basis,
             local_memories,
             incoming_memories,
+            merge_basis,
+            progress.preview.take(),
+            &opening,
             &|local_parent, incoming_parent, candidate| {
                 self.require_sync_merge_memory_publication(
                     code_checkout,
@@ -2794,17 +4568,20 @@ impl LocalWorkService {
                 )
             },
             &mut |expected_tip, candidate, include_memories| {
-                let unchanged =
-                    unchanged_held_tasks(code_checkout, expected_tip, candidate, held_tasks)
-                        .map_err(MergeDryRunFailure::Other)?;
+                let unchanged = merge_basis
+                    .unchanged_holds(code_checkout, expected_tip, candidate)
+                    .map_err(MergeDryRunFailure::Other)?;
                 self.admit_and_publish_merge_commit(
                     code_checkout,
                     sync_ref,
                     expected_tip,
                     candidate,
-                    include_memories,
-                    on_retirement,
-                    Some(&unchanged),
+                    MergeAdmission::Full {
+                        memories: include_memories,
+                    },
+                    merge_basis.expected_head(),
+                    progress,
+                    unchanged.as_ref(),
                     comparisons.as_deref_mut(),
                     verified_memory_tree,
                 )
@@ -2813,6 +4590,54 @@ impl LocalWorkService {
         .await?;
         Ok(Some((local_memories || incoming_memories, imported_held)))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct LegacyPlanningConflict(String);
+
+// A locally edited neighbour or a released overlap may need the confirmed
+// basis to show both sides. Never retry a live claim or a memory refusal.
+fn admit_legacy_outcome(outcome: &crate::storage::FolderDeltaOutcome) -> Result<()> {
+    let rejected: Vec<_> = outcome
+        .result
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.status != TaskSyncTaskStatus::Applied && !task_hold_admitted(task, None)
+        })
+        .collect();
+    if !memory_refused(&outcome.memories) && rejected.is_empty() {
+        return Ok(());
+    }
+    if !memory_refused(&outcome.memories)
+        && let Some(task) = rejected
+            .iter()
+            .find(|row| row.reason.as_deref() == Some("active_run"))
+    {
+        return Err(
+            anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(format!(
+                "the checkout import was rolled back. {}",
+                task.detail.as_deref().unwrap_or_default()
+            )))
+            .context(ActiveRunHold(task.task.0)),
+        );
+    }
+    let graph = !memory_refused(&outcome.memories)
+        && rejected.iter().all(|task| {
+            task.status == TaskSyncTaskStatus::Refused
+                && matches!(
+                    task.reason.as_deref(),
+                    Some("retained_graph" | "retained_reference")
+                )
+        });
+    // Every released overlap corresponds to one rejected planning row.
+    let released = !memory_refused(&outcome.memories) && outcome.released.len() == rejected.len();
+    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected);
+    if graph || released {
+        return Err(LegacyPlanningConflict(reason).into());
+    }
+    bail!("{reason}")
 }
 
 fn is_local_merge_contention_error(err: &anyhow::Error) -> bool {
@@ -2846,7 +4671,7 @@ fn changed_held_planning(task: &TaskSyncTaskResult) -> bool {
 
 // A deferred key follows its task hold. It keeps memory_partial true so
 // the next candidate reads the tree again even if no memory files changed.
-fn memory_refused(memories: &[KeyImportResult]) -> bool {
+pub(super) fn memory_refused(memories: &[KeyImportResult]) -> bool {
     memories.iter().any(|row| {
         matches!(
             row,
@@ -2855,11 +4680,31 @@ fn memory_refused(memories: &[KeyImportResult]) -> bool {
     })
 }
 
-fn format_unapplied_import_error(
+// These imports committed before the caller decided to stop. Keep the
+// applied subset distinct from a rejected pre-CAS candidate (rolled back).
+fn report_committed_import(
+    receipt: super::FolderImportReceipt,
+    confirming_holds: Option<&BTreeSet<WorkId>>,
+    allow_changed: bool,
+) -> Result<Vec<TaskSyncTaskResult>> {
+    let mut tasks = receipt.result.tasks;
+    tasks.retain(|task| task.status != TaskSyncTaskStatus::Applied);
+    if !memory_refused(&receipt.memories)
+        && tasks.iter().all(|task| {
+            task_hold_admitted(task, confirming_holds)
+                || (allow_changed && changed_held_planning(task))
+        })
+    {
+        return Ok(tasks);
+    }
+    refuse_unapplied(&receipt.memories, receipt.memory_partial, &tasks)
+}
+
+fn refuse_unapplied<T>(
     memories: &[KeyImportResult],
     memory_partial: bool,
-    unapplied_tasks: &[TaskSyncTaskResult],
-) -> Result<anyhow::Error> {
+    tasks: &[TaskSyncTaskResult],
+) -> Result<T> {
     let mut memory_issues = String::new();
     for result in memories {
         let (key, reason) = match result {
@@ -2884,7 +4729,7 @@ fn format_unapplied_import_error(
         )?;
     }
     let mut task_issues = String::new();
-    for task in unapplied_tasks {
+    for task in tasks {
         let status = match task.status {
             TaskSyncTaskStatus::Applied => continue,
             TaskSyncTaskStatus::Held => "held",
@@ -2914,10 +4759,10 @@ fn format_unapplied_import_error(
             "the data import did not apply these tasks:\n{task_issues}"
         )?;
     }
-    Ok(anyhow::anyhow!(
-        "{unapplied}Resolve the listed issues. Rerun your original `engram task-sync sync` \
+    bail!(
+        "{unapplied}Resolve the listed issues. Rerun your original sync \
          invocation with all its options, including any `--no-push` and `--remote`."
-    ))
+    )
 }
 
 fn classify_merge_admission_error(err: anyhow::Error) -> MergeDryRunFailure {
@@ -2925,6 +4770,28 @@ fn classify_merge_admission_error(err: anyhow::Error) -> MergeDryRunFailure {
         MergeDryRunFailure::HoldOnly(err)
     } else {
         MergeDryRunFailure::Other(err)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MergeAdmission<'a> {
+    Full {
+        memories: bool,
+    },
+    // The released edits are based on the confirmed tip or a fetched
+    // descendant. The importer verifies the complete delta from the tip.
+    FromTip {
+        source: &'a str,
+        basis: &'a directory::FolderBasis,
+    },
+}
+
+impl MergeAdmission<'_> {
+    fn memories(self) -> bool {
+        match self {
+            Self::Full { memories } => memories,
+            Self::FromTip { basis, .. } => basis.memory_capable,
+        }
     }
 }
 
@@ -2936,7 +4803,7 @@ enum MergeDryRunFailure {
 /// The committed reader proves a pending selection against Git history.
 /// A confirming import also checks that other holds were already allowed
 /// for these paths. A fresh import cannot admit an active run hold.
-fn task_hold_admitted(
+pub(super) fn task_hold_admitted(
     task: &TaskSyncTaskResult,
     confirming_holds: Option<&BTreeSet<WorkId>>,
 ) -> bool {
@@ -2950,16 +4817,6 @@ fn task_hold_admitted(
             }
             _ => false,
         }
-}
-
-/// Shared post-import and pre-CAS merge hold admission predicate.
-fn unapplied_tasks_admitted<'a>(
-    unapplied_tasks: impl IntoIterator<Item = &'a TaskSyncTaskResult>,
-    confirming_holds: Option<&BTreeSet<WorkId>>,
-) -> bool {
-    unapplied_tasks
-        .into_iter()
-        .all(|task| task_hold_admitted(task, confirming_holds))
 }
 
 fn first_outcome_unapplied_reason<'a>(
@@ -2986,6 +4843,440 @@ fn first_outcome_unapplied_reason<'a>(
         .unwrap_or_else(|| "invalid task or memory state".to_owned())
 }
 
+// A decision can match either parent byte-for-byte. Carry the actual
+// conflicting IDs into both freshness checks. Independent edits carried
+// through by Git are governed by the ordinary importer and hold rules.
+fn conflict_task_ids(repo: &Path, state: &SyncConflictState) -> Result<BTreeSet<WorkId>> {
+    let mut ids = state.additional_task_conflicts.clone().unwrap_or_default();
+    if state.initial_task_changes.is_none() {
+        // Older records cannot distinguish an automatic merge from a choice
+        // matching a parent. Recheck all differing tasks conservatively.
+        return changed_task_paths(repo, &state.local_parent, &state.incoming_parent)?
+            .iter()
+            .map(|path| git::task_path(path))
+            .collect();
+    }
+    for path in &state.conflicted_paths {
+        if path.starts_with(".engram/tasks/") {
+            ids.insert(git::task_path(path)?);
+        }
+    }
+    Ok(ids)
+}
+
+// An independent remote advance can be merged by the ordinary follow-up
+// exchange. A competing edit needs a new comparison before local publication.
+async fn check_resolution_tip(
+    repo: &Path,
+    common_git_dir: &Path,
+    branch: &str,
+    decisions: &BTreeSet<WorkId>,
+    (local, incoming): (&str, &str),
+    fetched: Option<&str>,
+    candidate: &str,
+) -> Result<Option<AdmittedMerge>> {
+    let tip = fetched.context("the remote data branch was removed")?;
+    if tip == incoming {
+        return Ok(None);
+    }
+    ensure!(
+        is_ancestor_in(repo, incoming, tip).await?,
+        "remote data history changed from {incoming} to {tip}"
+    );
+    let advanced = changed_task_paths(repo, incoming, tip)?;
+    if !advanced.is_empty() {
+        // The first import starts at the local parent. A removal inherited
+        // cleanly from incoming can be absent from incoming..candidate.
+        // Refuse a restoration before SQLite can retire that ID, even if
+        // the combined graph would be valid again after the second import.
+        let removals = task_delta_paths(repo, local, candidate, "--diff-filter=D")?;
+        if let Some(path) = advanced.intersection(&removals).next() {
+            bail!(
+                "remote advance to {tip} changed {} before its local retirement",
+                super::terminal_error_line(path)
+            );
+        }
+        // Choosing the incoming version is a decision too.
+        let mut resolved = changed_task_paths(repo, incoming, candidate)?;
+        resolved.extend(
+            decisions
+                .iter()
+                .map(|id| format!(".engram/tasks/{}.json", id.0)),
+        );
+        if let Some(path) = advanced.intersection(&resolved).next() {
+            bail!(
+                "remote advanced from {incoming} to {tip} and changed {}",
+                super::terminal_error_line(path)
+            );
+        }
+    }
+    // Even a byte-for-byte choice of the incoming tasks can retire
+    // local IDs. Check the new tip before either initial import or replay.
+    // The follow-up merge reuses this admission for the same tree.
+    let (_, proof) = Box::pin(preview_sync_merge(
+        repo,
+        common_git_dir,
+        branch,
+        candidate,
+        tip,
+        PreviewPurpose::Resolution,
+    ))
+    .await?;
+    Ok(Some(proof))
+}
+
+// The checkout is a merge parent, but its removals have not been
+// imported. Keep the private ref at the last agreed SQLite basis until
+// the agent's choice has passed both graph and freshness checks.
+struct CheckoutPreview<'a> {
+    service: &'a LocalWorkService,
+    options: &'a FolderSyncOptions<'a>,
+    base: &'a str,
+    head: &'a crate::ObjectId,
+    opening: &'a ConflictOpening,
+}
+
+impl CheckoutPreview<'_> {
+    #[allow(clippy::too_many_arguments)]
+    async fn open(
+        &self,
+        repo: &Path,
+        common: &Path,
+        checkout: &str,
+        incoming: &str,
+        tree: &str,
+        merge: &DataMerge,
+        validation: Option<anyhow::Error>,
+    ) -> Result<FolderGitConflict> {
+        let service = self.service;
+        let branch = self.options.branch;
+        let legacy_ref = format!("refs/heads/{branch}");
+        let sync_ref = sync_ref_name(branch);
+        let SyncEnrollment {
+            basis,
+            profile,
+            recorded,
+        } = service.validate_sync_enrollment_and_profile(
+            repo,
+            self.base,
+            self.options.origin_machine,
+        )?;
+        ensure!(
+            self.head == &recorded.head_id && is_ancestor_in(repo, self.base, checkout).await?,
+            "the checkout no longer matches the confirmed SQLite basis. Retry sync"
+        );
+        let notes = profile.include_notes;
+        let local = directory::committed_folder_basis_in(repo, checkout)?
+            .context("missing legacy checkout envelope")?;
+        ensure!(
+            local.project_id == service.project_id && local.profile.include_notes == notes,
+            "legacy checkout uses a different project or notes profile"
+        );
+        let peer_memories =
+            admit_sync_candidate_commit(repo, &service.project_id, incoming, notes, false)?
+                .memory_capable;
+        let memories = local.memory_capable || peer_memories || basis.memory_capable;
+        admit_tree_structure_and_bounds_in(repo, tree, true)?;
+        let (paths, tasks) = if validation.is_some() {
+            let paths = changed_task_paths(repo, checkout, incoming)?;
+            let tasks = git::GitTaskConflict::validation_inputs(
+                repo,
+                &service.project_id,
+                &merge.bases[0],
+                checkout,
+                incoming,
+                &paths,
+            )?;
+            (
+                tasks.iter().map(git::GitTaskConflict::path).collect(),
+                tasks,
+            )
+        } else {
+            (
+                parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
+                Vec::new(),
+            )
+        };
+        let private = match resolve_ref_oid(repo, &sync_ref).await? {
+            Some(_) => RefTxOp::Verify {
+                reference: &sync_ref,
+                oid: self.base,
+            },
+            None => RefTxOp::Create {
+                reference: &sync_ref,
+                oid: self.base,
+            },
+        };
+        service
+            .lock_store_at(Utc::now())?
+            .with_folder_import_basis(
+                &service.project_id,
+                &profile,
+                self.head,
+                self.base,
+                false,
+                |_| {
+                    atomic_sync_ref_tx_sync(
+                        repo,
+                        &[
+                            RefTxOp::Verify {
+                                reference: &legacy_ref,
+                                oid: checkout,
+                            },
+                            private,
+                        ],
+                    )
+                },
+            )?;
+        let opened = open_isolated_conflict(
+            repo,
+            common,
+            &service.project_id,
+            self.options,
+            &sync_ref,
+            checkout,
+            checkout,
+            Some(self.base),
+            incoming,
+            notes,
+            memories,
+            paths,
+            validation.as_ref().map(|_| merge.bases[0].as_str()),
+            validation.as_ref(),
+            self.opening,
+            merge.shallow_bytes.as_deref(),
+        )
+        .await?;
+        Ok(FolderGitConflict {
+            state: opened.state,
+            prior_imports: String::new(),
+            tasks: if validation.is_some() {
+                tasks
+            } else {
+                opened.tasks
+            },
+            validation_detail: validation.map(|err| format!("{err:#}")),
+        })
+    }
+}
+
+// The private parent can still show a deletion. On a live hold, pair
+// the captured SQLite operands with just that path at the fetched commit.
+// Do the Git work after leaving the export read transaction.
+async fn compare_active_task(
+    repo: &Path,
+    tip: &str,
+    incoming: &str,
+    basis: &directory::FolderBasis,
+    mut overlap: Box<TaskTextOverlap>,
+    comparisons: Option<&mut TaskComparisonOutput>,
+) -> Result<String> {
+    ensure!(
+        overlap.incoming_commit == tip,
+        "held comparison basis moved during sync"
+    );
+    let bases = all_merge_bases(repo, tip, incoming).await?;
+    check_merge_profiles(repo, basis, basis.memory_capable, incoming, &bases)?;
+    let task = overlap.task;
+    overlap.incoming = git::read_tasks_at(
+        repo,
+        &basis.project_id,
+        incoming,
+        [task],
+        crate::operation_time::MINIMUM,
+    )?
+    .remove(&task)
+    .context("missing result for held task")?;
+    overlap.incoming_commit = incoming.to_owned();
+    if let Some(document) = &overlap.incoming {
+        crate::task_sync::validate_selected_documents(
+            &crate::task_sync::ProjectDocument {
+                project_id: basis.project_id.clone(),
+                format: crate::task_sync::FORMAT.into(),
+                notes_included: basis.profile.include_notes,
+            },
+            [document],
+        )?;
+    }
+    Ok(overlap.active_run_detail(comparisons)?)
+}
+
+fn check_merge_profiles(
+    code_checkout: &Path,
+    local_basis: &directory::FolderBasis,
+    local_memories: bool,
+    incoming: &str,
+    bases: &[String],
+) -> Result<directory::FolderBasis> {
+    let incoming_basis = directory::committed_folder_basis_in(code_checkout, incoming)?
+        .context("the fetched data commit has no project envelope")?;
+    ensure!(
+        incoming_basis.project_id == local_basis.project_id
+            && incoming_basis.profile.include_notes == local_basis.profile.include_notes,
+        "the fetched data commit belongs to a different project or uses a different notes profile"
+    );
+    let incoming_memories = incoming_basis.memory_capable;
+    if local_memories != incoming_memories {
+        for base_oid in bases {
+            ensure!(
+                !directory::committed_folder_basis_in(code_checkout, base_oid)?
+                    .is_some_and(|basis| basis.memory_capable),
+                DROPPED_MEMORY_PROFILE
+            );
+        }
+    }
+    Ok(incoming_basis)
+}
+
+// A conflicted tree is useful only for seeding an isolated editor.
+// Callers must separately admit a clean preview before relying on it.
+struct PreviewTree {
+    merge: DataMerge,
+    tree: String,
+    incoming_memories: bool,
+    conflicted: bool,
+}
+
+async fn preview_data_tree(
+    repo: &Path,
+    common_git_dir: &Path,
+    branch: &str,
+    candidate: &str,
+    tip: &str,
+    basis: &directory::FolderBasis,
+) -> Result<PreviewTree> {
+    let merge = compute_data_merge(
+        repo,
+        common_git_dir,
+        &basis.project_id,
+        branch,
+        candidate,
+        tip,
+        MergeHistory::Current,
+    )
+    .await?;
+    let incoming_memories =
+        check_merge_profiles(repo, basis, basis.memory_capable, tip, &merge.bases)?.memory_capable;
+    let mut parts = merge.tree_result.stdout.split(|byte| *byte == 0);
+    let mut tree = ordinary::oid(parts.next().context("missing preview merge tree")?)?;
+    if !merge.tree_result.status.success() {
+        let paths: Vec<_> = parts.by_ref().take_while(|p| !p.is_empty()).collect();
+        ensure!(
+            merge.tree_result.status.code() == Some(1),
+            "failed to preview the data merge"
+        );
+        if !only_envelope_content_conflict(&paths, &mut parts) {
+            return Ok(PreviewTree {
+                merge,
+                tree,
+                incoming_memories,
+                conflicted: true,
+            });
+        }
+        let envelope = if !basis.memory_capable && incoming_memories {
+            tip
+        } else {
+            candidate
+        };
+        tree = replace_tree_envelope_in(repo, &sync_admin_dir(common_git_dir)?, &tree, envelope)
+            .await?;
+    }
+    Ok(PreviewTree {
+        merge,
+        tree,
+        incoming_memories,
+        conflicted: false,
+    })
+}
+
+enum PreviewPurpose<'a> {
+    Resolution,
+    Checkout(Option<&'a CheckoutPreview<'a>>),
+}
+
+// Validate the tree that would follow an irreversible local import.
+// The preview commit is not installed on any ref.
+async fn preview_sync_merge(
+    repo: &Path,
+    common_git_dir: &Path,
+    branch: &str,
+    candidate: &str,
+    tip: &str,
+    purpose: PreviewPurpose<'_>,
+) -> Result<(String, AdmittedMerge)> {
+    let basis = directory::committed_folder_basis_in(repo, candidate)?
+        .context("missing candidate data envelope")?;
+    check_commit_in(repo, tip)?;
+    let pending_export = || {
+        format!(
+            "legacy checkout {candidate} and remote {tip} conflict. Preserve the pending export and reconcile the two commits before retrying sync"
+        )
+    };
+    let PreviewTree {
+        merge,
+        tree,
+        incoming_memories,
+        conflicted,
+    } = preview_data_tree(repo, common_git_dir, branch, candidate, tip, &basis).await?;
+    if conflicted {
+        if let PreviewPurpose::Checkout(editable) = purpose {
+            let checkout = editable.ok_or_else(|| anyhow::anyhow!(pending_export()))?;
+            return Err(checkout
+                .open(repo, common_git_dir, candidate, tip, &tree, &merge, None)
+                .await?
+                .into());
+        }
+        bail!("remote advance to {tip} conflicts with the resolved files");
+    }
+    let preview = commit_tree_in(
+        repo,
+        &tree,
+        &[candidate, tip],
+        "Merge shared project task data",
+    )
+    .await?;
+    let memories = match admit_sync_candidate_commit(
+        repo,
+        &basis.project_id,
+        &preview,
+        basis.profile.include_notes,
+        basis.memory_capable || incoming_memories,
+    ) {
+        Ok(admitted) => admitted.memory_capable,
+        Err(err) => {
+            if let PreviewPurpose::Checkout(editable) = purpose {
+                let Some(checkout) = editable else {
+                    return Err(err.context(pending_export()));
+                };
+                return Err(checkout
+                    .open(
+                        repo,
+                        common_git_dir,
+                        candidate,
+                        tip,
+                        &tree,
+                        &merge,
+                        Some(err),
+                    )
+                    .await?
+                    .into());
+            }
+            return Err(err.context(format!(
+                "remote advance to {tip} is incompatible with the resolved graph"
+            )));
+        }
+    };
+    Ok((
+        preview,
+        AdmittedMerge {
+            local: candidate.to_owned(),
+            incoming: tip.to_owned(),
+            tree,
+            memories,
+        },
+    ))
+}
+
 /// A merge may retry an already accepted hold only while the committed
 /// path still has the same bytes (or is still absent).
 fn unchanged_held_tasks(
@@ -2997,6 +5288,28 @@ fn unchanged_held_tasks(
     if held.is_empty() {
         return Ok(BTreeSet::new());
     }
+    let changed = changed_task_paths(repo, before, after)?;
+    Ok(held
+        .iter()
+        .map(|row| row.task)
+        .filter(|id| !changed.contains(&format!(".engram/tasks/{}.json", id.0)))
+        .collect())
+}
+
+pub(super) fn changed_task_paths(
+    repo: &Path,
+    before: &str,
+    after: &str,
+) -> Result<BTreeSet<String>> {
+    task_delta_paths(repo, before, after, "--diff-filter=ACDMRTUXB")
+}
+
+fn task_delta_paths(
+    repo: &Path,
+    before: &str,
+    after: &str,
+    filter: &str,
+) -> Result<BTreeSet<String>> {
     let paths = git::query_listing(
         repo,
         &[
@@ -3008,6 +5321,7 @@ fn unchanged_held_tasks(
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
+            filter,
             before,
             after,
             "--",
@@ -3016,19 +5330,24 @@ fn unchanged_held_tasks(
         crate::operation_time::MINIMUM,
         git::MAX_LISTING_BYTES,
     )?;
-    let changed: BTreeSet<_> = std::str::from_utf8(&paths)?
+    Ok(std::str::from_utf8(&paths)?
         .split_terminator('\0')
-        .collect();
-    Ok(held
-        .iter()
-        .map(|row| row.task)
-        .filter(|id| !changed.contains(format!(".engram/tasks/{}.json", id.0).as_str()))
+        .map(str::to_owned)
         .collect())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_SYNC_GIT_VERSION: std::cell::Cell<Option<&'static [u8]>> = const { std::cell::Cell::new(None) };
 }
 
 async fn require_sync_git_version(repo: &Path) -> Result<()> {
     // Process-wide cache for the resolved Git binary's verified >= 2.43 check.
     static GIT_VERSION_OK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(bytes) = NEXT_SYNC_GIT_VERSION.take() {
+        return parse_sync_git_version(bytes);
+    }
     if GIT_VERSION_OK.get().is_some() {
         return Ok(());
     }
@@ -3220,37 +5539,39 @@ fn only_envelope_content_conflict<'a>(
     saw_envelope_conflict
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn merge_divergent_ref(
+struct DataMerge {
+    tree_result: ordinary::Output,
+    shallow_bytes: Option<Vec<u8>>,
+    // Same nonempty ancestry view for profile checks and comparison text.
+    bases: Vec<String>,
+}
+
+enum MergeHistory<'a> {
+    Current,
+    // None explicitly means the original merge used complete history.
+    Recorded(Option<&'a str>),
+}
+
+async fn compute_data_merge(
     code_checkout: &Path,
     common_git_dir: &Path,
-    remote: &str,
+    project: &crate::ProjectId,
     branch: &str,
-    no_push: bool,
-    sync_ref: &str,
-    sync_tip: &mut String,
+    local: &str,
     incoming: &str,
-    local_basis: &directory::FolderBasis,
-    local_memories: bool,
-    incoming_memories: bool,
-    validate_merge_memories: &impl Fn(&str, &str, &str) -> Result<()>,
-    admit_and_publish_merge: &mut impl FnMut(
-        &str,
-        &str,
-        bool,
-    ) -> std::result::Result<
-        Vec<TaskSyncTaskResult>,
-        MergeDryRunFailure,
-    >,
-) -> Result<Vec<TaskSyncTaskResult>> {
+    history: MergeHistory<'_>,
+) -> Result<DataMerge> {
+    // Previews can authorize an irreversible import before the final merge.
+    // Require attribute isolation for both paths before staging anything.
     require_sync_git_version(code_checkout).await?;
-    let local = sync_tip.clone();
-    let take_incoming_envelope = incoming_memories && !local_memories;
     // Pin the repository's shallow boundary ONCE and use the exact same
     // `IsolatedMergeEnv` ancestry view for pre-merge merge-base closure
     // bounding, `git merge-tree --write-tree`, and isolated conflict staging.
-    let shallow_bytes = read_repo_shallow_bytes(common_git_dir)?;
-    let staging_dir = branch_staging_dir(common_git_dir, &local_basis.project_id, branch)?;
+    let shallow_bytes = match history {
+        MergeHistory::Current => read_repo_shallow_bytes(common_git_dir)?,
+        MergeHistory::Recorded(saved) => saved.map(|data| data.as_bytes().to_vec()),
+    };
+    let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
     let merge_env = IsolatedMergeEnv::new(
         &staging_dir,
         common_git_dir,
@@ -3258,17 +5579,17 @@ async fn merge_divergent_ref(
         shallow_bytes.as_deref(),
     )?;
 
-    let env_bases = all_merge_bases_optional_in_env(&merge_env, &local, incoming).await?;
+    let env_bases = all_merge_bases_optional_in_env(&merge_env, local, incoming).await?;
     ensure!(
         !env_bases.is_empty(),
         "Git merge-base --all returned no common data history in isolated merge environment"
     );
     let mut commits_to_bound = BTreeSet::new();
-    commits_to_bound.insert(local.clone());
+    commits_to_bound.insert(local.to_owned());
     commits_to_bound.insert(incoming.to_owned());
     let mut base_closure = Vec::new();
     let mut seen_bases = BTreeSet::new();
-    for oid in env_bases {
+    for oid in &env_bases {
         if commits_to_bound.insert(oid.clone()) {
             ensure!(
                 commits_to_bound.len() <= MAX_RECURSIVE_MERGE_BASES,
@@ -3276,7 +5597,7 @@ async fn merge_divergent_ref(
             );
         }
         if seen_bases.insert(oid.clone()) {
-            base_closure.push(oid);
+            base_closure.push(oid.clone());
         }
     }
     let mut idx = 0;
@@ -3312,7 +5633,7 @@ async fn merge_divergent_ref(
             "--write-tree",
             "--name-only",
             "-z",
-            &local,
+            local,
             incoming,
         ],
         true,
@@ -3328,7 +5649,784 @@ async fn merge_divergent_ref(
             "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`); upgrade Git or merge the data branch manually and rerun sync"
         );
     }
+    Ok(DataMerge {
+        tree_result,
+        shallow_bytes,
+        bases: env_bases,
+    })
+}
+
+async fn pending_operand(
+    repo: &Path,
+    common: &Path,
+    local: &str,
+    omitted: &BTreeSet<WorkId>,
+) -> Result<String> {
+    require_sync_git_version(repo).await?;
+    let admin = sync_admin_dir(common)?;
+    let paths = omitted
+        .iter()
+        .map(|id| (format!("tasks/{}.json", id.0), None))
+        .collect();
+    let tree = build_tree_from_admitted_paths(repo, &admin, Some(local), &paths).await?;
+    commit_tree_in(
+        repo,
+        &tree,
+        &[local],
+        "Compare local edits before pending restoration",
+    )
+    .await
+}
+
+// A pending edit is already present in Git. Recover its three versions
+// from the importer's comparison instead of treating the private commit
+// as an agreed baseline. The ordinary publisher rechecks the selected
+// documents in the SQLite writer before updating the ref.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_released_planning(
+    repo: &Path,
+    common: &Path,
+    options: &FolderSyncOptions<'_>,
+    tip: &str,
+    incoming: &str,
+    basis: &directory::FolderBasis,
+    opening: &ConflictOpening,
+    overlaps: &[ReleasedTask],
+    omitted: &BTreeSet<WorkId>,
+    publish: impl FnOnce(
+        &str,
+        MergeAdmission<'_>,
+        Vec<TaskTextOverlap>,
+    ) -> std::result::Result<Vec<TaskSyncTaskResult>, MergeDryRunFailure>,
+) -> Result<Option<(String, bool, Vec<TaskSyncTaskResult>)>> {
+    let project = &basis.project_id;
+    let notes = basis.profile.include_notes;
+    // Only a divergence needs a Git merge to determine the peer side.
+    // For a descendant inspect the envelope and pending IDs first, so
+    // one-sided advances stay on the incremental fast-forward path.
+    let mut preview = None;
+    let mut descendant = None;
+    let mut operand = None;
+    let source = if incoming == tip || is_ancestor_in(repo, incoming, tip).await? {
+        tip.to_owned()
+    } else if is_ancestor_in(repo, tip, incoming).await? {
+        check_commit_in(repo, incoming)?;
+        descendant = Some(check_merge_profiles(
+            repo,
+            basis,
+            basis.memory_capable,
+            incoming,
+            &[tip.to_owned()],
+        )?);
+        incoming.to_owned()
+    } else {
+        check_commit_in(repo, incoming)?;
+        if !omitted.is_empty() {
+            operand = Some(pending_operand(repo, common, tip, omitted).await?);
+        }
+        let local = operand.as_deref().unwrap_or(tip);
+        let tree = preview_data_tree(repo, common, options.branch, local, incoming, basis).await?;
+        admit_tree_structure_and_bounds_in(repo, &tree.tree, tree.conflicted)?;
+        // Use the real exchange parents so this very commit can be
+        // published if the released edits are already in its tree.
+        let combined = commit_tree_in(
+            repo,
+            &tree.tree,
+            &[tip, incoming],
+            "Merge released project task planning",
+        )
+        .await?;
+        preview = Some(tree);
+        combined
+    };
+    let other_paths = preview
+        .as_ref()
+        .filter(|p| p.conflicted)
+        .map(|p| parse_merge_tree_conflicted_paths(&p.merge.tree_result.stdout))
+        .unwrap_or_default();
+    // Never decode a marker-bearing preview as a task. Keep Git's
+    // conflict stages alongside the original SQLite comparison.
+    let unmerged_held: BTreeSet<_> = overlaps
+        .iter()
+        .map(|e| e.comparison.task)
+        .filter(|id| {
+            other_paths
+                .binary_search(&format!(".engram/tasks/{}.json", id.0))
+                .is_ok()
+        })
+        .collect();
+    let mut latest = if source == tip {
+        None
+    } else {
+        Some(git::read_tasks_at(
+            repo,
+            project,
+            &source,
+            overlaps
+                .iter()
+                .map(|entry| entry.comparison.task)
+                .filter(|id| !unmerged_held.contains(id)),
+            crate::operation_time::MINIMUM,
+        )?)
+    };
+    let mut agreed = std::collections::BTreeMap::new();
+    let mut current = std::collections::BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    for ReleasedTask {
+        comparison: entry,
+        publication,
+    } in overlaps
+    {
+        ensure!(
+            entry.incoming_commit == tip,
+            "held comparison commit changed during sync"
+        );
+        // Only genuine overlaps are decisions. Other tasks will pass
+        // through normal admission, including on a mixed resolution.
+        if let Some(peer) = latest
+            .as_ref()
+            .and_then(|docs| docs.get(&entry.task)?.as_ref())
+            && entry
+                .base
+                .iter()
+                .chain(&entry.local)
+                .any(|doc| crate::task_sync::shared::governing_equal(doc, peer))
+        {
+            continue;
+        }
+        let path = format!("tasks/{}.json", entry.task.0);
+        paths.insert(format!(".engram/{path}"));
+        agreed.insert(
+            path.clone(),
+            entry
+                .base
+                .as_ref()
+                .map(crate::task_sync::pretty)
+                .transpose()?,
+        );
+        current.insert(path, Some(crate::task_sync::pretty(publication)?));
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    require_sync_git_version(repo).await?;
+    let admin = sync_admin_dir(common)?;
+    let mut private = None;
+    let mut validation = None;
+    let required = basis.memory_capable || preview.as_ref().is_some_and(|p| p.incoming_memories);
+    let source_basis = if let Some(preview) = &preview {
+        // The private merge tree already contains Git's markers. Keep
+        // those files intact when staging the independent held edits.
+        let admitted = if preview.conflicted {
+            None
+        } else {
+            match admit_sync_candidate_commit(repo, project, &source, notes, required) {
+                Ok(envelope) => Some(envelope),
+                Err(error) => {
+                    validation = Some(error);
+                    None
+                }
+            }
+        };
+        if admitted.is_none() {
+            admit_sync_candidate_commit(repo, project, incoming, notes, preview.incoming_memories)?;
+            private = Some(PrivateComparison {
+                operand,
+                unmerged_held,
+                held_tasks: paths
+                    .iter()
+                    .map(|path| git::task_path(path))
+                    .collect::<Result<_>>()?,
+                validation_base: (!preview.conflicted).then(|| preview.merge.bases[0].clone()),
+                shallow: preview
+                    .merge
+                    .shallow_bytes
+                    .as_deref()
+                    .map(std::str::from_utf8)
+                    .transpose()?
+                    .map(str::to_owned),
+            });
+        }
+        admitted
+    } else if source == tip {
+        // Pending holds come from the exact confirmed import or export
+        // head. There is no new peer tree to admit on this path.
+        Some(basis.clone())
+    } else {
+        // Only the held paths differ between the descendant and the
+        // scratch operands. Admit the final delta from the confirmed
+        // tip once, including the peer's independent changes.
+        descendant
+    };
+    let memories = source_basis.as_ref().map_or(required, |b| b.memory_capable);
+    let base_tree = build_tree_from_admitted_paths(repo, &admin, Some(&source), &agreed).await?;
+    let local_tree = build_tree_from_admitted_paths(repo, &admin, Some(&source), &current).await?;
+    admit_tree_structure_and_bounds_in(repo, &base_tree, private.is_some())?;
+    admit_tree_structure_and_bounds_in(repo, &local_tree, private.is_some())?;
+    // Preserve a scratch operand needed for conflict redisplay through
+    // the comparison pin only. It must never be a publication parent.
+    let mut comparison_parents = vec![source.as_str()];
+    if let Some(scratch) = private.as_ref().and_then(|p| p.operand.as_deref()) {
+        comparison_parents.push(scratch);
+    }
+    let base = commit_tree_in(
+        repo,
+        &base_tree,
+        &comparison_parents,
+        "Compare agreed planning before hold",
+    )
+    .await?;
+    let local = commit_tree_in(
+        repo,
+        &local_tree,
+        &[&base],
+        "Compare local planning after release",
+    )
+    .await?;
+    // Governing documents can differ on both sides without touching
+    // the same lines. Merge the held edits against their agreed bytes,
+    // then publish only the tree, with the real exchange parents.
+    if let Some(source_basis) = source_basis {
+        let tree = build_tree_from_admitted_paths(
+            repo,
+            &admin,
+            Some(&source),
+            &std::collections::BTreeMap::new(),
+        )
+        .await?;
+        let peer = commit_tree_in(repo, &tree, &[&base], "Compare held peer planning").await?;
+        // All three comparison commits inherit the admitted source envelope.
+        // The peer may have enabled memories since the private tip.
+        let merged =
+            preview_data_tree(repo, common, options.branch, &local, &peer, &source_basis).await?;
+        if !merged.conflicted {
+            let parents = [tip, incoming];
+            // An interrupted publication may already contain these
+            // edits, even after merging an independent peer advance.
+            let candidate = if merged.tree == tree {
+                source.clone()
+            } else {
+                commit_tree_in(
+                    repo,
+                    &merged.tree,
+                    if source == tip {
+                        &parents[..1]
+                    } else {
+                        &parents
+                    },
+                    "Merge released project task planning",
+                )
+                .await?
+            };
+            let admitted = if preview.is_none() {
+                Ok(MergeAdmission::FromTip {
+                    source: &source,
+                    basis: &source_basis,
+                })
+            } else if candidate == source {
+                Ok(MergeAdmission::Full { memories })
+            } else {
+                admit_sync_candidate_commit(repo, project, &candidate, notes, memories).map(|b| {
+                    MergeAdmission::Full {
+                        memories: b.memory_capable,
+                    }
+                })
+            };
+            let admission = admitted
+                .map_err(MergeDryRunFailure::Other)
+                .and_then(|admission| {
+                    // Authorize only these overlaps. The writer checks the
+                    // original agreed and local versions again before CAS.
+                    let resolutions = overlaps
+                        .iter()
+                        .map(|released| &released.comparison)
+                        .filter(|entry| {
+                            paths.contains(&format!(".engram/tasks/{}.json", entry.task.0))
+                        })
+                        .cloned()
+                        .map(|mut entry| {
+                            if let Some(docs) = &mut latest {
+                                entry.incoming = docs.remove(&entry.task).flatten();
+                            }
+                            entry
+                        })
+                        .collect();
+                    publish(&candidate, admission, resolutions)
+                        .map(|held| (admission.memories(), held))
+                });
+            match admission {
+                Ok((include, held)) => return Ok(Some((candidate, include, held))),
+                Err(MergeDryRunFailure::HoldOnly(error)) => return Err(error),
+                Err(MergeDryRunFailure::Other(error)) => validation = Some(error),
+            }
+        }
+    }
+    if preview.is_none() && source != tip {
+        // An editor can retain any of the peer's files. Validate its
+        // actual parent before pinning it on the conflict path.
+        admit_sync_candidate_commit(repo, project, &source, notes, memories)?;
+    }
+    // The editor and redisplay use only export-eligible operands. For
+    // a later resume, retain any differing comparison documents outside
+    // the staged tree and outside the publication ancestry.
+    let mut originals = std::collections::BTreeMap::new();
+    for ReleasedTask {
+        comparison,
+        publication,
+    } in overlaps
+    {
+        let path = format!("tasks/{}.json", comparison.task.0);
+        if current.contains_key(&path) && comparison.local.as_ref() != Some(publication) {
+            originals.insert(
+                path,
+                comparison
+                    .local
+                    .as_ref()
+                    .map(crate::task_sync::pretty)
+                    .transpose()?,
+            );
+        }
+    }
+    let captured = if originals.is_empty() {
+        None
+    } else {
+        let tree = build_tree_from_admitted_paths(repo, &admin, Some(&local), &originals).await?;
+        admit_tree_structure_and_bounds_in(repo, &tree, private.is_some())?;
+        Some(commit_tree_in(repo, &tree, &[&local], "Retain exact local comparison").await?)
+    };
+    let mut stage = local.clone();
+    if let Some(comparison) = &private
+        && !comparison.unmerged_held.is_empty()
+    {
+        // Leave the marker bytes identical on both staging sides. Pin
+        // the unmodified SQLite snapshot separately for stale checks.
+        for id in &comparison.unmerged_held {
+            let path = format!("tasks/{}.json", id.0);
+            current.remove(&path);
+            paths.remove(&format!(".engram/{path}"));
+        }
+        let tree = build_tree_from_admitted_paths(repo, &admin, Some(&source), &current).await?;
+        admit_tree_structure_and_bounds_in(repo, &tree, true)?;
+        stage = commit_tree_in(repo, &tree, &[&base], "Keep private task conflict stages").await?;
+    }
+    let mut tasks =
+        git::GitTaskConflict::held_inputs(repo, project, &base, &local, &source, &paths)?;
+    if let Some(comparison) = &private {
+        let other = comparison
+            .inputs(
+                repo,
+                common,
+                project,
+                options.branch,
+                tip,
+                incoming,
+                (&base, &local),
+                preview.as_ref(),
+            )
+            .await?;
+        paths.extend(other_paths);
+        paths.extend(other.iter().map(git::GitTaskConflict::path));
+        tasks.extend(other);
+    }
+    let mut opening = opening.clone();
+    opening.held = Some(HeldOperands {
+        local: local.clone(),
+        captured,
+        incoming: source,
+        private,
+    });
+    let opened = open_isolated_conflict(
+        repo,
+        common,
+        project,
+        options,
+        &sync_ref_name(options.branch),
+        tip,
+        &stage,
+        None,
+        incoming,
+        notes,
+        memories,
+        paths.into_iter().collect(),
+        Some(&base),
+        validation.as_ref(),
+        &opening,
+        read_repo_shallow_bytes(common)?.as_deref(),
+    )
+    .await?;
+    Err(FolderGitConflict {
+        state: opened.state,
+        tasks,
+        validation_detail: validation.map(|err| format!("{err:#}")),
+        prior_imports: String::new(),
+    }
+    .into())
+}
+
+async fn retry_comparison(
+    repo: &Path,
+    common: &Path,
+    state: &SyncConflictState,
+    comparison: &super::task_sync_conflict::ConflictComparison,
+) -> Result<(Vec<git::GitTaskConflict>, Option<String>)> {
+    let local = &state.local_parent;
+    let incoming = &state.incoming_parent;
+    check_commit_in(repo, local)?;
+    check_commit_in(repo, incoming)?;
+    let reason = comparison.constraint.map(|issue| issue.reason().to_owned());
+    if let Some(held) = &state.opening.held {
+        let base = comparison
+            .validation_base
+            .as_deref()
+            .context("missing agreed versions for held tasks")?;
+        let decisions = conflict_task_ids(repo, state)?;
+        let released = held.private.as_ref().map_or(&decisions, |p| &p.held_tasks);
+        let paths = released
+            .iter()
+            .filter(|id| {
+                held.private
+                    .as_ref()
+                    .is_none_or(|p| !p.unmerged_held.contains(id))
+            })
+            .map(|id| format!(".engram/tasks/{}.json", id.0))
+            .collect();
+        let mut tasks = git::GitTaskConflict::held_inputs(
+            repo,
+            &state.project_id,
+            base,
+            &held.local,
+            &held.incoming,
+            &paths,
+        )?;
+        let mut detail = None;
+        if let Some(private) = &held.private {
+            tasks.extend(
+                private
+                    .inputs(
+                        repo,
+                        common,
+                        &state.project_id,
+                        &state.branch,
+                        local,
+                        incoming,
+                        (base, &held.local),
+                        None,
+                    )
+                    .await?,
+            );
+            detail = private
+                .validation_base
+                .as_ref()
+                .map(|base| format!("original comparison against {base}, edited files preserved"));
+        }
+        return Ok((tasks, reason.or(detail)));
+    }
+    let scratch;
+    let operand = if comparison.omitted.is_empty() {
+        local.as_str()
+    } else {
+        scratch = pending_operand(repo, common, local, &comparison.omitted).await?;
+        scratch.as_str()
+    };
+    if let Some(base) = &comparison.validation_base {
+        check_commit_in(repo, base)?;
+        let paths = changed_task_paths(repo, operand, incoming)?;
+        let tasks = git::GitTaskConflict::validation_inputs(
+            repo,
+            &state.project_id,
+            base,
+            operand,
+            incoming,
+            &paths,
+        )?;
+        return Ok((
+            tasks,
+            reason.or_else(|| {
+                Some(format!(
+                    "original comparison against {base}, edited files preserved"
+                ))
+            }),
+        ));
+    }
+    let tasks = replay_private_stages(
+        repo,
+        common,
+        &state.project_id,
+        &state.branch,
+        operand,
+        incoming,
+        comparison.shallow.as_deref(),
+    )
+    .await?;
+    Ok((tasks, None))
+}
+
+async fn replay_private_stages(
+    repo: &Path,
+    common: &Path,
+    project: &crate::ProjectId,
+    branch: &str,
+    local: &str,
+    incoming: &str,
+    shallow: Option<&str>,
+) -> Result<Vec<git::GitTaskConflict>> {
+    // Apply the same isolated ancestry, bounds and Git version checks as
+    // the original merge, including for synthesized multi-base stages.
+    let merge = compute_data_merge(
+        repo,
+        common,
+        project,
+        branch,
+        local,
+        incoming,
+        MergeHistory::Recorded(shallow),
+    )
+    .await?;
+    ensure!(
+        merge.tree_result.status.code() == Some(1),
+        "the pinned merge no longer reproduces the conflict"
+    );
+    let tree = merge
+        .tree_result
+        .stdout
+        .split(|byte| *byte == 0)
+        .next()
+        .context("missing conflict tree")?;
+    admit_tree_structure_and_bounds_in(repo, &ordinary::oid(tree)?, true)?;
+    private_stages(
+        common,
+        project,
+        branch,
+        local,
+        incoming,
+        merge.shallow_bytes.as_deref(),
+    )
+    .await
+}
+
+async fn private_stages(
+    common: &Path,
+    project: &crate::ProjectId,
+    branch: &str,
+    local: &str,
+    incoming: &str,
+    shallow: Option<&[u8]>,
+) -> Result<Vec<git::GitTaskConflict>> {
+    let staging = branch_staging_dir(common, project, branch)?;
+    let mut env = IsolatedMergeEnv::new(&staging, common, local.len(), shallow)?;
+    super::task_sync_conflict::stage_conflict(&mut env, local, incoming, true).await
+}
+
+impl PrivateComparison {
+    #[allow(clippy::too_many_arguments)]
+    async fn inputs(
+        &self,
+        repo: &Path,
+        common: &Path,
+        project: &crate::ProjectId,
+        branch: &str,
+        local: &str,
+        incoming: &str,
+        (agreed, captured): (&str, &str),
+        preview: Option<&PreviewTree>,
+    ) -> Result<Vec<git::GitTaskConflict>> {
+        let tip = local;
+        let local = self.operand.as_deref().unwrap_or(local);
+        let mut tasks = if let Some(base) = &self.validation_base {
+            let paths = changed_task_paths(repo, local, incoming)?;
+            git::GitTaskConflict::validation_inputs(repo, project, base, local, incoming, &paths)?
+        } else if let Some(preview) = preview {
+            private_stages(
+                common,
+                project,
+                branch,
+                local,
+                incoming,
+                preview.merge.shallow_bytes.as_deref(),
+            )
+            .await?
+        } else {
+            replay_private_stages(
+                repo,
+                common,
+                project,
+                branch,
+                local,
+                incoming,
+                self.shallow.as_deref(),
+            )
+            .await?
+        };
+        if !self.unmerged_held.is_empty() {
+            let paths = self
+                .unmerged_held
+                .iter()
+                .map(|id| format!(".engram/tasks/{}.json", id.0))
+                .collect();
+            let held =
+                git::GitTaskConflict::held_inputs(repo, project, agreed, captured, tip, &paths)?;
+            git::GitTaskConflict::attach_held_inputs(&mut tasks, held)?;
+        }
+        let held_paths: BTreeSet<_> = self
+            .held_tasks
+            .difference(&self.unmerged_held)
+            .map(|task| format!(".engram/tasks/{}.json", task.0))
+            .collect();
+        tasks.retain(|task| !held_paths.contains(&task.path()));
+        Ok(tasks)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_divergent_ref(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    options: &FolderSyncOptions<'_>,
+    sync_ref: &str,
+    sync_tip: &mut String,
+    incoming: &str,
+    local_basis: &directory::FolderBasis,
+    local_memories: bool,
+    incoming_memories: bool,
+    merge_basis: MergeBasis<'_>,
+    preview: Option<AdmittedMerge>,
+    opening: &ConflictOpening,
+    validate_merge_memories: &impl Fn(&str, &str, &str) -> Result<()>,
+    admit_and_publish_merge: &mut impl FnMut(
+        &str,
+        &str,
+        bool,
+    ) -> std::result::Result<
+        Vec<TaskSyncTaskResult>,
+        MergeDryRunFailure,
+    >,
+) -> Result<Vec<TaskSyncTaskResult>> {
+    let local = sync_tip.clone();
+    let replay = matches!(merge_basis, MergeBasis::Replay(_));
+    // Use only the incoming side for pending restorations, including on
+    // retry after an interrupted export. This scratch tree is never
+    // published. Both the final commit and the SQLite fence use the real
+    // private parent, whose graph includes the previously agreed versions.
+    let scratch;
+    let operand = if let MergeBasis::Pending(_, ids, _) = merge_basis
+        && !ids.is_empty()
+    {
+        scratch = pending_operand(code_checkout, common_git_dir, sync_tip, ids).await?;
+        scratch.as_str()
+    } else {
+        local.as_str()
+    };
+    let take_incoming_envelope = incoming_memories && !local_memories;
+    let DataMerge {
+        tree_result,
+        shallow_bytes,
+        bases,
+    } = compute_data_merge(
+        code_checkout,
+        common_git_dir,
+        &local_basis.project_id,
+        options.branch,
+        operand,
+        incoming,
+        MergeHistory::Current,
+    )
+    .await?;
     let mut parts = tree_result.stdout.split(|byte| *byte == 0);
+    // Until SQLite catches up, the private tip is not a valid basis for
+    // another editable resolution. Keep any existing plan and pins intact.
+    let replay_error = || ReplayRefusal {
+        local: local.clone(),
+        incoming: incoming.to_owned(),
+    };
+    let validation_conflict = |error: anyhow::Error, envelope: bool| {
+        let comparison_base = &bases[0];
+        let multiple_bases = bases.len() > 1;
+        let local = &local;
+        let shallow_bytes = shallow_bytes.as_deref();
+        let replay_error = &replay_error;
+        async move {
+            if replay {
+                return Err(replay_error().into());
+            }
+            // Compare the same inputs as the isolated merge. The private
+            // parent can carry temporary copies of pending restorations.
+            let paths = changed_task_paths(code_checkout, operand, incoming)?;
+            let tasks = git::GitTaskConflict::validation_inputs(
+                code_checkout,
+                &local_basis.project_id,
+                comparison_base,
+                operand,
+                incoming,
+                &paths,
+            )?;
+            let mut conflicted_paths = tasks
+                .iter()
+                .map(git::GitTaskConflict::path)
+                .collect::<Vec<_>>();
+            if envelope {
+                conflicted_paths.push(".engram/project.json".to_owned());
+            }
+            let detail = if multiple_bases && !tasks.is_empty() {
+                format!(
+                    "{error:#}. Task comparison uses {comparison_base}, one of multiple common ancestors"
+                )
+            } else {
+                format!("{error:#}")
+            };
+            let opened = open_isolated_conflict(
+                code_checkout,
+                common_git_dir,
+                &local_basis.project_id,
+                options,
+                sync_ref,
+                local,
+                operand,
+                None,
+                incoming,
+                local_basis.profile.include_notes,
+                local_memories || incoming_memories,
+                conflicted_paths,
+                Some(comparison_base),
+                Some(&error),
+                opening,
+                shallow_bytes,
+            )
+            .await?;
+            Err(FolderGitConflict {
+                state: opened.state,
+                prior_imports: String::new(),
+                tasks,
+                validation_detail: Some(detail),
+            }
+            .into())
+        }
+    };
+    let mut admit_merge = |tree: &str, merged_commit: &str| {
+        let required = local_memories || incoming_memories;
+        let admitted = if let Some(proof) = &preview
+            && proof.local == local
+            && proof.incoming == incoming
+            && proof.tree == tree
+            && (!required || proof.memories)
+        {
+            check_commit_in(code_checkout, merged_commit).map(|()| proof.memories)
+        } else {
+            admit_sync_candidate_commit(
+                code_checkout,
+                &local_basis.project_id,
+                merged_commit,
+                local_basis.profile.include_notes,
+                required,
+            )
+            .map(|b| b.memory_capable)
+        };
+        let include_memories = admitted.map_err(MergeDryRunFailure::Other)?;
+        if include_memories {
+            validate_merge_memories(&local, incoming, merged_commit)
+                .map_err(classify_merge_admission_error)?;
+        }
+        admit_and_publish_merge(&local, merged_commit, include_memories)
+    };
     if tree_result.status.success() {
         let merged_tree = ordinary::oid(
             parts
@@ -3342,22 +6440,7 @@ async fn merge_divergent_ref(
             "Merge shared project task data",
         )
         .await?;
-        let admitted = admit_sync_candidate_commit(
-            code_checkout,
-            &local_basis.project_id,
-            &merged_commit,
-            local_basis.profile.include_notes,
-            local_memories || incoming_memories,
-        )
-        .map_err(MergeDryRunFailure::Other)
-        .and_then(|merged_memories| {
-            let include_memories = merged_memories || local_memories || incoming_memories;
-            if include_memories {
-                validate_merge_memories(&local, incoming, &merged_commit)
-                    .map_err(classify_merge_admission_error)?;
-            }
-            admit_and_publish_merge(&local, &merged_commit, include_memories)
-        });
+        let admitted = admit_merge(&merged_tree, &merged_commit);
         match admitted {
             Ok(imported_held) => {
                 *sync_tip = merged_commit;
@@ -3366,35 +6449,7 @@ async fn merge_divergent_ref(
             Err(MergeDryRunFailure::HoldOnly(err)) => return Err(err),
             Err(MergeDryRunFailure::Other(validation_err)) => {
                 admit_tree_structure_and_bounds_in(code_checkout, &merged_tree, true)?;
-                let opened = open_isolated_conflict(
-                    code_checkout,
-                    common_git_dir,
-                    &local_basis.project_id,
-                    remote,
-                    branch,
-                    no_push,
-                    sync_ref,
-                    &local,
-                    incoming,
-                    local_basis.profile.include_notes,
-                    local_memories || incoming_memories,
-                    Vec::new(),
-                    false,
-                    shallow_bytes.as_deref(),
-                )
-                .await?;
-                return Err(FolderGitConflict {
-                    conflict_id: opened.state.conflict_id,
-                    conflict_worktree: opened.state.conflict_worktree,
-                    remote: opened.state.remote,
-                    branch: opened.state.branch,
-                    no_push: opened.state.no_push,
-                    local_parent: opened.state.local_parent,
-                    incoming_parent: opened.state.incoming_parent,
-                    tasks: opened.tasks,
-                    validation_detail: Some(format!("{validation_err:#}")),
-                }
-                .into());
+                return validation_conflict(validation_err, false).await;
             }
         }
     }
@@ -3432,22 +6487,7 @@ async fn merge_divergent_ref(
             "Merge shared project task data",
         )
         .await?;
-        let admitted = admit_sync_candidate_commit(
-            code_checkout,
-            &local_basis.project_id,
-            &merged_commit,
-            local_basis.profile.include_notes,
-            local_memories || incoming_memories,
-        )
-        .map_err(MergeDryRunFailure::Other)
-        .and_then(|merged_memories| {
-            let include_memories = merged_memories || local_memories || incoming_memories;
-            if include_memories {
-                validate_merge_memories(&local, incoming, &merged_commit)
-                    .map_err(classify_merge_admission_error)?;
-            }
-            admit_and_publish_merge(&local, &merged_commit, include_memories)
-        });
+        let admitted = admit_merge(&resolved_tree, &merged_commit);
         match admitted {
             Ok(imported_held) => {
                 *sync_tip = merged_commit;
@@ -3456,39 +6496,12 @@ async fn merge_divergent_ref(
             Err(MergeDryRunFailure::HoldOnly(err)) => return Err(err),
             Err(MergeDryRunFailure::Other(validation_err)) => {
                 admit_tree_structure_and_bounds_in(code_checkout, &merged_tree, true)?;
-                let opened = open_isolated_conflict(
-                    code_checkout,
-                    common_git_dir,
-                    &local_basis.project_id,
-                    remote,
-                    branch,
-                    no_push,
-                    sync_ref,
-                    &local,
-                    incoming,
-                    local_basis.profile.include_notes,
-                    local_memories || incoming_memories,
-                    vec![".engram/project.json".to_owned()],
-                    false,
-                    shallow_bytes.as_deref(),
-                )
-                .await?;
-                return Err(FolderGitConflict {
-                    conflict_id: opened.state.conflict_id,
-                    conflict_worktree: opened.state.conflict_worktree,
-                    remote: opened.state.remote,
-                    branch: opened.state.branch,
-                    no_push: opened.state.no_push,
-                    local_parent: opened.state.local_parent,
-                    incoming_parent: opened.state.incoming_parent,
-                    tasks: opened.tasks,
-                    validation_detail: Some(format!("{validation_err:#}")),
-                }
-                .into());
+                return validation_conflict(validation_err, true).await;
             }
         }
     }
 
+    ensure!(!replay, replay_error());
     // Genuine conflict: verify merged tree bounds before staging, revalidate
     // the live sync ref after preparation queries, then materialize editable
     // conflict files in an isolated directory pinned to exact `local`, never
@@ -3499,27 +6512,24 @@ async fn merge_divergent_ref(
         code_checkout,
         common_git_dir,
         &local_basis.project_id,
-        remote,
-        branch,
-        no_push,
+        options,
         sync_ref,
         &local,
+        operand,
+        None,
         incoming,
         local_basis.profile.include_notes,
         local_memories || incoming_memories,
         conflicted_paths,
-        true,
+        None,
+        None,
+        opening,
         shallow_bytes.as_deref(),
     )
     .await?;
     Err(FolderGitConflict {
-        conflict_id: opened.state.conflict_id,
-        conflict_worktree: opened.state.conflict_worktree,
-        remote: opened.state.remote,
-        branch: opened.state.branch,
-        no_push: opened.state.no_push,
-        local_parent: opened.state.local_parent,
-        incoming_parent: opened.state.incoming_parent,
+        state: opened.state,
+        prior_imports: String::new(),
         tasks: opened.tasks,
         validation_detail: None,
     }
@@ -3580,6 +6590,7 @@ mod tests {
         BEFORE_REF_IMPORT_SQLITE_LOCK,
     };
     use crate::work_service::task_sync_folder_counts::{Exchange, run};
+    use std::path::PathBuf;
 
     async fn build_tree_from_admitted_paths(
         repo: &Path,
@@ -4283,6 +7294,120 @@ mod tests {
     }
 
     #[test]
+    fn sync_conflict_refuses_pending_manual_exports_before_publishing_a_choice() {
+        for edited in [0, 1] {
+            let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+            let ids = exchange.ids();
+            let mut peer = exchange.tree.tasks[0].clone();
+            peer.title = "Remote A".into();
+            let path = format!("tasks/{}.json", peer.id.0);
+            let branch = "refs/heads/engram-data";
+            let incoming = commit_fixture_paths_at_ref(
+                &remote,
+                branch,
+                &seed,
+                &[&seed],
+                "Edit A",
+                &[(path.clone(), Some(crate::task_sync::pretty(&peer).unwrap()))].into(),
+            );
+            exchange.a.rename(&ids[..1], "local");
+            let run = |opts: &FolderSyncOptions<'_>| {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, opts, |_| {}))
+            };
+            let error = run(&sync_options()).unwrap_err();
+            let conflict = error.downcast_ref::<FolderGitConflict>().unwrap();
+            let local = conflict.local_parent();
+            exchange.git(&["merge", "--ff-only", local]);
+            let file = conflict.conflict_worktree().join(".engram").join(path);
+            let choice =
+                crate::task_sync::pretty(&read_task_doc(exchange.code(), local, ids[0])).unwrap();
+            std::fs::write(&file, &choice).unwrap();
+            exchange.a.rename(&ids[edited..=edited], "manual");
+            let title = exchange.a.title(ids[edited]);
+            let profile = crate::work_service::task_sync_folder_counts::profile();
+            exchange
+                .a
+                .service
+                .export_task_sync_data_folder(&exchange.data(), &profile, false, None, Utc::now())
+                .unwrap();
+            let mut resolve = sync_options();
+            resolve.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+            let refused = run(&resolve).unwrap_err();
+            let reason = format!("{refused:#}");
+            assert!(
+                reason.contains("manual export") && reason.contains("--keep-files"),
+                "{reason}"
+            );
+            let private = "refs/engram/data/engram-data";
+            assert_eq!(git_text(exchange.code(), &["rev-parse", private]), local);
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+            assert_eq!(exchange.a.title(ids[edited]), title);
+            assert_eq!(std::fs::read(&file).unwrap(), choice);
+            if edited == 1 {
+                // A previous build could already have pinned this plan
+                // against the pending export before its SQLite rollback.
+                let code = exchange.code();
+                let common = code.join(".git");
+                let project = &exchange.tree.project.project_id;
+                let mut saved = load_conflict_state(code, &common, project, "engram-data")
+                    .unwrap()
+                    .unwrap();
+                let (id, head) = exchange
+                    .a
+                    .service
+                    .task_sync_folder_head(&profile, Utc::now())
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    head.disk,
+                    crate::storage::FolderDisk::Written { .. }
+                ));
+                let plan = commit_fixture_paths(
+                    code,
+                    &common,
+                    local,
+                    &[local, &incoming],
+                    "Interrupted choice",
+                    &Default::default(),
+                );
+                let pin = super::super::task_sync_conflict::conflict_planned_pin_ref(
+                    project,
+                    "engram-data",
+                    conflict.conflict_id(),
+                );
+                saved.phase = ConflictPhase::Publishing;
+                saved.planned_merge_oid = Some(plan.clone());
+                saved.publication_head = Some(id);
+                super::super::task_sync_conflict::save_conflict_state_atomic(&common, &saved)
+                    .unwrap();
+                git_text(code, &["update-ref", &pin, &plan]);
+                // The intent is durable but CAS has not run. A fresh
+                // reader gets the same inputs and keeps the edited file.
+                let retry = run(&sync_options()).unwrap_err();
+                let replay = retry
+                    .downcast_ref::<FolderGitConflict>()
+                    .unwrap_or_else(|| panic!("{retry:#}"));
+                let mut original = Vec::new();
+                let mut recovered = Vec::new();
+                conflict.write_json(&mut original).unwrap();
+                replay.write_json(&mut recovered).unwrap();
+                assert_eq!(recovered, original);
+                assert_eq!(replay.conflict_id(), conflict.conflict_id());
+                assert_eq!(std::fs::read(&file).unwrap(), choice);
+                assert_eq!(git_text(code, &["rev-parse", private]), local);
+                git_text(code, &["update-ref", private, &plan, local]);
+            }
+            let mut abort = sync_options();
+            abort.conflict_action = SyncConflictAction::Abort {
+                id: conflict.conflict_id(),
+                mode: AbortConflictMode::KeepFiles,
+            };
+            assert_eq!(run(&abort).unwrap().local_head, local);
+            assert_eq!(std::fs::read(&file).unwrap(), choice);
+        }
+    }
+
+    #[test]
     fn sync_conflict_isolated_text_resolution_validation_and_resume() {
         let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
         let code = exchange.code().to_path_buf();
@@ -4356,12 +7481,26 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap_err();
-        assert!(format!("{blocked:#}").contains(&conflict_id));
+        let expected = format!("--resolve-conflict {conflict_id} --no-push");
+        assert!(format!("{blocked:#}").contains(&expected), "{blocked:#}");
 
         // Attempting `--resolve-conflict` while conflict markers remain refuses
         // and preserves the isolated worktree.
         let mut resolve_opts = sync_options();
         resolve_opts.conflict_action = SyncConflictAction::Resolve(&conflict_id);
+        // The first ordinary retry requested prepare-only. Reusing
+        // the original push-enabled continuation must still fail.
+        resolve_opts.no_push = false;
+        let refused = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &resolve_opts, |_| {}),
+            )
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains(&expected), "{refused:#}");
+        resolve_opts.no_push = true;
         let marker_err = sync_runtime()
             .block_on(
                 exchange
@@ -4393,7 +7532,6 @@ mod tests {
         );
         std::fs::write(conflict_wt.join(".engram/project.json"), local_env).unwrap();
 
-        resolve_opts.no_push = false;
         let receipt = sync_runtime()
             .block_on(
                 exchange
@@ -4402,7 +7540,8 @@ mod tests {
                     .sync_task_folder(&marker, &resolve_opts, |_| {}),
             )
             .unwrap();
-        assert!(receipt.pushed);
+        assert!(!receipt.pushed);
+        assert_eq!(receipt.remote_head.as_deref(), Some(remote_tip.as_str()));
         assert!(
             receipt
                 .conflict_notice
@@ -4422,16 +7561,504 @@ mod tests {
         );
         assert_eq!(exchange.a.title(ids[0]), "Agent merged title");
 
-        // Follow-up ordinary sync succeeds cleanly.
+        // Only a separate ordinary sync can now publish the reviewed result.
         let followup = sync_runtime()
             .block_on(
                 exchange
                     .a
                     .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+                    .sync_task_folder(&marker, &open_push_opts, |_| {}),
             )
             .unwrap();
+        assert!(followup.pushed);
         assert_eq!(followup.local_head, receipt.local_head);
+    }
+
+    #[test]
+    fn sync_rechecks_unpushed_followup_after_two_interrupted_imports() {
+        check_interrupted_followup(false);
+    }
+
+    #[test]
+    fn sync_rechecks_attached_checkout_on_direct_followup_replay() {
+        check_interrupted_followup(true);
+    }
+
+    fn check_interrupted_followup(edit_checkout: bool) {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code();
+        let ids = exchange.ids();
+        let mut peer = exchange.tree.tasks[0].clone();
+        peer.title = "Incoming choice".into();
+        let chosen = crate::task_sync::pretty(&peer).unwrap();
+        let edit = format!("tasks/{}.json", ids[0].0);
+        let removed = format!("tasks/{}.json", ids[1].0);
+        let branch = "refs/heads/engram-data";
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &seed,
+            &[&seed],
+            "Edit A",
+            &[(edit.clone(), Some(chosen.clone()))].into(),
+        );
+        exchange.a.rename(&ids[..1], "Local choice");
+        let run = |opts: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, opts, |_| {}))
+        };
+        let tip = || git_text(code, &["rev-parse", "refs/engram/data/engram-data"]);
+        let mut push = sync_options();
+        push.no_push = false;
+        let err = run(&push).unwrap_err();
+        let conflict = err.downcast_ref::<FolderGitConflict>().unwrap();
+        let file = conflict.conflict_worktree().join(".engram").join(edit);
+        std::fs::write(&file, &chosen).unwrap();
+        let mut resolve = sync_options();
+        resolve.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+        resolve.no_push = false;
+        AFTER_CONFLICT_CAS_BEFORE_CLEANUP.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("resolution interrupted"))));
+        });
+        let crash = run(&resolve).unwrap_err();
+        assert!(
+            format!("{crash:#}").contains("resolution interrupted"),
+            "{crash:#}"
+        );
+        let plan = tip();
+
+        // Strengthen the hold on retry. The plan imports, but the merge
+        // with the new deletion advances only Git before a second crash.
+        let deletion = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &incoming,
+            &[&incoming],
+            "Remove B",
+            &[(removed.clone(), None)].into(),
+        );
+        resolve.no_push = true;
+        super::super::task_sync_conflict::AFTER_DIVERGENT_MERGE_CAS.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("follow-up interrupted"))));
+        });
+        let crash = run(&resolve).unwrap_err();
+        assert!(
+            format!("{crash:#}").contains("follow-up interrupted"),
+            "{crash:#}"
+        );
+        let merge = tip();
+        assert_eq!(
+            git_text(code, &["show", "-s", "--format=%P", &merge]),
+            format!("{plan} {deletion}")
+        );
+        assert_eq!(exchange.a.title(peer.id), peer.title);
+        let task = &exchange.tree.tasks[1];
+        assert_eq!(exchange.a.title(task.id), task.title);
+
+        if edit_checkout {
+            // Race the direct import while the fetched deletion is already
+            // contained in the private merge. Then retry with the edit present.
+            let mut edit = task.clone();
+            edit.title = "Keep B on the attached branch".into();
+            let target = commit_fixture_paths(
+                code,
+                &code.join(".git"),
+                &seed,
+                &[&seed],
+                "Keep B",
+                &[(removed, Some(crate::task_sync::pretty(&edit).unwrap()))].into(),
+            );
+            let db = exchange.a.database().to_owned();
+            let checkout = exchange.checkout.clone();
+            BEFORE_SYNC_REF_CAS.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    assert_sqlite_writer_lock_held(&db);
+                    git_text(&checkout, &["merge", "--ff-only", &target]);
+                })))
+            });
+            for retry in [&sync_options(), &resolve] {
+                let refused = run(retry).unwrap_err();
+                assert!(
+                    format!("{refused:#}").contains("legacy data branch"),
+                    "{refused:#}"
+                );
+                assert_eq!(tip(), merge);
+                assert_eq!(exchange.a.title(task.id), task.title);
+                assert_eq!(std::fs::read(&file).unwrap(), chosen);
+                assert_eq!(read_task_doc(code, branch, task.id).title, edit.title);
+                assert_eq!(git_text(&remote, &["rev-parse", branch]), deletion);
+            }
+            return;
+        }
+
+        // The restoration descends from the second parent only.
+        let restored = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &deletion,
+            &[&deletion],
+            "Restore B before retry",
+            &[(removed, Some(crate::task_sync::pretty(task).unwrap()))].into(),
+        );
+        let refused = run(&push).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("bound to")
+                && format!("{refused:#}").contains("--no-push"),
+            "{refused:#}"
+        );
+        assert_eq!(tip(), merge);
+        assert_eq!(std::fs::read(&file).unwrap(), chosen);
+        let receipt = run(&sync_options()).unwrap();
+        assert!(!receipt.pushed);
+        assert_eq!(
+            git_text(code, &["show", "-s", "--format=%P", &receipt.local_head]),
+            format!("{merge} {restored}")
+        );
+        assert_eq!(exchange.a.title(task.id), task.title);
+        assert_eq!(exchange.a.title(peer.id), peer.title);
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), restored);
+        assert!(
+            load_conflict_state(
+                code,
+                &code.join(".git"),
+                &exchange.tree.project.project_id,
+                "engram-data"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(run(&sync_options()).unwrap().local_head, receipt.local_head);
+    }
+
+    #[test]
+    fn sync_conflict_rechecks_restoration_after_ref_update_before_import() {
+        check_interrupted_restoration(InterruptedChange::Restoration);
+    }
+
+    #[test]
+    fn sync_conflict_recovers_a_pre_upgrade_plan_after_remote_restoration() {
+        check_interrupted_restoration(InterruptedChange::PreUpgrade);
+    }
+
+    #[test]
+    fn sync_pinned_resolution_fences_the_attached_checkout_on_replay() {
+        check_interrupted_restoration(InterruptedChange::Checkout);
+    }
+
+    #[test]
+    fn sync_cancels_unapplied_plan_across_a_later_manual_export() {
+        for confirmed in [false, true] {
+            check_interrupted_restoration(InterruptedChange::ManualExport { confirmed });
+        }
+    }
+
+    enum InterruptedChange {
+        ManualExport { confirmed: bool },
+        Restoration,
+        PreUpgrade,
+        Checkout,
+    }
+
+    fn check_interrupted_restoration(case: InterruptedChange) {
+        let pre_upgrade = matches!(case, InterruptedChange::PreUpgrade);
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code();
+        let ids = exchange.ids();
+        let mut peer = exchange.tree.tasks[0].clone();
+        peer.title = "Incoming choice".into();
+        let chosen = crate::task_sync::pretty(&peer).unwrap();
+        let edit = format!("tasks/{}.json", ids[0].0);
+        let removed = format!("tasks/{}.json", ids[1].0);
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Edit A and remove B",
+            &[
+                (edit.clone(), Some(chosen.clone())),
+                (removed.clone(), None),
+            ]
+            .into(),
+        );
+        exchange.a.rename(&ids[..1], "Local choice");
+        let run = |opts: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, opts, |_| {}))
+        };
+        let err = run(&sync_options()).unwrap_err();
+        let conflict = err.downcast_ref::<FolderGitConflict>().unwrap();
+        let dir = conflict.conflict_worktree().join(".engram");
+        let file = dir.join(&edit);
+        std::fs::write(&file, &chosen).unwrap();
+        assert!(!dir.join(&removed).exists());
+        if matches!(case, InterruptedChange::ManualExport { .. }) {
+            exchange.git(&["merge", "--ff-only", conflict.local_parent()]);
+        }
+        let mut resolve = sync_options();
+        resolve.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+        let tip = || git_text(code, &["rev-parse", "refs/engram/data/engram-data"]);
+        // Choosing incoming leaves no task delta against that parent.
+        // Neither editing nor replay may retire B before validating C.
+        let check_invalid_advance = |base: &str, retry: &FolderSyncOptions<'_>| {
+            if !matches!(case, InterruptedChange::Restoration) {
+                return base.to_owned();
+            }
+            let mut other = exchange.tree.tasks[1].clone();
+            other.id = WorkId(uuid::Uuid::now_v7());
+            let path = format!("tasks/{}.json", other.id.0);
+            let mut invalid = serde_json::to_value(&other).unwrap();
+            let value = "invalid-unrelated-peer-lifecycle";
+            invalid["lifecycle"] = value.into();
+            let advance = |parent: &str, bytes| {
+                commit_fixture_paths_at_ref(
+                    &remote,
+                    "refs/heads/engram-data",
+                    parent,
+                    &[parent],
+                    "Change independent C",
+                    &[(path.clone(), bytes)].into(),
+                )
+            };
+            let broken = advance(base, Some(serde_json::to_vec_pretty(&invalid).unwrap()));
+            let before = tip();
+            let title = exchange.a.title(ids[0]);
+            let refusal = run(retry).unwrap_err();
+            let detail = format!("{refusal:#}");
+            assert!(
+                detail.contains(value) && detail.contains("stale conflict resolution"),
+                "{detail}"
+            );
+            assert_eq!(tip(), before);
+            assert_eq!(exchange.a.title(ids[0]), title);
+            assert_eq!(exchange.a.title(ids[1]), "task 1");
+            assert_eq!(std::fs::read(&file).unwrap(), chosen);
+            advance(&broken, None)
+        };
+        let incoming = check_invalid_advance(&incoming, &resolve);
+        AFTER_CONFLICT_CAS_BEFORE_CLEANUP.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("interrupted before SQLite commit"))));
+        });
+        let crash = run(&resolve).unwrap_err();
+        assert!(
+            format!("{crash:#}").contains("interrupted before SQLite commit"),
+            "{crash:#}"
+        );
+        let planned = tip();
+        let incoming = check_invalid_advance(&incoming, &sync_options());
+        assert_ne!(planned, conflict.local_parent());
+        let common = code.join(".git");
+        let mut state = load_conflict_state(
+            code,
+            &common,
+            &exchange.tree.project.project_id,
+            "engram-data",
+        )
+        .unwrap()
+        .unwrap();
+        let save = |record: &SyncConflictState| {
+            super::super::task_sync_conflict::save_conflict_state_atomic(&common, record).unwrap()
+        };
+        assert!(state.publication_head.is_some() && state.initial_task_changes.is_some());
+        if let InterruptedChange::ManualExport { confirmed } = case {
+            let profile = crate::work_service::task_sync_folder_counts::profile();
+            let export = || {
+                exchange
+                    .a
+                    .service
+                    .export_task_sync_data_folder(
+                        &exchange.data(),
+                        &profile,
+                        false,
+                        None,
+                        Utc::now(),
+                    )
+                    .unwrap();
+            };
+            exchange.a.rename(&ids[1..], "manual");
+            let title = exchange.a.title(ids[1]);
+            export();
+            if confirmed {
+                exchange.commit("Manual export while resolution awaits recovery");
+                export();
+            }
+            let head = || {
+                exchange
+                    .a
+                    .service
+                    .task_sync_folder_head(&profile, Utc::now())
+                    .unwrap()
+                    .unwrap()
+            };
+            let (manual, record) = head();
+            assert_ne!(Some(&manual), state.publication_head.as_ref());
+            assert_eq!(record.import_basis().is_some(), confirmed);
+            let checkout = || git_text(&exchange.checkout, &["rev-parse", "HEAD"]);
+            let before = checkout();
+            let exported = exchange.checkout.join(".engram").join(&removed);
+            let bytes = std::fs::read(&exported).unwrap();
+            let err = run(&resolve).unwrap_err();
+            assert!(format!("{err:#}").contains("--keep-files"), "{err:#}");
+            assert_eq!(tip(), planned);
+            let mut abort = sync_options();
+            abort.conflict_action = SyncConflictAction::Abort {
+                id: conflict.conflict_id(),
+                mode: AbortConflictMode::KeepFiles,
+            };
+            assert_eq!(run(&abort).unwrap().local_head, conflict.local_parent());
+            assert_eq!(head().0, manual);
+            assert_eq!(exchange.a.title(ids[1]), title);
+            assert_eq!(checkout(), before);
+            assert_eq!(std::fs::read(&exported).unwrap(), bytes);
+            assert_eq!(std::fs::read(&file).unwrap(), chosen);
+            assert_eq!(
+                git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+                incoming
+            );
+            if !confirmed {
+                exchange.commit("Finish preserved manual export");
+            }
+            let fresh = run(&sync_options()).unwrap_err();
+            let next = fresh
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap_or_else(|| panic!("{fresh:#}"));
+            assert_eq!(next.local_parent(), checkout());
+            assert_eq!(next.incoming_parent(), incoming);
+            return;
+        }
+        if matches!(case, InterruptedChange::Checkout) {
+            let mut task = exchange.tree.tasks[1].clone();
+            task.title = "Unpublished B edit".into();
+            let parent = conflict.local_parent();
+            let advance = commit_fixture_paths(
+                code,
+                &common,
+                parent,
+                &[parent],
+                "Edit B on the attached branch",
+                &[(removed, Some(crate::task_sync::pretty(&task).unwrap()))].into(),
+            );
+            let checkout = exchange.checkout.clone();
+            let db = exchange.a.database().to_path_buf();
+            let target = advance.clone();
+            BEFORE_SYNC_REF_CAS.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    assert_sqlite_writer_lock_held(&db);
+                    git_text(&checkout, &["merge", "--ff-only", &target]);
+                })))
+            });
+            // First race the final verification. Ordinary and explicit
+            // retries must then notice the branch before entering import.
+            for retry in [&resolve, &sync_options(), &resolve] {
+                let refused = run(retry).unwrap_err();
+                let message = format!("{refused:#}");
+                assert!(
+                    message.contains("legacy data branch") && message.contains("--keep-files"),
+                    "{message}"
+                );
+                assert_eq!(tip(), planned);
+                assert_eq!(exchange.a.title(task.id), "task 1");
+                assert_eq!(std::fs::read(&file).unwrap(), chosen);
+                assert_eq!(
+                    git_text(&exchange.checkout, &["rev-parse", "HEAD"]),
+                    advance
+                );
+            }
+            let mut abort = sync_options();
+            abort.conflict_action = SyncConflictAction::Abort {
+                id: conflict.conflict_id(),
+                mode: AbortConflictMode::KeepFiles,
+            };
+            assert_eq!(run(&abort).unwrap().local_head, parent);
+            assert_eq!(std::fs::read(&file).unwrap(), chosen);
+            let fresh = run(&sync_options()).unwrap_err();
+            let next = fresh
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap_or_else(|| panic!("{fresh:#}"));
+            assert_eq!(next.local_parent(), advance);
+            assert_eq!(exchange.a.title(task.id), task.title);
+            return;
+        }
+        if pre_upgrade {
+            // The previous writer persisted the pin and parents but
+            // omitted the import receipt, publication head and initial changes.
+            state.publication_head = None;
+            state.planned_import = None;
+            state.initial_task_changes = None;
+            save(&state);
+        } else {
+            exchange.a.rename(&ids[..1], "changed after ref update");
+            let refused = run(&resolve).unwrap_err();
+            let message = format!("{refused:#}");
+            assert!(
+                message.contains("stale conflict resolution")
+                    && message.contains(&format!(
+                        "--abort-conflict {} --keep-files",
+                        conflict.conflict_id()
+                    )),
+                "{message}"
+            );
+            assert_eq!(tip(), planned);
+            assert_eq!(std::fs::read(&file).unwrap(), chosen);
+        }
+        let local_title = exchange.a.title(ids[0]);
+        let restored = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &incoming,
+            &[&incoming],
+            "Restore B",
+            &[(
+                removed.clone(),
+                Some(crate::task_sync::pretty(&exchange.tree.tasks[1]).unwrap()),
+            )]
+            .into(),
+        );
+        std::fs::write(&file, b"later edits").unwrap();
+        for retry in [&resolve, &sync_options()] {
+            let error = run(retry).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("before its local retirement")
+                    && message.contains(&removed)
+                    && message.contains("--keep-files"),
+                "{message}"
+            );
+            assert_eq!(exchange.a.title(ids[0]), local_title);
+            assert_eq!(exchange.a.title(ids[1]), "task 1");
+            assert_eq!(tip(), planned);
+            assert_eq!(std::fs::read(&file).unwrap(), b"later edits");
+        }
+
+        // Explicit cancellation releases only this unapplied private ref.
+        let mut abort = sync_options();
+        abort.conflict_action = SyncConflictAction::Abort {
+            id: conflict.conflict_id(),
+            mode: AbortConflictMode::KeepFiles,
+        };
+        if !pre_upgrade {
+            // A matching commit alone cannot replace the recorded head ID.
+            let mut mismatched = state.clone();
+            mismatched.publication_head = Some(crate::ObjectId::mint());
+            save(&mismatched);
+            let err = run(&abort).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("SQLite basis changed"),
+                "{err:#}"
+            );
+            assert_eq!(tip(), planned);
+            save(&state);
+        }
+        assert_eq!(run(&abort).unwrap().local_head, conflict.local_parent());
+        assert_eq!(std::fs::read(&file).unwrap(), b"later edits");
+        let fresh = run(&sync_options()).unwrap_err();
+        let next = fresh.downcast_ref::<FolderGitConflict>().unwrap();
+        assert_eq!(next.incoming_parent(), restored);
+        let next_dir = next.conflict_worktree().join(".engram");
+        assert!(next_dir.join(removed).exists());
+        std::fs::write(next_dir.join(edit), chosen).unwrap();
+        resolve.conflict_action = SyncConflictAction::Resolve(next.conflict_id());
+        run(&resolve).unwrap();
+        assert_eq!(exchange.a.title(ids[1]), "task 1");
+        assert_eq!(exchange.a.title(ids[0]), peer.title);
     }
 
     #[test]
@@ -4497,6 +8124,7 @@ mod tests {
             });
             let mut resolve_opts = sync_options();
             resolve_opts.conflict_action = SyncConflictAction::Resolve(&conflict_id);
+            resolve_opts.include_memories = add_later_edit;
             let crash = sync_runtime()
                 .block_on(
                     exchange
@@ -4509,6 +8137,22 @@ mod tests {
             let published_oid = git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]);
             assert_ne!(published_oid, local_parent);
 
+            if add_later_edit {
+                let refused = sync_runtime()
+                    .block_on(
+                        exchange
+                            .a
+                            .service
+                            .sync_task_folder(&marker, &sync_options(), |_| {}),
+                    )
+                    .unwrap_err();
+                assert!(format!("{refused:#}").contains("--include-memories"));
+                assert_eq!(
+                    git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+                    published_oid
+                );
+                resolve_opts.conflict_action = SyncConflictAction::None;
+            }
             // Retrying `--resolve-conflict` recognizes `planned_merge_oid` from Git
             // ancestry without guessing from disk, imports `published_oid`, and
             // preserves the editable conflict directory on disk in all cases.
@@ -4520,7 +8164,21 @@ mod tests {
                         .sync_task_folder(&marker, &resolve_opts, |_| {}),
                 )
                 .unwrap();
-            assert_eq!(resumed.local_head, published_oid);
+            if add_later_edit {
+                assert!(
+                    directory::committed_folder_basis_in(&code, &resumed.local_head)
+                        .unwrap()
+                        .unwrap()
+                        .memory_capable
+                );
+                assert!(
+                    sync_runtime()
+                        .block_on(is_ancestor_in(&code, &published_oid, &resumed.local_head))
+                        .unwrap()
+                );
+            } else {
+                assert_eq!(resumed.local_head, published_oid);
+            }
             assert_eq!(exchange.a.title(ids[0]), "Published before crash");
             if add_later_edit {
                 assert!(
@@ -5413,8 +9071,135 @@ mod tests {
     }
 
     #[test]
+    fn sync_clean_merge_with_invalid_binding_reports_inputs_and_retains_prepare_only() {
+        use crate::domain::{AcceptanceBinding, VerificationKind, VerificationRequirement};
+
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let code = exchange.code();
+        let branch = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let mut base = exchange.tree.tasks[0].clone();
+        base.acceptance = ["First", "Second", "Third", "Fourth"]
+            .map(String::from)
+            .into();
+        let path = format!("tasks/{}.json", base.id.0);
+        let changes = |doc: &crate::task_sync::TaskDocument| {
+            std::collections::BTreeMap::from([(
+                path.clone(),
+                Some(crate::task_sync::pretty(doc).unwrap()),
+            )])
+        };
+        let common = code.join(".git");
+        let ancestor = commit_fixture_paths(
+            code,
+            &common,
+            &seed,
+            &[&seed],
+            "Four criteria",
+            &changes(&base),
+        );
+
+        // Both parents are valid. Git merges the distant lines, leaving a
+        // fourth-position binding in a document with only three criteria.
+        let mut local = base.clone();
+        local.acceptance.remove(0);
+        let local_tip = commit_fixture_paths_at_ref(
+            code,
+            private,
+            &ancestor,
+            &[&ancestor],
+            "Drop first criterion",
+            &changes(&local),
+        );
+        let mut incoming = base.clone();
+        incoming.acceptance_bindings.push(AcceptanceBinding {
+            criterion: 4,
+            requirement: VerificationRequirement {
+                check_kind: VerificationKind::Test,
+                check_fingerprint: None,
+            },
+        });
+        let peer = commit_fixture_paths(
+            code,
+            &common,
+            &ancestor,
+            &[&ancestor],
+            "Bind last criterion",
+            &changes(&incoming),
+        );
+        git_push(code, &["push", "origin", &format!("{peer}:{branch}")]);
+        let run = |opts: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, opts, |_| {}))
+        };
+        let mut options = sync_options();
+        options.no_push = false;
+        let error = run(&options).unwrap_err();
+        let conflict = error
+            .downcast_ref::<FolderGitConflict>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert!(
+            conflict
+                .validation_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("binding position")),
+            "{conflict}"
+        );
+        assert!(conflict.to_string().contains(&path));
+        let mut json = Vec::new();
+        conflict.write_json(&mut json).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task"], base.id.0.to_string());
+        for (name, expected) in [("base", &base), ("local", &local), ("incoming", &incoming)] {
+            let actual: crate::task_sync::TaskDocument =
+                serde_json::from_str(rows[0][name].as_str().unwrap()).unwrap();
+            assert_eq!(&actual, expected);
+        }
+        let file = conflict.conflict_worktree().join(".engram").join(&path);
+        let mut edited: crate::task_sync::TaskDocument =
+            crate::task_sync::parse(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(edited.acceptance.len(), 3);
+        assert_eq!(edited.acceptance_bindings[0].criterion, 4);
+
+        // A failed prepare-only attempt binds even the original command.
+        let mut resolve = sync_options();
+        resolve.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+        let invalid = run(&resolve).unwrap_err();
+        assert!(
+            format!("{invalid:#}").contains("binding position"),
+            "{invalid:#}"
+        );
+        edited.acceptance_bindings[0].criterion = 3;
+        std::fs::write(&file, crate::task_sync::pretty(&edited).unwrap()).unwrap();
+        resolve.no_push = false;
+        let refusal = run(&resolve).unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("bound to `--no-push`"),
+            "{refusal:#}"
+        );
+        assert_eq!(git_text(code, &["rev-parse", private]), local_tip);
+        resolve.no_push = true;
+        let receipt = run(&resolve).unwrap();
+        assert!(!receipt.pushed);
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), peer);
+        assert_eq!(read_task_doc(code, &receipt.local_head, base.id), edited);
+    }
+
+    #[test]
     fn sync_divergent_merge_cycle_refuses_before_cas_and_opens_editable_conflict() {
-        let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
+        check_merge_cycle(setup_migrated_sync_exchange(), false);
+    }
+
+    #[test]
+    fn sync_checkout_fast_forward_opens_editable_cycle_on_migration_and_adoption() {
+        check_merge_cycle(setup_sync_exchange_with_head(2), true);
+        check_merge_cycle(setup_migrated_sync_exchange(), true);
+    }
+
+    fn check_merge_cycle(
+        (exchange, marker, _, seed): (Exchange, PathBuf, PathBuf, String),
+        fast_forward: bool,
+    ) {
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
@@ -5452,6 +9237,10 @@ mod tests {
             ],
         );
 
+        if fast_forward {
+            exchange.git(&["merge", "--ff-only", &peer_tip]);
+        }
+
         // Local makes task0 depend on task1 (valid on its own, but combining the
         // two separate task files forms a prerequisite cycle!).
         exchange
@@ -5488,6 +9277,72 @@ mod tests {
         );
         assert!(conflict_wt.is_dir());
 
+        // Neither file has unmerged Git stages. Both sides of the cycle
+        // still need readable operands and a durable decision ID.
+        let mut json = Vec::new();
+        conflict.write_json(&mut json).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, id) in rows.iter().zip(&ids) {
+            assert_eq!(row["task"], id.0.to_string());
+            for (side, commit) in [
+                ("base", &seed),
+                ("local", &local_parent),
+                ("incoming", &peer_tip),
+            ] {
+                let doc: crate::task_sync::TaskDocument =
+                    serde_json::from_str(row[side].as_str().unwrap()).unwrap();
+                assert_eq!(doc, read_task_doc(&code, commit, *id));
+            }
+        }
+        let state = load_conflict_state(
+            &code,
+            &common_dir,
+            &exchange.tree.project.project_id,
+            "engram-data",
+        )
+        .unwrap()
+        .unwrap();
+        let decisions = conflict_task_ids(&code, &state).unwrap();
+        assert_eq!(decisions, ids.iter().copied().collect());
+
+        // Taking the entire incoming tree breaks the cycle. A later edit
+        // to task0 must invalidate that choice even with an empty diff.
+        let mut newer = read_task_doc(&code, &peer_tip, ids[0]);
+        newer.title.push_str(" advanced");
+        let paths = std::collections::BTreeMap::from([(
+            format!("tasks/{}.json", ids[0].0),
+            Some(crate::task_sync::pretty(&newer).unwrap()),
+        )]);
+        let tree = sync_runtime()
+            .block_on(build_tree_from_admitted_paths(
+                &code,
+                &common_dir,
+                Some(&peer_tip),
+                &paths,
+            ))
+            .unwrap();
+        let advanced = sync_runtime()
+            .block_on(commit_tree_in(
+                &code,
+                &tree,
+                &[&peer_tip],
+                "New peer planning",
+            ))
+            .unwrap();
+        let stale = sync_runtime()
+            .block_on(check_resolution_tip(
+                &code,
+                &common_dir,
+                &state.branch,
+                &decisions,
+                (&local_parent, &peer_tip),
+                Some(&advanced),
+                &peer_tip,
+            ))
+            .unwrap_err();
+        assert!(stale.to_string().contains(&ids[0].0.to_string()));
+
         // Agent breaks the cycle by clearing task1's prerequisite in the isolated
         // conflict worktree and resolves via `--resolve-conflict`.
         let mut fixed_doc1 = read_task_doc(&code, &peer_tip, ids[1]);
@@ -5509,6 +9364,21 @@ mod tests {
             .unwrap();
         assert_ne!(receipt.local_head, local_parent);
         assert!(conflict_wt.is_dir() && !conflict_wt.join(".git").exists());
+        if fast_forward {
+            assert_eq!(
+                git_text(&exchange.checkout, &["rev-parse", "HEAD"]),
+                peer_tip
+            );
+            assert_eq!(
+                read_task_doc(&code, &receipt.local_head, ids[0]).prerequisites,
+                vec![ids[1]]
+            );
+            assert!(
+                read_task_doc(&code, &receipt.local_head, ids[1])
+                    .prerequisites
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -6305,11 +10175,101 @@ mod tests {
     }
 
     #[test]
+    fn sync_redisplays_original_stages_after_deepening_the_checkout() {
+        let (exchange, marker, _, base) = setup_migrated_sync_exchange();
+        let code = exchange.code();
+        let common = code.join(".git");
+        let task = &exchange.tree.tasks[0];
+        let rename = |parent: &str, title: &str| {
+            let mut edited = task.clone();
+            edited.title = title.to_owned();
+            commit_fixture_paths(
+                code,
+                &common,
+                parent,
+                &[parent],
+                title,
+                &[(
+                    format!("tasks/{}.json", edited.id.0),
+                    Some(crate::task_sync::pretty(&edited).unwrap()),
+                )]
+                .into(),
+            )
+        };
+        let publish = |tip: &str| {
+            git_push(
+                code,
+                &["push", "origin", &format!("{tip}:refs/heads/engram-data")],
+            )
+        };
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let shared = rename(&base, "Shared revision");
+        publish(&shared);
+        assert_eq!(sync().unwrap().local_head, shared);
+
+        // The peer descends from shared through boundary, and also has
+        // a second path to base. Only the latter is visible at opening.
+        let boundary = rename(&shared, "Peer revision");
+        let incoming = commit_fixture_paths(
+            code,
+            &common,
+            &boundary,
+            &[&boundary, &base],
+            "Peer merge",
+            &std::collections::BTreeMap::new(),
+        );
+        publish(&incoming);
+        let shallow = common.join("shallow");
+        std::fs::write(&shallow, format!("{boundary}\n")).unwrap();
+        assert_eq!(git_text(code, &["merge-base", &shared, &incoming]), base);
+        let comparison = || {
+            let error = sync().unwrap_err();
+            let conflict = error
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap_or_else(|| panic!("{error:#}"));
+            let mut stages = Vec::new();
+            conflict.write_json(&mut stages).unwrap();
+            (
+                conflict.conflict_id().to_owned(),
+                String::from_utf8(stages).unwrap(),
+            )
+        };
+        let first = comparison();
+        assert!(
+            first.1.contains("Shared revision") && first.1.contains("Peer revision"),
+            "{first:?}"
+        );
+        std::fs::remove_file(shallow).unwrap();
+        assert_eq!(git_text(code, &["merge-base", &shared, &incoming]), shared);
+        assert_eq!(comparison(), first);
+    }
+
+    #[test]
     fn sync_conflict_opening_interruption_preserves_pin_refuses_resolve_and_allows_abort() {
         let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
+
+        // Adoption commits task1 before the later conflict on task0.
+        run(&exchange.checkout, &["merge", "--ff-only", &base_tip]);
+        let mut earlier = read_task_doc(&code, &base_tip, ids[1]);
+        earlier.title = "Earlier arrival".into();
+        std::fs::write(
+            exchange
+                .checkout
+                .join(format!(".engram/tasks/{}.json", ids[1].0)),
+            crate::task_sync::pretty(&earlier).unwrap(),
+        )
+        .unwrap();
+        exchange.commit("Earlier arrival");
+        let base_tip = exchange.data().head_commit().unwrap().to_owned();
 
         // Create a divergent conflict on task0.
         let mut peer_doc = read_task_doc(&code, &base_tip, ids[0]);
@@ -6347,7 +10307,36 @@ mod tests {
             .a
             .rename(&ids[..1], "Local title for interrupted opening");
 
-        // Inject a crash right after `Opening` is persisted and the directory is created.
+        // SQLite has already committed the earlier arrival when the
+        // process stops before there is any conflict state to recover.
+        crate::work_service::task_sync_conflict::BEFORE_CONFLICT_PERSIST.set(Some(Box::new(
+            || bail!("interrupted before saving opening"),
+        )));
+        let first = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{first:#}").contains("interrupted before saving opening"),
+            "{first:#}"
+        );
+        assert_eq!(exchange.a.title(ids[1]), "Earlier arrival");
+        assert!(
+            load_conflict_state(
+                &code,
+                &common_dir,
+                &exchange.tree.project.project_id,
+                "engram-data"
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Interrupt again, this time just after persisting Opening.
         crate::work_service::task_sync_conflict::AFTER_CONFLICT_OPENING_PERSISTED_BEFORE_OPEN.set(
             Some(Box::new(|| {
                 bail!("simulated crash during conflict opening")
@@ -6361,7 +10350,17 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap_err();
-        assert!(format!("{open_err:#}").contains("simulated crash during conflict opening"));
+        let report = format!("{open_err:#}");
+        assert!(
+            report.contains("simulated crash during conflict opening"),
+            "{report}"
+        );
+        assert!(
+            report.contains(&base_tip)
+                && report.matches(&format!("task {}", ids[1].0)).count() == 1,
+            "{report}"
+        );
+        assert!(!report.contains(&format!("task {}", ids[0].0)), "{report}");
 
         let state = load_conflict_state(
             &code,
@@ -6387,6 +10386,12 @@ mod tests {
             format!("{ordinary_err:#}").contains("did not finish materializing"),
             "expected interrupted-opening refusal, got: {ordinary_err:#}"
         );
+        let report = format!("{ordinary_err:#}");
+        assert!(
+            report.contains(&base_tip) && report.contains(&format!("task {}", ids[1].0)),
+            "{report}"
+        );
+        assert!(!report.contains(&format!("task {}", ids[0].0)), "{report}");
         let pins = git_text(
             &code,
             &[
@@ -6430,6 +10435,13 @@ mod tests {
                     .sync_task_folder(&marker, &abort_opts, |_| {}),
             )
             .unwrap();
+        let journal = ImportJournal::new(
+            &common_dir,
+            &exchange.tree.project.project_id,
+            "engram-data",
+            &exchange.a.service.folder_write_owner().unwrap(),
+        );
+        assert!(journal.read().unwrap().is_empty());
         assert!(!aborted.pushed);
         assert!(!state.conflict_worktree.exists());
         assert!(
@@ -6980,6 +10992,1247 @@ mod tests {
             git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
             tip_with_target
         );
+    }
+
+    #[test]
+    fn sync_written_export_keeps_the_replay_basis_after_an_interrupted_merge() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let branch = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let task = &exchange.tree.tasks[1];
+        let removed = format!("tasks/{}.json", task.id.0);
+        let deletion = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &seed,
+            &[&seed],
+            "Remove B",
+            &[(removed.clone(), None)].into(),
+        );
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        exchange.a.rename(&ids[..1], "local");
+        super::super::task_sync_conflict::AFTER_DIVERGENT_MERGE_CAS.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("interrupted merge"))));
+        });
+        let crash = sync().unwrap_err();
+        assert!(
+            format!("{crash:#}").contains("interrupted merge"),
+            "{crash:#}"
+        );
+        let merge = git_text(exchange.code(), &["rev-parse", private]);
+        let predecessor = git_text(exchange.code(), &["rev-parse", &format!("{merge}^1")]);
+        exchange.git(&["merge", "--ff-only", &predecessor]);
+        exchange.a.rename(&ids[..1], "manual");
+        let profile = crate::work_service::task_sync_folder_counts::profile();
+        exchange
+            .a
+            .service
+            .export_task_sync_data_folder(&exchange.data(), &profile, false, None, Utc::now())
+            .unwrap();
+        let (_, head) = exchange
+            .a
+            .service
+            .task_sync_folder_head(&profile, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(head.disk, crate::storage::FolderDisk::Written { .. }) && !head.rewritten);
+        let restored = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &deletion,
+            &[&deletion],
+            "Restore B",
+            &[(removed, Some(crate::task_sync::pretty(task).unwrap()))].into(),
+        );
+        let receipt = sync().unwrap();
+        assert!(!receipt.pushed);
+        assert_eq!(exchange.a.title(task.id), task.title);
+        assert_eq!(exchange.a.title(ids[0]), "task 0 local manual");
+        assert_eq!(
+            read_task_doc(exchange.code(), &receipt.local_head, task.id).id,
+            task.id
+        );
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), restored);
+        assert_eq!(sync().unwrap().local_head, receipt.local_head);
+    }
+
+    #[test]
+    fn sync_only_decodes_the_restoring_descendant_on_migration_and_adoption() {
+        for (exchange, marker, remote, base) in [
+            setup_sync_exchange_with_head(2),
+            setup_memory_sync_exchange(),
+        ] {
+            let restored = &exchange.tree.tasks[1];
+            let unchanged = exchange.tree.tasks[0].id;
+            let code = exchange.code();
+            let branch = "refs/heads/engram-data";
+            let path = format!("tasks/{}.json", restored.id.0);
+            let original = run(code, &["show", &format!("{base}:.engram/{path}")]);
+            let deletion = commit_fixture_paths(
+                code,
+                &code.join(".git"),
+                &base,
+                &[&base],
+                "Remove task in the attached checkout",
+                &[(path.clone(), None)].into(),
+            );
+            git_push(code, &["push", "origin", &format!("{deletion}:{branch}")]);
+            exchange.git(&["merge", "--ff-only", &deletion]);
+            let incoming = commit_fixture_paths_at_ref(
+                &remote,
+                branch,
+                &deletion,
+                &[&deletion],
+                "Restore the original task tree",
+                &[(path, Some(original))].into(),
+            );
+
+            crate::task_sync::folder_counts::start();
+            let result = sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ));
+            let visits = crate::task_sync::folder_counts::finish();
+            assert_eq!(result.unwrap().local_head, incoming);
+            assert_eq!(git_text(code, &["rev-parse", branch]), deletion);
+            assert_eq!(exchange.a.title(restored.id), restored.title);
+            assert_eq!(
+                visits.decoded.iter().filter(|id| **id == unchanged).count(),
+                1,
+                "{visits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_divergent_checkout_reuses_admission_for_the_same_merged_tree() {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let tasks = &exchange.tree.tasks;
+        let mut peer = tasks[0].clone();
+        peer.title = "Independent remote edit".into();
+        let path = format!("tasks/{}.json", peer.id.0);
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base,
+            &[&base],
+            "Edit A",
+            &[(path, Some(crate::task_sync::pretty(&peer).unwrap()))].into(),
+        );
+        exchange.git(&["rm", "--", &format!(".engram/tasks/{}.json", tasks[1].id.0)]);
+        exchange.commit("Remove B");
+        let local = git_text(&exchange.checkout, &["rev-parse", "HEAD"]);
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        // A version refusal at the final merge would already have retired B.
+        NEXT_SYNC_GIT_VERSION.set(Some(b"git version 2.42.9\n"));
+        let error = sync().unwrap_err();
+        assert!(format!("{error:#}").contains("found Git 2.42"), "{error:#}");
+        assert_eq!(exchange.a.title(tasks[1].id), tasks[1].title);
+        assert!(
+            sync_runtime()
+                .block_on(resolve_ref_oid(
+                    exchange.code(),
+                    "refs/engram/data/engram-data"
+                ))
+                .unwrap()
+                .is_none()
+        );
+
+        crate::task_sync::folder_counts::start();
+        let receipt = sync().unwrap();
+        let visits = crate::task_sync::folder_counts::finish();
+        assert_eq!(
+            git_text(
+                exchange.code(),
+                &["show", "-s", "--format=%P", &receipt.local_head]
+            ),
+            format!("{local} {incoming}")
+        );
+        assert_eq!(exchange.a.title(peer.id), peer.title);
+        // C is decoded once for the migration and once for the combined
+        // tree, with no third read when that same tree is published.
+        assert_eq!(
+            visits
+                .decoded
+                .iter()
+                .filter(|id| **id == tasks[2].id)
+                .count(),
+            2,
+            "{visits:?}"
+        );
+    }
+
+    #[test]
+    fn sync_divergent_checkout_removal_preserves_the_competing_task_before_import() {
+        for (exchange, marker, remote, base) in [
+            setup_sync_exchange_with_head(2),
+            setup_migrated_sync_exchange(),
+        ] {
+            let code = exchange.code();
+            let branch = "refs/heads/engram-data";
+            let private = "refs/engram/data/engram-data";
+            let prior = || {
+                sync_runtime()
+                    .block_on(resolve_ref_oid(code, private))
+                    .unwrap()
+            };
+            let initial = prior();
+            let task = &exchange.tree.tasks[1];
+            let path = format!("tasks/{}.json", task.id.0);
+            exchange.git(&["rm", "--", &format!(".engram/{path}")]);
+            exchange.commit("Remove B in attached checkout");
+            let deletion = git_text(code, &["rev-parse", branch]);
+            let mut peer = task.clone();
+            peer.title = "Peer still needs B".into();
+            let edits = [(path.clone(), Some(crate::task_sync::pretty(&peer).unwrap()))].into();
+            let incoming =
+                commit_fixture_paths_at_ref(&remote, branch, &base, &[&base], "Keep B", &edits);
+            let sync = || {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                    &marker,
+                    &sync_options(),
+                    |_| {},
+                ))
+            };
+            let refused = sync().unwrap_err();
+            let conflict = refused
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap_or_else(|| panic!("{refused:#}"));
+            assert_eq!(conflict.local_parent(), deletion);
+            assert_eq!(conflict.incoming_parent(), incoming);
+            let operands = serde_json::to_value(&conflict.tasks).unwrap();
+            assert!(operands[0]["base"].as_str().unwrap().contains(&task.title));
+            assert!(operands[0]["local"].is_null());
+            assert!(
+                operands[0]["incoming"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&peer.title)
+            );
+            assert!(refused.to_string().contains(&format!(
+                "--resolve-conflict {} --no-push",
+                conflict.conflict_id()
+            )));
+            assert_eq!(prior().as_ref(), Some(&base));
+            assert_eq!(git_text(code, &["rev-parse", branch]), deletion);
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+            assert_eq!(exchange.a.title(task.id), task.title);
+            let (_, head) = exchange
+                .a
+                .service
+                .task_sync_folder_head(
+                    &crate::work_service::task_sync_folder_counts::profile(),
+                    Utc::now(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.import_basis().unwrap().commit, base);
+
+            let file = conflict.conflict_worktree().join(".engram").join(path);
+            assert!(file.is_file());
+            std::fs::write(&file, crate::task_sync::pretty(&peer).unwrap()).unwrap();
+            let mut opts = sync_options();
+            opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+            let resolve = || {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, &opts, |_| {}))
+            };
+            if initial.is_none() {
+                AFTER_CONFLICT_CAS_BEFORE_CLEANUP.with(|slot| {
+                    slot.set(Some(Box::new(|| bail!("interrupted adoption"))));
+                });
+                let crash = resolve().unwrap_err();
+                assert!(
+                    format!("{crash:#}").contains("interrupted adoption"),
+                    "{crash:#}"
+                );
+                assert_eq!(exchange.a.title(task.id), task.title);
+            }
+            let receipt = resolve().unwrap();
+            assert!(!receipt.pushed);
+            assert_eq!(
+                git_text(code, &["show", "-s", "--format=%P", &receipt.local_head]),
+                format!("{deletion} {incoming}")
+            );
+            assert_eq!(git_text(code, &["rev-parse", branch]), deletion);
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+            assert_eq!(exchange.a.title(task.id), peer.title);
+            assert_eq!(sync().unwrap().local_head, receipt.local_head);
+        }
+    }
+
+    #[test]
+    fn sync_replans_pending_restoration_after_export_and_peer_advance() {
+        use crate::work_service::task_sync_folder_counts::{document, profile};
+
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let mut owner = exchange.tree.tasks[0].clone();
+        let mut held = exchange.tree.tasks[1].clone();
+        let other = &exchange.tree.tasks[2];
+        let peer_only = document(3);
+        let branch = "refs/heads/engram-data";
+        let path = |id: WorkId| format!("tasks/{}.json", id.0);
+        let file = |doc: &crate::task_sync::TaskDocument| {
+            (path(doc.id), Some(crate::task_sync::pretty(doc).unwrap()))
+        };
+        let service = &exchange.a.service;
+        let sync =
+            || sync_runtime().block_on(service.sync_task_folder(&marker, &sync_options(), |_| {}));
+        let head = || {
+            service
+                .task_sync_folder_head(&profile(), Utc::now())
+                .unwrap()
+                .unwrap()
+                .1
+        };
+
+        let claims = exchange.a.claim_many(&[held.id, other.id], Utc::now());
+        let deletion = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Remove held task",
+            &[(path(held.id), None), (path(other.id), None)].into(),
+        );
+        let error = sync().unwrap_err();
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        for claim in &claims {
+            exchange.a.release(claim, Utc::now());
+            service
+                .work_update_on(
+                    Some(&owner.id.0.to_string()),
+                    crate::work_service::WorkUpdateInput::AddPrerequisite {
+                        prerequisite: claim.work_id.0.to_string(),
+                        idempotency_key: format!("pending-{}", claim.work_id.0),
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+        }
+
+        // The peer alone supplies the restored task and its new prerequisite.
+        // Its title edit on the owner overlaps the local graph change.
+        owner.title = "Renamed by peer".into();
+        held.title = "First restoration".into();
+        held.prerequisites.push(peer_only.id);
+        let restored = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &deletion,
+            &[&deletion],
+            "Restore with a new prerequisite",
+            &[file(&owner), file(&held), file(&peer_only)].into(),
+        );
+        let error = format!("{:#}", sync().unwrap_err());
+        assert!(
+            error.contains(&other.id.0.to_string()) && error.contains("--rebuild"),
+            "{error}"
+        );
+        assert_eq!(head().import_basis().unwrap().commit, deletion);
+        let restored = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &restored,
+            &[&restored],
+            "Restore second prerequisite",
+            &[file(other)].into(),
+        );
+        BEFORE_DIVERGENT_MERGE_ADMIT.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("stop before combined import"))));
+        });
+        let error = sync().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("stop before combined import"),
+            "{error:#}"
+        );
+        let exported = head();
+        assert!(exported.pending.contains_key(&held.id));
+        assert_eq!(exported.source.as_ref().unwrap().commit, deletion);
+        assert_ne!(exported.import_basis().unwrap().commit, deletion);
+        assert_eq!(exchange.a.title(held.id), exchange.tree.tasks[1].title);
+
+        held.title = "Latest peer version".into();
+        let latest = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &restored,
+            &[&restored],
+            "Advance just the restored task",
+            &[file(&held)].into(),
+        );
+        let receipt = sync().unwrap();
+        assert!(head().pending.is_empty());
+        assert_eq!(exchange.a.title(held.id), held.title);
+        assert_eq!(exchange.a.title(owner.id), owner.title);
+        assert_eq!(exchange.a.title(peer_only.id), peer_only.title);
+        let tasks = git::read_tasks_at(
+            exchange.code(),
+            &service.project_id,
+            &receipt.local_head,
+            [owner.id, held.id],
+            crate::operation_time::MINIMUM,
+        )
+        .unwrap();
+        let prerequisites = &tasks[&owner.id].as_ref().unwrap().prerequisites;
+        assert!(prerequisites.contains(&held.id) && prerequisites.contains(&other.id));
+        assert_eq!(
+            tasks[&held.id].as_ref().unwrap().prerequisites,
+            vec![peer_only.id]
+        );
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), latest);
+        assert_eq!(sync().unwrap().local_head, receipt.local_head);
+    }
+
+    #[test]
+    fn sync_replays_a_restored_task_with_its_deferred_dependent() {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(2);
+        let mut task = exchange.tree.tasks[0].clone();
+        let id = task.id;
+        let branch = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let path = format!("tasks/{}.json", id.0);
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let claim = exchange.a.claim(id, Utc::now());
+        let removed = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Remove claimed task",
+            &[(path.clone(), None)].into(),
+        );
+        let held = sync().unwrap_err();
+        assert!(format!("{held:#}").contains("active_run"), "{held:#}");
+        exchange.a.release(&claim, Utc::now());
+        exchange.a.rename(&[id], "local");
+        let title = exchange.a.title(id);
+        let dependent = exchange.a.add("New dependent");
+        exchange
+            .a
+            .service
+            .work_update_on(
+                Some(&dependent.0.to_string()),
+                crate::work_service::WorkUpdateInput::AddPrerequisite {
+                    prerequisite: id.0.to_string(),
+                    idempotency_key: "depend-on-restoration".into(),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        task.prerequisites.push(exchange.tree.tasks[1].id);
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &removed,
+            &[&removed],
+            "Restore with prerequisite",
+            &[(path, Some(crate::task_sync::pretty(&task).unwrap()))].into(),
+        );
+        super::super::task_sync_conflict::AFTER_DIVERGENT_MERGE_CAS.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("stop after restoration"))));
+        });
+        let crash = sync().unwrap_err();
+        assert!(
+            format!("{crash:#}").contains("stop after restoration"),
+            "{crash:#}"
+        );
+        let published = git_text(exchange.code(), &["rev-parse", private]);
+        assert_eq!(read_task_doc(exchange.code(), &published, id).title, title);
+        assert!(
+            git::absent_task_ids(
+                exchange.code(),
+                &exchange.tree.project.project_id,
+                &published,
+                &[dependent],
+            )
+            .unwrap()
+            .contains(&dependent)
+        );
+
+        let receipt = sync().unwrap();
+        assert!(receipt.held_tasks.is_empty());
+        let restored = read_task_doc(exchange.code(), &receipt.local_head, id);
+        assert_eq!(restored.title, title);
+        assert_eq!(restored.prerequisites, task.prerequisites);
+        assert_eq!(
+            read_task_doc(exchange.code(), &receipt.local_head, dependent).prerequisites,
+            vec![id],
+        );
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+        assert_eq!(sync().unwrap().local_head, receipt.local_head);
+    }
+
+    #[test]
+    fn sync_reports_a_new_claim_before_selecting_a_released_merge() {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let mut task = exchange.tree.tasks[0].clone();
+        let id = task.id;
+        let claim = exchange.a.claim(id, Utc::now());
+        task.prerequisites.push(exchange.tree.tasks[1].id);
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &base,
+            &[&base],
+            "Add peer prerequisite",
+            &[(
+                format!("tasks/{}.json", id.0),
+                Some(crate::task_sync::pretty(&task).unwrap()),
+            )]
+            .into(),
+        );
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let held = sync().unwrap_err();
+        assert!(format!("{held:#}").contains("active_run"), "{held:#}");
+        exchange.a.release(&claim, Utc::now());
+        exchange.a.rename(&[id], "local");
+        let title = exchange.a.title(id);
+        let claim_slot = claim_before_merge_admission(&exchange, id);
+        let mut output = TaskComparisonOutput::new(exchange.code().join("private-hold"));
+        let error = sync_runtime()
+            .block_on(exchange.a.service.sync_task_folder_with_comparisons(
+                &marker,
+                &sync_options(),
+                |_| {},
+                Some(&mut output),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(crate::storage::StoreError::TaskSyncRefused {
+                    refusal: TaskSyncRefusal::ActiveRun,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains(&id.0.to_string()),
+            "{error:#}"
+        );
+        assert!(
+            error.downcast_ref::<FolderGitConflict>().is_none(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        assert_eq!(
+            git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"]
+            ),
+            incoming
+        );
+        assert_eq!(exchange.a.title(id), title);
+        let claim = claim_slot.lock().unwrap().take().unwrap();
+        exchange.a.release(&claim, Utc::now());
+        // The peer advances while the hold clears. Both changes since
+        // the confirmed private tip affect titles only.
+        let mut other = exchange.tree.tasks[1].clone();
+        other.title = "Renamed prerequisite".into();
+        let descendant = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &incoming,
+            &[&incoming],
+            "Rename peer prerequisite",
+            &[(
+                format!("tasks/{}.json", other.id.0),
+                Some(crate::task_sync::pretty(&other).unwrap()),
+            )]
+            .into(),
+        );
+        crate::task_sync::folder_counts::start();
+        let result = sync();
+        let visits = crate::task_sync::folder_counts::finish();
+        let receipt = result.unwrap();
+        assert!(
+            !visits.decoded.contains(&exchange.tree.tasks[2].id),
+            "{visits:?}"
+        );
+        assert_eq!(exchange.a.title(other.id), other.title);
+        assert_eq!(
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            descendant
+        );
+        assert!(receipt.held_tasks.is_empty());
+        let merged = read_task_doc(exchange.code(), &receipt.local_head, id);
+        assert_eq!(merged.title, title);
+        assert_eq!(merged.prerequisites, task.prerequisites);
+    }
+
+    #[test]
+    fn sync_replays_an_automatic_released_merge_after_ref_publication() {
+        check_released_merge_replay(ReplayAdvance::Unchanged);
+    }
+
+    #[test]
+    fn sync_reuses_the_admitted_released_merge_after_an_independent_peer_advance() {
+        check_released_merge_replay(ReplayAdvance::Independent);
+    }
+
+    #[test]
+    fn sync_replays_a_released_merge_with_an_unmerged_peer_title() {
+        check_released_merge_replay(ReplayAdvance::Competing);
+    }
+
+    enum ReplayAdvance {
+        Unchanged,
+        Independent,
+        Competing,
+    }
+
+    fn check_released_merge_replay(advance: ReplayAdvance) {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let mut peer = exchange.tree.tasks[0].clone();
+        let id = peer.id;
+        let claim = exchange.a.claim(id, Utc::now());
+        peer.prerequisites.push(exchange.tree.tasks[1].id);
+        let branch = "refs/heads/engram-data";
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Add peer prerequisite",
+            &[(
+                format!("tasks/{}.json", id.0),
+                Some(crate::task_sync::pretty(&peer).unwrap()),
+            )]
+            .into(),
+        );
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let error = sync().unwrap_err();
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        exchange.a.release(&claim, Utc::now());
+        exchange.a.rename(&[id], "local");
+        let title = exchange.a.title(id);
+
+        super::super::task_sync_conflict::AFTER_DIVERGENT_MERGE_CAS.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("stop after automatic merge"))));
+        });
+        crate::task_sync::folder_counts::start();
+        let crash = sync().unwrap_err();
+        let visits = crate::task_sync::folder_counts::finish();
+        // Only the title changed against the confirmed tip. The peer
+        // prerequisite was already admitted when the claim was active.
+        assert!(
+            !visits.decoded.contains(&exchange.tree.tasks[2].id),
+            "{visits:?}"
+        );
+        assert!(
+            format!("{crash:#}").contains("stop after automatic merge"),
+            "{crash:#}"
+        );
+        let published = git_text(
+            exchange.code(),
+            &["rev-parse", "refs/engram/data/engram-data"],
+        );
+        assert_ne!(published, incoming);
+        let merged = read_task_doc(exchange.code(), &published, id);
+        assert_eq!(merged.title, title);
+        assert_eq!(merged.prerequisites, peer.prerequisites);
+        let (recovered, expected, remote_tip) = if matches!(advance, ReplayAdvance::Competing) {
+            let prior = peer.clone();
+            peer.title = "Competing peer title".into();
+            let advanced = commit_fixture_paths_at_ref(
+                &remote,
+                branch,
+                &incoming,
+                &[&incoming],
+                "Compete after interrupted merge",
+                &[(
+                    format!("tasks/{}.json", id.0),
+                    Some(crate::task_sync::pretty(&peer).unwrap()),
+                )]
+                .into(),
+            );
+            let error = sync().unwrap_err();
+            let conflict = error
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap_or_else(|| panic!("{error:#}"));
+            assert_eq!(conflict.local_parent(), published);
+            assert_eq!(conflict.incoming_parent(), advanced);
+            let mut original = Vec::new();
+            conflict.write_json(&mut original).unwrap();
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&original).unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row["task"], id.0.to_string());
+            let doc = |value: &serde_json::Value| {
+                serde_json::from_str::<crate::task_sync::TaskDocument>(value.as_str().unwrap())
+                    .unwrap()
+            };
+            assert_eq!(doc(&row["base"]), prior);
+            assert_eq!(doc(&row["local"]), merged);
+            assert_eq!(doc(&row["incoming"]), peer);
+            assert_eq!(doc(&row["held"]["base"]), exchange.tree.tasks[0]);
+            assert_eq!(doc(&row["held"]["local"]).title, title);
+            assert_eq!(doc(&row["held"]["incoming"]), merged);
+            let path = conflict
+                .conflict_worktree()
+                .join(format!(".engram/tasks/{}.json", id.0));
+            let markers = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                markers.contains("<<<<<<<")
+                    && markers.contains(&peer.title)
+                    && markers.contains(&title),
+                "{markers}"
+            );
+            let mut choice = merged;
+            choice.title = "Chosen title".into();
+            let bytes = crate::task_sync::pretty(&choice).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let retry = sync().unwrap_err();
+            let mut replay = Vec::new();
+            retry
+                .downcast_ref::<FolderGitConflict>()
+                .unwrap()
+                .write_json(&mut replay)
+                .unwrap();
+            assert_eq!(replay, original);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            let mut options = sync_options();
+            options.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+            let receipt = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &options, |_| {}),
+                )
+                .unwrap();
+            (receipt, choice.title, advanced)
+        } else {
+            let mut independent = exchange.tree.tasks[1].clone();
+            let tip = if matches!(advance, ReplayAdvance::Independent) {
+                independent.title = "Renamed prerequisite".into();
+                commit_fixture_paths_at_ref(
+                    &remote,
+                    branch,
+                    &incoming,
+                    &[&incoming],
+                    "Rename prerequisite after interrupted merge",
+                    &[(
+                        format!("tasks/{}.json", independent.id.0),
+                        Some(crate::task_sync::pretty(&independent).unwrap()),
+                    )]
+                    .into(),
+                )
+            } else {
+                incoming
+            };
+            crate::task_sync::folder_counts::start();
+            let result = sync();
+            let visits = crate::task_sync::folder_counts::finish();
+            let receipt = result.unwrap();
+            // Only an independent advance needs a new preview.
+            // Replaying the confirmed tip stays incremental.
+            assert_eq!(
+                visits
+                    .decoded
+                    .iter()
+                    .filter(|id| **id == exchange.tree.tasks[2].id)
+                    .count(),
+                usize::from(matches!(advance, ReplayAdvance::Independent)),
+                "{visits:?}"
+            );
+            assert_eq!(exchange.a.title(independent.id), independent.title);
+            if matches!(advance, ReplayAdvance::Independent) {
+                assert_eq!(
+                    git_text(
+                        exchange.code(),
+                        &["show", "-s", "--format=%P", &receipt.local_head]
+                    ),
+                    format!("{published} {tip}")
+                );
+            }
+            (receipt, title, tip)
+        };
+        assert!(recovered.held_tasks.is_empty());
+        assert_eq!(exchange.a.title(id), expected);
+        let final_doc = read_task_doc(exchange.code(), &recovered.local_head, id);
+        assert_eq!(final_doc.title, expected);
+        assert_eq!(final_doc.prerequisites, peer.prerequisites);
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), remote_tip);
+        assert_eq!(sync().unwrap().local_head, recovered.local_head);
+    }
+
+    #[test]
+    fn sync_released_revert_needs_only_incremental_fast_forward_support() {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let original = &exchange.tree.tasks[0];
+        let branch = "refs/heads/engram-data";
+        let path = format!("tasks/{}.json", original.id.0);
+        let edit = |parent: &str, task: &crate::task_sync::TaskDocument| {
+            commit_fixture_paths_at_ref(
+                &remote,
+                branch,
+                parent,
+                &[parent],
+                "Update peer title",
+                &[(path.clone(), Some(crate::task_sync::pretty(task).unwrap()))].into(),
+            )
+        };
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let claim = exchange.a.claim(original.id, Utc::now());
+        let mut peer = original.clone();
+        peer.title = "Peer title".into();
+        let held = edit(&base, &peer);
+        let error = sync().unwrap_err();
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        // The edit predates release, so perform it as the active holder.
+        let local = "Holder title";
+        LocalWorkService::new(
+            exchange.a.database().to_owned(),
+            exchange.a.service.project_id.clone(),
+            "planner".into(),
+            claim.holder.clone(),
+            None,
+        )
+        .work_update_on(
+            Some(&original.id.0.to_string()),
+            crate::work_service::WorkUpdateInput::Revise {
+                patch: crate::WorkRevisionPatch {
+                    title: Some(local.into()),
+                    ..Default::default()
+                },
+                idempotency_key: "holder-title".into(),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(exchange.a.title(original.id), local);
+        exchange.a.release(&claim, Utc::now());
+        edit(&held, original);
+
+        NEXT_SYNC_GIT_VERSION.set(Some(b"git version 2.42.9\n"));
+        crate::task_sync::folder_counts::start();
+        let result = sync();
+        let visits = crate::task_sync::folder_counts::finish();
+        let unused = NEXT_SYNC_GIT_VERSION.take();
+        let receipt = result.unwrap();
+        assert!(unused.is_some());
+        assert!(
+            !visits.decoded.contains(&exchange.tree.tasks[2].id),
+            "{visits:?}"
+        );
+        assert_eq!(exchange.a.title(original.id), local);
+        assert_eq!(
+            read_task_doc(exchange.code(), &receipt.local_head, original.id).title,
+            local
+        );
+    }
+
+    #[test]
+    fn sync_pending_removal_keeps_a_title_only_fast_forward_incremental() {
+        let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
+        let tasks = &exchange.tree.tasks;
+        let branch = "refs/heads/engram-data";
+        let claim = exchange.a.claim(tasks[1].id, Utc::now());
+        let deletion = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Remove the held task",
+            &[(format!("tasks/{}.json", tasks[1].id.0), None)].into(),
+        );
+        let sync = || {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                &marker,
+                &sync_options(),
+                |_| {},
+            ))
+        };
+        let private = || {
+            git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            )
+        };
+        let error = sync().unwrap_err();
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        assert_eq!(private(), deletion);
+
+        let mut edited = tasks[0].clone();
+        edited.title = "New title".into();
+        let successor = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &deletion,
+            &[&deletion],
+            "Edit a different title",
+            &[(
+                format!("tasks/{}.json", edited.id.0),
+                Some(crate::task_sync::pretty(&edited).unwrap()),
+            )]
+            .into(),
+        );
+        crate::task_sync::folder_counts::start();
+        let result = sync();
+        let visits = crate::task_sync::folder_counts::finish();
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        assert_eq!(private(), successor);
+        assert_eq!(exchange.a.title(edited.id), edited.title);
+        assert_eq!(exchange.a.title(tasks[1].id), tasks[1].title);
+        assert!(!visits.decoded.contains(&tasks[2].id), "{visits:?}");
+        exchange.a.release(&claim, Utc::now());
+    }
+
+    #[test]
+    fn sync_rechecks_interrupted_legacy_removals_before_sqlite_replay() {
+        // Crash both at first ref creation and at established-ref adoption.
+        // The memory profile also has to check the already fetched tree.
+        enum Retry {
+            Direct,
+            Released,
+            RetainPrerequisite,
+            IndependentCheckout,
+            InterruptedExport,
+        }
+        for ((exchange, marker, remote, base), retry) in [
+            (setup_sync_exchange_with_head(2), Retry::Direct),
+            (setup_migrated_sync_exchange(), Retry::Direct),
+            (setup_memory_sync_exchange(), Retry::Direct),
+            (setup_migrated_sync_exchange(), Retry::Released),
+            (setup_migrated_sync_exchange(), Retry::RetainPrerequisite),
+            (setup_migrated_sync_exchange(), Retry::IndependentCheckout),
+            (setup_migrated_sync_exchange(), Retry::InterruptedExport),
+        ] {
+            let pending = !matches!(retry, Retry::Direct);
+            let code = exchange.code();
+            let task = &exchange.tree.tasks[1];
+            let path = format!("tasks/{}.json", task.id.0);
+            let mut changes = std::collections::BTreeMap::from([(path.clone(), None)]);
+            let memory = directory::committed_folder_basis_in(code, &base)
+                .unwrap()
+                .unwrap()
+                .memory_capable;
+            let key = "interrupted-replay";
+            let body = "Saved in the deletion commit only";
+            if memory {
+                let peer = exchange.new_peer();
+                peer.service
+                    .remember_project_memory(body.into(), Some(key.into()), false, None, Utc::now())
+                    .unwrap();
+                let exported = peer
+                    .service
+                    .export_project_memory_sync(&Default::default(), Utc::now())
+                    .unwrap();
+                let history = &exported.keys[key];
+                let head = serde_json::json!({
+                    "format": history.format,
+                    "project_id": history.project_id,
+                    "key": key,
+                    "head": history.head,
+                });
+                changes.insert(
+                    format!("memories/{key}/head.json"),
+                    Some(serde_json::to_vec_pretty(&head).unwrap()),
+                );
+                for (id, revision) in &history.revisions {
+                    changes.insert(
+                        format!("memories/{key}/{id}.json"),
+                        Some(serde_json::to_vec_pretty(revision).unwrap()),
+                    );
+                }
+            }
+            let check_memory = || {
+                if memory {
+                    let stored = exchange
+                        .a
+                        .service
+                        .project_memory_full(
+                            key,
+                            None,
+                            crate::argument_names::ArgumentNames::Cli,
+                            Utc::now(),
+                        )
+                        .unwrap()
+                        .memory;
+                    assert_eq!(stored.body, body);
+                    assert_eq!(stored.current_revision, 1);
+                }
+            };
+            let deletion = commit_fixture_paths(
+                code,
+                &code.join(".git"),
+                &base,
+                &[&base],
+                "Remove B before the crash",
+                &changes,
+            );
+            git_push(
+                code,
+                &[
+                    "push",
+                    "origin",
+                    &format!("{deletion}:refs/heads/engram-data"),
+                ],
+            );
+            exchange.git(&["merge", "--ff-only", &deletion]);
+            let sync = || {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                    &marker,
+                    &sync_options(),
+                    |_| {},
+                ))
+            };
+            let interrupt_adoption = || {
+                super::super::task_sync_conflict::AFTER_LEGACY_MIGRATION_CAS_BEFORE_SQLITE_COMMIT
+                    .with(|slot| {
+                        slot.set(Some(Box::new(|| bail!("interrupted after legacy CAS"))))
+                    });
+                let error = sync().unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("interrupted after legacy CAS"),
+                    "{error:#}"
+                );
+            };
+            interrupt_adoption();
+            let private = || git_text(code, &["rev-parse", "refs/engram/data/engram-data"]);
+            assert_eq!(private(), deletion);
+            assert_eq!(exchange.a.title(task.id), task.title);
+
+            if pending {
+                // Replay while the peer still has the deletion. A local
+                // dependency prevents retirement, but records the Git tip.
+                let owner = exchange.tree.tasks[0].id.0.to_string();
+                let update = |change| {
+                    exchange
+                        .a
+                        .service
+                        .work_update_on(
+                            Some(&owner),
+                            change,
+                            crate::work_service::task_sync_folder_counts::fixture_now(),
+                        )
+                        .unwrap()
+                };
+                update(crate::work_service::WorkUpdateInput::AddPrerequisite {
+                    prerequisite: task.id.0.to_string(),
+                    idempotency_key: "retain-prerequisite".into(),
+                });
+                let refused = sync().unwrap_err();
+                assert!(
+                    format!("{refused:#}").contains("retained_reference"),
+                    "{refused:#}"
+                );
+                let (_, head) = exchange
+                    .a
+                    .service
+                    .task_sync_folder_head(
+                        &crate::work_service::task_sync_folder_counts::profile(),
+                        Utc::now(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(head.import_basis().unwrap().commit, deletion);
+                assert!(head.pending.contains_key(&task.id));
+                assert_eq!(private(), deletion);
+                if !matches!(retry, Retry::RetainPrerequisite) {
+                    update(crate::work_service::WorkUpdateInput::RemovePrerequisite {
+                        prerequisite: task.id.0.to_string(),
+                        idempotency_key: "release-prerequisite".into(),
+                    });
+                }
+            }
+
+            let attached = crate::work_service::task_sync_folder_counts::document(3);
+            let checkout = if matches!(retry, Retry::IndependentCheckout) {
+                // A clean checkout adds a task while the remote restores B.
+                // Neither descendant contains the other's independent work.
+                std::fs::write(
+                    exchange
+                        .checkout
+                        .join(format!(".engram/tasks/{}.json", attached.id.0)),
+                    crate::task_sync::pretty(&attached).unwrap(),
+                )
+                .unwrap();
+                exchange.commit("Independent attached task");
+                git_text(&exchange.checkout, &["rev-parse", "HEAD"])
+            } else if matches!(retry, Retry::InterruptedExport) {
+                // The journal proves the edit to A, but B is still pending.
+                // Crash again after adoption and restore B on the other branch.
+                let profile = crate::work_service::task_sync_folder_counts::profile();
+                exchange.a.rename(&exchange.ids()[..1], "manual");
+                exchange
+                    .a
+                    .service
+                    .export_task_sync_data_folder(
+                        &exchange.data(),
+                        &profile,
+                        false,
+                        None,
+                        Utc::now(),
+                    )
+                    .unwrap();
+                exchange.commit("Export A with B still pending");
+                let export = git_text(&exchange.checkout, &["rev-parse", "HEAD"]);
+                interrupt_adoption();
+                assert_eq!(private(), export);
+                assert_eq!(exchange.a.title(task.id), task.title);
+                let owner = exchange.a.service.folder_write_owner().unwrap();
+                assert!(
+                    directory::FolderWrite::pending(&exchange.data(), Some(&owner))
+                        .unwrap()
+                        .is_some()
+                );
+                export
+            } else {
+                deletion.clone()
+            };
+
+            // A structural change as well as the restoration requires
+            // full validation. Unrelated task A should be read only once.
+            let sibling = crate::work_service::task_sync_folder_counts::document(2);
+            let restored = commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/engram-data",
+                &deletion,
+                &[&deletion],
+                "Restore B before retry",
+                &[
+                    (path, Some(crate::task_sync::pretty(task).unwrap())),
+                    (
+                        format!("tasks/{}.json", sibling.id.0),
+                        Some(crate::task_sync::pretty(&sibling).unwrap()),
+                    ),
+                ]
+                .into(),
+            );
+            // With a pending retry, A was edited locally and may be
+            // re-exported. Count unrelated reads in the clean cases only.
+            if !pending {
+                crate::task_sync::folder_counts::start();
+            }
+            let receipt = sync().unwrap();
+            if pending {
+                assert!(
+                    data_worktree::is_ancestor_sync(code, &restored, &receipt.local_head).unwrap()
+                );
+                let (_, head) = exchange
+                    .a
+                    .service
+                    .task_sync_folder_head(
+                        &crate::work_service::task_sync_folder_counts::profile(),
+                        Utc::now(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(!head.pending.contains_key(&task.id));
+            } else {
+                let visits = crate::task_sync::folder_counts::finish();
+                assert_eq!(
+                    visits
+                        .decoded
+                        .iter()
+                        .filter(|id| **id == exchange.tree.tasks[0].id)
+                        .count(),
+                    1,
+                    "{visits:?}"
+                );
+                assert_eq!(receipt.local_head, restored);
+            }
+            assert_eq!(exchange.a.title(sibling.id), sibling.title);
+            assert!(!receipt.pushed);
+            assert_eq!(private(), receipt.local_head);
+            assert_eq!(exchange.a.title(task.id), task.title);
+            assert_eq!(
+                git_text(&exchange.checkout, &["rev-parse", "HEAD"]),
+                checkout
+            );
+            if matches!(retry, Retry::RetainPrerequisite) {
+                let owner = read_task_doc(code, &receipt.local_head, exchange.tree.tasks[0].id);
+                assert_eq!(owner.prerequisites, vec![task.id]);
+                assert_eq!(
+                    read_task_doc(code, &receipt.local_head, task.id).id,
+                    task.id
+                );
+            }
+            if matches!(retry, Retry::IndependentCheckout) {
+                assert!(
+                    data_worktree::is_ancestor_sync(code, &checkout, &receipt.local_head).unwrap()
+                );
+                assert_eq!(exchange.a.title(attached.id), attached.title);
+                assert_eq!(
+                    read_task_doc(code, &receipt.local_head, task.id).id,
+                    task.id
+                );
+                assert_eq!(
+                    git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+                    restored
+                );
+            }
+            if matches!(retry, Retry::InterruptedExport) {
+                assert!(
+                    data_worktree::is_ancestor_sync(code, &checkout, &receipt.local_head).unwrap()
+                );
+                let edited = exchange.tree.tasks[0].id;
+                assert_eq!(exchange.a.title(edited), "task 0 manual");
+                assert_eq!(
+                    read_task_doc(code, &receipt.local_head, edited).title,
+                    exchange.a.title(edited)
+                );
+                assert_eq!(
+                    read_task_doc(code, &receipt.local_head, task.id).id,
+                    task.id
+                );
+                let owner = exchange.a.service.folder_write_owner().unwrap();
+                assert!(
+                    directory::FolderWrite::pending(&exchange.data(), Some(&owner))
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+                    restored
+                );
+            }
+            check_memory();
+            assert_eq!(sync().unwrap().local_head, receipt.local_head);
+            check_memory();
+        }
     }
 
     #[test]
@@ -7671,6 +12924,64 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_retry_preserves_repeated_spaces_in_error_command() {
+        let selectors = SyncCliInvocation {
+            home: Some("local  home".into()),
+            ..Default::default()
+        };
+        let command = super::super::task_sync_conflict::format_resolve_conflict_command(
+            &sync_invocation(&selectors, false),
+            "cid-1",
+            "origin",
+            "engram-data",
+            true,
+            false,
+            None,
+        );
+        let rendered = crate::terminal_error_line(&command);
+        let probe = rendered.replacen("engram", r#"printf "%s\000""#, 1);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &probe])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            b"--home=local  home\0sync\0--resolve-conflict\0cid-1\0--no-push\0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_recovery_round_trips_trailing_newlines_and_non_utf8_selectors() {
+        use std::os::unix::ffi::OsStringExt;
+        let selectors = SyncCliInvocation {
+            home: Some("local home\n\n".into()),
+            project_file: Some(std::ffi::OsString::from_vec(b"project\xff\n".to_vec()).into()),
+            ..Default::default()
+        };
+        let invocation = sync_invocation(&selectors, true);
+        let command = super::super::task_sync_conflict::format_resolve_conflict_command(
+            &invocation,
+            "cid-1",
+            "local remote\n\n",
+            "engram-data",
+            true,
+            false,
+            None,
+        );
+        // Substitute a byte-reporting command for the CLI in this fixture.
+        let probe = command.replacen("exec engram", r#"printf "%s\000""#, 1);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &probe])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"--home=local home\n\n\0--project-file=project\xff\n\0sync\0--json\0--resolve-conflict\0cid-1\0--remote=local remote\n\n\0--no-push\0");
+    }
+
     #[test]
     fn sync_conflict_resolve_validates_remote_before_publishing() {
         let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
@@ -7860,6 +13171,23 @@ mod tests {
                 .is_some()
             );
 
+            let mut abort = sync_options();
+            abort.conflict_action = SyncConflictAction::Abort {
+                id: conflict.conflict_id(),
+                mode: AbortConflictMode::KeepFiles,
+            };
+            let refusal = sync_runtime()
+                .block_on(exchange.a.service.sync_task_folder(&marker, &abort, |_| {}))
+                .unwrap_err();
+            assert!(
+                format!("{refusal:#}").contains("already published"),
+                "{refusal:#}"
+            );
+            assert_eq!(
+                git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+                published_tip
+            );
+
             // Both plain sync AND `--resolve-conflict` must recover cleanly
             // without wedging on `same_tip` with a `before_commit` hook.
             let retry_opts = if retry_with_resolve {
@@ -7867,6 +13195,56 @@ mod tests {
             } else {
                 sync_options()
             };
+            // The original publication committed. Even a mode refusal
+            // must report it. Simulate a pre-receipt record on plain retry.
+            if !retry_with_resolve {
+                let mut state = load_conflict_state(
+                    &code,
+                    &common_dir,
+                    &exchange.tree.project.project_id,
+                    "engram-data",
+                )
+                .unwrap()
+                .unwrap();
+                // The old writer also had no exchange-wide import journal.
+                ImportJournal::new(
+                    &common_dir,
+                    &exchange.tree.project.project_id,
+                    "engram-data",
+                    &exchange.a.service.folder_write_owner().unwrap(),
+                )
+                .clear()
+                .unwrap();
+                state.planned_import = None;
+                super::super::task_sync_conflict::save_conflict_state_atomic(&common_dir, &state)
+                    .unwrap();
+            }
+            let mut wrong_mode = sync_options();
+            wrong_mode.no_push = false;
+            let err = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &wrong_mode, |_| {}),
+                )
+                .unwrap_err();
+            let report = format!("{err:#}");
+            assert!(report.contains("--no-push"), "{report}");
+            if retry_with_resolve {
+                assert!(
+                    report.contains(&format!("SQLite recorded data commit {published_tip}"))
+                        && report.contains(&format!("task {}", ids[0].0)),
+                    "{report}"
+                );
+            } else {
+                assert!(
+                    report.contains(&format!(
+                        "SQLite basis {published_tip} includes resolution {published_tip}"
+                    )) && !report.contains(&format!("task {}", ids[0].0)),
+                    "{report}"
+                );
+            }
             let recovered = sync_runtime()
                 .block_on(
                     exchange
@@ -7937,7 +13315,7 @@ mod tests {
             .unwrap_or_else(|| panic!("expected isolated conflict, got: {err:#}"));
         let msg = conflict.to_string();
         assert!(
-            msg.contains("--remote upstream") && msg.contains("--no-push"),
+            msg.contains("--remote=upstream") && msg.contains("--no-push"),
             "printed recovery command must preserve --remote and --no-push, got: {msg}"
         );
 
@@ -8132,14 +13510,27 @@ mod tests {
             expected_concat,
             "rendered shell literals {joined_args} must round-trip exact branches to native git"
         );
-        let quoted = format_resolve_conflict_command("cid-1", "origin", "topic$team", true);
+        let quoted = super::super::task_sync_conflict::format_resolve_conflict_command(
+            &["sync".into()],
+            "cid-1",
+            "origin",
+            "topic$team",
+            true,
+            false,
+            None,
+        );
         assert!(
-            quoted.contains("--branch 'topic$team'") && quoted.contains("--no-push"),
+            quoted.contains("'--branch=topic$team'") && quoted.contains("--no-push"),
             "expected shell-quoted branch and --no-push, got: {quoted}"
         );
-        let quoted_abort = format_abort_conflict_command("cid-1", "topic$team", false);
+        let quoted_abort = super::super::task_sync_conflict::format_abort_conflict_command(
+            &["sync".into()],
+            "cid-1",
+            "topic$team",
+            false,
+        );
         assert!(
-            quoted_abort.contains("--branch 'topic$team'") && quoted_abort.contains("--keep-files"),
+            quoted_abort.contains("'--branch=topic$team'") && quoted_abort.contains("--keep-files"),
             "expected shell-quoted branch in abort command, got: {quoted_abort}"
         );
 
@@ -8197,7 +13588,7 @@ mod tests {
             .unwrap_or_else(|| panic!("expected custom-data conflict, got: {err2:#}"));
         let msg2 = conflict2.to_string();
         assert!(
-            msg2.contains("--remote upstream") && msg2.contains("--branch custom-data"),
+            msg2.contains("--remote=upstream") && msg2.contains("--branch=custom-data"),
             "expected custom remote and branch in message, got: {msg2}"
         );
         resolved2.title = "Resolved custom-data task0".into();
@@ -8246,17 +13637,18 @@ mod tests {
         let refused_text = format!("{refused_push:#}");
         assert!(
             refused_text.contains("--no-push")
-                && refused_text.contains("--remote upstream")
-                && refused_text.contains("--branch custom-data"),
+                && refused_text.contains("--remote=upstream")
+                && refused_text.contains("--branch=custom-data"),
             "expected persisted --no-push refusal with full recovery command, got: {refused_text}"
         );
         // Remote `upstream` custom-data must still be at `custom_tip` (not pushed!).
         let upstream_tip = git_text(&upstream, &["rev-parse", "refs/heads/custom-data"]);
         assert_eq!(upstream_tip, custom_tip);
 
-        // Simulate offline remote AFTER SQLite import finishes during recovery:
-        // `fetch` fails, so the durable `--no-push` conflict record MUST remain
-        // on disk until a prepare-only invocation completes cleanly!
+        // An unapplied resolution cannot be replayed offline. The pre-CAS
+        // SQLite state and prepare-only binding both survive a failed fetch.
+        let before_import = exchange.a.title(ids[0]);
+        assert_ne!(before_import, resolved2.title);
         let upstream_offline = upstream.with_extension("offline");
         std::fs::rename(&upstream, &upstream_offline).unwrap();
         let mut plain_nopush_retry = sync_options();
@@ -8276,10 +13668,110 @@ mod tests {
             offline_text.contains("Git could not observe the configured data branch"),
             "expected exact remote observe failure while offline, got: {offline_text}"
         );
-        // SQLite MUST already hold the imported resolved title before restoring
-        // remote connectivity, proving recovery imported first and failed later
-        // during remote fetch while keeping the durable `--no-push` record!
-        assert_eq!(exchange.a.title(ids[0]), "Resolved custom-data task0");
+        let plan = git_text(&code, &["rev-parse", "refs/engram/data/custom-data"]);
+        let recorded = format!("SQLite recorded data commit {plan}");
+        assert!(!offline_text.contains(&recorded), "{offline_text}");
+        assert_eq!(exchange.a.title(ids[0]), before_import);
+        std::fs::rename(&upstream_offline, &upstream).unwrap();
+
+        // A pinned custom choice must be checked against the new peer
+        // tree before SQLite imports it. The decoder can quote peer text.
+        let other = read_task_doc(&code, &receipt.local_head, ids[1]);
+        let path = format!("tasks/{}.json", ids[1].0);
+        let mut invalid = serde_json::to_value(&other).unwrap();
+        let private = "private-invalid-peer-lifecycle";
+        invalid["lifecycle"] = private.into();
+        let advance = |base: &str, bytes| {
+            commit_fixture_paths_at_ref(
+                &upstream,
+                "refs/heads/custom-data",
+                base,
+                &[base],
+                "Update unrelated peer task",
+                &[(path.clone(), Some(bytes))].into(),
+            )
+        };
+        let broken = advance(&custom_tip, serde_json::to_vec_pretty(&invalid).unwrap());
+        for (name, options) in [
+            ("plain-recovery", &plain_nopush_retry),
+            ("explicit-recovery", &resolve2_nopush),
+        ] {
+            let directory = code.join(name);
+            let mut output = TaskComparisonOutput::new(directory.clone());
+            let error = sync_runtime()
+                .block_on(exchange.a.service.sync_task_folder_with_comparisons(
+                    &marker,
+                    options,
+                    |_| {},
+                    Some(&mut output),
+                ))
+                .unwrap_err();
+            let report = format!("{error:#}");
+            assert!(
+                !report.contains(private)
+                    && report.contains("Peer validation failed")
+                    && report.contains("validation.json")
+                    && report.contains(conflict2.conflict_id())
+                    && report.contains("--resolve-conflict")
+                    && report.contains("--comparison-dir=")
+                    && report.contains("--no-push"),
+                "{report}"
+            );
+            assert!(output.write().unwrap());
+            let detail: String =
+                serde_json::from_slice(&std::fs::read(directory.join("validation.json")).unwrap())
+                    .unwrap();
+            assert!(detail.contains(private), "{detail}");
+            assert_eq!(exchange.a.title(ids[0]), before_import);
+            assert_eq!(
+                git_text(&code, &["rev-parse", "refs/engram/data/custom-data"]),
+                plan
+            );
+            assert_eq!(
+                git_text(&upstream, &["rev-parse", "refs/heads/custom-data"]),
+                broken
+            );
+        }
+        let custom_tip = advance(&broken, crate::task_sync::pretty(&other).unwrap());
+
+        // Allow validation, then interrupt after SQLite commits. An offline
+        // retry in this second window must keep both the imported result
+        // and the prepare-only binding until the exchange finishes.
+        super::super::task_sync_conflict::AFTER_CONFLICT_IMPORT_BEFORE_CLEANUP.with(|slot| {
+            slot.set(Some(Box::new(|| bail!("interrupted after custom import"))));
+        });
+        let interrupted = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &plain_nopush_retry, |_| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{interrupted:#}").contains("interrupted after custom import"),
+            "{interrupted:#}"
+        );
+        assert_eq!(exchange.a.title(ids[0]), resolved2.title);
+        std::fs::rename(&upstream, &upstream_offline).unwrap();
+        let offline_after_import = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &plain_nopush_retry, |_| {}),
+            )
+            .unwrap_err();
+        let report = format!("{offline_after_import:#}");
+        assert!(
+            report.contains("Git could not observe the configured data branch")
+                && report.matches(&recorded).count() == 1
+                && report.contains("Applied 1 task and 0 memories")
+                && report.contains(&format!("task {}", ids[0].0))
+                && !report.contains(&format!("task {}", ids[1].0)),
+            "{report}"
+        );
+        assert_eq!(exchange.a.title(ids[0]), resolved2.title);
         // Restore remote connectivity and verify plain sync WITHOUT `--no-push`
         // is STILL refused because the prepare-only record survived the offline fetch!
         std::fs::rename(&upstream_offline, &upstream).unwrap();
@@ -8311,6 +13803,13 @@ mod tests {
             )
             .unwrap();
         assert!(!recovered2.pushed);
+        let [prior] = recovered2.prior_imports.as_slice() else {
+            panic!("expected the single verified resolution import: {recovered2:?}");
+        };
+        assert_eq!(prior.commit, plan);
+        assert_eq!(prior.tasks, [ids[0]]);
+        assert_eq!(prior.task_count, 1);
+        assert_eq!(prior.memory_count, 0);
         assert_eq!(
             git_text(&upstream, &["rev-parse", "refs/heads/custom-data"]),
             custom_tip
@@ -8617,6 +14116,49 @@ mod tests {
         );
     }
 
+    fn claim_before_merge_admission(
+        exchange: &Exchange,
+        held_id: WorkId,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<crate::WorkClaim>>> {
+        let claim_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<crate::WorkClaim>));
+        let claim_holder = claim_slot.clone();
+        let db_for_claim = exchange.a.database().to_path_buf();
+        BEFORE_DIVERGENT_MERGE_ADMIT.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                let mut store = crate::storage::SqliteStore::open(&db_for_claim)?;
+                let item = store.get_work_item(held_id)?;
+                let claim = store.claim_work(
+                    &crate::ClaimWorkRequest {
+                        work_id: held_id,
+                        expected_work_revision: item.revision,
+                        expected_run_id: item.active_run_id,
+                        holder: crate::SessionId("planner".into()),
+                        ttl_seconds: 3600,
+                        recovery_reason: None,
+                        actor: crate::ActorContext {
+                            actor_id: "planner".into(),
+                            actor_kind: "test_agent".into(),
+                            assurance: crate::domain::AssuranceLevel::Asserted,
+                            run_id: None,
+                            session_id: Some(crate::SessionId("planner".into())),
+                            source_tool: None,
+                            source_skill: None,
+                            provenance_chain: Vec::new(),
+                            reason: "concurrent claim before merge CAS".into(),
+                        },
+                        idempotency_key: format!("concurrent-claim-{}", held_id.0),
+                        claimed_at: Utc::now(),
+                    },
+                    &crate::DevelopmentNoopRedactor,
+                )?;
+                *claim_holder.lock().unwrap() = Some(claim);
+                Ok(())
+            })));
+        });
+
+        claim_slot
+    }
+
     #[test]
     fn sync_divergent_merge_fences_concurrent_claim_before_cas() {
         let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
@@ -8667,42 +14209,7 @@ mod tests {
         // the fenced merge-import + CAS transaction enters SQLite. Admission
         // MUST reject the hold BEFORE CAS, leaving `sync_ref` at the local
         // exported tip and opening NO isolated conflict directory.
-        let claim_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<crate::WorkClaim>));
-        let claim_holder = claim_slot.clone();
-        let db_for_claim = exchange.a.database().to_path_buf();
-        let held_id = ids[1];
-        BEFORE_DIVERGENT_MERGE_ADMIT.with(|slot| {
-            slot.set(Some(Box::new(move || {
-                let mut store = crate::storage::SqliteStore::open(&db_for_claim)?;
-                let item = store.get_work_item(held_id)?;
-                let claim = store.claim_work(
-                    &crate::ClaimWorkRequest {
-                        work_id: held_id,
-                        expected_work_revision: item.revision,
-                        expected_run_id: item.active_run_id,
-                        holder: crate::SessionId("planner".into()),
-                        ttl_seconds: 3600,
-                        recovery_reason: None,
-                        actor: crate::ActorContext {
-                            actor_id: "planner".into(),
-                            actor_kind: "test_agent".into(),
-                            assurance: crate::domain::AssuranceLevel::Asserted,
-                            run_id: None,
-                            session_id: Some(crate::SessionId("planner".into())),
-                            source_tool: None,
-                            source_skill: None,
-                            provenance_chain: Vec::new(),
-                            reason: "concurrent claim before merge CAS".into(),
-                        },
-                        idempotency_key: format!("concurrent-claim-{}", held_id.0),
-                        claimed_at: Utc::now(),
-                    },
-                    &crate::DevelopmentNoopRedactor,
-                )?;
-                *claim_holder.lock().unwrap() = Some(claim);
-                Ok(())
-            })));
-        });
+        let claim_slot = claim_before_merge_admission(&exchange, ids[1]);
 
         let hold_err = sync_runtime()
             .block_on(
@@ -8712,6 +14219,16 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap_err();
+        assert!(
+            matches!(
+                hold_err.downcast_ref(),
+                Some(crate::storage::StoreError::TaskSyncRefused {
+                    refusal: TaskSyncRefusal::ActiveRun,
+                    ..
+                })
+            ),
+            "{hold_err:#}"
+        );
         assert!(
             hold_err.downcast_ref::<FolderGitConflict>().is_none(),
             "local hold rejection must not open an isolated conflict, got: {hold_err:#}"
@@ -11949,7 +17466,7 @@ mod tests {
                 "refs/engram/data/engram-data",
                 &local_tomb_tip,
                 true,
-                &|_| {},
+                &mut SyncProgress::new(|_: &ImportOutcome| {}),
                 None,
                 None,
                 None,
@@ -12007,7 +17524,7 @@ mod tests {
                 "refs/engram/data/engram-data",
                 &local_tomb_tip,
                 true,
-                &|_| {},
+                &mut SyncProgress::new(|_: &ImportOutcome| {}),
                 None,
                 None,
                 None,
@@ -12091,7 +17608,7 @@ mod tests {
                 "refs/engram/data/engram-data",
                 &local_tomb_tip,
                 true,
-                &|_| {},
+                &mut SyncProgress::new(|_: &ImportOutcome| {}),
                 None,
                 None,
                 None,

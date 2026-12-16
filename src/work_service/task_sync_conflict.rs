@@ -2,7 +2,7 @@
 //! confined no-follow directory handles, pre-CAS commit admission, and
 //! zero-auto-delete edit preservation.
 
-use super::task_sync_sync::sync_ref_name;
+use super::task_sync_sync::{ConflictOpening, ImportSummary, sync_ref_name};
 use crate::{
     ObjectId, ProjectId, WorkId,
     storage::FolderHead,
@@ -112,8 +112,13 @@ pub(super) fn format_shell_literal_arg(raw: &str) -> String {
         }
         let mut encoded = String::from("\"$(printf '");
         let mut utf8 = [0_u8; 4];
-        for ch in raw.chars() {
-            if needs_terminal_escape(ch) || matches!(ch, '\'' | '\\' | '%') {
+        // Some sh builtins parse a leading dash in the printf format
+        // (for example --home=...) as an option. Encode it as data too.
+        for (offset, ch) in raw.char_indices() {
+            if (offset == 0 && ch == '-')
+                || needs_terminal_escape(ch)
+                || matches!(ch, '\'' | '\\' | '%')
+            {
                 for &byte in ch.encode_utf8(&mut utf8).as_bytes() {
                     use std::fmt::Write as _;
                     let _ = write!(encoded, "\\{byte:03o}");
@@ -127,50 +132,161 @@ pub(super) fn format_shell_literal_arg(raw: &str) -> String {
     }
 }
 
+fn default_invocation() -> Vec<std::ffi::OsString> {
+    vec!["sync".into()]
+}
+
+/// Only explicit inputs enter the recovery command. They are never stored.
+pub(super) fn sync_invocation(
+    cli: &super::SyncCliInvocation,
+    json: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    for (flag, path) in [
+        ("--home=", &cli.home),
+        ("--project-file=", &cli.project_file),
+    ] {
+        if let Some(path) = path {
+            let mut arg = std::ffi::OsString::from(flag);
+            arg.push(path);
+            args.push(arg);
+        }
+    }
+    args.push("sync".into());
+    if json {
+        args.push("--json".into());
+    }
+    for (flag, value) in [
+        ("--actor-id", &cli.actor_id),
+        ("--session-id", &cli.session_id),
+        ("--actor-context", &cli.actor_context),
+        ("--source-skill", &cli.source_skill),
+    ] {
+        if let Some(value) = value {
+            args.push(format!("{flag}={value}").into());
+        }
+    }
+    args
+}
+
+fn render_invocation(args: &[std::ffi::OsString]) -> String {
+    #[cfg(unix)]
+    if args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().ends_with(b"\n"))
+    {
+        return invocation_with_trailing_newline(args);
+    }
+    let mut command = String::from("engram");
+    for arg in args {
+        command.push(' ');
+        if let Some(text) = arg.to_str() {
+            command.push_str(&format_shell_literal_arg(text));
+        } else {
+            #[cfg(unix)]
+            command.push_str(&encoded_word(arg, ""));
+            #[cfg(windows)]
+            {
+                use std::fmt::Write as _;
+                use std::os::windows::ffi::OsStrExt;
+                command.push_str("(''");
+                for unit in arg.encode_wide() {
+                    let _ = write!(command, " + [char]0x{unit:04X}");
+                }
+                command.push(')');
+            }
+        }
+    }
+    command
+}
+
+#[cfg(unix)]
+fn encoded_word(arg: &std::ffi::OsStr, suffix: &str) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+    let mut encoded = String::from("\"$(printf '");
+    for byte in arg.as_bytes() {
+        let _ = write!(encoded, "\\{byte:03o}");
+    }
+    encoded.push_str(suffix);
+    encoded.push_str("')\"");
+    encoded
+}
+
+// POSIX command substitution strips final newlines. Append a sentinel and
+// remove it inside a script whose text depends only on the argument count.
+#[cfg(unix)]
+fn invocation_with_trailing_newline(args: &[std::ffi::OsString]) -> String {
+    use std::fmt::Write as _;
+    let mut command = String::from("sh -c '");
+    for i in 1..=args.len() {
+        let _ = write!(command, "a{i}=${{1%.}} && shift && ");
+    }
+    command.push_str("exec engram");
+    for i in 1..=args.len() {
+        let _ = write!(command, " \"$a{i}\"");
+    }
+    command.push_str(" \"$@\"' sh");
+    for arg in args {
+        command.push(' ');
+        command.push_str(&encoded_word(arg, "."));
+    }
+    command
+}
+
 pub(super) fn format_resolve_conflict_command(
+    invocation: &[std::ffi::OsString],
     conflict_id: &str,
     remote: &str,
     branch: &str,
     no_push: bool,
+    include_memories: bool,
+    origin_machine: Option<&str>,
 ) -> String {
-    let mut cmd = format!(
-        "engram task-sync sync --resolve-conflict {}",
-        format_shell_literal_arg(conflict_id)
-    );
+    let mut args = invocation.to_vec();
+    args.push("--resolve-conflict".into());
+    args.push(conflict_id.into());
     if remote != "origin" {
-        cmd.push_str(" --remote ");
-        cmd.push_str(&format_shell_literal_arg(remote));
+        args.push(format!("--remote={remote}").into());
     }
     if branch != "engram-data" {
-        cmd.push_str(" --branch ");
-        cmd.push_str(&format_shell_literal_arg(branch));
+        args.push(format!("--branch={branch}").into());
     }
     if no_push {
-        cmd.push_str(" --no-push");
+        args.push("--no-push".into());
     }
-    cmd
+    if include_memories {
+        args.push("--include-memories".into());
+    }
+    if let Some(alias) = origin_machine {
+        args.push(format!("--origin-machine={alias}").into());
+    }
+    render_invocation(&args)
 }
 
 pub(super) fn format_abort_conflict_command(
+    invocation: &[std::ffi::OsString],
     conflict_id: &str,
     branch: &str,
     discard_edits: bool,
 ) -> String {
-    let mut cmd = format!(
-        "engram task-sync sync --abort-conflict {}",
-        format_shell_literal_arg(conflict_id)
-    );
+    let mut args = invocation.to_vec();
+    args.push("--abort-conflict".into());
+    args.push(conflict_id.into());
     if branch != "engram-data" {
-        cmd.push_str(" --branch ");
-        cmd.push_str(&format_shell_literal_arg(branch));
+        args.push(format!("--branch={branch}").into());
     }
-    if discard_edits {
-        cmd.push_str(" --discard-edits");
-    } else {
-        cmd.push_str(" --keep-files");
-    }
-    cmd
+    args.push(
+        if discard_edits {
+            "--discard-edits"
+        } else {
+            "--keep-files"
+        }
+        .into(),
+    );
+    render_invocation(&args)
 }
+
 const CONFLICT_STATE_SCHEMA_VERSION: u32 = 1;
 const EXPORT_INTENT_SCHEMA_VERSION: u32 = 1;
 const MAX_CONFLICT_OPEN_TEXT_BYTES: u64 =
@@ -195,6 +311,10 @@ thread_local! {
     /// CAS `update-ref` succeeds (before import/cleanup), allowing tests to
     /// inject a simulated crash or post-CAS agent edit deterministically.
     pub(crate) static AFTER_CONFLICT_CAS_BEFORE_CLEANUP: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Interrupt a follow-up merge after updating its ref, before SQLite commits.
+    pub(crate) static AFTER_DIVERGENT_MERGE_CAS: std::cell::Cell<Option<ConflictTestHook>> =
         const { std::cell::Cell::new(None) };
 
     /// Fires right after ref-only export CAS `update-ref` succeeds and before
@@ -341,27 +461,192 @@ pub(super) enum ConflictPhase {
     PublishedAwaitingImport,
 }
 
+/// Paths where the initial isolated index differed from each parent.
+/// This lets resolution recognize an edit back to either parent without
+/// retaining task bodies or replaying the merge under a new Git environment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct InitialTaskChanges {
+    pub(super) from_local: BTreeSet<WorkId>,
+    pub(super) from_incoming: BTreeSet<WorkId>,
+}
+
+async fn staged_task_changes(env: &IsolatedMergeEnv, parent: &str) -> Result<BTreeSet<WorkId>> {
+    let paths = ordinary::checked(
+        env.work_tree_command(&[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            parent,
+            "--",
+            ".engram/tasks",
+        ])?,
+        "compare the isolated task merge index with its parent",
+    )
+    .await?;
+    std::str::from_utf8(&paths)?
+        .split_terminator('\0')
+        .map(git::task_path)
+        .collect()
+}
+
+// The opening diagnostic can quote private document values. Store only
+// a constraint category for redisplay, never that diagnostic or later edits.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) enum OpeningConstraint {
+    Cycle,
+    BindingPosition,
+    Relation,
+    Other,
+}
+
+impl OpeningConstraint {
+    fn classify(error: &anyhow::Error) -> Self {
+        use crate::storage::StoreError;
+        // Context and decoder diagnostics can quote arbitrary document text.
+        // Only recognize complete, fixed reasons from the graph validator.
+        let Some(StoreError::TaskSyncRefused {
+            refusal: TaskSyncRefusal::InvalidGraph,
+            inner,
+        }) = error.downcast_ref()
+        else {
+            return Self::Other;
+        };
+        match inner.as_ref() {
+            StoreError::InvalidGraphSnapshot(reason) => match reason.as_str() {
+                "combined work graph contains a cycle" | "parent hierarchy contains a cycle" => {
+                    Self::Cycle
+                }
+                "dangling work relation" | "dangling parent" => Self::Relation,
+                _ => Self::Other,
+            },
+            StoreError::InvalidWork(reason) => match reason.as_str() {
+                "parent cycle" => Self::Cycle,
+                "dangling parent" => Self::Relation,
+                "invalid or duplicate acceptance binding position" => Self::BindingPosition,
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Cycle => "the original graph contains a cycle",
+            Self::BindingPosition => {
+                "the original merge has an invalid acceptance binding position"
+            }
+            Self::Relation => "the original merge has a dangling relation",
+            Self::Other => "the original merge failed validation",
+        }
+    }
+}
+
+/// The parents are pinned, but the checkout can deepen independently.
+/// Text stages use the same bounded shallow file as the original merge.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ConflictComparison {
+    pub(super) validation_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) constraint: Option<OpeningConstraint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shallow: Option<String>,
+    pub(super) omitted: BTreeSet<WorkId>,
+}
+
 /// Durable conflict resume record stored under
 /// `<common_git_dir>/engram-task-sync/conflicts/`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the saved CLI flags are independent of the profiles required by the two parents"
+)]
 pub(super) struct SyncConflictState {
+    #[serde(skip, default = "default_invocation")]
+    pub(super) invocation: Vec<std::ffi::OsString>,
     pub(super) schema_version: u32,
     pub(super) conflict_id: String,
     pub(super) project_id: ProjectId,
     pub(super) remote: String,
     pub(super) branch: String,
     pub(super) no_push: bool,
+    #[serde(default)]
+    pub(super) include_memories: bool,
+    #[serde(default)]
+    pub(super) origin_machine: Option<String>,
     pub(super) sync_ref: String,
     pub(super) local_parent: String,
+    /// When a clean checkout conflicts before adoption, the private ref
+    /// and SQLite remain at the earlier agreed commit until resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) import_parent: Option<String>,
     pub(super) incoming_parent: String,
     pub(super) conflict_worktree: PathBuf,
     pub(super) include_notes: bool,
     pub(super) memory_capable_required: bool,
     pub(super) conflicted_paths: Vec<String>,
     pub(super) conflicted_path_count: usize,
+    // Preserve decisions beyond the diagnostic sample without storing
+    // unbounded path strings or a second copy of the task text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) additional_task_conflicts: Option<BTreeSet<WorkId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) initial_task_changes: Option<InitialTaskChanges>,
     pub(super) phase: ConflictPhase,
     pub(super) planned_merge_oid: Option<String>,
+    /// The exact SQLite predecessor fenced by the planned ref update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) publication_head: Option<crate::ObjectId>,
+    /// Diagnostic only. The ref update and SQLite commit can fail separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) planned_import: Option<ImportSummary>,
+    #[serde(default)]
+    pub(super) opening: ConflictOpening,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) comparison: Option<ConflictComparison>,
     pub(super) created_at: DateTime<Utc>,
+}
+
+impl SyncConflictState {
+    pub(super) fn import_parent(&self) -> &str {
+        self.import_parent.as_deref().unwrap_or(&self.local_parent)
+    }
+
+    pub(super) fn require_resume_profile(
+        &self,
+        options: &super::FolderSyncOptions<'_>,
+    ) -> Result<()> {
+        ensure!(
+            (!self.include_memories || options.include_memories)
+                && self
+                    .origin_machine
+                    .as_deref()
+                    .is_none_or(|alias| Some(alias) == options.origin_machine),
+            "conflict {} requires its recorded profile. Resume with `{}`",
+            self.conflict_id,
+            self.resolve_command(options.no_push),
+        );
+        Ok(())
+    }
+
+    pub(super) fn abort_command(&self, discard: bool) -> String {
+        format_abort_conflict_command(&self.invocation, &self.conflict_id, &self.branch, discard)
+    }
+
+    pub(super) fn resolve_command(&self, prepare_only: bool) -> String {
+        format_resolve_conflict_command(
+            &self.invocation,
+            &self.conflict_id,
+            &self.remote,
+            &self.branch,
+            self.no_push || prepare_only,
+            self.include_memories,
+            self.origin_machine.as_deref(),
+        )
+    }
 }
 
 /// Durable write-ahead intent persisted before ordinary ref-only export CAS so
@@ -471,7 +756,11 @@ fn conflict_incoming_pin_ref(project: &ProjectId, branch: &str, conflict_id: &st
     )
 }
 
-fn conflict_planned_pin_ref(project: &ProjectId, branch: &str, conflict_id: &str) -> String {
+pub(super) fn conflict_planned_pin_ref(
+    project: &ProjectId,
+    branch: &str,
+    conflict_id: &str,
+) -> String {
     format!(
         "{}{conflict_id}/planned",
         conflict_incoming_pin_prefix(project, branch)
@@ -667,6 +956,63 @@ pub(super) fn acquire_sync_lock(
 
 fn branch_state_file_name(project: &ProjectId, branch: &str) -> String {
     format!("{}.json", branch_key(project, branch))
+}
+
+/// The sync lock serializes updates. A separate file per local store
+/// prevents another store using this checkout from consuming its receipts.
+pub(super) struct ImportJournal {
+    common: PathBuf,
+    name: String,
+}
+
+impl ImportJournal {
+    pub(super) fn new(common: &Path, project: &ProjectId, branch: &str, owner: &ObjectId) -> Self {
+        Self {
+            common: common.to_owned(),
+            name: format!("imports-{}-{owner}.json", branch_key(project, branch)),
+        }
+    }
+
+    pub(super) fn read(&self) -> Result<Vec<(String, ImportSummary)>> {
+        let (_, admin) = sync_admin_handles(&self.common)?;
+        let Some(bytes) = admin.read_bounded_up_to(Path::new(&self.name), MAX_ADMIN_STATE_BYTES)?
+        else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading sync receipts {}", self.name))
+    }
+
+    pub(super) fn prepare(
+        &self,
+        prior: &[(String, ImportSummary)],
+        commit: &str,
+        summary: ImportSummary,
+    ) -> Result<()> {
+        // Keep all verified entries until SQLite commits the new one.
+        let mut receipts = prior.to_vec();
+        receipts.push((commit.to_owned(), summary));
+        let (common, admin) = sync_admin_handles(&self.common)?;
+        write_file_atomic_confined(
+            &admin,
+            &[&common],
+            &self.name,
+            &serde_json::to_vec(&receipts)?,
+        )
+    }
+
+    pub(super) fn clear(&self) -> Result<()> {
+        let (common, admin) = sync_admin_handles(&self.common)?;
+        match admin.dir().remove_file(Path::new(&self.name)) {
+            Ok(()) => {
+                let _ = sync_private_dir(&admin);
+                let _ = sync_private_dir(&common);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 pub(super) fn export_intent_path(
@@ -1900,6 +2246,30 @@ fn materialize_engram_files_confined(
     Ok(())
 }
 
+pub(super) fn check_sync_candidate_profile(
+    basis: &directory::FolderBasis,
+    project: &ProjectId,
+    expected_include_notes: bool,
+    memory_capable_required: bool,
+) -> Result<()> {
+    ensure!(
+        basis.project_id == *project,
+        "candidate sync commit belongs to a different project"
+    );
+    ensure!(
+        basis.profile.include_notes == expected_include_notes,
+        "candidate sync commit changed notes_included from {expected_include_notes} to {}",
+        basis.profile.include_notes
+    );
+    if memory_capable_required {
+        ensure!(
+            basis.memory_capable,
+            "the data history drops its memory profile. Restore memory_profile in .engram/project.json before publishing"
+        );
+    }
+    Ok(())
+}
+
 /// Run the importer's full commit-level admission against `commit_oid` before
 /// advancing `sync_ref` via CAS. Validates commit/tree confinement, project
 /// envelope, every task document, full task graph invariants, every memory key
@@ -1911,7 +2281,7 @@ pub(super) fn admit_sync_candidate_commit(
     commit_oid: &str,
     expected_include_notes: bool,
     memory_capable_required: bool,
-) -> Result<bool> {
+) -> Result<directory::FolderBasis> {
     check_commit_in(code_checkout, commit_oid)?;
     // Enforce exact per-file and aggregate folder byte bounds across ALL files
     // under `.engram/` (including `.gitignore` and `.gitattributes`) before
@@ -1923,22 +2293,12 @@ pub(super) fn admit_sync_candidate_commit(
         commit_oid,
         crate::operation_time::MINIMUM,
     )?;
-    ensure!(
-        snapshot.tasks.envelope.project_id == *project,
-        "candidate sync commit belongs to a different project"
-    );
-    ensure!(
-        snapshot.tasks.envelope.profile.include_notes == expected_include_notes,
-        "candidate sync commit changed notes_included from {expected_include_notes} to {}",
-        snapshot.tasks.envelope.profile.include_notes
-    );
-    let memory_capable = snapshot.tasks.envelope.memory_capable;
-    if memory_capable_required {
-        ensure!(
-            memory_capable,
-            "the data history drops its memory profile. Restore memory_profile in .engram/project.json before publishing"
-        );
-    }
+    check_sync_candidate_profile(
+        &snapshot.tasks.envelope,
+        project,
+        expected_include_notes,
+        memory_capable_required,
+    )?;
     // Verify task-to-memory local retirement target closure: every active
     // memory revision naming a local task must reference a task present in the
     // candidate commit's task tree so the commit is self-contained and importable.
@@ -1970,7 +2330,7 @@ pub(super) fn admit_sync_candidate_commit(
             }
         }
     }
-    Ok(memory_capable)
+    Ok(snapshot.tasks.envelope)
 }
 
 /// Verify that every local retirement target named by an active memory
@@ -2172,6 +2532,71 @@ pub(super) struct OpenedConflict {
     pub(super) tasks: Vec<git::GitTaskConflict>,
 }
 
+// A retry stages the pinned inputs in a fresh private directory. Never
+// rebuild the index from the operator's partially edited files.
+pub(super) async fn stage_conflict(
+    merge_env: &mut IsolatedMergeEnv,
+    merge_operand: &str,
+    incoming_parent: &str,
+    expect_textual_conflict: bool,
+) -> Result<Vec<git::GitTaskConflict>> {
+    let _ = merge_env.create_work_tree()?;
+    merge_env.set_head_ref_oid(merge_operand)?;
+    ordinary::checked(
+        merge_env.work_tree_command(&["read-tree", "--reset", "-u", "HEAD"])?,
+        "seed isolated staging index and worktree at exact local commit",
+    )
+    .await?;
+
+    let mut merge_cmd = merge_env.work_tree_command(&[
+        "-c",
+        "user.name=Engram task sync",
+        "-c",
+        "user.email=task-sync@engram.invalid",
+        "merge",
+        "--no-ff",
+        "--no-commit",
+        "--no-gpg-sign",
+        "--no-verify-signatures",
+        "--no-overwrite-ignore",
+        "--",
+        incoming_parent,
+    ])?;
+    merge_cmd
+        .env("GIT_AUTHOR_NAME", "Engram task sync")
+        .env("GIT_AUTHOR_EMAIL", "task-sync@engram.invalid")
+        .env("GIT_COMMITTER_NAME", "Engram task sync")
+        .env("GIT_COMMITTER_EMAIL", "task-sync@engram.invalid");
+    let merge_result = ordinary::run(
+        merge_cmd,
+        "materialize conflict in isolated staging directory",
+    )
+    .await?;
+    if expect_textual_conflict {
+        ensure!(
+            merge_result.status.code() == Some(1),
+            "isolated conflict merge did not stop on conflict (status: {})",
+            merge_result.status
+        );
+    } else {
+        ensure!(
+            merge_result.status.success() || merge_result.status.code() == Some(1),
+            "isolated conflict merge failed unexpectedly (status: {})",
+            merge_result.status
+        );
+    }
+
+    // Verify the staging worktree's identity and retain its confined handle
+    // before reading unmerged stages or copying materialized files under
+    // `MAIN/.engram-conflicts/<conflict_id>/`.
+    merge_env.work_tree_handle()?;
+    if merge_result.status.code() == Some(1) {
+        git::read_unmerged_task_text_in_env(merge_env).await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// Materialize a genuine divergent merge conflict (or an auto-merged tree that
 /// failed full graph/snapshot admission) by running the hardened Git merge in a
 /// private staging worktree inside `<common_git_dir>/engram-task-sync/staging/`,
@@ -2183,18 +2608,21 @@ pub(super) async fn open_isolated_conflict(
     code_checkout: &Path,
     common_git_dir: &Path,
     project: &ProjectId,
-    remote: &str,
-    branch: &str,
-    no_push: bool,
+    options: &super::FolderSyncOptions<'_>,
     sync_ref: &str,
     local_parent: &str,
+    merge_operand: &str,
+    import_parent: Option<&str>,
     incoming_parent: &str,
     include_notes: bool,
     memory_capable_required: bool,
     conflicted_paths: Vec<String>,
-    expect_textual_conflict: bool,
+    validation_base: Option<&str>,
+    validation: Option<&anyhow::Error>,
+    opening: &ConflictOpening,
     shallow_bytes: Option<&[u8]>,
 ) -> Result<OpenedConflict> {
+    let expected = import_parent.unwrap_or(local_parent);
     // Revalidate the live sync ref after preparation queries and before
     // pinning, seeding the scratch index, or creating any conflict checkout.
     // Conflict opening never mutates user-owned `.git/info/exclude`; ignore
@@ -2204,10 +2632,11 @@ pub(super) async fn open_isolated_conflict(
     if let Some(hook) = BEFORE_CONFLICT_OPEN.with(std::cell::Cell::take) {
         hook()?;
     }
-    check_ref_at(code_checkout, sync_ref, local_parent)
+    check_ref_at(code_checkout, sync_ref, expected)
         .context("sync branch moved before opening conflict checkout")?;
     let conflict_id = uuid::Uuid::now_v7().to_string();
     let conflict_worktree = code_checkout.join(CONFLICTS_DIR_NAME).join(&conflict_id);
+    let branch = options.branch;
     let pin_ref = conflict_incoming_pin_ref(project, branch, &conflict_id);
     let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
     // Fail fast on an existing negation rule in `.gitignore` or
@@ -2222,7 +2651,7 @@ pub(super) async fn open_isolated_conflict(
     // Revalidate the live sync ref again immediately after the awaited pre-open
     // ignore probe and before creating the scratch staging environment, pinning
     // `incoming_parent`, or writing the scratch index and worktree.
-    check_ref_at(code_checkout, sync_ref, local_parent)
+    check_ref_at(code_checkout, sync_ref, expected)
         .context("sync branch moved after pre-open ignore probe before creating scratch staging")?;
     let mut merge_env = IsolatedMergeEnv::new(
         &staging_dir,
@@ -2234,65 +2663,27 @@ pub(super) async fn open_isolated_conflict(
     let mut exposed = false;
 
     let created = (|| async {
-        // Pin `incoming_parent` while the conflict is open so `git gc` cannot
-        // prune the fetched commit before the agent finishes resolving it.
-        cas_update_ref(code_checkout, &pin_ref, incoming_parent, None).await?;
-
-        let _ = merge_env.create_work_tree()?;
-        merge_env.set_head_ref_oid(local_parent)?;
-        ordinary::checked(
-            merge_env.work_tree_command(&["read-tree", "--reset", "-u", "HEAD"])?,
-            "seed isolated staging index and worktree at exact local commit",
-        )
-        .await?;
-
-        let mut merge_cmd = merge_env.work_tree_command(&[
-            "-c",
-            "user.name=Engram task sync",
-            "-c",
-            "user.email=task-sync@engram.invalid",
-            "merge",
-            "--no-ff",
-            "--no-commit",
-            "--no-gpg-sign",
-            "--no-verify-signatures",
-            "--no-overwrite-ignore",
-            "--",
-            incoming_parent,
-        ])?;
-        merge_cmd
-            .env("GIT_AUTHOR_NAME", "Engram task sync")
-            .env("GIT_AUTHOR_EMAIL", "task-sync@engram.invalid")
-            .env("GIT_COMMITTER_NAME", "Engram task sync")
-            .env("GIT_COMMITTER_EMAIL", "task-sync@engram.invalid");
-        let merge_result = ordinary::run(
-            merge_cmd,
-            "materialize conflict in isolated staging directory",
-        )
-        .await?;
-        if expect_textual_conflict {
-            ensure!(
-                merge_result.status.code() == Some(1),
-                "isolated conflict merge did not stop on conflict (status: {})",
-                merge_result.status
-            );
+        // For a released hold the private comparison chain retains both
+        // the agreed and local versions, and descends from incoming_parent.
+        // Only the real exchange commits can become publication parents.
+        let pin = opening.held.as_ref().map_or(incoming_parent, |held| {
+            held.captured.as_deref().unwrap_or(&held.local)
+        });
+        cas_update_ref(code_checkout, &pin_ref, pin, None).await?;
+        let peer;
+        let staged_incoming = if let Some(held) = &opening.held {
+            let base = validation_base.context("missing held comparison base")?;
+            let tree = build_tree_from_admitted_paths(code_checkout, &sync_admin_dir(common_git_dir)?,
+                Some(&held.incoming), &BTreeMap::new()).await?;
+            peer = commit_tree_in(code_checkout, &tree, &[base], "Compare held peer planning").await?;
+            peer.as_str()
         } else {
-            ensure!(
-                merge_result.status.success() || merge_result.status.code() == Some(1),
-                "isolated conflict merge failed unexpectedly (status: {})",
-                merge_result.status
-            );
-        }
-
-        // Verify the staging worktree's identity and retain its confined handle
-        // before reading unmerged stages or copying materialized files under
-        // `MAIN/.engram-conflicts/<conflict_id>/`.
-        let stage_handle = merge_env.work_tree_handle()?;
-        let tasks = if merge_result.status.code() == Some(1) {
-            git::read_unmerged_task_text_in_env(&merge_env).await?
-        } else {
-            Vec::new()
+            incoming_parent
         };
+        let tasks = stage_conflict(
+            &mut merge_env, merge_operand, staged_incoming, validation_base.is_none(),
+        ).await?;
+        let stage_handle = merge_env.work_tree_handle()?;
         let (materialized_files, extras) =
             scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening())?;
         ensure!(
@@ -2308,7 +2699,7 @@ pub(super) async fn open_isolated_conflict(
         // Revalidate the live sync ref again immediately after the scratch
         // merge so a competing ref advance fails cleanly before any ignore
         // probe, `.engram-conflicts/` creation, or `Opening` persistence.
-        check_ref_at(code_checkout, sync_ref, local_parent)
+        check_ref_at(code_checkout, sync_ref, expected)
             .context("sync branch moved before materializing conflict checkout")?;
 
         // Prepare the durable `Opening` record before acquiring
@@ -2321,27 +2712,58 @@ pub(super) async fn open_isolated_conflict(
         // pin referenced by a landed `Opening` record (if the rename itself
         // failed, the next sync's sweep removes any unreferenced pin).
         let conflicted_path_count = conflicted_paths.len();
-        let sampled_paths: Vec<String> = conflicted_paths
-            .into_iter()
-            .take(MAX_STORED_CONFLICT_PATH_SAMPLES)
-            .collect();
+        let mut paths = conflicted_paths.into_iter();
+        let sampled_paths: Vec<_> = paths.by_ref().take(MAX_STORED_CONFLICT_PATH_SAMPLES).collect();
+        let additional_task_conflicts = (sampled_paths.len() < conflicted_path_count)
+            .then(|| paths.filter(|path| path.starts_with(".engram/tasks/"))
+                .map(|path| git::task_path(&path)).collect::<Result<BTreeSet<_>>>())
+            .transpose()?;
         let mut state = SyncConflictState {
+            invocation: default_invocation(),
             schema_version: CONFLICT_STATE_SCHEMA_VERSION,
             conflict_id: conflict_id.clone(),
             project_id: project.clone(),
-            remote: remote.to_owned(),
+            remote: options.remote.to_owned(),
             branch: branch.to_owned(),
-            no_push,
+            no_push: options.no_push,
+            include_memories: options.include_memories,
+            origin_machine: options.origin_machine.map(str::to_owned),
             sync_ref: sync_ref.to_owned(),
             local_parent: local_parent.to_owned(),
+            import_parent: import_parent.map(str::to_owned),
             incoming_parent: incoming_parent.to_owned(),
             conflict_worktree: conflict_worktree.clone(),
             include_notes,
             memory_capable_required,
             conflicted_paths: sampled_paths,
             conflicted_path_count,
+            additional_task_conflicts,
+            initial_task_changes: Some(InitialTaskChanges {
+                // The scratch operand may already contain unrelated
+                // incoming edits. Recognize a choice back to the commit
+                // SQLite imports from, even when its final delta is empty.
+                from_local: staged_task_changes(&merge_env, expected).await?,
+                from_incoming: staged_task_changes(&merge_env, incoming_parent).await?,
+            }),
             phase: ConflictPhase::Opening,
             planned_merge_oid: None,
+            publication_head: None,
+            planned_import: None,
+            opening: opening.clone(),
+            comparison: Some(ConflictComparison {
+                validation_base: validation_base.map(str::to_owned),
+                constraint: validation.map(OpeningConstraint::classify),
+                shallow: shallow_bytes.filter(|_| validation_base.is_none())
+                    .map(std::str::from_utf8).transpose()?.map(str::to_owned),
+                omitted: if local_parent == merge_operand || opening.held.is_some() {
+                    BTreeSet::new()
+                } else {
+                    super::task_sync_sync::changed_task_paths(code_checkout, local_parent, merge_operand)?
+                        .iter()
+                        .map(|path| git::task_path(path))
+                        .collect::<Result<_>>()?
+                },
+            }),
             created_at: Utc::now(),
         };
 
@@ -2356,7 +2778,7 @@ pub(super) async fn open_isolated_conflict(
         // external `git update-ref` can race ignore verification, file
         // materialization, or `Opening` -> `Open` persistence.
         let mut ref_guard =
-            HeldSyncRefGuard::acquire(code_checkout, common_git_dir, sync_ref, local_parent)
+            HeldSyncRefGuard::acquire(code_checkout, common_git_dir, sync_ref, expected)
                 .await?;
         let guarded = async {
             #[cfg(test)]
@@ -2439,35 +2861,84 @@ pub(super) async fn open_isolated_conflict(
     created
 }
 
+/// An attached branch included by either parent is safe to leave in place.
+/// Check the same observation inside the SQLite writer, both on the first
+/// publication and when replaying a ref update after a crash.
+pub(super) struct ResolutionCheckout {
+    reference: String,
+    tip: Option<String>,
+    oid_len: usize,
+}
+
+impl ResolutionCheckout {
+    pub(super) async fn observe(repo: &Path, state: &SyncConflictState) -> Result<Self> {
+        let reference = format!("refs/heads/{}", state.branch);
+        let tip = resolve_ref_oid(repo, &reference).await?;
+        ensure!(
+            state.import_parent.is_none() || tip.as_deref() == Some(&state.local_parent),
+            "legacy data branch {reference} changed since the conflict opened. Keep your edits with `{}` and rerun sync",
+            state.abort_command(false)
+        );
+        if let Some(oid) = tip.as_deref()
+            && oid != state.local_parent
+            && !is_ancestor_in(repo, oid, &state.local_parent).await?
+            && !is_ancestor_in(repo, oid, &state.incoming_parent).await?
+        {
+            bail!(
+                "legacy data branch {reference} ({oid}) contains commits outside both parents of conflict {}. Preserve your edits with `{}`, reconcile the legacy commits and rerun sync",
+                state.conflict_id,
+                state.abort_command(false)
+            );
+        }
+        Ok(Self {
+            reference,
+            tip,
+            oid_len: state.local_parent.len(),
+        })
+    }
+
+    pub(super) fn verify(&self) -> RefTxOp<'_> {
+        match self.tip.as_deref() {
+            Some(oid) => RefTxOp::Verify {
+                reference: &self.reference,
+                oid,
+            },
+            None => RefTxOp::VerifyMissing {
+                reference: &self.reference,
+                oid_len: self.oid_len,
+            },
+        }
+    }
+}
+
 /// Validate the agent's text-edited resolution in the isolated directory with
 /// the importer's full commit admission, both-parent memory publication rules,
 /// and the current fetched remote tip's memory immutability and retirement
 /// checks, then fence SQLite admission, pinning, write-ahead intent
 /// (`planned_merge_oid`), and CAS `update-ref` inside one SQLite write
 /// transaction so no concurrent local claim or memory write can slip between
-/// admission and ref publication. Returns `(published_oid, memory_capable,
-/// already_imported_in_tx)`.
+/// admission and ref publication. The caller handles already landed plans
+/// from the pinned commit before entering this editable-file path.
 pub(super) async fn publish_conflict_resolution<F, Fut>(
     code_checkout: &Path,
     common_git_dir: &Path,
     state: &mut SyncConflictState,
     validate_merge_memories: impl Fn(&str, &str, &str) -> Result<()>,
-    validate_remote_memories: F,
-    fenced_import_and_publish: impl FnOnce(&str, bool, &mut dyn FnMut() -> Result<()>) -> Result<()>,
-) -> Result<(String, bool, bool)>
+    validate_remote: F,
+    fenced_import_and_publish: impl FnOnce(
+        &str,
+        bool,
+        &mut dyn FnMut(ImportSummary) -> Result<()>,
+    ) -> Result<()>,
+) -> Result<String>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(String, bool) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
     let admin_dir = sync_admin_dir(common_git_dir)?;
-    let resolve_cmd = format_resolve_conflict_command(
-        &state.conflict_id,
-        &state.remote,
-        &state.branch,
-        state.no_push,
-    );
-    let abort_keep_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, false);
-    let abort_discard_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, true);
+    let resolve_cmd = state.resolve_command(false);
+    let abort_keep_cmd = state.abort_command(false);
+    let abort_discard_cmd = state.abort_command(true);
     if state.phase == ConflictPhase::Opening {
         bail!(
             "conflict {} did not finish materializing its editable directory at {}; inspect any partial files, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
@@ -2476,55 +2947,9 @@ where
         );
     }
 
-    // If an earlier attempt already persisted `planned_merge_oid` before a
-    // crash and that exact commit is already on `sync_ref`, resume strictly
-    // from Git ancestry without inspecting mutable disk.
-    if matches!(
-        state.phase,
-        ConflictPhase::Publishing | ConflictPhase::PublishedAwaitingImport
-    ) && let Some(planned_oid) = state.planned_merge_oid.clone()
-        && let Some(current_tip) = resolve_ref_oid(code_checkout, &state.sync_ref).await?
-    {
-        let planned_landed = current_tip == planned_oid
-            || (commit_exists_in(code_checkout, &planned_oid).await?
-                && is_ancestor_in(code_checkout, &planned_oid, &current_tip).await?);
-        if planned_landed {
-            state.phase = ConflictPhase::PublishedAwaitingImport;
-            save_conflict_state_atomic(common_git_dir, state)?;
-            let basis = directory::committed_folder_basis_in(code_checkout, &current_tip)?
-                .context("published conflict merge commit is missing .engram/project.json")?;
-            return Ok((current_tip, basis.memory_capable, false));
-        }
-        if current_tip != state.local_parent {
-            bail!(
-                "sync reference {} moved from expected local_parent {} to {} while resolving conflict {}; your edited files are preserved at {} — inspect them, run `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
-                state.sync_ref,
-                state.local_parent,
-                current_tip,
-                state.conflict_id,
-                crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
-            );
-        }
-    }
-
-    // Verify the legacy branch contains no commits missing from `local_parent`
-    // for EVERY still-unpublished resolution (both `Open` and unpublished
-    // `Publishing` retries), and pin the observed `legacy_ref` value for the
-    // atomic `sync_ref` CAS transaction below so concurrent legacy commits
-    // cannot slip in between this check and CAS.
-    let legacy_ref = format!("refs/heads/{}", state.branch);
-    let observed_legacy = resolve_ref_oid(code_checkout, &legacy_ref).await?;
-    if let Some(legacy_tip) = observed_legacy.as_deref()
-        && legacy_tip != state.local_parent
-        && !is_ancestor_in(code_checkout, legacy_tip, &state.local_parent).await?
-    {
-        bail!(
-            "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {} ({}) while resolving conflict {}; preserve or reconcile those legacy commits, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), and rerun sync so legacy commits are adopted before re-merging",
-            state.sync_ref,
-            state.local_parent,
-            state.conflict_id,
-        );
-    }
+    let legacy = ResolutionCheckout::observe(code_checkout, state)
+        .await
+        .context(super::task_sync_sync::ResolutionIssue::Publication)?;
 
     let conflicts_root = open_confined_conflicts_root(code_checkout)?.with_context(|| {
         format!(
@@ -2624,17 +3049,23 @@ where
         }
     }
 
-    // Build exact tree and exact 2-parent merge commit [local_parent, incoming_parent].
+    // Never publish the scratch comparison commits. For a held edit
+    // the two real parent IDs can be identical.
     let admitted = files
         .into_iter()
         .map(|(k, v)| (k, Some(v)))
         .collect::<BTreeMap<_, _>>();
     let planned_tree =
         build_tree_from_admitted_paths(code_checkout, &admin_dir, None, &admitted).await?;
+    let parents = [state.local_parent.as_str(), state.incoming_parent.as_str()];
     let planned_merge = commit_tree_in(
         code_checkout,
         &planned_tree,
-        &[&state.local_parent, &state.incoming_parent],
+        if state.local_parent == state.incoming_parent {
+            &parents[1..]
+        } else {
+            &parents
+        },
         "Merge shared project task data",
     )
     .await?;
@@ -2643,7 +3074,7 @@ where
     // full TaskTree graph invariants, all memory layouts/canonical bytes, all
     // evidence packs, unknown entries, and aggregate size limits) BEFORE
     // persisting intent or advancing `sync_ref` via CAS.
-    let resolved_memory_capable = admit_sync_candidate_commit(
+    let resolved_basis = admit_sync_candidate_commit(
         code_checkout,
         &state.project_id,
         &planned_merge,
@@ -2657,11 +3088,11 @@ where
     // plus the current fetched remote tip, BEFORE SQLite import or CAS so
     // selecting one side can never silently drop or alter another parent's or
     // remote's history.
-    let include_memories = resolved_memory_capable || has_memory_files;
+    let include_memories = resolved_basis.memory_capable || has_memory_files;
     if include_memories {
         validate_merge_memories(&state.local_parent, &state.incoming_parent, &planned_merge)?;
-        validate_remote_memories(planned_merge.clone()).await?;
     }
+    validate_remote(planned_merge.clone(), include_memories).await?;
 
     // Fence SQLite task+memory admission, pinning, durable `Publishing`, and
     // CAS `update-ref` inside ONE SQLite `BEGIN IMMEDIATE` write transaction
@@ -2671,28 +3102,19 @@ where
     // + `planned_merge_oid` lets the next sync resume idempotently.
     let planned_pin =
         conflict_planned_pin_ref(&state.project_id, &state.branch, &state.conflict_id);
-    let mut publish_on_admitted = || -> Result<()> {
+    let mut publish_on_admitted = |summary| -> Result<()> {
         pin_ref_sync(code_checkout, &planned_pin, &planned_merge)?;
         state.phase = ConflictPhase::Publishing;
         state.planned_merge_oid = Some(planned_merge.clone());
+        state.planned_import = Some(summary);
         save_conflict_state_atomic(common_git_dir, state)?;
 
-        let legacy_verify = match observed_legacy.as_deref() {
-            Some(tip) => RefTxOp::Verify {
-                reference: &legacy_ref,
-                oid: tip,
-            },
-            None => RefTxOp::VerifyMissing {
-                reference: &legacy_ref,
-                oid_len: state.local_parent.len(),
-            },
-        };
         let tx_ops = [
-            legacy_verify,
+            legacy.verify(),
             RefTxOp::Update {
                 reference: &state.sync_ref,
                 new_oid: &planned_merge,
-                old_oid: &state.local_parent,
+                old_oid: state.import_parent(),
             },
         ];
         if let Err(error) = atomic_sync_ref_tx_sync(code_checkout, &tx_ops) {
@@ -2700,10 +3122,12 @@ where
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "<missing>".to_owned());
-            let current_legacy = resolve_ref_oid_sync(code_checkout, &legacy_ref)
+            let legacy_ref = &legacy.reference;
+            let observed_legacy = &legacy.tip;
+            let current_legacy = resolve_ref_oid_sync(code_checkout, legacy_ref)
                 .ok()
                 .flatten();
-            if current_legacy != observed_legacy {
+            if &current_legacy != observed_legacy {
                 bail!(
                     "cannot publish conflict {} because legacy data branch {legacy_ref} changed concurrently ({:?} -> {:?}, {error:#}); your edited files are preserved at {} — inspect any new legacy commits, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
                     state.conflict_id,
@@ -2716,7 +3140,7 @@ where
                 "cannot publish conflict {} because {} moved from expected local_parent {} to {} ({error:#}); your edited files are preserved at {} — inspect them, cancel with `{abort_keep_cmd}` (or `{abort_discard_cmd}`), then rerun sync",
                 state.conflict_id,
                 state.sync_ref,
-                state.local_parent,
+                state.import_parent(),
                 observed_sync,
                 crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
             );
@@ -2732,7 +3156,7 @@ where
         Ok(())
     };
     fenced_import_and_publish(&planned_merge, include_memories, &mut publish_on_admitted)?;
-    Ok((planned_merge, resolved_memory_capable, true))
+    Ok(planned_merge)
 }
 
 /// Finalize a published conflict after its commit has been imported. Removes
@@ -2757,8 +3181,12 @@ pub(super) async fn finish_published_conflict_cleanup(
         });
     let notice = if worktree_exists {
         Some(format!(
-            "conflict {} was published; resolved editable files were preserved at {} for inspection or manual removal",
+            "conflict {} imported into SQLite at local commit {}. Editable files preserved at {} for inspection or manual removal",
             state.conflict_id,
+            state
+                .planned_merge_oid
+                .as_deref()
+                .context("resolved conflict has no recorded commit")?,
             crate::terminal_error_command(&state.conflict_worktree.display().to_string())
         ))
     } else {
@@ -2790,14 +3218,9 @@ pub(super) async fn abort_isolated_conflict(
     state: &SyncConflictState,
     mode: AbortConflictMode,
 ) -> Result<Option<String>> {
-    let resolve_cmd = format_resolve_conflict_command(
-        &state.conflict_id,
-        &state.remote,
-        &state.branch,
-        state.no_push,
-    );
-    let abort_keep_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, false);
-    let abort_discard_cmd = format_abort_conflict_command(&state.conflict_id, &state.branch, true);
+    let resolve_cmd = state.resolve_command(false);
+    let abort_keep_cmd = state.abort_command(false);
+    let abort_discard_cmd = state.abort_command(true);
     // Refuse to abort a conflict whose planned commit was already published.
     if let Some(planned_oid) = state.planned_merge_oid.as_deref()
         && let Some(current_tip) = resolve_ref_oid(code_checkout, &state.sync_ref).await?
@@ -2950,6 +3373,21 @@ fn parse_check_ignore_z_output(
 #[cfg(test)]
 mod tests {
     use super::parse_check_ignore_z_output;
+
+    #[test]
+    fn opening_constraint_ignores_document_text_in_diagnostics() {
+        use super::OpeningConstraint;
+        use crate::task_sync::TaskSyncRefusal;
+        let error = anyhow::Error::from(
+            TaskSyncRefusal::InvalidGraph
+                .invalid("unknown variant 'dangling parent', expected a lifecycle"),
+        )
+        .context("task title contains a cycle");
+        assert!(matches!(
+            OpeningConstraint::classify(&error),
+            OpeningConstraint::Other
+        ));
+    }
 
     #[test]
     fn check_ignore_z_parser_rejects_non_utf8_negation_pattern() {

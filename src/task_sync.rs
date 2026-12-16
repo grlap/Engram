@@ -519,6 +519,8 @@ pub enum TaskSyncRefusal {
     /// Another export or import holds the data worktree's folder; run this
     /// one again when it finishes.
     FolderBusy,
+    /// A local run must release the task before sync can reconcile its held edit.
+    ActiveRun,
     /// A retained reconciliation candidate currently fences affected admission.
     ReconciliationHeld,
     /// The committed memory component has not been restored on disk.
@@ -590,6 +592,7 @@ task_sync_refusal_codes! {
     GitQueryFailed => "task_sync_git_query_failed",
     BaselineHeadMoved => "task_sync_baseline_head_moved",
     FolderBusy => "task_sync_folder_busy",
+    ActiveRun => "task_sync_active_run",
     ReconciliationHeld => "task_sync_reconciliation_held",
     MemoryExportComponentMissing => "memory_export_component_missing",
     MemoryExportComponentChanged => "memory_export_component_changed",
