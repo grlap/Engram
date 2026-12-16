@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-remote-test-runs-2026-10-31",
+    "revision_id": "b140e2a84a434740a4dd11b283ce8374",
+    "previous": "5d71757ca1234c30bc74ad38a3198bdf",
+    "body_sha256": "7bba160dc28da6f03ceaaf5e2c245ccfa7e81eab6d58dc329753d8bff3f78ec2",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=medium",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-16T05:03:31.259635700Z"
+    }
+  },
+  "body": "Placement plan stated directly by Greg on 2026-12-16 UTC: do coding and partial or focused author checks on DL560 for Engram and TermAl. Run final FULL integration gates on Windows B and Linux-specific checks on DL560 where required. Central handles coordination and existing integration responsibilities.\n\nThe Coordinator checks runner availability and capacity. The Merger owns the integration queue and sends the eligible candidate to the appropriate native Runner. If the preferred host is unavailable or a check requires a particular machine, use an eligible host for that requirement and record the reason on the item. Reuse a qualifying result without repeating the same gate on Central. Platform requirements still apply.\n\nFollow .agents/skills/engram-integration/references/test-refs.md for remote FULL. Record the host, run ID and complete source_id at admission, before and after the run. All three must match the approved input. Placement does not change review, publication or installation authority.\n\nUse the project's registered native session and the approved Git route for remote work. Greg prohibits side-channel SSH or SCP. Report a broken connection to its owner. After a restart or address change, compatible hosts should recover the authenticated link using a stable hostname without manual pairing. See w-89709bab749b / be7d6d3e0d9e4411828d1e7822621c6b.\n\nSend the exact input and command to the runner. The author starts the read-only review on the frozen input. Reuse the original result. Local and remote runs carry equal weight for the same input and purpose under the platform and full-validation requirements in AGENTS.md. The DL560 installation grant is on w-7828ac63767b / 3f6845b33db14f6faa9ba1bc2f0ea06b.\n\nGreg reaffirmed the placement rule in the Coordinator session on 2026-12-15 UTC. Windows B has 96 GB of RAM and is the default host for Windows FULL builds and integration gates for both Engram and TermAl. A blocked runner route is an operational blocker to resolve under the existing host-selection rule.\n\nFor a candidate moving from DL560 to Windows B, use the approved Git test ref and exact committed input, with the Central Merger coordinating the native WinB runner. Return the original result with run ID and source evidence. The domain directory does not imply a direct satellite-to-satellite native wake."
+}

@@ -1,0 +1,32 @@
+{
+  "id": "01a27d37-a647-72c0-a24d-01e5401b3a58",
+  "external_ref": null,
+  "title": "Prevent ordinary task sync from retiring selectively imported tasks absent from an older local tip",
+  "outcome": "Preserve task identity and local planning through a selective import followed by ordinary sync on a divergent host. Provide a supported recovery path for affected stores without losing later local work.",
+  "acceptance": [
+    "A regression covers a task imported from a newer committed folder when the local sync ref lacks it and the remote still includes it. Ordinary sync preserves the task UUID, planning and relationships, including when a separate task is held or refused.",
+    "A retry after interruption or a partial refusal reports the actual applied changes and retains both hosts' edits. Genuine removals on a previously agreed history still follow the documented retirement rules.",
+    "Demonstrate a supported recovery on an isolated affected store with both original UUIDs open, local evidence and later edits accounted for, and two-way sync converging without duplicate tasks or manual database edits."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "data-integrity",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
