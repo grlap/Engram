@@ -1,0 +1,30 @@
+{
+  "id": "01a271f5-3d3a-7750-bc9c-08d2ca98c13e",
+  "external_ref": null,
+  "title": "Project project_memory_heads to eliminate O(K*R) memories replay, absent-head fallback probes, and duplicate live history replays",
+  "outcome": "Eliminate O(K*R) canonical history replay, unindexed memory_heads.version_id joins, absent-head fallback probes, and duplicate live project_memory_history_on replays across project_memory reads and writes using a rebuildable project_memory_heads projection while preserving graph_snapshot load validation, remember historical basis/replay/size admission, and doctor verification.",
+  "acceptance": [
+    "Project project-memory head metadata (revision, first_line, remembered_at_ms, actor_id, actor_context, retiring_target, retiring_target_dropped) into a rebuildable core projection (project_memory_heads + indexes) so unfiltered and FTS-filtered engram memories listings, current-head --full reads, and forget operate in O(K)/O(1) without O(K*R) canonical history replay, 17-column memory_heads cross-checks, or unindexed memory_heads.version_id joins, while dropping the absent-head objects_project_memory_key fallback probe (E-RW-08a/b).",
+    "Preserve on-demand canonical history loading for remember (partial-edit historical basis, historical idempotent replay, pre-commit retained-revision CLI/MCP response-size admission) and historical --revision N reads, and remove duplicate live project_memory_history_on replays from project_memory.rs and project_memory/sync.rs while keeping complete-chain validation in graph_snapshot/load.rs and MemoryProjectionMode::Live (E-RW-08c).",
+    "Keep full canonical chain, head, and project_memory_heads verification in doctor and projection repair, convert the operational manual-SQLite-edit assertions in project_memory/tests.rs (lines 1350-1568) to doctor coverage while preserving tests.rs:1571+ rebuild tests, and verify with focused committed-input tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "sqlite-audit"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a26fdd-8a78-7e81-bff6-cc4524ac2446",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
