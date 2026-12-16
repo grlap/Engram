@@ -1,0 +1,28 @@
+{
+  "id": "01a28119-5baa-7f62-a7c0-e316ed791232",
+  "external_ref": null,
+  "title": "Resolve Clippy advisories in the R50 ordinary sync changes",
+  "outcome": "Clear the changed-path Clippy diagnostics observed in the R50 integration run while preserving ordinary sync behavior and its focused tests.",
+  "acceptance": [
+    "A focused Clippy check covering the affected library and integration-test targets no longer emits the recorded changed-path diagnostics.",
+    "The existing focused ordinary sync and conflict recovery tests pass on the updated candidate."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "clippy",
+    "task-sync"
+  ],
+  "assigned_to": "session-415",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
