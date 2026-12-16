@@ -404,26 +404,106 @@ pub(super) fn selected_addition_on(
     project: &crate::ProjectId,
     task: crate::WorkId,
 ) -> Result<bool, StoreError> {
+    Ok(selected_addition_commit_on(connection, project, task)?.is_some())
+}
+
+fn selected_addition_commit_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    task: crate::WorkId,
+) -> Result<Option<String>, StoreError> {
     let item = match super::super::query::load_work_item(connection, task) {
         Ok(item) => item,
-        Err(StoreError::WorkNotFound(_)) => return Ok(false),
+        Err(StoreError::WorkNotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
     if item.project_id != *project
         || item.created_by.source_tool.as_deref() != Some(super::IMPORT_TOOL)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let origin = lookup(connection, &super::origin_reference(&item.created_by)?)?;
-    let selected = origin.actor.provenance_chain.iter().any(|link| {
-        link.source == crate::task_sync::SELECTED_COMMIT_PROVENANCE
-            && link.relation == crate::domain::ProvenanceRelation::DerivedFrom
-            && link.reference.is_some()
-    });
-    if selected {
-        return Ok(validate_record(connection, &origin)? == task && origin.project_id == *project);
+    let commit = origin
+        .actor
+        .provenance_chain
+        .iter()
+        .find(|link| {
+            link.source == crate::task_sync::SELECTED_COMMIT_PROVENANCE
+                && link.relation == crate::domain::ProvenanceRelation::DerivedFrom
+        })
+        .and_then(|link| link.reference.clone());
+    if commit.is_some()
+        && (origin.project_id != *project
+            || origin.task.id != task
+            || validate_record(connection, &origin)? != item.root_id)
+    {
+        return Err(invalid(BINDING_INVALID));
     }
-    Ok(false)
+    Ok(commit)
+}
+
+/// An addition records its selection at creation. For an existing task
+/// look only at its own revisions since its last ordinary baseline entry.
+/// A later partial import may advance the folder cut without admitting it.
+pub(super) fn selected_commit_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    task: crate::WorkId,
+    previous: Option<&super::baseline::BaselineEntry>,
+) -> Result<Option<String>, StoreError> {
+    use rusqlite::OptionalExtension;
+    let Some(entry) = previous else {
+        return selected_addition_commit_on(connection, project, task);
+    };
+    Ok(connection
+        .query_row(
+            "SELECT json_extract(link.value, '$.reference')
+         FROM work_project_feed_tasks task
+         CROSS JOIN work_feed_entries entry
+           ON entry.feed_kind = 'project' AND entry.feed_id = task.project_id
+           AND entry.position = task.position AND entry.work_id = task.work_id
+         CROSS JOIN objects object ON object.object_id = entry.object_id
+         CROSS JOIN json_each(object.canonical_json, '$.actor.provenance_chain') link
+         WHERE task.project_id = ?1 AND task.work_id = ?2 AND task.position > ?3
+           AND entry.object_kind = 'work_event'
+           AND json_extract(object.canonical_json, '$.actor.source_tool') = ?4
+           AND json_extract(link.value, '$.source') = ?5
+           AND json_extract(link.value, '$.relation') = 'derived_from'
+           AND json_extract(link.value, '$.reference') IS NOT NULL
+         ORDER BY task.position DESC LIMIT 1",
+            rusqlite::params![
+                project.0,
+                task.0.to_string(),
+                entry.position,
+                super::IMPORT_TOOL,
+                crate::task_sync::SELECTED_COMMIT_PROVENANCE,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl SqliteStore {
+    /// Group pending additions and revisions by their selected commit so
+    /// a multi-task selection needs one ancestry check.
+    pub(crate) fn pending_selection_commits(
+        &self,
+        project: &crate::ProjectId,
+        ids: &[crate::WorkId],
+    ) -> Result<BTreeMap<String, Vec<crate::WorkId>>, StoreError> {
+        self.work_read_snapshot(|store| {
+            let connection = &store.connection;
+            let entries = super::baseline::entries(connection, project, ids.iter().copied())?;
+            let mut commits = BTreeMap::<_, Vec<_>>::new();
+            for &id in ids {
+                if let Some(commit) = selected_commit_on(connection, project, id, entries.get(&id))?
+                {
+                    commits.entry(commit).or_default().push(id);
+                }
+            }
+            Ok(commits)
+        })
+    }
 }
 
 /// Doctor-only verification of a restored imported item projection against its

@@ -82,6 +82,18 @@ pub struct FolderHead {
 }
 
 impl FolderHead {
+    /// Compare only planning, as when the selection was recorded. Shared
+    /// notes and activity alone do not turn an older version into a new edit.
+    pub(crate) fn matches_pending_planning(
+        &self,
+        document: &crate::task_sync::TaskDocument,
+    ) -> Result<bool, StoreError> {
+        let Some(Some(expected)) = self.pending.get(&document.id) else {
+            return Ok(false);
+        };
+        Ok(*expected == super::incremental::planning_fingerprint(document.clone())?)
+    }
+
     /// A rebuild without a matched parent must replace the full membership.
     pub(crate) fn rebuild_needs_complete_import(&self) -> bool {
         self.rewritten
@@ -103,6 +115,16 @@ impl FolderHead {
             task_bytes: self.task_bytes,
         })
     }
+}
+
+/// Only ref-only sync retries pending selections against the fetched tip
+/// in the same operation. A manual export must still flag conflicting edits.
+#[derive(Clone, Copy)]
+pub(crate) enum FolderExportTarget<'a> {
+    Checkout(Option<&'a str>),
+    /// The preceding import identified selections and incoming dependents
+    /// that must wait together for the fetched history.
+    SyncRef(&'a BTreeSet<WorkId>),
 }
 
 /// The retained write and the exact commit that was proved to hold it.
@@ -176,10 +198,11 @@ pub struct FolderExportPlan {
     /// since they were held: a rebuild writes this host's version over the
     /// held bytes. Empty on the incremental route, which refuses them.
     pub conflicted: BTreeSet<WorkId>,
-    /// The held tasks that changed here only in what never conflicts, such
-    /// as a note of this host's own: no export rewrites their held bytes, so
-    /// they stay owed to the export after the hold resolves.
+    /// Local changes still owed after export, including changes that depend
+    /// on a selected task whose commit the sync ref has yet to reach.
     pub held_owed: BTreeSet<WorkId>,
+    /// Local edits withheld at export and the pending tasks they depend on.
+    pub(crate) withheld_tasks: BTreeMap<WorkId, WorkId>,
 }
 
 pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result<(), StoreError> {

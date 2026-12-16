@@ -202,10 +202,11 @@ export writes it beside the incremental or rebuilt task files, counting its
 bytes against the folder's size limit and advertising it in the envelope. A
 folder that advertises the memory component refuses an export or import
 without `--include-memories` as `memory_profile_requires_opt_in`. A memory key
-whose historical retirement target is a task the last import holds out of the
-folder, as when another host's removal of it is held, is withheld from the
-export with that reason, since no receiving host could resolve the target. A
-key the folder already holds cannot be withheld, so the export refuses as
+is withheld when a receiving host could not resolve its historical retirement
+target in the folder. This happens when an import holds a removal or when
+sync withholds a local task that depends on a pending selection. In the latter
+case, reconcile the dependency listed in `withheld_tasks` and retry sync.
+A key the folder already holds cannot be withheld, so the export refuses as
 `task_sync_removed_planning`, naming the key and the task, before it writes
 anything: decide the held removal, as the import that held it names, then
 export again.
@@ -289,16 +290,17 @@ files that need attention. Applied changes stay applied; dry run writes nothing.
 On exit `3` the head records the held tasks, and its diff base advances to the
 commit the import read. A first import of a store that applies nothing,
 because every incoming change is held, records neither a baseline nor a head:
-the next import is the same complete one, with its basis. Their incoming bytes stay in the folder: no export,
-the complete route included, rewrites a held task's file, and a complete
-export restores one that went missing from the commit the import read. The
-head also records each held task's local planning document, as a content
-fingerprint taken without this host's own execution activity: a claim and its
-release leave it unchanged. While a held task still has that fingerprint, its
-local planning has not changed and the next import may apply it. One whose
-local planning changed since conflicts with the held bytes: the import holds it
-alone, as `local_planning_changed`, and goes ahead with the rest; the export
-refuses it as `task_sync_import_conflict`, naming the exit: apply the held
+the next import is the same complete one, with its basis. Both incremental
+and complete exports preserve held files unless you explicitly supersede
+a conflict with `--rebuild`. Incremental export also leaves absent paths
+absent. A complete export restores a held file that went missing from the
+commit the import read. The head records a fingerprint of each held task's
+local planning. A claim and its release leave it unchanged. While the
+fingerprint matches, the next import may apply the held edit. If the peer
+withdraws that edit or both hosts reach the same planning, ordinary sync
+can retry even after a local edit. When both edits still compete, import
+holds that task as `local_planning_changed` and goes ahead with the rest.
+Export refuses it as `task_sync_import_conflict`. Apply the held
 edits from the folder to this host's planning first, then `export --rebuild`
 writes this host's version over the held one, stops holding it and lists it as
 `superseded` in its receipt, so the replacement is never silent; a held edit
@@ -311,11 +313,14 @@ planning is unchanged but whose component, in this host's planning or in the
 graph the last import recorded, holds local planning no export has published
 yet stays held as `local_planning_unpublished`, together with any other held
 task that names it, and the rest of the import applies; export and commit
-that planning, and the next import retries them. Only tasks already held are
-held this way, and when the rest would not form a valid graph without them the
-import refuses as before. So the set-aside a divergence refusal names gets
-past its own import beside a held task. A removal another host made is held
-for good once this host has worked on the task. When a task this host changed
+that planning, and the next import retries them. Only tasks already held
+are held this way. If the rest would not form a valid graph without them,
+the import refuses as before. A selection ahead of the imported history
+has a separate hold, `selected_planning_pending`. Recover the selected commit
+locally if needed and retry sync when the incoming history catches up.
+The set-aside a divergence refusal names gets past its own import beside a
+held task. A removal another host made is held for good once this host has
+worked on the task. When a task this host changed
 names such a task, as its parent, prerequisite or replacement, the export
 refuses and names the same export with `--rebuild` added: a rebuild writes
 this host's version of each removed task that a task it writes with this

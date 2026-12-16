@@ -1,5 +1,6 @@
 //! One-cut typed inventory and dense-feed continuity for local preparation.
 
+use super::folder_head::FolderExportTarget;
 use super::{SqliteStore, StoreError, export_on_snapshot, with_origin_scope};
 use crate::task_sync::{
     TaskSyncRefusal,
@@ -122,7 +123,13 @@ impl SqliteStore {
         profile: &ExportProfile,
         rebuild: bool,
     ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
-        self.plan_task_sync_folder_export_with_confirmation(project, profile, rebuild, None, None)
+        self.plan_task_sync_folder_export_with_confirmation(
+            project,
+            profile,
+            rebuild,
+            None,
+            FolderExportTarget::Checkout(None),
+        )
     }
 
     pub(crate) fn plan_task_sync_folder_export_with_confirmation(
@@ -131,7 +138,7 @@ impl SqliteStore {
         profile: &ExportProfile,
         rebuild: bool,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
-        custom_branch: Option<&str>,
+        target: FolderExportTarget<'_>,
     ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
         self.plan_task_sync_folder_export_with_confirmation_mode(
             project,
@@ -139,7 +146,7 @@ impl SqliteStore {
             rebuild,
             confirmation,
             false,
-            custom_branch,
+            target,
         )
     }
 
@@ -150,7 +157,7 @@ impl SqliteStore {
         rebuild: bool,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
         include_memories: bool,
-        custom_branch: Option<&str>,
+        target: FolderExportTarget<'_>,
     ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
         profile.options().validate()?;
         self.work_read_snapshot(|store| {
@@ -162,7 +169,7 @@ impl SqliteStore {
                     rebuild,
                     confirmation,
                     include_memories,
-                    custom_branch,
+                    target,
                 )
             })
         })
@@ -195,7 +202,7 @@ impl SqliteStore {
             selected,
             resolutions,
             None,
-            None,
+            FolderExportTarget::Checkout(None),
         )
     }
 
@@ -211,7 +218,7 @@ impl SqliteStore {
         selected: &BTreeMap<String, crate::task_sync::memories::KeyHistory>,
         resolutions: &BTreeMap<String, crate::task_sync::memories::ImportOptions>,
         confirmation: Option<&super::folder_head::FolderExportConfirmation>,
-        custom_branch: Option<&str>,
+        target: FolderExportTarget<'_>,
     ) -> Result<
         (
             super::folder_head::FolderExportPlan,
@@ -228,7 +235,7 @@ impl SqliteStore {
                     rebuild,
                     confirmation,
                     true,
-                    custom_branch,
+                    target,
                 )?,
                 store.export_task_sync_memories(project, profile, selected, resolutions)?,
             ))
@@ -482,7 +489,7 @@ fn plan_folder_export(
     rebuild: bool,
     confirmation: Option<&super::folder_head::FolderExportConfirmation>,
     include_memories: bool,
-    custom_branch: Option<&str>,
+    target: FolderExportTarget<'_>,
 ) -> Result<super::folder_head::FolderExportPlan, StoreError> {
     let connection = &store.connection;
     let feed = FeedId::Project(project.clone());
@@ -537,10 +544,15 @@ fn plan_folder_export(
             activity_omissions: full.activity_omissions,
             complete: true,
             held_owed,
+            withheld_tasks: BTreeMap::new(),
         });
     }
     let Some((id, head)) = recorded else {
         return Err(TaskSyncRefusal::IncrementalBasisUnavailable.invalid("no recorded folder head"));
+    };
+    let custom_branch = match target {
+        FolderExportTarget::Checkout(branch) => branch,
+        FolderExportTarget::SyncRef(_) => None,
     };
     let rebuild_command = rebuild_export_command(profile, include_memories, custom_branch);
     // The note selection is shared by every host; the origin-machine alias is
@@ -584,17 +596,39 @@ fn plan_folder_export(
     // changed since it was held conflicts with them; a claim or its release
     // changes no planning.
     let pending_tasks = head.pending.keys().copied().collect::<BTreeSet<_>>();
-    let conflicting = held_changed(
+    let mut conflicting = held_changed(
         connection,
         project,
         head.profile.include_notes,
         &head.pending,
         changed.intersection(&pending_tasks).copied(),
-    )?
-    .into_iter()
-    .map(|id| id.0.to_string())
-    .collect::<Vec<_>>();
+    )?;
+    let mut selected = BTreeSet::new();
+    if let FolderExportTarget::SyncRef(holds) = target {
+        selected.extend(holds.intersection(&pending_tasks).copied());
+    } else if !pending_tasks.is_empty() && !changed.is_empty() {
+        let previous =
+            super::baseline::entries(connection, project, pending_tasks.iter().copied())?;
+        for &id in &pending_tasks {
+            if head.pending[&id].is_some()
+                && super::origin::selected_commit_on(connection, project, id, previous.get(&id))?
+                    .is_some()
+            {
+                selected.insert(id);
+            }
+        }
+    }
+    if let Some(id) = conflicting.intersection(&selected).next()
+        && matches!(target, FolderExportTarget::Checkout(_))
+    {
+        return Err(selection_pending(*id, &rebuild_command));
+    }
+    conflicting.retain(|id| !selected.contains(id));
     if !conflicting.is_empty() {
+        let conflicting = conflicting
+            .into_iter()
+            .map(|id| id.0.to_string())
+            .collect::<Vec<_>>();
         return Err(TaskSyncRefusal::ImportConflict.invalid(format!(
             "a task held by the last import changed here too, so this host's version and the other host's held one conflict: {}. Apply the held edits from the folder to this host's planning first, then `{rebuild_command}` writes this host's version over the held one and lists it as superseded; a held edit not applied here is lost. To keep the other host's version as it is, undo the local change and import again",
             conflicting.join(", ")
@@ -653,6 +687,19 @@ fn plan_folder_export(
         }
         exported.insert(work, Some(document));
     }
+    let mut held_owed = changed
+        .intersection(&pending_tasks)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let withheld_tasks =
+        super::closure::graph::selection_dependents(exported.values().flatten(), &selected);
+    for (&child, &selection) in &withheld_tasks {
+        if matches!(target, FolderExportTarget::Checkout(_)) {
+            return Err(selection_pending(selection, &rebuild_command));
+        }
+        exported.remove(&child);
+        held_owed.insert(child);
+    }
     Ok(super::folder_head::FolderExportPlan {
         head: Some((id, head)),
         cut,
@@ -668,8 +715,16 @@ fn plan_folder_export(
         conflicted: BTreeSet::new(),
         // A held task keeps the other host's bytes; what changed here
         // without conflicting stays owed until the hold resolves.
-        held_owed: changed.intersection(&pending_tasks).copied().collect(),
+        held_owed,
+        withheld_tasks,
     })
+}
+
+fn selection_pending(id: WorkId, rebuild_command: &str) -> StoreError {
+    TaskSyncRefusal::ImportConflict.invalid(format!(
+        "selected task {} is still pending ordinary admission. Sync the branch containing its selected commit, resolve any reported holds, then retry export. If the commit is lost, preserve both histories and reconcile them before using `{rebuild_command}`, which can overwrite held planning with local versions",
+        id.0
+    ))
 }
 
 const FINGERPRINT_ALIAS: &str = "fingerprint";

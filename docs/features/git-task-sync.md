@@ -123,10 +123,13 @@ after the normal task graph and memory checks. A task from that set can remain
 held by its active run when sync confirms its own export. When a fetched tip
 advances, including after a rejected push, that allowance survives the merge
 only for previously held task files whose contents or absence are unchanged
-from the pre-merge local tip. Fresh imports still stop on other hold reasons.
-If holds remain after sync, it exits 3 and lists
-them in `held_tasks` in the JSON receipt. If the final local candidate matches
-the fetched remote commit, sync skips the push and reports `pushed: false`.
+from the pre-merge local tip. A separate `selected_planning_pending` hold
+can follow an older file across a fast-forward when the incoming history
+shows that the selection is still ahead. Fresh imports stop on other hold reasons.
+Sync exits 3 if the JSON receipt lists any pending imports in `held_tasks`
+or dependent local changes in `withheld_tasks`. The receipt omits empty lists.
+If the final local candidate matches the fetched remote commit, sync skips
+the push and reports `pushed: false`.
 Equal `local_head` and `remote_head` leave no commit to push for that receipt.
 `--no-push` also skips the push. If sync runs a push and Git reports success,
 `pushed: true` records that result. Git can report success when it discovers
@@ -172,9 +175,11 @@ inspection or attestation. The folder import applies committed task-file
 deletions that reconcile without conflict and permanently retires the task IDs.
 When removals need confirmation before apply, use the
 [manual exchange route](../skills/engram-use/references/task-sync-manual.md#manual-refresh-bidirectional-exchange-and-recovery).
-Compare changed paths and statuses against the last imported commit, confirm
-authorization for every removal ID, and dry-run the same committed import
-before applying it. The import preview alone does not identify the removals.
+Check deletions since the last ordinary import and compare every UUID marked
+`applied` in the full dry run with the exact candidate's task paths. A
+selectively imported task can be absent from both trees. Confirm authorization
+for every deletion and every applied UUID missing from the candidate before
+applying the same import.
 Even with `--no-push`, ordinary sync can apply changes before returning.
 A fetched commit must match the enrolled project and notes profile before
 sync merges it. If this host has only imported a notes-enabled folder, supply
@@ -1220,6 +1225,58 @@ If you edit an imported task before that ordinary import, the import keeps
 your edit for the next export when the committed planning still matches the
 version you selected. A competing change to that task can still require
 conflict resolution.
+
+When the local sync tip predates a selected addition or revision, sync
+keeps the task UUID, local edits and dependent changes pending.
+If the remote has not caught up either, the receipt lists the selected task
+under `held_tasks` with reason `selected_planning_pending`. Incoming tasks
+that depend on the selection wait with it. If an incoming memory needs a
+task that is still waiting to be created, its key appears in the task's hold
+detail. Import reports that key as `deferred` and retries it with the task,
+even when the memory files have not changed. A sibling branch that still
+carries older planning can undo selected fields even if it changed a
+different field. Sync holds those versions until the histories agree or
+you reconcile the branches. With multiple best common ancestors, a
+different sibling version can advance the task only if all those ancestors
+carry the selected planning. If the selected commit is unavailable locally,
+that selection and its dependents wait while unrelated changes can proceed.
+
+For each dependent local edit, `withheld_tasks` gives its UUID in `task`
+and the UUID of a pending dependency in `blocked_by`. The receipt lists
+memories missing their retirement targets in `withheld_memories`.
+Sync exits 3 when either `held_tasks` or `withheld_tasks` has entries.
+A successful push may include other changes while these remain local.
+If the preview commit is missing locally, recover it from its original
+repository or an available branch. A matching task on a different branch
+can still wait until the local repository has the selected commit. Retry
+the original sync once the incoming history can reconcile the selection.
+If a dependent stayed held during an active run and the peer withdrew the
+unapplied change, sync keeps your local edit and exports it on retry.
+Reconcile the selection before manually exporting a dependent change.
+If the selection cannot be recovered, preserve both histories and reconcile
+them before using `export --rebuild`, which can replace held planning with
+local versions. A later removal follows the ordinary retirement rules
+when the incoming branch descends from the selection or a common
+ancestor already contained the task. For confirmation before applying a
+removal, follow the [exact-candidate import steps](../skills/engram-use/references/task-sync-manual.md#preview-and-import-an-exact-candidate)
+even if the ordinary Git diff shows no deletion.
+
+If an earlier build already retired a UUID in error, preserve the affected
+store and its unpublished Git history. Check `engram doctor` and take a
+verified local backup. A successful check confirms that the stored history
+is consistent. It does not undo a retirement. Restore a verified pre-incident
+backup in an isolated home with the same project and a separate checkout.
+Keep the original store offline during recovery. Reconcile the selected
+commit and any later peer changes there. Compare the original and recovered
+histories, replay later local planning through the work commands and retain
+the original evidence with its attribution. A new note may reference that
+evidence but cannot replace its verification credit. Use `--no-push` to prepare
+locally after accounting for any incoming removals. Check each affected
+task and dependent against the retained evidence for its original UUID
+and relationships. Verify the remaining holds, withheld changes and a
+clean `doctor` result before resuming publication. If there is no suitable
+backup or local history cannot be reconciled, preserve the originals and
+stop for operator review.
 
 If a parent, prerequisite or replacement is missing locally, include its
 UUID in the same selection. If a referenced task differs locally, reconcile

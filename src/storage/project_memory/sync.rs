@@ -1,6 +1,7 @@
 //! Project-memory text exchange through the ordinary local write invariants.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use super::{
     ActorContext, CanonicalObject, ForgetProjectMemoryRequest,
@@ -594,7 +595,13 @@ impl SqliteStore {
             &mut self.connection,
             "project memory write admission",
         )?;
-        let outcome = Self::import_project_memory_sync_on(&transaction, request)?;
+        let ControlFlow::Continue(outcome) =
+            Self::import_project_memory_sync_on(&transaction, request, &BTreeMap::new())?
+        else {
+            return Err(invalid(
+                "standalone memory import cannot defer a task target",
+            ));
+        };
         if request.dry_run {
             transaction.rollback()?;
         } else {
@@ -608,7 +615,8 @@ impl SqliteStore {
     pub(crate) fn import_project_memory_sync_on(
         transaction: &rusqlite::Transaction<'_>,
         request: &ImportRequest<'_>,
-    ) -> Result<ImportOutcome, StoreError> {
+        pending_targets: &BTreeMap<crate::WorkId, String>,
+    ) -> Result<ControlFlow<crate::WorkId, ImportOutcome>, StoreError> {
         request.selected.validate()?;
         let selected = request.selected;
         validate_project_memory_authorization(request.session_id, request.actor)?;
@@ -718,7 +726,7 @@ impl SqliteStore {
             {
                 if selected_is_local_prefix(selected, &history)? {
                     outcome.duplicate = true;
-                    return Ok(outcome);
+                    return Ok(ControlFlow::Continue(outcome));
                 }
                 let mut native = Vec::new();
                 let mut previous = None;
@@ -736,16 +744,23 @@ impl SqliteStore {
                         unseen_revisions: chain[prefix..].to_vec(),
                         remedy: memories::retirement_remedy(&selected.key),
                     });
-                    return Ok(outcome);
+                    return Ok(ControlFlow::Continue(outcome));
                 }
                 return Err(StoreError::ProjectMemoryRetired(selected.key.clone()));
             }
-            validate_targets(transaction, selected)?;
+            // Every target must still validate. Only a missing local task
+            // proved present and deferred by this same import may wait.
+            let waiting = validate_targets(transaction, selected, pending_targets)?;
             let Head::Active { chain } = &selected.head else {
                 unreachable!()
             };
             let mut current = history.len() as u64;
             let start = import_start(transaction, request, &history, &mut current)?;
+            // Compare histories before deferring. A conflicting key must
+            // still refuse even when one of its targets is waiting.
+            if let Some(target) = waiting {
+                return Ok(ControlFlow::Break(target));
+            }
             for id in &chain[start..] {
                 apply_revision(transaction, request, &selected.revisions[id], current)?;
                 current += 1;
@@ -756,21 +771,29 @@ impl SqliteStore {
                 - history.len();
             outcome.duplicate = outcome.appended_revisions == 0;
         }
-        Ok(outcome)
+        Ok(ControlFlow::Continue(outcome))
     }
 }
 
 fn validate_targets(
     transaction: &rusqlite::Transaction<'_>,
     selected: &KeyHistory,
-) -> Result<(), StoreError> {
+    pending_targets: &BTreeMap<crate::WorkId, String>,
+) -> Result<Option<crate::WorkId>, StoreError> {
     use crate::domain::{
         ProjectMemoryRetiringTarget as Target, ProjectMemoryRetiringTargetInput as Input,
     };
+    let mut waiting = None;
     for value in selected.revisions.values() {
         let Some(target) = &value.provenance.retiring_target else {
             continue;
         };
+        if let Target::Local { work_id, work_ref } = target
+            && pending_targets.get(work_id) == Some(work_ref)
+        {
+            waiting = Some(*work_id);
+            continue;
+        }
         let input = match target {
             Target::Local { work_id, .. } => Input::Local {
                 work_ref: work_id.0.to_string(),
@@ -789,7 +812,7 @@ fn validate_targets(
             ));
         }
     }
-    Ok(())
+    Ok(waiting)
 }
 
 fn import_start(

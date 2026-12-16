@@ -27,15 +27,16 @@ pub(crate) use work::task_sync::folder::folder_apply_projection;
 #[cfg(test)]
 pub(crate) use work::task_sync::folder::folder_apply_summary;
 pub use work::task_sync::folder::{TaskSyncFolderApply, TaskSyncFolderExport};
-pub(crate) use work::task_sync::folder_head::FolderExportConfirmation;
 pub use work::task_sync::folder_head::{
     FolderDisk, FolderExportPlan, FolderHead, FolderHeadReason, FolderSource,
 };
+pub(crate) use work::task_sync::folder_head::{FolderExportConfirmation, FolderExportTarget};
 pub use work::task_sync::folder_import::{
     FolderCompleteApply, FolderDeltaApply, FolderDeltaOutcome, FolderImportApplied,
 };
 pub(crate) use work::task_sync::folder_import::{
-    FolderDeltaBasis, LegacyFolderWrites, OwnedRebuildSource, is_local_planning_freshness_refusal,
+    FolderDeltaBasis, LegacyFolderWrites, OwnedRebuildSource, PendingSelections,
+    is_local_planning_freshness_refusal,
 };
 pub(crate) use work::task_sync::ledger::custody::Observed as TaskSyncCustodyObservation;
 pub(crate) use work::task_sync::ledger::origin_repositories_on as task_sync_origin_repositories_on;

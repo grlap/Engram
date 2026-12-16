@@ -25,7 +25,7 @@ use crate::{
     WorkId,
     storage::{
         FolderDeltaApply, FolderDeltaBasis, FolderDisk, FolderExportConfirmation, FolderHead,
-        FolderSource, LegacyFolderWrites, TaskSyncImportResult,
+        FolderSource, LegacyFolderWrites, PendingSelections, TaskSyncImportResult,
     },
     task_sync::{
         TaskDocument, TaskSyncRefusal,
@@ -145,6 +145,7 @@ struct SelectedImport {
     bytes_after: u64,
     prior_members: BTreeMap<WorkId, [u8; 32]>,
     changes: TaskChanges,
+    selections: PendingSelections,
     legacy: Option<LegacyFolderWrites>,
     memories: BTreeMap<String, KeyHistory>,
     memory_bytes: u64,
@@ -890,6 +891,7 @@ impl LocalWorkService {
                 &BTreeMap::new(),
                 comparisons,
                 &writes.uncertain_notes,
+                &selection.selections,
                 |outcome| {
                     verify_sync_ref()?;
                     if let Some(hook) = before_commit {
@@ -1609,6 +1611,7 @@ impl LocalWorkService {
                 &resolutions,
                 comparisons,
                 &writes.uncertain_notes,
+                &selection.selections,
                 |_| {
                     data.check_head()?;
                     Self::require_legacy_checkout_not_behind_sync_ref(data)
@@ -1625,6 +1628,115 @@ impl LocalWorkService {
             memory_partial: outcome.memory_partial,
             rebuild_profile: Some(outcome.head.profile),
         })
+    }
+
+    // Both readers include every pending path, even when Git reports no
+    // change. Decide against the same incoming commit before taking the
+    // writer lock. Keep the original delta for membership and byte counts.
+    fn selection_holds(
+        &self,
+        repo: &Path,
+        head: &FolderHead,
+        delta: &git::VerifiedTaskDelta,
+        retry_documents: &TaskChanges,
+        now: DateTime<Utc>,
+    ) -> Result<PendingSelections> {
+        let pending: Vec<_> = head
+            .pending
+            .iter()
+            .filter_map(|(&id, fingerprint)| fingerprint.as_ref().map(|_| id))
+            .collect();
+        if pending.is_empty() {
+            return Ok(PendingSelections::default());
+        }
+        let commits = self
+            .read_store_at(now)?
+            .pending_selection_commits(&head.project_id, &pending)?;
+        let mut selections = PendingSelections::from_previous(
+            commits.values().flatten().copied().collect(),
+            head.pending
+                .keys()
+                .filter_map(|id| match delta.changed.get(id) {
+                    Some(change) => change.before.as_ref(),
+                    None => retry_documents.get(id).and_then(Option::as_ref),
+                }),
+        );
+        let incoming = &delta.incoming_commit;
+        let mut by_base = BTreeMap::<String, Vec<WorkId>>::new();
+        let mut missing = BTreeMap::new();
+        let mut differing = BTreeMap::new();
+        for (commit, tasks) in &commits {
+            let Some(bases) =
+                crate::task_sync::data_worktree::selection_bases(repo, commit, incoming)?
+            else {
+                for &task in tasks {
+                    selections.deferred.insert(task, format!("selected commit {commit} is unavailable. Fetch the branch containing it and retry sync"));
+                }
+                continue;
+            };
+            if bases.contains(commit) {
+                continue;
+            }
+            if bases.contains(incoming) {
+                for &task in tasks {
+                    selections.deferred.insert(task, format!("this tip predates selected commit {commit}. Sync the branch containing the selection once published"));
+                }
+                continue;
+            }
+            let mut compare = Vec::new();
+            for &task in tasks {
+                let change = delta
+                    .changed
+                    .get(&task)
+                    .map(|change| &change.after)
+                    .or_else(|| retry_documents.get(&task))
+                    .context("missing pending task in committed folder comparison")?;
+                match change {
+                    Some(doc) if head.matches_pending_planning(doc)? => continue,
+                    Some(_) => {
+                        differing.insert(task, commit);
+                    }
+                    None => {
+                        missing.insert(task, commit);
+                    }
+                }
+                compare.push(task);
+            }
+            if !compare.is_empty() {
+                for base in bases {
+                    by_base.entry(base).or_default().extend(&compare);
+                }
+            }
+        }
+
+        // Batch all selection groups that share a base. Any prior membership
+        // proves a real removal. A different sibling version is safe only
+        // when all best bases agree with the selection: otherwise the sibling
+        // can still be carrying an older field from one of the other bases.
+        let mut unchanged = BTreeSet::new();
+        for (base, ids) in by_base {
+            let members = git::read_tasks_at(repo, &head.project_id, &base, ids, GIT_DEADLINE)?;
+            for (id, member) in members {
+                if let Some(doc) = member {
+                    if missing.remove(&id).is_some() {
+                        continue;
+                    }
+                    if differing.contains_key(&id) && head.matches_pending_planning(&doc)? {
+                        unchanged.insert(id);
+                        continue;
+                    }
+                }
+                if let Some(commit) = differing.remove(&id) {
+                    selections.deferred.insert(id, format!("common base {base} does not carry the selected planning. Reconcile the branch containing {commit} with the incoming branch and retry sync"));
+                }
+            }
+        }
+        for (task, commit) in missing.into_iter().chain(differing) {
+            if !unchanged.contains(&task) {
+                selections.deferred.insert(task, format!("this history does not establish a successor to the selected planning. Reconcile the branch containing {commit} with the incoming branch and retry sync"));
+            }
+        }
+        Ok(selections)
     }
 
     #[allow(
@@ -1703,6 +1815,7 @@ impl LocalWorkService {
                     }
                     _ => true,
                 });
+        let selections = self.selection_holds(repo, head, &delta, &read.held, now)?;
         let mut changes = delta
             .changed
             .into_iter()
@@ -1711,6 +1824,7 @@ impl LocalWorkService {
         changes.extend(read.held);
         changes.extend(read.resolved_incoming);
         Ok(SelectedImport {
+            selections,
             root: delta.root,
             added: read.added,
             removed: read.removed,
@@ -1859,6 +1973,7 @@ impl LocalWorkService {
             }
         }
         let mut shared = BTreeMap::new();
+        let selections = self.selection_holds(repo, head, &delta, &versions.incoming, now)?;
         let mut written = versions.published;
         let mut changes = TaskChanges::new();
         let mut added = 0;
@@ -1907,6 +2022,7 @@ impl LocalWorkService {
                 .or_insert_with(|| versions.incoming[id].clone());
         }
         Ok(SelectedImport {
+            selections,
             root: delta.root,
             added,
             removed,

@@ -30,8 +30,8 @@ use crate::{
     task_sync::{
         TaskSyncRefusal,
         data_worktree::{
-            self, DataWorktree, IgnorePolicySource, IsolatedMergeEnv, RefTxOp,
-            admit_tree_structure_and_bounds_in, atomic_sync_ref_tx_sync,
+            self, DataWorktree, IgnorePolicySource, IsolatedMergeEnv, MAX_RECURSIVE_MERGE_BASES,
+            RefTxOp, admit_tree_structure_and_bounds_in, atomic_sync_ref_tx_sync,
             build_tree_from_admitted_paths, check_added_paths_not_ignored_in, check_commit_in,
             check_ref_at, check_sync_branch_name, commit_exists_in, commit_tree_in,
             committed_memories_tree_oid_in, ensure_direct_ref_in, filter_and_merge_overrides_in,
@@ -61,7 +61,6 @@ enum PrefetchedRemote {
 
 const DROPPED_MEMORY_PROFILE: &str =
     "the data history drops its memory profile. Restore the profile before syncing";
-const MAX_RECURSIVE_MERGE_BASES: usize = 64;
 
 /// Format the local unattached sync reference for `branch`.
 #[must_use]
@@ -79,6 +78,13 @@ pub struct FolderSyncOptions<'a> {
     pub conflict_action: SyncConflictAction<'a>,
 }
 
+/// A local edit withheld because its dependency is still pending.
+#[derive(Debug, Serialize)]
+pub struct WithheldTask {
+    pub task: WorkId,
+    pub blocked_by: WorkId,
+}
+
 /// Terminal observation of an ordinary sync.
 #[derive(Debug, Serialize)]
 pub struct FolderSyncReceipt {
@@ -89,6 +95,9 @@ pub struct FolderSyncReceipt {
     pub held_tasks: Vec<TaskSyncTaskResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub withheld_memories: Vec<WithheldKey>,
+    /// Local edits still owed because they depend on a pending selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withheld_tasks: Vec<WithheldTask>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_notice: Option<String>,
 }
@@ -291,6 +300,7 @@ impl LocalWorkService {
                 pushed: false,
                 held_tasks: Vec::new(),
                 withheld_memories: Vec::new(),
+                withheld_tasks: Vec::new(),
                 conflict_notice: notice,
             });
         }
@@ -793,8 +803,14 @@ impl LocalWorkService {
             .as_ref()
             .filter(|(oid, _)| oid == &sync_tip)
             .map(|(_, map)| map);
-        let mut withheld_memories = self
-            .export_sync_ref(
+        // A held peer edit can have been withdrawn since our local tip.
+        // Keep the conflict intact until the fetched candidate has gone
+        // through normal admission. Never export or push against it first.
+        let compare_fetched = held_tasks.iter().any(changed_held_planning);
+        let (mut withheld_memories, mut withheld_tasks) = if compare_fetched {
+            (Vec::new(), Vec::new())
+        } else {
+            self.export_sync_ref(
                 &code_checkout,
                 &common_git_dir,
                 options.branch,
@@ -809,7 +825,8 @@ impl LocalWorkService {
                 comparisons.as_deref_mut(),
                 &mut verified_memory_tree,
             )
-            .await?;
+            .await?
+        };
 
         for _ in 0..2 {
             let incoming = match std::mem::replace(&mut first_fetch, PrefetchedRemote::Unfetched) {
@@ -869,9 +886,12 @@ impl LocalWorkService {
                 }
                 held_tasks = imported_held.clone();
             }
+            if held_tasks.iter().any(changed_held_planning) {
+                return Err(format_unapplied_import_error(&[], false, &held_tasks)?);
+            }
             if merged_outcome.is_some() || (options.include_memories && !sync_memories) {
                 sync_memories |= options.include_memories;
-                withheld_memories = self
+                (withheld_memories, withheld_tasks) = self
                     .export_sync_ref(
                         &code_checkout,
                         &common_git_dir,
@@ -912,6 +932,7 @@ impl LocalWorkService {
                     pushed: false,
                     held_tasks,
                     withheld_memories,
+                    withheld_tasks,
                     conflict_notice,
                 });
             }
@@ -953,6 +974,7 @@ impl LocalWorkService {
                     pushed: true,
                     held_tasks,
                     withheld_memories,
+                    withheld_tasks,
                     conflict_notice,
                 });
             }
@@ -1650,7 +1672,7 @@ impl LocalWorkService {
                             && !task_hold_admitted(task, None)
                     })
                     .collect();
-                if outcome.memory_partial || !rejected_tasks.is_empty() {
+                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
                     let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
                     bail!(
                         "legacy descendant commit {candidate_legacy} failed pre-CAS importer admission: {reason}"
@@ -1854,7 +1876,7 @@ impl LocalWorkService {
                             && !task_hold_admitted(task, None)
                     })
                     .collect();
-                if outcome.memory_partial || !rejected_tasks.is_empty() {
+                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
                     let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
                     bail!(
                         "legacy migration commit {tip} failed pre-CAS importer admission: {reason}"
@@ -2211,8 +2233,11 @@ impl LocalWorkService {
             .into_iter()
             .filter(|task| task.status != TaskSyncTaskStatus::Applied)
             .collect::<Vec<_>>();
-        if !receipt.memory_partial
-            && unapplied_tasks_admitted(unapplied_tasks.iter(), confirming_holds)
+        if !memory_refused(&receipt.memories)
+            && unapplied_tasks.iter().all(|task| {
+                task_hold_admitted(task, confirming_holds)
+                    || (known_basis.is_some() && changed_held_planning(task))
+            })
         {
             return Ok(unapplied_tasks);
         }
@@ -2241,8 +2266,13 @@ impl LocalWorkService {
         held_tasks: &mut Vec<TaskSyncTaskResult>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
-    ) -> Result<Vec<WithheldKey>> {
+    ) -> Result<(Vec<WithheldKey>, Vec<WithheldTask>)> {
         let now = Utc::now();
+        let selection_holds = held_tasks
+            .iter()
+            .filter(|row| row.reason.as_deref() == Some("selected_planning_pending"))
+            .map(|row| row.task)
+            .collect();
         let plan = self.plan_sync_ref_export_with_basis(
             repo,
             sync_ref,
@@ -2251,10 +2281,11 @@ impl LocalWorkService {
             include_memories,
             known_basis,
             known_memories,
+            &selection_holds,
             now,
         )?;
         let Some(planned) = plan.admitted else {
-            return Ok(plan.withheld);
+            return Ok((plan.withheld, plan.withheld_tasks));
         };
         let admin_dir = sync_admin_dir(common_git_dir)?;
         // Enforce effective committed `.engram/.gitignore` and repo ignore
@@ -2386,7 +2417,7 @@ impl LocalWorkService {
         )?;
         remove_export_intent(common_git_dir, &self.project_id, branch)?;
         let _ = unpin_export_planned_commit(repo, &self.project_id, branch).await;
-        Ok(plan.withheld)
+        Ok((plan.withheld, plan.withheld_tasks))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2420,17 +2451,19 @@ impl LocalWorkService {
         } else {
             None
         };
-        let read_memories = include_memories && memories_changed;
-        let cached_bytes = if include_memories && !read_memories {
+        // A previous partial import may have deferred a key until its
+        // task arrives. Unchanged Git bytes alone cannot confirm admission.
+        let cached_bytes = if memories_changed {
+            None
+        } else {
             incoming_memories_oid.as_ref().and_then(|oid| {
                 verified_memory_tree
                     .as_ref()
                     .filter(|(cached_oid, _)| cached_oid == oid)
                     .map(|(_, bytes)| *bytes)
             })
-        } else {
-            None
         };
+        let read_memories = include_memories && cached_bytes.is_none();
         let full_admitted = std::cell::Cell::new(false);
         let retirement_checked = std::cell::Cell::new(false);
         let (receipt, memory_bytes) = self.import_and_publish_merge_from_ref(
@@ -2472,23 +2505,18 @@ impl LocalWorkService {
                     .iter()
                     .filter(|task| task.status != TaskSyncTaskStatus::Applied)
                     .collect::<Vec<_>>();
-                // Fast-forward accepts valid remote commits whose only
-                // unapplied tasks are local retained-planning holds
-                // (`local_planning_unpublished` or `active_run`) so the ref
-                // advances and SQLite records those holds atomically under the
-                // retained-planning protocol.
+                // A fast-forward also records a new active run hold atomically
+                // with the ref advance. The post-import check still reports it.
                 let fast_forward_rejected: Vec<&TaskSyncTaskResult> = unapplied_tasks
                     .iter()
                     .copied()
                     .filter(|task| {
-                        !(task.status == TaskSyncTaskStatus::Held
-                            && matches!(
-                                task.reason.as_deref(),
-                                Some("local_planning_unpublished" | "active_run")
-                            ))
+                        !(task_hold_admitted(task, None)
+                            || (task.status == TaskSyncTaskStatus::Held
+                                && task.reason.as_deref() == Some("active_run")))
                     })
                     .collect();
-                if outcome.memory_partial || !fast_forward_rejected.is_empty() {
+                if memory_refused(&outcome.memories) || !fast_forward_rejected.is_empty() {
                     let reason = first_outcome_unapplied_reason(
                         &outcome.memories,
                         fast_forward_rejected,
@@ -2542,7 +2570,7 @@ impl LocalWorkService {
             .into_iter()
             .filter(|task| task.status != TaskSyncTaskStatus::Applied)
             .collect::<Vec<_>>();
-        if !receipt.memory_partial
+        if !memory_refused(&receipt.memories)
             && unapplied_tasks_admitted(unapplied_tasks.iter(), confirming_holds)
         {
             return Ok(unapplied_tasks);
@@ -2615,8 +2643,8 @@ impl LocalWorkService {
                             && !task_hold_admitted(task, confirming_holds)
                     })
                     .collect();
-                if outcome.memory_partial || !rejected_tasks.is_empty() {
-                    direct_failure = !outcome.memory_partial
+                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
+                    direct_failure = !memory_refused(&outcome.memories)
                         && rejected_tasks
                             .iter()
                             .all(|task| task.status == TaskSyncTaskStatus::Held);
@@ -2811,6 +2839,22 @@ fn is_local_merge_contention_error(err: &anyhow::Error) -> bool {
     })
 }
 
+fn changed_held_planning(task: &TaskSyncTaskResult) -> bool {
+    task.status == TaskSyncTaskStatus::Held
+        && task.reason.as_deref() == Some("local_planning_changed")
+}
+
+// A deferred key follows its task hold. It keeps memory_partial true so
+// the next candidate reads the tree again even if no memory files changed.
+fn memory_refused(memories: &[KeyImportResult]) -> bool {
+    memories.iter().any(|row| {
+        matches!(
+            row,
+            KeyImportResult::Refused { .. } | KeyImportResult::ConcurrentRetirement { .. }
+        )
+    })
+}
+
 fn format_unapplied_import_error(
     memories: &[KeyImportResult],
     memory_partial: bool,
@@ -2820,6 +2864,15 @@ fn format_unapplied_import_error(
     for result in memories {
         let (key, reason) = match result {
             KeyImportResult::Applied { .. } => continue,
+            KeyImportResult::Deferred { key, target } => {
+                writeln!(
+                    memory_issues,
+                    "{} (waiting for task {})",
+                    super::terminal_error_line(key),
+                    target.0
+                )?;
+                continue;
+            }
             KeyImportResult::Refused { key, reason } => (key, reason),
             KeyImportResult::ConcurrentRetirement { key, remedy, .. } => (key, remedy),
         };
@@ -2880,16 +2933,18 @@ enum MergeDryRunFailure {
     Other(anyhow::Error),
 }
 
-/// Atomic hold check shared by post-import and pre-CAS merge admission:
-/// `None` admits only `local_planning_unpublished`; `Some(allowed)` admits
-/// `local_planning_unpublished | active_run` only for tasks in `allowed`.
+/// The committed reader proves a pending selection against Git history.
+/// A confirming import also checks that other holds were already allowed
+/// for these paths. A fresh import cannot admit an active run hold.
 fn task_hold_admitted(
     task: &TaskSyncTaskResult,
     confirming_holds: Option<&BTreeSet<WorkId>>,
 ) -> bool {
     task.status == TaskSyncTaskStatus::Held
         && match (confirming_holds, task.reason.as_deref()) {
-            (None, Some("local_planning_unpublished")) => true,
+            (_, Some("selected_planning_pending")) | (None, Some("local_planning_unpublished")) => {
+                true
+            }
             (Some(allowed), Some("local_planning_unpublished" | "active_run")) => {
                 allowed.contains(&task.task)
             }
@@ -2912,7 +2967,7 @@ fn first_outcome_unapplied_reason<'a>(
     rejected_tasks: impl IntoIterator<Item = &'a TaskSyncTaskResult>,
 ) -> String {
     let first_memory = memories.iter().find_map(|result| match result {
-        KeyImportResult::Applied { .. } => None,
+        KeyImportResult::Applied { .. } | KeyImportResult::Deferred { .. } => None,
         KeyImportResult::Refused { key, reason } => Some(format!("memory `{key}`: {reason}")),
         KeyImportResult::ConcurrentRetirement { key, remedy, .. } => {
             Some(format!("memory `{key}`: {remedy}"))

@@ -128,6 +128,31 @@ pub struct FolderImportApplied {
     pub memory_partial: bool,
 }
 
+/// Transient evidence from the committed reader. The old pending paths
+/// identify dependents even if the incoming tip withdraws their links.
+#[derive(Default)]
+pub(crate) struct PendingSelections {
+    selected: BTreeSet<WorkId>,
+    prior_dependents: BTreeSet<WorkId>,
+    pub(crate) deferred: BTreeMap<WorkId, String>,
+}
+
+impl PendingSelections {
+    pub(crate) fn from_previous<'a>(
+        selected: BTreeSet<WorkId>,
+        pending_documents: impl Iterator<Item = &'a TaskDocument>,
+    ) -> Self {
+        let prior_dependents = graph::selection_dependents(pending_documents, &selected)
+            .into_keys()
+            .collect();
+        Self {
+            selected,
+            prior_dependents,
+            deferred: BTreeMap::new(),
+        }
+    }
+}
+
 /// One incremental folder import, read from a verified Git delta.
 pub struct FolderDeltaApply<'a> {
     pub project: &'a ProjectId,
@@ -310,6 +335,7 @@ impl SqliteStore {
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
+            &PendingSelections::default(),
             |_| Ok(()),
         )
     }
@@ -328,6 +354,7 @@ impl SqliteStore {
         resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
         comparisons: Option<&mut TaskComparisonOutput>,
         uncertain_notes: &BTreeMap<WorkId, BTreeSet<ObjectId>>,
+        selection_holds: &PendingSelections,
         check_tip: impl FnOnce(&FolderDeltaOutcome) -> Result<(), E>,
     ) -> Result<FolderDeltaOutcome, E> {
         super::folder::validate_memory_selection(
@@ -363,6 +390,7 @@ impl SqliteStore {
                 custom_branch,
                 resolutions,
                 comparisons,
+                selection_holds,
             )
         })?;
         let admitted = baseline::entries(
@@ -396,6 +424,17 @@ impl SqliteStore {
         }
         // Memories follow the tasks they may depend on, in the same
         // transaction and under the same dry-run rollback.
+        let mut pending_targets = BTreeMap::new();
+        if !request.memories.is_empty() && !selection_holds.deferred.is_empty() {
+            for row in &outcome.result.tasks {
+                if row.reason.as_deref() == Some("selected_planning_pending")
+                    && request.changes.get(&row.task).is_some_and(Option::is_some)
+                    && connection_project(&transaction, row.task)?.is_none()
+                {
+                    pending_targets.insert(row.task, super::super::planning::short_ref(row.task));
+                }
+            }
+        }
         (outcome.memories, outcome.memory_partial) = super::folder::import_memories_on(
             &transaction,
             request.project,
@@ -404,7 +443,28 @@ impl SqliteStore {
             request.memories,
             request.memory_options,
             request.dry_run,
+            &pending_targets,
         )?;
+        // Sync exposes held tasks even when it does not return key receipts.
+        if !pending_targets.is_empty() {
+            let mut rows = outcome
+                .result
+                .tasks
+                .iter_mut()
+                .map(|row| (row.task, row))
+                .collect::<BTreeMap<_, _>>();
+            for result in &outcome.memories {
+                if let crate::task_sync::memories::KeyImportResult::Deferred { key, target } =
+                    result
+                    && let Some(row) = rows.get_mut(target)
+                {
+                    let detail = row.detail.get_or_insert_default();
+                    detail.push_str(". Memory ");
+                    detail.push_str(key);
+                    detail.push_str(" waits for this task");
+                }
+            }
+        }
         check_tip(&outcome)?;
         if request.dry_run {
             // Dropping the transaction rolls every effect back.
@@ -711,6 +771,7 @@ impl SqliteStore {
             request.memories,
             request.memory_options,
             dry_run,
+            &BTreeMap::new(),
         )?;
         if dry_run {
             check_tip()?;
@@ -941,6 +1002,10 @@ fn seed_empty_folder_baseline(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "committed selection holds accompany the existing delta and resolution inputs"
+)]
 fn apply_on(
     transaction: &rusqlite::Transaction<'_>,
     request: &FolderDeltaApply<'_>,
@@ -949,6 +1014,7 @@ fn apply_on(
     custom_branch: Option<&str>,
     resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
     mut comparisons: Option<&mut TaskComparisonOutput>,
+    selection_holds: &PendingSelections,
 ) -> Result<FolderDeltaOutcome, StoreError> {
     let project = request.project;
     let head = selected_head(
@@ -1028,15 +1094,39 @@ fn apply_on(
     // changed nothing that conflicts here: its claim, release or note of this
     // host's own only adds to it. Such a change stays owed to the export once
     // the hold resolves, and never refuses the import.
+    let mut deferred = selection_holds.deferred.clone();
+    // Retry incoming dependents with their selected endpoint. A child can
+    // first appear in an intermediate commit, before its parent is admitted.
+    for (task, root) in graph::selection_dependents(
+        request.changes.values().flatten(),
+        &selection_holds.deferred.keys().copied().collect(),
+    ) {
+        deferred.insert(task, format!("this task depends on pending selection {}. Reconcile that selection and retry sync", root.0));
+    }
     let changed_held = super::incremental::held_changed(
         transaction,
         project,
         request.profile.include_notes,
         &head.pending,
-        local.iter().copied(),
+        local
+            .iter()
+            .copied()
+            .filter(|id| !deferred.contains_key(id)),
     )?;
     let mut changes = request.changes.clone();
     let mut set_aside = Vec::new();
+    for (task, detail) in deferred {
+        if resolutions.contains_key(&task) {
+            return Err(resolution_held(task, &detail));
+        }
+        changes.remove(&task);
+        set_aside.push(TaskSyncTaskResult {
+            task,
+            status: TaskSyncTaskStatus::Held,
+            reason: Some("selected_planning_pending".into()),
+            detail: Some(detail),
+        });
+    }
     let mut comparison_budget = ComparisonBudget::default();
     let inline_comparisons = comparisons.is_none();
     let comparison_basis = baseline::entries(
@@ -1109,6 +1199,9 @@ fn apply_on(
     // stays held with its fingerprint at hold time and owed to the export,
     // which names how to resolve it; the rest of the import goes ahead.
     let mut preserve_planning = BTreeSet::new();
+    // A hold may survive its original selection. Keep independently
+    // compatible retries as roots for local-only dependents as well.
+    let mut retry_roots = selection_holds.selected.clone();
     for &task in &changed_held {
         if resolutions.contains_key(&task) {
             continue;
@@ -1122,17 +1215,36 @@ fn apply_on(
             },
             Option::as_ref,
         );
-        if let Some(incoming) = incoming
-            && head.pending.get(&task).and_then(Option::as_ref)
-                == Some(&super::incremental::planning_fingerprint(incoming.clone())?)
-            && match comparison_basis.get(&task) {
-                Some(entry) => selected_revision_after(transaction, project, task, entry.position)?,
-                None => origin::selected_addition_on(transaction, project, task)?,
+        // A selected task may echo the selection. A pending dependent
+        // may instead have lost the incoming edit that first held it.
+        // Admit shared history while keeping the independent local edit owed.
+        let selected = match basis {
+            // Caller-supplied deltas have no committed reader. Retain the
+            // existing selection echo check against local provenance.
+            FolderDeltaBasis::Caller => {
+                origin::selected_commit_on(transaction, project, task, comparison_basis.get(&task))?
+                    .is_some()
             }
+            FolderDeltaBasis::Recovered | FolderDeltaBasis::Verified(_) => {
+                selection_holds.selected.contains(&task)
+            }
+        };
+        // An execution hold can outlive the selection that blocked this
+        // dependent. Its original fingerprint still witnesses the agreed
+        // planning even after the prerequisite leaves the pending set.
+        let dependent = selection_holds.prior_dependents.contains(&task)
+            || match base {
+                Some(agreed) if !selected && !matches!(basis, FolderDeltaBasis::Caller) => {
+                    head.matches_pending_planning(agreed)?
+                }
+                _ => false,
+            };
+        if let Some(incoming) = incoming
+            && ((selected && head.matches_pending_planning(incoming)?)
+                || (dependent && governing_equal(base, Some(incoming))))
         {
-            // The peer still has the selected planning. Admit its shared
-            // history and leave the local edit in the outgoing change set.
             preserve_planning.insert(task);
+            retry_roots.insert(task);
             continue;
         }
         let current = comparison_document(
@@ -1141,6 +1253,15 @@ fn apply_on(
             task,
             comparison_basis.get(&task),
         )?;
+        if (selected || dependent)
+            && incoming.is_some()
+            && governing_equal(current.as_ref(), incoming)
+        {
+            // Both hosts reached the same planning. Normal admission still
+            // checks execution, shared history and the prospective graph.
+            retry_roots.insert(task);
+            continue;
+        }
         let incoming = changes.remove(&task).flatten();
         let rebuild_flags = crate::task_sync::data_worktree::export_command_flags(
             include_memories,
@@ -1274,6 +1395,15 @@ fn apply_on(
         }
         FolderDeltaBasis::Verified(_) => None,
     };
+    let beside_retry = local_beside_retry(
+        transaction,
+        request,
+        &head,
+        &local,
+        &changes,
+        retry_roots,
+        &selection_holds.prior_dependents,
+    )?;
     // A task the last import held is read again at every import, whether or
     // not the incoming commit changed it. Beside this host's unpublished
     // planning it stays held, and the rest of the import goes ahead. Only
@@ -1281,7 +1411,11 @@ fn apply_on(
     if changes.keys().any(|id| head.pending.contains_key(id)) {
         let mut refusing = local
             .iter()
-            .filter(|id| !head.pending.contains_key(*id) && !resolutions.contains_key(*id))
+            .filter(|id| {
+                !head.pending.contains_key(*id)
+                    && !resolutions.contains_key(*id)
+                    && !beside_retry.contains(*id)
+            })
             .copied()
             .collect::<BTreeSet<_>>();
         if !refusing.is_empty() {
@@ -1356,7 +1490,11 @@ fn apply_on(
         |read| {
             let compared = read
                 .intersection(&local)
-                .filter(|id| !head.pending.contains_key(id) && !resolutions.contains_key(id))
+                .filter(|id| {
+                    !head.pending.contains_key(id)
+                        && !resolutions.contains_key(id)
+                        && !beside_retry.contains(id)
+                })
                 .copied()
                 .collect::<Vec<_>>();
             if compared.is_empty() {
@@ -1465,10 +1603,7 @@ fn apply_on(
                 .find(|result| result.task == task)
                 .and_then(|result| result.detail.as_deref())
                 .unwrap_or("the task is outside the admitted changes");
-            return Err(TaskSyncRefusal::ImportConflict.invalid(format!(
-                "selected task resolution for {} could not apply: {detail}. The import was rolled back; retry the same committed resolution when admission permits it",
-                task.0
-            )));
+            return Err(resolution_held(task, detail));
         }
     }
     let mut pending = super::incremental::planning_fingerprints(
@@ -1486,6 +1621,20 @@ fn apply_on(
             .chain(unapplied.intersection(&preserve_planning).copied())
             .map(|task| (task, head.pending.get(&task).cloned().flatten())),
     );
+    // Newly deferred dependents keep their previously agreed planning,
+    // so a local edit during the hold will still conflict on retry.
+    for row in &set_aside {
+        if !head.pending.contains_key(&row.task)
+            && let Some(document) = previous
+                .get(&row.task)
+                .and_then(|entry| entry.document.as_ref())
+        {
+            pending.insert(
+                row.task,
+                Some(super::incremental::planning_fingerprint(document.clone())?),
+            );
+        }
+    }
     let applied = changes
         .iter()
         .filter(|(id, _)| !unapplied.contains(id))
@@ -1641,41 +1790,44 @@ fn apply_on(
     })
 }
 
-/// Look only at this pending task's own revisions after its last ordinary
-/// baseline entry. A later partial import may have advanced the folder cut
-/// without admitting this task.
-fn selected_revision_after(
+/// After stale versions and direct planning conflicts have been set aside,
+/// an incoming successor can be admitted beside local-only dependents.
+/// Admission still checks the combined graph and every direct overlap.
+fn local_beside_retry(
     transaction: &rusqlite::Transaction<'_>,
-    project: &ProjectId,
-    task: WorkId,
-    position: i64,
-) -> Result<bool, StoreError> {
-    Ok(transaction.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM work_project_feed_tasks task
-            CROSS JOIN work_feed_entries entry
-              ON entry.feed_kind = 'project' AND entry.feed_id = task.project_id
-              AND entry.position = task.position AND entry.work_id = task.work_id
-            CROSS JOIN objects object ON object.object_id = entry.object_id
-            WHERE task.project_id = ?1 AND task.work_id = ?2 AND task.position > ?3
-              AND entry.object_kind = 'work_event'
-              AND json_extract(object.canonical_json, '$.actor.source_tool') = ?4
-              AND EXISTS (
-                SELECT 1 FROM json_each(object.canonical_json, '$.actor.provenance_chain') link
-                WHERE json_extract(link.value, '$.source') = ?5
-                  AND json_extract(link.value, '$.relation') = 'derived_from'
-                  AND json_extract(link.value, '$.reference') IS NOT NULL
-              )
-        )",
-        rusqlite::params![
-            project.0,
-            task.0.to_string(),
-            position,
-            super::IMPORT_TOOL,
-            crate::task_sync::SELECTED_COMMIT_PROVENANCE,
-        ],
-        |row| row.get(0),
-    )?)
+    request: &FolderDeltaApply<'_>,
+    head: &FolderHead,
+    local: &BTreeSet<WorkId>,
+    changes: &BTreeMap<WorkId, Option<TaskDocument>>,
+    mut roots: BTreeSet<WorkId>,
+    prior_dependents: &BTreeSet<WorkId>,
+) -> Result<BTreeSet<WorkId>, StoreError> {
+    if roots.is_empty() || local.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let candidates = local
+        .iter()
+        .copied()
+        .filter(|id| !head.pending.contains_key(id) && !request.changes.contains_key(id))
+        .collect::<BTreeSet<_>>();
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    // Follow links on both sides of the delta before switching to
+    // native reverse edges. The local graph may not yet contain the
+    // prerequisite that made an existing task wait for this selection.
+    let incoming = graph::selection_dependents(changes.values().flatten(), &roots);
+    roots.extend(incoming.into_keys());
+    roots.extend(prior_dependents);
+    roots.retain(|id| changes.get(id).is_some_and(Option::is_some));
+    super::closure::native::local_dependents(transaction, request.project, roots, &candidates)
+}
+
+fn resolution_held(task: WorkId, detail: &str) -> StoreError {
+    TaskSyncRefusal::ImportConflict.invalid(format!(
+        "selected task resolution for {} could not apply: {detail}. The import was rolled back; retry the same committed resolution when admission permits it",
+        task.0
+    ))
 }
 
 fn comparison_document(

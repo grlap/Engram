@@ -6,6 +6,9 @@ use super::*;
 #[path = "ordinary.rs"]
 mod ordinary;
 
+#[path = "selective_sync.rs"]
+mod selective_sync;
+
 const PROJECT: &str = "incremental-cli";
 
 struct Host {
@@ -471,6 +474,9 @@ impl Host {
     fn publish(&self, subject: &str) {
         let basis = directory::read_folder_basis(&self.folder().join("project.json")).unwrap();
         let mut flags = Vec::new();
+        if basis.memory_capable {
+            flags.push("--include-memories");
+        }
         if basis.profile.include_notes {
             flags.push("--include-notes");
         }
@@ -1301,6 +1307,14 @@ fn exported_id(host: &Host, title: &str) -> engram::WorkId {
 /// Hosts A and B, both enrolled on the planning `plan` adds on A, which A
 /// published to their shared remote `origin`.
 fn published_on_a(root: &Path, plan: impl FnOnce(&Host)) -> (Host, Host) {
+    published_on_a_with_flags(root, &[], plan)
+}
+
+fn published_on_a_with_flags(
+    root: &Path,
+    flags: &[&str],
+    plan: impl FnOnce(&Host),
+) -> (Host, Host) {
     let a = Host::new(root, "a");
     let b = Host::new(root, "b");
     let remote = root.join("data.git");
@@ -1310,11 +1324,13 @@ fn published_on_a(root: &Path, plan: impl FnOnce(&Host)) -> (Host, Host) {
         host.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
     }
     plan(&a);
-    assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
+    assert_eq!(a.receipt("export", flags)["route"], "bootstrap");
     a.publish("Publish planning from A");
     push(&a);
     b.merge_from(&a);
-    b.receipt("import", &["--empty-basis"]);
+    let mut import = flags.to_vec();
+    import.push("--empty-basis");
+    b.receipt("import", &import);
     (a, b)
 }
 

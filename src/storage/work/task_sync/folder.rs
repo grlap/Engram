@@ -147,6 +147,7 @@ impl SqliteStore {
             memories,
             options,
             dry_run,
+            &BTreeMap::new(),
         )?;
         check_tip()?;
         if dry_run {
@@ -285,6 +286,10 @@ pub(super) fn validate_memory_selection(
 /// the task changes it may depend on. A refused key rolls back to its own
 /// savepoint and is reported; the second value is whether any key was not
 /// applied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "caller transaction, attribution, selected histories, options and deferred task identities"
+)]
 pub(super) fn import_memories_on(
     transaction: &rusqlite::Transaction<'_>,
     project: &ProjectId,
@@ -293,8 +298,10 @@ pub(super) fn import_memories_on(
     memories: &BTreeMap<String, crate::task_sync::memories::KeyHistory>,
     options: &BTreeMap<String, crate::task_sync::memories::ImportOptions>,
     dry_run: bool,
+    pending_targets: &BTreeMap<WorkId, String>,
 ) -> Result<(Vec<crate::task_sync::memories::KeyImportResult>, bool), StoreError> {
     use crate::task_sync::memories::{ImportRequest, KeyImportResult};
+    use std::ops::ControlFlow;
     if memories.is_empty() {
         return Ok((Vec::new(), false));
     }
@@ -329,10 +336,20 @@ pub(super) fn import_memories_on(
                     seed: options.seed.as_ref(),
                     mark_untagged_seed: options.mark_untagged_seed,
                 },
+                pending_targets,
             )
         };
         match applied {
-            Ok(mut outcome) => {
+            Ok(ControlFlow::Break(target)) => {
+                transaction
+                    .execute_batch("ROLLBACK TO engram_memory_key; RELEASE engram_memory_key")?;
+                partial = true;
+                results.push(KeyImportResult::Deferred {
+                    key: key.clone(),
+                    target,
+                });
+            }
+            Ok(ControlFlow::Continue(mut outcome)) => {
                 if let Some(conflict) = outcome.concurrent_retirement.take() {
                     transaction.execute_batch(
                         "ROLLBACK TO engram_memory_key; RELEASE engram_memory_key",

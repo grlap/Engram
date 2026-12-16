@@ -201,43 +201,74 @@ pub(in crate::storage::work::task_sync) fn capture_on(
         } else {
             result.missing.insert(id);
         }
-        // Each branch is keyed on its existing reverse index. Retired owners
-        // remain references: exchange membership is not durable graph truth.
-        for sql in [
-            "SELECT work_id FROM work_items INDEXED BY work_items_parent WHERE parent_id=?1",
-            "SELECT work_id FROM work_prerequisites INDEXED BY work_prerequisites_reverse WHERE prerequisite_id=?1",
-            "SELECT work_id FROM work_items INDEXED BY work_items_replacement_reverse WHERE superseded_by=?1 AND superseded_by IS NOT NULL",
-        ] {
-            for owner in connection
-                .prepare(sql)?
-                .query_map([id.0.to_string()], |row| row.get::<_, String>(0))?
-            {
-                #[cfg(test)]
-                INCOMING_EDGES.with(|count| count.set(count.get() + 1));
-                pending.insert(super::component::work_id(&owner?)?);
+        visit_owners(connection, project, id, |owner| {
+            if !seen.contains(&owner) {
+                pending.insert(owner);
             }
-        }
+        })?;
+    }
+    Ok(result)
+}
+
+/// Follow only reverse edges into the unpublished edits that export left
+/// beside a pending selection. Do not capture histories or shared notes.
+pub(in crate::storage::work::task_sync) fn local_dependents(
+    connection: &Connection,
+    project: &ProjectId,
+    mut pending: BTreeSet<WorkId>,
+    candidates: &BTreeSet<WorkId>,
+) -> Result<BTreeSet<WorkId>, StoreError> {
+    let mut found = BTreeSet::new();
+    while let Some(id) = pending.pop_first() {
+        visit_owners(connection, project, id, |owner| {
+            if candidates.contains(&owner) && found.insert(owner) {
+                pending.insert(owner);
+            }
+        })?;
+        super::component::check_capacity(found.len())?;
+    }
+    Ok(found)
+}
+
+fn visit_owners(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+    mut visit: impl FnMut(WorkId),
+) -> Result<(), StoreError> {
+    // Each branch is keyed on its existing reverse index. Retired owners
+    // remain references: exchange membership is not durable graph truth.
+    for sql in [
+        "SELECT work_id FROM work_items INDEXED BY work_items_parent WHERE parent_id=?1",
+        "SELECT work_id FROM work_prerequisites INDEXED BY work_prerequisites_reverse WHERE prerequisite_id=?1",
+        "SELECT work_id FROM work_items INDEXED BY work_items_replacement_reverse WHERE superseded_by=?1 AND superseded_by IS NOT NULL",
+    ] {
         for owner in connection
-            .prepare_cached(
-                "SELECT work_id FROM work_task_sync_shared_disposals
+            .prepare(sql)?
+            .query_map([id.0.to_string()], |row| row.get::<_, String>(0))?
+        {
+            #[cfg(test)]
+            INCOMING_EDGES.with(|count| count.set(count.get() + 1));
+            visit(super::component::work_id(&owner?)?);
+        }
+    }
+    for owner in connection
+        .prepare_cached(
+            "SELECT work_id FROM work_task_sync_shared_disposals
                  INDEXED BY work_task_sync_shared_disposals_replacement
                  WHERE project_id = ?1
                    AND lifecycle = 'superseded'
                    AND superseded_by = ?2",
-            )?
-            .query_map(
-                rusqlite::params![project.0.as_str(), id.0.to_string()],
-                |row| row.get::<_, String>(0),
-            )?
-        {
-            let owner_id = super::component::work_id(&owner?)?;
-            if pending.contains(&owner_id) || result.documents.contains_key(&owner_id) {
-                continue;
-            }
-            #[cfg(test)]
-            INCOMING_EDGES.with(|count| count.set(count.get() + 1));
-            pending.insert(owner_id);
-        }
+        )?
+        .query_map(
+            rusqlite::params![project.0.as_str(), id.0.to_string()],
+            |row| row.get::<_, String>(0),
+        )?
+    {
+        let owner_id = super::component::work_id(&owner?)?;
+        #[cfg(test)]
+        INCOMING_EDGES.with(|count| count.set(count.get() + 1));
+        visit(owner_id);
     }
-    Ok(result)
+    Ok(())
 }

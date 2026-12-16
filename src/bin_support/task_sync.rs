@@ -771,6 +771,12 @@ async fn run_sync_command(
     for withheld in &receipt.withheld_memories {
         eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
     }
+    for task in &receipt.withheld_tasks {
+        eprintln!(
+            "Task {} withheld from export until pending task {} is admitted. Retry sync after that task is reconciled.",
+            task.task.0, task.blocked_by.0
+        );
+    }
     for task in &receipt.held_tasks {
         eprint!(
             "Task {} still held: {}",
@@ -805,7 +811,7 @@ fn print_sync_receipt(
         println!("{}", serde_json::to_string_pretty(receipt)?);
     } else if let Some(conflict_id) = aborted_conflict {
         println!("Aborted sync conflict {conflict_id}");
-    } else if !receipt.held_tasks.is_empty() {
+    } else if !receipt.held_tasks.is_empty() || !receipt.withheld_tasks.is_empty() {
         if receipt.pushed {
             println!("Published applicable changes at {}", receipt.local_head);
         } else if push_skipped {
@@ -824,7 +830,7 @@ fn print_sync_receipt(
     } else {
         println!("Project task data synchronized at {}", receipt.local_head);
     }
-    if !receipt.held_tasks.is_empty() {
+    if !receipt.held_tasks.is_empty() || !receipt.withheld_tasks.is_empty() {
         return Ok(ExitCode::from(PARTIAL_IMPORT_EXIT));
     }
     Ok(ExitCode::SUCCESS)
@@ -1175,7 +1181,7 @@ fn import_exit_code(
             Some(branch),
         );
         eprintln!(
-            "Partial task import: each held task keeps the incoming bytes in the folder, and an export leaves them in place. Resolve why it was held here, for example by releasing the claim, then import again: every import reads the held tasks again at the commit it imports. A task held as local_planning_changed was also changed here: apply its held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and lists it as superseded. Applied changes remain applied; --dry-run writes nothing."
+            "Partial task import: an export leaves held paths as they are. Read each hold's detail. For a pending selection, sync the branch containing the selected commit once published. For other holds, resolve the cause here, for example by releasing the claim, then import again: every import reads the held tasks again at the commit it imports. A task held as local_planning_changed was also changed here: apply its held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and lists it as superseded. Applied changes remain applied; --dry-run writes nothing."
         );
         ExitCode::from(PARTIAL_IMPORT_EXIT)
     } else {

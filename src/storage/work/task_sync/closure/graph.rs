@@ -102,6 +102,36 @@ fn edges(kind: &str, scope: &str, task: &TaskDocument) -> BTreeSet<Edge> {
         .collect()
 }
 
+/// Changes that would introduce a dangling edge beside a deferred
+/// selection, mapped to the selection that blocks each one.
+pub(in crate::storage::work::task_sync) fn selection_dependents<'a>(
+    documents: impl IntoIterator<Item = &'a TaskDocument>,
+    selected: &BTreeSet<WorkId>,
+) -> BTreeMap<WorkId, WorkId> {
+    let mut blocked = BTreeMap::new();
+    if selected.is_empty() {
+        return blocked;
+    }
+    let mut dependents = BTreeMap::<WorkId, Vec<WorkId>>::new();
+    for document in documents {
+        for (_, target) in document_edges(document) {
+            dependents.entry(target).or_default().push(document.id);
+        }
+    }
+    let mut pending = selected.iter().map(|&id| (id, id)).collect::<Vec<_>>();
+    while let Some((id, root)) = pending.pop() {
+        for child in dependents.remove(&id).into_iter().flatten() {
+            if !selected.contains(&child)
+                && let std::collections::btree_map::Entry::Vacant(entry) = blocked.entry(child)
+            {
+                entry.insert(root);
+                pending.push((child, root));
+            }
+        }
+    }
+    blocked
+}
+
 pub(in crate::storage::work::task_sync) fn document_edges(
     task: &TaskDocument,
 ) -> BTreeSet<(&'static str, WorkId)> {

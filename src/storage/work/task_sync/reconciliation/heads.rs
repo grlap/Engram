@@ -129,7 +129,9 @@ pub(super) fn derived_on(
                 let Some(head) = heads.get_mut(&work) else {
                     continue;
                 };
-                head.member |= next.is_some();
+                // A selected addition can be retired before its first ordinary
+                // admission. The writer advances its origin to that removal.
+                head.member |= next.is_some() || planning.retired_unshared.contains(&work);
                 if head.member && next != head.document {
                     head.id = id.clone();
                     head.document = next;

@@ -1942,6 +1942,56 @@ fn query(root: &Path, args: &[&str], missing: bool) -> Result<Vec<u8>> {
     query_within(root, args, missing, Budget::PerQuery)
 }
 
+/// Bound both selection comparisons and recursive sync merge planning.
+pub(crate) const MAX_RECURSIVE_MERGE_BASES: usize = 64;
+
+/// Common history for deciding whether a missing selection was ever shared.
+/// Keep all best bases so a criss-cross merge cannot hide prior membership.
+/// None means the local preview object was pruned. Other Git failures
+/// still refuse the import.
+pub(crate) fn selection_bases(
+    repo: &Path,
+    selected: &str,
+    incoming: &str,
+) -> Result<Option<Vec<String>>> {
+    super::ledger::oid(selected)?;
+    super::ledger::oid(incoming)?;
+    if selected == incoming {
+        return Ok(Some(vec![selected.to_owned()]));
+    }
+    let out = match query(repo, &["merge-base", "--all", selected, incoming], true) {
+        Ok(out) => out,
+        Err(error) => {
+            let probe = query(
+                repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{selected}^{{commit}}"),
+                ],
+                true,
+            )?;
+            if probe.is_empty() {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| {
+                format!("cannot compare selected commit {selected} with {incoming}")
+            });
+        }
+    };
+    let bases = out
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(oid_line)
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        bases.len() <= MAX_RECURSIVE_MERGE_BASES,
+        "selected and incoming data histories have too many merge bases to bound safely. Reconcile the branches before retrying import"
+    );
+    Ok(Some(bases))
+}
+
 pub(crate) fn committed_task_files_in(
     repo: &Path,
     commit: &str,

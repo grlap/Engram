@@ -366,6 +366,11 @@ pub struct ImportOutcome {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum KeyImportResult {
+    /// The committed task exists but its selection has not yet been admitted.
+    Deferred {
+        key: String,
+        target: crate::WorkId,
+    },
     Applied {
         key: String,
         outcome: ImportOutcome,

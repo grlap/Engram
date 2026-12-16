@@ -1344,6 +1344,7 @@ fn verified_folder_delta_refuses_mismatched_prior_git_leaf_without_writing() {
             &empty_resolutions,
             None,
             &empty_notes,
+            &crate::storage::PendingSelections::default(),
             |_| Ok::<(), crate::storage::StoreError>(()),
         )
         .unwrap_err();

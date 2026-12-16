@@ -400,6 +400,8 @@ fn selected_import_keeps_pending_memory_retirement_for_ordinary_import() {
     let parent_arg = parent.0.to_string();
     let child_arg = child.0.to_string();
     let selected = [
+        "--branch",
+        "selection",
         "--task",
         parent_arg.as_str(),
         "--task",
@@ -433,6 +435,12 @@ fn selected_import_keeps_pending_memory_retirement_for_ordinary_import() {
     );
     assert!(store().get_work_item(linked).is_err());
 
+    // The ordinary branch will remove a task shared by both siblings.
+    git(data, &["switch", "-c", "selection"]);
+    git(
+        data,
+        &["commit", "--allow-empty", "-m", "Preview shared tasks"],
+    );
     let unrelated_memory = folder.join("memories").join("unrelated-working-file");
     fs::write(&unrelated_memory, b"outside the committed selection").unwrap();
     let receipt: Value = serde_json::from_slice(&success(run(&selected)).stdout).unwrap();
@@ -460,6 +468,7 @@ fn selected_import_keeps_pending_memory_retirement_for_ordinary_import() {
         store().get_work_item(revised).unwrap().title,
         "Revised on the branch"
     );
+    git(data, &["switch", "engram-data"]);
     work(&receiver, &marker, &["claim", &revised_arg]);
     work(
         &receiver,
@@ -637,6 +646,20 @@ fn selected_import_keeps_pending_memory_retirement_for_ordinary_import() {
     let receipt: Value = serde_json::from_slice(&success(run(&ordinary)).stdout).unwrap();
     assert_eq!(receipt["route"], "incremental");
     let store = store();
+    // The successor really removed this selected addition before ordinary
+    // membership. Both the keyed head and the full history replay must agree.
+    assert!(matches!(
+        store
+            .task_sync_imported_baseline_state(&project, removed)
+            .unwrap(),
+        Some(engram::task_sync::reconciliation::ImportedBaseline::Removed { .. })
+    ));
+    assert_eq!(
+        store.get_work_item(removed).unwrap().lifecycle,
+        engram::WorkLifecycle::Cancelled
+    );
+    let report = store.verify_all().unwrap();
+    assert!(report.is_healthy(), "{:?}", report.invalid_work_records);
     let imported_child = store.get_work_item(child).unwrap();
     assert_eq!(imported_child.parent_id, Some(parent));
     assert_eq!(imported_child.title, "Selected child in successor");

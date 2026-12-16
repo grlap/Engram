@@ -24,8 +24,8 @@ use super::LocalWorkService;
 use crate::{
     ObjectId, ProjectId, WorkId,
     storage::{
-        FolderDisk, FolderExportConfirmation, FolderExportPlan, FolderHead, FolderHeadReason,
-        FolderSource,
+        FolderDisk, FolderExportConfirmation, FolderExportPlan, FolderExportTarget, FolderHead,
+        FolderHeadReason, FolderSource,
     },
     task_sync::{
         self, TaskDocument, TaskSyncRefusal, TaskTree,
@@ -434,7 +434,7 @@ impl LocalWorkService {
                         memories.selected,
                         memories.resolutions,
                         proof,
-                        custom_branch_name(data),
+                        FolderExportTarget::Checkout(custom_branch_name(data)),
                     )?;
                 return_named_removals(&mut plan, data, &self.project_id)?;
                 withhold_targets_held_out(
@@ -472,7 +472,7 @@ impl LocalWorkService {
                         profile,
                         rebuild,
                         proof,
-                        custom_branch_name(data),
+                        FolderExportTarget::Checkout(custom_branch_name(data)),
                     )?;
                 return_named_removals(&mut plan, data, &self.project_id)?;
                 (plan, None, BTreeMap::new(), None, None)
@@ -2746,6 +2746,9 @@ fn return_named_removals(
     Ok(())
 }
 
+const WITHHELD_TARGET: &str =
+    "retirement target is withheld from the folder. Retry after the task is published";
+
 /// A memory key whose historical task target the last import holds while the
 /// folder this export writes lacks that task's file, as when another host's
 /// removal of it is held, is withheld whole: a receiving host could not
@@ -2828,8 +2831,7 @@ fn withhold_targets_held_out(
         memories.keys.remove(&key);
         memories.withheld.push(task_sync::memories::WithheldKey {
             key,
-            reason: "historical retirement target is held out of the folder by the last import"
-                .into(),
+            reason: WITHHELD_TARGET.into(),
         });
     }
     Ok(())
@@ -3045,6 +3047,7 @@ fn read_on_disk(
 /// SQLite and Git objects at the admitted sync tip without reading or writing
 /// any shared data checkout.
 pub(super) struct SyncRefExportPlan {
+    pub(super) withheld_tasks: Vec<super::WithheldTask>,
     pub(super) withheld: Vec<task_sync::memories::WithheldKey>,
     pub(super) admitted: Option<PlannedSyncRefCommit>,
 }
@@ -3081,6 +3084,7 @@ impl LocalWorkService {
             include_memories,
             None,
             None,
+            &BTreeSet::new(),
             now,
         )
     }
@@ -3098,6 +3102,7 @@ impl LocalWorkService {
         include_memories: bool,
         known_basis: Option<&directory::FolderBasis>,
         known_memories: Option<&BTreeMap<String, crate::task_sync::memories::KeyHistory>>,
+        selection_holds: &BTreeSet<WorkId>,
         now: DateTime<Utc>,
     ) -> Result<SyncRefExportPlan> {
         self.require_task_sync_writer()?;
@@ -3155,7 +3160,7 @@ impl LocalWorkService {
                     &committed_memories,
                     &resolutions,
                     None,
-                    None,
+                    FolderExportTarget::SyncRef(selection_holds),
                 )?;
             withhold_targets_held_out_in_commit(
                 &plan,
@@ -3184,7 +3189,7 @@ impl LocalWorkService {
                     profile,
                     false,
                     None,
-                    None,
+                    FolderExportTarget::SyncRef(selection_holds),
                 )?;
             (plan, None, BTreeMap::new(), Vec::new())
         };
@@ -3238,7 +3243,12 @@ impl LocalWorkService {
 
         if !files.is_empty() && !previous_head.pending.is_empty() {
             self.validate_beside_held_in_commit(
-                &previous_head,
+                previous_head
+                    .pending
+                    .keys()
+                    .chain(&plan.held_owed)
+                    .copied()
+                    .collect(),
                 profile,
                 repo,
                 tip,
@@ -3370,13 +3380,20 @@ impl LocalWorkService {
                 }
             }
         }
+        let withheld_tasks = plan
+            .withheld_tasks
+            .into_iter()
+            .map(|(task, blocked_by)| super::WithheldTask { task, blocked_by })
+            .collect();
         if admitted_paths.is_empty() {
             return Ok(SyncRefExportPlan {
+                withheld_tasks,
                 withheld,
                 admitted: None,
             });
         }
         Ok(SyncRefExportPlan {
+            withheld_tasks,
             withheld,
             admitted: Some(PlannedSyncRefCommit {
                 paths: admitted_paths,
@@ -3461,7 +3478,7 @@ impl LocalWorkService {
     )]
     fn validate_beside_held_in_commit(
         &self,
-        head: &FolderHead,
+        held_ids: BTreeSet<WorkId>,
         profile: &ExportProfile,
         repo: &Path,
         tip: &str,
@@ -3469,7 +3486,6 @@ impl LocalWorkService {
         include_memories: bool,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let held_ids = head.pending.keys().copied().collect::<Vec<_>>();
         let held_documents =
             task_sync::git::read_tasks_at(repo, &self.project_id, tip, held_ids, GIT_DEADLINE)?;
         let mut written = BTreeMap::new();
@@ -3539,9 +3555,10 @@ fn withhold_targets_held_out_in_commit(
     let held_ids = head
         .pending
         .keys()
+        .chain(&plan.held_owed)
         .copied()
         .filter(|id| !plan.conflicted.contains(id))
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
     if held_ids.is_empty() {
         return Ok(());
     }
@@ -3587,8 +3604,7 @@ fn withhold_targets_held_out_in_commit(
         memories.keys.remove(&key);
         memories.withheld.push(task_sync::memories::WithheldKey {
             key,
-            reason: "historical retirement target is held out of the folder by the last import"
-                .into(),
+            reason: WITHHELD_TARGET.into(),
         });
     }
     Ok(())
