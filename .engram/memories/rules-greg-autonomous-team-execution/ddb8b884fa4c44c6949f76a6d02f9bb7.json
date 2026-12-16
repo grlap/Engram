@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-autonomous-team-execution",
+    "revision_id": "ddb8b884fa4c44c6949f76a6d02f9bb7",
+    "previous": "9c9d586c54c44604a7a57de4b1aa9562",
+    "body_sha256": "65aad3ae71655e76f51ed2595617d6ddf1d9e5067cae9ce3a325d49c213c9065",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=medium",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-16T06:27:24.205713800Z"
+    }
+  },
+  "body": "Greg’s direction for the Engram and TermAl teams: “zapisz to sobie gdzies i dla wszystkich pracujecie autonomicznie”.\n\nAll roles carry authorized work forward without waiting for Greg to prompt them or approve routine steps. The current owner takes the next in-scope action, records the result, and hands it directly to the next owner. The Coordinator is accountable for progress through delivery and closure. When a step stalls, identify the concrete blocker, use a supported route within existing authority, and continue independent work in parallel. Ask Greg only for a specific decision or operator action that actually requires him, with the exact request and why it is required. Existing project authority applies.\n\nA missing confirmation (including after a host restart), review, installation or gate result pauses only the steps that depend on it. Record what is missing, who will provide it and who resumes. Immediately continue the next eligible task within your role. The Coordinator redirects available people to independent work and recovers expired assignments. Preserve existing results and resume from the blocked step when the answer arrives. Respect the exact scope of every hold and existing release authority.\n\nAt completion or when a wait frees capacity, continue the current assignment or agreed sequence first. If there is no runnable assignment, a Coder can pick the highest-priority ready, unassigned item within the team's agreed scope. At equal priority, prefer continuity with the current work. Check the project, role, ownership, holds, dependencies and overlapping work. Claim the item in Engram before execution. If another owner wins the claim, choose another eligible item. Record START and the reason for the choice on the item and proceed without waiting for a Coordinator reply. Follow the existing source-root and verification rules.\n\nThe Coordinator can redirect or pause work at any time. On a stop, pause the affected work, preserve progress and record the next action. Respect existing holds. Ask the Coordinator for a decision only when there is no eligible work or a real conflict requires scheduling. Give a recommendation if possible and identify who will wake the waiting owner. Never ask Greg a routine “should I continue?” question.\n\nGreg doprecyzował bezpośrednio: „1. TY DELEGUJESZ / 2. PRACUJECIE SAMI BEZ PYTANIA MNIE O GLUPOTY (sa architekci) / 3. PO ZROBIENIU TRZEBA POSPRZATAC”. Koordynator deleguje wykonanie, usuwa blokady i pilnuje domknięcia. Wykonawca sam prowadzi pracę, decyzje techniczne uzgadnia z Architektem, a przy blokadzie korzysta z istniejących procedur i prowadzi niezależne prace. Po zamknięciu właściciel od razu zleca sprzątanie właściwemu wykonawcy lokalnemu według istniejących zasad projektu i potwierdza usunięcie pozostałości. Rutynowa praca i sprzątanie nie wymagają dalszej zgody Grega."
+}
