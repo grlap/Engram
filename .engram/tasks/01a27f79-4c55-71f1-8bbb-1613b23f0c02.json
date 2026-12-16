@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published exact CLI help at abfbc7d6 after the canonical Engram documentation. Verified the committed-input and installed Central help: author privacy and possible public remote, --no-push prepares locally without publishing, original options and defaults. Two Clap comments only and no data exchange during Coder verification. Independent acceptance a54a1038c63d4d1f9fcfdf15205b42f0 passed both criteria on this clean source. Evidence f3e58c731465403a879eaf07dd6e7918 and 32b1345a563641fdbee6665f2396fc73. Windows B FULL launcher passed on the exact source; TermAl association_stale prevented formal host check credit. Central installation only.",
+    "completed_at": "2026-12-16T17:32:53.093227200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

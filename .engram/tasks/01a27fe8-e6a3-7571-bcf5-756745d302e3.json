@@ -1,0 +1,33 @@
+{
+  "id": "01a27fe8-e6a3-7571-bcf5-756745d302e3",
+  "external_ref": null,
+  "title": "Prove ordinary sync converges after selective import and concurrent edits across three independent stores",
+  "outcome": "Show the combined behavior of ordinary task and memory exchange using synthetic data and a private local Git fixture. Reuse existing coverage. Rehearse with three independent stores before any operational rollout. Distinguish a single-host proof from observed delivery on physical hosts.",
+  "acceptance": [
+    "Start three enrolled stores from one basis with the same project and memory profile. In one retained sequence cover an older branch after selective import, a subsequent local memory edit after reconciliation, independent concurrent edits and an offline participant returning. Ordinary sync preserves original task IDs, relationships and edits. No manual Git or database repair, unwanted retirements or transfer of execution authority.",
+    "Exercise a real same-ticket conflict and resume by its ID. Prove a retry after interruption uses the recorded result and retains both sides. Report applied, held, withheld and published outcomes independently. The agent receives only status, counts and identifiers except for the conflicting ticket.",
+    "Verify convergence on the combined input through the ordinary command on each store. A second cycle produces no additional changes or duplicates. Record the precise build, relevant existing checks and remaining gaps. Use a local fixture only, keep live stores and remotes untouched."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "greg-directed",
+    "integration",
+    "pilot",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a14bbb-847c-7533-b81e-004cb3ab6090",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

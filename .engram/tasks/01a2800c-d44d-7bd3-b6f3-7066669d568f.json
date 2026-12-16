@@ -1,0 +1,30 @@
+{
+  "id": "01a2800c-d44d-7bd3-b6f3-7066669d568f",
+  "external_ref": null,
+  "title": "Expose the receiving task-sync basis as read-only CLI metadata for a known store",
+  "outcome": "Support recovery when the current data checkout and producer origin do not establish which commit the receiving project has admitted. Query the recorded state for the selected local project without initiating an exchange or returning exchanged content.",
+  "acceptance": [
+    "For the resolved store and project, distinguish plain and notes heads, including no record for one or both, and report a safe store identity, record ID, reason, disk state and attributable Git OIDs. Distinguish last import source from comparison basis and a pending write or unbound state. Never infer an empty store or successful import from a missing record, producer origin, current checkout or a manifest.",
+    "Report pending or incomplete work as counts. Distinguish proven memory participation from unknown. A task head alone must not certify a complete exchange or memory adoption. A missing, inconsistent or inaccessible basis is explicit. Output no payloads, aliases, fingerprints, history or raw exceptions.",
+    "Prove on isolated fixtures that the supported command works without a live exchange, opening any data checkout, mutating a store, creating a missing store or accessing a remote. Cover divergent checkout, selected or partial import, own export with an older import source, pending writes and missing or inconsistent records. Document limits and a content-free operator example."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "cli",
+    "cross-project",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

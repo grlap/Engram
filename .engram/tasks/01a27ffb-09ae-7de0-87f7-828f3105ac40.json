@@ -1,0 +1,29 @@
+{
+  "id": "01a27ffb-09ae-7de0-87f7-828f3105ac40",
+  "external_ref": null,
+  "title": "Clarify that the Architect role alone conveys no approval authority in the shared team guide",
+  "outcome": "Align the final boundary in the Engram Architect reference with the portable wording agreed with TermAl. Distinguish the descriptive role from separately designated wording decisions under the consuming project’s policy.",
+  "acceptance": [
+    "The final two sentences in Boundaries in .agents/skills/team-roles/references/architect.md read exactly “The role alone grants no authority to approve, commit, push, install, restart or relay the human owner's authorization. Follow the project's policy for separately designated decisions on instruction wording.” The preceding text and the existing Claude reference remain intact.",
+    "Only that Markdown reference changes. Project-specific designation, review, approval, publication and operational rules remain unchanged. Record the Engram landing and supply the published commit to the TermAl Architect."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 1,
+  "labels": [
+    "cross-project",
+    "docs",
+    "team-roles"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
