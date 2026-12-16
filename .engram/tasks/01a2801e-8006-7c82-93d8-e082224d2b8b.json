@@ -1,0 +1,32 @@
+{
+  "id": "01a2801e-8006-7c82-93d8-e082224d2b8b",
+  "external_ref": "Central Engram w-e838054be4f6 / 01a28018-df73-7242-89ee-e838054be4f6 (acceptance revision 1)",
+  "title": "Converge on an unchanged selected addition when its source commit is confined to another clone",
+  "outcome": "Let ordinary sync adopt the same task from the configured remote when the previously selected addition came from a temporary clone. Require proof from local import provenance and the verified incoming task. No manual Git operation, source object transfer, database edit or agent inspection of exchanged content.",
+  "acceptance": [
+    "On the isolated DL560 topology with local A missing X, no managed ref, selected X imported through another clone at M and an advanced remote B1 carrying exactly the original X, ordinary sync succeeds without access to M. The original UUID, relations, local execution state and subsequent local edits survive. An independent receiver gets the admitted changes and another cycle has no duplicate or extra push. M stays out of the operational repository and remote.",
+    "Use only a verified committed incoming member and validated selection evidence for this project, profile and UUID. Preserve normal graph, lifecycle, execution, shared-history and transaction checks. A missing task, different or unverifiable original, stale basis, or invalid input cannot use the equality proof to authorize a removal, overwrite or publication. Keep a recoverable status for unproven cases. Cover the old local tip and a later independent change on retry.",
+    "No new obligatory agent step, schema or full inventory scan. Bounded work per pending selection. Cover positive and negative cases with isolated checks, including a later local edit to X before first sync. Preserve existing behavior for distinct histories with available sources. Document the narrow recovery and report only counts, statuses and identifiers."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "greg-directed",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

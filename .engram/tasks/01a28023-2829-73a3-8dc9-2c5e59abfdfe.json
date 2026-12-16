@@ -1,0 +1,28 @@
+{
+  "id": "01a28023-2829-73a3-8dc9-2c5e59abfdfe",
+  "external_ref": "Central rollout w-2d01e117e14d, DL560 qualification and eligible cutover only",
+  "title": "Qualify the DL560 Engram upgrade to a43c2c78",
+  "outcome": "Bind the exact target build to DL560 stores and consumers, and either verify the authorized upgrade or give the concrete blocking cutover decision to its owner.",
+  "acceptance": [
+    "Record exact target source_id, current executable and consumer/store mapping, and qualifying readiness or typed refusal per affected store.",
+    "If every affected route qualifies within existing authority, verify installed and running build and store access. Otherwise record the applicable hold, backed recovery requirements and owner and stop only the affected scope."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "cutover",
+    "dl560"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

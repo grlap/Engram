@@ -1,0 +1,30 @@
+{
+  "id": "01a28013-dbc1-7ed2-a087-2d82af0b3362",
+  "external_ref": "Central github.com/grlap/Engram w-7066669d568f 01a2800c-d44d-7bd3-b6f3-7066669d568f rev1",
+  "title": "Expose the locally recorded task-sync basis for each note profile without changing the store",
+  "outcome": "Let an operator distinguish what a receiver recorded locally from what is present in a checkout or reported by a producer. Provide a separate read-only engram task-sync basis command with machine-readable JSON for the selected local project and existing store.",
+  "acceptance": [
+    "Read both plain and notes heads by project/profile in a single read-only snapshot through existing storage. Work without a checkout or exchange opt-in. No Git, remote, payload or history inspection, new indexes, writes, initialization, repair, session registration or writable fallback. Distinguish missing and unavailable stores and inconsistent records from a missing head per profile.",
+    "Report only allowed status, counts and identifiers. Scope the project and selected local store with an existing safe ID or explicit unknown. Per profile report missing or verified record ID, reason, last import source commit, disk state, committed comparison basis only for Committed, separate Written from and file count, Unbound, rewritten and separate pending/unexported/exported counts. Validate OIDs. Never infer empty basis, full success or memory participation without independent evidence bound to the same version. Exclude paths, aliases, fingerprints, raw objects, exceptions and content.",
+    "Demonstrate with isolated focused checks on DL560 covering missing/divergent checkout, zero/one/both heads, older source than own confirmed comparison, partial or selected pending, Written/Unbound, absent store without creation, unavailable or corrupt data, safe output, unchanged database/WAL and no remote access. Document limits and a content-free example. Keep Sync and the separate push barrier unchanged."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "area-storage",
+    "cli",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

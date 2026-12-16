@@ -1,0 +1,30 @@
+{
+  "id": "01a27fec-d8cb-71c2-a457-bcc8514b8bbb",
+  "external_ref": null,
+  "title": "Rehearse selective task and reconciled memory exchange across three isolated DL560 stores",
+  "outcome": "Compare a local baseline and the Merger-supplied combined input on three synthetic, independently writable stores with a private local Git remote. Record real blockers and recovery outcomes without touching production data or repairing state manually.",
+  "acceptance": [
+    "Map existing coverage and run the local baseline with three separate synthetic homes and checkouts, the same fixture project and a private local Git remote. Record input identities, steps and observed limits separately from combined-input results.",
+    "Exercise an older branch after selective import, a memory edit after reconciliation, independent edits with one host offline and returning, a single task conflict handled by ID, and retry after interruption. Reuse the existing pilot and regression scenarios.",
+    "On the combined input supplied by the Merger, verify original IDs, relationships and both sides’ changes, then check that a second full cycle produces no further changes. Record any gaps and their owners without manual repairs."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "integration",
+    "pilot",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

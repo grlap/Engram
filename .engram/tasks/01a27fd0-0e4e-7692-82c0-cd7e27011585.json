@@ -1,0 +1,27 @@
+{
+  "id": "01a27fd0-0e4e-7692-82c0-cd7e27011585",
+  "external_ref": null,
+  "title": "Explain selected_planning_pending for exit 3 in the manual import runbook",
+  "outcome": "Explain selected_planning_pending for exit 3 in the manual import runbook",
+  "acceptance": [
+    "The manual import exit code guide names selected_planning_pending and links to the selection recovery guidance. Explain the dry run stop, preservation of the commit and prior basis, and retry after reconciliation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
