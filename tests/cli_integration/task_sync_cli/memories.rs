@@ -3785,3 +3785,591 @@ fn memory_sync_cli_obstructed_folder_lock_and_journal_refusals_name_check_and_re
         "incremental"
     );
 }
+
+const RECONCILE_SYNC_PROJECT: &str = "memory-reconcile-sync-fixture";
+
+struct ReconcileSyncHost {
+    home: std::path::PathBuf,
+    marker: std::path::PathBuf,
+}
+
+impl ReconcileSyncHost {
+    fn new(root: &Path, name: &str) -> Self {
+        let checkout = root.join(name);
+        fs::create_dir(&checkout).unwrap();
+        let marker = checkout.join(".engram-project");
+        fs::write(&marker, format!("{RECONCILE_SYNC_PROJECT}\n")).unwrap();
+        data_worktree::initialize(&marker);
+        let home = root.join(format!("home-{name}"));
+        task_sync_opt_in::enable(&home, RECONCILE_SYNC_PROJECT);
+        let db = project_database_path(&home, &ProjectId(RECONCILE_SYNC_PROJECT.into()));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(SqliteStore::open(&db).unwrap());
+        Self { home, marker }
+    }
+
+    fn checkout(&self) -> &Path {
+        self.marker.parent().unwrap()
+    }
+
+    fn data(&self) -> std::path::PathBuf {
+        self.checkout().join(".engram-data")
+    }
+
+    fn folder(&self) -> std::path::PathBuf {
+        data_worktree::folder(&self.marker)
+    }
+
+    fn store(&self) -> SqliteStore {
+        let db = project_database_path(&self.home, &ProjectId(RECONCILE_SYNC_PROJECT.into()));
+        SqliteStore::open(db).unwrap()
+    }
+
+    fn work(&self, args: &[&str]) {
+        work(&self.home, &self.marker, args);
+    }
+
+    fn receipt(&self, operation: &str, extra: &[&str]) -> Value {
+        let mut args = extra.to_vec();
+        args.push("--json");
+        let out = success(sync_output(
+            &self.home,
+            &self.marker,
+            operation,
+            &self.folder(),
+            &args,
+        ));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn commit(&self, message: &str) {
+        let data = self.data();
+        git(&data, &["add", ".engram"]);
+        git(&data, &["commit", "-m", message]);
+    }
+
+    fn head(&self) -> String {
+        git_text(&self.data(), &["rev-parse", "HEAD"])
+    }
+
+    fn run_cli_sync(&self, extra: &[&str]) -> Output {
+        command(&self.home, &self.marker)
+            .args([
+                "task-sync",
+                "--actor-id",
+                "operator",
+                "--session-id",
+                "sync-operator",
+                "sync",
+                "--json",
+            ])
+            .args(extra)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                self.checkout().join(".gitconfig-absent"),
+            )
+            .output()
+            .unwrap()
+    }
+
+    fn active_memories(&self) -> BTreeMap<String, String> {
+        let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+        let (session, actor) = reconcile_read_context();
+        let store = self.store();
+        store
+            .project_memories(&project, &session, &actor, None, None)
+            .unwrap()
+            .memories
+            .into_iter()
+            .map(|entry| {
+                let full = store
+                    .project_memory_full(&project, &session, &actor, &entry.key, None)
+                    .unwrap();
+                (entry.key, full.body)
+            })
+            .collect()
+    }
+
+    fn active_revisions(&self) -> BTreeMap<String, u64> {
+        let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+        let (session, actor) = reconcile_read_context();
+        self.store()
+            .project_memories(&project, &session, &actor, None, None)
+            .unwrap()
+            .memories
+            .into_iter()
+            .map(|entry| (entry.key, entry.revision))
+            .collect()
+    }
+
+    fn task_plan(&self) -> Vec<engram::task_sync::TaskDocument> {
+        let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+        let profile = ExportProfile {
+            include_notes: false,
+            origin_machine: None,
+        };
+        self.store()
+            .export_task_sync_folder(&project, &profile)
+            .unwrap()
+            .tree
+            .tasks
+    }
+}
+
+fn reconcile_read_context() -> (engram::SessionId, engram::ActorContext) {
+    let session = engram::SessionId("memory-session".into());
+    let actor = engram::ActorContext {
+        actor_id: "memory-fixture".into(),
+        actor_kind: "agent".into(),
+        assurance: engram::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(session.clone()),
+        source_tool: Some("test".into()),
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "inspect converged project memories".into(),
+    };
+    (session, actor)
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(data_worktree::git(dir, args))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn setup_reconciled_three_host_fixture(
+    root: &Path,
+) -> (
+    ReconcileSyncHost,
+    ReconcileSyncHost,
+    ReconcileSyncHost,
+    String,
+) {
+    let remote = root.join("origin.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--bare", "--template="]);
+
+    let host_a = ReconcileSyncHost::new(root, "host-a");
+    let host_b = ReconcileSyncHost::new(root, "host-b");
+    let host_c = ReconcileSyncHost::new(root, "host-c");
+    for host in [&host_a, &host_b, &host_c] {
+        git(
+            host.checkout(),
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+    }
+
+    let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+
+    host_a.work(&["add", "Shared task alpha"]);
+    host_a.work(&["add", "Shared task beta"]);
+    host_a.work(&["remember", "shared base", "--key", "rule"]);
+    host_a.work(&["remember", "untouched memory", "--key", "other"]);
+    host_a.work(&["remember", "retired before merge", "--key", "retired-rule"]);
+    host_a.work(&["forget", "retired-rule"]);
+
+    assert_eq!(
+        host_a.receipt("export", &["--include-memories"])["route"],
+        "bootstrap"
+    );
+    host_a.commit("Seed tasks and memories");
+    host_a.receipt("import", &["--include-memories"]);
+    git(&host_a.data(), &["push", "origin", "engram-data"]);
+
+    for host in [&host_b, &host_c] {
+        let data = host.data();
+        git(&data, &["fetch", "origin", "engram-data"]);
+        git(&data, &["merge", "--ff-only", "FETCH_HEAD"]);
+        host.receipt("import", &["--empty-basis", "--include-memories"]);
+    }
+
+    let common_rule = host_a
+        .store()
+        .export_project_memory_sync(&project, &BTreeMap::new())
+        .unwrap()
+        .keys["rule"]
+        .clone();
+
+    host_a.work(&["remember", "side A", "--key", "rule", "--revise"]);
+    let side_a = host_a
+        .store()
+        .export_project_memory_sync(
+            &project,
+            &BTreeMap::from([("rule".into(), common_rule.clone())]),
+        )
+        .unwrap()
+        .keys["rule"]
+        .clone();
+    host_a.receipt("export", &["--include-memories"]);
+    host_a.commit("Host A edits rule");
+    host_a.receipt("import", &["--include-memories"]);
+    git(&host_a.data(), &["push", "origin", "engram-data"]);
+
+    host_b.work(&["remember", "side B draft", "--key", "rule", "--revise"]);
+    host_b.work(&["remember", "side B final", "--key", "rule", "--revise"]);
+    let side_b = host_b
+        .store()
+        .export_project_memory_sync(
+            &project,
+            &BTreeMap::from([("rule".into(), common_rule.clone())]),
+        )
+        .unwrap()
+        .keys["rule"]
+        .clone();
+
+    host_a.work(&["remember", "merged A and B", "--key", "rule", "--revise"]);
+    let author_merge_file = root.join("author-merge.json");
+    fs::write(
+        &author_merge_file,
+        serde_json::to_vec(&BTreeMap::from([(
+            "rule".to_owned(),
+            engram::task_sync::memories::ImportOptions {
+                merge: Some(engram::task_sync::memories::MergeInputs {
+                    common: Some(common_rule.clone()),
+                    local: side_a.clone(),
+                    incoming: side_b.clone(),
+                }),
+                ..engram::task_sync::memories::ImportOptions::default()
+            },
+        )]))
+        .unwrap(),
+    )
+    .unwrap();
+    host_a.receipt(
+        "export",
+        &[
+            "--include-memories",
+            "--memory-resolution",
+            author_merge_file.to_str().unwrap(),
+        ],
+    );
+    host_a.commit("Compared merge of rule");
+    host_a.receipt("import", &["--include-memories"]);
+    let merged_tip = host_a.head();
+    git(&host_a.data(), &["push", "origin", "engram-data"]);
+
+    let peer_merge_file = root.join("peer-merge.json");
+    fs::write(
+        &peer_merge_file,
+        serde_json::to_vec(&BTreeMap::from([(
+            "rule".to_owned(),
+            engram::task_sync::memories::ImportOptions {
+                merge: Some(engram::task_sync::memories::MergeInputs {
+                    common: Some(common_rule),
+                    local: side_b,
+                    incoming: side_a,
+                }),
+                ..engram::task_sync::memories::ImportOptions::default()
+            },
+        )]))
+        .unwrap(),
+    )
+    .unwrap();
+    let b_data = host_b.data();
+    git(&b_data, &["fetch", "origin", "engram-data"]);
+    git(&b_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    host_b.receipt(
+        "import",
+        &[
+            "--include-memories",
+            "--memory-resolution",
+            peer_merge_file.to_str().unwrap(),
+        ],
+    );
+
+    let c_data = host_c.data();
+    git(&c_data, &["fetch", "origin", "engram-data"]);
+    git(&c_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    host_c.receipt("import", &["--include-memories"]);
+
+    for host in [&host_a, &host_b, &host_c] {
+        let receipt: Value =
+            serde_json::from_slice(&success(host.run_cli_sync(&["--no-push"])).stdout).unwrap();
+        assert_eq!(receipt["local_head"], merged_tip);
+        assert_eq!(receipt["remote_head"], merged_tip);
+        assert_eq!(receipt["pushed"], false);
+    }
+    (host_a, host_b, host_c, merged_tip)
+}
+
+fn assert_concurrent_memory_edit_refusal(host_a: &ReconcileSyncHost, host_c: &ReconcileSyncHost) {
+    host_a.work(&["remember", "concurrent A edit", "--key", "rule", "--revise"]);
+    host_a.work(&[
+        "remember",
+        "non-conflicting other from A",
+        "--key",
+        "other",
+        "--revise",
+    ]);
+    host_a.work(&["add", "Task added on A"]);
+    let concurrent_a: Value =
+        serde_json::from_slice(&success(host_a.run_cli_sync(&["--no-push"])).stdout).unwrap();
+    let head_concurrent_a = concurrent_a["local_head"].as_str().unwrap().to_owned();
+    git(
+        host_a.checkout(),
+        &[
+            "push",
+            "--no-follow-tags",
+            "origin",
+            &format!("{head_concurrent_a}:refs/heads/engram-data"),
+        ],
+    );
+
+    host_c.work(&["remember", "concurrent C edit", "--key", "rule", "--revise"]);
+    assert_eq!(host_c.active_revisions()["rule"], 5);
+    let c_data = host_c.data();
+    git(&c_data, &["fetch", "origin", "engram-data"]);
+    git(&c_data, &["merge", "--ff-only", "FETCH_HEAD"]);
+    git(
+        host_c.checkout(),
+        &[
+            "update-ref",
+            "refs/engram/data/engram-data",
+            &head_concurrent_a,
+        ],
+    );
+    let partial = sync_output(
+        &host_c.home,
+        &host_c.marker,
+        "import",
+        &host_c.folder(),
+        &["--include-memories", "--json"],
+    );
+    assert_eq!(
+        partial.status.code(),
+        Some(3),
+        "expected partial import exit 3, stderr={}",
+        String::from_utf8_lossy(&partial.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(receipt["memory_partial"], true);
+    let memories = receipt["memories"].as_array().unwrap();
+    let other = memories
+        .iter()
+        .find(|entry| entry["key"] == "other")
+        .unwrap();
+    assert_eq!(other["status"], "applied");
+    assert_eq!(other["outcome"]["appended_revisions"], 1);
+    let rule = memories
+        .iter()
+        .find(|entry| entry["key"] == "rule")
+        .unwrap();
+    assert_eq!(rule["status"], "refused");
+    assert!(
+        rule["reason"]
+            .as_str()
+            .unwrap()
+            .contains("memory histories diverge"),
+        "unexpected refusal reason for blocking key `rule`: {rule}"
+    );
+    assert_eq!(host_c.active_revisions()["rule"], 5);
+    assert_eq!(host_c.active_memories()["rule"], "concurrent C edit");
+    assert_eq!(
+        host_c.active_memories()["other"],
+        "non-conflicting other from A"
+    );
+    assert!(
+        host_c
+            .task_plan()
+            .iter()
+            .any(|task| task.title == "Task added on A")
+    );
+}
+
+#[test]
+fn memory_sync_cli_reconciled_head_publishes_subsequent_local_revision_and_converges_three_hosts() {
+    let owned = test_support::temp_home().unwrap();
+    let (host_a, host_b, host_c, merged_tip) = setup_reconciled_three_host_fixture(owned.path());
+    let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+    let (read_session, read_actor) = reconcile_read_context();
+    let initial_tasks = host_a.task_plan();
+    assert_eq!(initial_tasks.len(), 2);
+    assert_eq!(host_a.active_revisions()["rule"], 3);
+    assert_eq!(host_b.active_revisions()["rule"], 4);
+    assert_eq!(host_c.active_revisions()["rule"], 2);
+
+    let merged_rule_head: Value = serde_json::from_str(&git_text(
+        host_b.checkout(),
+        &[
+            "show",
+            &format!("{merged_tip}:.engram/memories/rule/head.json"),
+        ],
+    ))
+    .unwrap();
+    let merged_chain: Vec<String> =
+        serde_json::from_value(merged_rule_head["head"]["chain"].clone()).unwrap();
+    assert_eq!(merged_chain.len(), 2);
+    let prefix_blobs: Vec<String> = merged_chain
+        .iter()
+        .map(|id| {
+            git_text(
+                host_b.checkout(),
+                &[
+                    "show",
+                    &format!("{merged_tip}:.engram/memories/rule/{id}.json"),
+                ],
+            )
+        })
+        .collect();
+
+    host_b.work(&[
+        "remember",
+        "post-merge local edit from B",
+        "--key",
+        "rule",
+        "--revise",
+    ]);
+    assert_eq!(host_b.active_revisions()["rule"], 5);
+
+    let prepared: Value =
+        serde_json::from_slice(&success(host_b.run_cli_sync(&["--no-push"])).stdout).unwrap();
+    let prepared_head = prepared["local_head"].as_str().unwrap().to_owned();
+    assert_ne!(prepared_head, merged_tip);
+    assert_eq!(prepared["remote_head"], merged_tip);
+    assert_eq!(prepared["pushed"], false);
+    assert!(prepared.get("held_tasks").is_none());
+    assert!(prepared.get("withheld_memories").is_none());
+
+    let next_rule_head: Value = serde_json::from_str(&git_text(
+        host_b.checkout(),
+        &[
+            "show",
+            &format!("{prepared_head}:.engram/memories/rule/head.json"),
+        ],
+    ))
+    .unwrap();
+    let next_chain: Vec<String> =
+        serde_json::from_value(next_rule_head["head"]["chain"].clone()).unwrap();
+    assert_eq!(next_chain.len(), 3);
+    assert_eq!(&next_chain[..2], merged_chain.as_slice());
+    for (id, expected_blob) in merged_chain.iter().zip(&prefix_blobs) {
+        assert_eq!(
+            git_text(
+                host_b.checkout(),
+                &[
+                    "show",
+                    &format!("{prepared_head}:.engram/memories/rule/{id}.json"),
+                ],
+            ),
+            *expected_blob
+        );
+    }
+    let changed_paths: Vec<String> = git_text(
+        host_b.checkout(),
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            &merged_tip,
+            &prepared_head,
+        ],
+    )
+    .lines()
+    .map(ToOwned::to_owned)
+    .collect();
+    let mut expected_paths = vec![
+        format!(".engram/memories/rule/{}.json", next_chain[2]),
+        ".engram/memories/rule/head.json".to_owned(),
+    ];
+    expected_paths.sort();
+    assert_eq!(changed_paths, expected_paths);
+
+    let retry_prepared: Value =
+        serde_json::from_slice(&success(host_b.run_cli_sync(&["--no-push"])).stdout).unwrap();
+    assert_eq!(retry_prepared["local_head"], prepared_head);
+    assert_eq!(host_b.active_revisions()["rule"], 5);
+
+    git(
+        host_b.checkout(),
+        &[
+            "push",
+            "--no-follow-tags",
+            "origin",
+            &format!("{prepared_head}:refs/heads/engram-data"),
+        ],
+    );
+    for host in [&host_a, &host_c] {
+        let received: Value =
+            serde_json::from_slice(&success(host.run_cli_sync(&["--no-push"])).stdout).unwrap();
+        assert_eq!(received["local_head"], prepared_head);
+        assert_eq!(received["remote_head"], prepared_head);
+        assert_eq!(received["pushed"], false);
+    }
+    assert_eq!(host_a.active_revisions()["rule"], 4);
+    assert_eq!(host_b.active_revisions()["rule"], 5);
+    assert_eq!(host_c.active_revisions()["rule"], 3);
+
+    let expected_active = BTreeMap::from([
+        ("other".to_owned(), "untouched memory".to_owned()),
+        ("rule".to_owned(), "post-merge local edit from B".to_owned()),
+    ]);
+    let committed_at_prepared =
+        engram::task_sync::git::read_memory_snapshot(host_b.checkout(), &project, &prepared_head)
+            .unwrap();
+    for host in [&host_a, &host_b, &host_c] {
+        assert_eq!(host.active_memories(), expected_active);
+        assert_eq!(host.task_plan(), initial_tasks);
+        assert!(matches!(
+            host.store().project_memory_full(
+                &project,
+                &read_session,
+                &read_actor,
+                "retired-rule",
+                None,
+            ),
+            Err(engram::storage::StoreError::ProjectMemoryRetired(ref key)) if key == "retired-rule"
+        ));
+        let exported = host
+            .store()
+            .export_project_memory_sync(&project, &committed_at_prepared)
+            .unwrap();
+        assert!(exported.withheld.is_empty(), "{:?}", exported.withheld);
+        assert!(matches!(
+            exported.keys["retired-rule"].head,
+            engram::task_sync::memories::Head::Tombstone { .. }
+        ));
+    }
+
+    for host in [&host_a, &host_b, &host_c] {
+        let noop: Value =
+            serde_json::from_slice(&success(host.run_cli_sync(&["--no-push"])).stdout).unwrap();
+        assert_eq!(noop["local_head"], prepared_head);
+        assert_eq!(noop["remote_head"], prepared_head);
+        assert_eq!(noop["pushed"], false);
+    }
+
+    host_a.work(&[
+        "remember",
+        "post-merge local edit from A",
+        "--key",
+        "rule",
+        "--revise",
+    ]);
+    let from_a: Value =
+        serde_json::from_slice(&success(host_a.run_cli_sync(&["--no-push"])).stdout).unwrap();
+    let head_a = from_a["local_head"].as_str().unwrap().to_owned();
+    assert_ne!(head_a, prepared_head);
+    git(
+        host_a.checkout(),
+        &[
+            "push",
+            "--no-follow-tags",
+            "origin",
+            &format!("{head_a}:refs/heads/engram-data"),
+        ],
+    );
+    for host in [&host_b, &host_c] {
+        let synced: Value =
+            serde_json::from_slice(&success(host.run_cli_sync(&["--no-push"])).stdout).unwrap();
+        assert_eq!(synced["local_head"], head_a);
+    }
+    assert_eq!(host_a.active_revisions()["rule"], 5);
+    assert_eq!(host_b.active_revisions()["rule"], 6);
+    assert_eq!(host_c.active_revisions()["rule"], 4);
+
+    assert_concurrent_memory_edit_refusal(&host_a, &host_c);
+}

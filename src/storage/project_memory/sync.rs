@@ -72,26 +72,119 @@ fn shared_local(local: &Revision, shared: &Revision, imported: bool) -> bool {
     same_value(local, shared) && (!imported || local.provenance == shared.provenance)
 }
 
+fn entry_matches_shared(
+    entry: &StoredProjectMemory,
+    project: &crate::ProjectId,
+    key: &str,
+    tag: Option<&ImportProvenance>,
+    shared: &Revision,
+) -> Result<bool, StoreError> {
+    if entry.version.sensitivity != Sensitivity::Internal {
+        return Err(invalid(
+            "unsupported memory sensitivity: only Internal history is exchangeable",
+        ));
+    }
+    if let Some(tag) = tag {
+        tag.validate_capture(project, Some(key), &entry.version.body)?;
+        if tag.retiring_target != entry.version.retiring_target {
+            return Err(invalid("stored import target differs from source tag"));
+        }
+        tag.marked()?;
+        return Ok(entry.version.body == shared.body && *tag == shared.provenance);
+    }
+    Ok(entry.version.body == shared.body
+        && Source::from_actor(&entry.version.actor, entry.version.created_at)
+            == shared.provenance.source
+        && entry.version.retiring_target == shared.provenance.retiring_target
+        && entry.version.retiring_target_cleared == shared.provenance.source_clear)
+}
+
 // Value equality can enroll an untagged native version, but a learned shared
 // identity must retain its complete portable provenance on every fallback.
 fn shared_prefix(
     history: &[StoredProjectMemory],
-    native: &[Revision],
+    project: &crate::ProjectId,
+    key: &str,
     chain: &[ObjectId],
     revisions: &BTreeMap<ObjectId, Revision>,
 ) -> Result<(usize, bool), StoreError> {
     let mut prefix = 0;
-    for ((local, entry), id) in native.iter().zip(history).zip(chain) {
-        let imported = ImportProvenance::from_actor(&entry.version.actor)?.is_some();
+    for (entry, id) in history.iter().zip(chain) {
+        let tag = ImportProvenance::from_actor(&entry.version.actor)?;
         let shared = revisions
             .get(id)
             .ok_or_else(|| invalid("shared prefix file missing"))?;
-        if !shared_local(local, shared, imported) {
-            return Ok((prefix, imported));
+        if !entry_matches_shared(entry, project, key, tag.as_ref(), shared)? {
+            return Ok((prefix, tag.is_some()));
         }
         prefix += 1;
     }
     Ok((prefix, false))
+}
+
+struct SharedAnchor {
+    local: usize,
+    shared: usize,
+}
+
+fn find_shared_anchor(
+    history: &[StoredProjectMemory],
+    selected: &KeyHistory,
+    chain: &[ObjectId],
+) -> Result<Option<SharedAnchor>, StoreError> {
+    let mut matched: Option<(usize, ObjectId)> = None;
+    for (local, entry) in history.iter().enumerate() {
+        let tag = ImportProvenance::from_actor(&entry.version.actor)?;
+        let rev_id = tag
+            .as_ref()
+            .map_or(&entry.version_id, |provenance| &provenance.revision_id);
+        if let Some(shared) = selected.revisions.get(rev_id) {
+            if !entry_matches_shared(
+                entry,
+                &selected.project_id,
+                &selected.key,
+                tag.as_ref(),
+                shared,
+            )? {
+                return Err(invalid("selected shared identity has different content"));
+            }
+            matched = Some((local, rev_id.clone()));
+        }
+    }
+    Ok(matched.and_then(|(local, rev_id)| {
+        chain
+            .iter()
+            .position(|id| id == &rev_id)
+            .map(|shared| SharedAnchor { local, shared })
+    }))
+}
+
+fn local_suffix_extends_anchor(
+    history: &[StoredProjectMemory],
+    local_anchor: usize,
+    anchor_id: &ObjectId,
+) -> Result<bool, StoreError> {
+    let mut shared_descendants = std::collections::BTreeSet::from([anchor_id.clone()]);
+    let mut expected_native_parent = &history[local_anchor].version_id;
+    for entry in history.iter().skip(local_anchor + 1) {
+        if entry.version.parents.as_slice() != std::slice::from_ref(expected_native_parent) {
+            return Ok(false);
+        }
+        if let Some(tag) = ImportProvenance::from_actor(&entry.version.actor)? {
+            if !tag
+                .previous
+                .as_ref()
+                .is_some_and(|prev| shared_descendants.contains(prev))
+            {
+                return Ok(false);
+            }
+            shared_descendants.insert(tag.revision_id);
+        } else {
+            shared_descendants.insert(entry.version_id.clone());
+        }
+        expected_native_parent = &entry.version_id;
+    }
+    Ok(true)
 }
 
 fn incompatible_imported_chain() -> StoreError {
@@ -262,7 +355,8 @@ fn export_key_for_comparison(
     } else if chain.is_empty() {
         0
     } else {
-        let (prefix, incompatible) = shared_prefix(history, &native, chain, &result.revisions)?;
+        let (prefix, incompatible) =
+            shared_prefix(history, project, key, chain, &result.revisions)?;
         if prefix != chain.len() {
             if incompatible {
                 return Err(incompatible_imported_chain());
@@ -724,21 +818,45 @@ impl SqliteStore {
                 .last()
                 .is_some_and(|e| e.assertion.status == MemoryStatus::Tombstoned)
             {
-                if selected_is_local_prefix(selected, &history)? {
-                    outcome.duplicate = true;
-                    return Ok(ControlFlow::Continue(outcome));
-                }
-                let mut native = Vec::new();
-                let mut previous = None;
-                for entry in &history {
-                    let value = revision(entry, &selected.project_id, &selected.key, previous)?;
-                    previous = Some(value.provenance.revision_id.clone());
-                    native.push(value);
+                if request.merge.is_some() {
+                    return Err(StoreError::ProjectMemoryRetired(selected.key.clone()));
                 }
                 let Head::Active { chain } = &selected.head else {
                     unreachable!()
                 };
-                let (prefix, _) = shared_prefix(&history, &native, chain, &selected.revisions)?;
+                let anchor = find_shared_anchor(&history, selected, chain)?;
+                if let Some(SharedAnchor { local, shared }) = anchor {
+                    if shared + 1 == chain.len() {
+                        if local_suffix_extends_anchor(&history, local, &chain[shared])? {
+                            outcome.duplicate = true;
+                            return Ok(ControlFlow::Continue(outcome));
+                        }
+                        return Err(StoreError::ProjectMemoryRetired(selected.key.clone()));
+                    }
+                    if local + 1 == history.len() && shared + 1 < chain.len() {
+                        outcome.concurrent_retirement = Some(memories::ConcurrentRetirement {
+                            unseen_revisions: chain[shared + 1..].to_vec(),
+                            remedy: memories::retirement_remedy(&selected.key),
+                        });
+                        return Ok(ControlFlow::Continue(outcome));
+                    }
+                }
+                let (prefix, _) = shared_prefix(
+                    &history,
+                    &selected.project_id,
+                    &selected.key,
+                    chain,
+                    &selected.revisions,
+                )?;
+                if prefix == chain.len() {
+                    if let Some(last_shared) = chain.last()
+                        && !local_suffix_extends_anchor(&history, prefix - 1, last_shared)?
+                    {
+                        return Err(StoreError::ProjectMemoryRetired(selected.key.clone()));
+                    }
+                    outcome.duplicate = true;
+                    return Ok(ControlFlow::Continue(outcome));
+                }
                 if prefix == history.len() && prefix < chain.len() {
                     outcome.concurrent_retirement = Some(memories::ConcurrentRetirement {
                         unseen_revisions: chain[prefix..].to_vec(),
@@ -876,37 +994,37 @@ fn import_start(
             return Ok(anchor + 1);
         }
     }
-    let mut native = Vec::new();
-    let mut previous = None;
-    let mut anchor = None;
-    for (index, entry) in history.iter().enumerate() {
-        let value = revision(entry, &selected.project_id, &selected.key, previous)?;
-        previous = Some(value.provenance.revision_id.clone());
-        if let Some(position) = chain
-            .iter()
-            .position(|id| id == &value.provenance.revision_id)
-        {
-            if !shared_local(
-                &value,
-                &selected.revisions[&chain[position]],
-                ImportProvenance::from_actor(&entry.version.actor)?.is_some(),
-            ) {
-                return Err(invalid("selected shared identity has different content"));
-            }
-            anchor = Some((index, position));
-        }
-        native.push(value);
-    }
+    let anchor = find_shared_anchor(history, selected, chain)?;
     if history.is_empty() {
         return Ok(0);
     }
-    if let Some((local, shared)) = anchor
-        && local + 1 == history.len()
-    {
-        return Ok(shared + 1);
+    if let Some(SharedAnchor { local, shared }) = anchor {
+        if local + 1 == history.len() {
+            return Ok(shared + 1);
+        }
+        if request.merge.is_none() && shared + 1 == chain.len() {
+            if local_suffix_extends_anchor(history, local, &chain[shared])? {
+                return Ok(chain.len());
+            }
+            return Err(invalid(
+                "memory histories diverge; explicit compared-input agent merge required",
+            ));
+        }
     }
-    let (prefix, incompatible) = shared_prefix(history, &native, chain, &selected.revisions)?;
-    if prefix == chain.len() {
+    let (prefix, incompatible) = shared_prefix(
+        history,
+        &selected.project_id,
+        &selected.key,
+        chain,
+        &selected.revisions,
+    )?;
+    if prefix == chain.len()
+        && chain
+            .last()
+            .map(|last_shared| local_suffix_extends_anchor(history, prefix - 1, last_shared))
+            .transpose()?
+            .unwrap_or(true)
+    {
         return Ok(chain.len());
     }
     if prefix == history.len() {
@@ -932,31 +1050,6 @@ fn import_start(
         return Err(invalid("agent merge local compared input is stale"));
     }
     Ok(start)
-}
-
-fn selected_is_local_prefix(
-    selected: &KeyHistory,
-    history: &[StoredProjectMemory],
-) -> Result<bool, StoreError> {
-    let Head::Active { chain } = &selected.head else {
-        return Ok(false);
-    };
-    if chain.len() > history.len() {
-        return Ok(false);
-    }
-    let mut previous = None;
-    for (entry, id) in history.iter().zip(chain) {
-        let local = revision(entry, &selected.project_id, &selected.key, previous)?;
-        previous = Some(local.provenance.revision_id.clone());
-        if !shared_local(
-            &local,
-            &selected.revisions[id],
-            ImportProvenance::from_actor(&entry.version.actor)?.is_some(),
-        ) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
