@@ -48,8 +48,9 @@ pub(crate) struct TaskSyncArgs {
 enum TaskSyncCommand {
     /// Run a full two-way exchange, the task-data equivalent of git pull plus git push.
     ///
-    /// Pushes to the configured remote, which may be public. Use --no-push to
-    /// prepare local commits and review them for secrets and private data.
+    /// Pushes to the configured remote, which may be public. Keep private
+    /// information out of tasks and project memories. Use --no-push to prepare
+    /// the exchange locally without publishing.
     Sync {
         #[arg(long, default_value = "origin")]
         remote: String,
@@ -63,7 +64,7 @@ enum TaskSyncCommand {
         /// Sync includes memories automatically once the branch carries them.
         #[arg(long)]
         include_memories: bool,
-        /// Prepare local commits for disclosure review without pushing.
+        /// Prepare the exchange locally without publishing.
         #[arg(long)]
         no_push: bool,
         /// Write true task-text comparison files to a new directory outside
