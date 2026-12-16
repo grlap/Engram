@@ -278,8 +278,10 @@ fn blocked_continuation_tracks_surviving_membership_not_ended_history() {
     note(&verbs, &completed, "Historical observation", 31);
     let tail = verbs.ls(&continued, at(32)).unwrap();
     assert_eq!(tail.value["total"], 2);
+    assert_eq!(tail.value["total_basis"], "first_page_historical");
     assert_eq!(tail.value["shown_before"], 1);
     assert_eq!(tail.value["omitted"], 0);
+    assert_eq!(tail.value["project_moved"], true);
     let remaining = tail.value["items"][0]["ref"].as_str().unwrap();
     verbs
         .update(
@@ -292,8 +294,13 @@ fn blocked_continuation_tracks_surviving_membership_not_ended_history() {
             at(33),
         )
         .unwrap();
-    assert!(matches!(
-        verbs.ls(&continued, at(34)).unwrap_err().error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
+    // Live continuation succeeds after the remaining blocked item is cancelled,
+    // returning an empty tail with the project-head movement notice.
+    let empty_tail = verbs.ls(&continued, at(34)).unwrap();
+    assert_eq!(empty_tail.value["items"], json!([]));
+    assert_eq!(empty_tail.value["more"], false);
+    assert_eq!(empty_tail.value["omitted"], 0);
+    assert_eq!(empty_tail.value["project_moved"], true);
+    assert_eq!(empty_tail.value["total"], 2);
+    assert_eq!(empty_tail.value["total_basis"], "first_page_historical");
 }

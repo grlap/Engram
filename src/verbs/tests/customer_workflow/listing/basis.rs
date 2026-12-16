@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 
 // Parse the emitted ready navigation, not a separately constructed query.
 fn ready_navigation(command: &str) -> LsInput {
@@ -94,7 +93,9 @@ fn next_minted_ready_continuation_is_refused_by_an_unrelated_note_unlike_ls() {
         ..LsInput::default()
     };
     let token = listing_token_value(continued.after.as_deref().unwrap());
-    assert_eq!(token["basis"]["kind"], "membership");
+    assert_eq!(token["basis"]["kind"], "live");
+    assert_eq!(token["basis"]["first_page_total"], listed.value["total"]);
+    assert_eq!(token["basis"]["shown_before"], 1);
     verbs
         .note(
             &NoteInput {
@@ -107,10 +108,23 @@ fn next_minted_ready_continuation_is_refused_by_an_unrelated_note_unlike_ls() {
             at(102),
         )
         .unwrap();
-    // The project cut moved, so compact next's navigation is refused; the
-    // listing's own sequence did not, so its continuation survives.
+    // The project cut moved, so compact next's navigation is refused; exploratory
+    // ls continues with a project-head movement notice without claiming proven
+    // filtered-membership changes.
     assert_catalog_changed(verbs.ls(&navigation, at(103)));
-    assert!(verbs.ls(&continued, at(103)).is_ok());
+    let next_page = verbs.ls(&continued, at(103)).unwrap();
+    assert_eq!(next_page.value["project_moved"], true);
+    assert_eq!(next_page.value["total_basis"], "first_page_historical");
+    assert!(
+        next_page
+            .reminders
+            .iter()
+            .any(|line| line.contains("project head moved")
+                && line.contains("pages may differ")
+                && line.contains("fresh listing")),
+        "{:?}",
+        next_page.reminders
+    );
     assert!(
         verbs
             .ls(&ready_next(&peek(&verbs, at(104))), at(104))
@@ -157,7 +171,7 @@ fn next_minted_ready_continuation_is_refused_inside_a_sub_millisecond_expiry() {
 }
 
 #[test]
-fn ls_pages_run_the_classified_catalog_twice_and_never_the_expiry_query() {
+fn ls_continuations_run_zero_count_queries_and_never_the_expiry_query() {
     let (_directory, verbs, _path, _project) = fixture();
     candidates(&verbs);
     let held = add_ready(&verbs, "Held", 0, 20);
@@ -179,6 +193,7 @@ fn ls_pages_run_the_classified_catalog_twice_and_never_the_expiry_query() {
         };
         crate::storage::reset_work_catalog_count_queries();
         let first = verbs.ls(&input, at(40)).unwrap();
+        assert_eq!(first.value["total_basis"], "first_page_historical");
         assert_eq!(crate::storage::work_catalog_classified_queries(), 2);
         assert_eq!(crate::storage::work_catalog_count_queries(), 1);
         assert_eq!(crate::storage::work_catalog_expiry_queries(), 0);
@@ -187,8 +202,11 @@ fn ls_pages_run_the_classified_catalog_twice_and_never_the_expiry_query() {
             ..input
         };
         crate::storage::reset_work_catalog_count_queries();
-        verbs.ls(&continued, at(41)).unwrap();
-        assert_eq!(crate::storage::work_catalog_classified_queries(), 2);
+        let second = verbs.ls(&continued, at(41)).unwrap();
+        assert_eq!(second.value["total_basis"], "first_page_historical");
+        assert!(second.reminders.is_empty(), "{:?}", second.reminders);
+        assert_eq!(crate::storage::work_catalog_classified_queries(), 1);
+        assert_eq!(crate::storage::work_catalog_count_queries(), 0);
         assert_eq!(crate::storage::work_catalog_expiry_queries(), 0);
     }
     // Only compact next mints a project cut, and reads its expiry once.
@@ -196,44 +214,27 @@ fn ls_pages_run_the_classified_catalog_twice_and_never_the_expiry_query() {
     let navigation = ready_next(&peek(&verbs, at(42)));
     assert_eq!(crate::storage::work_catalog_expiry_queries(), 1);
     crate::storage::reset_work_catalog_count_queries();
-    verbs.ls(&navigation, at(42)).unwrap();
+    let from_next = verbs.ls(&navigation, at(42)).unwrap();
+    // 1 count/prefix query + 1 same-priority bounded window query (no higher
+    // priority exists, so next_non_terminal_priority stops without a tail scan).
+    assert_eq!(crate::storage::work_catalog_count_queries(), 1);
     assert_eq!(crate::storage::work_catalog_classified_queries(), 2);
     assert_eq!(crate::storage::work_catalog_expiry_queries(), 0);
+    if let Some(after) = from_next.value["after"].as_str() {
+        assert_eq!(listing_token_value(after)["basis"]["kind"], "live");
+    }
 }
 
 #[test]
-fn membership_fingerprint_hashes_the_ordered_sequence_with_ready_priorities() {
-    let (_directory, verbs, path, project) = fixture();
-    let titled = [("Tie one", 1), ("Tie two", 1), ("Urgent", 0), ("Later", 2)];
-    let refs: Vec<_> = titled
-        .iter()
-        .zip(0..)
-        .map(|((title, priority), second)| add_ready(&verbs, title, *priority, second))
-        .collect();
-    let store = crate::SqliteStore::open(&path).unwrap();
-    let mut members: Vec<(i32, String)> = refs
-        .iter()
-        .zip(titled)
-        .map(|(work_ref, (_, priority))| {
-            let id = store.resolve_work_ref(&project, work_ref).unwrap().work_id;
-            (priority, id.0.to_string())
-        })
-        .collect();
-    drop(store);
+fn live_token_carries_observed_time_project_position_and_first_page_total() {
+    let (_directory, verbs, _path, _project) = fixture();
+    for (index, (title, priority)) in [("Tie one", 1), ("Tie two", 1), ("Urgent", 0), ("Later", 2)]
+        .into_iter()
+        .enumerate()
+    {
+        add_ready(&verbs, title, priority, i64::try_from(index).unwrap());
+    }
     for ready in [true, false] {
-        if ready {
-            members.sort();
-        } else {
-            members.sort_by(|left, right| left.1.cmp(&right.1));
-        }
-        let mut bytes = Vec::new();
-        for (priority, work) in &members {
-            bytes.extend_from_slice(work.as_bytes());
-            if ready {
-                bytes.extend_from_slice(format!(":{priority}").as_bytes());
-            }
-            bytes.push(b'\n');
-        }
         let page = verbs
             .ls(
                 &LsInput {
@@ -245,14 +246,14 @@ fn membership_fingerprint_hashes_the_ordered_sequence_with_ready_priorities() {
             )
             .unwrap();
         let token = listing_token_value(page.value["after"].as_str().unwrap());
-        assert_eq!(
-            token["basis"]["fingerprint"],
-            format!("{:x}", Sha256::digest(&bytes)),
-            "ready order {ready}"
-        );
+        assert_eq!(token["basis"]["kind"], "live");
+        assert_eq!(token["basis"]["first_page_total"], 4);
+        assert_eq!(token["basis"]["shown_before"], 1);
+        assert!(token["basis"]["project_position"].is_i64());
         assert_eq!(
             token["basis"]["observed_at"],
             serde_json::to_value(at(10)).unwrap()
         );
+        assert!(token["basis"].get("fingerprint").is_none());
     }
 }

@@ -12,7 +12,7 @@ mod tests;
 mod listing;
 mod note_search;
 mod page;
-pub(crate) use listing::ListingExpectation;
+pub(crate) use listing::{ListingExpectation, WorkCatalogContinuation};
 pub(crate) use note_search::WorkNoteSearchMatch;
 
 /// A child-requirement filter without its parent; the listing words refuse
@@ -292,7 +292,10 @@ impl SqliteStore {
     ) -> Result<WorkCatalogPage, StoreError> {
         search_budget::run(&self.connection, query.search.as_deref(), || {
             self.work_read_snapshot(|store| {
-                let matches = store.catalog_note_matches(project_id, now, query)?;
+                let lookahead = query
+                    .after
+                    .map(|_| (query.limit.clamp(1, 1_000) as usize).saturating_add(1));
+                let matches = store.catalog_note_matches(project_id, now, query, lookahead)?;
                 let ids = note_search::matching_ids(&matches)?;
                 work_catalog_page_on(
                     &store.connection,
@@ -315,7 +318,7 @@ impl SqliteStore {
         query: &WorkCatalogQuery,
     ) -> Result<(WorkCatalogPage, usize, Vec<WorkClaim>), StoreError> {
         self.query_work_catalog_continuation(project_id, now, query, None)
-            .map(|(page, total, _, claims, _, _)| (page, total, claims))
+            .map(|result| (result.page, result.first_page_total, result.claims))
     }
 }
 
@@ -381,10 +384,483 @@ pub(super) fn ready_seek_key(
 }
 
 #[derive(Clone, Copy)]
-enum LabelDrive<'a> {
+enum PageDrive<'a> {
     Probe,
-    LabelIndex { max_work_id: Option<&'a str> },
+    LabelIndex {
+        max_work_id: Option<&'a str>,
+    },
     ProjectScoped,
+    CatalogAfterWindow {
+        min_work_id: Option<&'a str>,
+        max_work_id: Option<&'a str>,
+        exact_priority: Option<i32>,
+        remaining_limit: usize,
+    },
+    ReadyExactPriority {
+        min_work_id: Option<&'a str>,
+        exact_priority: i32,
+        remaining_limit: usize,
+    },
+    NonTerminalFallbackAfter {
+        min_work_id: &'a str,
+        remaining_limit: usize,
+    },
+    ParentFallbackAfter {
+        min_work_id: Option<&'a str>,
+        exact_priority: Option<i32>,
+        remaining_limit: usize,
+    },
+}
+
+enum WindowBound {
+    Exhausted,
+    Bounded(String),
+}
+
+#[derive(Clone, Copy)]
+enum CapFallback {
+    Ready,
+    Parent,
+    CatalogAfter,
+}
+
+enum WindowScanOutcome {
+    Complete,
+    Capped {
+        cursor: String,
+        fallback: CapFallback,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BandProbe<'a> {
+    NonTerminal {
+        lifecycles: &'a [WorkLifecycle],
+        exact_priority: Option<i32>,
+    },
+    Parent {
+        parent_id: WorkId,
+        lifecycles: &'a [WorkLifecycle],
+    },
+    ParentReady {
+        parent_id: WorkId,
+        lifecycles: &'a [WorkLifecycle],
+        exact_priority: i32,
+    },
+}
+
+pub(super) fn effective_non_terminal_lifecycles(
+    query: &WorkCatalogQuery,
+) -> Option<Vec<WorkLifecycle>> {
+    if !query.lifecycles.is_empty() {
+        return query
+            .lifecycles
+            .iter()
+            .all(|lifecycle| matches!(lifecycle, WorkLifecycle::Proposed | WorkLifecycle::Open))
+            .then(|| query.lifecycles.clone());
+    }
+    if !query.availabilities.is_empty() && !query.availabilities.contains(&WorkAvailability::Closed)
+    {
+        return Some(vec![WorkLifecycle::Open]);
+    }
+    None
+}
+
+fn catalog_after_window_bound(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    min_work_id: Option<&str>,
+    window_size: usize,
+) -> Result<WindowBound, StoreError> {
+    let offset = i64::try_from(window_size.saturating_sub(1)).unwrap_or(i64::MAX);
+    let rows: Vec<String> = if let Some(min_work_id) = min_work_id {
+        let mut statement = connection.prepare(
+            "SELECT work_id FROM work_items INDEXED BY work_items_catalog_after
+             WHERE project_id = ?1 AND work_id > ?2
+             ORDER BY work_id LIMIT 2 OFFSET ?3",
+        )?;
+        statement
+            .query_map(params![project_id.0.as_str(), min_work_id, offset], |row| {
+                row.get(0)
+            })?
+            .collect::<Result<Vec<String>, _>>()?
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT work_id FROM work_items INDEXED BY work_items_catalog_after
+             WHERE project_id = ?1
+             ORDER BY work_id LIMIT 2 OFFSET ?2",
+        )?;
+        statement
+            .query_map(params![project_id.0.as_str(), offset], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+    };
+    let mut iter = rows.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(first), Some(_)) => Ok(WindowBound::Bounded(first)),
+        _ => Ok(WindowBound::Exhausted),
+    }
+}
+
+fn non_terminal_band_exceeds_rows(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    lifecycles: &[WorkLifecycle],
+    exact_priority: Option<i32>,
+    threshold: usize,
+) -> Result<bool, StoreError> {
+    let offset = i64::try_from(threshold).unwrap_or(i64::MAX);
+    for lifecycle in lifecycles {
+        let encoded = encode_state(*lifecycle)?;
+        let exceeds = if let Some(priority) = exact_priority {
+            connection
+                .query_row(
+                    "SELECT 1 FROM work_items INDEXED BY work_items_ready
+                     WHERE project_id = ?1 AND lifecycle = ?2 AND priority = ?3
+                     LIMIT 1 OFFSET ?4",
+                    params![project_id.0.as_str(), encoded, priority, offset],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false)
+        } else {
+            connection
+                .query_row(
+                    "SELECT 1 FROM work_items INDEXED BY work_items_ready
+                     WHERE project_id = ?1 AND lifecycle = ?2
+                     LIMIT 1 OFFSET ?3",
+                    params![project_id.0.as_str(), encoded, offset],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false)
+        };
+        if exceeds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn parent_band_exceeds_rows(
+    connection: &Connection,
+    parent_id: WorkId,
+    lifecycles: &[WorkLifecycle],
+    threshold: usize,
+) -> Result<bool, StoreError> {
+    let offset = i64::try_from(threshold).unwrap_or(i64::MAX);
+    let parent_text = parent_id.0.to_string();
+    if lifecycles.is_empty() {
+        return Ok(connection
+            .query_row(
+                "SELECT 1 FROM work_items INDEXED BY work_items_parent
+                 WHERE parent_id = ?1
+                 LIMIT 1 OFFSET ?2",
+                params![parent_text.as_str(), offset],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false));
+    }
+    for lifecycle in lifecycles {
+        let encoded = encode_state(*lifecycle)?;
+        let exceeds = connection
+            .query_row(
+                "SELECT 1 FROM work_items INDEXED BY work_items_parent
+                 WHERE parent_id = ?1 AND lifecycle = ?2
+                 LIMIT 1 OFFSET ?3",
+                params![parent_text.as_str(), encoded, offset],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exceeds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `Some(fallback)` when the candidate band is small enough to switch
+/// directly to its narrow fallback index, or `None` to keep stepping bounded
+/// `work_items_catalog_after` windows.
+fn band_probe_fallback(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    probe: BandProbe<'_>,
+    threshold: usize,
+) -> Result<Option<CapFallback>, StoreError> {
+    match probe {
+        BandProbe::NonTerminal {
+            lifecycles,
+            exact_priority,
+        } => {
+            if non_terminal_band_exceeds_rows(
+                connection,
+                project_id,
+                lifecycles,
+                exact_priority,
+                threshold,
+            )? {
+                Ok(None)
+            } else {
+                Ok(Some(CapFallback::Ready))
+            }
+        }
+        BandProbe::Parent {
+            parent_id,
+            lifecycles,
+        } => {
+            if parent_band_exceeds_rows(connection, parent_id, lifecycles, threshold)? {
+                Ok(None)
+            } else {
+                Ok(Some(CapFallback::Parent))
+            }
+        }
+        BandProbe::ParentReady {
+            parent_id,
+            lifecycles,
+            exact_priority,
+        } => {
+            if !non_terminal_band_exceeds_rows(
+                connection,
+                project_id,
+                lifecycles,
+                Some(exact_priority),
+                threshold,
+            )? {
+                return Ok(Some(CapFallback::Ready));
+            }
+            if !parent_band_exceeds_rows(connection, parent_id, lifecycles, threshold)? {
+                return Ok(Some(CapFallback::Parent));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn ready_index_probe_sql(
+    project_id: &crate::domain::ProjectId,
+    lifecycles: &[WorkLifecycle],
+    exact_priority: Option<i32>,
+) -> Result<(String, Vec<Value>), StoreError> {
+    let mut params = vec![Value::Text(project_id.0.clone())];
+    let mut filters = vec!["project_id = ?1".to_owned()];
+    if let Some(priority) = exact_priority {
+        params.push(Value::Integer(i64::from(priority)));
+        filters.push(format!("priority = ?{}", params.len()));
+    }
+    let mut placeholders = Vec::with_capacity(lifecycles.len());
+    for lifecycle in lifecycles {
+        params.push(Value::Text(encode_state(*lifecycle)?));
+        placeholders.push(format!("?{}", params.len()));
+    }
+    filters.push(format!("lifecycle IN ({})", placeholders.join(", ")));
+    let sql = format!(
+        "SELECT 1 FROM work_items INDEXED BY work_items_ready WHERE {}",
+        filters.join(" AND ")
+    );
+    Ok((sql, params))
+}
+
+fn parent_index_probe_sql(
+    parent_id: WorkId,
+    lifecycles: &[WorkLifecycle],
+) -> Result<(String, Vec<Value>), StoreError> {
+    let mut params = vec![Value::Text(parent_id.0.to_string())];
+    let sql = if lifecycles.is_empty() {
+        "SELECT 1 FROM work_items INDEXED BY work_items_parent WHERE parent_id = ?1".to_owned()
+    } else {
+        let mut placeholders = Vec::with_capacity(lifecycles.len());
+        for lifecycle in lifecycles {
+            params.push(Value::Text(encode_state(*lifecycle)?));
+            placeholders.push(format!("?{}", params.len()));
+        }
+        format!(
+            "SELECT 1 FROM work_items INDEXED BY work_items_parent
+             WHERE parent_id = ?1 AND lifecycle IN ({})",
+            placeholders.join(", ")
+        )
+    };
+    Ok((sql, params))
+}
+
+/// Steps the candidate fallback index(es) and the remaining
+/// `work_items_catalog_after` suffix in lockstep to pick the narrowest existing
+/// index at the window cap in `O(min(|band|, |post_anchor_suffix|))` (or
+/// `O(min(|ready_band|, |parent_children|, |post_anchor_suffix|))`).
+fn narrowest_cap_fallback(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    probe: BandProbe<'_>,
+    min_work_id: &str,
+) -> Result<CapFallback, StoreError> {
+    let mut after_statement = connection.prepare(
+        "SELECT 1 FROM work_items INDEXED BY work_items_catalog_after
+         WHERE project_id = ?1 AND work_id > ?2",
+    )?;
+    let mut after_rows = after_statement.query(params![project_id.0.as_str(), min_work_id])?;
+    match probe {
+        BandProbe::NonTerminal {
+            lifecycles,
+            exact_priority,
+        } => {
+            let (ready_sql, ready_params) =
+                ready_index_probe_sql(project_id, lifecycles, exact_priority)?;
+            let mut ready_statement = connection.prepare(&ready_sql)?;
+            let mut ready_rows =
+                ready_statement.query(rusqlite::params_from_iter(ready_params.iter()))?;
+            loop {
+                if after_rows.next()?.is_none() {
+                    return Ok(CapFallback::CatalogAfter);
+                }
+                if ready_rows.next()?.is_none() {
+                    return Ok(CapFallback::Ready);
+                }
+            }
+        }
+        BandProbe::Parent {
+            parent_id,
+            lifecycles,
+        } => {
+            let (parent_sql, parent_params) = parent_index_probe_sql(parent_id, lifecycles)?;
+            let mut parent_statement = connection.prepare(&parent_sql)?;
+            let mut parent_rows =
+                parent_statement.query(rusqlite::params_from_iter(parent_params.iter()))?;
+            loop {
+                if after_rows.next()?.is_none() {
+                    return Ok(CapFallback::CatalogAfter);
+                }
+                if parent_rows.next()?.is_none() {
+                    return Ok(CapFallback::Parent);
+                }
+            }
+        }
+        BandProbe::ParentReady {
+            parent_id,
+            lifecycles,
+            exact_priority,
+        } => {
+            let (ready_sql, ready_params) =
+                ready_index_probe_sql(project_id, lifecycles, Some(exact_priority))?;
+            let (parent_sql, parent_params) = parent_index_probe_sql(parent_id, lifecycles)?;
+            let mut ready_statement = connection.prepare(&ready_sql)?;
+            let mut parent_statement = connection.prepare(&parent_sql)?;
+            let mut ready_rows =
+                ready_statement.query(rusqlite::params_from_iter(ready_params.iter()))?;
+            let mut parent_rows =
+                parent_statement.query(rusqlite::params_from_iter(parent_params.iter()))?;
+            loop {
+                if after_rows.next()?.is_none() {
+                    return Ok(CapFallback::CatalogAfter);
+                }
+                if ready_rows.next()?.is_none() {
+                    return Ok(CapFallback::Ready);
+                }
+                if parent_rows.next()?.is_none() {
+                    return Ok(CapFallback::Parent);
+                }
+            }
+        }
+    }
+}
+
+fn next_non_terminal_priority(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    lifecycles: &[WorkLifecycle],
+    min_priority: i32,
+) -> Result<Option<i32>, StoreError> {
+    let mut best: Option<i32> = None;
+    for lifecycle in lifecycles {
+        let encoded = encode_state(*lifecycle)?;
+        let candidate: Option<i32> = connection
+            .query_row(
+                "SELECT priority FROM work_items INDEXED BY work_items_ready
+                 WHERE project_id = ?1 AND lifecycle = ?2 AND priority > ?3
+                 ORDER BY priority ASC LIMIT 1",
+                params![project_id.0.as_str(), encoded, min_priority],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(priority) = candidate {
+            best = Some(best.map_or(priority, |current| current.min(priority)));
+        }
+    }
+    Ok(best)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal window collector threads snapshot connection, filter query, and page budget"
+)]
+fn collect_catalog_after_windows(
+    connection: &Connection,
+    project_id: &crate::domain::ProjectId,
+    now: DateTime<Utc>,
+    query: &WorkCatalogQuery,
+    note_matches: Option<&str>,
+    probe: BandProbe<'_>,
+    initial_min_work_id: Option<String>,
+    exact_priority: Option<i32>,
+    ids: &mut Vec<WorkId>,
+    needed: usize,
+) -> Result<WindowScanOutcome, StoreError> {
+    let mut cursor = initial_min_work_id;
+    let initial_window = needed.saturating_mul(4).max(64);
+    let mut window_size = initial_window;
+    let max_scan = needed.saturating_mul(32).max(4_096);
+    let mut scanned = 0usize;
+    while ids.len() < needed {
+        if scanned >= max_scan {
+            if let Some(last) = cursor {
+                let fallback = narrowest_cap_fallback(connection, project_id, probe, &last)?;
+                return Ok(WindowScanOutcome::Capped {
+                    cursor: last,
+                    fallback,
+                });
+            }
+            return Ok(WindowScanOutcome::Complete);
+        }
+        let bound =
+            catalog_after_window_bound(connection, project_id, cursor.as_deref(), window_size)?;
+        let max_work_id = match &bound {
+            WindowBound::Bounded(id) => Some(id.as_str()),
+            WindowBound::Exhausted => None,
+        };
+        let remaining_limit = needed.saturating_sub(ids.len());
+        let batch = execute_catalog_page_sql(
+            connection,
+            project_id,
+            now,
+            query,
+            note_matches,
+            PageDrive::CatalogAfterWindow {
+                min_work_id: cursor.as_deref(),
+                max_work_id,
+                exact_priority,
+                remaining_limit,
+            },
+        )?;
+        ids.extend(batch);
+        if ids.len() >= needed {
+            return Ok(WindowScanOutcome::Complete);
+        }
+        let WindowBound::Bounded(next_cursor) = bound else {
+            return Ok(WindowScanOutcome::Complete);
+        };
+        scanned = scanned.saturating_add(window_size);
+        if let Some(fallback) = band_probe_fallback(connection, project_id, probe, window_size)? {
+            return Ok(WindowScanOutcome::Capped {
+                cursor: next_cursor,
+                fallback,
+            });
+        }
+        cursor = Some(next_cursor);
+        window_size = window_size
+            .saturating_mul(2)
+            .min(max_scan.saturating_sub(scanned).max(64));
+    }
+    Ok(WindowScanOutcome::Complete)
 }
 
 fn validate_catalog_query(query: &WorkCatalogQuery) -> Result<Option<(i32, WorkId)>, StoreError> {
@@ -424,7 +900,7 @@ fn execute_catalog_page_sql(
     now: DateTime<Utc>,
     query: &WorkCatalogQuery,
     note_matches: Option<&str>,
-    label_drive: LabelDrive<'_>,
+    page_drive: PageDrive<'_>,
 ) -> Result<Vec<WorkId>, StoreError> {
     let (sql, parameters) = work_catalog_sql_with(
         connection,
@@ -434,7 +910,7 @@ fn execute_catalog_page_sql(
         true,
         note_matches,
         false,
-        label_drive,
+        page_drive,
     )?;
     #[cfg(test)]
     crate::storage::work::WORK_CATALOG_CLASSIFIED_QUERIES.with(|count| count.set(count.get() + 1));
@@ -472,11 +948,7 @@ fn catalog_candidate_access(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let standalone_assignee = assigned_to.is_some() && query.held_by.is_none();
-    let non_terminal_lifecycles = !query.lifecycles.is_empty()
-        && query
-            .lifecycles
-            .iter()
-            .all(|lifecycle| matches!(lifecycle, WorkLifecycle::Proposed | WorkLifecycle::Open));
+    let non_terminal_lifecycles = effective_non_terminal_lifecycles(query).is_some();
     let label_key = query
         .label
         .as_deref()
@@ -504,8 +976,274 @@ fn select_catalog_page_ids(
     query: &WorkCatalogQuery,
     note_matches: Option<&str>,
 ) -> Result<Vec<WorkId>, StoreError> {
-    validate_catalog_query(query)?;
+    let ready_seek = validate_catalog_query(query)?;
     let (access, label_key) = catalog_candidate_access(query, false);
+    if access == CatalogCandidateAccess::NonTerminalLifecycles
+        && let Some(after) = query.after
+        && let Some(effective_lifecycles) = effective_non_terminal_lifecycles(query)
+    {
+        let limit = query.limit.clamp(1, 1_000) as usize;
+        let needed = limit.saturating_add(1);
+        let after_text = after.0.to_string();
+        let mut ids = Vec::with_capacity(needed);
+        if let Some((after_priority, _)) = ready_seek {
+            let mut current_priority = after_priority;
+            let mut band_min = Some(after_text);
+            loop {
+                match collect_catalog_after_windows(
+                    connection,
+                    project_id,
+                    now,
+                    query,
+                    note_matches,
+                    BandProbe::NonTerminal {
+                        lifecycles: &effective_lifecycles,
+                        exact_priority: Some(current_priority),
+                    },
+                    band_min,
+                    Some(current_priority),
+                    &mut ids,
+                    needed,
+                )? {
+                    WindowScanOutcome::Complete => {}
+                    WindowScanOutcome::Capped {
+                        cursor: last_cursor,
+                        fallback,
+                    } => {
+                        let remaining_limit = needed.saturating_sub(ids.len());
+                        if remaining_limit > 0 {
+                            let drive = match fallback {
+                                CapFallback::CatalogAfter => PageDrive::CatalogAfterWindow {
+                                    min_work_id: Some(last_cursor.as_str()),
+                                    max_work_id: None,
+                                    exact_priority: Some(current_priority),
+                                    remaining_limit,
+                                },
+                                CapFallback::Ready | CapFallback::Parent => {
+                                    PageDrive::ReadyExactPriority {
+                                        min_work_id: Some(last_cursor.as_str()),
+                                        exact_priority: current_priority,
+                                        remaining_limit,
+                                    }
+                                }
+                            };
+                            let rest = execute_catalog_page_sql(
+                                connection,
+                                project_id,
+                                now,
+                                query,
+                                note_matches,
+                                drive,
+                            )?;
+                            ids.extend(rest);
+                        }
+                    }
+                }
+                if ids.len() >= needed {
+                    return Ok(ids);
+                }
+                let Some(next_priority) = next_non_terminal_priority(
+                    connection,
+                    project_id,
+                    &effective_lifecycles,
+                    current_priority,
+                )?
+                else {
+                    return Ok(ids);
+                };
+                current_priority = next_priority;
+                band_min = None;
+            }
+        }
+        match collect_catalog_after_windows(
+            connection,
+            project_id,
+            now,
+            query,
+            note_matches,
+            BandProbe::NonTerminal {
+                lifecycles: &effective_lifecycles,
+                exact_priority: None,
+            },
+            Some(after_text),
+            None,
+            &mut ids,
+            needed,
+        )? {
+            WindowScanOutcome::Complete => return Ok(ids),
+            WindowScanOutcome::Capped {
+                cursor: last_cursor,
+                fallback,
+            } => {
+                let remaining_limit = needed.saturating_sub(ids.len());
+                if remaining_limit > 0 {
+                    let drive = match fallback {
+                        CapFallback::CatalogAfter => PageDrive::CatalogAfterWindow {
+                            min_work_id: Some(last_cursor.as_str()),
+                            max_work_id: None,
+                            exact_priority: None,
+                            remaining_limit,
+                        },
+                        CapFallback::Ready | CapFallback::Parent => {
+                            PageDrive::NonTerminalFallbackAfter {
+                                min_work_id: last_cursor.as_str(),
+                                remaining_limit,
+                            }
+                        }
+                    };
+                    let rest = execute_catalog_page_sql(
+                        connection,
+                        project_id,
+                        now,
+                        query,
+                        note_matches,
+                        drive,
+                    )?;
+                    ids.extend(rest);
+                }
+                return Ok(ids);
+            }
+        }
+    }
+    if access == CatalogCandidateAccess::Parent
+        && let Some(after) = query.after
+        && let Some(parent_id) = query.parent_id
+    {
+        let limit = query.limit.clamp(1, 1_000) as usize;
+        let needed = limit.saturating_add(1);
+        let after_text = after.0.to_string();
+        let effective_lifecycles = effective_non_terminal_lifecycles(query);
+        let probe_lifecycles: &[WorkLifecycle] =
+            effective_lifecycles.as_deref().unwrap_or(&query.lifecycles);
+        if let Some((after_priority, _)) = ready_seek {
+            if let Some(non_terminal) = effective_lifecycles.as_deref() {
+                let mut ids = Vec::with_capacity(needed);
+                let mut current_priority = after_priority;
+                let mut band_min = Some(after_text);
+                loop {
+                    match collect_catalog_after_windows(
+                        connection,
+                        project_id,
+                        now,
+                        query,
+                        note_matches,
+                        BandProbe::ParentReady {
+                            parent_id,
+                            lifecycles: non_terminal,
+                            exact_priority: current_priority,
+                        },
+                        band_min,
+                        Some(current_priority),
+                        &mut ids,
+                        needed,
+                    )? {
+                        WindowScanOutcome::Complete => {}
+                        WindowScanOutcome::Capped {
+                            cursor: last_cursor,
+                            fallback,
+                        } => {
+                            let remaining_limit = needed.saturating_sub(ids.len());
+                            if remaining_limit > 0 {
+                                let drive = match fallback {
+                                    CapFallback::CatalogAfter => PageDrive::CatalogAfterWindow {
+                                        min_work_id: Some(last_cursor.as_str()),
+                                        max_work_id: None,
+                                        exact_priority: Some(current_priority),
+                                        remaining_limit,
+                                    },
+                                    CapFallback::Ready => PageDrive::ReadyExactPriority {
+                                        min_work_id: Some(last_cursor.as_str()),
+                                        exact_priority: current_priority,
+                                        remaining_limit,
+                                    },
+                                    CapFallback::Parent => PageDrive::ParentFallbackAfter {
+                                        min_work_id: Some(last_cursor.as_str()),
+                                        exact_priority: Some(current_priority),
+                                        remaining_limit,
+                                    },
+                                };
+                                let rest = execute_catalog_page_sql(
+                                    connection,
+                                    project_id,
+                                    now,
+                                    query,
+                                    note_matches,
+                                    drive,
+                                )?;
+                                ids.extend(rest);
+                            }
+                        }
+                    }
+                    if ids.len() >= needed {
+                        return Ok(ids);
+                    }
+                    let Some(next_priority) = next_non_terminal_priority(
+                        connection,
+                        project_id,
+                        non_terminal,
+                        current_priority,
+                    )?
+                    else {
+                        return Ok(ids);
+                    };
+                    current_priority = next_priority;
+                    band_min = None;
+                }
+            }
+        } else {
+            let mut ids = Vec::with_capacity(needed);
+            match collect_catalog_after_windows(
+                connection,
+                project_id,
+                now,
+                query,
+                note_matches,
+                BandProbe::Parent {
+                    parent_id,
+                    lifecycles: probe_lifecycles,
+                },
+                Some(after_text),
+                None,
+                &mut ids,
+                needed,
+            )? {
+                WindowScanOutcome::Complete => return Ok(ids),
+                WindowScanOutcome::Capped {
+                    cursor: last_cursor,
+                    fallback,
+                } => {
+                    let remaining_limit = needed.saturating_sub(ids.len());
+                    if remaining_limit > 0 {
+                        let drive = match fallback {
+                            CapFallback::CatalogAfter => PageDrive::CatalogAfterWindow {
+                                min_work_id: Some(last_cursor.as_str()),
+                                max_work_id: None,
+                                exact_priority: None,
+                                remaining_limit,
+                            },
+                            CapFallback::Parent | CapFallback::Ready => {
+                                PageDrive::ParentFallbackAfter {
+                                    min_work_id: Some(last_cursor.as_str()),
+                                    exact_priority: None,
+                                    remaining_limit,
+                                }
+                            }
+                        };
+                        let rest = execute_catalog_page_sql(
+                            connection,
+                            project_id,
+                            now,
+                            query,
+                            note_matches,
+                            drive,
+                        )?;
+                        ids.extend(rest);
+                    }
+                    return Ok(ids);
+                }
+            }
+        }
+    }
     if let (true, Some(label_key)) = (
         access == CatalogCandidateAccess::LabelOrProject && !ready_listing_order(query),
         label_key.as_deref(),
@@ -517,7 +1255,7 @@ fn select_catalog_page_ids(
                 now,
                 query,
                 note_matches,
-                LabelDrive::LabelIndex { max_work_id: None },
+                PageDrive::LabelIndex { max_work_id: None },
             );
         }
         let limit = query.limit.clamp(1, 1_000) as usize;
@@ -556,7 +1294,7 @@ fn select_catalog_page_ids(
             now,
             query,
             note_matches,
-            LabelDrive::LabelIndex { max_work_id },
+            PageDrive::LabelIndex { max_work_id },
         )?;
         if exhausted || ids.len() > limit {
             return Ok(ids);
@@ -567,7 +1305,7 @@ fn select_catalog_page_ids(
             now,
             query,
             note_matches,
-            LabelDrive::ProjectScoped,
+            PageDrive::ProjectScoped,
         );
     }
     execute_catalog_page_sql(
@@ -576,7 +1314,7 @@ fn select_catalog_page_ids(
         now,
         query,
         note_matches,
-        LabelDrive::Probe,
+        PageDrive::Probe,
     )
 }
 
@@ -645,7 +1383,7 @@ fn work_catalog_sql(
         page,
         note_matches,
         false,
-        LabelDrive::Probe,
+        PageDrive::Probe,
     )
 }
 
@@ -669,7 +1407,7 @@ pub(super) fn work_catalog_sql_for_notes(
         false,
         None,
         correlated_note_match,
-        LabelDrive::Probe,
+        PageDrive::Probe,
     )
 }
 
@@ -685,7 +1423,7 @@ fn work_catalog_sql_with(
     page: bool,
     note_matches: Option<&str>,
     correlated_note_match: bool,
-    label_drive: LabelDrive<'_>,
+    page_drive: PageDrive<'_>,
 ) -> Result<(String, Vec<Value>), StoreError> {
     let ready_seek = validate_catalog_query(query)?;
     // Indexed text searches (including FTS-led note eligibility correlated on
@@ -704,13 +1442,17 @@ fn work_catalog_sql_with(
         access == CatalogCandidateAccess::LabelOrProject,
         label_key.as_deref(),
     ) {
-        match label_drive {
-            LabelDrive::Probe => (
+        match page_drive {
+            PageDrive::Probe => (
                 label_index_narrower_than_project(connection, project_id, label_key)?,
                 None,
             ),
-            LabelDrive::LabelIndex { max_work_id } => (true, max_work_id),
-            LabelDrive::ProjectScoped => (false, None),
+            PageDrive::LabelIndex { max_work_id } => (true, max_work_id),
+            PageDrive::ProjectScoped
+            | PageDrive::CatalogAfterWindow { .. }
+            | PageDrive::ReadyExactPriority { .. }
+            | PageDrive::NonTerminalFallbackAfter { .. }
+            | PageDrive::ParentFallbackAfter { .. } => (false, None),
         }
     } else {
         (false, None)
@@ -747,6 +1489,14 @@ fn work_catalog_sql_with(
             "candidate.lifecycle IN ({})",
             placeholders.join(", ")
         ));
+    } else if !query.availabilities.is_empty()
+        && !query.availabilities.contains(&WorkAvailability::Closed)
+    {
+        let open = push_catalog_parameter(
+            &mut parameters,
+            Value::Text(encode_state(WorkLifecycle::Open)?),
+        );
+        candidate_filters.push(format!("candidate.lifecycle = {open}"));
     }
     let mut ownership_filters = Vec::new();
     if let Some(assigned_to) = assigned_to {
@@ -902,18 +1652,98 @@ fn work_catalog_sql_with(
             .push("candidate.lifecycle NOT IN ('completed', 'cancelled', 'superseded')".into());
         classified_filters.push("(has_blocker OR availability = 'blocked')".into());
     }
-    if page && let Some(after) = query.after {
-        let after_id = push_catalog_parameter(&mut parameters, Value::Text(after.0.to_string()));
-        if let Some((priority, _)) = ready_seek {
-            let after_priority =
-                push_catalog_parameter(&mut parameters, Value::Integer(i64::from(priority)));
-            candidate_filters.push(format!(
-                "(candidate.priority > {after_priority} OR (candidate.priority = {after_priority} AND candidate.work_id > {after_id}))"
-            ));
-        } else if drive_from_label {
-            candidate_filters.push(format!("label.work_id > {after_id}"));
-        } else {
-            candidate_filters.push(format!("candidate.work_id > {after_id}"));
+    if page {
+        match page_drive {
+            PageDrive::CatalogAfterWindow {
+                min_work_id,
+                max_work_id,
+                exact_priority,
+                ..
+            } => {
+                if let Some(min_work_id) = min_work_id {
+                    let after_id = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Text(min_work_id.to_owned()),
+                    );
+                    candidate_filters.push(format!("candidate.work_id > {after_id}"));
+                }
+                if let Some(max_work_id) = max_work_id {
+                    let bound = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Text(max_work_id.to_owned()),
+                    );
+                    candidate_filters.push(format!("candidate.work_id <= {bound}"));
+                }
+                if let Some(priority) = exact_priority {
+                    let priority_param = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Integer(i64::from(priority)),
+                    );
+                    candidate_filters.push(format!("candidate.priority = {priority_param}"));
+                }
+            }
+            PageDrive::ReadyExactPriority {
+                min_work_id,
+                exact_priority,
+                ..
+            } => {
+                let priority_param = push_catalog_parameter(
+                    &mut parameters,
+                    Value::Integer(i64::from(exact_priority)),
+                );
+                candidate_filters.push(format!("candidate.priority = {priority_param}"));
+                if let Some(min_work_id) = min_work_id {
+                    let after_id = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Text(min_work_id.to_owned()),
+                    );
+                    candidate_filters.push(format!("candidate.work_id > {after_id}"));
+                }
+            }
+            PageDrive::NonTerminalFallbackAfter { min_work_id, .. } => {
+                let after_id =
+                    push_catalog_parameter(&mut parameters, Value::Text(min_work_id.to_owned()));
+                candidate_filters.push(format!("candidate.work_id > {after_id}"));
+            }
+            PageDrive::ParentFallbackAfter {
+                min_work_id,
+                exact_priority,
+                ..
+            } => {
+                if let Some(priority) = exact_priority {
+                    let priority_param = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Integer(i64::from(priority)),
+                    );
+                    candidate_filters.push(format!("candidate.priority = {priority_param}"));
+                }
+                if let Some(min_work_id) = min_work_id {
+                    let after_id = push_catalog_parameter(
+                        &mut parameters,
+                        Value::Text(min_work_id.to_owned()),
+                    );
+                    candidate_filters.push(format!("candidate.work_id > {after_id}"));
+                }
+            }
+            PageDrive::Probe | PageDrive::LabelIndex { .. } | PageDrive::ProjectScoped => {
+                if let Some(after) = query.after {
+                    let after_id =
+                        push_catalog_parameter(&mut parameters, Value::Text(after.0.to_string()));
+                    if let Some((priority, _)) = ready_seek {
+                        let after_priority = push_catalog_parameter(
+                            &mut parameters,
+                            Value::Integer(i64::from(priority)),
+                        );
+                        candidate_filters.push(format!(
+                            "candidate.priority >= {after_priority} AND (candidate.priority > {after_priority} OR (candidate.priority = {after_priority} AND candidate.work_id > {after_id}))"
+                        ));
+                    } else if drive_from_label {
+                        candidate_filters.push(format!("label.work_id > {after_id}"));
+                    } else {
+                        candidate_filters.push(format!("candidate.work_id > {after_id}"));
+                    }
+                }
+            }
         }
     }
     let classified_where = if classified_filters.is_empty() {
@@ -921,13 +1751,35 @@ fn work_catalog_sql_with(
     } else {
         format!("WHERE {}", classified_filters.join(" AND "))
     };
-    let order = if ready_listing_order(query) {
+    let order = if matches!(
+        page_drive,
+        PageDrive::CatalogAfterWindow { .. }
+            | PageDrive::ReadyExactPriority { .. }
+            | PageDrive::NonTerminalFallbackAfter { .. }
+            | PageDrive::ParentFallbackAfter { .. }
+    ) {
+        "work_id"
+    } else if ready_listing_order(query) {
         "priority, work_id"
     } else {
         "work_id"
     };
     let selection = if page {
-        let limit = i64::from(query.limit.clamp(1, 1_000)).saturating_add(1);
+        let limit = match page_drive {
+            PageDrive::CatalogAfterWindow {
+                remaining_limit, ..
+            }
+            | PageDrive::ReadyExactPriority {
+                remaining_limit, ..
+            }
+            | PageDrive::NonTerminalFallbackAfter {
+                remaining_limit, ..
+            }
+            | PageDrive::ParentFallbackAfter {
+                remaining_limit, ..
+            } => i64::try_from(remaining_limit).unwrap_or(i64::MAX),
+            _ => i64::from(query.limit.clamp(1, 1_000)).saturating_add(1),
+        };
         let parameter = push_catalog_parameter(&mut parameters, Value::Integer(limit));
         format!("work_id FROM classified {classified_where} ORDER BY {order} LIMIT {parameter}")
     } else {
@@ -939,20 +1791,31 @@ fn work_catalog_sql_with(
     } else {
         "candidate.work_id"
     };
-    let candidates = match access {
-        CatalogCandidateAccess::Parent => "work_items candidate INDEXED BY work_items_parent",
-        CatalogCandidateAccess::StandaloneAssignee => {
-            "work_items candidate INDEXED BY work_items_assigned"
+    let candidates = match page_drive {
+        PageDrive::CatalogAfterWindow { .. } => {
+            "work_items candidate INDEXED BY work_items_catalog_after"
         }
-        CatalogCandidateAccess::NonTerminalLifecycles => {
+        PageDrive::ReadyExactPriority { .. } | PageDrive::NonTerminalFallbackAfter { .. } => {
             "work_items candidate INDEXED BY work_items_ready"
         }
-        CatalogCandidateAccess::LabelOrProject if drive_from_label => {
-            "work_item_labels label INDEXED BY work_item_labels_lookup CROSS JOIN work_items candidate"
+        PageDrive::ParentFallbackAfter { .. } => {
+            "work_items candidate INDEXED BY work_items_parent"
         }
-        CatalogCandidateAccess::KeyedText | CatalogCandidateAccess::LabelOrProject => {
-            "work_items candidate"
-        }
+        _ => match access {
+            CatalogCandidateAccess::Parent => "work_items candidate INDEXED BY work_items_parent",
+            CatalogCandidateAccess::StandaloneAssignee => {
+                "work_items candidate INDEXED BY work_items_assigned"
+            }
+            CatalogCandidateAccess::NonTerminalLifecycles => {
+                "work_items candidate INDEXED BY work_items_ready"
+            }
+            CatalogCandidateAccess::LabelOrProject if drive_from_label => {
+                "work_item_labels label INDEXED BY work_item_labels_lookup CROSS JOIN work_items candidate"
+            }
+            CatalogCandidateAccess::KeyedText | CatalogCandidateAccess::LabelOrProject => {
+                "work_items candidate"
+            }
+        },
     };
     let sql = format!(
         "WITH classified AS (

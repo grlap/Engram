@@ -73,7 +73,8 @@ mod query;
 #[cfg(test)]
 pub(in crate::storage) use query::RESTORED_RECORD_DECODES;
 pub(crate) use query::{
-    CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation, WorkNoteSearchMatch,
+    CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation, WorkCatalogContinuation,
+    WorkNoteSearchMatch,
 };
 pub(in crate::storage) use query::{
     RestoredEpisodeStats, VerifiedDurableEpisodeBounds, backfill_completion_episode_bounds_on,

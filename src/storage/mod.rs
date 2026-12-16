@@ -377,7 +377,7 @@ pub(crate) use work::{
     validate_evaluation_metadata, validate_evaluation_verdicts, validate_revision_patch,
     validate_root_draft,
 };
-pub(crate) use work::{ListingExpectation, WorkNoteSearchMatch};
+pub(crate) use work::{ListingExpectation, WorkCatalogContinuation, WorkNoteSearchMatch};
 pub(crate) use work::{VerificationFacts, WorkNoteRecord};
 pub(crate) use work::{WorkEvidenceProjectionSummary, WorkObligationRecord};
 pub(crate) use work::{

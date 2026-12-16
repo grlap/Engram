@@ -49,7 +49,7 @@ fn note_search_trusts_projection_while_detail_and_doctor_validate_producer() {
         "command:producer-search-token",
     ] {
         cost::start();
-        let (page, total, _, _, _, matches) = store
+        let result = store
             .query_work_catalog_continuation(
                 &work.project_id,
                 at(4),
@@ -62,11 +62,14 @@ fn note_search_trusts_projection_while_detail_and_doctor_validate_producer() {
             )
             .unwrap();
         let measured = cost::finish();
-        assert_eq!(total, 1);
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].work.work_id, work.work_id);
-        assert_eq!(matches[&work.work_id.0].locator, entry.locator);
-        assert_eq!(matches[&work.work_id.0].family, entry.record_family);
+        assert_eq!(result.first_page_total, 1);
+        assert_eq!(result.page.items.len(), 1);
+        assert_eq!(result.page.items[0].work.work_id, work.work_id);
+        assert_eq!(result.note_matches[&work.work_id.0].locator, entry.locator);
+        assert_eq!(
+            result.note_matches[&work.work_id.0].family,
+            entry.record_family
+        );
         assert!(
             measured["total"]["typed_work_object_decodes"]
                 .get("execution_observation")

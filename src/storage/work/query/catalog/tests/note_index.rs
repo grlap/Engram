@@ -209,7 +209,9 @@ fn assert_equivalent(store: &SqliteStore, project: &ProjectId) {
             ..WorkCatalogQuery::default()
         };
         crate::canonical::reset_canonical_decode_count();
-        let actual = store.catalog_note_matches(project, at(30), &query).unwrap();
+        let actual = store
+            .catalog_note_matches(project, at(30), &query, None)
+            .unwrap();
         assert_eq!(crate::canonical::canonical_decode_count(), 0, "{text:?}");
         assert_eq!(
             serde_json::to_value(&actual).unwrap(),

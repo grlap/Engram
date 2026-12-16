@@ -103,7 +103,7 @@ ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $values
 }
 
 #[test]
-fn listing_cursor_rejects_scoped_cross_project_and_unknown_anchor() {
+fn listing_cursor_rejects_scoped_cross_project_and_seeks_past_unknown_anchor() {
     let (_directory, verbs, path, _) = fixture();
     let parent = add(&verbs, "Parent", None, false, 0);
     add(&verbs, "First", Some(&parent), true, 1);
@@ -133,8 +133,9 @@ fn listing_cursor_rejects_scoped_cross_project_and_unknown_anchor() {
         StoreError::WorkCatalogCursorInvalid { .. }
     ));
     assert_eq!(error.guidance().next, vec![input.list_command()]);
-    // The existing parent is excluded by the direct-child filter. Alter only
-    // the anchor, not the cut or filter identity, to exercise the SQL guard.
+    // Under live keyset pagination, an anchor that no longer matches (such as
+    // a removed item or an excluded ID) still seeks cleanly after its carried
+    // work id without scanning membership or refusing.
     let mut cursor = super::listing_token_value(token);
     let store = crate::SqliteStore::open(&path).unwrap();
     cursor["after"] = json!(
@@ -146,7 +147,7 @@ fn listing_cursor_rejects_scoped_cross_project_and_unknown_anchor() {
     let changed = super::encode_listing_token(&cursor);
     let connection = rusqlite::Connection::open(&path).unwrap();
     let before = crate::storage::test_database_shape_snapshot(&connection).unwrap();
-    let error = verbs
+    let sought = verbs
         .ls(
             &LsInput {
                 after: Some(changed),
@@ -154,12 +155,9 @@ fn listing_cursor_rejects_scoped_cross_project_and_unknown_anchor() {
             },
             at(4),
         )
-        .unwrap_err();
-    assert!(
-        matches!(&error.error, StoreError::WorkCatalogCursorInvalid { reason }
-        if reason == "continuation item no longer matches this listing")
-    );
-    assert_eq!(error.guidance().next, vec![input.list_command()]);
+        .unwrap();
+    assert_eq!(sought.value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(sought.value["total_basis"], "first_page_historical");
     assert_eq!(
         crate::storage::test_database_shape_snapshot(&connection).unwrap(),
         before
@@ -358,4 +356,35 @@ fn listing_page_bytes_outside_its_range_is_refused_by_name() {
     for page_bytes in [12_288, 1_048_576] {
         verbs.ls_with_page_bytes(&input, at(1), page_bytes).unwrap();
     }
+}
+
+#[test]
+fn listing_live_cursor_near_usize_max_shown_before_saturates_without_overflow() {
+    let (_directory, verbs, _, _) = fixture();
+    add(&verbs, "First", None, false, 0);
+    add(&verbs, "Second", None, false, 1);
+    add(&verbs, "Third", None, false, 2);
+    let input = LsInput {
+        limit: Some(1),
+        ..LsInput::default()
+    };
+    let page = verbs.ls(&input, at(5)).unwrap();
+    let mut cursor = super::listing_token_value(page.value["after"].as_str().unwrap());
+    cursor["basis"]["shown_before"] = json!(usize::MAX);
+    let crafted = super::encode_listing_token(&cursor);
+    let next = verbs
+        .ls(
+            &LsInput {
+                after: Some(crafted),
+                ..input
+            },
+            at(6),
+        )
+        .unwrap();
+    assert_eq!(next.value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next.value["more"], true);
+    assert_eq!(next.value["omitted"], 1);
+    assert_eq!(next.value["shown_before"], usize::MAX);
+    let next_cursor = super::listing_token_value(next.value["after"].as_str().unwrap());
+    assert_eq!(next_cursor["basis"]["shown_before"], usize::MAX);
 }

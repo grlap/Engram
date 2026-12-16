@@ -421,9 +421,12 @@ fn note_search_deduplicates_and_traverses_bounded_pages_with_membership_continua
     found.sort();
     expected.sort();
     assert_eq!(found, expected);
-    // The old token is still valid after an additional match within a member.
+    // Live continuation succeeds after an additional match within a member,
+    // emitting the project-head movement notice.
     input.after = Some(token);
-    verbs.ls(&input, at(200)).unwrap();
+    let after_extra = verbs.ls(&input, at(200)).unwrap();
+    assert_eq!(after_extra.value["project_moved"], true);
+    assert_eq!(after_extra.value["total_basis"], "first_page_historical");
     let verbose = verbs
         .ls(
             &LsInput {
@@ -444,5 +447,26 @@ fn note_search_deduplicates_and_traverses_bounded_pages_with_membership_continua
     assert_match_lines_beside_rows(&verbose);
     let new = add(&verbs, "Unmatched item", None, false, 70);
     note(&verbs, &new, "needle newly matching item", 71);
-    assert!(verbs.ls(&input, at(200)).is_err());
+    // A newly matching item does not refuse live continuation; walking forward
+    // from the carried cursor emits the movement notice and reaches the new item.
+    let mut live_tail = Vec::new();
+    let mut next_input = input;
+    loop {
+        let page = verbs.ls(&next_input, at(200)).unwrap();
+        assert_eq!(page.value["project_moved"], true);
+        assert_eq!(page.value["total"], 12);
+        assert_eq!(page.value["total_basis"], "first_page_historical");
+        live_tail.extend(
+            page.value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["ref"].as_str().unwrap().to_owned()),
+        );
+        let Some(after) = page.value["after"].as_str() else {
+            break;
+        };
+        next_input.after = Some(after.into());
+    }
+    assert!(live_tail.contains(&new), "{live_tail:?}");
 }

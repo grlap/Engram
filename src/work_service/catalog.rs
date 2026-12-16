@@ -29,12 +29,15 @@ struct ListingCursor {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ListingBasis {
-    /// `ls`: when the page was read and the fingerprint of the listing's
-    /// complete selected sequence then; a continuation is refused when the
-    /// sequence differs or the clock went back.
-    Membership {
+    /// Exploratory `ls` live keyset pagination: carries the previous page's
+    /// observed time (clock-reversal guard), the first page's project-feed
+    /// head (for an honest project-movement notice), the first page's
+    /// historical total, and the cumulative rows emitted on prior pages.
+    Live {
         observed_at: DateTime<Utc>,
-        fingerprint: String,
+        project_position: i64,
+        first_page_total: usize,
+        shown_before: usize,
     },
     /// Compact `next`'s ready navigation, which reads no complete sequence:
     /// its project cut, refused by any project write or the next
@@ -72,12 +75,16 @@ struct ListingFilters {
 impl ListingBasis {
     fn expectation(&self) -> ListingExpectation<'_> {
         match self {
-            Self::Membership {
+            Self::Live {
                 observed_at,
-                fingerprint,
-            } => ListingExpectation::Membership {
+                project_position,
+                first_page_total,
+                shown_before,
+            } => ListingExpectation::Live {
                 observed_at: *observed_at,
-                fingerprint,
+                project_position: *project_position,
+                first_page_total: *first_page_total,
+                shown_before: *shown_before,
             },
             Self::ProjectCut { cut } => ListingExpectation::ProjectCut(cut),
         }
@@ -125,38 +132,45 @@ impl ListingFilters {
 
 pub(crate) struct WorkListingPage {
     pub items: Vec<ReadyWorkSummary>,
+    pub has_more: bool,
     pub total: usize,
     pub preceding: usize,
+    pub continued: bool,
+    pub project_moved: bool,
     pub claims: Vec<WorkClaim>,
     pub note_matches: std::collections::BTreeMap<uuid::Uuid, crate::storage::WorkNoteSearchMatch>,
     project: ProjectId,
     filters: WorkCatalogQuery,
     observed_at: DateTime<Utc>,
-    membership: String,
+    project_position: i64,
 }
 
 impl WorkListingPage {
-    /// The renderer supplies the final emitted key, never the fetched sentinel.
+    /// The renderer supplies the final emitted key and visible row count,
+    /// never the fetched sentinel.
     pub(crate) fn continuation(
         &self,
         after: WorkId,
         after_priority: i32,
+        shown_on_page: usize,
     ) -> Result<String, StoreError> {
         listing_continuation(
             &self.project,
             &self.filters,
             after,
             after_priority,
-            ListingBasis::Membership {
+            ListingBasis::Live {
                 observed_at: self.observed_at,
-                fingerprint: self.membership.clone(),
+                project_position: self.project_position,
+                first_page_total: self.total,
+                shown_before: self.preceding.saturating_add(shown_on_page),
             },
         )
     }
 }
 
-/// Filters must already be normalized by the query's owner. `basis` is the
-/// listing's sequence fingerprint, or compact `next`'s project cut.
+/// Filters must already be normalized by the query's owner. `basis` is
+/// exploratory `ls`'s live keyset state, or compact `next`'s project cut.
 pub(super) fn listing_continuation(
     project: &ProjectId,
     filters: &WorkCatalogQuery,
@@ -214,13 +228,21 @@ impl LocalWorkService {
                     query.after = Some(cursor.after);
                     query.after_priority = cursor.after_priority;
                 }
-                let (page, total, preceding, claims, membership, note_matches) = store
-                    .query_work_catalog_continuation(
-                        &self.project_id,
-                        now,
-                        &query,
-                        cursor.as_ref().map(|cursor| cursor.basis.expectation()),
-                    )?;
+                let crate::storage::WorkCatalogContinuation {
+                    page,
+                    first_page_total,
+                    preceding,
+                    claims,
+                    project_position,
+                    project_moved,
+                    note_matches,
+                } = store.query_work_catalog_continuation(
+                    &self.project_id,
+                    now,
+                    &query,
+                    cursor.as_ref().map(|cursor| cursor.basis.expectation()),
+                )?;
+                let has_more = page.next_after.is_some();
                 Ok(WorkListingPage {
                     items: page
                         .items
@@ -233,14 +255,20 @@ impl LocalWorkService {
                             Ok(summary)
                         })
                         .collect::<Result<_, StoreError>>()?,
-                    total,
+                    has_more,
+                    total: first_page_total,
                     preceding,
+                    continued: matches!(
+                        cursor.as_ref().map(|cursor| &cursor.basis),
+                        Some(ListingBasis::Live { .. })
+                    ),
+                    project_moved,
                     claims,
                     note_matches,
                     project: self.project_id.clone(),
                     filters,
                     observed_at: now,
-                    membership,
+                    project_position,
                 })
             })
         })
@@ -383,29 +411,41 @@ mod listing_cursor_tests {
         }
     }
 
-    fn sample_membership() -> ListingBasis {
-        ListingBasis::Membership {
+    fn sample_live() -> ListingBasis {
+        ListingBasis::Live {
             observed_at: sample_cut().observed_at,
-            fingerprint: "sample-membership".into(),
+            project_position: 12,
+            first_page_total: 40,
+            shown_before: 10,
         }
     }
 
-    // A membership token carries only its observed time beside the
-    // fingerprint; the project position and expiry stay in the project cut.
+    // A live listing token carries its observed time, first-page project
+    // position, historical first-page total, and prior shown count; the
+    // project cut stays exclusively on compact `next` tokens.
     #[test]
-    fn membership_tokens_carry_no_project_cut() {
+    fn live_tokens_carry_no_project_cut() {
         let token = listing_continuation(
             &ProjectId("customer-workflow".into()),
             &default_ready_filters(),
             sample_after(),
             3,
-            sample_membership(),
+            sample_live(),
         )
-        .expect("membership token");
+        .expect("live token");
         let basis = listing_cursor_json(&token).expect("json")["basis"].clone();
         let mut keys: Vec<_> = basis.as_object().expect("basis").keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["fingerprint", "kind", "observed_at"]);
+        assert_eq!(
+            keys,
+            [
+                "first_page_total",
+                "kind",
+                "observed_at",
+                "project_position",
+                "shown_before"
+            ]
+        );
         let token = listing_continuation(
             &ProjectId("customer-workflow".into()),
             &default_ready_filters(),
@@ -458,7 +498,7 @@ mod listing_cursor_tests {
             filters,
             sample_after(),
             after_priority,
-            sample_membership(),
+            sample_live(),
         )
         .expect("dense token");
         let decoded = decode_cursor(&token).expect("roundtrip");
@@ -470,8 +510,12 @@ mod listing_cursor_tests {
         );
         assert!(matches!(
             decoded.basis,
-            ListingBasis::Membership { fingerprint, observed_at }
-                if fingerprint == "sample-membership" && observed_at == sample_cut().observed_at
+            ListingBasis::Live {
+                observed_at,
+                project_position: 12,
+                first_page_total: 40,
+                shown_before: 10,
+            } if observed_at == sample_cut().observed_at
         ));
     }
 
@@ -484,7 +528,7 @@ mod listing_cursor_tests {
             &sample_filters(),
             sample_after(),
             3,
-            sample_membership(),
+            sample_live(),
         )
         .expect("dense token");
         let mut cursor: serde_json::Value =
@@ -512,7 +556,7 @@ mod listing_cursor_tests {
             decode_cursor(&token).expect("current token must decode");
             listing_cursor_json(&token).expect("json")
         };
-        let membership = fresh_cursor(sample_membership());
+        let live = fresh_cursor(sample_live());
         let project_cut = fresh_cursor(ListingBasis::ProjectCut { cut: sample_cut() });
 
         let mut top_level_cut = project_cut.clone();
@@ -524,10 +568,17 @@ mod listing_cursor_tests {
         let cut = basis.get("cut").expect("existing cut").clone();
         top_level_cut["cut"] = cut.clone();
 
-        let mut membership_without_time = membership;
-        membership_without_time["basis"]
+        let mut legacy_membership = live.clone();
+        legacy_membership["basis"] = serde_json::json!({
+            "kind": "membership",
+            "observed_at": sample_cut().observed_at,
+            "fingerprint": "legacy-fingerprint",
+        });
+
+        let mut live_without_time = live;
+        live_without_time["basis"]
             .as_object_mut()
-            .expect("membership basis")
+            .expect("live basis")
             .remove("observed_at")
             .expect("existing observed time");
 
@@ -544,7 +595,8 @@ mod listing_cursor_tests {
         extra_top_level_cut["cut"] = cut;
         for (shape, cursor) in [
             ("top-level cut without basis", top_level_cut),
-            ("membership without observed_at", membership_without_time),
+            ("legacy membership basis", legacy_membership),
+            ("live without observed_at", live_without_time),
             ("project_cut without cut", project_cut_without_cut),
             ("top-level cut with valid basis", extra_top_level_cut),
         ] {

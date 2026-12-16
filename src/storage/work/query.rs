@@ -129,7 +129,9 @@ use ancestor::parent_execution_guidance;
 pub(super) use ancestor::projected_blocking_ancestor;
 
 mod catalog;
-pub(crate) use catalog::{CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation};
+pub(crate) use catalog::{
+    CHILD_REQUIREMENT_NEEDS_PARENT_REFUSAL, ListingExpectation, WorkCatalogContinuation,
+};
 pub(super) use catalog::{held_open_child_on, open_children_by_ready_order_on};
 
 mod prerequisites;

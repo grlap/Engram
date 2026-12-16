@@ -178,37 +178,46 @@ fn listing_cursor_rejects_changed_filters_malformed_tokens_and_membership_change
             .len(),
         1
     );
-    // A note moves the project feed but not this listing's membership or
-    // order: the continuation still reads the remaining page.
+    // A note moves the project feed: exploratory ls continues and emits a
+    // project-head movement notice without claiming filtered-membership changes.
     note(&verbs, &first, "Changes the project feed", 5);
-    assert_eq!(
-        verbs.ls(&continued, at(6)).unwrap().value["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let after_note = verbs.ls(&continued, at(6)).unwrap();
+    assert_eq!(after_note.value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after_note.value["project_moved"], true);
+    assert_eq!(after_note.value["total_basis"], "first_page_historical");
+    assert!(
+        after_note
+            .reminders
+            .iter()
+            .any(|line| line.contains("project head moved") && line.contains("pages may differ"))
     );
-    // A new item enters the listing: the continuation is refused.
-    add(&verbs, "Third", None, false, 7);
+    assert!(after_note.next.contains(&original.list_command()));
+    // A new item enters the listing: exploratory ls continues live rather than
+    // refusing, still emitting the project-head movement notice and discovering
+    // the additional row via live lookahead.
+    let third = add(&verbs, "Third", None, false, 7);
     let connection = rusqlite::Connection::open(&path).unwrap();
     let before = crate::storage::test_database_shape_snapshot(&connection).unwrap();
-    let error = verbs.ls(&continued, at(8)).unwrap_err();
-    assert!(matches!(
-        error.error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
-    assert_eq!(error.guidance().next, vec![original.list_command()]);
-    // The reason is stated once: in the refusal, not again as a reminder.
-    assert!(
-        error.guidance().reminders.is_empty(),
-        "{:?}",
-        error.guidance()
-    );
-    assert_eq!(
-        error.to_string().matches("catalog changed").count(),
-        1,
-        "{error}"
-    );
+    let page2 = verbs.ls(&continued, at(8)).unwrap();
+    assert_eq!(page2.value["total"], 2);
+    assert_eq!(page2.value["total_basis"], "first_page_historical");
+    assert_eq!(page2.value["project_moved"], true);
+    assert_eq!(page2.value["more"], true);
+    assert!(page2.value["after"].is_string());
+    assert!(page2.text().contains("(first-page total, historical)"));
+    let page3 = verbs
+        .ls(
+            &LsInput {
+                after: Some(page2.value["after"].as_str().unwrap().into()),
+                ..original.clone()
+            },
+            at(8),
+        )
+        .unwrap();
+    assert_eq!(page3.value["items"][0]["ref"], third);
+    assert_eq!(page3.value["more"], false);
+    assert_eq!(page3.value["omitted"], 0);
+    assert_eq!(page3.value["project_moved"], true);
     assert_eq!(
         crate::storage::test_database_shape_snapshot(&connection).unwrap(),
         before
@@ -217,7 +226,7 @@ fn listing_cursor_rejects_changed_filters_malformed_tokens_and_membership_change
 }
 
 #[test]
-fn listing_cursor_refuses_a_time_transition_that_moves_membership_and_clock_reversal() {
+fn listing_cursor_refuses_clock_reversal_and_continues_live_across_time_transitions() {
     let (_directory, verbs, path, _) = fixture();
     let first = add(&verbs, "First", None, false, 0);
     add(&verbs, "Second", None, false, 1);
@@ -232,8 +241,6 @@ fn listing_cursor_refuses_a_time_transition_that_moves_membership_and_clock_reve
             at(2),
         )
         .unwrap();
-    // The claim's expiry at 12 changes no member of the unfiltered listing:
-    // its continuation outlives it, and only a reversed clock refuses.
     let all = LsInput {
         limit: Some(1),
         ..LsInput::default()
@@ -244,8 +251,6 @@ fn listing_cursor_refuses_a_time_transition_that_moves_membership_and_clock_reve
         ..all
     };
     assert!(verbs.ls(&all, at(13)).is_ok());
-    // In the ready listing the expiry makes the claimed item ready, so it
-    // enters the listing and the continuation is refused.
     let ready = LsInput {
         ready: true,
         limit: Some(1),
@@ -259,11 +264,18 @@ fn listing_cursor_refuses_a_time_transition_that_moves_membership_and_clock_reve
     assert!(verbs.ls(&ready, at(11)).is_ok());
     let connection = rusqlite::Connection::open(&path).unwrap();
     let before = crate::storage::test_database_shape_snapshot(&connection).unwrap();
-    for (input, now) in [(&all, 2), (&ready, 2), (&ready, 12), (&ready, 13)] {
+    // Reversed clock still refuses for both ID-order and ready-order listings.
+    for (input, now) in [(&all, 2), (&ready, 2)] {
         assert!(matches!(
             verbs.ls(input, at(now)).unwrap_err().error,
             StoreError::WorkCatalogCursorInvalid { .. }
         ));
+    }
+    // Time transition (claim expiry) no longer refuses exploratory ls --ready;
+    // live keyset pagination continues after the carried (priority, ID) tuple.
+    for now in [12, 13] {
+        let next = verbs.ls(&ready, at(now)).unwrap();
+        assert_eq!(next.value["items"].as_array().unwrap().len(), 1);
     }
     assert_eq!(
         crate::storage::test_database_shape_snapshot(&connection).unwrap(),
@@ -368,9 +380,8 @@ fn listing_cursor_refuses_a_deferral_ending_and_outlives_a_handoff_expiry() {
                 )
                 .unwrap();
         }
-        // The ready listing: a deferral ending at 13 makes the first item
-        // ready, so it enters and the continuation is refused; a handoff
-        // offer expiring at 13 leaves the claim live, so membership holds.
+        // Exploratory ready listing continues live across both deferral expiry
+        // and handoff expiry without refusing membership changes.
         let input = LsInput {
             ready: true,
             limit: Some(1),
@@ -383,14 +394,7 @@ fn listing_cursor_refuses_a_deferral_ending_and_outlives_a_handoff_expiry() {
         };
         assert!(verbs.ls(&input, at(12)).is_ok());
         let late = verbs.ls(&input, at(13));
-        if handoff {
-            assert!(late.is_ok(), "{:?}", late.err().map(|error| error.error));
-        } else {
-            assert!(matches!(
-                late.unwrap_err().error,
-                StoreError::WorkCatalogCursorInvalid { .. }
-            ));
-        }
+        assert!(late.is_ok(), "{:?}", late.err().map(|error| error.error));
     }
 }
 
@@ -492,65 +496,53 @@ fn listing_ready_cursor_rejects_old_work_id_only_tokens() {
 }
 
 #[test]
-fn listing_ready_cursor_rejects_wrong_after_priority_for_same_work_id() {
+fn listing_ready_cursor_seeks_after_carried_tuple_even_when_anchor_is_reprioritized_or_removed() {
     let (_directory, verbs, _path, _project) = fixture();
-    for index in 0..3 {
-        add_ready(&verbs, &format!("Ready {index}"), 3, index);
-    }
-    let page = verbs
+    let first = add_ready(&verbs, "Ready 0", 2, 0);
+    let second = add_ready(&verbs, "Ready 1", 2, 1);
+    let third = add_ready(&verbs, "Ready 2", 3, 2);
+    let ready = LsInput {
+        ready: true,
+        limit: Some(1),
+        ..LsInput::default()
+    };
+    let page = verbs.ls(&ready, at(10)).unwrap();
+    assert_eq!(page.value["items"][0]["ref"], first);
+    let token = page.value["after"].as_str().unwrap().to_owned();
+    let continued = LsInput {
+        after: Some(token),
+        ..ready
+    };
+    // Reprioritize the anchor item to priority 0: continuation still seeks
+    // after the carried (2, first) tuple and emits the project-head notice.
+    revise_listing_keys(&verbs, &first, &[], &[], Some(0), 11);
+    let next = verbs.ls(&continued, at(12)).unwrap();
+    assert_eq!(next.value["items"][0]["ref"], second);
+    assert_eq!(next.value["project_moved"], true);
+    assert_eq!(next.value["total_basis"], "first_page_historical");
+    assert!(
+        next.reminders
+            .iter()
+            .any(|line| line.contains("project head moved") && line.contains("pages may differ"))
+    );
+    // Cancel the anchor completely so it leaves the ready listing: continuation
+    // still succeeds and seeks after (2, first).
+    super::terminalize(&verbs, &first, WorkLifecycle::Cancelled);
+    let after_removal = verbs.ls(&continued, at(13)).unwrap();
+    assert_eq!(after_removal.value["items"][0]["ref"], second);
+    let final_page = verbs
         .ls(
             &LsInput {
                 ready: true,
                 limit: Some(1),
+                after: Some(after_removal.value["after"].as_str().unwrap().into()),
                 ..LsInput::default()
             },
-            at(10),
+            at(14),
         )
         .unwrap();
-    let token = page.value["after"].as_str().unwrap();
-    let mut value = listing_token_value(token);
-    let live_priority = value["after_priority"].as_i64().unwrap();
-    value["after_priority"] = Value::from(live_priority + 1);
-    let tampered = encode_listing_token(&value);
-    let error = verbs
-        .ls(
-            &LsInput {
-                ready: true,
-                after: Some(tampered),
-                limit: Some(1),
-                ..LsInput::default()
-            },
-            at(10),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        error.error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
-    assert!(error.guidance().next[0].contains("ls --ready"));
-    assert!(!error.guidance().next[0].contains("--after"));
-    let two = verbs
-        .ls(
-            &LsInput {
-                ready: true,
-                limit: Some(2),
-                ..LsInput::default()
-            },
-            at(10),
-        )
-        .unwrap();
-    let live = verbs
-        .ls(
-            &LsInput {
-                ready: true,
-                after: Some(token.to_owned()),
-                limit: Some(1),
-                ..LsInput::default()
-            },
-            at(10),
-        )
-        .unwrap();
-    assert_eq!(live.value["items"][0]["ref"], two.value["items"][1]["ref"]);
+    assert_eq!(final_page.value["items"][0]["ref"], third);
+    assert_eq!(final_page.value["more"], false);
 }
 
 fn listing_token_value(token: &str) -> Value {
@@ -772,70 +764,127 @@ fn revise_listing_keys(
         .expect("revise listing keys");
 }
 
-// A continuation is refused exactly when the listing's membership or order
-// changes. A note on an item outside the filtered set leaves the remaining
-// page as it was; one item leaving while another enters, with the count
-// unchanged, refuses; and under ready order a priority moving across the
-// page boundary refuses.
+// Exploratory ls uses live keyset pagination: membership/order changes and
+// project-head movement never refuse continuation. Instead, project-head
+// movement emits a notice that pages may differ and a fresh listing gives a
+// newer view (without claiming proven filtered-membership changes), and
+// live-pagination limits apply:
+// - ID-order items entering before the anchor can be missed on continuation;
+// - ready-order movers can repeat (demoted past the anchor) or be missed
+//   (promoted ahead of the anchor).
 #[test]
-fn listing_cursor_follows_membership_and_order_not_unrelated_writes() {
+fn listing_live_pagination_notices_project_movement_and_demonstrates_order_limits() {
     let (_directory, verbs, _, _) = fixture();
-    let labelled = ["A", "B", "C"]
-        .iter()
-        .enumerate()
-        .map(|(index, title)| {
-            let work = add(&verbs, title, None, false, i64::try_from(index).unwrap());
-            revise_listing_keys(&verbs, &work, &["scope"], &[], None, 10);
-            work
-        })
-        .collect::<Vec<_>>();
-    let outside = add(&verbs, "Outside", None, false, 11);
+    // ID-order: create an unlabelled item whose UUID sorts BEFORE the labelled
+    // anchor, then add the label after page 1 to demonstrate that an ID-order
+    // entry before the anchor is missed by continuation and found by fresh ls.
+    let earlier_unlabelled = add(&verbs, "Earlier unlabelled", None, false, 0);
+    let anchor = add(&verbs, "Anchor", None, false, 1);
+    let later = add(&verbs, "Later", None, false, 2);
+    revise_listing_keys(&verbs, &anchor, &["scope"], &[], None, 5);
+    revise_listing_keys(&verbs, &later, &["scope"], &[], None, 6);
+    let outside = add(&verbs, "Outside", None, false, 7);
     let first = LsInput {
         label: Some("scope".into()),
         limit: Some(1),
         ..LsInput::default()
     };
-    let page = verbs.ls(&first, at(12)).unwrap();
+    let page1 = verbs.ls(&first, at(10)).unwrap();
+    assert_eq!(page1.value["total"], 2);
+    assert_eq!(page1.value["total_basis"], "first_page_historical");
+    assert_eq!(page1.value["items"][0]["ref"], anchor);
+    assert_eq!(page1.reminders, Vec::<String>::new());
     let continued = LsInput {
-        after: Some(page.value["after"].as_str().unwrap().into()),
+        after: Some(page1.value["after"].as_str().unwrap().into()),
         ..first.clone()
     };
-    note(&verbs, &outside, "An unrelated write", 13);
-    let next = verbs
-        .ls(&continued, at(14))
-        .expect("an unrelated note keeps the page");
-    assert_eq!(next.value["total"], 3);
-    // One labelled item leaves and the outside item enters: still three.
-    revise_listing_keys(&verbs, &labelled[2], &[], &["scope"], None, 15);
-    revise_listing_keys(&verbs, &outside, &["scope"], &[], None, 16);
-    assert_eq!(verbs.ls(&first, at(17)).unwrap().value["total"], 3);
-    assert!(matches!(
-        verbs.ls(&continued, at(17)).unwrap_err().error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
+    // Unchanged project head: no movement notice.
+    let unchanged = verbs.ls(&continued, at(11)).unwrap();
+    assert_eq!(unchanged.value["items"][0]["ref"], later);
+    assert_eq!(unchanged.reminders, Vec::<String>::new());
+    assert!(unchanged.value.get("project_moved").is_none());
+    // Unrelated note moves project head: notice states pages may differ without
+    // claiming proven filtered-membership changes.
+    note(&verbs, &outside, "An unrelated write", 12);
+    let after_unrelated = verbs.ls(&continued, at(13)).unwrap();
+    assert_eq!(after_unrelated.value["items"][0]["ref"], later);
+    assert_eq!(after_unrelated.value["project_moved"], true);
+    assert!(
+        after_unrelated
+            .reminders
+            .iter()
+            .any(|line| line.contains("project head moved")
+                && line.contains("pages may differ")
+                && line.contains("fresh listing"))
+    );
+    assert!(after_unrelated.next.contains(&first.list_command()));
+    // Earlier ID enters the filtered set after page 1: ID-order continuation
+    // seeks strictly after `anchor` so it misses `earlier_unlabelled`, while a
+    // fresh listing sees all three.
+    revise_listing_keys(&verbs, &earlier_unlabelled, &["scope"], &[], None, 14);
+    let after_earlier_insert = verbs.ls(&continued, at(15)).unwrap();
+    assert_eq!(after_earlier_insert.value["items"][0]["ref"], later);
+    assert_eq!(after_earlier_insert.value["more"], false);
+    assert_eq!(after_earlier_insert.value["total"], 2);
+    let fresh_refs: Vec<String> = verbs
+        .ls(
+            &LsInput {
+                limit: Some(10),
+                ..first
+            },
+            at(15),
+        )
+        .unwrap()
+        .value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["ref"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(fresh_refs, vec![earlier_unlabelled, anchor, later]);
 
-    // Ready order is (priority, id): moving a later item ahead of the
-    // boundary changes the order the remaining page continues.
+    // Ready order is (priority, id):
+    // 1. A later item promoted ahead of the anchor is missed on continuation.
+    // 2. An already-shown item demoted past the anchor is repeated on continuation.
     let (_directory, verbs, _, _) = fixture();
-    add_ready(&verbs, "Urgent", 1, 0);
-    let later = add_ready(&verbs, "Later", 3, 1);
-    add_ready(&verbs, "Last", 3, 2);
+    let seen_demoted = add_ready(&verbs, "Seen then demoted", 0, 0);
+    let boundary = add_ready(&verbs, "Boundary", 1, 1);
+    let promoted = add_ready(&verbs, "Later then promoted", 3, 2);
+    let steady = add_ready(&verbs, "Steady tail", 3, 3);
     let ready = LsInput {
         ready: true,
-        limit: Some(1),
+        limit: Some(2),
         ..LsInput::default()
     };
-    let page = verbs.ls(&ready, at(3)).unwrap();
+    let page1 = verbs.ls(&ready, at(10)).unwrap();
+    let p1_refs: Vec<&str> = page1.value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(p1_refs, vec![seen_demoted.as_str(), boundary.as_str()]);
     let continued = LsInput {
-        after: Some(page.value["after"].as_str().unwrap().into()),
+        after: Some(page1.value["after"].as_str().unwrap().into()),
         ..ready
     };
-    assert!(verbs.ls(&continued, at(4)).is_ok());
-    revise_listing_keys(&verbs, &later, &[], &[], Some(0), 5);
-    assert!(matches!(
-        verbs.ls(&continued, at(6)).unwrap_err().error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
+    // Demote already-seen item to priority 4 (after boundary priority 1),
+    // and promote `promoted` to priority 0 (before boundary priority 1).
+    revise_listing_keys(&verbs, &seen_demoted, &[], &[], Some(4), 11);
+    revise_listing_keys(&verbs, &promoted, &[], &[], Some(0), 12);
+    let page2 = verbs.ls(&continued, at(13)).unwrap();
+    let p2_refs: Vec<&str> = page2.value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["ref"].as_str().unwrap())
+        .collect();
+    // `promoted` moved ahead of (1, boundary) so it is missed; `seen_demoted`
+    // moved past (1, boundary) so it repeats alongside `steady`.
+    assert_eq!(p2_refs, vec![steady.as_str(), seen_demoted.as_str()]);
+    assert_eq!(page2.value["project_moved"], true);
+    assert_eq!(page2.value["total"], 4);
+    assert_eq!(page2.value["total_basis"], "first_page_historical");
 }
 
 // The ready filter selects open work only, so the all filter adds nothing to

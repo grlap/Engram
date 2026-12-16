@@ -864,16 +864,27 @@ test("MCP scoped listing continuation shares the CLI cursor contract", async (t)
     structuredError(await client.call("ls", { optional: true }), "work_invalid");
     const mismatch = structuredError(await client.call("ls", { ...args, required: true, optional: false, after: first.after }), "work_catalog_cursor_invalid");
     assert.ok(mismatch.next[0].includes("--required"));
-    // An unrelated root moves the project feed but not this listing.
+    // An unrelated root moves the project feed: live continuation succeeds and
+    // emits a notice without claiming proven filtered-membership changes.
     await client.call("add", { title: "Advance cut" });
-    assert.deepEqual(receipt(await client.call("ls", { ...args, after: first.after })).items, second.items);
-    // A new optional child enters the listing: the continuation is refused,
-    // stating its reason once.
-    await client.call("add", { title: "Late child", under: parent, optional: true });
-    const stale = structuredError(await client.call("ls", { ...args, after: first.after }), "work_catalog_cursor_invalid");
-    assert.equal(stale.message.match(/catalog changed/gu)?.length, 1, stale.message);
-    assert.equal(stale.next.length, 1);
-    assert.doesNotMatch(stale.next[0], /--after/u);
+    const afterUnrelated = receipt(await client.call("ls", { ...args, after: first.after }));
+    assert.deepEqual(afterUnrelated.items, second.items);
+    assert.equal(afterUnrelated.total_basis, "first_page_historical");
+    assert.equal(afterUnrelated.project_moved, true);
+    assert.ok(afterUnrelated.reminders.some((line) => line.includes("project head moved") && line.includes("pages may differ")));
+    // A new optional child enters the listing: live continuation still succeeds,
+    // notices project-head movement, and sees the new row via live lookahead.
+    const lateChild = receipt(await client.call("add", { title: "Late child", under: parent, optional: true })).work.short_ref;
+    const afterLate = receipt(await client.call("ls", { ...args, after: first.after }));
+    assert.deepEqual(afterLate.items, second.items);
+    assert.equal(afterLate.more, true);
+    assert.equal(afterLate.project_moved, true);
+    assert.equal(afterLate.total, 4);
+    assert.equal(afterLate.total_basis, "first_page_historical");
+    assert.ok(afterLate.next.some((cmd) => !cmd.includes("--after")));
+    const third = receipt(await client.call("ls", { ...args, after: afterLate.after }));
+    assert.deepEqual(third.items.map(({ ref }) => ref), [lateChild]);
+    assert.equal(third.more, false);
   } finally {
     try {
       if (client) await client.close();

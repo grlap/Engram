@@ -813,21 +813,44 @@ the holder's own acceptance, refusing `missing_acceptance` (`MissingAcceptance`)
 when a criterion is left unaddressed. Under an evaluated policy the host runs the evaluator and the
 core enforces the verdicts; Engram never calls a model.
 
-The flat `ls` word reads its filtered count, bounded page, and displayed
-holders in one read transaction. Only this counted listing pays for a total;
-ambient `next` and held-item catalogs stay bounded. Assignment and live-session
-holding form a deduplicated union for `--mine`, alongside the other filters
-and counted once before the page limit. Its exact `total`
-is independent of the limit; `omitted` is total minus emitted rows after
-final byte fitting on the first page. Later pages also report `shown_before`;
-`omitted` is the exact remainder after that prior prefix and the current rows.
-The footer includes the active limit and byte ceiling. Continuation is a
-`ls --after CURSOR` token bound to the last emitted key, normalized
-filters, project, the observed time, and a fingerprint of the listing's
-complete selected sequence: every matching item in listing order, with its
-priority under ready order. Ordinary catalog ordering
-remains ascending work id; `ls --ready` uses priority then work id. Neither
-is a dense feed ordering or an execution cursor.
+The flat `ls` word reads its first-page filtered count, bounded page, and
+displayed holders in one read transaction. Only the first page (and compact
+`next`'s first `ProjectCut` handoff into `ls`) pays for a count; exploratory
+`ls` continuation pages skip full membership and count scans and seek in
+bounded windows after the carried key or ready `(priority, work_id)` tuple
+(including across priority bands, `--ready --all`, `--under PARENT`, and
+seek-bounded note-search lookahead), staying proportional to the page across
+dense, priority-crossing, and moderately interleaved sets. Remaining non-page
+bounds stay explicit under the existing schema: when matches are extremely
+sparse past the window cap — or when a `--ready` continuation crosses out of a
+large exhausted priority band while both that source priority band and the
+remaining post-anchor work-id suffix exceed the window cap (because
+`work_items_ready` is keyed by `(project_id, lifecycle, priority,
+deferred_until_ms, created_at_ms)` rather than `(project_id, lifecycle,
+priority, work_id)`) — lockstep fallback chooses the narrower existing index
+(`work_items_ready`, `work_items_parent`, or the remaining
+`work_items_catalog_after` suffix), bounding fallback work by the smallest of
+those sets; and `--search` still reads the existing FTS5 term posting list (or
+scans unindexed short/NUL note keys), classifies each distinct post-anchor hit
+item once inside SQLite when post-filters (`--label`, `--ready`, `--blocked`,
+`--assigned-to`, `--held-by`) are active, and stops payload verification once
+`limit + 1` matching items are confirmed. Ambient `next` and
+held-item catalogs stay bounded to the page. Assignment and live-session holding form a deduplicated
+union for `--mine`, alongside the other filters and counted once before the
+page limit. `total` is the first-page count, labeled historical (`total_basis:
+"first_page_historical"`): on the first page `omitted` is `total` minus emitted
+rows after final byte fitting; later pages carry that first-page total and the
+cumulative `shown_before` count in the cursor without rescanning the filtered
+set, while `more` is decided by live lookahead (`limit + 1` plus any
+byte-trimmed rows) and `omitted` is the historical remainder adjusted by known
+live lookahead (`0` when `more` is false, at least the known remaining lookahead
+rows when `more` is true). The footer includes the active limit and byte ceiling.
+Exploratory `ls` continuation is a `ls --after CURSOR` token bound to the last
+emitted key (and its priority under `--ready`), normalized filters, project,
+observed time, the first page's project-feed position, the historical
+first-page total, and prior `shown_before`. Ordinary catalog ordering remains
+ascending work id; `ls --ready` uses priority then work id. Neither is a dense
+feed ordering or an execution cursor.
 
 `--blocked` excludes completed, cancelled and superseded work, including
 restored items, even with `--all`. Their historical blockers remain stored
@@ -840,29 +863,31 @@ filters, project and session context, without encryption. It is navigation,
 not authentication, and creates no server-side state or canonical object.
 Oversized continuation metadata refuses explicitly rather than emitting a
 false zero-row page; the error gives the fresh same-filter command and asks
-the caller to shorten filters. A continuation recomputes that sequence at
-the current time in the same snapshot as its page and is refused with
-`work_catalog_cursor_invalid` and a fresh same-filter command exactly when
-the sequence changed: an item entered or left the filtered set, an equal
-count of items was replaced, or the order moved, including through a time
-transition such as a deferral ending or a claim expiring under `--ready` or
-`--mine`. A reversed clock refuses too. A write that changes no member or
-order, such as a note on any item or a new item outside the filters, does
-not refuse, and neither does a focus-only read. Restarting costs one fresh
-listing with the same filters; rows already read may appear again. Holder
-words are read at each page's own time. An `ls` token carries only its
-observed time beside the fingerprint, and checking it reads no project-wide
-expiry. Compact `next`'s ready navigation reads no complete sequence, so it
-mints its continuation with the project cut instead: the project-feed
+the caller to shorten filters. Exploratory `ls` continuations seek strictly
+after the carried work id or ready `(priority, work_id)` tuple without a
+complete membership or count scan, including when items enter or leave the
+filtered set, priorities change, time transitions occur, or the anchor item
+itself was removed or reprioritized. Instead of refusing membership or order
+changes, when the project feed head has moved since the first page, `ls` emits
+a notice stating that pages may differ and a fresh listing gives a newer view,
+without claiming proven filtered-membership changes, and offers the fresh
+same-filter command alongside continuation. Live-pagination limits apply: in
+work-id order, items inserted or becoming eligible before the anchor can be
+missed; in `--ready` `(priority, work_id)` order, items whose priority or
+readiness moves across the anchor boundary can repeat or be missed. Project
+mismatch, filter mismatch, structural `after_priority` mismatch, malformed or
+predecessor-shape tokens, and reversed clocks (even sub-millisecond) still
+refuse with `work_catalog_cursor_invalid` and a fresh same-filter command.
+Holder words are read at each page's own time, and checking a live token reads
+no project-wide expiry. Compact `next`'s ready navigation reads no complete
+sequence, so it keeps its conservative `project_cut` basis: the project-feed
 position, the observed time and the next project claim/handoff expiry or
 deferral boundary. Any project-feed advance, such as a note on an unrelated
 item, or crossing that boundary (including the whole millisecond containing
 it, since the observed time retains sub-millisecond precision), refuses it.
-Every token names its basis; a token in the shape an earlier build minted is
-refused with fresh navigation. Count, cursor validation, page and holders
-share one snapshot: one ordered pass over the selected sequence yields the
-total, the shown-before count, the anchor check and the fingerprint
-together, and a second reads the page.
+Every token names its basis; a token in a shape an earlier build minted (such
+as the retired `membership` basis or a top-level cut) is refused with fresh
+navigation. `claim --under` selection is unchanged.
 `ls --under PARENT` selects direct children only; `--optional` or `--required`
 narrow that scope and require the parent. Both switches together are refused.
 Ambient catalogs remain count-free and keep their existing keyset contract.

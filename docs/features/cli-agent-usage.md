@@ -1105,50 +1105,62 @@ Rules that matter:
   Revisions stored sorted by an earlier build read as stored.
   History names the supplied fields, and prior canonical criteria remain in
   history. Completed work is immutable; `note` is the late-finding path.
-- `ls` prints `showing X of N` and returns exact `total` and `omitted` counts
-  beside `more`. Count and page share the same normalized filters and SQLite
-  read transaction. `--mine` is assignment to this actor OR a live claim held
-  by this session, counted once before limiting. The default limit is 20
-  (explicit limits clamp to 1–1000). The complete text and JSON receipts,
-  including footer and continuation, fit 12 KiB. The footer names the active
-  `limit` and `byte_budget` (12288 bytes, less the bytes reserved for a read
-  reminder such as a lapsed own claim when one is carried). A program reading
-  the CLI JSON may pass `--page-bytes BYTES`, from 12288 through 1048576, to fit
-  each page to that budget instead, so a `--limit 200` page can hold 200 rows;
-  `byte_budget` then reports it, less the same read-reminder reserve. Rows keep
-  their usual projection, so a larger budget fits more rows but does not
-  guarantee every requested one. It is accepted only with `--json` and refused
-  out of range; MCP `ls` has no such option. Rows, order, `after` tokens and
-  continuation are unchanged, and a token from either budget continues with
-  either. The printed `next` command does not repeat `--page-bytes`, so pass it
-  again on each page. A continuation is refused only
-  when the listing's membership or order changed since its page
-  ([local work](local-work-system.md)), and the refusal states its reason
-  once. Nonempty truncated pages include an
-  `after` token and one `next` command repeating all filters and the
-  active limit with `--after CURSOR`; MCP `ls` accepts the same `after` value.
-  The cursor names the last row actually emitted, including after byte fitting.
-  `shown_before` counts the prior prefix; `omitted` is the remaining total after
-  that prefix plus this page, and `more` is true exactly when some remain.
-  Ordinary listings stay ascending work id. `ls --ready` uses priority then
-  work id, matching compact `next`. A changed membership or order (an item
-  entering or leaving the filtered set, an equal-count replacement, a priority
-  move or a time transition that changes either), a reversed clock, a
-  malformed cursor or one without its basis, or different filters/project
-  returns `work_catalog_cursor_invalid` with a fresh same-filter command, never
-  a silent restart. Unrelated project notes and other writes that change no
-  member or order do not, and neither do focus-only reads. Only a token minted
-  by compact `next`'s ready navigation keeps the conservative basis, where any
-  project-feed advance or crossed time boundary refuses it. Tokens are opaque to the caller, not confidential: they encode readable
-  filters, project and session context. They are not encrypted, authenticated,
-  or execution authority, and have no server-side state. Avoid sharing them
-  when that query context is sensitive. Filter text must be single-line and
-  terminal-safe; commands use ASCII quoting syntax shared by PowerShell and
-  POSIX shells. If continuation metadata prevents even one otherwise fitting
-  row, the query refuses explicitly with `work_catalog_cursor_invalid` and
-  the fresh same-filter command; shorten the filters before retrying.
-  If even one verbose row cannot fit, no cursor skips it: the zero-row receipt
-  names the first remaining match for `show` and reports the remainder honestly.
+- `ls` prints `showing X of N` and returns `total` (`total_basis: "first_page_historical"`),
+  `omitted`, `shown_before`, and `more`. On the first page, `total` and the page
+  share the same normalized filters and SQLite read transaction; across later
+  pages, `total` is carried from the first page as a historical count so
+  continuations do not rescan the full filtered set. `--mine` is assignment to
+  this actor OR a live claim held by this session, counted once before limiting.
+  The default limit is 20 (explicit limits clamp to 1–1000). The complete text
+  and JSON receipts, including footer, notice and continuation, fit 12 KiB. The
+  footer names the active `limit` and `byte_budget` (12288 bytes, less the bytes
+  reserved for a read reminder such as a lapsed own claim when one is carried).
+  A program reading the CLI JSON may pass `--page-bytes BYTES`, from 12288
+  through 1048576, to fit each page to that budget instead, so a `--limit 200`
+  page can hold 200 rows; `byte_budget` then reports it, less the same
+  read-reminder reserve. Rows keep their usual projection, so a larger budget
+  fits more rows but does not guarantee every requested one. It is accepted only
+  with `--json` and refused out of range; MCP `ls` has no such option. Rows,
+  order, `after` tokens and continuation are unchanged, and a token from either
+  budget continues with either. The printed `next` command does not repeat
+  `--page-bytes`, so pass it again on each page. Exploratory `ls` continuations
+  use live keyset pagination ([local work](local-work-system.md)): each
+  continuation seeks strictly after the carried work id (or ready `(priority,
+  work_id)` tuple under `--ready`) without a complete membership or count scan,
+  even when membership or order changed or the anchor item was removed or
+  reprioritized. Nonempty truncated pages include an `after` token and one
+  `next` command repeating all filters and the active limit with `--after
+  CURSOR`; MCP `ls` accepts the same `after` value. The cursor names the last
+  row actually emitted, including after byte fitting. `shown_before` carries
+  the cumulative rows emitted on prior pages; `more` reflects whether another
+  live matching row exists after the current page, and `omitted` reports the
+  remaining count relative to the historical first-page total (at least the
+  live remaining rows known on this page when `more` is true, and `0` when
+  `more` is false). Ordinary listings stay ascending work id; `ls --ready` uses
+  priority then work id, matching compact `next`. When the project feed head
+  moves after the first page, exploratory `ls` does not refuse; it emits a
+  notice (and fresh listing command) stating that pages may differ and a fresh
+  listing gives a newer view, without claiming proven filtered-membership
+  changes. Live pagination has explicit consistency limits: in work-id order,
+  items inserted or becoming eligible before the anchor can be missed; in
+  `--ready` `(priority, work_id)` order, items whose priority or readiness moves
+  across the anchor boundary can repeat or be missed. A reversed clock, a
+  malformed cursor or one without its basis, a structural `after_priority`
+  mismatch, or different filters/project returns `work_catalog_cursor_invalid`
+  with a fresh same-filter command, never a silent restart. Only a token minted
+  by compact `next`'s ready navigation keeps the conservative `project_cut`
+  basis, where any project-feed advance or crossed time boundary refuses it.
+  `claim --under` selection is unchanged. Tokens are opaque to the caller, not
+  confidential: they encode readable filters, project and session context. They
+  are not encrypted, authenticated, or execution authority, and have no
+  server-side state. Avoid sharing them when that query context is sensitive.
+  Filter text must be single-line and terminal-safe; commands use ASCII quoting
+  syntax shared by PowerShell and POSIX shells. If continuation metadata
+  prevents even one otherwise fitting row, the query refuses explicitly with
+  `work_catalog_cursor_invalid` and the fresh same-filter command; shorten the
+  filters before retrying. If even one verbose row cannot fit, no cursor skips
+  it: the zero-row receipt names the first remaining match for `show` and
+  reports the remainder honestly.
   `--under PARENT` (MCP `under`) lists direct children, not grandchildren;
   `--optional`/`--required` (MCP booleans) select one requirement class and need
   `under`. Both together are refused. Other filters and `--all` still apply.
@@ -1166,10 +1178,11 @@ Rules that matter:
   by its stored value, not the peer label `show` may display for it.
   An item matching a note carries one deterministic `note_match` with its
   full `locator` and `family`; use `show REF --note LOCATOR` to read it.
-  Counts, membership and pages share one snapshot and one transient note
-  match set. A new matching item invalidates the continuation; another match
-  within an existing member does not. Search uses a rebuildable trigram FTS5
-  note index, normalized incrementally in the same transaction as each write.
+  Each page shares one snapshot and one transient note match set. Under live
+  pagination, later pages reflect current note matches after the anchor and
+  emit the project-head movement notice when the project feed advances. Search
+  uses a rebuildable trigram FTS5 note index, normalized incrementally in the
+  same transaction as each write.
   Candidates are verified literally against individual indexed public fields;
   queries shorter than three characters or containing NUL scan those projection
   fields only.

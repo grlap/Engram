@@ -110,7 +110,7 @@ fn metadata_search_charges_blocker_bytes_and_prerequisite_records() {
         let page = store
             .query_work_catalog_continuation(&subject.project_id, at(10), &query, None)
             .unwrap()
-            .0;
+            .page;
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].blockers.len(), if blockers { 12 } else { 0 });
     }

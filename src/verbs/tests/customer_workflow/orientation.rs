@@ -784,7 +784,10 @@ fn orientation_ready_prefix_ranks_later_high_priority_ahead_of_older_low() {
             at(103),
         )
         .unwrap();
-    let stale = writer
+    // Under live keyset pagination, reprioritizing the anchor continues cleanly
+    // after the carried (priority, id) tuple, emits a project-head movement
+    // notice, and offers the fresh ready listing command alongside continuation.
+    let continued = writer
         .ls(
             &LsInput {
                 ready: true,
@@ -794,12 +797,22 @@ fn orientation_ready_prefix_ranks_later_high_priority_ahead_of_older_low() {
             },
             at(104),
         )
-        .unwrap_err();
-    assert!(matches!(
-        stale.error,
-        StoreError::WorkCatalogCursorInvalid { .. }
-    ));
-    let fresh = navigation_input(&stale.guidance().next[0]);
+        .unwrap();
+    assert_eq!(continued.value["items"][0]["ref"], expected[1]);
+    assert_eq!(continued.value["project_moved"], true);
+    assert_eq!(continued.value["total_basis"], "first_page_historical");
+    assert!(
+        continued
+            .reminders
+            .iter()
+            .any(|line| line.contains("project head moved") && line.contains("pages may differ"))
+    );
+    let fresh_command = continued
+        .next
+        .iter()
+        .find(|cmd| !cmd.contains("--after"))
+        .expect("fresh listing command in next");
+    let fresh = navigation_input(fresh_command);
     assert!(fresh.after.is_none() && fresh.ready);
     assert_eq!(
         writer.ls(&fresh, at(104)).unwrap().value["items"][0]["ref"],

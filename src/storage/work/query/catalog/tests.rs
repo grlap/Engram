@@ -463,10 +463,10 @@ fn catalog_search_also_finds_a_complete_work_id_and_the_assignee() {
     }
 
     // Neither alternative invents a note match.
-    let (_, _, _, _, _, matches) = store
+    let continuation = store
         .query_work_catalog_continuation(&project, at(1), &search("OWNE"), None)
         .expect("continuation");
-    assert!(matches.is_empty());
+    assert!(continuation.note_matches.is_empty());
 }
 
 #[test]
@@ -941,12 +941,12 @@ fn ready_catalog_without_priority_flag_stays_work_id_order() {
     expected.push(later_high);
     expected.sort_unstable();
     let mut after = None;
-    let mut membership: Option<String> = None;
-    let mut statements = None;
+    let mut live_basis: Option<(i64, usize, usize)> = None;
     for (limit, wanted) in [(1, &expected[..1]), (4, &expected[1..])] {
         reset_work_item_projection_decode_count();
+        crate::storage::reset_work_catalog_count_queries();
         let trace = crate::storage::work::cost::sqlite::start();
-        let (page, total, preceding, holders, fingerprint, _) = store
+        let continuation = store
             .query_work_catalog_continuation(
                 &project,
                 at(10),
@@ -955,26 +955,37 @@ fn ready_catalog_without_priority_flag_stays_work_id_order() {
                     limit,
                     ..query.clone()
                 },
-                membership
-                    .as_deref()
-                    .map(|fingerprint| ListingExpectation::Membership {
+                live_basis.map(|(project_position, first_page_total, shown_before)| {
+                    ListingExpectation::Live {
                         observed_at: at(10),
-                        fingerprint,
-                    }),
+                        project_position,
+                        first_page_total,
+                        shown_before,
+                    }
+                }),
             )
             .expect("unclaimed listing");
         let cost = trace.finish();
+        let page = continuation.page;
+        let total = continuation.first_page_total;
+        let preceding = continuation.preceding;
+        let holders = continuation.claims;
         println!("unclaimed catalog rows={}: {cost:?}", page.items.len());
-        // One snapshot, membership, selection and three page reads. All
-        // roots have active runs, including the ones without a claim row.
-        assert!((1..=7).contains(&cost.total.statements));
-        assert_eq!(
-            *statements.get_or_insert(cost.total.statements),
-            cost.total.statements
-        );
+        // First page: snapshot, feed head, count, selection and three page reads.
+        // Continuation page: skips the count query completely and seeks in work-id order without sorting.
+        assert!((1..=8).contains(&cost.total.statements));
+        if live_basis.is_none() {
+            assert_eq!(crate::storage::work_catalog_count_queries(), 1);
+            assert_eq!(crate::storage::work_catalog_classified_queries(), 2);
+        } else {
+            assert_eq!(crate::storage::work_catalog_count_queries(), 0);
+            assert_eq!(crate::storage::work_catalog_classified_queries(), 1);
+            assert_eq!(cost.total.sorts, 0);
+        }
         assert_eq!(work_item_projection_decode_count(), wanted.len());
         assert_eq!(total, 4);
         assert_eq!(preceding, usize::from(after.is_some()));
+        assert!(!continuation.project_moved);
         assert_eq!(holders, Vec::<WorkClaim>::new());
         assert_eq!(
             page.items
@@ -989,7 +1000,11 @@ fn ready_catalog_without_priority_flag_stays_work_id_order() {
                 .all(|row| row.blockers.is_empty() && row.blocked_by.is_empty())
         );
         after = page.next_after;
-        membership = Some(fingerprint);
+        live_basis = Some((
+            continuation.project_position,
+            total,
+            preceding + page.items.len(),
+        ));
     }
     assert!(after.is_none());
     check_held_catalog_edges(&mut store, later_high, &expected);
@@ -1056,7 +1071,7 @@ fn check_held_catalog_edges(store: &mut SqliteStore, id: WorkId, ids: &[WorkId])
         .unwrap();
     let cost = trace.finish();
     println!("mixed catalog rows={}: {cost:?}", page.items.len());
-    assert!((1..=7).contains(&cost.total.statements));
+    assert!((1..=8).contains(&cost.total.statements));
     assert_eq!(total, 4);
     assert_eq!(holders.len(), 1);
     assert_eq!(holders[0].claim_id, held.claim_id);

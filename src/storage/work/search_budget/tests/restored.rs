@@ -124,14 +124,14 @@ fn restored_search_refuses_tight_byte_and_record_limits_then_recovers() {
             );
             assert!(active(&store.connection).is_none());
         }
-        let (page, count, _, _, _, matches) = store
+        let result = store
             .query_work_catalog_continuation(&item.project_id, at(5), &query, None)
             .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(page.items[0].work.work_id, item.work_id);
-        assert_eq!(page.items[0].blockers.len(), 1);
-        assert_eq!(page.items[0].blocked_by.len(), 1);
-        assert!(matches.contains_key(&item.work_id.0));
+        assert_eq!(result.first_page_total, 1);
+        assert_eq!(result.page.items[0].work.work_id, item.work_id);
+        assert_eq!(result.page.items[0].blockers.len(), 1);
+        assert_eq!(result.page.items[0].blocked_by.len(), 1);
+        assert!(result.note_matches.contains_key(&item.work_id.0));
     }
 }
 

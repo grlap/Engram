@@ -119,10 +119,10 @@ fn note_search_synthetic_history_measurement() {
         let scan_us = started.elapsed().as_micros();
         let counters = cost::finish();
         let outcome = match result {
-            Ok((page, count, _, _, _, _)) => {
-                assert_eq!(count, expected);
-                assert_eq!(page.items.len(), expected.min(1));
-                serde_json::json!({"completed": true, "matches": count})
+            Ok(result) => {
+                assert_eq!(result.first_page_total, expected);
+                assert_eq!(result.page.items.len(), expected.min(1));
+                serde_json::json!({"completed": true, "matches": result.first_page_total})
             }
             Err(error @ StoreError::SearchBudgetExhausted { .. }) => {
                 serde_json::json!({"completed": false, "refusal": crate::verbs::store_error_value(&error)})

@@ -41,7 +41,7 @@ pub(super) struct LsArgs {
     pub(super) optional: Option<bool>,
     /// Only required direct children; requires under, excludes optional.
     pub(super) required: Option<bool>,
-    /// Continuation encoding filters and project/session context, not confidential; stale cursors refuse.
+    /// Live keyset continuation encoding filters and project/session context, not confidential; mismatched filters/project, reversed clocks, and stale compact-next cuts refuse.
     pub(super) after: Option<String>,
     /// Maximum items to return (default 20).
     pub(super) limit: Option<u32>,

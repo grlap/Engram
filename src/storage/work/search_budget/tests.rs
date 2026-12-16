@@ -84,12 +84,12 @@ fn note_search_budget_is_shared_by_plain_and_counted_catalog_readers() {
             before
         );
     }
-    let (page, total, _, _, _, matches) = store
+    let result = store
         .query_work_catalog_continuation(&project, at(3), &query, None)
         .unwrap();
-    assert_eq!(total, 1);
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(matches.len(), 1);
+    assert_eq!(result.first_page_total, 1);
+    assert_eq!(result.page.items.len(), 1);
+    assert_eq!(result.note_matches.len(), 1);
     assert_eq!(
         store
             .query_work_catalog(

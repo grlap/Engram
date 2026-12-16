@@ -566,7 +566,7 @@ enum WorkCommand {
         /// Only required direct children.
         #[arg(long, requires = "under", conflicts_with = "optional")]
         required: bool,
-        /// Continuation encoding filters and project/session context, not confidential; stale cursors refuse.
+        /// Live keyset continuation encoding filters and project/session context, not confidential; mismatched filters/project, reversed clocks, and stale compact-next cuts refuse.
         #[arg(long, value_name = "CURSOR")]
         after: Option<String>,
         #[arg(long, default_value_t = 20)]

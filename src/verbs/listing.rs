@@ -143,6 +143,9 @@ pub(super) fn ready_navigation_command(
 
 pub(super) use crate::shell::quote as shell_quote;
 
+const TOTAL_BASIS_FIRST_PAGE_HISTORICAL: &str = "first_page_historical";
+const PROJECT_MOVED_NOTICE: &str = "project head moved since the first page; pages may differ and a fresh listing gives a newer view";
+
 /// Fits rows, footer, and the last-emitted-key continuation as one receipt.
 pub(super) fn fit_list_receipt(
     input: &LsInput,
@@ -171,11 +174,19 @@ pub(super) fn fit_list_receipt(
             .iter()
             .map(|item| compact_row_for_display(item, &claims, input.verbose))
             .collect::<Vec<_>>();
-        let omitted = page.total.saturating_sub(page.preceding + visible);
-        let after = if omitted > 0 {
+        let has_more = visible < page.items.len() || page.has_more;
+        let min_remaining = (page.items.len() - visible) + usize::from(page.has_more);
+        let omitted = if has_more {
+            page.total
+                .saturating_sub(page.preceding.saturating_add(visible))
+                .max(min_remaining)
+        } else {
+            0
+        };
+        let after = if has_more {
             items
                 .last()
-                .map(|item| page.continuation(item.work.work_id, item.work.priority))
+                .map(|item| page.continuation(item.work.work_id, item.work.priority, visible))
                 .transpose()?
         } else {
             None
@@ -183,7 +194,7 @@ pub(super) fn fit_list_receipt(
         let continuation = after
             .as_ref()
             .map(|after| input.navigation_command(Some(after)));
-        let hint = if omitted == 0 {
+        let hint = if !has_more {
             None
         } else if visible == 0 {
             first_ref.as_ref().map(|work_ref| format!("page is byte-bounded; first remaining match is {work_ref}; its row exceeds the page budget; use show for detail"))
@@ -192,7 +203,15 @@ pub(super) fn fit_list_receipt(
         } else {
             Some(super::argument_wording::PAGE_LIMIT_HINT.cli.to_owned())
         };
-        let mut lines = vec![format!("showing {visible} of {} item(s):", page.total)];
+        let header = if page.continued {
+            format!(
+                "showing {visible} of {} item(s) (first-page total, historical):",
+                page.total
+            )
+        } else {
+            format!("showing {visible} of {} item(s):", page.total)
+        };
+        let mut lines = vec![header];
         for (row, item) in compact.iter().zip(items) {
             lines.push(format!("  {}", compact_row_line(row)));
             if let Some(matched) = page.note_matches.get(&item.work.work_id.0) {
@@ -209,22 +228,49 @@ pub(super) fn fit_list_receipt(
             }
         }
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 1000);
-        lines.push(format!("page: {visible} shown, {} previously shown, {omitted} remaining; --limit {limit}; byte budget {budget}{}",
-            page.preceding, if byte_limited { " (byte-bounded)" } else { "" }));
+        lines.push(format!(
+            "page: {visible} shown, {} previously shown, {omitted} remaining (first-page total {}, historical); --limit {limit}; byte budget {budget}{}",
+            page.preceding,
+            page.total,
+            if byte_limited { " (byte-bounded)" } else { "" }
+        ));
         if let Some(hint) = &hint {
             lines.push(format!("  ({hint})"));
         }
-        let next = vec![continuation.unwrap_or_else(|| {
+        let fresh = input.list_command();
+        let mut next = vec![continuation.unwrap_or_else(|| {
             first_ref.as_ref().map_or_else(
-                || "engram work add \"…\"".into(),
+                || {
+                    if page.project_moved {
+                        fresh.clone()
+                    } else {
+                        "engram work add \"…\"".into()
+                    }
+                },
                 |work_ref| format!("engram work show {work_ref}"),
             )
         })];
+        if page.project_moved && !next.contains(&fresh) {
+            next.push(fresh.clone());
+        }
+        let reminders = if page.project_moved {
+            vec![PROJECT_MOVED_NOTICE.to_owned()]
+        } else {
+            Vec::new()
+        };
         let mut value = json!({
             "items": if input.verbose { serde_json::to_value(items.iter().map(VerboseRow::from).collect::<Vec<_>>())? } else { serde_json::to_value(compact)? },
-            "total": page.total, "omitted": omitted, "more": omitted > 0,
-            "shown_before": page.preceding, "limit": limit, "byte_budget": budget,
+            "total": page.total,
+            "total_basis": TOTAL_BASIS_FIRST_PAGE_HISTORICAL,
+            "omitted": omitted,
+            "more": has_more,
+            "shown_before": page.preceding,
+            "limit": limit,
+            "byte_budget": budget,
         });
+        if page.project_moved {
+            value["project_moved"] = json!(true);
+        }
         // Both branches above serialize a Vec with one row per visible item,
         // so items is an array and this zip preserves its source-row identity.
         for (row, item) in value["items"]
@@ -243,21 +289,13 @@ pub(super) fn fit_list_receipt(
         if let Some(hint) = hint {
             value["hint"] = json!(hint);
         }
-        let receipt = Receipt::assemble(
-            lines,
-            Guidance {
-                reminders: Vec::new(),
-                next,
-            },
-            value,
-            false,
-        );
+        let receipt = Receipt::assemble(lines, Guidance { reminders, next }, value, false);
         // Leave room for the CLI's final newline in either representation.
         if list_fits(&receipt, budget)? {
             lower = visible;
             best = Some(receipt);
         } else {
-            if visible == 1 && omitted > 0 {
+            if visible == 1 && has_more {
                 // Check the same row and envelope without continuation before
                 // blaming the row. Filter/identity bytes can dominate a token.
                 let mut without_continuation = receipt.clone();
@@ -270,6 +308,9 @@ pub(super) fn fit_list_receipt(
                     .remove("after");
                 without_continuation.next =
                     vec![format!("engram work show {}", items[0].work.short_ref)];
+                if page.project_moved {
+                    without_continuation.next.push(fresh);
+                }
                 without_continuation.value["next"] = json!(without_continuation.next);
                 if list_fits(&without_continuation, budget)? {
                     return Err(StoreError::WorkCatalogCursorInvalid {

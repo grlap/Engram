@@ -295,12 +295,15 @@ fn note_search_live_copy_measurement() {
     cost::start();
     reset_work_catalog_count_queries();
     let started = Instant::now();
-    let (first, total, _, _, fingerprint, _) = store
+    let first_result = store
         .query_work_catalog_continuation(&project, now, &query, None)
         .unwrap();
     let first_elapsed = started.elapsed().as_micros();
     let first_cost = cost::finish();
     let first_classified = work_catalog_classified_queries();
+    let first = first_result.page;
+    let total = first_result.first_page_total;
+    let project_position = first_result.project_position;
     let anchor = first
         .next_after
         .expect("measurement requires a real second page");
@@ -311,22 +314,28 @@ fn note_search_live_copy_measurement() {
     cost::start();
     reset_work_catalog_count_queries();
     let started = Instant::now();
-    let (second, second_total, preceding, _, second_fingerprint, _) = store
+    let second_result = store
         .query_work_catalog_continuation(
             &project,
             now,
             &continuation,
-            Some(ListingExpectation::Membership {
+            Some(ListingExpectation::Live {
                 observed_at: now,
-                fingerprint: &fingerprint,
+                project_position,
+                first_page_total: total,
+                shown_before: first.items.len(),
             }),
         )
         .unwrap();
     let second_elapsed = started.elapsed().as_micros();
     let second_cost = cost::finish();
     let second_classified = work_catalog_classified_queries();
+    let second = second_result.page;
+    let second_total = second_result.first_page_total;
+    let preceding = second_result.preceding;
     assert_eq!(second_total, total);
-    assert_eq!(second_fingerprint, fingerprint);
+    assert_eq!(second_result.project_position, project_position);
+    assert!(!second_result.project_moved);
     assert_eq!(preceding, first.items.len());
     assert_eq!(
         second.items.len(),

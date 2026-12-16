@@ -471,22 +471,33 @@ test("scoped listing continuation is bounded and stale cursors refuse through CL
     }
     assert.deepEqual(actual, expected);
     assert.deepEqual(json("ls", "--under", parent, "--required").items.map(({ ref }) => ref), [required]);
-    // An unrelated root moves the project feed but not this listing: the
-    // continuation still reads its next page.
+    // An unrelated root moves the project feed: live continuation still reads
+    // its next page and emits a notice without claiming filtered-membership changes.
     json("add", "Moves the project cut");
+    const afterUnrelated = json("ls", ...filters, "--after", first.after);
     assert.deepEqual(
-      json("ls", ...filters, "--after", first.after).items.map(({ work }) => work.short_ref),
+      afterUnrelated.items.map(({ work }) => work.short_ref),
       expected.slice(5, 10),
     );
-    // A new match enters the listing: the continuation is refused.
-    json("add", "Match late", "--under", parent, "--optional", "--label", "scope");
-    const stale = run([...context, "ls", ...filters, "--after", first.after, "--json"]);
-    assert.notEqual(stale.status, 0);
-    const error = JSON.parse(stale.stderr).error;
-    assert.equal(error.code, "work_catalog_cursor_invalid");
-    assert.equal(error.next.length, 1);
-    assert.ok(error.next[0].includes(parent) && error.next[0].includes("--optional"));
-    assert.doesNotMatch(error.next[0], /--after/u);
+    assert.equal(afterUnrelated.total_basis, "first_page_historical");
+    assert.equal(afterUnrelated.project_moved, true);
+    assert.ok(afterUnrelated.reminders.some((line) => line.includes("project head moved") && line.includes("pages may differ")));
+    // A new match enters the listing: live continuation still succeeds, carries
+    // the historical first-page total, and notices project-head movement.
+    const lateMatch = json("add", "Match late", "--under", parent, "--optional", "--label", "scope").work.short_ref;
+    const afterLate = json("ls", ...filters, "--after", first.after);
+    assert.equal(afterLate.total, expected.length);
+    assert.equal(afterLate.total_basis, "first_page_historical");
+    assert.equal(afterLate.project_moved, true);
+    assert.ok(afterLate.next.some((cmd) => cmd.includes(parent) && cmd.includes("--optional") && !cmd.includes("--after")));
+    let tail = afterLate;
+    const liveRemaining = [];
+    for (;;) {
+      liveRemaining.push(...tail.items.map(({ work }) => work.short_ref));
+      if (!tail.more) break;
+      tail = json("ls", ...filters, "--after", tail.after);
+    }
+    assert.deepEqual(liveRemaining, [...expected.slice(5), lateMatch]);
     assert.notEqual(run([...context, "ls", "--optional"]).status, 0);
     assert.notEqual(run([...context, "ls", "--under", parent, "--optional", "--required"]).status, 0);
   } finally {
