@@ -1,0 +1,29 @@
+{
+  "id": "01a27de3-4328-78a2-a0ad-09da0d0b471c",
+  "external_ref": null,
+  "title": "Avoid materializing unselected local revisions in unseen_shared_revisions during tombstone export",
+  "outcome": "Tombstone export verifies that all selected shared revisions are present locally without failing on later unselected unexchangeable local revisions.",
+  "acceptance": [
+    "`unseen_shared_revisions` compares selected revisions against local history using portable value checks without calling `revision()`/`marked()` on later unselected local revisions.",
+    "A host with a published memory prefix followed by an unexchangeable local revision (such as a 4,096-byte ASCII actor ID) and a local `forget` can publish its tombstone via ordinary task sync when the tombstone source itself is representable."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,29 @@
+{
+  "id": "01a27df3-447e-7541-a26e-817d94c7e81b",
+  "external_ref": null,
+  "title": "Refuse stale explicit MergeInputs on active positional-prefix import when local revisions follow",
+  "outcome": "Active positional-prefix fallback routes explicit merge proofs with a later local revision to stale-proof validation instead of reporting an applied duplicate.",
+  "acceptance": [
+    "Importing a positional prefix `[r1, M]` on an active key that already has a later local revision with an explicit `--memory-resolution` `MergeInputs` routes to stale-proof validation instead of silently returning `duplicate = true`.",
+    "Ordinary `merge: None` older-prefix imports and exact-head replays (`prefix == history.len()`) continue to return `duplicate = true`."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
