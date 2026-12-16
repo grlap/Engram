@@ -1,0 +1,31 @@
+{
+  "id": "01a2800d-5ea5-7e50-816b-c5edaea7af40",
+  "external_ref": null,
+  "title": "Prevent task-sync publication before full application on a held or uncertain recovery path, including retries",
+  "outcome": "Give the TermAl DL560 recovery operator a supported Engram path that makes a premature push impossible. Preserve recoverable local work and report the application result separately from publication. Keep ordinary clean sync a single operation without any content review.",
+  "acceptance": [
+    "At the actual publication boundary enforce complete application of the exact candidate on this path. A held task, refused or incomplete apply, unresolved basis or indeterminate outcome prevents the push attempt, including retry and resume, and leaves local work recoverable. A post-command status check is insufficient. Preserve no-push semantics and state explicitly which existing partial-publication behavior is still supported outside that path.",
+    "Revalidate the store, project, profile, basis, destination, branch, remote tip, fast-forward and exact candidate before dispatch. A changed input or incomplete proof cannot authorize the previous candidate. Preserve the legacy branch A as a valid parent of C(A,B1). A local selected-import source M must stay out of the published graph. Do not rewrite history, require an exclusion list or review exchanged content.",
+    "Use isolated fixtures with an observable transport attempt count to prove zero push attempts and unchanged destination on incomplete first apply and retry. Cover missing source and a concurrent hold. Demonstrate successful full application, intact selected task with relations and later edits, exact receipt and clean rerun. Reuse existing 416 evidence where applicable. No live tests or payload review."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
