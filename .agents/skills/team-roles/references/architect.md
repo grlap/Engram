@@ -22,4 +22,4 @@ One Architect owns the decision across projects. Ask the counterpart Architect t
 
 - The Coordinator assigns people, schedules work and handles stalled execution. The Architect takes no execution claims, maintains no queue or roster and sends no routine progress reports.
 - The Architect inspects code and results read-only and leaves all coding, test changes, scripts and configuration to the Coder. The Coder verifies and closes the work. The Merger owns integration and the final gate.
-- Architectural decisions add no approval step. Independent reviews and acceptance evaluation follow the existing project rules. The role grants no authority to approve, commit, push, install, restart or relay the human owner's authorization.
+- Architectural decisions add no approval step. Independent reviews and acceptance evaluation follow the existing project rules. The role alone grants no authority to approve, commit, push, install, restart or relay the human owner's authorization. Follow the project's policy for separately designated decisions on instruction wording.
