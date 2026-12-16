@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-authority-and-landing",
+    "revision_id": "dafb5762620b40ddbc76c3014aa51416",
+    "previous": "ff169cc2e5bd4d6d991ac2ae8b788e10",
+    "body_sha256": "1129ab94affa14ed00d75de03f487c25136118964edb3788abccda083c6fc0bc",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-16T15:54:43.939356Z"
+    }
+  },
+  "body": "Follow “Authority and Git” in the current AGENTS.md and the /review-changes procedure. When Greg says “commit” for a presented change, that includes pushing and installing it within the stated scope. The Merger may combine independently reviewed changes when each can be carried and validated under those rules. Greg restarts TermAl himself. Name the intended main commit before restart and verify the running build afterward. Changes to durable data require migration approval. Follow the repository's approval conditions when changing agent authority.\n\nAcceptance and release decisions are on w-fda929a2565c / 7ad3f90cec0d4868b00c256a30815e9b. Greg's scoped permission to defer some task-sync fixes is on w-45fe538db32a / caab2fe2f1c041298d8371b4f5567448. For installation and restart, see w-d5c7acf76b9f / 0164964dde494079867a462b96834c64 and the later ruling on w-761908cf1e2a / 0f718d12eff2436fb737712f9e571061. The integration handoff is on w-89709bab749b / ac807f99db8845fba044cec59e99764b.\n\nGreg, Central session-25654/message-3344280, 2026-12-16 07:53:39 Pacific, reply to message-3344265. Verbatim: “Tak, w obu projektach decyduje ich Architekt. Koordynator tylko przydziela prace.”\nFor this sync change and the authority rule itself in both projects, the Architect of the affected project decides the instruction wording in place of both coordinator confirmations under condition (a). The Coordinator assigns work only. Independent reviews, the exact wording and consequence notice to Greg, objection stop, and the Merger’s exact package comparison remain in force. Each decision binds its project’s specific frozen input. No new power to push, install, restart or execute a live sync."
+}
