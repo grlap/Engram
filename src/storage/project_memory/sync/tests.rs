@@ -1238,3 +1238,495 @@ fn memory_sync_untagged_seed_is_marked_only_on_explicit_request() {
     assert!(b.import_project_memory_sync(&request).unwrap().duplicate);
     assert_eq!(history(&b).len(), 2);
 }
+
+#[test]
+fn memory_sync_reconciled_head_allows_subsequent_local_revision_and_refuses_concurrent_edit() {
+    // Three independent stores with differing native revision numbers after a compared merge:
+    // - A (author of merge): [r1, a2, M] -> native rev 3
+    // - B (importer of merge): [r1, b2, b3, M] -> native rev 4
+    // - C (fast-forward receiver): [r1, M] -> native rev 2
+    let mut a = SqliteStore::open_in_memory().unwrap();
+    let mut b = SqliteStore::open_in_memory().unwrap();
+    let mut c = SqliteStore::open_in_memory().unwrap();
+
+    remember(&mut a, "shared base", false);
+    let common = capture(&a, None);
+    import(&mut b, &common, false, None).unwrap();
+    import(&mut c, &common, false, None).unwrap();
+
+    remember(&mut a, "side A", true);
+    remember(&mut b, "side B draft", true);
+    remember(&mut b, "side B final", true);
+    let side_a = capture(&a, Some(&common));
+    let side_b = capture(&b, Some(&common));
+
+    // A authors the compared merge result M over common=[r1], local=side_a, incoming=side_b.
+    remember(&mut a, "merged A and B", true);
+    let author_merge = MergeInputs {
+        common: Some(common.clone()),
+        local: side_a.clone(),
+        incoming: side_b.clone(),
+    };
+    let exported = a
+        .export_project_memory_sync_with_resolutions(
+            &common.project_id,
+            &BTreeMap::from([("rule".into(), side_a.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(author_merge),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap();
+    assert!(exported.withheld.is_empty(), "{:?}", exported.withheld);
+    let reconciled = exported.keys["rule"].clone();
+
+    // B imports reconciled with compared MergeInputs; C fast-forwards from common.
+    let peer_merge = MergeInputs {
+        common: Some(common.clone()),
+        local: side_b,
+        incoming: side_a,
+    };
+    assert_eq!(
+        import(&mut b, &reconciled, false, Some(&peer_merge))
+            .unwrap()
+            .appended_revisions,
+        1
+    );
+    assert_eq!(
+        import(&mut c, &reconciled, false, None)
+            .unwrap()
+            .appended_revisions,
+        1
+    );
+    assert_eq!(history(&a).len(), 3);
+    assert_eq!(history(&b).len(), 4);
+    assert_eq!(history(&c).len(), 2);
+
+    // Now B (native rev 4, imported merge head) adds ONE strictly subsequent local revision.
+    remember(&mut b, "subsequent local edit from B", true);
+    assert_eq!(history(&b).len(), 5);
+
+    // Ordinary sync imports the confirmed shared head `reconciled` BEFORE exporting local edits.
+    // That ordinary import (merge=None) MUST recognize `reconciled` as already confirmed and
+    // preserve the strictly subsequent local revision without modifying the store.
+    let before_b = crate::storage::test_database_shape_snapshot(&b.connection);
+    let b_reimport = import(&mut b, &reconciled, false, None)
+        .expect("importer host with strictly subsequent local edit should accept confirmed shared head as duplicate");
+    assert!(b_reimport.duplicate && b_reimport.appended_revisions == 0);
+    assert_eq!(
+        crate::storage::test_database_shape_snapshot(&b.connection),
+        before_b
+    );
+
+    // Explicit stale merge proof MUST still refuse after the subsequent local edit.
+    assert!(import(&mut b, &reconciled, false, Some(&peer_merge)).is_err());
+
+    // Exporting from B prepares the new revision as the sole new head preserving [r1, M].
+    let published = capture(&b, Some(&reconciled));
+    let (Head::Active { chain: base_chain }, Head::Active { chain: next_chain }) =
+        (&reconciled.head, &published.head)
+    else {
+        unreachable!()
+    };
+    assert_eq!(next_chain.len(), base_chain.len() + 1);
+    assert_eq!(&next_chain[..base_chain.len()], base_chain.as_slice());
+
+    // Confirming import on B (and retry) neither erases nor duplicates the new revision.
+    let before_b_confirm = crate::storage::test_database_shape_snapshot(&b.connection);
+    for _ in 0..2 {
+        assert!(import(&mut b, &published, false, None).unwrap().duplicate);
+        assert_eq!(capture(&b, Some(&published)), published);
+    }
+    assert_eq!(
+        crate::storage::test_database_shape_snapshot(&b.connection),
+        before_b_confirm
+    );
+
+    // A (native rev 3, untagged merge author) and C (native rev 2) both fast-forward cleanly.
+    assert_eq!(
+        import(&mut a, &published, false, None)
+            .unwrap()
+            .appended_revisions,
+        1
+    );
+    assert_eq!(
+        import(&mut c, &published, false, None)
+            .unwrap()
+            .appended_revisions,
+        1
+    );
+    assert_eq!(history(&a).len(), 4);
+    assert_eq!(history(&b).len(), 5);
+    assert_eq!(history(&c).len(), 3);
+    for store in [&a, &b, &c] {
+        assert_eq!(
+            history(store).last().unwrap().version.body,
+            "subsequent local edit from B"
+        );
+        assert_eq!(capture(store, Some(&published)), published);
+    }
+
+    // Also prove the author host A (untagged merge head) can publish a strictly subsequent edit,
+    // while a true concurrent edit on C still requires comparison.
+    remember(&mut a, "concurrent edit on A", true);
+    let before_a = crate::storage::test_database_shape_snapshot(&a.connection);
+    let a_reimport = import(&mut a, &published, false, None)
+        .expect("author host with strictly subsequent local edit should accept confirmed shared head as duplicate");
+    assert!(a_reimport.duplicate && a_reimport.appended_revisions == 0);
+    assert_eq!(
+        crate::storage::test_database_shape_snapshot(&a.connection),
+        before_a
+    );
+    let from_a = capture(&a, Some(&published));
+
+    remember(&mut c, "concurrent edit on C", true);
+    let before_c = crate::storage::test_database_shape_snapshot(&c.connection);
+    for _ in 0..2 {
+        let conflict = import(&mut c, &from_a, false, None).unwrap_err();
+        assert!(
+            conflict.to_string().contains("memory histories diverge"),
+            "expected divergence refusal, got: {conflict}"
+        );
+        assert_eq!(
+            crate::storage::test_database_shape_snapshot(&c.connection),
+            before_c
+        );
+    }
+    assert_eq!(history(&c).len(), 4);
+    assert_eq!(
+        history(&c).last().unwrap().version.body,
+        "concurrent edit on C"
+    );
+}
+
+#[test]
+fn memory_sync_reconciled_head_allows_local_retirement_and_detects_concurrent_retirement() {
+    let mut a = SqliteStore::open_in_memory().unwrap();
+    let mut b = SqliteStore::open_in_memory().unwrap();
+    remember(&mut a, "base", false);
+    let common = capture(&a, None);
+    import(&mut b, &common, false, None).unwrap();
+    remember(&mut a, "side A", true);
+    remember(&mut b, "side B", true);
+    let side_a = capture(&a, Some(&common));
+    let side_b = capture(&b, Some(&common));
+    remember(&mut a, "merged", true);
+    let exported = a
+        .export_project_memory_sync_with_resolutions(
+            &common.project_id,
+            &BTreeMap::from([("rule".into(), side_a.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(MergeInputs {
+                        common: Some(common.clone()),
+                        local: side_a.clone(),
+                        incoming: side_b.clone(),
+                    }),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap();
+    let reconciled = exported.keys["rule"].clone();
+    let peer_merge = MergeInputs {
+        common: Some(common),
+        local: side_b,
+        incoming: side_a,
+    };
+    import(&mut b, &reconciled, false, Some(&peer_merge)).unwrap();
+
+    // A retires locally after confirming `reconciled`, while B concurrently publishes `later`.
+    forget(&mut a, actor());
+    assert!(
+        import(&mut a, &reconciled, false, None)
+            .expect(
+                "locally retired reconciled head should accept confirmed shared head as duplicate"
+            )
+            .duplicate
+    );
+    remember(&mut b, "peer edit after merge", true);
+    let later = capture(&b, Some(&reconciled));
+    let Head::Active { chain } = &later.head else {
+        unreachable!()
+    };
+    let outcome = import(&mut a, &later, false, None)
+        .expect("concurrent retirement after reconciled head should report unseen suffix");
+    let conflict = outcome
+        .concurrent_retirement
+        .expect("expected concurrent_retirement outcome");
+    assert_eq!(
+        conflict.unseen_revisions,
+        vec![chain.last().unwrap().clone()]
+    );
+    assert!(matches!(
+        import(&mut a, &later, false, Some(&peer_merge)),
+        Err(StoreError::ProjectMemoryRetired(ref key)) if key == "rule"
+    ));
+
+    // Diverged peer B forgets after its local revision: ordinary reimport of `reconciled`
+    // is a duplicate, while reimporting with the stale explicit MergeInputs must still refuse.
+    forget(&mut b, actor());
+    assert!(import(&mut b, &reconciled, false, None).unwrap().duplicate);
+    assert!(matches!(
+        import(&mut b, &reconciled, false, Some(&peer_merge)),
+        Err(StoreError::ProjectMemoryRetired(ref key)) if key == "rule"
+    ));
+
+    // A positional receiver that imported `reconciled` from its exact common prefix,
+    // added a local revision, and forgot the key must also refuse stale explicit MergeInputs
+    // while still accepting ordinary older-prefix retries.
+    let mut positional = SqliteStore::open_in_memory().unwrap();
+    import(
+        &mut positional,
+        peer_merge.common.as_ref().unwrap(),
+        false,
+        None,
+    )
+    .unwrap();
+    import(&mut positional, &reconciled, false, None).unwrap();
+    remember(&mut positional, "positional local edit before forget", true);
+    forget(&mut positional, actor());
+    assert!(
+        import(&mut positional, &reconciled, false, None)
+            .unwrap()
+            .duplicate
+    );
+    assert!(matches!(
+        import(&mut positional, &reconciled, false, Some(&peer_merge)),
+        Err(StoreError::ProjectMemoryRetired(ref key)) if key == "rule"
+    ));
+}
+
+#[test]
+fn memory_sync_retired_prefix_import_allows_unexchangeable_later_local_revision() {
+    let mut long_actor = actor();
+    long_actor.actor_id = "a".repeat(MAX_PROJECT_MEMORY_ATTRIBUTION_TEXT_BYTES);
+
+    // 1. Ordinary published prefix followed by an unexchangeable local revision and forget.
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    remember(&mut store, "shared first", false);
+    let first = capture(&store, None);
+    store
+        .remember_project_memory(
+            &RememberProjectMemoryRequest {
+                project_id: first.project_id.clone(),
+                session_id: long_actor.session_id.clone().unwrap(),
+                key: Some("rule".into()),
+                body: "private local revision with max-length actor".into(),
+                actor: long_actor.clone(),
+                created_at: Utc.timestamp_millis_opt(15000).unwrap(),
+                revise: true,
+                expected_revision: None,
+                retiring_target: crate::domain::ProjectMemoryRetiringTargetChange::Keep,
+            },
+            &DevelopmentNoopRedactor,
+        )
+        .unwrap();
+    forget(&mut store, actor());
+    assert!(
+        import(&mut store, &first, false, None)
+            .expect("retired key should treat known older prefix as duplicate despite unexchangeable tail")
+            .duplicate
+    );
+
+    // 2. Post-merge reconciled head followed by an unexchangeable local revision and forget.
+    let mut a = SqliteStore::open_in_memory().unwrap();
+    let mut b = SqliteStore::open_in_memory().unwrap();
+    remember(&mut a, "base", false);
+    let common = capture(&a, None);
+    import(&mut b, &common, false, None).unwrap();
+    remember(&mut a, "side A", true);
+    remember(&mut b, "side B", true);
+    let side_a = capture(&a, Some(&common));
+    let side_b = capture(&b, Some(&common));
+    remember(&mut a, "merged", true);
+    let reconciled = a
+        .export_project_memory_sync_with_resolutions(
+            &common.project_id,
+            &BTreeMap::from([("rule".into(), side_a.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(MergeInputs {
+                        common: Some(common.clone()),
+                        local: side_a.clone(),
+                        incoming: side_b.clone(),
+                    }),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap()
+        .keys["rule"]
+        .clone();
+    import(
+        &mut b,
+        &reconciled,
+        false,
+        Some(&MergeInputs {
+            common: Some(common),
+            local: side_b,
+            incoming: side_a,
+        }),
+    )
+    .unwrap();
+    b.remember_project_memory(
+        &RememberProjectMemoryRequest {
+            project_id: reconciled.project_id.clone(),
+            session_id: long_actor.session_id.clone().unwrap(),
+            key: Some("rule".into()),
+            body: "post-merge private revision with max-length actor".into(),
+            actor: long_actor,
+            created_at: Utc.timestamp_millis_opt(15000).unwrap(),
+            revise: true,
+            expected_revision: None,
+            retiring_target: crate::domain::ProjectMemoryRetiringTargetChange::Keep,
+        },
+        &DevelopmentNoopRedactor,
+    )
+    .unwrap();
+    forget(&mut b, actor());
+    assert!(
+        import(&mut b, &reconciled, false, None)
+            .expect("retired reconciled head should ignore unexchangeable tail on duplicate import")
+            .duplicate
+    );
+}
+
+#[test]
+fn memory_sync_reconciled_common_none_and_forked_imported_suffix_boundaries() {
+    // 1. Reconciled head with common = None (two stores created `rule` independently).
+    let mut a = SqliteStore::open_in_memory().unwrap();
+    let mut b = SqliteStore::open_in_memory().unwrap();
+    remember(&mut a, "independent A", false);
+    remember(&mut b, "independent B", false);
+    let side_a = capture(&a, None);
+    let side_b = capture(&b, None);
+    remember(&mut a, "merged from scratch", true);
+    let exported = a
+        .export_project_memory_sync_with_resolutions(
+            &side_a.project_id,
+            &BTreeMap::from([("rule".into(), side_a.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(MergeInputs {
+                        common: None,
+                        local: side_a.clone(),
+                        incoming: side_b.clone(),
+                    }),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap();
+    assert!(exported.withheld.is_empty(), "{:?}", exported.withheld);
+    let reconciled = exported.keys["rule"].clone();
+    import(
+        &mut b,
+        &reconciled,
+        false,
+        Some(&MergeInputs {
+            common: None,
+            local: side_b,
+            incoming: side_a,
+        }),
+    )
+    .unwrap();
+
+    // Subsequent local edit on importer B is preserved on ordinary import of `reconciled`.
+    remember(&mut b, "later after common-none merge", true);
+    assert!(import(&mut b, &reconciled, false, None).unwrap().duplicate);
+    let published = capture(&b, Some(&reconciled));
+    assert_eq!(
+        import(&mut a, &published, false, None)
+            .unwrap()
+            .appended_revisions,
+        1
+    );
+    assert_eq!(
+        history(&a).last().unwrap().version.body,
+        "later after common-none merge"
+    );
+
+    // 2. If a later imported merge M2 replaced M1 from an earlier common ancestor r1
+    // (so M2.previous = Some(r1), not M1), importing the superseded [r1, M1] MUST refuse
+    // instead of treating M2 as a descendant of M1.
+    let mut host1 = SqliteStore::open_in_memory().unwrap();
+    let mut host2 = SqliteStore::open_in_memory().unwrap();
+    let mut host3 = SqliteStore::open_in_memory().unwrap();
+    remember(&mut host1, "r1", false);
+    let r1 = capture(&host1, None);
+    import(&mut host2, &r1, false, None).unwrap();
+    import(&mut host3, &r1, false, None).unwrap();
+    remember(&mut host1, "h1", true);
+    remember(&mut host2, "h2", true);
+    remember(&mut host3, "h3", true);
+    let s1 = capture(&host1, Some(&r1));
+    let s2 = capture(&host2, Some(&r1));
+    let s3 = capture(&host3, Some(&r1));
+    remember(&mut host1, "M1", true);
+    let m1 = host1
+        .export_project_memory_sync_with_resolutions(
+            &r1.project_id,
+            &BTreeMap::from([("rule".into(), s1.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(MergeInputs {
+                        common: Some(r1.clone()),
+                        local: s1.clone(),
+                        incoming: s2.clone(),
+                    }),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap()
+        .keys["rule"]
+        .clone();
+    // Host3 merges [r1, h3] with [r1, M1] over common=[r1], producing M2 with previous=Some(r1).
+    remember(&mut host3, "M2", true);
+    let m2 = host3
+        .export_project_memory_sync_with_resolutions(
+            &r1.project_id,
+            &BTreeMap::from([("rule".into(), s3.clone())]),
+            &BTreeMap::from([(
+                "rule".into(),
+                memories::ImportOptions {
+                    merge: Some(MergeInputs {
+                        common: Some(r1.clone()),
+                        local: s3.clone(),
+                        incoming: m1.clone(),
+                    }),
+                    ..memories::ImportOptions::default()
+                },
+            )]),
+        )
+        .unwrap()
+        .keys["rule"]
+        .clone();
+    // A peer that had fast-forwarded `m1` ([r1, M1]) adopts `m2` ([r1, M2]) via compared merge
+    // over common=[r1], local=m1, incoming=s3 -> history becomes [r1, M1(tagged), M2(tagged, prev=r1)].
+    let mut peer_m1 = SqliteStore::open_in_memory().unwrap();
+    import(&mut peer_m1, &m1, false, None).unwrap();
+    import(
+        &mut peer_m1,
+        &m2,
+        false,
+        Some(&MergeInputs {
+            common: Some(r1.clone()),
+            local: m1.clone(),
+            incoming: s3,
+        }),
+    )
+    .unwrap();
+    // Common ancestor `r1` is still an ancestor of M2 (duplicate), while superseded `m1`
+    // (not an ancestor of M2 since M2.previous = r1) MUST refuse.
+    assert!(import(&mut peer_m1, &r1, false, None).unwrap().duplicate);
+    assert!(import(&mut peer_m1, &m1, false, None).is_err());
+}
