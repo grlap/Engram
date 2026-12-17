@@ -62,9 +62,11 @@ Run ordinary sync from the main checkout when project rules authorize it. The ex
 
 Run `engram sync` without a separate preflight check. Errors are reported on `stderr`.
 
-<a name="removal-authorization"></a>
+### Removal authorization
 
 **When removals require advance authorization.** Sync can apply committed deletions even with `--no-push`. Before starting, preparing or retrying an exchange subject to this rule, the operator must authorize all removal IDs across the full candidate and keep the approved incoming tip and local import basis fixed through application. If either input changes, cannot be kept fixed or lacks approval, stop the exchange. Do not resume, reopen or retry. Leave any conflict open with both parents and the edits. Do not cancel it, including with `--keep-files`. The operator reports the concrete blocker unless a separately authorized, supported route preserves both histories, the active sync basis and any saved edits in the exact candidate. Keep required strict publication in strict sync.
+
+### Exchange behavior
 
 Each host keeps its own canonical SQLite store. The dedicated orphan data branch carries planning text and any enabled project memories. Live claims, delivery state, private scratch and host-local evidence and verification authority stay local. Separately committed inert evidence packs can use the data branch without granting local execution or verification credit. Keep work-note export off unless the project has opted in for that destination. Match the enrolled profile and baseline on each exchange or use the explicit re-baseline procedure when changing them. Use `engram sync --include-memories` for deliberate first opt-in on an enrolled branch. Ordinary sync includes memories automatically once the branch carries them. Pass `--include-memories` to explicit export and import on a memory-enabled branch. See [Git task sync](https://github.com/grlap/Engram/blob/master/docs/features/git-task-sync.md).
 
