@@ -19,9 +19,12 @@ use crate::{
 
 const SUBJECT: &str = "Merge shared project task data";
 const MARKER: &str = "Engram-Completion-Choices-v1:";
+// Unlike a Git content conflict, admission refuses one exact task after
+// Git merges it cleanly. Never reinterpret an old choices list this way.
+const REFUSAL: &str = "Engram-Completion-Refusal-v1:";
 
 /// Only these typed fields can reach stderr in private comparison mode.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error(
     "Task {task} has an invalid completion choice. {reason}. conflict_id={conflict_id} {recovery}"
 )]
@@ -30,6 +33,29 @@ pub(super) struct InvalidChoice {
     reason: &'static str,
     conflict_id: String,
     recovery: String,
+}
+
+impl InvalidChoice {
+    pub(super) fn retry(state: &SyncConflictState, id: WorkId, reason: &'static str) -> Self {
+        Self {
+            task: id.0,
+            reason,
+            conflict_id: state.conflict_id.clone(),
+            recovery: format!("Retry with `{}`", state.resolve_command(false)),
+        }
+    }
+
+    pub(super) fn history(state: &SyncConflictState, id: WorkId, reason: &'static str) -> Self {
+        Self {
+            task: id.0,
+            reason,
+            conflict_id: state.conflict_id.clone(),
+            recovery: format!(
+                "Preserve the open conflict. Only if removal authorization permits cancellation and reopening, keep the files with `{}` and rerun sync on fresh inputs",
+                state.abort_command(false)
+            ),
+        }
+    }
 }
 
 // Inspect only failed decodes. A decoder error can quote task text, so
@@ -81,6 +107,61 @@ fn open(task: &TaskDocument) -> bool {
     task.lifecycle == crate::WorkLifecycle::Open && task.completion.is_none()
 }
 
+// Make a fresh clean-merge refusal require an edit. Both alternatives
+// keep the other fields Git combined. The private comparison carries the
+// original parent documents. Never regenerate a file on resume.
+pub(super) fn mark_refused_file(
+    bytes: &mut Vec<u8>,
+    (local, incoming): (&str, &str),
+) -> Result<()> {
+    // The validation comparison already read these pinned documents.
+    let (Some(left), Some(right)) = (
+        serde_json::from_str::<TaskDocument>(local)?.completion,
+        serde_json::from_str::<TaskDocument>(incoming)?.completion,
+    ) else {
+        return Ok(());
+    };
+    if same_identity(&left, &right) {
+        return Ok(());
+    }
+    // Render shared fields once, with compact arrays. Pretty-printing a
+    // large label list twice can exceed the opening limit even though
+    // both parents and the merged task fit the committed file limit.
+    let merged = crate::graph_snapshot::json_input::parse(bytes)?;
+    let fields = merged.as_object().context("expected a merged task")?;
+    let summary = merged["completion"]["summary"]
+        .as_str()
+        .context("missing merged completion summary")?;
+    let mut marked = String::from("{\n");
+    for (key, value) in fields {
+        if key != "completion" {
+            writeln!(marked, "  {}: {value},", serde_json::to_string(key)?)?;
+        }
+    }
+    marked.push_str("  \"completion\": {\n");
+    writeln!(
+        marked,
+        "    \"summary\": {},",
+        serde_json::to_string(summary)?
+    )?;
+    for (marker, parent) in [("<<<<<<< local", left), ("=======", right)] {
+        writeln!(marked, "{marker}")?;
+        writeln!(
+            marked,
+            "    \"completed_at\": {},",
+            serde_json::to_string(&parent.completed_at)?
+        )?;
+        writeln!(
+            marked,
+            "    \"actor\": {}",
+            serde_json::to_string(&parent.actor)?
+        )?;
+    }
+    marked.push_str(">>>>>>> incoming\n  }\n}\n");
+    *bytes = marked.into_bytes();
+    Ok(())
+}
+
 // A title conflict alone cannot turn an edit to an agreed completion into
 // two independent completions. Require agreement across all real bases.
 fn common_tasks(
@@ -116,14 +197,14 @@ fn common_tasks(
 #[derive(Clone, Copy)]
 enum Resolution {
     Choose,
+    ChooseRefused,
     Reopen,
     KeepLocal,
     KeepIncoming,
 }
 
-// A later text conflict may have a completed base. In that case retain
-// the agreed identity unless a prior decision on the other branch proves
-// the change. Neither case emits a new choice.
+// On a completed base, a fresh choice needs an exact admission refusal.
+// An earlier decision on the other branch takes precedence in either case.
 async fn resolutions(
     repo: &Path,
     common: &Path,
@@ -136,7 +217,8 @@ async fn resolutions(
         .filter_map(|(&id, entry)| {
             let task = entry.as_ref()?;
             let right = completion(incoming, id)?;
-            (super::task_sync_sync::is_git_conflict(state, id)
+            ((super::task_sync_sync::is_git_conflict(state, id)
+                || state.refused_completion() == Some(id))
                 && (open(task)
                     || task
                         .completion
@@ -150,6 +232,8 @@ async fn resolutions(
         return Ok(decisions);
     }
     let bases = super::task_sync_sync::completion_bases(common, state).await?;
+    let a = &state.local_parent;
+    let b = &state.incoming_parent;
     let mut from_local = BTreeMap::new();
     let mut from_incoming = BTreeMap::new();
     for (id, base) in common_tasks(repo, &state.project_id, &bases, &ids)? {
@@ -157,12 +241,19 @@ async fn resolutions(
             continue;
         };
         let left = completion(local, id);
-        if open(&base) && left.is_some() {
+        if open(&base) && left.is_some() && super::task_sync_sync::is_git_conflict(state, id) {
             decisions.insert(id, Resolution::Choose);
         } else if let Some(previous) = base.completion {
             if let Some(left) = left {
                 if same_identity(&previous, left) {
-                    decisions.insert(id, Resolution::KeepLocal);
+                    decisions.insert(
+                        id,
+                        if state.refused_completion() == Some(id) {
+                            Resolution::ChooseRefused
+                        } else {
+                            Resolution::KeepLocal
+                        },
+                    );
                     from_incoming.insert(id, (left, right));
                 } else if same_identity(&previous, right) {
                     decisions.insert(id, Resolution::KeepIncoming);
@@ -173,8 +264,6 @@ async fn resolutions(
             }
         }
     }
-    let a = &state.local_parent;
-    let b = &state.incoming_parent;
     for (base, tip, pairs, winner) in [
         (a, b, from_incoming, Resolution::KeepIncoming),
         (b, a, from_local, Resolution::KeepLocal),
@@ -184,11 +273,40 @@ async fn resolutions(
             decisions.insert(id, winner);
         }
     }
+    // Keeping our own bytes leaves no identity delta for local import
+    // to verify. Require the same proof the losing peer will need.
+    if let Some(id) = state.refused_completion()
+        && matches!(decisions.get(&id), Some(Resolution::ChooseRefused))
+    {
+        let gap = || {
+            InvalidChoice::history(
+                state,
+                id,
+                "Cannot reproduce the original clean divergent merge from the full history of both parents",
+            )
+        };
+        let replay = super::task_sync_sync::replay_completion_merge(
+            repo,
+            &state.project_id,
+            &state.sync_ref,
+            a,
+            b,
+            true,
+        )
+        .await
+        .with_context(gap)?
+        .ok_or_else(gap)?;
+        ensure!(
+            replay.bases.len() == bases.len()
+                && bases.iter().all(|base| replay.bases.contains(base)),
+            gap()
+        );
+    }
     Ok(decisions)
 }
 
-/// Only actual unmerged task paths qualify. Graph validation can show
-/// unchanged neighbours, and older state can lack an exact conflict set.
+/// Only unmerged task paths or the exact refused task qualify. Graph
+/// validation can show unchanged neighbours.
 pub(super) async fn message(
     repo: &Path,
     common: &Path,
@@ -214,12 +332,7 @@ pub(super) async fn message(
         let Some(right) = completion(&incoming, id) else {
             continue;
         };
-        let refusal = |reason| InvalidChoice {
-            task: id.0,
-            reason,
-            conflict_id: state.conflict_id.clone(),
-            recovery: format!("Retry with `{}`", state.resolve_command(false)),
-        };
+        let refusal = |reason| InvalidChoice::retry(state, id, reason);
         if state.initial_task_changes.is_none()
             && completion(&local, id).is_some_and(|left| !same_identity(left, right))
         {
@@ -267,9 +380,9 @@ pub(super) async fn message(
             refusal("Completion and planning lifecycle disagree")
         );
         task_sync::validate_completion_summary(&chosen.summary).map_err(refusal)?;
-        let Some(left) =
-            completion(&local, id).filter(|left| unmerged && !same_identity(left, right))
-        else {
+        let Some(left) = completion(&local, id).filter(|left| {
+            (unmerged || state.refused_completion() == Some(id)) && !same_identity(left, right)
+        }) else {
             // A released SQLite edit may be shown beside a real conflict.
             // Never publish a replacement the peer could not verify.
             ensure!(
@@ -285,7 +398,7 @@ pub(super) async fn message(
             refusal("Choose one parent's actor and completion time together")
         );
         match decisions.get(&id) {
-            Some(Resolution::Choose) => {
+            Some(Resolution::Choose | Resolution::ChooseRefused) => {
                 let profile = task_sync::ProjectDocument {
                     format: task_sync::FORMAT.into(),
                     project_id: state.project_id.clone(),
@@ -316,6 +429,12 @@ pub(super) async fn message(
                 );
                 continue;
             }
+            _ if state.refused_completion() == Some(id) => {
+                return Err(refusal(
+                    "The merge bases do not establish the local completion identity",
+                )
+                .into());
+            }
             _ => {
                 return Err(refusal(
                     "A completion choice requires a shared open task before both completions",
@@ -324,9 +443,14 @@ pub(super) async fn message(
             }
         }
         if message == SUBJECT {
+            let marker = if matches!(decisions.get(&id), Some(Resolution::ChooseRefused)) {
+                REFUSAL
+            } else {
+                MARKER
+            };
             write!(
                 message,
-                "\n\n{MARKER} {} {} {tree}",
+                "\n\n{marker} {} {} {tree}",
                 state.local_parent, state.incoming_parent
             )?;
         }
@@ -340,6 +464,51 @@ fn completion(
     id: WorkId,
 ) -> Option<&SharedCompletion> {
     tasks.get(&id)?.as_ref()?.completion.as_ref()
+}
+
+/// A choice back to the local bytes has no local delta. For the other
+/// tasks in a clean-merge editor, check what the incoming peer would see
+/// on fast-forward. Only a previous decision can authorize a replacement.
+pub(super) fn peer_refusal(
+    repo: &Path,
+    state: &SyncConflictState,
+    candidate: &str,
+) -> Result<Option<InvalidChoice>> {
+    let Some(selected) = state.refused_completion() else {
+        return Ok(None);
+    };
+    let base = &state.incoming_parent;
+    let paths = super::task_sync_sync::changed_task_paths(repo, base, candidate)?;
+    let mut ids = paths
+        .iter()
+        .map(|path| git::task_path(path))
+        .collect::<Result<BTreeSet<_>>>()?;
+    ids.remove(&selected);
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let before = read(repo, &state.project_id, base, &ids)?;
+    let after = read(repo, &state.project_id, candidate, &ids)?;
+    let changed = ids
+        .into_iter()
+        .filter_map(|id| {
+            let old = completion(&before, id)?;
+            let new = completion(&after, id)?;
+            (!same_identity(old, new)).then_some((id, (old, new)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let accepted = find_choices(
+        repo,
+        &state.project_id,
+        &state.sync_ref,
+        base,
+        candidate,
+        changed.clone(),
+    )?;
+    Ok(changed.keys().find(|id| !accepted.contains_key(id)).map(|&id| {
+        InvalidChoice::retry(state, id,
+            "This task has no verified completion choice. Restore its incoming actor and completion time")
+    }))
 }
 
 /// Ordinary sync calls this only for changes between two completed identities.
@@ -396,6 +565,7 @@ fn find_choices(
             "--merges",
             "--fixed-strings",
             &format!("--grep={MARKER}"),
+            &format!("--grep={REFUSAL}"),
             &range,
             "--",
         ],
@@ -417,12 +587,19 @@ fn find_choices(
         else {
             continue;
         };
-        let Some(list) = body.strip_prefix(&format!(
-            "{SUBJECT}\n\n{MARKER} {left} {right} {} ",
-            commit.tree
-        )) else {
+        let Some((marker, list)) = [MARKER, REFUSAL].into_iter().find_map(|marker| {
+            body.strip_prefix(&format!(
+                "{SUBJECT}\n\n{marker} {left} {right} {} ",
+                commit.tree
+            ))
+            .map(|list| (marker, list))
+        }) else {
             continue;
         };
+        let refused = marker == REFUSAL;
+        if refused && list.split_whitespace().count() != 1 {
+            continue;
+        }
         let Ok(ids) = list
             .split_whitespace()
             .map(|s| uuid::Uuid::parse_str(s).map(WorkId))
@@ -462,25 +639,42 @@ fn find_choices(
         if candidates.is_empty() {
             continue;
         }
-        // A matching marker can still name an edit that merged cleanly.
-        // Reproduce Git's unmerged paths once for this parent pair.
-        let (conflicts, bases) =
-            super::task_sync_sync::completion_conflicts(repo, project, sync_ref, left, right)?;
+        // Reproduce Git's unmerged paths once for this parent pair. The
+        // admission marker instead requires a clean task merge and an
+        // agreed completed identity on the first parent.
+        let Some(replay) = super::task_sync_sync::completion_conflicts(
+            repo, project, sync_ref, left, right, refused,
+        )?
+        else {
+            continue;
+        };
         let eligible = candidates
             .iter()
             .filter_map(|&(id, _)| {
-                conflicts
-                    .binary_search(&format!(".engram/tasks/{}.json", id.0))
-                    .is_ok()
-                    .then_some(id)
+                (refused
+                    || replay
+                        .conflicts
+                        .binary_search(&format!(".engram/tasks/{}.json", id.0))
+                        .is_ok())
+                .then_some(id)
             })
             .collect::<BTreeSet<_>>();
         if eligible.is_empty() {
             continue;
         }
-        let agreed = common_tasks(repo, project, &bases, &eligible)?;
+        let agreed = common_tasks(repo, project, &replay.bases, &eligible)?;
         for (id, old) in candidates {
-            if agreed.get(&id).is_some_and(open) {
+            let eligible = agreed.get(&id).is_some_and(|base| {
+                if refused {
+                    base.completion
+                        .as_ref()
+                        .zip(a.get(&id).and_then(|doc| doc.completion.as_ref()))
+                        .is_some_and(|(prior, local)| same_identity(prior, local))
+                } else {
+                    open(base)
+                }
+            });
+            if eligible {
                 accepted.insert(id, old.clone());
                 changed.remove(&id);
             }

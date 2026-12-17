@@ -2626,14 +2626,17 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     let refused = local.add_ref("Synthetic completed task");
     let local_edit = local.add_ref("Synthetic local comparison");
     local.add_ref("Synthetic incoming comparison");
+    let other = local.add_ref("Unselected completion");
+    complete(&local, &other, "Other summary");
     complete(&local, &refused, "Synthetic completion summary");
     publish_seed(&local, &peer, false);
-    let [refused, local_id, incoming_id] = sync_task_ids(
+    let [refused, local_id, incoming_id, other] = sync_task_ids(
         &local,
         [
             "Synthetic completed task",
             "Synthetic local comparison",
             "Synthetic incoming comparison",
+            "Unselected completion",
         ],
     );
     peer.add_ref("Synthetic earlier arrival");
@@ -2651,12 +2654,18 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     let later =
         chrono::DateTime::parse_from_rfc3339(previous).unwrap() + chrono::TimeDelta::seconds(1);
     completion["completion"]["completed_at"] = later.to_rfc3339().into();
+    let mut second = peer.task_file(other);
+    second["completion"]["actor"]["actor_id"] = "another-actor".into();
     let mut incoming = peer.task_file(incoming_id);
     incoming["title"] = "Synthetic private incoming edit".into();
     // A relation edit participates in validation comparisons even when it is
     // one-sided and the importer can admit it.
     incoming["prerequisites"] = serde_json::json!([local_id.0]);
-    for (task, document) in [(refused, completion), (incoming_id, incoming)] {
+    for (task, document) in [
+        (refused, completion),
+        (incoming_id, incoming),
+        (other, second),
+    ] {
         fs::write(
             peer.data().join(format!(".engram/tasks/{}.json", task.0)),
             serde_json::to_vec_pretty(&document).unwrap(),
@@ -2672,6 +2681,13 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     let stdout = String::from_utf8(outcome.stdout).unwrap();
     assert_eq!(outcome.status.code(), Some(1), "{stderr}");
     assert_eq!(stdout, "");
+    // Both changes are one-sided. Only the reported UUID is selected.
+    let (refused, other) = if stderr.contains(&refused.0.to_string()) {
+        (refused, other)
+    } else {
+        (other, refused)
+    };
+    assert!(!stderr.contains(&other.0.to_string()), "{stderr}");
     let refused_id = refused.0.to_string();
     assert_eq!(stderr.matches(&refused_id).count(), 1, "{stderr}");
     let conflict_id = conflict_id_from_stderr(&stderr);
@@ -2723,8 +2739,7 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     assert!(!retry.status.success());
     assert_eq!(String::from_utf8(retry.stderr).unwrap(), stderr);
 
-    // The private comparison describes the unrelated relation edit. The
-    // refused task's one-sided completion change is outside those rows.
+    // The refused task has both originals beside the relation edit.
     let directory = fixture.path().join("private-comparisons");
     let detail = plain_sync(&local, &["--comparison-dir", directory.to_str().unwrap()]);
     assert!(!detail.status.success());
@@ -2765,11 +2780,20 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
             .iter()
             .any(|row| row["task"] == incoming_id.0.to_string())
     );
-    assert!(comparisons.iter().all(|row| row["task"] != refused_id));
+    let row = comparisons
+        .iter()
+        .find(|row| row["task"] == refused_id)
+        .unwrap();
+    assert_eq!(row["base"], row["local"]);
+    assert_ne!(row["local"], row["incoming"]);
+    assert!(
+        !comparisons
+            .iter()
+            .any(|row| row["task"] == other.0.to_string())
+    );
     assert_eq!(remote_tip(&remote), remote_before);
 
-    // Selecting the same incompatible completion still requires receiver
-    // admission. The refusal must identify the exact task and open ticket.
+    // An explicit choice cannot also authorize an unselected rewrite.
     let conflict_dir = local
         .checkout()
         .join(".engram-conflicts")
@@ -2782,6 +2806,31 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     }
     let local_before = sync_head(&local);
     let seals_before = seal_ids(&local, refused);
+    // The resolver sees no change for this file. Its peer would see an
+    // unmarked completion replacement and refuse the published merge.
+    let path = format!(".engram/tasks/{}.json", other.0);
+    let original = sync_file(&local, &path);
+    fs::write(conflict_dir.join(&path), &original).unwrap();
+    let reverse = plain_sync(&local, &["--resolve-conflict", &conflict_id]);
+    let reason = String::from_utf8(reverse.stderr).unwrap();
+    assert!(!reverse.status.success(), "{reason}");
+    assert!(reason.contains("no verified completion choice"), "{reason}");
+    assert!(
+        reason.contains(&other.0.to_string()) && reason.contains(&conflict_id),
+        "{reason}"
+    );
+    assert_eq!(sync_head(&local), local_before);
+    assert_eq!(remote_tip(&remote), remote_before);
+    assert_eq!(seal_ids(&local, refused), seals_before);
+    assert_eq!(fs::read(conflict_dir.join(&path)).unwrap(), original);
+    assert_eq!(local.title(incoming_id), "Synthetic incoming comparison");
+    let mut unrelated = peer.task_file(other);
+    unrelated["completion"]["actor"]["actor_id"] = "invented-actor".into();
+    fs::write(
+        conflict_dir.join(format!(".engram/tasks/{}.json", other.0)),
+        serde_json::to_vec_pretty(&unrelated).unwrap(),
+    )
+    .unwrap();
     let private_resolution = fixture.path().join("private-resolution");
     for args in [
         vec!["--resolve-conflict", &conflict_id],
@@ -2796,7 +2845,8 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
         let stderr = String::from_utf8(outcome.stderr).unwrap();
         assert_eq!(outcome.status.code(), Some(1), "{stderr}");
         assert_eq!(outcome.stdout.as_slice(), b"");
-        assert_eq!(stderr.matches(&refused_id).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches(&other.0.to_string()).count(), 1, "{stderr}");
+        assert!(!stderr.contains(&refused_id), "{stderr}");
         assert_eq!(conflict_id_from_stderr(&stderr), conflict_id);
         assert!(
             stderr.contains("stage=resolution_import_admission"),

@@ -62,8 +62,11 @@ impl GitTaskConflict {
         local: &str,
         incoming: &str,
         paths: &BTreeSet<String>,
+        refused_completion: Option<WorkId>,
     ) -> Result<Vec<Self>> {
-        Self::comparison_inputs(repo, project, base, local, incoming, paths, false)
+        Self::comparison_inputs(repo, project, base, local, incoming, paths, |id| {
+            Some(id) == refused_completion
+        })
     }
 
     // Every selected task is an explicit decision, even if the peer
@@ -76,7 +79,7 @@ impl GitTaskConflict {
         incoming: &str,
         paths: &BTreeSet<String>,
     ) -> Result<Vec<Self>> {
-        Self::comparison_inputs(repo, project, base, local, incoming, paths, true)
+        Self::comparison_inputs(repo, project, base, local, incoming, paths, |_| true)
     }
 
     fn comparison_inputs(
@@ -86,7 +89,7 @@ impl GitTaskConflict {
         local: &str,
         incoming: &str,
         paths: &BTreeSet<String>,
-        all: bool,
+        required: impl Fn(WorkId) -> bool,
     ) -> Result<Vec<Self>> {
         let ids = paths
             .iter()
@@ -108,23 +111,24 @@ impl GitTaskConflict {
             |doc: &Option<TaskDocument>| doc.as_ref().map(serde_json::to_string_pretty).transpose();
         base.into_iter()
             .filter(|(id, before)| {
-                all || match (&local[id], &incoming[id]) {
-                    (Some(a), Some(b)) => {
-                        // Include any task edited on both sides. One-sided
-                        // changes can also interact via edges or shared IDs.
-                        before.as_ref().is_none_or(|old| a != old && b != old)
-                            || a.parent_id != b.parent_id
-                            || a.child_requirement != b.child_requirement
-                            || a.prerequisites != b.prerequisites
-                            || a.superseded_by != b.superseded_by
-                            || a.lifecycle != b.lifecycle
-                            || a.blockers != b.blockers
-                            || a.external_ref != b.external_ref
-                            || a.notes != b.notes
-                            || a.activity != b.activity
+                required(*id)
+                    || match (&local[id], &incoming[id]) {
+                        (Some(a), Some(b)) => {
+                            // Include any task edited on both sides. One-sided
+                            // changes can also interact via edges or shared IDs.
+                            before.as_ref().is_none_or(|old| a != old && b != old)
+                                || a.parent_id != b.parent_id
+                                || a.child_requirement != b.child_requirement
+                                || a.prerequisites != b.prerequisites
+                                || a.superseded_by != b.superseded_by
+                                || a.lifecycle != b.lifecycle
+                                || a.blockers != b.blockers
+                                || a.external_ref != b.external_ref
+                                || a.notes != b.notes
+                                || a.activity != b.activity
+                        }
+                        _ => true,
                     }
-                    _ => true,
-                }
             })
             .map(|(task, before)| {
                 Ok(Self {
@@ -149,6 +153,13 @@ impl GitTaskConflict {
 
     pub(crate) fn path(&self) -> String {
         format!(".engram/tasks/{}.json", self.task.0)
+    }
+
+    pub(crate) fn parent_text(&self, id: WorkId) -> Option<(&str, &str)> {
+        if self.task != id {
+            return None;
+        }
+        Some((self.local.as_deref()?, self.incoming.as_deref()?))
     }
 }
 

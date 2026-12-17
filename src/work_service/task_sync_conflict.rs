@@ -561,6 +561,8 @@ pub(super) struct ConflictComparison {
     pub(super) unsupported_completion_task: Option<WorkId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) other_unapplied_tasks: Option<usize>,
+    // Completion refusals store the shallow file verbatim, or an empty
+    // string for full history. Older refusals omitted this field in both cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shallow: Option<String>,
     pub(super) omitted: BTreeSet<WorkId>,
@@ -2114,7 +2116,10 @@ impl ScanByteBudgets {
     }
 }
 
-struct ScanAccumulator {
+struct ScanAccumulator<'a> {
+    // Charge this one task after scanning its siblings. Its editor may
+    // contain formatting added around the completion alternatives.
+    choice_path: Option<&'a str>,
     seen_entries: usize,
     text_total_bytes: u64,
     evidence_total_bytes: u64,
@@ -2122,14 +2127,12 @@ struct ScanAccumulator {
     extras: Vec<String>,
 }
 
-type WorktreeScan = (BTreeMap<String, Vec<u8>>, Vec<String>);
-
 fn scan_confined_worktree_rec(
     dir: &PrivateDirectory,
     prefix: &str,
     depth: usize,
     budgets: ScanByteBudgets,
-    acc: &mut ScanAccumulator,
+    acc: &mut ScanAccumulator<'_>,
 ) -> Result<()> {
     for os_name in dir.names(MAX_CONFLICT_DIR_ENTRIES)? {
         acc.seen_entries = acc.seen_entries.saturating_add(1);
@@ -2185,12 +2188,25 @@ fn scan_confined_worktree_rec(
                 budgets.text_total.saturating_sub(acc.text_total_bytes),
             )
         };
-        let read_cap = file_limit.min(remaining_budget);
+        let choice = acc.choice_path == Some(inner);
+        let read_cap = if choice {
+            MAX_CONFLICT_OPEN_TEXT_BYTES
+        } else {
+            file_limit.min(remaining_budget)
+        };
         let file = dir.open_file(child_name, false, false)?;
         let mut bytes = Vec::new();
         file.take(read_cap.saturating_add(1))
             .read_to_end(&mut bytes)?;
         let byte_len = u64::try_from(bytes.len())?;
+        if choice {
+            ensure!(
+                byte_len <= read_cap,
+                "completion comparison exceeds the conflict file limit"
+            );
+            acc.engram_files.insert(inner.to_owned(), bytes);
+            continue;
+        }
         ensure!(
             byte_len <= file_limit,
             "conflict file .engram/{inner} exceeds the per-file size limit ({file_limit} bytes)"
@@ -2209,11 +2225,13 @@ fn scan_confined_worktree_rec(
     Ok(())
 }
 
-fn scan_verified_worktree(
+fn scan_verified_worktree<'a>(
     root: &PrivateDirectory,
     budgets: ScanByteBudgets,
-) -> Result<WorktreeScan> {
+    choice_path: Option<&'a str>,
+) -> Result<ScanAccumulator<'a>> {
     let mut acc = ScanAccumulator {
+        choice_path,
         seen_entries: 0,
         text_total_bytes: 0,
         evidence_total_bytes: 0,
@@ -2222,7 +2240,35 @@ fn scan_verified_worktree(
     };
     scan_confined_worktree_rec(root, "", 0, budgets, &mut acc)?;
     acc.extras.sort();
-    Ok((acc.engram_files, acc.extras))
+    Ok(acc)
+}
+
+impl ScanAccumulator<'_> {
+    fn fit_completion_choice(&mut self) -> Result<(), &'static str> {
+        let Some(bytes) = self
+            .choice_path
+            .and_then(|path| self.engram_files.get_mut(path))
+        else {
+            return Ok(());
+        };
+        let limits = ScanByteBudgets::for_resolution();
+        let remaining = limits.text_total.saturating_sub(self.text_total_bytes);
+        if bytes.len() as u64 > limits.text_file.min(remaining) {
+            // Preserve exact parent bytes whenever they fit. Compact only
+            // the in-memory selection, rejecting duplicate JSON keys before
+            // serialization. The normal document and identity checks follow.
+            let value =
+                crate::graph_snapshot::json_input::parse(bytes).map_err(|_| "Invalid task JSON")?;
+            *bytes = serde_json::to_vec(&value).map_err(|_| "Cannot compact task JSON")?;
+            if bytes.len() as u64 > limits.text_file {
+                return Err("Resolved completion choice exceeds the per-file size limit");
+            }
+            if bytes.len() as u64 > remaining {
+                return Err("Resolved completion choice exceeds the aggregate size limit");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
@@ -2666,6 +2712,13 @@ pub(super) async fn stage_conflict(
     }
 }
 
+pub(super) struct ConflictValidation<'a> {
+    pub error: &'a anyhow::Error,
+    pub tasks: &'a [git::GitTaskConflict],
+    /// Tree after ordinary sync reconciled the sole project.json conflict.
+    pub resolved_envelope_tree: Option<&'a str>,
+}
+
 /// Materialize a genuine divergent merge conflict (or an auto-merged tree that
 /// failed full graph/snapshot admission) by running the hardened Git merge in a
 /// private staging worktree inside `<common_git_dir>/engram-task-sync/staging/`,
@@ -2687,7 +2740,7 @@ pub(super) async fn open_isolated_conflict(
     memory_capable_required: bool,
     conflicted_paths: Vec<String>,
     validation_base: Option<&str>,
-    validation: Option<&anyhow::Error>,
+    validation: Option<ConflictValidation<'_>>,
     opening: &ConflictOpening,
     shallow_bytes: Option<&[u8]>,
 ) -> Result<OpenedConflict> {
@@ -2754,8 +2807,8 @@ pub(super) async fn open_isolated_conflict(
             &mut merge_env, merge_operand, staged_incoming, validation_base.is_none(),
         ).await?;
         let stage_handle = merge_env.work_tree_handle()?;
-        let (materialized_files, extras) =
-            scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening())?;
+        let ScanAccumulator { engram_files: mut materialized_files, extras, .. } =
+            scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening(), None)?;
         ensure!(
             extras.is_empty(),
             "isolated conflict merge produced unexpected paths outside .engram/: {}",
@@ -2788,8 +2841,8 @@ pub(super) async fn open_isolated_conflict(
             .then(|| paths.filter(|path| path.starts_with(".engram/tasks/"))
                 .map(|path| git::task_path(&path)).collect::<Result<BTreeSet<_>>>())
             .transpose()?;
-        let completion_refusal = validation.and_then(|error| {
-            error.downcast_ref::<super::task_sync_sync::CompletionImportRefusal>()
+        let completion_refusal = validation.as_ref().and_then(|input| {
+            input.error.downcast_ref::<super::task_sync_sync::CompletionImportRefusal>()
         });
         let mut state = SyncConflictState {
             invocation: default_invocation(),
@@ -2825,13 +2878,17 @@ pub(super) async fn open_isolated_conflict(
             opening: verified_opening,
             comparison: Some(ConflictComparison {
                 validation_base: validation_base.map(str::to_owned),
-                constraint: validation.map(OpeningConstraint::classify),
+                constraint: validation.as_ref().map(|input| OpeningConstraint::classify(input.error)),
                 unsupported_completion_task: completion_refusal.map(|refusal| refusal.task),
                 other_unapplied_tasks: completion_refusal
                     .map(|refusal| refusal.other_unapplied_tasks)
                     .filter(|&count| count != 0),
-                shallow: shallow_bytes.filter(|_| validation_base.is_none())
-                    .map(std::str::from_utf8).transpose()?.map(str::to_owned),
+                shallow: if completion_refusal.is_some() {
+                    Some(std::str::from_utf8(shallow_bytes.unwrap_or_default())?.to_owned())
+                } else {
+                    shallow_bytes.filter(|_| validation_base.is_none())
+                        .map(std::str::from_utf8).transpose()?.map(str::to_owned)
+                },
                 omitted: if local_parent == merge_operand || opening.held.is_some() {
                     BTreeSet::new()
                 } else {
@@ -2843,6 +2900,37 @@ pub(super) async fn open_isolated_conflict(
             }),
             created_at: Utc::now(),
         };
+        if let Some(input) = validation && completion_refusal.is_some() {
+            let limits = ScanByteBudgets::for_opening();
+            if let Some(id) = state.refused_completion()
+                && let Some(parents) = input.tasks.iter().find_map(|row| row.parent_text(id))
+                && let Some(file) = materialized_files.get_mut(&format!("tasks/{}.json", id.0))
+            {
+                super::task_sync_completion::mark_refused_file(file, parents)?;
+                ensure!(file.len() as u64 <= limits.text_file,
+                    "completion comparison exceeds the conflict file limit");
+            }
+            // The envelope was settled before admission, even if a pending
+            // restoration excludes the refused task from explicit choice.
+            if let Some(tree) = input.resolved_envelope_tree {
+                let envelope = git::query(
+                    code_checkout,
+                    &["cat-file", "blob", &format!("{tree}:.engram/project.json")],
+                    false,
+                    None,
+                    crate::task_sync::data_worktree::QUERY_BOUND,
+                )?;
+                ensure!(envelope.len() as u64 <= limits.text_file,
+                    "selected project envelope exceeds the conflict file limit");
+                materialized_files.insert("project.json".to_owned(), envelope);
+            }
+            let total: u64 = materialized_files.iter()
+                .filter(|(path, _)| !path.starts_with("evidence/"))
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum();
+            ensure!(total <= limits.text_total,
+                "completion comparison exceeds the conflict directory limit");
+        }
 
         #[cfg(test)]
         if let Some(hook) = BEFORE_CONFLICT_PERSIST.with(std::cell::Cell::take) {
@@ -3043,13 +3131,20 @@ where
             )
         })?;
 
-    let (files, extras) = scan_verified_worktree(&wt_handle, ScanByteBudgets::for_resolution())?;
+    let choice = state.refused_completion();
+    let choice_path = choice.map(|id| format!("tasks/{}.json", id.0));
+    let mut scan = scan_verified_worktree(
+        &wt_handle,
+        ScanByteBudgets::for_resolution(),
+        choice_path.as_deref(),
+    )?;
     ensure!(
-        extras.is_empty(),
+        scan.extras.is_empty(),
         "conflict directory {} has unexpected files outside .engram/: {}; remove them and retry `{resolve_cmd}`",
         crate::terminal_error_command(&state.conflict_worktree.display().to_string()),
-        extras.join(", "),
+        scan.extras.join(", "),
     );
+    let files = &scan.engram_files;
 
     // Check effective Git ignore policy for any path newly introduced by the
     // resolution (absent from both parents), using the resolved `.engram/.gitignore`
@@ -3110,7 +3205,7 @@ where
         );
     }
     let mut has_memory_files = false;
-    for (relative, bytes) in &files {
+    for (relative, bytes) in files {
         if relative == "project.json" {
             continue;
         }
@@ -3126,9 +3221,15 @@ where
         }
     }
 
+    if let Some(id) = choice {
+        scan.fit_completion_choice().map_err(|reason| {
+            super::task_sync_completion::InvalidChoice::retry(state, id, reason)
+        })?;
+    }
     // Never publish the scratch comparison commits. For a held edit
     // the two real parent IDs can be identical.
-    let admitted = files
+    let admitted = scan
+        .engram_files
         .into_iter()
         .map(|(k, v)| (k, Some(v)))
         .collect::<BTreeMap<_, _>>();
@@ -3179,6 +3280,11 @@ where
     }
     validate_remote(planned_merge.clone(), include_memories).await?;
 
+    // Do the Git reads outside the writer. Keep local admission errors
+    // first, then stop an unverified reverse edit before pinning or CAS.
+    let peer_refusal =
+        super::task_sync_completion::peer_refusal(code_checkout, state, &planned_merge)?;
+
     // Fence SQLite task+memory admission, pinning, durable `Publishing`, and
     // CAS `update-ref` inside ONE SQLite `BEGIN IMMEDIATE` write transaction
     // so no concurrent local claim or memory edit can race between admission
@@ -3188,6 +3294,9 @@ where
     let planned_pin =
         conflict_planned_pin_ref(&state.project_id, &state.branch, &state.conflict_id);
     let mut publish_on_admitted = |summary| -> Result<()> {
+        if let Some(refusal) = &peer_refusal {
+            return Err(refusal.clone().into());
+        }
         pin_ref_sync(code_checkout, &planned_pin, &planned_merge)?;
         state.phase = ConflictPhase::Publishing;
         state.planned_merge_oid = Some(planned_merge.clone());
@@ -3387,9 +3496,10 @@ fn is_conflict_marker_line(line: &str) -> bool {
 
 /// Only a task recorded at conflict opening may be identified on private stderr.
 #[derive(Debug, thiserror::Error)]
-#[error("The file for task {task} {reason}. conflict_id={conflict_id} Retry with `{retry}`")]
+#[error("Task {task}. {file} {reason}. conflict_id={conflict_id} Retry with `{retry}`")]
 pub(super) struct UnresolvedTaskFile {
     task: uuid::Uuid,
+    file: &'static str,
     reason: &'static str,
     conflict_id: String,
     retry: String,
@@ -3408,15 +3518,27 @@ fn ensure_no_conflict_markers(
         Ok(_) => return Ok(()),
     };
     let path = format!(".engram/{relative}");
-    if let Ok(id) = git::task_path(&path)
-        && (state.conflicted_paths.contains(&path)
-            || state
-                .additional_task_conflicts
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&id)))
-    {
+    let recorded = if relative == "project.json" {
+        // Saved admission editors may still contain envelope markers.
+        state.refused_completion()
+    } else {
+        git::task_path(&path).ok().filter(|&id| {
+            state.refused_completion() == Some(id)
+                || state.conflicted_paths.contains(&path)
+                || state
+                    .additional_task_conflicts
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&id))
+        })
+    };
+    if let Some(id) = recorded {
         return Err(UnresolvedTaskFile {
             task: id.0,
+            file: if relative == "project.json" {
+                "The project file (edit=.engram/project.json)"
+            } else {
+                "The task file"
+            },
             reason,
             conflict_id: state.conflict_id.clone(),
             retry: state.resolve_command(false),
@@ -3486,6 +3608,81 @@ fn parse_check_ignore_z_output(
 #[cfg(test)]
 mod tests {
     use super::parse_check_ignore_z_output;
+
+    #[test]
+    fn explicit_completion_choice_keeps_compact_task_within_editor_bounds() {
+        use super::{PrivateDirectory, ScanByteBudgets, scan_verified_worktree};
+        use crate::{
+            task_sync::{self, SharedCompletion, TaskDocument},
+            work_service::{
+                task_sync_completion::mark_refused_file,
+                task_sync_folder_counts::{document, fixture_now},
+            },
+        };
+
+        let mut task = document(1);
+        task.lifecycle = crate::WorkLifecycle::Completed;
+        task.completion = Some(SharedCompletion {
+            summary: "Shared text".into(),
+            actor: task_sync::SharedActor {
+                actor_id: "first".into(),
+                actor_kind: "agent".into(),
+            },
+            completed_at: fixture_now(),
+        });
+        task.labels = (0..129_000).map(|i| format!("{i:05x}")).collect();
+        let limit = task_sync::directory::MAX_FILE_BYTES;
+        let padding = usize::try_from(limit).unwrap() - serde_json::to_vec(&task).unwrap().len();
+        task.completion
+            .as_mut()
+            .unwrap()
+            .summary
+            .push_str(&"x".repeat(padding));
+        let left = serde_json::to_string(&task).unwrap();
+        task.completion.as_mut().unwrap().actor.actor_id = "other".into();
+        let right = serde_json::to_string(&task).unwrap();
+        assert_eq!(left.len() as u64, limit);
+        assert_eq!(right.len() as u64, limit);
+        assert!(2 * task_sync::pretty(&task).unwrap().len() as u64 > 3 * limit);
+        let mut bytes = right.as_bytes().to_vec();
+        mark_refused_file(&mut bytes, (&left, &right)).unwrap();
+        assert!(bytes.len() as u64 <= 3 * limit);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let (start, rest) = text.split_once("<<<<<<< local\n").unwrap();
+        let (pairs, end) = rest.split_once(">>>>>>> incoming\n").unwrap();
+        let (ours, theirs) = pairs.split_once("=======\n").unwrap();
+
+        let home = crate::test_support::temp_home().unwrap();
+        let root = PrivateDirectory::open(home.path()).unwrap();
+        let path = format!("tasks/{}.json", task.id.0);
+        let file = home.path().join(".engram").join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let scan =
+            |choice| scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), choice);
+        for (pair, expected) in [(ours, "first"), (theirs, "other")] {
+            let resolved = format!("{start}{pair}{end}");
+            assert!(resolved.len() as u64 > limit);
+            std::fs::write(&file, &resolved).unwrap();
+            assert!(scan(None).is_err());
+            let mut selected = scan(Some(&path)).unwrap();
+            selected.fit_completion_choice().unwrap();
+            let admitted = &selected.engram_files[&path];
+            assert_eq!(admitted.len() as u64, limit);
+            assert_eq!(std::fs::read(&file).unwrap(), resolved.as_bytes());
+            let doc: TaskDocument = task_sync::parse(admitted).unwrap();
+            assert_eq!(doc.labels, task.labels);
+            assert_eq!(doc.completion.unwrap().actor.actor_id, expected);
+        }
+        // Account for the rest of a full tree without creating 127 MiB of siblings.
+        let mut full = scan(Some(&path)).unwrap();
+        full.text_total_bytes = ScanByteBudgets::for_resolution().text_total - limit + 1;
+        assert!(full.fit_completion_choice().is_err());
+        task.completion.as_mut().unwrap().summary.push('x');
+        let too_large = serde_json::to_vec(&task).unwrap();
+        assert_eq!(too_large.len() as u64, limit + 1);
+        std::fs::write(&file, too_large).unwrap();
+        assert!(scan(Some(&path)).unwrap().fit_completion_choice().is_err());
+    }
 
     #[test]
     fn opening_constraint_ignores_document_text_in_diagnostics() {

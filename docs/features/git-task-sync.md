@@ -225,21 +225,51 @@ task ID at a time, and edit it as plain text in the isolated directory
 without committing.
 
 If both stores independently completed the same shared open task and the two Git
-parents conflict on its file, check the work and evidence before resolving
-the conflict. For that task UUID, copy the
+parents conflict on its file, check the work against the code and evidence
+before resolving the conflict. For that task UUID, copy the
 `completion.actor` and `completion.completed_at` together from one of the
 two reported parents. You can edit the summary and other permitted text.
 Preserve unrelated edits. A mixed or invented identity fails before
 publication. Correct the file and repeat the printed resolution command
 when the removal-authorization rule permits retry.
 
+Git can also merge a task cleanly when the common version and local parent
+already share one completion and only the incoming parent changes it.
+When sync refuses that change during merge admission, the reported task
+UUID identifies a completion conflict. Check the code and evidence for both
+versions. The isolated task file keeps the merged summary and other
+edits. Markers surround only the two actor and time pairs. Keep one
+pair, remove the markers and check the summary against the chosen work.
+If formatting pushes that task over the file or tree size limit, sync
+tries compact JSON in memory and checks both limits again.
+Use the separate conflict ID with `--resolve-conflict` to confirm the
+choice. It applies only to the reported task. Restoring another task's
+local completion over a different incoming identity requires a verified
+decision for that task. Both hosts need a version that recognizes
+clean-merge completion choices before they exchange the decision.
+For a saved comparison from an earlier version the file may already contain
+the incoming version without markers. Request the original versions with a
+fresh `--comparison-dir` when authorized, then explicitly confirm or correct
+the file before resuming. Sync preserves existing edits on comparison retry.
+If a saved editor reports `edit=.engram/project.json`, restore the original
+local envelope or the incoming one if only that version carries the memory
+profile. New comparisons preserve the original history boundary. Older
+comparisons can resume if sync can establish that the recorded merge base
+was the only one. Before publishing either choice, sync replays the merge
+of the two actual parents without the checkout's shallow boundary. If it
+cannot reproduce the original merge bases and a clean task merge between
+divergent parents, it leaves the editor open. Keep the files and follow
+the removal-authorization rule before cancelling and reopening on fresh
+inputs.
+
 The same editor can show a released hold on another task. Resolve each
 file separately. If the peer completed a held task, keep its completed
 state and identity. Restoring the open copy or deleting the file cannot
 reopen it. A row shown for graph validation alone cannot replace the
-incoming completion identity. Only a conflict between
-the two Git versions of that task can carry a completion choice. Each
-merge base must show the task open. A title conflict cannot authorize a
+incoming completion identity. For an ordinary Git content conflict, each
+merge base must show the task open for a new choice. For a clean merge,
+the parents must diverge, only the refused task qualifies, and each base
+must agree with the local completion identity. A title conflict cannot authorize a
 change to an agreed completion. If you already reopened the task locally
 and the peer kept the prior completion, retaining the exported open version
 goes through ordinary lifecycle checks and records no completion choice.
@@ -2084,7 +2114,9 @@ the admission stage, and `code=unsupported_fields field=completion`.
 For an initial merge, the short diagnostic replaces the
 `git_task_conflicts=` array. An explicit `--comparison-dir` selects the
 comparison files and the conditional recovery commands. Stderr still names
-the refused task UUID, which may be absent from the comparison rows. The short
+the refused task UUID. A clean merge refusal for distinct completions
+includes that task's original versions in the private comparison even
+when only the incoming side changed it. The short
 diagnostic reports earlier committed imports separately from
 the rejected candidate. If a conflict is
 open, apply the removal-authorization rule before resuming, canceling or

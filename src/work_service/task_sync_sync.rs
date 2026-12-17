@@ -14,12 +14,12 @@ pub use publication::{PublicationStatus, SyncApplication, SyncPublication};
 use super::{
     LocalWorkService, SyncConflictAction,
     task_sync_conflict::{
-        CONFLICTS_DIR_NAME, ConflictPhase, ImportJournal, ResolutionCheckout, SyncConflictState,
-        SyncExportIntent, SyncLegacyJournalMarker, abort_isolated_conflict, acquire_sync_lock,
-        admit_fast_forward_layout_and_evidence, admit_memory_retirement_targets_in,
-        admit_sync_candidate_commit, branch_staging_dir, check_sync_candidate_profile,
-        export_intent_path, finish_published_conflict_cleanup, has_export_intent,
-        legacy_journal_marker_path, load_conflict_state, load_export_intent,
+        CONFLICTS_DIR_NAME, ConflictPhase, ConflictValidation, ImportJournal, ResolutionCheckout,
+        SyncConflictState, SyncExportIntent, SyncLegacyJournalMarker, abort_isolated_conflict,
+        acquire_sync_lock, admit_fast_forward_layout_and_evidence,
+        admit_memory_retirement_targets_in, admit_sync_candidate_commit, branch_staging_dir,
+        check_sync_candidate_profile, export_intent_path, finish_published_conflict_cleanup,
+        has_export_intent, legacy_journal_marker_path, load_conflict_state, load_export_intent,
         load_legacy_journal_marker, open_isolated_conflict, parse_merge_tree_conflicted_paths,
         pin_export_planned_commit, publish_conflict_resolution, read_repo_shallow_bytes,
         remove_export_intent, remove_legacy_journal_marker, save_export_intent_atomic,
@@ -1739,10 +1739,13 @@ impl LocalWorkService {
                 // edited. Keep real Git conflicts and released overlaps
                 // fenced, including when both kinds share an editor.
                 let validation_row = |id: &WorkId| match &state.opening.held {
-                    None => state
-                        .comparison
-                        .as_ref()
-                        .is_some_and(|c| c.validation_base.is_some()),
+                    None => {
+                        state.refused_completion() != Some(*id)
+                            && state
+                                .comparison
+                                .as_ref()
+                                .is_some_and(|c| c.validation_base.is_some())
+                    }
                     Some(held) => held.private.as_ref().is_some_and(|private| {
                         private.validation_base.is_some() && !private.held_tasks.contains(id)
                     }),
@@ -5220,6 +5223,22 @@ fn first_outcome_unapplied_reason<'a>(
         .unwrap_or(UnappliedOutcomeReason::Unknown)
 }
 
+impl SyncConflictState {
+    // A clean merge has no Git stages for a one-sided completion change.
+    // Only the task identified by the import refusal is a decision. Never
+    // promote graph neighbours, omitted restorations or synthetic holds.
+    pub(super) fn refused_completion(&self) -> Option<WorkId> {
+        let comparison = self.comparison.as_ref()?;
+        let id = comparison.unsupported_completion_task?;
+        (comparison.validation_base.is_some()
+            && self.opening.held.is_none()
+            && self.initial_task_changes.is_some()
+            && self.local_parent != self.incoming_parent
+            && !comparison.omitted.contains(&id))
+        .then_some(id)
+    }
+}
+
 // Only an unmerged path in the original Git comparison represents two
 // published inputs. A mixed editor also stages SQLite overlaps against
 // a synthetic base, and graph validation displays rows for context.
@@ -5246,6 +5265,9 @@ pub(super) fn conflict_task_ids(
     state: &SyncConflictState,
 ) -> Result<BTreeSet<WorkId>> {
     let mut ids = state.additional_task_conflicts.clone().unwrap_or_default();
+    // Earlier validation comparisons persisted the exact refusal but
+    // omitted one-sided edits from the sampled and overflow paths.
+    ids.extend(state.refused_completion());
     if state.initial_task_changes.is_none() {
         // Older records cannot distinguish an automatic merge from a choice
         // matching a parent. Recheck all differing tasks conservatively.
@@ -5384,6 +5406,10 @@ impl CheckoutPreview<'_> {
                 checkout,
                 incoming,
                 &paths,
+                validation
+                    .as_ref()
+                    .and_then(|error| error.downcast_ref::<CompletionImportRefusal>())
+                    .map(|r| r.task),
             )?;
             (
                 tasks.iter().map(git::GitTaskConflict::path).collect(),
@@ -5440,7 +5466,11 @@ impl CheckoutPreview<'_> {
             memories,
             paths,
             validation.as_ref().map(|_| merge.bases[0].as_str()),
-            validation.as_ref(),
+            validation.as_ref().map(|error| ConflictValidation {
+                error,
+                tasks: &tasks,
+                resolved_envelope_tree: (!merge.tree_result.status.success()).then_some(tree),
+            }),
             self.opening,
             merge.shallow_bytes.as_deref(),
         )
@@ -5964,7 +5994,7 @@ struct DataMerge {
 enum MergeHistory<'a> {
     Current,
     // Reproduce the conflicting paths without retaining any merge objects.
-    VerifyChoices,
+    VerifyChoices { refused: bool },
     // None explicitly means the original merge used complete history.
     Recorded(Option<&'a str>),
 }
@@ -5981,7 +6011,7 @@ pub(super) async fn completion_bases(
     common: &Path,
     state: &SyncConflictState,
 ) -> Result<Vec<String>> {
-    let shallow = match &state.opening.held {
+    let recorded = match &state.opening.held {
         Some(held) => held
             .private
             .as_ref()
@@ -5995,6 +6025,27 @@ pub(super) async fn completion_bases(
             .shallow
             .as_deref(),
     };
+    // Older validation records kept only the first best base. End the
+    // walk there: every other original best base had paths from both
+    // parents bypassing it. Deepening cannot hide such a path behind
+    // that base when its own parents are cut off.
+    let legacy = state
+        .refused_completion()
+        .filter(|_| recorded.is_none())
+        .zip(
+            state
+                .comparison
+                .as_ref()
+                .and_then(|c| c.validation_base.as_deref()),
+        );
+    let boundary;
+    let shallow = if let Some((_, base)) = legacy {
+        crate::task_sync::ledger::oid(base)?;
+        boundary = format!("{base}\n");
+        Some(boundary.as_str())
+    } else {
+        recorded.filter(|data| !data.is_empty())
+    };
     let staging = branch_staging_dir(common, &state.project_id, &state.branch)?;
     let env = IsolatedMergeEnv::new(
         &staging,
@@ -6002,13 +6053,92 @@ pub(super) async fn completion_bases(
         state.local_parent.len(),
         shallow.map(str::as_bytes),
     )?;
-    let bases =
-        all_merge_bases_optional_in_env(&env, &state.local_parent, &state.incoming_parent).await?;
+    let result =
+        all_merge_bases_optional_in_env(&env, &state.local_parent, &state.incoming_parent).await;
+    let bases = if let Some((id, base)) = legacy {
+        let gap = || {
+            super::task_sync_completion::InvalidChoice::history(
+                state,
+                id,
+                "Saved comparison lacks the original shallow boundary and cannot establish the original merge bases",
+            )
+        };
+        let bases = result.with_context(gap)?;
+        ensure!(bases.as_slice() == [base], gap());
+        bases
+    } else if let Some(id) = state.refused_completion() {
+        let gap = || {
+            super::task_sync_completion::InvalidChoice::history(
+                state,
+                id,
+                "Cannot establish the merge bases from the saved history",
+            )
+        };
+        let bases = result.with_context(gap)?;
+        ensure!(!bases.is_empty(), gap());
+        bases
+    } else {
+        result?
+    };
     ensure!(
         !bases.is_empty() && bases.len() <= MAX_RECURSIVE_MERGE_BASES,
         "cannot establish bounded completion ancestry"
     );
     Ok(bases)
+}
+
+pub(super) struct CompletionReplay {
+    pub conflicts: Vec<String>,
+    pub bases: Vec<String>,
+}
+
+// Replay the real parents, even when opening used a scratch operand.
+// A refusal marker can only describe a divergent, clean task merge.
+pub(super) async fn replay_completion_merge(
+    repo: &Path,
+    project: &crate::ProjectId,
+    sync_ref: &str,
+    left: &str,
+    right: &str,
+    refused: bool,
+) -> Result<Option<CompletionReplay>> {
+    let common = data_worktree::sync_common_dir(repo)?;
+    let branch = sync_ref
+        .strip_prefix("refs/engram/data/")
+        .context("invalid private sync ref")?;
+    let merge = compute_data_merge(
+        repo,
+        &common,
+        project,
+        branch,
+        left,
+        right,
+        MergeHistory::VerifyChoices { refused },
+    )
+    .await?;
+    let conflicts = match merge.tree_result.status.code() {
+        Some(0) => Vec::new(),
+        Some(1) if refused => {
+            let mut parts = merge.tree_result.stdout.split(|byte| *byte == 0).skip(1);
+            let paths = parts
+                .by_ref()
+                .take_while(|p| !p.is_empty())
+                .collect::<Vec<_>>();
+            if !only_envelope_content_conflict(&paths, &mut parts) {
+                return Ok(None);
+            }
+            Vec::new()
+        }
+        Some(1) => parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
+        _ => bail!("Git could not verify completion conflict paths"),
+    };
+    if refused && merge.bases.iter().any(|base| base == left || base == right) {
+        return Ok(None);
+    }
+    Ok(Some(CompletionReplay {
+        conflicts,
+        bases: merge.bases,
+    }))
 }
 
 /// Ref import selects its delta synchronously, before taking the store writer.
@@ -6020,34 +6150,17 @@ pub(super) fn completion_conflicts(
     sync_ref: &str,
     left: &str,
     right: &str,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let common = data_worktree::sync_common_dir(repo)?;
-    let branch = sync_ref
-        .strip_prefix("refs/engram/data/")
-        .context("invalid private sync ref")?;
+    refused: bool,
+) -> Result<Option<CompletionReplay>> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .spawn_scoped(scope, || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let merge = runtime.block_on(compute_data_merge(
-                    repo,
-                    &common,
-                    project,
-                    branch,
-                    left,
-                    right,
-                    MergeHistory::VerifyChoices,
-                ))?;
-                match merge.tree_result.status.code() {
-                    Some(0) => Ok((Vec::new(), merge.bases)),
-                    Some(1) => Ok((
-                        parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
-                        merge.bases,
-                    )),
-                    _ => bail!("Git could not verify completion conflict paths"),
-                }
+                runtime.block_on(replay_completion_merge(
+                    repo, project, sync_ref, left, right, refused,
+                ))
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("completion conflict verification failed"))?
@@ -6065,8 +6178,9 @@ async fn compute_data_merge(
 ) -> Result<DataMerge> {
     // Previews can authorize an irreversible import before the final merge.
     // Require attribute isolation for both paths before staging anything.
+    let verifying = matches!(history, MergeHistory::VerifyChoices { .. });
     if let Err(error) = require_sync_git_version(code_checkout).await {
-        if matches!(history, MergeHistory::VerifyChoices) && error.is::<OldSyncGit>() {
+        if verifying && error.is::<OldSyncGit>() {
             return Err(ChoiceGitVersion.into());
         }
         return Err(error);
@@ -6075,7 +6189,11 @@ async fn compute_data_merge(
     // `IsolatedMergeEnv` ancestry view for pre-merge merge-base closure
     // bounding, `git merge-tree --write-tree`, and isolated conflict staging.
     let shallow_bytes = match history {
-        MergeHistory::Current | MergeHistory::VerifyChoices => {
+        // Never let a local shallow file hide an ancestor relationship
+        // from either side of a clean-merge decision. Missing objects
+        // must stop verification rather than create artificial divergence.
+        MergeHistory::VerifyChoices { refused: true } => None,
+        MergeHistory::Current | MergeHistory::VerifyChoices { refused: false } => {
             read_repo_shallow_bytes(common_git_dir)?
         }
         MergeHistory::Recorded(saved) => saved.map(|data| data.as_bytes().to_vec()),
@@ -6145,7 +6263,7 @@ async fn compute_data_merge(
             local,
             incoming,
         ],
-        !matches!(history, MergeHistory::VerifyChoices),
+        !verifying,
     )?;
     let tree_result = ordinary::run(
         merge_tree_cmd,
@@ -6154,7 +6272,7 @@ async fn compute_data_merge(
     .await?;
     drop(merge_env);
     if tree_result.status.code() == Some(129) {
-        if matches!(history, MergeHistory::VerifyChoices) {
+        if verifying {
             bail!(
                 "Git could not run merge-tree to verify a completion choice. Check Git support and retry sync"
             );
@@ -6563,7 +6681,11 @@ async fn reconcile_released_planning(
         memories,
         paths.into_iter().collect(),
         Some(&base),
-        validation.as_ref(),
+        validation.as_ref().map(|error| ConflictValidation {
+            error,
+            tasks: &tasks,
+            resolved_envelope_tree: None,
+        }),
         &opening,
         read_repo_shallow_bytes(common)?.as_deref(),
     )
@@ -6652,6 +6774,7 @@ async fn retry_comparison(
             operand,
             incoming,
             &paths,
+            state.refused_completion(),
         )?;
         return Ok((
             tasks,
@@ -6748,7 +6871,9 @@ impl PrivateComparison {
         let local = self.operand.as_deref().unwrap_or(local);
         let mut tasks = if let Some(base) = &self.validation_base {
             let paths = changed_task_paths(repo, local, incoming)?;
-            git::GitTaskConflict::validation_inputs(repo, project, base, local, incoming, &paths)?
+            git::GitTaskConflict::validation_inputs(
+                repo, project, base, local, incoming, &paths, None,
+            )?
         } else if let Some(preview) = preview {
             private_stages(
                 common,
@@ -6852,7 +6977,7 @@ async fn merge_divergent_ref(
         local: local.clone(),
         incoming: incoming.to_owned(),
     };
-    let validation_conflict = |error: anyhow::Error, envelope: bool| {
+    let validation_conflict = |error: anyhow::Error, resolved_envelope_tree: Option<String>| {
         let comparison_base = &bases[0];
         let multiple_bases = bases.len() > 1;
         let local = &local;
@@ -6872,12 +6997,15 @@ async fn merge_divergent_ref(
                 operand,
                 incoming,
                 &paths,
+                error
+                    .downcast_ref::<CompletionImportRefusal>()
+                    .map(|r| r.task),
             )?;
             let mut conflicted_paths = tasks
                 .iter()
                 .map(git::GitTaskConflict::path)
                 .collect::<Vec<_>>();
-            if envelope {
+            if resolved_envelope_tree.is_some() && !error.is::<CompletionImportRefusal>() {
                 conflicted_paths.push(".engram/project.json".to_owned());
             }
             let detail = if multiple_bases && !tasks.is_empty() {
@@ -6901,7 +7029,11 @@ async fn merge_divergent_ref(
                 local_memories || incoming_memories,
                 conflicted_paths,
                 Some(comparison_base),
-                Some(&error),
+                Some(ConflictValidation {
+                    error: &error,
+                    tasks: &tasks,
+                    resolved_envelope_tree: resolved_envelope_tree.as_deref(),
+                }),
                 opening,
                 shallow_bytes,
             )
@@ -6963,7 +7095,7 @@ async fn merge_divergent_ref(
             Err(MergeDryRunFailure::HoldOnly(err)) => return Err(err),
             Err(MergeDryRunFailure::Other(validation_err)) => {
                 admit_tree_structure_and_bounds_in(code_checkout, &merged_tree, true)?;
-                return validation_conflict(validation_err, false).await;
+                return validation_conflict(validation_err, None).await;
             }
         }
     }
@@ -7010,7 +7142,7 @@ async fn merge_divergent_ref(
             Err(MergeDryRunFailure::HoldOnly(err)) => return Err(err),
             Err(MergeDryRunFailure::Other(validation_err)) => {
                 admit_tree_structure_and_bounds_in(code_checkout, &merged_tree, true)?;
-                return validation_conflict(validation_err, true).await;
+                return validation_conflict(validation_err, Some(resolved_tree)).await;
             }
         }
     }
@@ -10892,6 +11024,35 @@ mod tests {
         std::fs::remove_file(shallow).unwrap();
         assert_eq!(git_text(code, &["merge-base", &shared, &incoming]), shared);
         assert_eq!(comparison(), first);
+
+        // The same parent topology can back a completion refusal. A
+        // pinned opening retains the old base, but a legacy validation
+        // record cannot prove it after the hidden path becomes visible.
+        let mut state = load_conflict_state(
+            code,
+            &common,
+            &exchange.tree.project.project_id,
+            "engram-data",
+        )
+        .unwrap()
+        .unwrap();
+        let saved = state.comparison.as_mut().unwrap();
+        saved.validation_base = Some(base.clone());
+        saved.unsupported_completion_task = Some(task.id);
+        assert_eq!(
+            sync_runtime()
+                .block_on(completion_bases(&common, &state))
+                .unwrap(),
+            [base]
+        );
+        state.comparison.as_mut().unwrap().shallow = None;
+        let error = sync_runtime()
+            .block_on(completion_bases(&common, &state))
+            .unwrap_err();
+        let reason = error.to_string();
+        assert!(reason.contains("original shallow boundary"), "{reason}");
+        assert!(reason.contains(&state.conflict_id) && reason.contains(&task.id.0.to_string()));
+        assert!(reason.contains("--keep-files"));
     }
 
     #[test]
