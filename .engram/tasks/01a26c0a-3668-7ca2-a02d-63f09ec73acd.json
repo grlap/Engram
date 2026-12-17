@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the host upgrade design and implementation plan in docs/features/host-upgrade.md with seven related documentation updates. The proposed command remains unimplemented. All three design criteria met on the reviewed, landed source.",
+    "completed_at": "2026-12-17T15:55:37.166022597Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
