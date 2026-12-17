@@ -716,6 +716,7 @@ impl LocalWorkService {
                 _ => FolderHeadReason::Export,
             },
             cut: plan.cut.clone(),
+            decision_position: plan.decision_position,
             inventory_root: root,
             task_count: count,
             task_bytes,
@@ -1433,7 +1434,7 @@ impl LocalWorkService {
                             retained_rebuild_head: None,
                         });
                     }
-                    if head.profile.include_notes && {
+                    if {
                         let store = self.read_store_at(now)?;
                         store.with_task_sync_note_admission_cache(
                             &self.project_id,
@@ -1455,9 +1456,7 @@ impl LocalWorkService {
                     );
                     recovery.retained_comparison =
                         self.retained_export_comparison(data, &write, basis)?;
-                    if head.profile.include_notes {
-                        recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
-                    }
+                    recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
                     return Ok(recovery);
                 }
                 return Err(write.moved_interrupted_export(data)?);
@@ -1476,7 +1475,7 @@ impl LocalWorkService {
         }
         if head.reason == FolderHeadReason::Rebuild && !head.pending.is_empty() {
             if rebuild && saved_basis {
-                if head.profile.include_notes && {
+                if {
                     let store = self.read_store_at(now)?;
                     store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
                         unconfirmed_note_removal(data, &write, |work, note| {
@@ -1502,9 +1501,7 @@ impl LocalWorkService {
                     data.check_head()?;
                     recovery.retained_rebuild_head = Some((id, head.clone(), rebuild_commit));
                 }
-                if head.profile.include_notes {
-                    recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
-                }
+                recovery.uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
                 return Ok(recovery);
             }
             if basis.is_none() && !rebuild {
@@ -1559,7 +1556,7 @@ impl LocalWorkService {
                 });
             }
         }
-        if head.profile.include_notes && {
+        if {
             let store = self.read_store_at(now)?;
             store.with_task_sync_note_admission_cache(&self.project_id, |was_admitted| {
                 unconfirmed_note_removal(data, &write, |work, note| Ok(was_admitted(work, note)?))
@@ -1569,11 +1566,7 @@ impl LocalWorkService {
                 "cannot verify whether removed notes were published by this host; restore the retained export commit or reconcile the notes with the source before retrying",
             ));
         }
-        let uncertain_notes = if head.profile.include_notes {
-            self.unconfirmed_native_notes(&write, now)?
-        } else {
-            BTreeMap::new()
-        };
+        let uncertain_notes = self.unconfirmed_native_notes(&write, now)?;
         let retained_comparison = self.retained_export_comparison(data, &write, basis)?;
         Ok(FolderImportRecovery {
             confirmation: None,
@@ -1639,10 +1632,19 @@ impl LocalWorkService {
             anyhow::ensure!(document.id == id, "retained task file differs from its id");
             let note_ids: BTreeSet<ObjectId> =
                 document.notes.into_iter().map(|note| note.id).collect();
-            let unadmitted =
+            let decision_ids: BTreeSet<ObjectId> = document
+                .decisions
+                .into_iter()
+                .map(|decision| decision.id)
+                .collect();
+            let unadmitted_notes =
                 store.task_sync_unadmitted_native_notes(&self.project_id, id, &note_ids)?;
-            if !unadmitted.is_empty() {
-                uncertain.entry(id).or_default().extend(unadmitted);
+            let unadmitted_decisions =
+                store.task_sync_unadmitted_native_decisions(&self.project_id, id, &decision_ids)?;
+            if !unadmitted_notes.is_empty() || !unadmitted_decisions.is_empty() {
+                let entry = uncertain.entry(id).or_default();
+                entry.extend(unadmitted_notes);
+                entry.extend(unadmitted_decisions);
             }
         }
         Ok(uncertain)
@@ -2114,7 +2116,7 @@ pub(super) fn unconfirmed_note_removal(
         let Some(bytes) = bytes else { continue };
         let before: TaskDocument = task_sync::parse(bytes.as_bytes())?;
         anyhow::ensure!(before.id == id, "retained task file differs from its id");
-        if before.notes.is_empty() {
+        if before.notes.is_empty() && before.decisions.is_empty() {
             continue;
         }
         let current = folder_file_bytes(&data.checkout.join(".engram"), relative)?
@@ -2128,6 +2130,14 @@ pub(super) fn unconfirmed_note_removal(
             .map_or_default(|task| task.notes.iter().map(|after| &after.id).collect());
         for note in &before.notes {
             if !current_note_ids.contains(&note.id) && !was_admitted(id, &note.id)? {
+                return Ok(true);
+            }
+        }
+        let current_decision_ids: std::collections::HashSet<&ObjectId> = current
+            .as_ref()
+            .map_or_default(|task| task.decisions.iter().map(|after| &after.id).collect());
+        for decision in &before.decisions {
+            if !current_decision_ids.contains(&decision.id) && !was_admitted(id, &decision.id)? {
                 return Ok(true);
             }
         }
@@ -3406,6 +3416,7 @@ impl LocalWorkService {
             task_count: count,
             task_bytes,
             cut: plan.cut.clone(),
+            decision_position: plan.decision_position,
             source: previous_head.source.clone(),
             disk,
             pending: previous_head

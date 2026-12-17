@@ -43,10 +43,41 @@ struct Identity {
     path: String,
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ActivityOwner {
+    machine: String,
+    activity_id: String,
+    project: String,
+    work: String,
+    actor: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ActivityWitness {
+    machine: String,
+    activity_id: String,
+    state_revision: String,
+    event_id: String,
+    notice: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OriginDecision {
+    project: String,
+    work: String,
+    decision_id: String,
+    record: String,
+    index: i64,
+    decision: Vec<u8>,
+}
+
 #[derive(Default, Eq, PartialEq)]
 struct Rows {
     members: BTreeSet<Member>,
     identities: BTreeSet<Identity>,
+    activity_owners: BTreeSet<ActivityOwner>,
+    activity_witnesses: BTreeSet<ActivityWitness>,
+    origin_decisions: BTreeSet<OriginDecision>,
 }
 
 pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result<(), StoreError> {
@@ -72,7 +103,34 @@ pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result
          ) STRICT;
          CREATE INDEX IF NOT EXISTS work_task_sync_shared_identity_lookup
              ON work_task_sync_shared_identity_members
-                 (family, machine, value, record_id, work_id);",
+                 (family, machine, value, record_id, work_id);
+         CREATE TABLE IF NOT EXISTS work_task_sync_activity_owners (
+             machine TEXT NOT NULL,
+             activity_id TEXT NOT NULL,
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             actor_json BLOB NOT NULL,
+             PRIMARY KEY(machine, activity_id, project_id, work_id, actor_json)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_task_sync_activity_witnesses (
+             machine TEXT NOT NULL,
+             activity_id TEXT NOT NULL,
+             state_revision TEXT NOT NULL,
+             event_id TEXT NOT NULL,
+             notice_json BLOB NOT NULL,
+             PRIMARY KEY(machine, activity_id, state_revision, event_id, notice_json)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS work_task_sync_activity_witness_event
+             ON work_task_sync_activity_witnesses (machine, activity_id, event_id);
+         CREATE TABLE IF NOT EXISTS work_task_sync_origin_decisions (
+             project_id TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             decision_id TEXT NOT NULL,
+             record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE,
+             decision_index INTEGER NOT NULL CHECK(decision_index >= 0),
+             decision_json BLOB NOT NULL,
+             PRIMARY KEY(project_id, work_id, decision_id, record_id)
+         ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
 }
@@ -101,6 +159,18 @@ pub(in crate::storage::work::task_sync) fn document_identities(
             value: note.id.to_string(),
             path: format!("/notes/{index}"),
         })
+        .chain(
+            document
+                .decisions
+                .iter()
+                .enumerate()
+                .map(|(index, decision)| DocumentIdentity {
+                    family: "note",
+                    machine: String::new(),
+                    value: decision.id.to_string(),
+                    path: format!("/decisions/{index}"),
+                }),
+        )
         .chain(document.activity.iter().flat_map(|(machine, notices)| {
             notices.keys().map(move |id| DocumentIdentity {
                 family: "activity",
@@ -140,6 +210,25 @@ impl Rows {
                 &identity.value,
                 format!("{path}{}", identity.path),
             );
+        }
+        let work_str = work.0.to_string();
+        for (machine, notices) in &document.activity {
+            for (activity_id, notice) in notices {
+                self.activity_owners.insert(ActivityOwner {
+                    machine: machine.clone(),
+                    activity_id: activity_id.as_str().into(),
+                    project: project.0.clone(),
+                    work: work_str.clone(),
+                    actor: serde_json::to_vec(&notice.actor)?,
+                });
+                self.activity_witnesses.insert(ActivityWitness {
+                    machine: machine.clone(),
+                    activity_id: activity_id.as_str().into(),
+                    state_revision: notice.state_revision.to_string(),
+                    event_id: notice.event_id.as_str().into(),
+                    notice: serde_json::to_vec(notice)?,
+                });
+            }
         }
         Ok(())
     }
@@ -185,6 +274,47 @@ impl Rows {
                 ],
             )?;
         }
+        for row in &self.activity_owners {
+            connection.execute(
+                "INSERT OR IGNORE INTO work_task_sync_activity_owners
+                (machine,activity_id,project_id,work_id,actor_json) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    row.machine,
+                    row.activity_id,
+                    row.project,
+                    row.work,
+                    row.actor
+                ],
+            )?;
+        }
+        for row in &self.activity_witnesses {
+            connection.execute(
+                "INSERT OR IGNORE INTO work_task_sync_activity_witnesses
+                (machine,activity_id,state_revision,event_id,notice_json) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    row.machine,
+                    row.activity_id,
+                    row.state_revision,
+                    row.event_id,
+                    row.notice
+                ],
+            )?;
+        }
+        for row in &self.origin_decisions {
+            connection.execute(
+                "INSERT OR IGNORE INTO work_task_sync_origin_decisions
+                (project_id,work_id,decision_id,record_id,decision_index,decision_json)
+                VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    row.project,
+                    row.work,
+                    row.decision_id,
+                    row.record,
+                    row.index,
+                    row.decision
+                ],
+            )?;
+        }
         Ok(())
     }
 }
@@ -217,6 +347,22 @@ fn derive_bytes(
                 "/task",
                 Some(&origin.task),
             )?;
+            let work_str = origin.task.id.0.to_string();
+            for (index, decision) in origin.task.decisions.iter().enumerate() {
+                let index = i64::try_from(index).map_err(|_| {
+                    StoreError::InvalidWorkProjection(
+                        "origin decision index exceeds SQLite integer bound".into(),
+                    )
+                })?;
+                rows.origin_decisions.insert(OriginDecision {
+                    project: origin.project_id.0.clone(),
+                    work: work_str.clone(),
+                    decision_id: decision.id.as_str().into(),
+                    record: object_id.as_str().into(),
+                    index,
+                    decision: serde_json::to_vec(decision)?,
+                });
+            }
         }
         SHARED_VERSION_KIND => {
             let version: SharedImportVersion = if syntax_first {
@@ -377,6 +523,9 @@ fn expected(
             Ok(derived) => {
                 rows.members.extend(derived.members);
                 rows.identities.extend(derived.identities);
+                rows.activity_owners.extend(derived.activity_owners);
+                rows.activity_witnesses.extend(derived.activity_witnesses);
+                rows.origin_decisions.extend(derived.origin_decisions);
             }
             Err(StoreError::Sqlite(error)) => return Err(error.into()),
             Err(error) => findings.push(crate::storage::decode_failure_label(
@@ -474,6 +623,9 @@ pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
     let (rows, findings) = expected(connection, None)?;
+    connection.execute("DELETE FROM work_task_sync_origin_decisions", [])?;
+    connection.execute("DELETE FROM work_task_sync_activity_witnesses", [])?;
+    connection.execute("DELETE FROM work_task_sync_activity_owners", [])?;
     connection.execute("DELETE FROM work_task_sync_shared_identity_members", [])?;
     connection.execute("DELETE FROM work_task_sync_document_members", [])?;
     rows.write(connection)?;
@@ -519,13 +671,76 @@ pub(in crate::storage::work) fn verify(
             })
         })?
         .collect::<Result<BTreeSet<_>, _>>()?;
-    *checked +=
-        expected.members.len() + members.len() + expected.identities.len() + identities.len();
+    let activity_owners = connection
+        .prepare(
+            "SELECT machine,activity_id,project_id,work_id,actor_json
+        FROM work_task_sync_activity_owners",
+        )?
+        .query_map([], |row| {
+            Ok(ActivityOwner {
+                machine: row.get(0)?,
+                activity_id: row.get(1)?,
+                project: row.get(2)?,
+                work: row.get(3)?,
+                actor: row.get(4)?,
+            })
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let activity_witnesses = connection
+        .prepare(
+            "SELECT machine,activity_id,state_revision,event_id,notice_json
+        FROM work_task_sync_activity_witnesses",
+        )?
+        .query_map([], |row| {
+            Ok(ActivityWitness {
+                machine: row.get(0)?,
+                activity_id: row.get(1)?,
+                state_revision: row.get(2)?,
+                event_id: row.get(3)?,
+                notice: row.get(4)?,
+            })
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let origin_decisions = connection
+        .prepare(
+            "SELECT project_id,work_id,decision_id,record_id,decision_index,decision_json
+        FROM work_task_sync_origin_decisions",
+        )?
+        .query_map([], |row| {
+            Ok(OriginDecision {
+                project: row.get(0)?,
+                work: row.get(1)?,
+                decision_id: row.get(2)?,
+                record: row.get(3)?,
+                index: row.get(4)?,
+                decision: row.get(5)?,
+            })
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    *checked += expected.members.len()
+        + members.len()
+        + expected.identities.len()
+        + identities.len()
+        + expected.activity_owners.len()
+        + activity_owners.len()
+        + expected.activity_witnesses.len()
+        + activity_witnesses.len()
+        + expected.origin_decisions.len()
+        + origin_decisions.len();
     if expected.members != members {
         invalid.push("work_task_sync_document_members:content".into());
     }
     if expected.identities != identities {
         invalid.push("work_task_sync_shared_identity_members:content".into());
+    }
+    if expected.activity_owners != activity_owners {
+        invalid.push("work_task_sync_activity_owners:content".into());
+    }
+    if expected.activity_witnesses != activity_witnesses {
+        invalid.push("work_task_sync_activity_witnesses:content".into());
+    }
+    if expected.origin_decisions != origin_decisions {
+        invalid.push("work_task_sync_origin_decisions:content".into());
     }
     Ok(())
 }

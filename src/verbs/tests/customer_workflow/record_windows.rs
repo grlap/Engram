@@ -460,6 +460,7 @@ fn record_windows_note_write_limit_counts_utf8_and_rolls_back_initial_batches() 
         let error = verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     status: false,
                     work_ref: Some(work.clone()),
                     text: oversized.clone(),
@@ -566,6 +567,7 @@ fn record_windows_read_legacy_large_members_and_reject_new_large_restored_notes(
     let error = restored
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.clone()),
                 text: body,

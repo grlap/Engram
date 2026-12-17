@@ -34,6 +34,7 @@ pub(crate) use completion::{
     VerificationObligationAssessment, criteria_without_evidence_link,
     unlinked_criteria_owe_bound_check,
 };
+mod decision;
 mod discovery;
 mod execution;
 mod feed_tasks;
@@ -58,6 +59,7 @@ pub(crate) use notes::validate_criterion_evidence_locator;
 mod observation;
 mod open_participation;
 mod planning;
+mod sync_projections;
 pub(in crate::storage) use planning::persist_operation_result;
 #[cfg(test)]
 pub(crate) use planning::plan_validations;
@@ -616,6 +618,8 @@ pub(crate) struct GateWorkProtocolAttempt {
 pub(crate) struct WorkNoteCapture {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) non_holder: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) decision: bool,
     pub(crate) evidence: ObjectId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) checkpoint: Option<ObjectId>,

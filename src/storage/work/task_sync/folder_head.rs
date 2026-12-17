@@ -49,6 +49,11 @@ pub struct FolderHead {
     pub reason: FolderHeadReason,
     /// The local project-feed cut this membership reflects.
     pub cut: ExportCut,
+    /// The local `project_planning_decisions` feed head position this
+    /// membership reflects (`None` when zero native planning decisions existed
+    /// in this project, keeping pre-decision canonical bytes unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_position: Option<i64>,
     /// The folder on disk.
     pub inventory_root: InventoryRoot,
     pub task_count: u64,
@@ -186,6 +191,8 @@ pub struct FolderExportPlan {
     pub head: Option<(ObjectId, FolderHead)>,
     /// The project-feed cut the documents were captured at.
     pub cut: ExportCut,
+    /// The `project_planning_decisions` feed head position captured alongside `cut`.
+    pub decision_position: Option<i64>,
     pub project: crate::task_sync::ProjectDocument,
     /// For the bootstrap every exported task; otherwise only the tasks that
     /// changed since the head, `None` removing one. Pending tasks never appear.
@@ -212,6 +219,23 @@ pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result
              profile_key TEXT NOT NULL,
              record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE,
              PRIMARY KEY(project_id, profile_key)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_task_sync_folder_head_profiles (
+             project_id TEXT NOT NULL,
+             profile_key TEXT NOT NULL,
+             record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE,
+             include_notes INTEGER NOT NULL CHECK(include_notes IN (0, 1)),
+             origin_machine TEXT,
+             cut_position INTEGER NOT NULL,
+             decision_position INTEGER NOT NULL,
+             disk_committed INTEGER NOT NULL CHECK(disk_committed IN (0, 1)),
+             PRIMARY KEY(project_id, profile_key)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS work_task_sync_folder_head_dirty_tasks (
+             project_id TEXT NOT NULL,
+             profile_key TEXT NOT NULL,
+             work_id TEXT NOT NULL,
+             PRIMARY KEY(project_id, profile_key, work_id)
          ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
@@ -226,6 +250,12 @@ fn profile_key(profile: &ExportProfile) -> &'static str {
     } else {
         "plain"
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FOLDER_HEAD_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The current head of `project` and `profile`, if any.
@@ -250,6 +280,8 @@ pub(in crate::storage::work) fn head_on(
         return Ok(None);
     };
     let id = ObjectId::from_stored(stored).ok_or_else(|| invalid("folder head id is invalid"))?;
+    #[cfg(test)]
+    FOLDER_HEAD_DECODES.with(|count| count.set(count.get().saturating_add(1)));
     let head: FolderHead = SqliteStore::get_typed_object_on(connection, &id, FOLDER_HEAD_KIND)?
         .ok_or_else(|| invalid("folder head record is missing"))?;
     if head.project_id != *project || head.profile.include_notes != profile.include_notes {
@@ -258,6 +290,92 @@ pub(in crate::storage::work) fn head_on(
         ));
     }
     Ok(Some((id, head)))
+}
+
+/// Returns the newest configured export profile(s) across recorded folder heads
+/// for `project` (at most two rows: notes-off and notes-on), without decoding
+/// any `FolderHead` payload (which embeds `pending`, `unexported`, and `exported`).
+/// When both profiles share the exact same `(cut_position, decision_position)`
+/// (e.g. an explicit profile rebuild with no intervening local work), returns
+/// both tied profiles deterministically (`include_notes DESC`) so decision
+/// budgeting never depends on a random content-addressed `record_id`.
+pub(in crate::storage::work) fn latest_profiles_on(
+    connection: &Connection,
+    project: &ProjectId,
+) -> Result<Vec<ExportProfile>, StoreError> {
+    let mut stmt = connection.prepare_cached(
+        "SELECT cut_position, decision_position, include_notes, origin_machine
+         FROM work_task_sync_folder_head_profiles
+         WHERE project_id = ?1
+         ORDER BY cut_position DESC, decision_position DESC, include_notes DESC",
+    )?;
+    let rows = stmt
+        .query_map([&project.0], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(test)]
+    super::super::cost::sql("latest_folder_head_profile", &stmt);
+    let Some(&(max_cut, max_dec, _, _)) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    Ok(rows
+        .into_iter()
+        .take_while(|(cut, dec, _, _)| *cut == max_cut && *dec == max_dec)
+        .map(|(_, _, include_notes, origin_machine)| ExportProfile {
+            include_notes: include_notes != 0,
+            origin_machine,
+        })
+        .collect())
+}
+
+/// Keyed O(1) check whether a committed folder head for `project` with the
+/// exact requested `origin_machine` alias already reached `min_cut_position`
+/// without holding `work_id` in its `unexported` or `pending` sets. Never
+/// deserializes any `FolderHead` payload, so cost is independent of unrelated
+/// held or unexported tasks in the project.
+pub(in crate::storage::work) fn has_clean_committed_head_covering_task(
+    connection: &Connection,
+    project: &ProjectId,
+    origin_machine: &str,
+    work_id: WorkId,
+    min_cut_position: i64,
+) -> Result<bool, StoreError> {
+    let work_id_str = work_id.0.to_string();
+    let mut stmt = connection.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM work_task_sync_folder_head_profiles p
+             WHERE p.project_id = ?1
+               AND p.origin_machine = ?2
+               AND p.disk_committed = 1
+               AND p.cut_position >= ?3
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM work_task_sync_folder_head_dirty_tasks d
+                   WHERE d.project_id = p.project_id
+                     AND d.profile_key = p.profile_key
+                     AND d.work_id = ?4
+               )
+         )",
+    )?;
+    let covered: bool = stmt.query_row(
+        params![
+            project.0.as_str(),
+            origin_machine,
+            min_cut_position,
+            work_id_str.as_str(),
+        ],
+        |row| row.get(0),
+    )?;
+    #[cfg(test)]
+    super::super::cost::sql("folder_head_clean_coverage", &stmt);
+    Ok(covered)
 }
 
 /// The latest task baseline must belong to the recorded Git comparison.
@@ -381,24 +499,104 @@ pub(in crate::storage::work) fn append_on(
     {
         return Err(invalid("folder head commit is not an exact object id"));
     }
-    let current = head_on(connection, &head.project_id, &head.profile)?.map(|(id, _)| id);
-    if current != head.previous {
+    let current = head_on(connection, &head.project_id, &head.profile)?;
+    if current.as_ref().map(|(id, _)| id) != head.previous.as_ref() {
         return Err(TaskSyncRefusal::BaselineHeadMoved.invalid(
             "another export or import recorded the shared folder first; export or import again",
         ));
     }
+    let prev_head = current.map(|(_, prev)| prev);
     let object = CanonicalObject::mint(head)?;
     SqliteStore::insert_object(connection, FOLDER_HEAD_KIND, &object)?;
+    let pkey = profile_key(&head.profile);
     connection.execute(
         "INSERT INTO work_task_sync_folder_heads (project_id, profile_key, record_id)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(project_id, profile_key) DO UPDATE SET record_id = excluded.record_id",
+        params![head.project_id.0, pkey, object.key().as_str()],
+    )?;
+    let disk_committed = i64::from(matches!(head.disk, FolderDisk::Committed { .. }));
+    connection.execute(
+        "INSERT INTO work_task_sync_folder_head_profiles
+             (project_id, profile_key, record_id, include_notes, origin_machine, cut_position, decision_position, disk_committed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(project_id, profile_key) DO UPDATE SET
+             record_id = excluded.record_id,
+             include_notes = excluded.include_notes,
+             origin_machine = excluded.origin_machine,
+             cut_position = excluded.cut_position,
+             decision_position = excluded.decision_position,
+             disk_committed = excluded.disk_committed",
         params![
             head.project_id.0,
-            profile_key(&head.profile),
-            object.key().as_str()
+            pkey,
+            object.key().as_str(),
+            i64::from(head.profile.include_notes),
+            head.profile.origin_machine.as_deref(),
+            head.cut.position,
+            head.decision_position.unwrap_or(0),
+            disk_committed,
         ],
     )?;
+    let next_dirty: BTreeSet<WorkId> = head
+        .unexported
+        .iter()
+        .copied()
+        .chain(head.pending.keys().copied())
+        .collect();
+    if let Some(prev) = prev_head {
+        let prev_dirty: BTreeSet<WorkId> = prev
+            .unexported
+            .iter()
+            .copied()
+            .chain(prev.pending.keys().copied())
+            .collect();
+        let mut delete_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        for work_id in prev_dirty.difference(&next_dirty) {
+            let stmt = match delete_stmt.as_mut() {
+                Some(stmt) => stmt,
+                None => delete_stmt.insert(connection.prepare_cached(
+                    "DELETE FROM work_task_sync_folder_head_dirty_tasks
+                     WHERE project_id = ?1 AND profile_key = ?2 AND work_id = ?3",
+                )?),
+            };
+            stmt.execute(params![head.project_id.0, pkey, work_id.0.to_string()])?;
+            #[cfg(test)]
+            super::super::cost::sql("folder_head_dirty_delete", stmt);
+        }
+        let mut insert_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        for work_id in next_dirty.difference(&prev_dirty) {
+            let stmt = match insert_stmt.as_mut() {
+                Some(stmt) => stmt,
+                None => insert_stmt.insert(connection.prepare_cached(
+                    "INSERT OR IGNORE INTO work_task_sync_folder_head_dirty_tasks
+                         (project_id, profile_key, work_id)
+                     VALUES (?1, ?2, ?3)",
+                )?),
+            };
+            stmt.execute(params![head.project_id.0, pkey, work_id.0.to_string()])?;
+            #[cfg(test)]
+            super::super::cost::sql("folder_head_dirty_insert", stmt);
+        }
+    } else {
+        connection.execute(
+            "DELETE FROM work_task_sync_folder_head_dirty_tasks
+             WHERE project_id = ?1 AND profile_key = ?2",
+            params![head.project_id.0, pkey],
+        )?;
+        if !next_dirty.is_empty() {
+            let mut insert_dirty = connection.prepare_cached(
+                "INSERT OR IGNORE INTO work_task_sync_folder_head_dirty_tasks
+                     (project_id, profile_key, work_id)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for work_id in &next_dirty {
+                insert_dirty.execute(params![head.project_id.0, pkey, work_id.0.to_string()])?;
+                #[cfg(test)]
+                super::super::cost::sql("folder_head_dirty_insert", &insert_dirty);
+            }
+        }
+    }
     Ok(object.key().clone())
 }
 
@@ -407,14 +605,39 @@ pub(in crate::storage::work) fn append_on(
 pub(in crate::storage::work) fn rebuild(
     connection: &Connection,
 ) -> Result<Vec<String>, StoreError> {
+    connection.execute("DELETE FROM work_task_sync_folder_head_dirty_tasks", [])?;
+    connection.execute("DELETE FROM work_task_sync_folder_head_profiles", [])?;
     connection.execute("DELETE FROM work_task_sync_folder_heads", [])?;
     let (heads, findings) = derive(connection, None)?;
-    for ((project, profile), record) in heads {
+    let mut insert_dirty = connection.prepare(
+        "INSERT INTO work_task_sync_folder_head_dirty_tasks
+             (project_id, profile_key, work_id)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for ((project, profile), tip) in heads {
         connection.execute(
             "INSERT INTO work_task_sync_folder_heads (project_id, profile_key, record_id)
              VALUES (?1, ?2, ?3)",
-            params![project, profile, record],
+            params![project, profile, tip.record_id],
         )?;
+        connection.execute(
+            "INSERT INTO work_task_sync_folder_head_profiles
+                 (project_id, profile_key, record_id, include_notes, origin_machine, cut_position, decision_position, disk_committed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                project,
+                profile,
+                tip.record_id,
+                i64::from(tip.include_notes),
+                tip.origin_machine,
+                tip.cut_position,
+                tip.decision_position,
+                i64::from(tip.disk_committed),
+            ],
+        )?;
+        for work_id in tip.dirty_tasks {
+            insert_dirty.execute(params![project, profile, work_id])?;
+        }
     }
     Ok(findings)
 }
@@ -432,20 +655,111 @@ pub(in crate::storage::work) fn verify(
         .prepare("SELECT project_id, profile_key, record_id FROM work_task_sync_folder_heads")?
         .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
         .collect::<Result<BTreeMap<(String, String), String>, _>>()?;
+    let mut actual_dirty: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let dirty_rows = connection
+        .prepare(
+            "SELECT project_id, profile_key, work_id
+             FROM work_task_sync_folder_head_dirty_tasks",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (project_id, profile_key, work_id) in dirty_rows {
+        actual_dirty
+            .entry((project_id, profile_key))
+            .or_default()
+            .insert(work_id);
+    }
+    let actual_profiles = connection
+        .prepare(
+            "SELECT project_id, profile_key, record_id, include_notes, origin_machine, cut_position, decision_position, disk_committed
+             FROM work_task_sync_folder_head_profiles",
+        )?
+        .query_map([], |row| {
+            let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            Ok((
+                key,
+                HeadTip {
+                    record_id: row.get(2)?,
+                    include_notes: row.get::<_, i64>(3)? != 0,
+                    origin_machine: row.get(4)?,
+                    cut_position: row.get(5)?,
+                    decision_position: row.get(6)?,
+                    disk_committed: row.get::<_, i64>(7)? != 0,
+                    dirty_tasks: BTreeSet::new(),
+                },
+            ))
+        })?
+        .collect::<Result<BTreeMap<(String, String), HeadTip>, _>>()?;
     let keys = expected
         .keys()
         .chain(actual.keys())
+        .chain(actual_profiles.keys())
+        .chain(actual_dirty.keys())
         .collect::<BTreeSet<_>>();
     *checked += keys.len();
+    let empty_dirty = BTreeSet::new();
     for key in keys {
-        if expected.get(key) != actual.get(key) {
+        if expected.get(key).map(|tip| &tip.record_id) != actual.get(key) {
             invalid.push(format!("work_task_sync_folder_heads:{}:{}", key.0, key.1));
+        }
+        let expected_profile = expected.get(key).map(|tip| {
+            (
+                &tip.record_id,
+                tip.include_notes,
+                &tip.origin_machine,
+                tip.cut_position,
+                tip.decision_position,
+                tip.disk_committed,
+            )
+        });
+        let actual_profile = actual_profiles.get(key).map(|tip| {
+            (
+                &tip.record_id,
+                tip.include_notes,
+                &tip.origin_machine,
+                tip.cut_position,
+                tip.decision_position,
+                tip.disk_committed,
+            )
+        });
+        if expected_profile != actual_profile {
+            invalid.push(format!(
+                "work_task_sync_folder_head_profiles:{}:{}",
+                key.0, key.1
+            ));
+        }
+        let expected_dirty_set = expected
+            .get(key)
+            .map_or(&empty_dirty, |tip| &tip.dirty_tasks);
+        let actual_dirty_set = actual_dirty.get(key).unwrap_or(&empty_dirty);
+        if expected_dirty_set != actual_dirty_set {
+            invalid.push(format!(
+                "work_task_sync_folder_head_dirty_tasks:{}:{}",
+                key.0, key.1
+            ));
         }
     }
     Ok(())
 }
 
-type Heads = BTreeMap<(String, String), String>;
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HeadTip {
+    record_id: String,
+    include_notes: bool,
+    origin_machine: Option<String>,
+    cut_position: i64,
+    decision_position: i64,
+    disk_committed: bool,
+    dirty_tasks: BTreeSet<String>,
+}
+
+type Heads = BTreeMap<(String, String), HeadTip>;
 
 /// Each chain's tip: the one record no other record of its project and
 /// profile names as its predecessor. A chain starts at a bootstrap export or
@@ -455,12 +769,31 @@ fn derive(
     inventory: Option<&crate::storage::doctor::DoctorObjectInventory>,
 ) -> Result<(Heads, Vec<String>), StoreError> {
     let mut chains: BTreeMap<(String, String), BTreeMap<String, Option<String>>> = BTreeMap::new();
+    let mut meta_by_id: BTreeMap<String, HeadTip> = BTreeMap::new();
     let mut findings = Vec::new();
     let mut process = |id: String, bytes: &[u8]| -> Result<(), StoreError> {
         match CanonicalObject::decode_bytes::<FolderHead>(bytes)
             .map(|head| (profile_key(&head.profile).to_owned(), head))
         {
             Ok((profile, head)) => {
+                let dirty_tasks: BTreeSet<String> = head
+                    .unexported
+                    .iter()
+                    .chain(head.pending.keys())
+                    .map(|work_id| work_id.0.to_string())
+                    .collect();
+                meta_by_id.insert(
+                    id.clone(),
+                    HeadTip {
+                        record_id: id.clone(),
+                        include_notes: head.profile.include_notes,
+                        origin_machine: head.profile.origin_machine.clone(),
+                        cut_position: head.cut.position,
+                        decision_position: head.decision_position.unwrap_or(0),
+                        disk_committed: matches!(head.disk, FolderDisk::Committed { .. }),
+                        dirty_tasks,
+                    },
+                );
                 chains
                     .entry((head.project_id.0.clone(), profile))
                     .or_default()
@@ -530,7 +863,9 @@ fn derive(
         };
         match walked {
             Some(tip) => {
-                heads.insert(key, tip);
+                if let Some(meta) = meta_by_id.remove(&tip) {
+                    heads.insert(key, meta);
+                }
             }
             None => findings.push(format!(
                 "work_task_sync_folder_heads:{}:{}:chain",

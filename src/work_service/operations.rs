@@ -255,6 +255,9 @@ pub(crate) struct WorkNoteResult {
     /// This note is an observation, not execution/checkpoint credit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) non_holder: bool,
+    /// This record is an explicit portable planning decision, not evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) decision: bool,
     pub(crate) operation: String,
     pub(crate) receipt: WorkMutationReceipt,
     pub(crate) obligations: Vec<String>,

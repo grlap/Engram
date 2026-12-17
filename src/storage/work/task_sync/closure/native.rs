@@ -245,13 +245,12 @@ pub(in crate::storage::work::task_sync) fn capture_on(
             result.expected_roots.insert(id, item.root_id);
             #[cfg(test)]
             DOCUMENT_CAPTURES.with(|count| count.set(count.get() + 1));
-            let (document, _) = capture::capture_document_on(
+            let (document, _) = capture::capture_document_without_omissions_on(
                 connection,
                 item,
                 profile.include_notes,
                 profile.origin_machine.as_deref(),
                 false,
-                &mut NoteOmissions::default(),
                 &mut NoteOmissions::default(),
             )?;
             pending.extend(

@@ -110,6 +110,7 @@ fn explicit_agent_words_keep_their_resolved_target_after_focus_changes() {
     );
 
     let note = NoteInput {
+        decision: false,
         status: false,
         work_ref: Some(target.short_ref.clone()),
         text: "one atomic note capture".into(),

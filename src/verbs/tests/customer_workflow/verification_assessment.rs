@@ -663,6 +663,7 @@ fn after_refuses_on_a_note_without_an_assessment() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 work_ref: Some(work_ref.clone()),
                 text: "a plain note".into(),
                 status: false,

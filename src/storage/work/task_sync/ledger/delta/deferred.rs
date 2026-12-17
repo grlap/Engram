@@ -58,13 +58,12 @@ fn shared_only_on(
         Err(StoreError::WorkNotFound(_)) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let (current, _) = super::super::super::capture::capture_document_on(
+    let (current, _) = super::super::super::capture::capture_document_without_omissions_on(
         connection,
         item,
         input.binding.profile.include_notes,
         input.binding.profile.origin_machine.as_deref(),
         false,
-        &mut crate::task_sync::notes::NoteOmissions::default(),
         &mut crate::task_sync::notes::NoteOmissions::default(),
     )?;
     Ok(crate::task_sync::shared::governing_equal(&current, next))

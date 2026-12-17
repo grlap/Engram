@@ -73,6 +73,7 @@ fn status_relation_needs_the_same_asserted_actor_on_both_sides() {
         writer
             .note(
                 &NoteInput {
+                    decision: false,
                     status: true,
                     work_ref: Some(work.clone()),
                     text: "Waiting for review".into(),

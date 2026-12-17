@@ -18,42 +18,6 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Original canonical identities with project-feed positions, in project-feed
-/// order for one project and work item.
-pub(in crate::storage) fn canonical_work_event_records_with_positions_for_item(
-    connection: &Connection,
-    project_id: &crate::ProjectId,
-    work_id: WorkId,
-) -> Result<Vec<(i64, ObjectId, WorkEvent)>, StoreError> {
-    #[cfg(test)]
-    CANONICAL_EVENT_HISTORY_READS.with(|count| count.set(count.get().saturating_add(1)));
-    let mut statement = connection.prepare(
-        "SELECT entry.position, object.object_id, object.canonical_json
-         FROM objects object JOIN work_feed_entries entry ON entry.object_id = object.object_id
-         WHERE object.object_kind = 'work_event' AND entry.feed_kind = 'project'
-           AND entry.feed_id = ?2 AND entry.object_kind = 'work_event' AND entry.work_id = ?1
-         ORDER BY entry.position",
-    )?;
-    statement
-        .query_map(
-            rusqlite::params![work_id.0.to_string(), project_id.0.as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            },
-        )?
-        .map(|row| {
-            let (position, raw_id, bytes) = row?;
-            let id = ObjectId::from_stored(raw_id.clone())
-                .ok_or_else(|| StoreError::InvalidStoredKey(raw_id.clone()))?;
-            Ok((position, id, decode_canonical_work_event((raw_id, bytes))?))
-        })
-        .collect()
-}
-
 /// Original canonical identities, in the same project-feed order as event reads.
 pub(in crate::storage) fn canonical_work_event_records_for_item(
     connection: &Connection,
@@ -236,8 +200,9 @@ fn prefer_local_feed_for_multi_cycle_lifecycle(
 /// `work_feed_entries_work_event_item` (`total_offset`) to select whichever
 /// range (`K + F` vs `L`) is narrower in `O(min(L, K + F))` index steps. Full
 /// durable-bounds, custody-receipt, and `work_runs` bijection checks run in
-/// `doctor` and explicit audit callers
-/// (`verify_completion_lifecycle_events_against_durable`).
+/// `doctor` and explicit audit callers. `validate_lifecycle_boundary_entries`
+/// (used by doctor audits) verifies `work_runs` / `work_restored_records`
+/// invariants without re-scanning `objects`.
 pub(in crate::storage) fn completion_lifecycle_events_for_item(
     connection: &Connection,
     project_id: &crate::ProjectId,
@@ -340,98 +305,6 @@ fn completion_lifecycle_events_for_item_on_snapshot(
     Ok(events)
 }
 
-/// Verifies an already-fetched, position-ordered sequence of completion-boundary
-/// events (`completed`, `completion_reported`, `reopened`) against durable
-/// `work_completion_episode_bounds`, imported-evidence custody, and durable
-/// `work_runs` / `work_restored_records` invariants without re-scanning `objects`.
-pub(in crate::storage) fn verify_completion_lifecycle_events_against_durable(
-    connection: &Connection,
-    project_id: &crate::ProjectId,
-    work_id: WorkId,
-    events: &[(i64, ObjectId, WorkEvent)],
-) -> Result<(), StoreError> {
-    for (_, id, event) in events {
-        if event.work_id != work_id
-            || event.project_id != *project_id
-            || !matches!(
-                event.transition,
-                crate::WorkTransition::Completed { .. }
-                    | crate::WorkTransition::CompletionReported { .. }
-                    | crate::WorkTransition::Reopened { .. }
-            )
-        {
-            return Err(StoreError::InvalidWorkProjection(
-                "canonical completion lifecycle event disagrees with work or project binding"
-                    .into(),
-            ));
-        }
-        let has_imported_conflict: bool = connection
-            .prepare_cached(
-                "SELECT EXISTS(
-                     SELECT 1 FROM work_task_sync_evidence_imported
-                     WHERE object_id = ?1
-                 )",
-            )?
-            .query_row([id.as_str()], |row| row.get(0))?;
-        if has_imported_conflict {
-            return Err(StoreError::InvalidWorkProjection(
-                "canonical completion lifecycle event conflicts with imported-evidence custody"
-                    .into(),
-            ));
-        }
-    }
-    let durable = super::durable_episode_bounds(connection, work_id)?;
-    let durable_head = durable
-        .as_ref()
-        .and_then(super::DurableEpisodeBounds::latest_lifecycle_head);
-    let observed_head = events.last().map(|(pos, id, _)| (*pos, id));
-    if observed_head != durable_head {
-        return Err(StoreError::InvalidWorkProjection(
-            "completion lifecycle events disagree with durable completion lifecycle head".into(),
-        ));
-    }
-    let durable_native_completed = durable.as_ref().map_or(0, |bounds| bounds.native_completed);
-    let observed_native_completed = i64::try_from(
-        events
-            .iter()
-            .filter(|(_, _, event)| {
-                matches!(event.transition, crate::WorkTransition::Completed { .. })
-            })
-            .count(),
-    )
-    .map_err(|_| StoreError::InvalidWorkProjection("native completion count overflow".into()))?;
-    if observed_native_completed != durable_native_completed {
-        return Err(StoreError::InvalidWorkProjection(
-            "completion lifecycle events disagree with durable native completion count".into(),
-        ));
-    }
-    let durable_native_lifecycle_count = durable
-        .as_ref()
-        .map_or(0, |bounds| bounds.native_lifecycle_count);
-    let observed_native_lifecycle_count = i64::try_from(events.len()).map_err(|_| {
-        StoreError::InvalidWorkProjection("native lifecycle event count overflow".into())
-    })?;
-    if observed_native_lifecycle_count != durable_native_lifecycle_count {
-        return Err(StoreError::InvalidWorkProjection(
-            "completion lifecycle events disagree with durable completion lifecycle count".into(),
-        ));
-    }
-    if events.is_empty() && durable.is_none() {
-        let has_restored: bool = connection
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM work_restored_records WHERE work_id = ?1)",
-            )?
-            .query_row([work_id.0.to_string()], |row| row.get(0))?;
-        if has_restored {
-            return Err(StoreError::InvalidWorkProjection(
-                "durable completion episode bounds missing for restored work item".into(),
-            ));
-        }
-    }
-    validate_lifecycle_boundary_membership(connection, work_id, durable.as_ref(), events)?;
-    Ok(())
-}
-
 /// Lightweight projection of a completion-boundary `WorkEvent` carrying only
 /// the transition and run/record identifiers needed for boundary membership
 /// validation (without retaining embedded `WorkItem` payloads).
@@ -472,24 +345,6 @@ impl LifecycleBoundaryEntry {
             _ => None,
         }
     }
-}
-
-fn validate_lifecycle_boundary_membership(
-    connection: &Connection,
-    work_id: WorkId,
-    durable: Option<&super::DurableEpisodeBounds>,
-    events: &[(i64, ObjectId, WorkEvent)],
-) -> Result<(), StoreError> {
-    let mut entries = Vec::with_capacity(events.len());
-    for (_, _, event) in events {
-        let Some(entry) = LifecycleBoundaryEntry::from_work_event(event) else {
-            return Err(StoreError::InvalidWorkProjection(
-                "unexpected non-lifecycle transition in completion lifecycle events".into(),
-            ));
-        };
-        entries.push(entry);
-    }
-    validate_lifecycle_boundary_entries(connection, work_id, durable, &entries)
 }
 
 pub(in crate::storage) fn validate_lifecycle_boundary_entries(
@@ -766,5 +621,78 @@ pub(in crate::storage) fn latest_completion_lifecycle_event_with_position_for_it
         ));
     };
     let event = decode_canonical_work_event((event_id.as_str().to_owned(), bytes))?;
+    Ok(Some((position, event)))
+}
+
+/// O(1) keyed fetch and durable-head verification of the single latest
+/// completion lifecycle event (`Completed`, `CompletionReported`, `Reopened`)
+/// for `work_id`, avoiding multi-cycle lifecycle history replay on normal
+/// exchange capture and completed-task budget checks. Full multi-cycle history
+/// verification remains in doctor and explicit audits.
+pub(in crate::storage) fn latest_verified_completion_event_for_item(
+    connection: &Connection,
+    project_id: &crate::ProjectId,
+    work_id: WorkId,
+) -> Result<Option<(i64, WorkEvent)>, StoreError> {
+    let durable = super::durable_episode_bounds(connection, work_id)?;
+    let Some(bounds) = durable.as_ref() else {
+        let has_restored: bool = connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM work_restored_records WHERE work_id = ?1)",
+            )?
+            .query_row([work_id.0.to_string()], |row| row.get(0))?;
+        if has_restored {
+            return Err(StoreError::InvalidWorkProjection(
+                "durable completion episode bounds missing for restored work item".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let Some((position, event_id)) = bounds.latest_lifecycle_head() else {
+        return Ok(None);
+    };
+    let has_imported_conflict: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_task_sync_evidence_imported
+                 WHERE object_id = ?1
+             )",
+        )?
+        .query_row([event_id.as_str()], |row| row.get(0))?;
+    if has_imported_conflict {
+        return Err(StoreError::InvalidWorkProjection(
+            "canonical completion lifecycle event conflicts with imported-evidence custody".into(),
+        ));
+    }
+    #[cfg(test)]
+    COMPLETION_LIFECYCLE_ROW_READS.with(|count| count.set(count.get().saturating_add(1)));
+    let mut statement = connection.prepare_cached(
+        "SELECT canonical_json FROM objects
+         WHERE object_id = ?1 AND object_kind = 'work_event'",
+    )?;
+    let Some(bytes): Option<Vec<u8>> = statement
+        .query_row([event_id.as_str()], |row| row.get(0))
+        .optional()?
+    else {
+        return Err(StoreError::InvalidWorkProjection(
+            "durable completion lifecycle event object is missing".into(),
+        ));
+    };
+    #[cfg(test)]
+    super::super::cost::sql("latest_completion_lifecycle_event", &statement);
+    let event = decode_canonical_work_event((event_id.as_str().to_owned(), bytes))?;
+    if event.work_id != work_id
+        || event.project_id != *project_id
+        || !matches!(
+            event.transition,
+            crate::WorkTransition::Completed { .. }
+                | crate::WorkTransition::CompletionReported { .. }
+                | crate::WorkTransition::Reopened { .. }
+        )
+    {
+        return Err(StoreError::InvalidWorkProjection(
+            "canonical completion lifecycle event disagrees with work or project binding".into(),
+        ));
+    }
     Ok(Some((position, event)))
 }

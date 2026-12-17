@@ -233,6 +233,7 @@ fn concurrent_adds_keep_their_own_refs_and_the_implicit_target_is_the_last_commi
         let noted = verbs()
             .note(
                 &NoteInput {
+                    decision: false,
                     status: false,
                     work_ref: None,
                     text: format!("implicit note {round}"),
@@ -425,6 +426,7 @@ fn reads_never_move_focus_and_explicit_refs_never_consult_it() {
     let noted = verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(first.clone()),
                 text: "explicit note".into(),

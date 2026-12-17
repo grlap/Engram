@@ -570,6 +570,7 @@ fn import_corrupt_notice_preserves_show_context() {
     verbs
         .note(
             &crate::verbs::NoteInput {
+                decision: false,
                 status: true,
                 work_ref: Some(created.work_ref.clone()),
                 text: "Local status remains readable".into(),

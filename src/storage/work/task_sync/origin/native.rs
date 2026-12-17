@@ -67,7 +67,37 @@ pub(in crate::storage::work::task_sync) fn native_endpoint(
     if item.created_by.source_tool.as_deref() == Some(super::super::IMPORT_TOOL) {
         return Ok(None);
     }
-    for (record, event) in query::canonical_work_event_records_for_item(connection, id)? {
+    // Read strictly the earliest project-feed work_event for `id` via
+    // `work_feed_entries_work_event_item` (O(1) seek) instead of replaying
+    // unrelated revisions or checkpoints on an unchanged native parent.
+    let first_event: Option<(String, Vec<u8>)> = {
+        use rusqlite::OptionalExtension;
+        let mut stmt = connection.prepare_cached(
+            "SELECT entry.object_id, object.canonical_json
+             FROM work_feed_entries AS entry INDEXED BY work_feed_entries_work_event_item
+             JOIN objects AS object ON object.object_id = entry.object_id
+             WHERE entry.feed_kind = 'project'
+               AND entry.feed_id = ?2
+               AND entry.work_id = ?1
+               AND entry.work_id IS NOT NULL
+               AND entry.object_kind = 'work_event'
+               AND object.object_kind = 'work_event'
+             ORDER BY entry.position ASC
+             LIMIT 1",
+        )?;
+        stmt.query_row(
+            rusqlite::params![id.0.to_string(), project.0.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?
+    };
+    if let Some((raw_id, bytes)) = first_event {
+        let record = ObjectId::from_stored(raw_id.clone())
+            .ok_or_else(|| StoreError::InvalidStoredKey(raw_id))?;
+        let event: crate::WorkEvent = crate::CanonicalObject::stored(&record, bytes)?.decode()?;
+        #[cfg(test)]
+        super::super::super::WORK_EVENT_DECODE_COUNT
+            .with(|count| count.set(count.get().saturating_add(1)));
         if let WorkTransition::Created { prerequisites } = event.transition {
             let initial = event.work;
             return Ok(Some(NativeEndpoint {
@@ -95,6 +125,7 @@ pub(in crate::storage::work::task_sync) fn native_endpoint(
                     disposal_reason: None,
                     completion: None,
                     notes: Vec::new(),
+                    decisions: Vec::new(),
                     activity: std::collections::BTreeMap::default(),
                 },
             }));
@@ -137,6 +168,7 @@ pub(in crate::storage::work::task_sync) fn native_endpoint(
                         actor: SharedActor::from_actor(&completion.actor),
                     }),
                 notes: Vec::new(),
+                decisions: Vec::new(),
                 activity: std::collections::BTreeMap::default(),
             },
         }));

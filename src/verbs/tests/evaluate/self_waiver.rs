@@ -705,6 +705,7 @@ fn a_failure_stands_through_edits_and_renewals_until_a_correction_note() {
         .agent
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.clone()),
                 text: "correction: the failing case is fixed".into(),

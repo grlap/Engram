@@ -256,6 +256,7 @@ impl Host {
                             work_ref: Some((*work_ref).into()),
                             text: (*text).into(),
                             status: false,
+                            decision: false,
                             refs: Vec::new(),
                         },
                         now,
@@ -579,9 +580,16 @@ fn identity<'a>(args: &[&'a str]) -> Vec<&'a str> {
 fn noted_exchange(root: &Path) -> (Host, Host, engram::WorkId) {
     let a = Host::new(root, "a");
     let b = Host::new(root, "b");
+    let remote = root.join("data.git");
+    fs::create_dir(&remote).unwrap();
+    data_worktree::git(&remote, &["init", "--bare"]);
+    for host in [&a, &b] {
+        host.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    }
     a.work(&["add", "Shared"]);
     assert_eq!(a.receipt("export", &NOTES_A)["route"], "bootstrap");
     a.publish("Publish planning from A");
+    push(&a);
     let id = directory::read_folder(&a.folder()).unwrap().tree.tasks[0].id;
     b.merge_from(&a);
     b.receipt("import", &["--empty-basis"]);
@@ -1383,8 +1391,14 @@ fn write_task_resolution(host: &Host, comparison: &Value) -> std::path::PathBuf 
 }
 
 fn sync_comparison_files(host: &Host, directory: &Path) -> std::path::PathBuf {
+    sync_comparison_files_with(host, directory, &[])
+}
+
+fn sync_comparison_files_with(host: &Host, directory: &Path, extra: &[&str]) -> std::path::PathBuf {
     let output = command(&host.home, &host.marker)
-        .args(["task-sync", "sync", "--no-push", "--comparison-dir"])
+        .args(["task-sync", "sync", "--no-push"])
+        .args(extra)
+        .arg("--comparison-dir")
         .arg(directory)
         .output()
         .unwrap();
@@ -1427,12 +1441,15 @@ fn task_sync_cli_imports_only_the_compared_resolution_and_keeps_an_unrelated_hol
 
     let (code, message) = a.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
-    let comparison = task_overlap(&message);
-    assert_eq!(comparison["task"], task_ref);
-    assert_eq!(comparison["incoming_commit"], a.head());
-    assert_eq!(comparison["base"], base);
-    assert_eq!(comparison["local"]["title"], local_title);
-    assert_eq!(comparison["incoming"], a.task_file(task));
+    let inline = task_overlap(&message);
+    assert_eq!(
+        inline,
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!message.contains(local_title), "{message}");
     assert_eq!(a.title(task), local_title);
     let sync = command(&a.home, &a.marker)
         .args(["task-sync", "sync", "--no-push"])
@@ -1440,7 +1457,8 @@ fn task_sync_cli_imports_only_the_compared_resolution_and_keeps_an_unrelated_hol
         .unwrap();
     assert!(!sync.status.success(), "{sync:?}");
     let refusal = String::from_utf8(sync.stderr).unwrap();
-    assert_eq!(task_overlap(&refusal), comparison);
+    assert_eq!(task_overlap(&refusal), inline);
+    assert!(!refusal.contains(local_title), "{refusal}");
 
     let inside_data = a.folder().join("comparison files");
     let refused = command(&a.home, &a.marker)
@@ -1456,6 +1474,15 @@ fn task_sync_cli_imports_only_the_compared_resolution_and_keeps_an_unrelated_hol
     assert!(!inside_data.exists());
 
     let files = sync_comparison_files(&a, &a.checkout().join("comparison files"));
+    let manifest = files.join("resolution.json");
+    let generated: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let comparison = generated["overlaps"][0].clone();
+    assert_eq!(generated["overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(comparison["task"], task_ref);
+    assert_eq!(comparison["incoming_commit"], a.head());
+    assert_eq!(comparison["base"], base);
+    assert_eq!(comparison["local"]["title"], local_title);
+    assert_eq!(comparison["incoming"], a.task_file(task));
     let task_file = format!("{task_ref}.json");
     for side in ["base", "local", "incoming"] {
         let bytes = fs::read(files.join(side).join(&task_file)).unwrap();
@@ -1475,9 +1502,6 @@ fn task_sync_cli_imports_only_the_compared_resolution_and_keeps_an_unrelated_hol
     let merged: Value = serde_json::from_slice(&merge.stdout).unwrap();
     assert_eq!(merged["title"], local_title);
     assert_eq!(merged["priority"], 3);
-    let manifest = files.join("resolution.json");
-    let generated: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    assert_eq!(generated["overlaps"], serde_json::json!([comparison]));
 
     // Select the exact original Git bytes, proving a resolution can net to
     // the base even though the generated normalized document is equivalent.
@@ -1547,7 +1571,18 @@ fn task_sync_cli_rolls_back_a_held_resolution_before_a_plain_successor_import() 
     b.commit("Publish incoming planning");
     a.merge_from(&b);
     let (_, detail) = a.refusal("import", &[]);
-    let comparison = task_overlap(&detail);
+    assert_eq!(
+        task_overlap(&detail),
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!detail.contains("Incoming"), "{detail}");
+    let cmp_files = sync_comparison_files(&a, &a.checkout().join("rollback comparison"));
+    let generated: Value =
+        serde_json::from_slice(&fs::read(cmp_files.join("resolution.json")).unwrap()).unwrap();
+    let comparison = generated["overlaps"][0].clone();
 
     // Keeping the incoming bytes still takes one explicit resolution commit.
     a.git(&["commit", "--allow-empty", "-m", "Select incoming task text"]);
@@ -1592,7 +1627,19 @@ fn task_sync_cli_rolls_back_a_held_resolution_before_a_plain_successor_import() 
     let (code, detail) = a.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
     assert_eq!(
-        task_overlap(&detail)["incoming"]["title"],
+        task_overlap(&detail),
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!detail.contains("Unselected successor"), "{detail}");
+    let successor_files = sync_comparison_files(&a, &a.checkout().join("successor comparison"));
+    let successor_manifest: Value =
+        serde_json::from_slice(&fs::read(successor_files.join("resolution.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        successor_manifest["overlaps"][0]["incoming"]["title"],
         "Unselected successor"
     );
     assert_eq!(a.title(task), "Local");
@@ -1683,6 +1730,7 @@ fn task_sync_cli_resolution_reader_round_trips_large_escaped_operands() {
     let doc = read.overlaps[0].base.as_ref().unwrap();
     let mut fields = serde_json::to_value(doc).unwrap();
     fields["notes"] = serde_json::json!([]);
+    fields["decisions"] = serde_json::json!([]);
     fields["activity"] = serde_json::json!({});
     let positional = Value::Array(
         [
@@ -1707,6 +1755,7 @@ fn task_sync_cli_resolution_reader_round_trips_large_escaped_operands() {
             "disposal_reason",
             "completion",
             "notes",
+            "decisions",
             "activity",
         ]
         .iter()
@@ -1760,7 +1809,22 @@ fn task_sync_cli_resolves_an_incoming_removal_and_keeps_a_local_note_owed() {
     a.merge_from(&b);
     let (code, detail) = a.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
-    let comparison = task_overlap(&detail);
+    assert_eq!(
+        task_overlap(&detail),
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!detail.contains("Locally edited"), "{detail}");
+    let cmp_files = sync_comparison_files_with(
+        &a,
+        &a.checkout().join("removal comparison"),
+        &["--origin-machine", "host-a"],
+    );
+    let generated: Value =
+        serde_json::from_slice(&fs::read(cmp_files.join("resolution.json")).unwrap()).unwrap();
+    let comparison = generated["overlaps"][0].clone();
     assert_eq!(comparison["task"], task_ref);
     assert!(
         comparison
@@ -1810,7 +1874,23 @@ fn task_sync_cli_compares_unpublished_notes_without_borrowing_the_peer_alias() {
 
     let (code, detail) = b.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
-    let comparison = task_overlap(&detail);
+    assert_eq!(
+        task_overlap(&detail),
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!detail.contains("Title on B"), "{detail}");
+    assert!(!detail.contains("Title on A"), "{detail}");
+    let cmp_files = sync_comparison_files_with(
+        &b,
+        &b.checkout().join("unpublished comparison"),
+        &["--origin-machine", "host-b"],
+    );
+    let generated: Value =
+        serde_json::from_slice(&fs::read(cmp_files.join("resolution.json")).unwrap()).unwrap();
+    let comparison = generated["overlaps"][0].clone();
     assert_eq!(comparison["local"]["title"], "Title on B");
     assert!(comparison["local"]["notes"].is_null(), "{comparison}");
     let chosen = serde_json::to_vec(&comparison["local"]).unwrap();
@@ -1871,8 +1951,14 @@ fn task_sync_cli_reintroduced_retired_resolution_is_an_id_collision() {
     receiver.merge_from(&publisher);
     let (code, detail) = receiver.refusal("import", &[]);
     assert_eq!(code, "task_sync_divergent_planning");
-    let comparison = task_overlap(&detail);
-    assert!(comparison["incoming"].is_null(), "{comparison}");
+    assert_eq!(
+        task_overlap(&detail),
+        serde_json::json!({
+            "task": task_ref,
+            "operands_omitted": "metadata_only",
+        })
+    );
+    assert!(!detail.contains("\"Local\""), "{detail}");
     let files = sync_comparison_files(&receiver, &receiver.checkout().join("removal comparison"));
     let name = format!("{task_ref}.json");
     assert!(files.join("base").join(&name).is_file());
@@ -1880,7 +1966,12 @@ fn task_sync_cli_reintroduced_retired_resolution_is_an_id_collision() {
     assert!(!files.join("incoming").join(&name).exists());
     let manifest = files.join("resolution.json");
     let generated: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    assert_eq!(generated["overlaps"], serde_json::json!([comparison]));
+    assert_eq!(generated["overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(generated["overlaps"][0]["task"], task_ref);
+    assert!(
+        generated["overlaps"][0]["incoming"].is_null(),
+        "{generated}"
+    );
     receiver.git(&["commit", "--allow-empty", "-m", "Select the removal"]);
     bind_resolution_file(&manifest, &receiver);
     assert_eq!(
@@ -1910,7 +2001,6 @@ fn task_sync_cli_reintroduced_retired_resolution_is_an_id_collision() {
 fn task_sync_cli_large_held_comparison_preserves_unrelated_import() {
     let fixture = test_support::temp_home().unwrap();
     let (a, b, task) = noted_exchange(fixture.path());
-    let task_ref = task.0.to_string();
     b.add_ref("First smaller overlap");
     b.add_ref("Second smaller overlap");
     b.receipt("export", &NOTES_B);
@@ -1965,42 +2055,71 @@ fn task_sync_cli_large_held_comparison_preserves_unrelated_import() {
     a.merge_from(&b);
     let output = a.sync("import", &[]);
     assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout_text.contains("Planning note") && !stderr_text.contains("Planning note"),
+        "inline import output must stay metadata-only without task/note bodies"
+    );
     let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
     let rows = receipt["tasks"].as_array().unwrap();
-    let held = rows.iter().find(|row| row["task"] == task_ref).unwrap();
+    let held = rows
+        .iter()
+        .find(|row| row["task"] == task.0.to_string())
+        .unwrap();
     assert_eq!(held["status"], "held");
     let detail = held["detail"].as_str().unwrap();
     assert!(
-        detail.contains("operand exceeds 2 MiB") && detail.contains("set-aside"),
-        "{detail}"
+        !detail.contains("operand exceeds 2 MiB"),
+        "default inline held-overlap output without --comparison-dir must not let private operand limits change the metadata-only diagnostic: {detail}"
     );
+    for id in [task, first, second] {
+        let id_str = id.0.to_string();
+        let row = rows.iter().find(|row| row["task"] == id_str).unwrap();
+        assert_eq!(row["status"], "held");
+        let detail = row["detail"].as_str().unwrap();
+        assert_eq!(
+            task_overlap(detail),
+            serde_json::json!({
+                "task": id_str,
+                "operands_omitted": "metadata_only",
+            })
+        );
+    }
     assert_eq!(a.title(task), "Local");
-    let details: Vec<_> = [first, second]
-        .iter()
-        .map(|id| {
-            let row = rows
-                .iter()
-                .find(|row| row["task"] == id.0.to_string())
-                .unwrap();
-            assert_eq!(row["status"], "held");
-            row["detail"].as_str().unwrap()
-        })
-        .collect();
-    assert_eq!(
-        details
-            .iter()
-            .filter(|d| d.contains("task_text_overlaps="))
-            .count(),
-        1
-    );
-    assert_eq!(
-        details
-            .iter()
-            .filter(|d| d.contains("inline task comparisons exceed"))
-            .count(),
-        1
-    );
     assert_eq!(a.title(unrelated), "Unrelated");
+
+    // Releasing the held tasks (including the oversized >2 MiB task) must keep
+    // the oversized task out of private tree construction and report the
+    // set-aside recovery path instead of aborting at the 1 MiB file-size guard.
+    for id in [task, first, second] {
+        a.work(&[
+            "update",
+            &id.0.to_string(),
+            "--release",
+            "--reason",
+            "Check oversized released recovery",
+        ]);
+    }
+    let released_sync = command(&a.home, &a.marker)
+        .args([
+            "task-sync",
+            "sync",
+            "--no-push",
+            "--origin-machine",
+            "host-a",
+        ])
+        .output()
+        .unwrap();
+    let released_err = String::from_utf8_lossy(&released_sync.stderr);
+    assert!(
+        !released_sync.status.success()
+            && !released_err.contains("Planning note")
+            && !released_err.contains("exceeds the 1048576")
+            && released_err.contains("operand exceeds 2 MiB")
+            && released_err.contains("set-aside"),
+        "{released_err}"
+    );
 }
 
 /// Publish `host`'s data branch to the shared remote, fast-forward only.
@@ -2666,8 +2785,13 @@ fn task_sync_cli_rebuild_basis_import_still_refuses_genuine_peer_change_to_same_
     );
     assert_eq!(code, "task_sync_divergent_planning", "{message}");
     assert!(
-        message.contains("Contested task, edited locally on A")
-            && message.contains("Contested task, edited on B"),
+        message.contains(&contested.0.to_string())
+            && message.contains("\"operands_omitted\":\"metadata_only\""),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Contested task, edited locally on A")
+            && !message.contains("Contested task, edited on B"),
         "{message}"
     );
     assert_eq!(a.title(contested), "Contested task, edited locally on A");
@@ -2707,4 +2831,121 @@ fn task_sync_cli_rebuild_basis_import_still_refuses_genuine_peer_change_to_same_
     let store =
         SqliteStore::open(project_database_path(&a.home, &ProjectId(PROJECT.into()))).unwrap();
     assert!(store.verify_all().unwrap().is_healthy());
+}
+
+#[test]
+fn cli_receiver_retrieves_late_imported_decision_by_original_id_with_notes_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Host::new(temp.path(), "a");
+    let b = Host::new(temp.path(), "b");
+
+    a.work(&["add", "CLI two-store late decision target"]);
+    assert_eq!(a.receipt("export", &[])["route"], "bootstrap");
+    let task_id = exported_id(&a, "CLI two-store late decision target");
+    let work_ref = task_id.0.to_string();
+    a.publish("Host A initial task");
+
+    b.merge_from(&a);
+    let _ = b.receipt("import", &["--empty-basis"]);
+
+    // Author a late portable planning decision on Host A through the real `engram` CLI binary.
+    let late_body = "Late CLI architectural decision delivered with notes_included=false";
+    let note_out = std::process::Command::new(env!("CARGO_BIN_EXE_engram"))
+        .env("ENGRAM_HOME", &a.home)
+        .env("ENGRAM_ACTOR_ID", "architect/cli")
+        .env("ENGRAM_SESSION_ID", "arch-cli-session")
+        .current_dir(a.checkout())
+        .args(["work", "note", &work_ref, late_body, "--decision", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        note_out.status.success(),
+        "CLI note --decision failed: {}",
+        String::from_utf8_lossy(&note_out.stderr)
+    );
+    let note_json: Value = serde_json::from_slice(&note_out.stdout).unwrap();
+    assert_eq!(note_json["decision"], true);
+    assert_eq!(note_json["shareable"], true);
+    let late_id = note_json["evidence"].as_str().unwrap().to_owned();
+
+    // Incremental export on Host A picks up the standalone decision and publishes with notes off.
+    let export_out = a.sync("export", &[]);
+    assert!(
+        export_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported: Value = serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(exported["route"], "incremental");
+    assert_eq!(exported["written"], 1);
+    a.publish("Host A late decision");
+
+    // Host B merges and imports with notes off, then retrieves via the real `engram` CLI binary.
+    b.merge_from(&a);
+    let import_out = b.sync("import", &[]);
+    assert!(
+        import_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let show_out = std::process::Command::new(env!("CARGO_BIN_EXE_engram"))
+        .env("ENGRAM_HOME", &b.home)
+        .env("ENGRAM_ACTOR_ID", "coder/cli")
+        .env("ENGRAM_SESSION_ID", "coder-cli-session")
+        .current_dir(b.checkout())
+        .args(["work", "show", &work_ref, "--note", &late_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "receiver CLI show --note failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_json["note"]["kind"], "decision");
+    assert_eq!(show_json["note"]["original_id"], late_id);
+    assert_eq!(show_json["note"]["summary"], late_body);
+    assert_eq!(show_json["note"]["author"]["actor_id"], "architect/cli");
+    assert_eq!(show_json["note"]["author"]["actor_kind"], "agent");
+    assert!(
+        show_json["note"]["by"]
+            .as_str()
+            .is_some_and(|by| !by.is_empty() && by != "you"),
+        "receiver CLI show must preserve peer attribution: {show_json}"
+    );
+
+    let show_text_out = std::process::Command::new(env!("CARGO_BIN_EXE_engram"))
+        .env("ENGRAM_HOME", &b.home)
+        .env("ENGRAM_ACTOR_ID", "coder/cli")
+        .env("ENGRAM_SESSION_ID", "coder-cli-session")
+        .current_dir(b.checkout())
+        .args(["work", "show", &work_ref, "--note", &late_id])
+        .output()
+        .unwrap();
+    assert!(show_text_out.status.success());
+    let show_text = String::from_utf8(show_text_out.stdout).unwrap();
+    let author_line = "\n  author: architect/cli (agent)\n";
+    let author_pos = show_text.find(author_line).unwrap_or_else(|| {
+        panic!("CLI human decision detail must show recorded author line: {show_text}")
+    });
+    let body_pos = show_text
+        .find(late_body)
+        .unwrap_or_else(|| panic!("CLI human decision detail must show body: {show_text}"));
+    assert!(
+        author_pos < body_pos,
+        "CLI human author metadata must precede indented body prose: {show_text}"
+    );
+
+    let notes_out = std::process::Command::new(env!("CARGO_BIN_EXE_engram"))
+        .env("ENGRAM_HOME", &b.home)
+        .env("ENGRAM_ACTOR_ID", "coder/cli")
+        .env("ENGRAM_SESSION_ID", "coder-cli-session")
+        .current_dir(b.checkout())
+        .args(["work", "show", &work_ref, "--notes", "--gates", "--json"])
+        .output()
+        .unwrap();
+    assert!(notes_out.status.success());
+    let notes_json: Value = serde_json::from_slice(&notes_out.stdout).unwrap();
+    assert_eq!(notes_json["notes"].as_array().unwrap().len(), 0);
 }

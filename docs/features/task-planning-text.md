@@ -44,7 +44,14 @@ A folder holds `project.json` and `tasks/<full-uuid>.json`, beside ordinary
 `project.json` holds three members. `project` is the planning document:
 `format: "engram-task-planning-v1"`, `project_id`, and `notes_included: true`
 for an opt-in note export (otherwise the field and task note arrays are
-absent). `profile` is the disclosure profile the export used: `include_notes`,
+absent). Each task document may also carry an optional `decisions` array
+(absent when empty, preserving legacy bytes) of explicit portable planning
+decisions (`id`, `body`, `author`, `recorded_at`, with no `origin_machine`
+field) authored via `note --decision` / MCP `decision: true`; these travel in
+planning exchange even when `notes_included` is false while keeping ordinary
+notes, gates, and execution authority local, merge by immutable original ID,
+refuse conflicting reuse or round-trip drops, and never enter `--notes` or
+acceptance evidence. `profile` is the disclosure profile the export used: `include_notes`,
 which both hosts share, and the exporting host's own asserted `origin_machine`
 alias, or `null`. `folder_exchange` marks the folder `complete` and carries its
 `incremental` membership basis: the order-independent `inventory_root` and
@@ -1084,7 +1091,13 @@ higher revisions of existing episodes. Original episode id, owning task/project,
 origin alias and starting actor stay fixed. Equal-revision repeats are no-ops;
 different payloads at an equal revision report `activity_conflict`, older
 revisions report `activity_rollback`, and missing retained episodes report
-`activity_removal`. A handoff may legitimately use the same event id to close
+`activity_removal`. Portable planning decisions follow monotonic retention on
+unrestricted tasks: omitting a retained decision reports `decision_removal`, and
+an unrestricted incoming update whose merged local and incoming decisions would
+exceed the 1 MiB per-task file limit reports `decision_size_limit` before
+admission so both decision sets remain preserved (ask the publishing peer to
+keep the task restricted or split follow-up work onto a child task). A handoff
+may legitimately use the same event id to close
 one episode and start its successor. Echoes of local native notes or activity
 must agree with the corresponding local canonical facts.
 

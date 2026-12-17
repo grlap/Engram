@@ -58,8 +58,7 @@ struct OriginScope {
     changes: u64,
     origins: HashMap<ObjectId, ImportOrigin>,
     planning: HashMap<ObjectId, std::rc::Rc<PlanningRecord>>,
-    withdrawals: HashMap<crate::WorkId, std::collections::BTreeSet<ObjectId>>,
-    publications: HashMap<crate::WorkId, Vec<crate::task_sync::TaskDocument>>,
+    publications: HashMap<crate::WorkId, Vec<super::ledger::PublishedDisclosureWitness>>,
     publication_snapshots: HashMap<(ObjectId, String), std::rc::Rc<PublicationSnapshot>>,
     publication_started: std::time::Instant,
 }
@@ -70,7 +69,6 @@ impl OriginScope {
         if self.changes != changes {
             self.origins.clear();
             self.planning.clear();
-            self.withdrawals.clear();
             self.publications.clear();
             self.changes = changes;
         }
@@ -84,34 +82,6 @@ pub(super) struct PlanningRecord {
 struct PublicationSnapshot {
     commit: crate::task_sync::git::CommitObject,
     documents: BTreeMap<crate::WorkId, crate::task_sync::TaskDocument>,
-}
-
-pub(super) fn withdrawn_notes(
-    connection: &Connection,
-    work: crate::WorkId,
-    load: impl FnOnce() -> Result<std::collections::BTreeSet<ObjectId>, StoreError>,
-) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
-    let cached = ORIGIN_SCOPES.with(|scopes| {
-        let mut scopes = scopes.borrow_mut();
-        let scope = scopes
-            .last_mut()
-            .ok_or_else(|| invalid("withdrawal read outside snapshot scope"))?;
-        if scope.connection != std::ptr::from_ref(connection) as usize {
-            return Err(invalid("withdrawal read on a different connection"));
-        }
-        scope.sync_changes(connection);
-        Ok(scope.withdrawals.get(&work).cloned())
-    })?;
-    if let Some(cached) = cached {
-        return Ok(cached);
-    }
-    let result = load()?;
-    ORIGIN_SCOPES.with(|scopes| {
-        if let Some(scope) = scopes.borrow_mut().last_mut() {
-            scope.withdrawals.insert(work, result.clone());
-        }
-    });
-    Ok(result)
 }
 
 #[derive(Debug)]
@@ -183,7 +153,6 @@ pub(in crate::storage) fn enter_origin_scope(
             changes: connection.total_changes(),
             origins: HashMap::new(),
             planning: HashMap::new(),
-            withdrawals: HashMap::new(),
             publications: HashMap::new(),
             publication_snapshots: HashMap::new(),
             publication_started: std::time::Instant::now(),
@@ -268,7 +237,7 @@ pub(super) fn planning_record_cached_or_direct(
 pub(super) fn published_members(
     connection: &Connection,
     item: &WorkItem,
-) -> Result<Vec<crate::task_sync::TaskDocument>, StoreError> {
+) -> Result<Vec<super::ledger::PublishedDisclosureWitness>, StoreError> {
     let cached = ORIGIN_SCOPES.with(|scopes| {
         let mut scopes = scopes.borrow_mut();
         let scope = scopes
@@ -663,12 +632,20 @@ pub(super) fn verify_imported_items(
                 return Err(invalid("duplicate import record binding"));
             }
             crate::task_sync::notes::validate_note_structure(&origin.task.notes)?;
+            crate::task_sync::notes::validate_decision_structure(&origin.task.decisions)?;
             if !origin.notes_included && !origin.task.notes.is_empty() {
                 return Err(invalid("import origin notes inclusion differs"));
             }
             for note in &origin.task.notes {
                 if !note_ids.insert(note.id.clone()) {
                     return Err(invalid("duplicate shared note id across import origins"));
+                }
+            }
+            for decision in &origin.task.decisions {
+                if !note_ids.insert(decision.id.clone()) {
+                    return Err(invalid(
+                        "duplicate shared decision id across import origins",
+                    ));
                 }
             }
             Ok(())
@@ -726,12 +703,20 @@ pub(in crate::storage) fn verify_origins(
                 return Err(invalid("duplicate import record binding"));
             }
             crate::task_sync::notes::validate_note_structure(&origin.task.notes)?;
+            crate::task_sync::notes::validate_decision_structure(&origin.task.decisions)?;
             if !origin.notes_included && !origin.task.notes.is_empty() {
                 return Err(invalid("import origin notes inclusion differs"));
             }
             for note in &origin.task.notes {
                 if !note_ids.insert(note.id.clone()) {
                     return Err(invalid("duplicate shared note id across import origins"));
+                }
+            }
+            for decision in &origin.task.decisions {
+                if !note_ids.insert(decision.id.clone()) {
+                    return Err(invalid(
+                        "duplicate shared decision id across import origins",
+                    ));
                 }
             }
             roots.insert((origin.project_id.0.clone(), origin.task.id), root);

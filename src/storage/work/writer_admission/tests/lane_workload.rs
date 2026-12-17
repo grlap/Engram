@@ -88,6 +88,7 @@ fn child(home: &Path) {
                 ),
                 "note" => verbs.note(
                     &NoteInput {
+                        decision: false,
                         work_ref: Some(work_ref.into()),
                         text: format!("synthetic finding {round}"),
                         refs: vec![],

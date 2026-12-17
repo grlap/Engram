@@ -127,6 +127,7 @@ fn refused_holder_note_and_status_preserve_focus_delivery_and_run() {
             .verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(fixture.target.clone()),
                     status,
                     text: "refused while offered".into(),
@@ -152,6 +153,7 @@ fn refused_holder_note_and_status_preserve_focus_delivery_and_run() {
             .verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: None,
                     status: false,
                     text: "still on focus".into(),
@@ -537,6 +539,7 @@ fn a_refusal_cannot_restore_focus_over_another_connection() {
         verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(target),
                     status: false,
                     text: "refused note".into(),

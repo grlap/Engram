@@ -96,6 +96,7 @@ fn completion_surfaces_live_memory_candidate_and_leaves_forget_explicit() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.clone()),
                 text: "fix recorded".into(),

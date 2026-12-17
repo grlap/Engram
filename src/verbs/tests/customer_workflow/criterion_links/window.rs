@@ -38,6 +38,7 @@ fn finish(verbs: &AgentVerbs, reference: &str, count: usize, evaluated: bool) {
         let receipt = verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(reference.into()),
                     text: format!("Evidence {index} {}", "\\\"🙂\u{202e}\u{1b}\n".repeat(80)),
                     refs: Vec::new(),

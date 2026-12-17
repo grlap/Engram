@@ -402,11 +402,14 @@ fn parse_retiring_target(
     Ok(ProjectMemoryRetiringTargetChange::Set { target })
 }
 
-/// `note`: one finding on held open work or late evidence on completed work.
+/// `note`: one finding on held open work, a portable planning decision on
+/// open work, or late evidence on completed work.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NoteInput {
     #[serde(default)]
     pub status: bool,
+    #[serde(default)]
+    pub decision: bool,
     pub work_ref: Option<String>,
     pub text: String,
     pub refs: Vec<String>,

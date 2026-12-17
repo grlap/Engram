@@ -52,6 +52,27 @@ pub(super) fn capture_on(
     profile: &ExportProfile,
     ids: BTreeSet<WorkId>,
 ) -> Result<TaskDocumentCapture, StoreError> {
+    capture_on_inner(connection, project, profile, ids, true)
+}
+
+/// Selected capture for internal admission/recapture callers that discard
+/// `NoteOmissions`, avoiding enumeration of excluded private notes and gates.
+pub(super) fn capture_on_without_omissions(
+    connection: &Connection,
+    project: &ProjectId,
+    profile: &ExportProfile,
+    ids: BTreeSet<WorkId>,
+) -> Result<TaskDocumentCapture, StoreError> {
+    capture_on_inner(connection, project, profile, ids, false)
+}
+
+fn capture_on_inner(
+    connection: &Connection,
+    project: &ProjectId,
+    profile: &ExportProfile,
+    ids: BTreeSet<WorkId>,
+    collect_omissions: bool,
+) -> Result<TaskDocumentCapture, StoreError> {
     baseline::validate_note_selection(connection, project, profile.include_notes)?;
     let entries = baseline::entries(connection, project, ids.iter().copied())?;
     let mut documents = BTreeMap::new();
@@ -70,13 +91,13 @@ pub(super) fn capture_on(
                         return Err(TaskSyncRefusal::OriginMismatch
                             .invalid("selected task belongs to another project"));
                     }
-                    let (document, _) = capture_document_on(
+                    let (document, _) = capture_document_inner(
                         connection,
                         item,
                         profile.include_notes,
                         profile.origin_machine.as_deref(),
                         false,
-                        &mut omissions,
+                        collect_omissions.then_some(&mut omissions),
                         &mut activity_omissions,
                     )?;
                     CapturedTask::Present(Box::new(document))
@@ -103,57 +124,78 @@ pub(in crate::storage::work) fn capture_document_on(
     omissions: &mut NoteOmissions,
     activity_omissions: &mut NoteOmissions,
 ) -> Result<(TaskDocument, bool), StoreError> {
+    capture_document_inner(
+        connection,
+        item,
+        include_notes,
+        machine,
+        comparison,
+        Some(omissions),
+        activity_omissions,
+    )
+}
+
+pub(in crate::storage::work) fn capture_document_without_omissions_on(
+    connection: &Connection,
+    item: WorkItem,
+    include_notes: bool,
+    machine: Option<&str>,
+    comparison: bool,
+    activity_omissions: &mut NoteOmissions,
+) -> Result<(TaskDocument, bool), StoreError> {
+    capture_document_inner(
+        connection,
+        item,
+        include_notes,
+        machine,
+        comparison,
+        None,
+        activity_omissions,
+    )
+}
+
+fn capture_document_inner(
+    connection: &Connection,
+    item: WorkItem,
+    include_notes: bool,
+    machine: Option<&str>,
+    comparison: bool,
+    omissions: Option<&mut NoteOmissions>,
+    activity_omissions: &mut NoteOmissions,
+) -> Result<(TaskDocument, bool), StoreError> {
     let id = item.work_id;
     if (item.origin == crate::WorkOrigin::Imported) != item.source_snapshot_id.is_some() {
         return Err(TaskSyncRefusal::OriginMismatch
             .invalid("task export refuses inconsistent work origin and source snapshot binding"));
     }
-    let positioned_events = query::canonical_work_event_records_with_positions_for_item(
-        connection,
-        &item.project_id,
-        id,
-    )?;
-    let lifecycle_events: Vec<(i64, crate::ObjectId, crate::WorkEvent)> = positioned_events
-        .iter()
-        .filter(|(_, _, event)| {
-            matches!(
-                event.transition,
-                crate::WorkTransition::Completed { .. }
-                    | crate::WorkTransition::CompletionReported { .. }
-                    | crate::WorkTransition::Reopened { .. }
-            )
-        })
-        .cloned()
-        .collect();
-    query::verify_completion_lifecycle_events_against_durable(
-        connection,
-        &item.project_id,
-        id,
-        &lifecycle_events,
-    )
-    .map_err(origin::classify_binding)?;
-    let verified_durable_bounds = query::verify_restored_projection_dense_coverage(connection, id)
-        .map_err(origin::classify_binding)?;
-    let event_records: Vec<(crate::ObjectId, crate::WorkEvent)> = positioned_events
-        .into_iter()
-        .map(|(_, object_id, event)| (object_id, event))
-        .collect();
-    let shared_activity = activity::capture(
+    let collect_omissions = omissions.is_some();
+    let shared_activity = activity::capture_from_projection(
         connection,
         &item,
-        &event_records,
         machine,
         comparison,
-        activity_omissions,
+        collect_omissions.then_some(activity_omissions),
     )
     .map_err(origin::classify_binding)?;
-    let events = event_records
-        .into_iter()
-        .map(|(_, event)| event)
-        .collect::<Vec<_>>();
     let prerequisites = query::load_prerequisite_projection_ids(connection, id)?;
-    let native_disposal_reason =
-        graph_snapshot::current_disposal_reason_indexed(connection, id, item.lifecycle, &events)?;
+    let native_disposal_reason = if matches!(
+        item.lifecycle,
+        crate::WorkLifecycle::Cancelled | crate::WorkLifecycle::Superseded
+    ) {
+        let latest_disposal = super::super::sync_projections::load_latest_disposal_event_for_item(
+            connection,
+            id,
+            item.lifecycle,
+        )?;
+        graph_snapshot::current_disposal_reason_indexed(
+            connection,
+            id,
+            item.lifecycle,
+            latest_disposal.as_slice(),
+        )?
+    } else {
+        None
+    };
     let reconciled = super::shared_disposal::reconciled_disposal_on(connection, &item)?;
     let (effective_lifecycle, effective_superseded_by, disposal_reason) =
         if let Some(reconciled) = reconciled {
@@ -165,18 +207,39 @@ pub(in crate::storage::work) fn capture_document_on(
         } else {
             (item.lifecycle, item.superseded_by, native_disposal_reason)
         };
-    let completion =
-        graph_snapshot::original_completion_from_events_indexed(connection, &item, &events)?
+    let completion = if item.lifecycle == crate::WorkLifecycle::Completed {
+        let verified_durable_bounds =
+            query::verify_restored_projection_dense_coverage(connection, id)
+                .map_err(origin::classify_binding)?;
+        let latest_completion =
+            query::latest_verified_completion_event_for_item(connection, &item.project_id, id)
+                .map_err(origin::classify_binding)?;
+        if latest_completion.as_ref().is_some_and(|(_, event)| {
+            matches!(event.transition, crate::WorkTransition::Reopened { .. })
+        }) {
+            return Err(origin::classify_binding(StoreError::InvalidWorkProjection(
+                "completed work item has reopen as latest lifecycle event".into(),
+            )));
+        }
+        let latest_position = latest_completion.as_ref().map(|(position, _)| *position);
+        let latest_events = latest_completion
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>();
+        graph_snapshot::original_completion_from_events_indexed(connection, &item, &latest_events)?
             .map(|original| {
                 super::shared::completion_for_exchange(
                     connection,
                     &item,
                     &original,
                     &verified_durable_bounds,
-                    lifecycle_events.last().map(|(position, _, _)| *position),
+                    latest_position,
                 )
             })
-            .transpose()?;
+            .transpose()?
+    } else {
+        None
+    };
     let mut blockers = query::load_active_blocker_projections(connection, id)?
         .into_iter()
         .map(|blocker| SharedBlocker {
@@ -190,20 +253,31 @@ pub(in crate::storage::work) fn capture_document_on(
     blockers.sort_by(|a, b| a.blocker_id.cmp(&b.blocker_id));
     let mut stored_notes_included = false;
     let shared_notes = if include_notes || comparison {
-        let (notes, stored_inclusion) = notes::capture(
-            connection,
-            &item,
-            machine,
-            include_notes,
-            comparison,
-            omissions,
-        )
+        let (notes, stored_inclusion) = match omissions {
+            Some(omissions) => notes::capture(
+                connection,
+                &item,
+                machine,
+                include_notes,
+                comparison,
+                omissions,
+            ),
+            None => notes::capture_without_omissions(
+                connection,
+                &item,
+                machine,
+                include_notes,
+                comparison,
+            ),
+        }
         .map_err(origin::classify_binding)?;
         stored_notes_included = stored_inclusion;
         notes
     } else {
         Vec::new()
     };
+    let shared_decisions =
+        notes::capture_decisions(connection, &item).map_err(origin::classify_binding)?;
     Ok((
         TaskDocument {
             id,
@@ -227,6 +301,7 @@ pub(in crate::storage::work) fn capture_document_on(
             disposal_reason,
             completion,
             notes: shared_notes,
+            decisions: shared_decisions,
             activity: shared_activity,
         },
         stored_notes_included,

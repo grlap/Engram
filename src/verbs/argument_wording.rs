@@ -210,10 +210,15 @@ static REGISTERED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
         crate::work_service::UNKNOWN_EVALUATION_REFUSAL,
         crate::work_service::READ_RUN_EVIDENCE_REMEDY,
         crate::work_service::MEASURE_SOURCE_ID_REMEDY,
+        crate::work_service::DECISION_WITH_STATUS_REFUSAL,
+        crate::work_service::DECISION_WITH_REFS_REFUSAL,
+        crate::work_service::UNAVAILABLE_DECISION_OR_NOTE_REFUSAL,
         crate::verbs::error_rendering::remedies::CATALOG_CURSOR_REMEDY,
         crate::verbs::error_rendering::remedies::SHOW_CURSOR_REMEDY,
         crate::verbs::error_rendering::remedies::CRITERION_LINK_REMEDY,
         crate::verbs::error_rendering::remedies::PEER_DECOMPOSITION_REMEDY,
+        crate::verbs::error_rendering::remedies::LOCAL_HISTORY_RECORD_REMEDY,
+        crate::verbs::error_rendering::remedies::UNAVAILABLE_REMOTE_RECORD_REMEDY,
         crate::domain::GATE_INPUT_TOO_LARGE_REMEDY,
     ];
     twins

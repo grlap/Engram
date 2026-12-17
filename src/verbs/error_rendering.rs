@@ -9,7 +9,8 @@ use crate::{
 };
 use chrono::Utc;
 use remedies::{
-    CATALOG_CURSOR_REMEDY, CRITERION_LINK_REMEDY, PEER_DECOMPOSITION_REMEDY, SHOW_CURSOR_REMEDY,
+    CATALOG_CURSOR_REMEDY, CRITERION_LINK_REMEDY, LOCAL_HISTORY_RECORD_REMEDY,
+    PEER_DECOMPOSITION_REMEDY, SHOW_CURSOR_REMEDY, UNAVAILABLE_REMOTE_RECORD_REMEDY,
     project_memory_remedy,
 };
 use serde_json::{Value, json};
@@ -167,10 +168,27 @@ pub fn store_error_value(error: &StoreError) -> Value {
             reason,
             candidates,
             more,
-        } => json!({
-            "reason": reason, "candidates": candidates, "more": more,
-            "remedy": "use the complete locator printed beside the note",
-        }),
+            kind,
+        } => {
+            let remedy = match kind {
+                crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous => {
+                    "use the complete locator printed beside the note"
+                }
+                crate::storage::WorkNoteReferenceFailureKind::LocalHistoryOnly => {
+                    LOCAL_HISTORY_RECORD_REMEDY.cli
+                }
+                crate::storage::WorkNoteReferenceFailureKind::UnavailableRemoteRecord => {
+                    UNAVAILABLE_REMOTE_RECORD_REMEDY.cli
+                }
+                crate::storage::WorkNoteReferenceFailureKind::UnavailableRestrictedTask => {
+                    remedies::UNAVAILABLE_RESTRICTED_TASK_REMEDY
+                }
+            };
+            json!({
+                "reason": reason, "candidates": candidates, "more": more,
+                "remedy": remedy,
+            })
+        }
         StoreError::WorkCriterionLinkInvalid { criterion, reason } => {
             let mut details = json!({
                 "reason": reason,

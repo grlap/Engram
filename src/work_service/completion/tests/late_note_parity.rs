@@ -232,6 +232,7 @@ fn an_interrupted_restored_late_note_recovers_only_its_own_content() {
             .protocol_basis(&store, true, false, Some(root.work_id), at(second))
             .expect("note basis");
         let note = WorkNoteIntent {
+            decision: false,
             status: false,
             summary: attempted,
             refs: &refs,

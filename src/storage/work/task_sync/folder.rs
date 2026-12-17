@@ -718,23 +718,16 @@ fn conflicting_documents_for(
     incoming: &TaskTree,
     ids: &std::collections::BTreeSet<WorkId>,
 ) -> Result<String, StoreError> {
-    let local = local
-        .tasks
-        .iter()
-        .map(|task| (task.id, task))
-        .collect::<BTreeMap<_, _>>();
-    let incoming = incoming
-        .tasks
-        .iter()
-        .map(|task| (task.id, task))
-        .collect::<BTreeMap<_, _>>();
+    let _ = (local, incoming);
     let mut count = 0;
     let mut conflicts = Vec::new();
     for &id in ids {
         count += 1;
         if conflicts.len() < super::folder_admission::NAMED_CONFLICT_LIMIT {
             conflicts.push(serde_json::json!({
-                "task": id, "local": local.get(&id), "incoming": incoming.get(&id),
+                "task": id,
+                "operands_omitted": "metadata_only",
+                "next": "inspect the retained local and incoming comparison inputs",
             }));
         }
     }
@@ -759,11 +752,25 @@ fn apply_planned_changes(
     idempotency_key: &str,
     request_hash: &ObjectId,
 ) -> Result<TaskSyncImportResult, StoreError> {
-    let application = super::folder_admission::apply_plan(
+    // Budget against this host's own enrolled publication alias (never a peer
+    // rendering alias substituted during import); an unset local alias reserves
+    // the maximum permitted 64-byte alias width.
+    let latest_profiles = super::folder_head::latest_profiles_on(transaction, request.project)?;
+    let local_origin_machine = latest_profiles
+        .iter()
+        .find(|profile| profile.include_notes == request.profile.include_notes)
+        .or_else(|| latest_profiles.first())
+        .and_then(|profile| profile.origin_machine.clone());
+    let publication_profile = ExportProfile {
+        include_notes: request.profile.include_notes,
+        origin_machine: local_origin_machine,
+    };
+    let application = super::folder_admission::apply_plan_with_profile(
         transaction,
         plan,
         current,
         request.tree,
+        &publication_profile,
         request.actor,
         request.now,
     )?;
@@ -848,6 +855,7 @@ fn apply_planned_changes(
         WorkId,
         (
             Vec<crate::task_sync::notes::SharedNote>,
+            Option<Vec<crate::task_sync::notes::SharedDecision>>,
             Option<crate::task_sync::activity::ActivityMap>,
         ),
     >::new();
@@ -870,41 +878,41 @@ fn apply_planned_changes(
             }
             let item = super::super::query::load_work_item(transaction, before.id)?;
             let notes = if request.profile.include_notes {
-                let mut note_omissions = crate::task_sync::notes::NoteOmissions::default();
                 super::notes::capture_candidates_without_supersession(
                     transaction,
                     &item,
                     request.profile.origin_machine.as_deref(),
                     true,
                     false,
-                    &mut note_omissions,
                 )
                 .map_err(super::origin::classify_binding)?
                 .0
             } else {
                 Vec::new()
             };
-            let activity = if unrestricting {
-                let records = super::super::query::canonical_work_event_records_for_item(
-                    transaction,
-                    item.work_id,
-                )?;
-                let mut activity_omissions = crate::task_sync::notes::NoteOmissions::default();
+            let decisions = if unrestricting {
                 Some(
-                    super::activity::capture(
+                    super::notes::capture_decisions_for_item(transaction, &item, true)
+                        .map_err(super::origin::classify_binding)?,
+                )
+            } else {
+                None
+            };
+            let activity = if unrestricting {
+                Some(
+                    super::activity::capture_from_projection(
                         transaction,
                         &item,
-                        &records,
                         request.profile.origin_machine.as_deref(),
                         false,
-                        &mut activity_omissions,
+                        None,
                     )
                     .map_err(super::origin::classify_binding)?,
                 )
             } else {
                 None
             };
-            admitted_pre_baseline_disclosure.insert(before.id, (notes, activity));
+            admitted_pre_baseline_disclosure.insert(before.id, (notes, decisions, activity));
         }
         Ok(())
     })?;
@@ -924,6 +932,9 @@ fn apply_planned_changes(
                 let shared_notes = prior
                     .as_ref()
                     .map_or_else(|| task.notes.clone(), |shared| shared.notes.clone());
+                let shared_decisions = prior
+                    .as_ref()
+                    .map_or_else(|| task.decisions.clone(), |shared| shared.decisions.clone());
                 let shared_activity =
                     prior.map_or_else(|| task.activity.clone(), |shared| shared.activity);
                 *task = (*local
@@ -934,6 +945,11 @@ fn apply_planned_changes(
                     shared_notes
                 } else {
                     Vec::new()
+                };
+                task.decisions = if crate::task_sync::notes::restricted(&task.labels) {
+                    Vec::new()
+                } else {
+                    shared_decisions
                 };
                 task.activity = shared_activity;
             }
@@ -959,9 +975,15 @@ fn apply_planned_changes(
                 } else {
                     Vec::new()
                 };
+                support.decisions = if crate::task_sync::notes::restricted(&support.labels) {
+                    Vec::new()
+                } else {
+                    prior.decisions
+                };
                 support.activity = prior.activity;
             } else {
                 support.notes.clear();
+                support.decisions.clear();
                 support.activity.clear();
             }
             members.insert(id, support);
@@ -1065,13 +1087,22 @@ fn apply_planned_changes(
                 if !crate::task_sync::notes::restricted(&outgoing.labels) {
                     let pre_baseline = admitted_pre_baseline_disclosure.get(&task.id);
                     let before_notes =
-                        pre_baseline.map(|(notes, _)| notes.as_slice()).or_else(|| {
+                        pre_baseline
+                            .map(|(notes, _, _)| notes.as_slice())
+                            .or_else(|| {
+                                previous_tasks
+                                    .get(&task.id)
+                                    .map(|before| before.notes.as_slice())
+                            });
+                    let before_decisions = pre_baseline
+                        .and_then(|(_, decisions, _)| decisions.as_deref())
+                        .or_else(|| {
                             previous_tasks
                                 .get(&task.id)
-                                .map(|before| before.notes.as_slice())
+                                .map(|before| before.decisions.as_slice())
                         });
                     let before_activity = pre_baseline
-                        .and_then(|(_, activity)| activity.as_ref())
+                        .and_then(|(_, _, activity)| activity.as_ref())
                         .or_else(|| previous_tasks.get(&task.id).map(|before| &before.activity));
                     if let Some(before_notes) = before_notes {
                         let old = baseline_tasks
@@ -1092,6 +1123,26 @@ fn apply_planned_changes(
                             })
                             .cloned();
                         super::shared::merge_notes(&mut outgoing.notes, unshared)?;
+                    }
+                    if let Some(before_decisions) = before_decisions {
+                        let old = baseline_tasks
+                            .as_ref()
+                            .and_then(|tasks| tasks.get(&task.id));
+                        let shared_decision_ids = old.map(|old| {
+                            old.decisions
+                                .iter()
+                                .map(|decision| &decision.id)
+                                .collect::<std::collections::HashSet<_>>()
+                        });
+                        let unshared = before_decisions
+                            .iter()
+                            .filter(|decision| {
+                                !shared_decision_ids
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(&decision.id))
+                            })
+                            .cloned();
+                        super::shared::merge_decisions(&mut outgoing.decisions, unshared)?;
                     }
                     if let Some(before_activity) = before_activity {
                         super::shared::merge_activity(

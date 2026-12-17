@@ -120,6 +120,10 @@ const CORE_RECEIPTS: &[(&str, Receipt)] = &[
         Receipt::Decoded(decode::<WorkNoteCapture>),
     ),
     (
+        "record_work_planning_decision",
+        Receipt::Decoded(decode::<WorkNoteCapture>),
+    ),
+    (
         "reject_required_child",
         Receipt::Decoded(decode::<RejectRequiredChildReceipt>),
     ),

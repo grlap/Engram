@@ -17,6 +17,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 pub(super) fn capture(
     connection: &Connection,
     item: &WorkItem,
@@ -27,58 +28,229 @@ pub(super) fn capture(
 ) -> Result<ActivityMap, StoreError> {
     let mut activity = super::shared::retained_for_activity_capture(connection, item)?
         .map_or_else(ActivityMap::new, |task| task.activity);
-    if !comparison {
-        // Previously retained native episodes keep their original aliases even
-        // in a planning-only export. An unwitnessed episode stays private.
-        let mut published_alias_by_id = std::collections::HashMap::<ObjectId, String>::new();
-        for (alias, entries) in &activity {
-            for id in entries.keys() {
-                published_alias_by_id
-                    .entry(id.clone())
-                    .or_insert_with(|| alias.clone());
-            }
-        }
-        let local_episodes = native(item, records, "")?;
-        for (id, base_notice) in local_episodes {
-            let published_alias = published_alias_by_id.get(&id);
-            if let Some(previous) = published_alias
-                && machine.is_some_and(|requested| requested != previous)
-            {
-                return Err(TaskSyncRefusal::DivergentPlanning.invalid("shared_identity: a retained native episode cannot change its origin-machine alias"));
-            }
-            let Some(alias) = published_alias.map(String::as_str).or(machine) else {
-                continue;
-            };
-            let mut notice = base_notice;
-            alias.clone_into(&mut notice.origin_machine);
-            let entries = activity.entry(alias.to_owned()).or_default();
-            if let Some(retained) = entries.get(&id) {
-                crate::task_sync::shared::advance(retained, &notice)
-                    .map_err(super::shared::refusal)?;
-            }
-            entries.insert(id, notice);
-        }
-        for entries in activity.values_mut() {
-            entries.retain(|_, notice| {
-                if let Some(reason) = exclusion(notice, &item.labels) {
-                    omissions.omit(reason);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        activity.retain(|_, entries| !entries.is_empty());
+    if !comparison && (machine.is_some() || !activity.is_empty()) {
+        apply_native_activity(item, records, machine, &mut activity, Some(omissions), true)?;
     }
     Ok(activity)
 }
 
-fn operator_acquisition(event: &WorkEvent) -> bool {
+/// Captures shared activity while deferring `work_activity_events` reads until
+/// an origin-machine alias exists or a retained episode ID actually belongs to
+/// this host's local activity history. Both counted and omission-free capture
+/// paths read strictly from the `work_activity_events_shareable` partial index
+/// so excluded-author claim/release history incurs zero event decodes; when
+/// `omissions` is `Some` and a machine alias is active, per-reason omission
+/// counts for excluded native episodes are added in O(1) from
+/// `work_activity_excluded_counts`.
+pub(super) fn capture_from_projection(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    comparison: bool,
+    omissions: Option<&mut NoteOmissions>,
+) -> Result<ActivityMap, StoreError> {
+    capture_from_projection_inner(connection, item, machine, comparison, omissions, true)
+}
+
+/// Same as [`capture_from_projection`] without the clean-baseline shortcut, used
+/// by post-apply recapture backstops after `baseline::append_retiring` has
+/// already written the incoming document inside the current transaction.
+pub(super) fn capture_from_projection_uncached(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    comparison: bool,
+    omissions: Option<&mut NoteOmissions>,
+) -> Result<ActivityMap, StoreError> {
+    capture_from_projection_inner(connection, item, machine, comparison, omissions, false)
+}
+
+fn capture_from_projection_inner(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    comparison: bool,
+    mut omissions: Option<&mut NoteOmissions>,
+    allow_clean_baseline_shortcut: bool,
+) -> Result<ActivityMap, StoreError> {
+    if !comparison {
+        let is_restricted = crate::task_sync::notes::restricted(&item.labels);
+        if is_restricted && omissions.is_none() {
+            return Ok(ActivityMap::new());
+        }
+        if allow_clean_baseline_shortcut && !is_restricted {
+            match super::shared::clean_baseline_activity_if_current(connection, item, machine)? {
+                super::shared::CleanLocalActivity::BaselineCovers(mut clean_activity) => {
+                    filter_activity_exclusions(item, &mut clean_activity, omissions.as_deref_mut());
+                    add_excluded_activity_omissions(
+                        connection,
+                        item,
+                        machine,
+                        omissions.as_deref_mut(),
+                    )?;
+                    return Ok(clean_activity);
+                }
+                super::shared::CleanLocalActivity::NoLocalShareable => {
+                    let mut activity =
+                        super::shared::retained_for_activity_capture(connection, item)?
+                            .map_or_else(ActivityMap::new, |task| task.activity);
+                    filter_activity_exclusions(item, &mut activity, omissions.as_deref_mut());
+                    add_excluded_activity_omissions(
+                        connection,
+                        item,
+                        machine,
+                        omissions.as_deref_mut(),
+                    )?;
+                    return Ok(activity);
+                }
+                super::shared::CleanLocalActivity::NeedsReplay => {}
+            }
+        }
+    }
+    let mut activity = super::shared::retained_for_activity_capture(connection, item)?
+        .map_or_else(ActivityMap::new, |task| task.activity);
+    if comparison {
+        return Ok(activity);
+    }
+    let needs_local_replay = machine.is_some()
+        || (!activity.is_empty()
+            && super::super::sync_projections::has_any_activity_event_for_item(
+                connection,
+                item.work_id,
+                activity.values().flat_map(|entries| entries.keys()),
+            )?);
+    if !needs_local_replay {
+        filter_activity_exclusions(item, &mut activity, omissions.as_deref_mut());
+        return Ok(activity);
+    }
+    let records = super::super::sync_projections::load_shareable_activity_events_for_item_labeled(
+        connection,
+        item.work_id,
+        "activity_events",
+    )?;
+    apply_native_activity(
+        item,
+        &records,
+        machine,
+        &mut activity,
+        omissions.as_deref_mut(),
+        false,
+    )?;
+    add_excluded_activity_omissions(connection, item, machine, omissions.as_deref_mut())?;
+    Ok(activity)
+}
+
+fn add_excluded_activity_omissions(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    omissions: Option<&mut NoteOmissions>,
+) -> Result<(), StoreError> {
+    if let Some(omissions) = omissions
+        && machine.is_some()
+    {
+        let excluded_counts =
+            super::super::sync_projections::load_excluded_activity_counts_for_item(
+                connection,
+                item.work_id,
+            )?;
+        if !excluded_counts.is_empty() {
+            let is_restricted = crate::task_sync::notes::restricted(&item.labels);
+            for (reason, count) in excluded_counts {
+                if is_restricted {
+                    omissions.omit_many("restricted-task", count);
+                } else {
+                    omissions.omit_many(&reason, count);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filter_activity_exclusions(
+    item: &WorkItem,
+    activity: &mut ActivityMap,
+    mut omissions: Option<&mut NoteOmissions>,
+) {
+    for entries in activity.values_mut() {
+        entries.retain(|_, notice| {
+            if let Some(reason) = exclusion(notice, &item.labels) {
+                if let Some(omissions) = omissions.as_deref_mut() {
+                    omissions.omit(reason);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    activity.retain(|_, entries| !entries.is_empty());
+}
+
+fn apply_native_activity(
+    item: &WorkItem,
+    records: &[(ObjectId, WorkEvent)],
+    machine: Option<&str>,
+    activity: &mut ActivityMap,
+    omissions: Option<&mut NoteOmissions>,
+    count_native_author_exclusions: bool,
+) -> Result<(), StoreError> {
+    // Previously retained native episodes keep their original aliases even
+    // in a planning-only export. An unwitnessed episode stays private.
+    let mut published_alias_by_id = std::collections::HashMap::<ObjectId, String>::new();
+    for (alias, entries) in activity.iter() {
+        for id in entries.keys() {
+            published_alias_by_id
+                .entry(id.clone())
+                .or_insert_with(|| alias.clone());
+        }
+    }
+    let local_episodes = native(item, records, "")?;
+    for (id, base_notice) in local_episodes {
+        let published_alias = published_alias_by_id.get(&id);
+        if let Some(previous) = published_alias
+            && machine.is_some_and(|requested| requested != previous)
+        {
+            return Err(TaskSyncRefusal::DivergentPlanning.invalid(
+                "shared_identity: a retained native episode cannot change its origin-machine alias",
+            ));
+        }
+        let Some(alias) = published_alias.map(String::as_str).or(machine) else {
+            continue;
+        };
+        if !count_native_author_exclusions
+            && published_alias.is_none()
+            && crate::task_sync::notes::author_exclusion(&base_notice.actor.actor_id)
+                .or_else(|| {
+                    crate::task_sync::notes::author_exclusion(&base_notice.actor.actor_kind)
+                })
+                .is_some()
+        {
+            // Statically author-excluded native episodes (including an excluded
+            // `HandedOff` successor kept in the shareable index to close its
+            // shareable predecessor) are counted once in O(1) via
+            // `work_activity_excluded_counts`.
+            continue;
+        }
+        let mut notice = base_notice;
+        alias.clone_into(&mut notice.origin_machine);
+        let entries = activity.entry(alias.to_owned()).or_default();
+        if let Some(retained) = entries.get(&id) {
+            crate::task_sync::shared::advance(retained, &notice).map_err(super::shared::refusal)?;
+        }
+        entries.insert(id, notice);
+    }
+    filter_activity_exclusions(item, activity, omissions);
+    Ok(())
+}
+
+pub(in crate::storage::work) fn operator_acquisition(event: &WorkEvent) -> bool {
     event.actor.source_tool.as_deref() == Some(crate::domain::CLAIM_TRANSFER_SOURCE_TOOL)
         && event.actor.actor_kind == "host_operator"
 }
 
-pub(super) fn successor_action(transition: &WorkTransition) -> bool {
+pub(in crate::storage::work) fn successor_action(transition: &WorkTransition) -> bool {
     matches!(
         transition,
         WorkTransition::ClaimRenewed { .. }
@@ -88,33 +260,41 @@ pub(super) fn successor_action(transition: &WorkTransition) -> bool {
     )
 }
 
+pub(in crate::storage::work) fn matches_pending_successor(
+    pending: &WorkClaim,
+    event: &WorkEvent,
+) -> bool {
+    pending.work_id == event.work_id
+        && Some(pending.run_id) == event.run_id
+        && event.actor.session_id.as_ref() == Some(&pending.holder)
+        && event.claim.as_ref().is_some_and(|claim| {
+            claim.claim_id == pending.claim_id
+                && claim.fence == pending.fence
+                && claim.holder == pending.holder
+        })
+}
+
 /// Both local publication and the foreign witness use the first worker-authored
 /// action at the transferred fence to identify the start.
 #[derive(Default)]
-pub(super) struct PendingSuccessor(Option<WorkClaim>);
+pub(in crate::storage::work) struct PendingSuccessor(Option<WorkClaim>);
 
 impl PendingSuccessor {
-    pub(super) fn waiting_claim(&self) -> Option<&WorkClaim> {
+    pub(in crate::storage::work) fn waiting_claim(&self) -> Option<&WorkClaim> {
         self.0.as_ref()
     }
 
-    pub(super) fn observe(&mut self, event: &WorkEvent) -> Option<WorkClaim> {
+    pub(in crate::storage::work) fn observe(&mut self, event: &WorkEvent) -> Option<WorkClaim> {
         match &event.transition {
             WorkTransition::Claimed { claim, .. } => {
                 self.0 = operator_acquisition(event).then(|| claim.clone());
             }
             transition
                 if successor_action(transition)
-                    && self.0.as_ref().is_some_and(|pending| {
-                        pending.work_id == event.work_id
-                            && Some(pending.run_id) == event.run_id
-                            && event.actor.session_id.as_ref() == Some(&pending.holder)
-                            && event.claim.as_ref().is_some_and(|claim| {
-                                claim.claim_id == pending.claim_id
-                                    && claim.fence == pending.fence
-                                    && claim.holder == pending.holder
-                            })
-                    }) =>
+                    && self
+                        .0
+                        .as_ref()
+                        .is_some_and(|pending| matches_pending_successor(pending, event)) =>
             {
                 return self.0.take();
             }
@@ -130,17 +310,18 @@ impl PendingSuccessor {
     }
 }
 
-struct NativeReplay<'a> {
+pub(super) struct NativeReplay<'a> {
     item: &'a WorkItem,
     machine: &'a str,
     entries: std::collections::BTreeMap<ObjectId, ActivityNotice>,
     current: Option<(ObjectId, WorkClaim)>,
     pending: PendingSuccessor,
     history: Option<std::collections::HashMap<(ObjectId, ObjectId), ActivityNotice>>,
+    shareable_entries: usize,
 }
 
 impl<'a> NativeReplay<'a> {
-    fn new(item: &'a WorkItem, machine: &'a str, record_history: bool) -> Self {
+    pub(super) fn new(item: &'a WorkItem, machine: &'a str, record_history: bool) -> Self {
         Self {
             item,
             machine,
@@ -148,15 +329,25 @@ impl<'a> NativeReplay<'a> {
             current: None,
             pending: PendingSuccessor::default(),
             history: record_history.then(std::collections::HashMap::new),
+            shareable_entries: 0,
         }
     }
 
-    fn step(&mut self, id: &ObjectId, event: &WorkEvent) -> Result<(), StoreError> {
+    pub(super) fn shareable_entry_count(&self) -> usize {
+        self.shareable_entries
+    }
+
+    pub(super) fn into_entries(self) -> std::collections::BTreeMap<ObjectId, ActivityNotice> {
+        self.entries
+    }
+
+    pub(super) fn step(&mut self, id: &ObjectId, event: &WorkEvent) -> Result<(), StoreError> {
         #[cfg(test)]
         ACTIVITY_EVENT_VISITS.with(|count| count.set(count.get().saturating_add(1)));
         if event.project_id != self.item.project_id || event.work_id != self.item.work_id {
             return Err(invalid("activity event belongs to another task"));
         }
+        let len_before = self.entries.len();
         if let Some(claim) = self.pending.observe(event) {
             start(
                 &mut self.entries,
@@ -167,7 +358,16 @@ impl<'a> NativeReplay<'a> {
                 self.machine,
                 self.history.as_mut(),
             )?;
+            if self.entries.len() > len_before
+                && self
+                    .entries
+                    .get(id)
+                    .is_some_and(|notice| exclusion(notice, &self.item.labels).is_none())
+            {
+                self.shareable_entries = self.shareable_entries.saturating_add(1);
+            }
         }
+        let len_before = self.entries.len();
         match &event.transition {
             WorkTransition::Claimed { claim, .. } => {
                 if operator_acquisition(event) {
@@ -271,6 +471,14 @@ impl<'a> NativeReplay<'a> {
             | WorkTransition::Reopened { .. }
             | WorkTransition::ReconciliationHoldAbandoned { .. } => {}
         }
+        if self.entries.len() > len_before
+            && self
+                .entries
+                .get(id)
+                .is_some_and(|notice| exclusion(notice, &self.item.labels).is_none())
+        {
+            self.shareable_entries = self.shareable_entries.saturating_add(1);
+        }
         Ok(())
     }
 }
@@ -312,11 +520,43 @@ pub(super) fn advance_known_native(
     if task.activity.is_empty() {
         return Ok(());
     }
+    // Terminal episodes (`Released`, `Finished`, `Abandoned`) never advance further
+    // in `NativeReplay`, so probe only open `Started` episode IDs and avoid loading
+    // excluded local activity events when every matched local episode is shareable.
+    let started_ids: Vec<&ObjectId> = task
+        .activity
+        .values()
+        .flat_map(|entries| entries.iter())
+        .filter_map(|(id, notice)| (notice.state == ActivityState::Started).then_some(id))
+        .collect();
+    if started_ids.is_empty() {
+        return Ok(());
+    }
+    let probe = super::super::sync_projections::probe_activity_echoes_for_item(
+        connection,
+        task.id,
+        started_ids.iter().copied(),
+    )?;
+    let records = match probe {
+        super::super::sync_projections::ActivityEchoProbe::None => return Ok(()),
+        super::super::sync_projections::ActivityEchoProbe::ShareableOnly => {
+            super::super::sync_projections::load_shareable_activity_events_for_item_labeled(
+                connection,
+                task.id,
+                "advance_known_native",
+            )?
+        }
+        super::super::sync_projections::ActivityEchoProbe::IncludesNonShareable => {
+            super::super::sync_projections::load_activity_events_for_item(connection, task.id)?
+        }
+    };
     let item = super::super::query::load_work_item(connection, task.id)?;
-    let records = super::super::query::canonical_work_event_records_for_item(connection, task.id)?;
     let local_episodes = native(&item, &records, "")?;
     for (alias, entries) in &mut task.activity {
         for (id, retained) in entries.iter_mut() {
+            if retained.state != ActivityState::Started {
+                continue;
+            }
             if let Some(base) = local_episodes.get(id) {
                 let mut notice = base.clone();
                 notice.origin_machine.clone_from(alias);

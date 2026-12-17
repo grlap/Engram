@@ -93,6 +93,7 @@ fn tree(count: usize) -> TaskTree {
             disposal_reason: None,
             completion: None,
             notes: Vec::new(),
+            decisions: Vec::new(),
             activity: BTreeMap::new(),
         })
         .collect();

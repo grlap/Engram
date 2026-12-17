@@ -139,7 +139,9 @@ pub(crate) use projection::normalize_actor_context;
 pub(crate) use served_root::FAIL_NEXT_SERVED_ROOT_READ;
 mod propose;
 mod record_windows;
-pub(crate) use record_windows::ASSESSMENT_CONTINUATION_REFUSAL;
+pub(crate) use record_windows::{
+    ASSESSMENT_CONTINUATION_REFUSAL, UNAVAILABLE_DECISION_OR_NOTE_REFUSAL,
+};
 mod imported_evidence;
 mod note_admission;
 mod service;
@@ -453,9 +455,23 @@ struct WorkProtocolIntent<'a, T> {
 pub(crate) struct WorkNoteIntent<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) status: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) decision: bool,
     pub(crate) summary: &'a str,
     pub(crate) refs: &'a [String],
 }
+
+pub(crate) const DECISION_WITH_STATUS_REFUSAL: crate::argument_names::Twin =
+    crate::argument_names::Twin {
+        cli: "--decision cannot be combined with --status",
+        mcp: "decision cannot be combined with status",
+    };
+
+pub(crate) const DECISION_WITH_REFS_REFUSAL: crate::argument_names::Twin =
+    crate::argument_names::Twin {
+        cli: "--decision cannot be combined with --ref",
+        mcp: "decision cannot be combined with refs",
+    };
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct WorkProtocolBasis {

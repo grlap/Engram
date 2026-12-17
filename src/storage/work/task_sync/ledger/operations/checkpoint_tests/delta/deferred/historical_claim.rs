@@ -43,6 +43,11 @@ fn historical_claim_defers_replays_and_survives_projection_rebuild() {
             rusqlite::params![id, object.key().as_str()],
         )
         .unwrap();
+        tx.execute(
+            "UPDATE work_activity_events SET event_id=?2 WHERE event_id=?1",
+            rusqlite::params![id, object.key().as_str()],
+        )
+        .unwrap();
         assert_eq!(
             tx.execute("DELETE FROM objects WHERE object_id=?1", [&id])
                 .unwrap(),

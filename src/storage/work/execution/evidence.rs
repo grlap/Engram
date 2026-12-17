@@ -152,6 +152,7 @@ impl SqliteStore {
             )?;
             let capture = WorkNoteCapture {
                 non_holder: false,
+                decision: false,
                 evidence: evidence_id,
                 checkpoint: None,
             };
@@ -210,6 +211,7 @@ impl SqliteStore {
         )?;
         let capture = WorkNoteCapture {
             non_holder: false,
+            decision: false,
             evidence: evidence_id,
             checkpoint: Some(checkpoint_hash),
         };
@@ -276,6 +278,12 @@ pub(super) fn persist_work_evidence_on(
         object.key(),
         &super::super::note_index::NativeNote::Evidence(evidence),
     )?;
+    let added_shareable_note = super::super::sync_projections::record_work_evidence_on(
+        transaction,
+        &item.project_id,
+        object.key(),
+        evidence,
+    )?;
     let root_execution =
         super::super::root_state::update(transaction, run.root_execution_id, |root| {
             let changed = expect_root_contributor(root, &claim.holder)
@@ -308,6 +316,9 @@ pub(super) fn persist_work_evidence_on(
         },
         &root_execution,
     )?;
+    if added_shareable_note {
+        super::super::decision::validate_decision_bearing_note_growth_on(transaction, item)?;
+    }
     Ok(object.key().clone())
 }
 
@@ -515,6 +526,12 @@ pub(super) fn persist_post_completion_work_evidence_on(
         object.key(),
         &super::super::note_index::NativeNote::Evidence(evidence),
     )?;
+    let added_shareable_note = super::super::sync_projections::record_work_evidence_on(
+        transaction,
+        &item.project_id,
+        object.key(),
+        evidence,
+    )?;
     let root_execution = load_root_execution(transaction, run.root_execution_id)?;
     append_work_event(
         transaction,
@@ -538,6 +555,9 @@ pub(super) fn persist_post_completion_work_evidence_on(
             created_at: evidence.created_at,
         },
     )?;
+    if added_shareable_note {
+        super::super::decision::validate_decision_bearing_note_growth_on(transaction, item)?;
+    }
     Ok(object.key().clone())
 }
 

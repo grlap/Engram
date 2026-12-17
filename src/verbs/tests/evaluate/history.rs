@@ -112,6 +112,7 @@ impl Fixture {
         self.verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     status: false,
                     work_ref: Some(self.work_ref.clone()),
                     text: format!("correction before the evaluation at {second}"),
@@ -784,6 +785,7 @@ fn every_record_window_and_detail_reads_where_the_store_files_cannot_be_written(
             .verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     status: false,
                     work_ref: Some(fixture.work_ref.clone()),
                     text: format!("long note {index}: {}", "x".repeat(900)),
