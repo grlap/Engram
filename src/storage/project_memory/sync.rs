@@ -187,10 +187,13 @@ fn local_suffix_extends_anchor(
     Ok(true)
 }
 
-fn incompatible_imported_chain() -> StoreError {
-    invalid(
-        "memory_imported_chain_incompatible: learned shared identity differs; explicit compared-input merge or rebaseline required",
-    )
+const INCOMPATIBLE_IMPORTED_CHAIN: &str = "memory_imported_chain_incompatible: learned shared identity differs; explicit compared-input merge or rebaseline required";
+const DIVERGED_IMPORT_HISTORY: &str = "memory_history_diverged: memory histories diverge; explicit compared-input agent merge required";
+
+fn import_history_refusal(reason: &str, local: &ObjectId, incoming: &ObjectId) -> StoreError {
+    StoreError::InvalidProjectMemory(format!(
+        "{reason}; local native revision {local}; incoming shared revision {incoming}"
+    ))
 }
 
 fn export_key(
@@ -359,7 +362,7 @@ fn export_key_for_comparison(
             shared_prefix(history, project, key, chain, &result.revisions)?;
         if prefix != chain.len() {
             if incompatible {
-                return Err(incompatible_imported_chain());
+                return Err(invalid(INCOMPATIBLE_IMPORTED_CHAIN));
             }
             return Err(invalid(
                 "memory histories diverge; explicit agent merge required",
@@ -995,9 +998,12 @@ fn import_start(
         }
     }
     let anchor = find_shared_anchor(history, selected, chain)?;
-    if history.is_empty() {
+    let Some(local_head) = history.last() else {
         return Ok(0);
-    }
+    };
+    let incoming_head = chain
+        .last()
+        .ok_or_else(|| invalid("selected active memory history is empty"))?;
     if let Some(SharedAnchor { local, shared }) = anchor {
         if local + 1 == history.len() {
             return Ok(shared + 1);
@@ -1006,8 +1012,10 @@ fn import_start(
             if local_suffix_extends_anchor(history, local, &chain[shared])? {
                 return Ok(chain.len());
             }
-            return Err(invalid(
-                "memory histories diverge; explicit compared-input agent merge required",
+            return Err(import_history_refusal(
+                DIVERGED_IMPORT_HISTORY,
+                &local_head.version_id,
+                incoming_head,
             ));
         }
     }
@@ -1031,11 +1039,12 @@ fn import_start(
         return Ok(prefix);
     }
     let merge = request.merge.ok_or_else(|| {
-        if incompatible {
-            incompatible_imported_chain()
+        let reason = if incompatible {
+            INCOMPATIBLE_IMPORTED_CHAIN
         } else {
-            invalid("memory histories diverge; explicit compared-input agent merge required")
-        }
+            DIVERGED_IMPORT_HISTORY
+        };
+        import_history_refusal(reason, &local_head.version_id, incoming_head)
     })?;
     let start = merge.validate_selection(selected)?;
     let exported = export_key_for_comparison(

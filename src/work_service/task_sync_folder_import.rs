@@ -74,6 +74,9 @@ pub struct FolderImportReceipt {
     /// Whether any selected memory key was not applied.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub memory_partial: bool,
+    /// Immutable source of the selected memories when an import was partial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_memory_commit: Option<String>,
     /// This host's active export profile for held-edit rebuild guidance.
     #[serde(skip)]
     pub rebuild_profile: Option<ExportProfile>,
@@ -264,6 +267,7 @@ impl LocalWorkService {
             result,
             memories: Vec::new(),
             memory_partial: false,
+            incoming_memory_commit: None,
             rebuild_profile: Some(head.profile),
         })
     }
@@ -785,6 +789,7 @@ impl LocalWorkService {
                     },
                     memories: Vec::new(),
                     memory_partial: false,
+                    incoming_memory_commit: None,
                     rebuild_profile: Some(head.profile),
                 },
                 memory_bytes,
@@ -1012,6 +1017,7 @@ impl LocalWorkService {
                 result: outcome.result,
                 memories: outcome.memories,
                 memory_partial: outcome.memory_partial,
+                incoming_memory_commit: outcome.memory_partial.then(|| incoming.to_owned()),
                 rebuild_profile: Some(outcome.head.profile),
             },
             memory_bytes,
@@ -1472,6 +1478,14 @@ impl LocalWorkService {
             result: outcome.tasks,
             memories: outcome.memories,
             memory_partial: outcome.memory_partial,
+            // Supplied histories belong to the commit only if the comparison
+            // above verified them against its snapshot.
+            incoming_memory_commit: committed.filter(|_| {
+                outcome.memory_partial
+                    && memories.is_some_and(|memory| {
+                        require_matching_checkout || memory.supplied.is_none()
+                    })
+            }),
             rebuild_profile: Some(rebuild_profile),
         })
     }
@@ -1586,6 +1600,7 @@ impl LocalWorkService {
                 },
                 memories: Vec::new(),
                 memory_partial: false,
+                incoming_memory_commit: None,
                 rebuild_profile: Some(head.profile.clone()),
             });
         }
@@ -1676,7 +1691,7 @@ impl LocalWorkService {
                     profile: rendering,
                     head: id,
                     incoming: FolderSource {
-                        commit: incoming,
+                        commit: incoming.clone(),
                         inventory_root: selection.root,
                         task_count: count,
                         task_bytes,
@@ -1712,6 +1727,8 @@ impl LocalWorkService {
             result: outcome.result,
             memories: outcome.memories,
             memory_partial: outcome.memory_partial,
+            // Only the committed selection proves the source of these histories.
+            incoming_memory_commit: (outcome.memory_partial && select_memories).then_some(incoming),
             rebuild_profile: Some(outcome.head.profile),
         })
     }

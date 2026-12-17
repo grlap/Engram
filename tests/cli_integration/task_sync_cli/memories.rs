@@ -4120,6 +4120,12 @@ fn assert_concurrent_memory_edit_refusal(host_a: &ReconcileSyncHost, host_c: &Re
 
     host_c.work(&["remember", "concurrent C edit", "--key", "rule", "--revise"]);
     assert_eq!(host_c.active_revisions()["rule"], 5);
+    let project = ProjectId(RECONCILE_SYNC_PROJECT.into());
+    let local_head = host_c
+        .store()
+        .project_memory_sync_head(&project, "rule")
+        .unwrap()
+        .unwrap();
     let c_data = host_c.data();
     git(&c_data, &["fetch", "origin", "engram-data"]);
     git(&c_data, &["merge", "--ff-only", "FETCH_HEAD"]);
@@ -4131,21 +4137,27 @@ fn assert_concurrent_memory_edit_refusal(host_a: &ReconcileSyncHost, host_c: &Re
             &head_concurrent_a,
         ],
     );
-    let partial = sync_output(
-        &host_c.home,
-        &host_c.marker,
-        "import",
-        &host_c.folder(),
-        &["--include-memories", "--json"],
-    );
-    assert_eq!(
-        partial.status.code(),
-        Some(3),
-        "expected partial import exit 3, stderr={}",
-        String::from_utf8_lossy(&partial.stderr)
-    );
-    let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
-    assert_eq!(receipt["memory_partial"], true);
+    let partial_import = || {
+        let partial = sync_output(
+            &host_c.home,
+            &host_c.marker,
+            "import",
+            &host_c.folder(),
+            &["--include-memories", "--json"],
+        );
+        assert_eq!(
+            partial.status.code(),
+            Some(3),
+            "expected partial import exit 3, stderr={}",
+            String::from_utf8_lossy(&partial.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&partial.stdout).unwrap();
+        assert_eq!(receipt["memory_partial"], true);
+        assert_eq!(receipt["incoming_memory_commit"], head_concurrent_a);
+        receipt
+    };
+    let receipt = partial_import();
+    assert_eq!(receipt["changed"], true);
     let memories = receipt["memories"].as_array().unwrap();
     let other = memories
         .iter()
@@ -4153,18 +4165,34 @@ fn assert_concurrent_memory_edit_refusal(host_a: &ReconcileSyncHost, host_c: &Re
         .unwrap();
     assert_eq!(other["status"], "applied");
     assert_eq!(other["outcome"]["appended_revisions"], 1);
+    let reported_commit = receipt["incoming_memory_commit"].as_str().unwrap();
+    let selected =
+        engram::task_sync::git::read_memory_snapshot(host_c.checkout(), &project, reported_commit)
+            .unwrap();
+    let engram::task_sync::memories::Head::Active { chain } = &selected["rule"].head else {
+        panic!("synthetic conflicting memory is active");
+    };
+    let incoming_head = chain.last().unwrap();
     let rule = memories
         .iter()
         .find(|entry| entry["key"] == "rule")
         .unwrap();
     assert_eq!(rule["status"], "refused");
+    let reason = rule["reason"].as_str().unwrap();
+    assert!(reason.contains("memory_history_diverged"));
+    let (_, reported_heads) = reason.split_once("; local native revision ").unwrap();
+    let (reported_local, reported_incoming) = reported_heads
+        .split_once("; incoming shared revision ")
+        .unwrap();
+    let reported_local: engram::ObjectId = reported_local.parse().unwrap();
+    assert_eq!(reported_local, local_head);
+    assert_eq!(reported_incoming, incoming_head.as_str());
+    let recovered: engram::MemoryVersion = host_c.store().get(&reported_local).unwrap().unwrap();
+    assert_eq!(recovered.project_key.as_deref(), Some("rule"));
     assert!(
-        rule["reason"]
-            .as_str()
-            .unwrap()
-            .contains("memory histories diverge"),
-        "unexpected refusal reason for blocking key `rule`: {rule}"
+        matches!(recovered.scope, engram::domain::Scope::Project { project: id } if id == project)
     );
+    assert_eq!(recovered.body, "concurrent C edit");
     assert_eq!(host_c.active_revisions()["rule"], 5);
     assert_eq!(host_c.active_memories()["rule"], "concurrent C edit");
     assert_eq!(
@@ -4177,6 +4205,43 @@ fn assert_concurrent_memory_edit_refusal(host_a: &ReconcileSyncHost, host_c: &Re
             .iter()
             .any(|task| task.title == "Task added on A")
     );
+
+    let active = host_c.active_memories();
+    let revisions = host_c.active_revisions();
+    let tasks = host_c.task_plan();
+    let memory_heads = || {
+        let store = host_c.store();
+        ["rule", "other", "retired-rule"]
+            .map(|key| store.project_memory_sync_head(&project, key).unwrap())
+    };
+    let heads = memory_heads();
+    assert_eq!(heads[0].as_ref(), Some(&local_head));
+
+    let retry = partial_import();
+    assert_eq!(retry["changed"], false);
+    let retry_rule = retry["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "rule")
+        .unwrap();
+    assert_eq!(retry_rule, rule);
+    let assert_unchanged = || {
+        assert_eq!(host_c.active_memories(), active);
+        assert_eq!(host_c.active_revisions(), revisions);
+        assert_eq!(host_c.task_plan(), tasks);
+        assert_eq!(memory_heads(), heads);
+    };
+    assert_unchanged();
+
+    let sync = host_c.run_cli_sync(&["--no-push"]);
+    assert!(!sync.status.success());
+    let diagnostic = String::from_utf8(sync.stderr).unwrap();
+    assert!(diagnostic.contains(&format!("Incoming memory commit: {reported_commit}")));
+    assert!(diagnostic.contains("committed changes to 0 tasks and 0 memory keys"));
+    assert!(diagnostic.contains("rule"));
+    assert!(diagnostic.contains(reason));
+    assert_unchanged();
 }
 
 #[test]

@@ -4841,6 +4841,7 @@ fn report_committed_import(
     allow_changed: bool,
 ) -> Result<Vec<TaskSyncTaskResult>> {
     let mut tasks = receipt.result.tasks;
+    let task_results = tasks.len();
     tasks.retain(|task| task.status != TaskSyncTaskStatus::Applied);
     if !memory_refused(&receipt.memories)
         && tasks.iter().all(|task| {
@@ -4850,7 +4851,36 @@ fn report_committed_import(
     {
         return Ok(tasks);
     }
-    refuse_unapplied(&receipt.memories, receipt.memory_partial, &tasks)
+    let refusal = refuse_unapplied(&receipt.memories, receipt.memory_partial, &tasks);
+    if !receipt.memory_partial {
+        return refusal;
+    }
+
+    let applied_tasks = if receipt.result.changed {
+        task_results - tasks.len()
+    } else {
+        0
+    };
+    let changed_memory_keys = receipt
+        .memories
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                KeyImportResult::Applied { outcome, .. }
+                    if outcome.appended_revisions > 0 || outcome.retired
+            )
+        })
+        .count();
+    let incoming = receipt
+        .incoming_memory_commit
+        .as_deref()
+        .unwrap_or("unknown");
+    refusal.with_context(|| {
+        format!(
+            "Incoming memory commit: {incoming}. This import committed changes to {applied_tasks} tasks and {changed_memory_keys} memory keys. Remote publication status is not established by this import."
+        )
+    })
 }
 
 fn refuse_unapplied<T>(
