@@ -23,12 +23,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Engram published the versioned engram-use MCP Skills and Resources bundle on 146719cf. Central original rev1 independently passed C1–C4 on the clean landed source. Discovery and two canonical reads were demonstrated by the equivalent DL560 repo-free stdio client. Exact landed fixture tests covered package changes, missing resources, read-only confinement and legacy tools. The TermAl client adoption remains separate.",
+    "completed_at": "2026-12-17T05:46:13.124699Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
