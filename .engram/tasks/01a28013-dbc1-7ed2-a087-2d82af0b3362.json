@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed the read-only task-sync basis command for both note profiles with scoped JSON, safe diagnostics, operator guidance and isolated receiver tests. Exact DL560 links and 16 CLI tests passed. WinB FULL passed on 947b8a86. Central confirmed installation and post-push readiness. STOP #61 remains unchanged.",
+    "completed_at": "2026-12-17T06:27:00.202569995Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -21,12 +21,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed X0 converges on an unchanged selected addition without copying the preview commit. Independent evidence supports all three criteria. Exact owner CLI 2/2 and eligible WinB FULL 10/10 plus 3/3 preflight; original records retained.",
+    "completed_at": "2026-12-16T22:22:59.248205777Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

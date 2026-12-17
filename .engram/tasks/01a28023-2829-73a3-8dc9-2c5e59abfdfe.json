@@ -21,7 +21,18 @@
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
-  "blockers": [],
+  "blockers": [
+    {
+      "blocker_id": "01a28027-b414-7ec2-82d5-3f548bf4f6c4",
+      "kind": "manual",
+      "detail": "All four stores return projection_repair_required under exact a43c2c78 and share one pinned binary. Existing R10 §2 live restriction and recovery requirements require 26640 operator-approved four-store quiescence, verified OLD snapshots and supported restore/readmission before any swap or repair.",
+      "created_by": {
+        "actor_id": "dev/codex",
+        "actor_kind": "agent"
+      },
+      "created_at": "2026-12-16T18:40:15.352296903Z"
+    }
+  ],
   "superseded_by": null,
   "disposal_reason": null,
   "completion": null

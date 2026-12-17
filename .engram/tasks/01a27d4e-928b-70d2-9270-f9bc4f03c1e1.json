@@ -21,12 +21,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published d7cd5e27 completing memory reconciliation C3 on acceptance rev1. The standard no-push sync prepares a strictly subsequent revision after the compared merge while keeping the original prefix and unrelated paths. Three independent fixture stores converge and then no-op. A concurrent edit still refuses with exact blocking key, recoverable compared IDs and commit, and committed partial outcomes. Direct import and ordinary sync retries preserve tasks, memory heads, bodies and revision counts. Exact DL560 71/71 and all-target/all-feature check passed. WinB FULL eligible PASS and Central install confirmed by Merger.",
+    "completed_at": "2026-12-17T04:41:02.054252927Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

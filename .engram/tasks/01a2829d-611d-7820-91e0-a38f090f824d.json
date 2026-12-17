@@ -1,0 +1,28 @@
+{
+  "id": "01a2829d-611d-7820-91e0-a38f090f824d",
+  "external_ref": null,
+  "title": "Use non-blocking try_has_idle_read_store in paused-search and advisory-taint MCP idle-read-cache tests",
+  "outcome": "Use non-blocking try_has_idle_read_store() for the remaining in-scope idle-slot assertions in src/mcp/tests/idle_read_cache.rs so mutex-retention regressions cannot deadlock before drop guards release paused workers.",
+  "acceptance": [
+    "Both in-scope idle-slot assertions in src/mcp/tests/idle_read_cache.rs (paused-search cancellation and advisory-taint checks) use non-blocking assert_eq!(server.work_service.try_has_idle_read_store(), Ok(false)) so a mutex-retention regression fails cleanly instead of blocking before drop guards run.",
+    "cargo test --lib mcp::tests::idle_read_cache passes with zero warnings."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
