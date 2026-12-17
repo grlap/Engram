@@ -1063,7 +1063,7 @@ impl ReaperSlot {
 static REAPER: std::sync::Mutex<ReaperSlot> = std::sync::Mutex::new(ReaperSlot::new());
 
 #[derive(Clone)]
-struct ReaperHandle {
+pub(super) struct ReaperHandle {
     generation: u64,
     sender: std::sync::mpsc::Sender<Child>,
 }
@@ -1071,7 +1071,7 @@ struct ReaperHandle {
 /// Ensures the shared background reaper thread is running before spawning a
 /// bounded Git child. A failed thread creation is never cached, so later
 /// queries can retry once OS thread resources recover.
-fn ensure_reaper() -> Result<ReaperHandle> {
+pub(super) fn ensure_reaper() -> Result<ReaperHandle> {
     ensure_reaper_on(&REAPER, spawn_reaper_thread)
 }
 
@@ -1176,7 +1176,7 @@ fn spawn_reaper_thread() -> std::io::Result<(
 /// already-spent deadline when the OS delays process exit. Relative-deadline
 /// commands (which may hold checkout mutation locks) settle `child` inline
 /// before returning.
-fn terminate_and_reap(mut child: Child, reaper: Option<&ReaperHandle>) {
+pub(super) fn terminate_and_reap(mut child: Child, reaper: Option<&ReaperHandle>) {
     let _ = child.kill();
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;

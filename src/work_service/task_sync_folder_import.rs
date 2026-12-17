@@ -752,14 +752,14 @@ impl LocalWorkService {
             None
         };
         if same_tip && memories.is_empty() && before_commit.is_none() {
-            if let Some(proof) = confirmation {
+            let confirmed_id = if let Some(proof) = confirmation {
                 self.lock_store_at(now)?.confirm_task_sync_folder_export(
                     proof,
                     false,
                     include_memories,
                     now,
                     verify_sync_ref,
-                )?;
+                )?
             } else {
                 self.read_store_at(now)?.check_task_sync_folder_unchanged(
                     &self.project_id,
@@ -768,7 +768,9 @@ impl LocalWorkService {
                     include_memories,
                 )?;
                 verify_sync_ref()?;
-            }
+                id
+            };
+            progress.confirmed(incoming, confirmed_id, true);
             if read_memories && let Some(slot) = captured_memories {
                 *slot = Some((incoming.to_owned(), memories.into_owned()));
             }

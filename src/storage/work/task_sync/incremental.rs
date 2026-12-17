@@ -354,14 +354,14 @@ impl SqliteStore {
         include_memories: bool,
         now: chrono::DateTime<chrono::Utc>,
         check_tip: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::ObjectId> {
         let transaction = self.begin_work_mutation()?;
-        confirm_folder_export_on(&transaction, proof, include_memories, now)?;
+        let id = confirm_folder_export_on(&transaction, proof, include_memories, now)?;
         check_tip()?;
         if !dry_run {
             transaction.commit()?;
         }
-        Ok(())
+        Ok(id)
     }
 
     /// The project feed's current cut.

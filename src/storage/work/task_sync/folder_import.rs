@@ -221,6 +221,15 @@ pub struct FolderDeltaOutcome {
     pub memory_partial: bool,
 }
 
+pub(crate) struct AppliedSync<'a> {
+    pub project: &'a ProjectId,
+    pub profile: &'a ExportProfile,
+    pub expected: &'a ObjectId,
+    pub candidate: &'a str,
+    pub planned: &'a crate::task_sync::progress::ExportCut,
+    pub memory_position: Option<i64>,
+}
+
 impl SqliteStore {
     /// Apply just the selected committed texts. Keep the ordinary source,
     /// membership and cut, and leave the applied tasks pending there so a
@@ -316,6 +325,68 @@ impl SqliteStore {
                     && matches!(head.disk, FolderDisk::Committed { commit: oid } if oid == commit)
             }))
         })
+    }
+
+    pub(crate) fn sync_memory_position(&self, project: &ProjectId) -> Result<i64, StoreError> {
+        crate::storage::project_memory::project_memory_state_on(&self.connection, project)
+            .map(|(_, position)| position)
+    }
+
+    /// Strict sync admits the process launch under the same writer as the
+    /// current keyed head and frontiers. The caller waits outside this scope.
+    pub(crate) fn dispatch_applied_sync(
+        &mut self,
+        AppliedSync {
+            project,
+            profile,
+            expected,
+            candidate,
+            planned,
+            memory_position,
+        }: AppliedSync<'_>,
+        dispatch: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let tx = self.begin_work_mutation()?;
+        let (id, head) = folder_head::head_on(&tx, project, profile)?
+            .ok_or_else(|| anyhow::anyhow!("missing sync application basis"))?;
+        anyhow::ensure!(
+            &id == expected
+                && &head.project_id == project
+                && head.profile.include_notes == profile.include_notes
+                && head
+                    .profile
+                    .origin_machine
+                    .as_ref()
+                    .is_none_or(|a| Some(a) == profile.origin_machine.as_ref())
+                && head.import_basis().is_some_and(|b| b.commit == candidate)
+                && head.pending.is_empty()
+                && head.exported.is_empty()
+                && !head.rewritten,
+            "sync application basis changed or still has pending tasks"
+        );
+        folder_head::require_current_baseline_cut(&tx, &head, memory_position.is_some())?;
+        let current = producing_origin::cut_on(&tx, project)?;
+        // Own-export confirmation advances the baseline beyond the planned
+        // cut. It also records any edits made during that interval.
+        let cut = if head.cut.position > planned.position {
+            anyhow::ensure!(
+                head.unexported.is_empty(),
+                "planning changed during sync export"
+            );
+            &head.cut
+        } else {
+            planned
+        };
+        anyhow::ensure!(current == *cut, "local work changed after sync preparation");
+        if let Some(expected) = memory_position {
+            let (_, current) =
+                crate::storage::project_memory::project_memory_state_on(&tx, project)?;
+            anyhow::ensure!(
+                current == expected,
+                "local memories changed after sync preparation"
+            );
+        }
+        dispatch()
     }
 
     /// Hold the exact SQLite basis through a private ref transaction.

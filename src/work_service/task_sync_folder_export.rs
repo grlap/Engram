@@ -3014,6 +3014,7 @@ fn read_on_disk(
 /// SQLite and Git objects at the admitted sync tip without reading or writing
 /// any shared data checkout.
 pub(super) struct SyncRefExportPlan {
+    pub(super) cut: task_sync::progress::ExportCut,
     pub(super) withheld_tasks: Vec<super::WithheldTask>,
     pub(super) withheld: Vec<task_sync::memories::WithheldKey>,
     pub(super) admitted: Option<PlannedSyncRefCommit>,
@@ -3524,6 +3525,7 @@ impl LocalWorkService {
             .collect();
         if admitted_paths.is_empty() {
             return Ok(SyncRefExportPlan {
+                cut: plan.cut,
                 withheld_tasks,
                 deferred,
                 withheld,
@@ -3531,6 +3533,7 @@ impl LocalWorkService {
             });
         }
         Ok(SyncRefExportPlan {
+            cut: plan.cut,
             withheld_tasks,
             deferred,
             withheld,

@@ -119,6 +119,7 @@ fn run_sync(host: &Host, extra: &[&str]) -> Value {
             .block_on(host.service().sync_task_folder_with_comparisons(
                 &host.marker,
                 &engram::work_service::FolderSyncOptions {
+                    require_full_apply: false,
                     remote,
                     branch,
                     origin_machine,
@@ -425,7 +426,7 @@ fn title_ref(host: &Host, work_ref: &str) -> String {
         .to_owned()
 }
 
-fn remote_tip(remote: &Path) -> String {
+pub(super) fn remote_tip(remote: &Path) -> String {
     let output = data_worktree::git(remote, &["rev-parse", "refs/heads/engram-data"]);
     String::from_utf8(output).unwrap().trim().to_owned()
 }
@@ -1269,7 +1270,12 @@ fn check_released_prerequisite(enable_memories: bool, competing_title: bool) {
     peer.work(&["update", &held, "--after", &prerequisite]);
     publish_peer_edit(&peer, false, "Add prerequisite during the claim");
     let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
-    let blocked = sync();
+    let strict = enable_memories && !competing_title;
+    let blocked = if strict {
+        sync_cli(&local, &["sync"], &["--require-full-apply", "--no-push"])
+    } else {
+        sync()
+    };
     let error = String::from_utf8_lossy(&blocked.stderr);
     assert!(
         !blocked.status.success() && error.contains("active_run"),
@@ -1279,6 +1285,24 @@ fn check_released_prerequisite(enable_memories: bool, competing_title: bool) {
     local.work(&["update", &held, "--title", "Local title"]);
     local.work(&["update", &held, "--release", "--reason", "Ready for sync"]);
 
+    if strict {
+        // A retry cannot opt in locally, even after the hold clears.
+        // The subsequent flagless retry must still accept peer enablement.
+        let before = sync_head(&local);
+        let (output, commands) = traced_sync(
+            &local,
+            &fixture.path().join("wider.jsonl"),
+            &["--include-memories"],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(refusal["publication"], "blocked");
+        assert_eq!(refusal["push_attempts"], 0);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("without --include-memories"));
+        assert!(!commands.iter().flatten().any(|word| word == "push"));
+        assert_eq!(sync_head(&local), before);
+        assert_eq!(remote_tip(&remote), before);
+    }
     if enable_memories {
         peer.work(&["remember", "First peer rule", "--key", "peer-rule"]);
         if competing_title {
@@ -1337,6 +1361,12 @@ fn check_released_prerequisite(enable_memories: bool, competing_title: bool) {
     assert!(sync().status.success());
     assert_eq!(sync_head(&local), prepared);
     assert_eq!(remote_tip(&remote), peer_tip);
+    if strict {
+        let receipt = run_sync(&local, &[]);
+        assert_eq!(receipt["publication"], "pushed");
+        assert_eq!(receipt["push_attempts"], 1);
+        assert_eq!(remote_tip(&remote), prepared);
+    }
 }
 
 #[test]
@@ -2309,6 +2339,7 @@ fn one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_adv
                 "--source-skill",
                 "fixture-skill",
                 "--origin-machine=-lab",
+                "--require-full-apply",
                 "--no-push",
                 "--include-memories",
                 "--json",
@@ -2340,6 +2371,10 @@ fn one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_adv
             assert!(resume.iter().any(|arg| arg == expected), "{message}");
         }
         assert!(resume.iter().any(|arg| arg == "--no-push"));
+        assert!(resume.iter().any(|arg| arg == "--require-full-apply"));
+        let blocked: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(blocked["publication"], "blocked");
+        assert_eq!(blocked["push_attempts"], 0);
         assert!(resume.iter().any(|arg| arg == "--include-memories"));
         let (_, details) = message.split_once("git_task_conflicts=").unwrap();
         let rows: Value = serde_json::from_str(details).unwrap();
@@ -2439,7 +2474,9 @@ fn one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_adv
     // operand. Keeping its parent makes the same advance compatible.
     let local_child = local.add_ref_under("Added during resolution", Some(&id));
     fs::copy(&file, next).unwrap();
-    let resolved = resume(&args);
+    let mut retry = args;
+    retry.retain(|flag| flag != "--require-full-apply");
+    let resolved = resume(&retry);
     assert!(
         resolved.status.success(),
         "{}",
@@ -2447,6 +2484,8 @@ fn one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_adv
     );
     let receipt: Value = serde_json::from_slice(&resolved.stdout).unwrap();
     assert_eq!(receipt["pushed"], false);
+    assert_eq!(receipt["publication"], "no_push");
+    assert_eq!(receipt["application"], "complete");
     assert_eq!(remote_tip(&remote), peer.head());
     assert_eq!(local.title(task), "Combined");
     assert_eq!(title_ref(&local, &extra), "New dependent");
@@ -3459,6 +3498,13 @@ fn one_command_resumes_a_committed_export_and_refuses_an_unenrolled_host() {
         host.receipt("export", &[]);
         host.commit("Export the next task");
         let committed = host.head();
+        if imported {
+            // A tag with the same spelling as the prepared commit names
+            // the old tip. Publishing that tag would report a no-op.
+            let old = remote_tip(&remote);
+            assert_ne!(old, committed);
+            host.git(&["update-ref", &format!("refs/tags/{committed}"), &old]);
+        }
         let synced = run_sync(host, &[]);
         assert_eq!(synced["pushed"], true, "imported={imported}");
         let remote_tip = data_worktree::git(&remote, &["rev-parse", "refs/heads/engram-data"]);
@@ -3493,40 +3539,9 @@ fn ordinary_sync_git_root_starts(
     trace_path: &Path,
     extra: &[&str],
 ) -> (Value, Vec<Vec<String>>) {
-    let trace = engram::task_sync::git::plain_path(trace_path).unwrap();
-    let _ = fs::remove_file(&trace);
-    let output = command(&host.home, &host.marker)
-        .env("GIT_TRACE2_EVENT", &trace)
-        .env_remove("GIT_TRACE2_PARENT_SID")
-        .args([
-            "task-sync",
-            "--actor-id",
-            "operator",
-            "--session-id",
-            "sync-operator",
-            "sync",
-            "--json",
-        ])
-        .args(extra)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            host.checkout().join(".gitconfig-absent"),
-        )
-        .output()
-        .unwrap();
+    let (output, starts) = traced_sync(host, trace_path, extra);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "traced sync {extra:?}: {stderr}");
-    let starts: Vec<Vec<String>> = fs::read_to_string(&trace)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|record| {
-            record["event"] == "start" && !record["sid"].as_str().unwrap().contains('/')
-        })
-        .map(|record| serde_json::from_value(record["argv"].clone()).unwrap())
-        .collect();
-    assert!(!starts.is_empty(), "Git trace recorded no process start");
     let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         receipt
@@ -3683,4 +3698,161 @@ fn ordinary_sync_cli_git_process_count_is_bounded_and_independent_of_unrelated_r
         "ordinary sync fast-forward Git starts regressed: {} > {max_ff}: {ff_before:?}",
         ff_before.len()
     );
+}
+
+pub(super) fn traced_sync(
+    host: &Host,
+    trace_path: &Path,
+    extra: &[&str],
+) -> (Output, Vec<Vec<String>>) {
+    let trace = engram::task_sync::git::plain_path(trace_path).unwrap();
+    let _ = fs::remove_file(&trace);
+    let output = command(&host.home, &host.marker)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .env_remove("GIT_TRACE2_PARENT_SID")
+        .args([
+            "task-sync",
+            "--actor-id",
+            "operator",
+            "--session-id",
+            "sync-operator",
+            "sync",
+            "--json",
+        ])
+        .args(extra)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            host.checkout().join(".gitconfig-absent"),
+        )
+        .output()
+        .unwrap();
+    let starts: Vec<Vec<String>> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| {
+            record["event"] == "start" && !record["sid"].as_str().unwrap().contains('/')
+        })
+        .map(|record| serde_json::from_value(record["argv"].clone()).unwrap())
+        .collect();
+    assert!(!starts.is_empty(), "Git trace recorded no process start");
+    (output, starts)
+}
+
+#[test]
+fn strict_sync_blocks_partial_push_and_retains_guard_through_flagless_prepare() {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(root, true);
+    let before = remote_tip(&remote);
+    local.work(&[
+        "update",
+        &sibling.0.to_string(),
+        "--title",
+        "Independent edit",
+    ]);
+    local.work(&["remember", "Independent memory", "--key", "independent"]);
+    let attempt = |flags: &[&str], expected: usize| {
+        let (output, commands) = traced_sync(&local, &root.join("strict.jsonl"), flags);
+        let pushes = commands
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "push"))
+            .count();
+        assert_eq!(pushes, expected, "{output:?}");
+        let receipt: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        assert_eq!(receipt["push_attempts"], expected as u64);
+        (output, receipt)
+    };
+    let (output, partial) = attempt(&["--require-full-apply"], 0);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(partial["application"], "partial");
+    assert_eq!(partial["publication"], "blocked");
+    assert_eq!(partial["held_tasks"][0]["task"], held.0.to_string());
+    assert_ne!(sync_head(&local), before);
+    assert_eq!(remote_tip(&remote), before);
+    let (retry, blocked) = attempt(&[], 0);
+    assert!(!retry.status.success());
+    assert_eq!(blocked["publication"], "blocked");
+    assert_eq!(remote_tip(&remote), before);
+
+    local.work(&[
+        "update",
+        &held.0.to_string(),
+        "--release",
+        "--reason",
+        "Finished",
+    ]);
+    let (output, prepared) = attempt(&["--no-push"], 0);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(prepared["application"], "complete");
+    assert_eq!(prepared["publication"], "no_push");
+    assert_eq!(remote_tip(&remote), before);
+    local.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        peer.checkout().to_str().unwrap(),
+    ]);
+    let (moved, refused) = attempt(&[], 0);
+    assert!(!moved.status.success());
+    assert_eq!(refused["publication"], "blocked");
+    assert_eq!(remote_tip(&remote), before);
+    local.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        remote.to_str().unwrap(),
+    ]);
+    // A legal local branch shadows a bare OID in a push refspec. Retry
+    // must publish the exact prepared commit even with this branch present.
+    let candidate = prepared["local_head"].as_str().unwrap();
+    assert_ne!(candidate, before);
+    let shadow = format!("refs/heads/{candidate}");
+    local.git(&["update-ref", &shadow, &before]);
+    let (output, published) = attempt(&[], 1);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(published["publication"], "pushed");
+    assert_eq!(published["local_head"], candidate);
+    assert_eq!(published["remote_head"], candidate);
+    assert_eq!(remote_tip(&remote), candidate);
+    assert_eq!(local.title(held), "Held on peer");
+    run_sync(&peer, &[]);
+    assert_eq!(peer.title(sibling), "Independent edit");
+    assert_eq!(memory_body(&peer, "independent"), "Independent memory");
+    let (_, equal) = attempt(&["--require-full-apply"], 0);
+    assert_eq!(equal["publication"], "already_equal");
+    assert_eq!(equal["local_head"], equal["remote_head"]);
+    let ordinary = ordinary_sync_output(&local, &[]);
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    let receipt: Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert!(receipt.get("publication").is_none());
+
+    // This key is accepted locally but cannot be represented in a
+    // portable folder. No task is held or withheld. The independent edit
+    // makes this an actual publication opportunity on both invocations.
+    let before = remote_tip(&remote);
+    local.work(&["remember", "Local only", "--key", "con.txt"]);
+    local.work(&[
+        "update",
+        &sibling.0.to_string(),
+        "--title",
+        "Ready to publish",
+    ]);
+    for flags in [&["--require-full-apply"][..], &[]] {
+        let (output, partial) = attempt(flags, 0);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(partial["application"], "partial");
+        assert_eq!(partial["publication"], "blocked");
+        assert_eq!(partial["pushed"], false);
+        assert!(partial.get("held_tasks").is_none());
+        assert!(partial.get("withheld_tasks").is_none());
+        assert_eq!(partial["withheld_memories"][0]["key"], "con.txt");
+        assert_ne!(sync_head(&local), before);
+        assert_eq!(sync_task_file(&local, sibling)["title"], "Ready to publish");
+        assert_eq!(remote_tip(&remote), before);
+    }
 }

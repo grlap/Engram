@@ -64,7 +64,8 @@ nix = { version = "0.31", default-features = false, features = ["fs"] }
 process-wrap = { version = "=10.0.0", default-features = false, features = ["tokio1", "process-group"] }
 tokio = { version = "1.47", features = ["process", "io-util", "time"] }
 # Directory publication must not fall back to hard links when NOREPLACE is absent.
-rustix = { version = "1.1", features = ["fs"] }
+# Strict push owns the process group even if async pipe registration fails.
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [profile.release]
 lto = "thin"

@@ -7,6 +7,10 @@
 //! detached worktree under `MAIN/.engram-conflicts/<conflict_id>/`, validated
 //! by Engram, and published with write-ahead intent before CAS.
 
+mod publication;
+use publication::{Guard, Route};
+pub use publication::{PublicationStatus, SyncApplication, SyncPublication};
+
 use super::{
     LocalWorkService, SyncConflictAction,
     task_sync_conflict::{
@@ -76,6 +80,9 @@ pub(super) struct SyncProgress<F> {
     preview: Option<AdmittedMerge>,
     // Only for this invocation, after the destination and profile checks.
     private_recovery: Option<PrivateRecovery>,
+    guard: Option<Guard>,
+    application: Option<(String, crate::ObjectId, bool)>,
+    status: Option<PublicationStatus>,
 }
 
 enum PrivateRecovery {
@@ -227,12 +234,31 @@ impl ReleasedPlanning {
 /// Evidence captured before materializing the isolated merge.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct ConflictOpening {
+    // The original configured fetch destination, retained only if it also
+    // matches the single effective push destination at conflict opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<crate::ObjectId>,
     receipts: Vec<(String, ImportSummary)>,
     // Private comparison commit containing the released local edits. Its
     // parent contains the corresponding agreed versions, then the real tip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) held: Option<HeldOperands>,
     pub(super) deferred: Option<super::task_sync_folder_export::DeferredPlanning>,
+}
+
+impl ConflictOpening {
+    pub(super) async fn for_conflict(&self, repo: &Path, remote: &str) -> Self {
+        let mut opening = self.clone();
+        // Ordinary sync supports more transports than strict recovery.
+        // If proof is unavailable, keep the editor and ordinary recovery.
+        if let Some(target) = &self.target {
+            let current = Route::configured_target(repo, remote).await;
+            if current.as_ref().ok() != Some(target) {
+                opening.target = None;
+            }
+        }
+        opening
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -275,6 +301,9 @@ impl<F> SyncProgress<F> {
             opening: ConflictOpening::default(),
             preview: None,
             private_recovery: None,
+            guard: None,
+            application: None,
+            status: None,
         }
     }
 
@@ -335,7 +364,29 @@ impl<F> SyncProgress<F> {
         Ok(())
     }
 
+    pub(super) fn confirmed(&mut self, commit: &str, head: crate::ObjectId, complete: bool) {
+        if self.status.is_some() {
+            self.application = Some((commit.to_owned(), head, complete));
+        }
+    }
+
     pub(super) fn committed(&mut self, commit: &str, outcome: &crate::storage::FolderDeltaOutcome) {
+        self.confirmed(
+            commit,
+            outcome.head_id.clone(),
+            !outcome.memory_partial
+                && !memory_refused(&outcome.memories)
+                && outcome
+                    .result
+                    .tasks
+                    .iter()
+                    .all(|t| t.status == TaskSyncTaskStatus::Applied)
+                && outcome.head.pending.is_empty()
+                && outcome
+                    .head
+                    .import_basis()
+                    .is_some_and(|source| source.commit == commit),
+        );
         let summary = ImportSummary::from_outcome(outcome);
         if !outcome.result.tasks.is_empty() || summary.memory_count != 0 || outcome.memory_partial {
             self.record_import(commit, summary);
@@ -624,6 +675,7 @@ pub struct FolderSyncOptions<'a> {
     pub branch: &'a str,
     pub origin_machine: Option<&'a str>,
     pub no_push: bool,
+    pub require_full_apply: bool,
     pub include_memories: bool,
     pub conflict_action: SyncConflictAction<'a>,
 }
@@ -661,10 +713,16 @@ impl fmt::Display for PriorSyncImport {
 
 /// Terminal observation of an ordinary sync.
 #[derive(Debug, Serialize)]
+#[serde(remote = "Self")]
 pub struct FolderSyncReceipt {
     pub local_head: String,
     pub remote_head: Option<String>,
+    /// Whether this invocation confirmed a push. A prior unresolved
+    /// dispatch is reported separately and has no wire-level boolean.
+    #[serde(skip)]
     pub pushed: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub publication_status: Option<PublicationStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prior_imports: Vec<PriorSyncImport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -676,6 +734,28 @@ pub struct FolderSyncReceipt {
     pub withheld_tasks: Vec<WithheldTask>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_notice: Option<String>,
+}
+
+impl Serialize for FolderSyncReceipt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Receipt<'a> {
+            #[serde(flatten, serialize_with = "FolderSyncReceipt::serialize")]
+            fields: &'a FolderSyncReceipt,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pushed: Option<bool>,
+        }
+
+        let known = self
+            .publication_status
+            .as_ref()
+            .is_none_or(|status| status.publication != SyncPublication::Indeterminate);
+        Receipt {
+            fields: self,
+            pushed: known.then_some(self.pushed),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// An isolated Git merge conflict prepared for text resolution outside any
@@ -874,6 +954,7 @@ impl LocalWorkService {
         json: bool,
     ) -> Result<FolderSyncReceipt> {
         let mut progress = SyncProgress::new(on_retirement);
+        progress.status = options.require_full_apply.then(PublicationStatus::default);
         let mut invocation = sync_invocation(selectors, json);
         if let Some(output) = &comparisons {
             let mut arg = std::ffi::OsString::from("--comparison-dir=");
@@ -885,7 +966,7 @@ impl LocalWorkService {
             options,
             &mut progress,
             comparisons.as_deref_mut(),
-            &invocation,
+            &mut invocation,
         )
         .await
         .map_err(|mut error| {
@@ -904,10 +985,13 @@ impl LocalWorkService {
                     }
                 }
                 if !progress.applied.is_empty() {
-                    return error.context(progress.applied);
+                    error = error.context(progress.applied);
                 }
             }
-            error
+            match progress.status {
+                Some(status) => error.context(status),
+                None => error,
+            }
         })
     }
 
@@ -918,7 +1002,7 @@ impl LocalWorkService {
         options: &FolderSyncOptions<'_>,
         progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         mut comparisons: Option<&mut TaskComparisonOutput>,
-        invocation: &[std::ffi::OsString],
+        invocation: &mut Vec<std::ffi::OsString>,
     ) -> Result<FolderSyncReceipt> {
         self.require_task_sync_writer()?;
         self.require_task_sync_enabled()?;
@@ -941,6 +1025,17 @@ impl LocalWorkService {
 
         let _sync_lock = acquire_sync_lock(&common_git_dir, &self.project_id, options.branch)?;
 
+        progress.guard = Guard::open(
+            self,
+            &code_checkout,
+            &common_git_dir,
+            options,
+            &mut progress.status,
+        )
+        .await?;
+        if progress.guard.is_some() {
+            invocation.push("--require-full-apply".into());
+        }
         let journal = ImportJournal::new(
             &common_git_dir,
             &self.project_id,
@@ -1048,6 +1143,7 @@ impl LocalWorkService {
                 local_head,
                 remote_head: None,
                 pushed: false,
+                publication_status: progress.status.take(),
                 prior_imports: Vec::new(),
                 held_tasks: Vec::new(),
                 withheld_memories: Vec::new(),
@@ -1179,11 +1275,7 @@ impl LocalWorkService {
         // Validate remote configuration after reading prior progress,
         // BEFORE export-intent recovery, legacy migration/adoption, or conflict
         // resolution can mutate any ref, SQLite state, or conflict record.
-        ordinary::checked(
-            git::command(&code_checkout, &["remote", "get-url", "--", options.remote]),
-            "read the configured data remote",
-        )
-        .await?;
+        progress.opening.target = Route::initial_target(&code_checkout, options.remote).await?;
 
         match (options.conflict_action, existing_conflict.as_ref()) {
             (SyncConflictAction::Resolve(id), None) => {
@@ -1255,6 +1347,21 @@ impl LocalWorkService {
             }
             (SyncConflictAction::None, None) => {}
             (SyncConflictAction::Abort { .. }, _) => unreachable!(),
+        }
+
+        if let Some(guard) = &mut progress.guard {
+            guard
+                .activate(
+                    &code_checkout,
+                    &common_git_dir,
+                    options,
+                    existing_conflict.as_ref(),
+                    progress
+                        .status
+                        .as_mut()
+                        .context("missing strict sync status")?,
+                )
+                .await?;
         }
 
         let mut verified_memory_tree: Option<(Option<String>, u64)> = None;
@@ -1605,7 +1712,10 @@ impl LocalWorkService {
                     error
                 }
             };
-            let remote_for_resolve = options.remote;
+            // The callbacks coexist. Validation records fetched tips on
+            // the guard while the importer records application on progress.
+            let mut guard = progress.guard.take();
+            let remote_for_resolve = Route::new(options.remote, guard.as_mut());
             let branch_for_resolve = options.branch;
             let mut resolution_preview = None;
             let preview_slot = &mut resolution_preview;
@@ -1822,6 +1932,7 @@ impl LocalWorkService {
                     .await?;
                 conflict_already_imported = true;
             }
+            progress.guard = guard;
             progress.preview = resolution_preview;
             // Retain the published conflict state (including its bound
             // `remote` and `no_push` policy) until this invocation finishes
@@ -1864,7 +1975,7 @@ impl LocalWorkService {
                 .fetch_and_check_memory_revisions(
                     &code_checkout,
                     &common_git_dir,
-                    options.remote,
+                    Route::new(options.remote, progress.guard.as_mut()),
                     options.branch,
                     &sync_tip,
                     None,
@@ -1878,7 +1989,7 @@ impl LocalWorkService {
                 fetch(
                     &code_checkout,
                     &common_git_dir,
-                    options.remote,
+                    Route::new(options.remote, progress.guard.as_mut()),
                     options.branch,
                     &sync_tip,
                 )
@@ -1965,7 +2076,9 @@ impl LocalWorkService {
         let mut sync_memories = basis.memory_capable;
         let mut held_tasks = if let Some(held) = replayed_holds {
             held
-        } else if conflict_already_imported {
+        } else if conflict_already_imported
+            && (progress.guard.is_none() || progress.application.is_some())
+        {
             Vec::new()
         } else {
             progress.released = None;
@@ -1974,7 +2087,7 @@ impl LocalWorkService {
                 &sync_ref,
                 &sync_tip,
                 sync_memories,
-                Some((&basis, &enrolled.head_id)),
+                (!conflict_already_imported).then_some((&basis, &enrolled.head_id)),
                 Some(&mut cached_memories),
                 progress,
                 None,
@@ -1994,7 +2107,7 @@ impl LocalWorkService {
                         fetch(
                             &code_checkout,
                             &common_git_dir,
-                            options.remote,
+                            Route::new(options.remote, progress.guard.as_mut()),
                             options.branch,
                             &sync_tip,
                         )
@@ -2100,7 +2213,7 @@ impl LocalWorkService {
                     let incoming = fetch(
                         &code_checkout,
                         &common_git_dir,
-                        options.remote,
+                        Route::new(options.remote, progress.guard.as_mut()),
                         options.branch,
                         &sync_tip,
                     )
@@ -2182,73 +2295,93 @@ impl LocalWorkService {
                 self.require_sync_memory_publication(&code_checkout, remote_tip, &sync_tip)
                     .with_context(|| MemoryComparison::new(&sync_tip, remote_tip))?;
             }
-            if options.no_push || same {
-                if let Some(published_state) = pending_conflict_cleanup.take() {
-                    conflict_notice = finish_published_conflict_cleanup(
+            let published = if let Some(guard) = progress.guard.as_mut() {
+                let partial =
+                    has_unapplied_changes(&held_tasks, &withheld_tasks, &withheld_memories);
+                match Box::pin(
+                    guard.decide(
+                        self,
                         &code_checkout,
                         &common_git_dir,
-                        &published_state,
-                    )
-                    .await?;
+                        options,
+                        &sync_tip,
+                        incoming.as_deref(),
+                        &profile,
+                        sync_memories,
+                        partial,
+                        progress.application.as_ref(),
+                        progress
+                            .status
+                            .as_mut()
+                            .context("missing strict sync status")?,
+                    ),
+                )
+                .await?
+                {
+                    publication::Decision::Retry => continue,
+                    publication::Decision::Stop => false,
+                    publication::Decision::Published => true,
                 }
-                if let Some(journal) = &progress.journal {
-                    journal.clear()?;
-                }
-                return Ok(FolderSyncReceipt {
-                    local_head: sync_tip,
-                    remote_head: incoming,
-                    pushed: false,
-                    prior_imports,
-                    held_tasks,
-                    withheld_memories,
-                    withheld_tasks,
-                    conflict_notice,
-                });
-            }
-            // Recheck the legacy branch before pushing so an unpublished legacy
-            // commit created while a conflict was open or being resolved is
-            // never silently bypassed by remote publication.
-            if let Some(legacy_tip) = resolve_ref_oid(&code_checkout, &legacy_ref).await?
-                && legacy_tip != sync_tip
-                && !is_ancestor_in(&code_checkout, &legacy_tip, &sync_tip).await?
-            {
-                if let Some(published_state) = pending_conflict_cleanup.as_ref() {
-                    let clear_cmd = published_state.resolve_command(true);
+            } else if options.no_push || same {
+                false
+            } else {
+                // Recheck the legacy branch before pushing so an unpublished legacy
+                // commit created while a conflict was open or being resolved is
+                // never silently bypassed by remote publication.
+                if let Some(legacy_tip) = resolve_ref_oid(&code_checkout, &legacy_ref).await?
+                    && legacy_tip != sync_tip
+                    && !is_ancestor_in(&code_checkout, &legacy_tip, &sync_tip).await?
+                {
+                    if let Some(published_state) = pending_conflict_cleanup.as_ref() {
+                        let clear_cmd = published_state.resolve_command(true);
+                        bail!(
+                            "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); run `{clear_cmd}` to close the published conflict record first, then reconcile or rerun sync before pushing"
+                        );
+                    }
                     bail!(
-                        "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); run `{clear_cmd}` to close the published conflict record first, then reconcile or rerun sync before pushing"
+                        "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); preserve or reconcile those legacy commits before pushing"
                     );
                 }
-                bail!(
-                    "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); preserve or reconcile those legacy commits before pushing"
-                );
-            }
-            check_ref_at(&code_checkout, &sync_ref, &sync_tip)?;
-            if push(&code_checkout, options.remote, options.branch, &sync_tip).await? {
-                if let Some(published_state) = pending_conflict_cleanup.take() {
-                    conflict_notice = finish_published_conflict_cleanup(
-                        &code_checkout,
-                        &common_git_dir,
-                        &published_state,
-                    )
-                    .await?;
+                check_ref_at(&code_checkout, &sync_ref, &sync_tip)?;
+                if !push(&code_checkout, options.remote, options.branch, &sync_tip).await? {
+                    continue;
                 }
-                if let Some(journal) = &progress.journal {
-                    journal.clear()?;
-                }
-                return Ok(FolderSyncReceipt {
-                    local_head: sync_tip.clone(),
-                    remote_head: Some(sync_tip),
-                    pushed: true,
-                    prior_imports,
-                    held_tasks,
-                    withheld_memories,
-                    withheld_tasks,
-                    conflict_notice,
-                });
+                true
+            };
+            if let Some(published_state) = pending_conflict_cleanup.take() {
+                conflict_notice = finish_published_conflict_cleanup(
+                    &code_checkout,
+                    &common_git_dir,
+                    &published_state,
+                )
+                .await?;
             }
+            if let Some(journal) = &progress.journal {
+                journal.clear()?;
+            }
+            return Ok(FolderSyncReceipt {
+                local_head: sync_tip.clone(),
+                remote_head: if published
+                    || progress
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.publication == SyncPublication::AlreadyEqual)
+                {
+                    Some(sync_tip)
+                } else {
+                    incoming
+                },
+                pushed: published,
+                publication_status: progress.status.take(),
+                prior_imports,
+                held_tasks,
+                withheld_memories,
+                withheld_tasks,
+                conflict_notice,
+            });
         }
         bail!(
-            "the data branch rejected two pushes. The local commit is preserved on {sync_ref}. Check the remote branch and rerun your original sync invocation"
+            "the data branch changed or rejected publication twice. The local commit is preserved on {sync_ref}. Check the remote branch and rerun your original sync invocation"
         )
     }
 
@@ -2275,13 +2408,11 @@ impl LocalWorkService {
             !basis.memory_capable || include_memories,
             "the recovered export requires its memory profile"
         );
-        self.lock_store_at(now)?.confirm_task_sync_folder_export(
-            proof,
-            false,
-            include_memories,
-            now,
-            || data_worktree::check_ref_contains_commit(repo, sync_ref, &proof.commit),
-        )
+        self.lock_store_at(now)?
+            .confirm_task_sync_folder_export(proof, false, include_memories, now, || {
+                data_worktree::check_ref_contains_commit(repo, sync_ref, &proof.commit)
+            })
+            .map(|_| ())
     }
 
     async fn recover_pending_export_intent(
@@ -2497,7 +2628,7 @@ impl LocalWorkService {
         &self,
         code_checkout: &Path,
         common_git_dir: &Path,
-        remote: &str,
+        remote: Route<'_>,
         branch: &str,
         candidate_tip: &str,
         already_validated_parent: Option<&str>,
@@ -2579,7 +2710,10 @@ impl LocalWorkService {
             'Preview and import an exact candidate' in docs/skills/engram-use/references/task-sync-manual.md \
             for the exact committed files. Import permanently retires removed IDs. Stop if any removal \
             is unapproved or a restored ID must be kept.";
-        let (remote, branch) = (options.remote, options.branch);
+        let (remote, branch) = (
+            Route::new(options.remote, progress.guard.as_mut()),
+            options.branch,
+        );
         let removals = recorded.removal_paths(repo, &self.project_id, checkout)?;
         let fetched = if include_memories || !removals.is_empty() {
             let (tip, checked) = if include_memories {
@@ -2707,7 +2841,7 @@ impl LocalWorkService {
         first_fetch: &mut PrefetchedRemote,
         admitted: &mut Option<(String, String)>,
     ) -> Result<(String, bool)> {
-        let (remote, branch) = (options.remote, options.branch);
+        let branch = options.branch;
         let origin_machine = options.origin_machine;
         let (foreign_marker, recovered_legacy) = self
             .recover_settled_legacy_journal(
@@ -2795,7 +2929,7 @@ impl LocalWorkService {
             marker,
             code_checkout,
             common_git_dir,
-            remote,
+            Route::new(options.remote, progress.guard.as_mut()),
             branch,
             sync_ref,
             legacy_ref,
@@ -2819,7 +2953,7 @@ impl LocalWorkService {
         marker: &Path,
         code_checkout: &Path,
         common_git_dir: &Path,
-        remote: &str,
+        remote: Route<'_>,
         branch: &str,
         sync_ref: &str,
         legacy_ref: &str,
@@ -3932,6 +4066,14 @@ impl LocalWorkService {
                 .collect(),
             ExportImport::DeferUntilMerge { .. } => BTreeSet::new(),
         };
+        let position = if include_memories && progress.guard.is_some() {
+            Some(
+                self.read_store_at(now)?
+                    .sync_memory_position(&self.project_id)?,
+            )
+        } else {
+            None
+        };
         let plan = self.plan_sync_ref_export_with_basis(
             repo,
             sync_ref,
@@ -3949,6 +4091,9 @@ impl LocalWorkService {
             },
             now,
         )?;
+        if let Some(guard) = &mut progress.guard {
+            guard.export = Some((plan.cut, position));
+        }
         progress.opening.deferred = plan.deferred;
         let Some(planned) = plan.admitted else {
             return Ok((plan.withheld, plan.withheld_tasks));
@@ -4662,6 +4807,14 @@ fn is_local_merge_contention_error(err: &anyhow::Error) -> bool {
                     | crate::storage::StoreError::SqliteFile { .. }
             )
     })
+}
+
+fn has_unapplied_changes(
+    held: &[TaskSyncTaskResult],
+    tasks: &[WithheldTask],
+    memories: &[WithheldKey],
+) -> bool {
+    !held.is_empty() || !tasks.is_empty() || !memories.is_empty()
 }
 
 fn changed_held_planning(task: &TaskSyncTaskResult) -> bool {
@@ -5379,25 +5532,14 @@ fn parse_sync_git_version(bytes: &[u8]) -> Result<()> {
     }
 }
 
-async fn fetch(
-    code_checkout: &Path,
-    common_git_dir: &Path,
-    remote: &str,
-    branch: &str,
-    local_tip: &str,
-) -> Result<Option<String>> {
+async fn observe(code_checkout: &Path, route: &Route<'_>, branch: &str) -> Result<Option<String>> {
+    route.verify(code_checkout).await?;
     let remote_ref = format!("refs/heads/{branch}");
     let result = ordinary::run_network(
-        ordinary::network(
+        route.network(
             code_checkout,
-            &[
-                "ls-remote",
-                "--exit-code",
-                "--refs",
-                "--",
-                remote,
-                &remote_ref,
-            ],
+            &["ls-remote", "--exit-code", "--refs", "--"],
+            &[&remote_ref],
         ),
         "observe the data branch",
     )
@@ -5415,12 +5557,28 @@ async fn fetch(
         .context("invalid Git remote data ref")?;
     ensure!(reference == remote_ref, "unexpected Git remote data ref");
     let incoming = ordinary::oid(oid.as_bytes())?;
+    Ok(Some(incoming))
+}
+
+async fn fetch(
+    code_checkout: &Path,
+    common_git_dir: &Path,
+    mut route: Route<'_>,
+    branch: &str,
+    local_tip: &str,
+) -> Result<Option<String>> {
+    let Some(incoming) = observe(code_checkout, &route, branch).await? else {
+        route.record(code_checkout, None).await?;
+        return Ok(None);
+    };
+    route.record_first(&incoming)?;
     if local_tip != incoming
         && (common_git_dir.join("shallow").try_exists()?
             || !commit_exists_in(code_checkout, &incoming).await?)
     {
+        route.verify(code_checkout).await?;
         ordinary::checked_network(
-            ordinary::network(
+            route.network(
                 code_checkout,
                 &[
                     "fetch",
@@ -5428,14 +5586,16 @@ async fn fetch(
                     "--no-recurse-submodules",
                     "--no-write-fetch-head",
                     "--",
-                    remote,
-                    &incoming,
                 ],
+                &[&incoming],
             ),
             "fetch the data commit",
         )
         .await?;
     }
+    // Record the bound peer before any document checks, conflict
+    // continuation or import can fail and leave local edits for retry.
+    route.record(code_checkout, Some(&incoming)).await?;
     Ok(Some(incoming))
 }
 
@@ -6550,22 +6710,41 @@ fn is_retryable_push_rejection(text: &str, spec: &str) -> bool {
     })
 }
 
+// Git push matches a ref name before trying an object expression. A
+// branch or tag can be named after the full OID, but cannot contain '^'.
+// Use the same expression for dispatch and porcelain receipt matching.
+fn sync_push_refspec(commit: &str, branch: &str) -> String {
+    format!("{commit}^{{commit}}:refs/heads/{branch}")
+}
+
+fn push_command(
+    code_checkout: &Path,
+    route: &Route<'_>,
+    spec: &str,
+    expected: Option<&str>,
+) -> ordinary::NetworkCommand {
+    let mut args = Vec::new();
+    if expected.is_some() {
+        // Strict dispatch must clear even options added to Git config
+        // between destination validation and process creation.
+        args.extend(["-c", "push.pushOption="]);
+    }
+    args.extend([
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+    ]);
+    args.extend(expected);
+    args.push("--");
+    route.network(code_checkout, &args, &[spec])
+}
+
 async fn push(code_checkout: &Path, remote: &str, branch: &str, local: &str) -> Result<bool> {
     let remote_ref = format!("refs/heads/{branch}");
-    let spec = format!("{local}:{remote_ref}");
+    let spec = sync_push_refspec(local, branch);
     let output = ordinary::run_network(
-        ordinary::network(
-            code_checkout,
-            &[
-                "push",
-                "--porcelain",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "--",
-                remote,
-                &spec,
-            ],
-        ),
+        push_command(code_checkout, &Route::new(remote, None), &spec, None),
         "push the data branch",
     )
     .await?;
@@ -7081,6 +7260,7 @@ mod tests {
             branch: "engram-data",
             origin_machine: None,
             no_push: true,
+            require_full_apply: false,
             include_memories: false,
             conflict_action: SyncConflictAction::None,
         }
@@ -12984,7 +13164,7 @@ mod tests {
 
     #[test]
     fn sync_conflict_resolve_validates_remote_before_publishing() {
-        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
@@ -12996,66 +13176,49 @@ mod tests {
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_task0).unwrap()),
         );
-        let peer_tree = sync_runtime()
-            .block_on(build_tree_from_admitted_paths(
-                &code,
-                &common_dir,
-                Some(&base_tip),
-                &peer_paths,
-            ))
-            .unwrap();
-        let peer_tip = sync_runtime()
-            .block_on(commit_tree_in(
-                &code,
-                &peer_tree,
-                &[base_tip.as_str()],
-                "peer conflict",
-            ))
-            .unwrap();
-        git_push(
-            &code,
-            &[
-                "push",
-                "origin",
-                &format!("{peer_tip}:refs/heads/engram-data"),
-            ],
+        let branch = "refs/heads/engram-data";
+        let peer_tip = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base_tip,
+            &[&base_tip],
+            "peer conflict",
+            &peer_paths,
         );
-
-        exchange.a.rename(&ids[..1], "Local conflicting task0");
-        let err = sync_runtime()
-            .block_on(
+        let sync = |options: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(
                 exchange
                     .a
                     .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+                    .sync_task_folder(&marker, options, |_| {}),
             )
-            .unwrap_err();
+        };
+        exchange.a.rename(&ids[..1], "Local conflicting task0");
+        let ordinary = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let err = sync(&ordinary).unwrap_err();
         let conflict = err
             .downcast_ref::<FolderGitConflict>()
             .unwrap_or_else(|| panic!("expected isolated conflict, got: {err:#}"));
 
         let mut resolved_task0 = read_task_doc(&code, &base_tip, ids[0]);
         resolved_task0.title = "Resolved task0".into();
-        std::fs::write(
-            conflict
-                .conflict_worktree()
-                .join(format!(".engram/tasks/{}.json", ids[0].0)),
-            crate::task_sync::pretty(&resolved_task0).unwrap(),
-        )
-        .unwrap();
+        let edit = conflict
+            .conflict_worktree()
+            .join(format!(".engram/tasks/{}.json", ids[0].0));
+        let choice = crate::task_sync::pretty(&resolved_task0).unwrap();
+        std::fs::write(&edit, &choice).unwrap();
 
         let local_before = git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]);
-        let mut bad_opts = sync_options();
-        bad_opts.remote = "nonexistent-remote";
-        bad_opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
-        let bad_err = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &bad_opts, |_| {}),
-            )
-            .unwrap_err();
+        let action = SyncConflictAction::Resolve(conflict.conflict_id());
+        let bad_err = sync(&FolderSyncOptions {
+            remote: "nonexistent-remote",
+            conflict_action: action,
+            ..ordinary
+        })
+        .unwrap_err();
         assert!(
             format!("{bad_err:#}").contains("read the configured data remote"),
             "expected remote validation error, got: {bad_err:#}"
@@ -13075,18 +13238,73 @@ mod tests {
         .expect("conflict must remain open after remote validation failure");
         assert_eq!(state.phase, ConflictPhase::Open);
 
-        // Retrying with the valid remote resolves cleanly.
-        let mut good_opts = sync_options();
-        good_opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
-        let resolved = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &good_opts, |_| {}),
-            )
-            .unwrap();
+        let strict = FolderSyncOptions {
+            conflict_action: action,
+            ..strict_options()
+        };
+        let replica = code.parent().unwrap().join("replica.git");
+        copy_dir_recursive(&remote, &replica);
+        let point_to = |path: &Path| {
+            run(
+                &code,
+                &["remote", "set-url", "origin", &git_config_path(path)],
+            );
+        };
+        let refuse = |reason: &str| {
+            let error = sync(&strict).unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains(reason), "{detail}");
+            assert_eq!(
+                error
+                    .downcast_ref::<PublicationStatus>()
+                    .unwrap()
+                    .push_attempts,
+                0
+            );
+            assert!(
+                ImportJournal::publication(&common_dir, &state.project_id, &state.branch)
+                    .read_record::<serde_json::Value>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(&edit).unwrap(), choice);
+            assert_eq!(
+                git_text(&code, &["rev-parse", &state.sync_ref]),
+                local_before
+            );
+            for repo in [&remote, &replica] {
+                assert_eq!(git_text(repo, &["rev-parse", branch]), peer_tip);
+            }
+            detail
+        };
+
+        // Same remote name, same incoming commit, different destination.
+        point_to(&replica);
+        refuse("sync conflict destination changed");
+        point_to(&remote);
+
+        // Pre-upgrade conflicts lack the proof. An address observed now
+        // must never substitute for the one at opening.
+        let mut older = state.clone();
+        older.opening.target = None;
+        let save = |record| {
+            super::super::task_sync_conflict::save_conflict_state_atomic(&common_dir, record)
+                .unwrap();
+        };
+        save(&older);
+        let guidance = refuse("no verified destination");
+        assert!(guidance.contains(&state.abort_command(false)), "{guidance}");
+        save(&state);
+
+        let resolved = sync(&strict).unwrap();
+        assert!(resolved.pushed);
+        assert_eq!(resolved.publication_status.unwrap().push_attempts, 1);
         assert_ne!(resolved.local_head, local_before);
+        assert_eq!(
+            git_text(&remote, &["rev-parse", branch]),
+            resolved.local_head
+        );
+        assert_eq!(git_text(&replica, &["rev-parse", branch]), peer_tip);
     }
 
     #[test]
@@ -13302,6 +13520,7 @@ mod tests {
         let mut open_opts = sync_options();
         open_opts.remote = "upstream";
         open_opts.no_push = true;
+        open_opts.include_memories = true;
         let err = sync_runtime()
             .block_on(
                 exchange
@@ -13330,49 +13549,107 @@ mod tests {
         .unwrap();
         let local_before = git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]);
 
-        // 1. Attempting resolution against `origin` (wrong remote) must fail closed before CAS.
-        let mut wrong_remote = sync_options();
-        wrong_remote.remote = "origin";
-        wrong_remote.no_push = true;
-        wrong_remote.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
-        let remote_err = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &wrong_remote, |_| {}),
-            )
-            .unwrap_err();
-        assert!(
-            format!("{remote_err:#}").contains("bound to remote upstream"),
-            "expected bound-remote refusal, got: {remote_err:#}"
+        // A refused switch from ordinary to strict sync must not bind
+        // the wrong destination or profile to all future retries.
+        let obligation = ImportJournal::publication(
+            &common_dir,
+            &exchange.tree.project.project_id,
+            "engram-data",
         );
-        assert_eq!(
-            git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
-            local_before
+        let unbound = || {
+            assert!(
+                obligation
+                    .read_record::<serde_json::Value>()
+                    .unwrap()
+                    .is_none()
+            );
+        };
+        let resume = FolderSyncOptions {
+            remote: "upstream",
+            no_push: true,
+            include_memories: true,
+            conflict_action: SyncConflictAction::Resolve(conflict.conflict_id()),
+            ..strict_options()
+        };
+        let refuse = |options: &FolderSyncOptions<'_>, expected: &str| {
+            let error = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, options, |_| {}),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<PublicationStatus>()
+                    .unwrap()
+                    .push_attempts,
+                0
+            );
+            assert_eq!(
+                git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+                local_before
+            );
+            unbound();
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{text}");
+            text
+        };
+        refuse(
+            &FolderSyncOptions {
+                remote: "origin",
+                ..resume
+            },
+            "bound to remote upstream",
+        );
+        refuse(
+            &FolderSyncOptions {
+                no_push: false,
+                ..resume
+            },
+            "--no-push",
+        );
+        refuse(
+            &FolderSyncOptions {
+                conflict_action: SyncConflictAction::Resolve("wrong-id"),
+                ..resume
+            },
+            "open conflict id",
+        );
+        let missing_profile = refuse(
+            &FolderSyncOptions {
+                include_memories: false,
+                ..resume
+            },
+            "--include-memories",
+        );
+        assert!(
+            missing_profile.contains("--require-full-apply"),
+            "{missing_profile}"
         );
 
-        // 2. Attempting resolution against `upstream` while dropping `--no-push` must fail closed before CAS.
-        let mut drop_no_push = sync_options();
-        drop_no_push.remote = "upstream";
-        drop_no_push.no_push = false;
-        drop_no_push.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
-        let nopush_err = sync_runtime()
-            .block_on(
-                exchange
-                    .a
-                    .service
-                    .sync_task_folder(&marker, &drop_no_push, |_| {}),
-            )
-            .unwrap_err();
-        assert!(
-            format!("{nopush_err:#}").contains("--no-push"),
-            "expected --no-push preservation refusal, got: {nopush_err:#}"
-        );
+        // A different address must not bind. Even at the original
+        // address, a copy of the old history must fail independently.
+        let repoint = |path: &Path| {
+            run(
+                &code,
+                &["remote", "set-url", "upstream", &git_config_path(path)],
+            );
+        };
+        repoint(&remote);
+        refuse(&resume, "sync conflict destination changed");
         assert_eq!(
-            git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
-            local_before
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            base_tip
         );
+        repoint(&upstream);
+        let saved = upstream.with_extension("original");
+        std::fs::rename(&upstream, &saved).unwrap();
+        copy_dir_recursive(&remote, &upstream);
+        refuse(&resume, "sync branch history changed");
+        std::fs::rename(&upstream, upstream.with_extension("old")).unwrap();
+        std::fs::rename(&saved, &upstream).unwrap();
 
         // 2.5. If an unpublished legacy commit appears on `refs/heads/engram-data`
         // while the conflict is open, `--resolve-conflict` must refuse before CAS
@@ -13396,10 +13673,10 @@ mod tests {
             &exchange.checkout,
             &["reset", "--hard", legacy_extra_tip.as_str()],
         );
-        let mut exact_opts = sync_options();
-        exact_opts.remote = "upstream";
-        exact_opts.no_push = true;
-        exact_opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+        let exact_opts = FolderSyncOptions {
+            require_full_apply: false,
+            ..resume
+        };
         let legacy_err = sync_runtime()
             .block_on(
                 exchange
@@ -13424,16 +13701,21 @@ mod tests {
             &["reset", "--hard", local_before.as_str()],
         );
 
+        unbound();
         // 3. Resolving with matching `--remote upstream --no-push` succeeds without pushing.
         let receipt = sync_runtime()
             .block_on(
                 exchange
                     .a
                     .service
-                    .sync_task_folder(&marker, &exact_opts, |_| {}),
+                    .sync_task_folder(&marker, &resume, |_| {}),
             )
             .unwrap();
         assert!(!receipt.pushed);
+        assert_eq!(
+            receipt.publication_status.unwrap().publication,
+            SyncPublication::NoPush
+        );
         assert_ne!(receipt.local_head, local_before);
 
         // 4. Verify shell quoting of metacharacters (`$`, ASCII and typographic
@@ -14159,9 +14441,760 @@ mod tests {
         claim_slot
     }
 
+    fn strict_options() -> FolderSyncOptions<'static> {
+        FolderSyncOptions {
+            no_push: false,
+            require_full_apply: true,
+            ..sync_options()
+        }
+    }
+
+    #[test]
+    fn strict_sync_each_unapplied_group_independently_blocks_publication() {
+        let task = WorkId(uuid::Uuid::now_v7());
+        assert!(!has_unapplied_changes(&[], &[], &[]));
+        assert!(has_unapplied_changes(
+            &[TaskSyncTaskResult {
+                task,
+                status: TaskSyncTaskStatus::Held,
+                reason: None,
+                detail: None,
+            }],
+            &[],
+            &[]
+        ));
+        assert!(has_unapplied_changes(
+            &[],
+            &[WithheldTask {
+                task,
+                blocked_by: WorkId(uuid::Uuid::now_v7()),
+            }],
+            &[]
+        ));
+        assert!(has_unapplied_changes(
+            &[],
+            &[],
+            &[WithheldKey {
+                key: "pending".into(),
+                reason: "pending target".into(),
+            }]
+        ));
+    }
+
+    #[test]
+    fn strict_sync_rechecks_hold_and_destination_after_rejected_push() {
+        for change_target in [false, true] {
+            let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+            let code = exchange.code();
+            let ids = exchange.ids();
+            let mut peer = read_task_doc(code, &base, ids[1]);
+            peer.title = "Peer after observation".into();
+            let updated = commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/peer",
+                &base,
+                &[&base],
+                "advance peer",
+                &std::collections::BTreeMap::from([(
+                    format!("tasks/{}.json", ids[1].0),
+                    Some(crate::task_sync::pretty(&peer).unwrap()),
+                )]),
+            );
+            exchange.a.rename(&ids[..1], "independent");
+            let claim = (!change_target).then(|| claim_before_merge_admission(&exchange, ids[1]));
+            let peer_repo = remote.clone();
+            let advance = updated.clone();
+            publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+                run(
+                    &peer_repo,
+                    &["update-ref", "refs/heads/engram-data", &advance, &base],
+                );
+                Ok(())
+            })));
+            if change_target {
+                let checkout = code.to_owned();
+                publication::AFTER_TRANSPORT.set(Some(Box::new(move || {
+                    run(
+                        &checkout,
+                        &[
+                            "remote",
+                            "set-url",
+                            "--push",
+                            "origin",
+                            checkout.to_str().unwrap(),
+                        ],
+                    );
+                    Ok(())
+                })));
+            }
+            let err = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &strict_options(), |_| {}),
+                )
+                .unwrap_err();
+            let status = err.downcast_ref::<PublicationStatus>().unwrap();
+            assert_eq!(status.push_attempts, 1, "{err:#}");
+            assert_eq!(status.publication, SyncPublication::Blocked);
+            assert_eq!(
+                git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+                updated
+            );
+            assert!(exchange.a.title(ids[0]).ends_with("independent"));
+            if let Some(slot) = claim {
+                assert!(format!("{err:#}").contains("active_run"), "{err:#}");
+                exchange
+                    .a
+                    .release(&slot.lock().unwrap().take().unwrap(), Utc::now());
+                let retry = FolderSyncOptions {
+                    no_push: false,
+                    ..sync_options()
+                };
+                let receipt = sync_runtime()
+                    .block_on(exchange.a.service.sync_task_folder(&marker, &retry, |_| {}))
+                    .unwrap();
+                assert!(receipt.pushed);
+                assert_eq!(receipt.publication_status.unwrap().push_attempts, 1);
+                assert_eq!(exchange.a.title(ids[1]), peer.title);
+                assert_eq!(
+                    git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+                    receipt.local_head
+                );
+            } else {
+                assert!(format!("{err:#}").contains("destination"), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_sync_pins_transport_and_reports_concurrent_equality() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let code = exchange.code().to_owned();
+        exchange.a.rename(&exchange.ids()[..1], "prepare");
+        let sync = |options: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, options, |_| {}),
+            )
+        };
+        let prepared = sync(&FolderSyncOptions {
+            no_push: true,
+            ..strict_options()
+        })
+        .unwrap();
+        let candidate = prepared.local_head;
+        git_push(
+            &code,
+            &["push", "origin", &format!("{candidate}:refs/heads/peer")],
+        );
+        let peer_repo = remote.clone();
+        let advance = candidate.clone();
+        publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+            run(
+                &peer_repo,
+                &["update-ref", "refs/heads/engram-data", &advance, &base],
+            );
+            // A late configuration change must not reroute the prepared
+            // process or cause a second expansion of the admitted address.
+            run(
+                &code,
+                &[
+                    "config",
+                    "url.missing.insteadOf",
+                    peer_repo.to_str().unwrap(),
+                ],
+            );
+            Ok(())
+        })));
+        let receipt = sync(&FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        })
+        .unwrap();
+        let status = receipt.publication_status.unwrap();
+        assert_eq!(status.push_attempts, 1);
+        assert_eq!(status.publication, SyncPublication::AlreadyEqual);
+        assert!(!receipt.pushed);
+        assert_eq!(receipt.remote_head.as_ref(), Some(&candidate));
+        assert_eq!(
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            candidate
+        );
+
+        // Require an actual update too. A receiver that does not support
+        // push options would reject the late option if Git inherited it.
+        let checkout = exchange.code().to_owned();
+        run(&checkout, &["config", "--unset", "url.missing.insteadOf"]);
+        run(
+            &remote,
+            &["config", "receive.advertisePushOptions", "false"],
+        );
+        exchange.a.rename(&exchange.ids()[..1], "advance");
+        publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+            run(&checkout, &["config", "push.pushOption", "late"]);
+            Ok(())
+        })));
+        let published = sync(&strict_options()).unwrap();
+        assert_eq!(
+            git_text(exchange.code(), &["config", "--get", "push.pushOption"]),
+            "late"
+        );
+        assert_ne!(published.local_head, candidate);
+        assert!(published.pushed);
+        assert_eq!(published.publication_status.unwrap().push_attempts, 1);
+        assert_eq!(
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            published.local_head
+        );
+    }
+
+    #[test]
+    fn strict_sync_overrides_url_specific_redirects_without_connecting() {
+        let home = crate::test_support::temp_home().unwrap();
+        let repo = home.path();
+        run(repo, &["init", "--quiet"]);
+        let address = "https://example.invalid/branch";
+        run(
+            repo,
+            &["config", &format!("http.{address}.followRedirects"), "true"],
+        );
+        let query = ["config", "--get-urlmatch", "http.followRedirects", address];
+        assert_eq!(git_text(repo, &query), "true");
+        let mut command = ordinary::network(repo, &query)
+            .bind_destination("isolated", address)
+            .into_command();
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join("absent-global-config"));
+        let value = sync_runtime()
+            .block_on(ordinary::checked_unbounded_local(
+                command,
+                "inspect effective Git redirect policy",
+            ))
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&value).unwrap().trim(), "false");
+    }
+
+    fn isolated_ref_update(
+        repo: &Path,
+        reference: &str,
+        new_tip: &str,
+        old_tip: &str,
+    ) -> std::io::Result<std::process::Output> {
+        let mut cmd = crate::task_sync::git::command(
+            repo,
+            &[
+                "-c",
+                "core.filesRefLockTimeout=0",
+                "-c",
+                "core.packedRefsTimeout=0",
+                "-c",
+                "reftable.lockTimeout=0",
+                "update-ref",
+                reference,
+                new_tip,
+                old_tip,
+            ],
+        );
+        cmd.env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stderr(std::process::Stdio::piped());
+        cmd.output()
+    }
+    fn ref_lock_contention(stderr_lower: &str, reference: &str) -> bool {
+        // Files backend: `cannot lock ref 'refs/engram/data/engram-data'`
+        // Reftable backend: `cannot lock ref 'refs/engram/data/engram-data'`
+        // or repository-wide `cannot lock references` / `unable to create ...tables.list.lock`.
+        (stderr_lower.contains("cannot lock ref") && stderr_lower.contains(reference))
+            || stderr_lower.contains("cannot lock references")
+            || stderr_lower.contains("tables.list.lock")
+    }
+
+    #[test]
+    fn strict_sync_locks_both_local_refs_through_launch_and_releases_on_nonlaunch() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let legacy = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let code = exchange.code();
+        let original = git_text(code, &["rev-parse", legacy]);
+        exchange
+            .a
+            .rename(&exchange.ids()[..1], "pending publication");
+        let sync = |options: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, options, |_| {}),
+            )
+        };
+        let probe = |refuse: bool| {
+            let checkout = code.to_owned();
+            let old = original.clone();
+            publication::BEFORE_LAUNCH.set(Some(Box::new(move || {
+                // Started is durable. A writer ignoring Engram's lock must
+                // still be unable to change either verified Git input.
+                let candidate = git_text(&checkout, &["rev-parse", private]);
+                assert_ne!(candidate, old);
+                for (name, from, to) in [(legacy, &old, &candidate), (private, &candidate, &old)] {
+                    let out = isolated_ref_update(&checkout, name, to, from)?;
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+                    assert!(
+                        !out.status.success() && ref_lock_contention(&stderr, name),
+                        "{name}: {stderr}"
+                    );
+                }
+                ensure!(!refuse, "refused before native launch");
+                Ok(())
+            })));
+        };
+        probe(true);
+        let error = sync(&strict_options()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refused before native launch"),
+            "{error:#}"
+        );
+        let status = error.downcast_ref::<PublicationStatus>().unwrap();
+        assert_eq!(status.push_attempts, 0);
+        assert_eq!(status.publication, SyncPublication::Blocked);
+        assert!(status.attempted_commit.is_none());
+        assert_eq!(git_text(&remote, &["rev-parse", legacy]), base);
+
+        probe(false);
+        let published = sync(&FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        })
+        .unwrap();
+        assert!(publication::BEFORE_LAUNCH.take().is_none());
+        assert!(published.pushed);
+        assert_eq!(published.publication_status.unwrap().push_attempts, 1);
+        let candidate = published.local_head;
+        assert_eq!(git_text(&remote, &["rev-parse", legacy]), candidate);
+        assert_eq!(git_text(code, &["rev-parse", legacy]), original);
+        for (name, from, to) in [
+            (legacy, &original, &candidate),
+            (private, &candidate, &original),
+        ] {
+            let out = isolated_ref_update(code, name, to, from).unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn strict_sync_repairs_a_failed_prelaunch_flush_before_flagless_retry() {
+        use crate::work_service::task_sync_conflict::{
+            AFTER_PUBLICATION_RENAME, FAIL_PUBLICATION_WRITE,
+        };
+
+        for repair_fails in [false, true] {
+            let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+            let branch = "refs/heads/engram-data";
+            exchange
+                .a
+                .rename(&exchange.ids()[..1], "prepared before failure");
+            let sync = |options: &FolderSyncOptions<'_>| {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                    &marker,
+                    options,
+                    |_| {},
+                ))
+            };
+            publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+                AFTER_PUBLICATION_RENAME.set(Some(Box::new(move || {
+                    FAIL_PUBLICATION_WRITE.set(repair_fails);
+                    bail!("simulated flush failure after publication record installation")
+                })));
+                Ok(())
+            })));
+            let error = sync(&strict_options()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("simulated flush failure"),
+                "{error:#}"
+            );
+            let status = error.downcast_ref::<PublicationStatus>().unwrap();
+            assert_eq!(status.push_attempts, 0);
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), base);
+            let candidate = git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            );
+            assert_ne!(candidate, base);
+            let retry = FolderSyncOptions {
+                no_push: false,
+                ..sync_options()
+            };
+            if repair_fails {
+                assert!(
+                    format!("{error:#}")
+                        .contains("simulated failure before publication record installation")
+                );
+                assert_eq!(status.publication, SyncPublication::Indeterminate);
+                assert_eq!(status.attempted_commit.as_deref(), Some(candidate.as_str()));
+                let blocked = sync(&retry)
+                    .unwrap_err()
+                    .downcast::<PublicationStatus>()
+                    .unwrap();
+                assert_eq!(blocked.push_attempts, 0);
+                assert_eq!(blocked.publication, SyncPublication::Indeterminate);
+                assert_eq!(blocked.attempted_commit, status.attempted_commit);
+                assert_eq!(git_text(&remote, &["rev-parse", branch]), base);
+            } else {
+                assert_eq!(status.publication, SyncPublication::Blocked);
+                assert!(status.attempted_commit.is_none());
+                // Recovery keeps the obligation and must plan again.
+                exchange.a.rename(&exchange.ids()[1..], "after nonlaunch");
+                let published = sync(&retry).unwrap();
+                let settled = published.publication_status.unwrap();
+                assert_eq!(settled.publication, SyncPublication::Pushed);
+                assert_eq!(settled.push_attempts, 1);
+                assert_ne!(published.local_head, candidate);
+                assert_eq!(
+                    git_text(&remote, &["rev-parse", branch]),
+                    published.local_head
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_sync_distinguishes_nonlaunch_from_failed_setup_after_spawn() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let sync = |options: &FolderSyncOptions<'_>| {
+            let err = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, options, |_| {}),
+                )
+                .unwrap_err();
+            err.downcast::<PublicationStatus>().unwrap()
+        };
+        let branch = "refs/heads/engram-data";
+        exchange.a.rename(&exchange.ids()[..1], "pending dispatch");
+        ordinary::MISSING_PUSH_PROGRAM.set(true);
+        let missing = sync(&strict_options());
+        assert_eq!(missing.push_attempts, 0);
+        assert_eq!(missing.publication, SyncPublication::Blocked);
+        assert!(missing.attempted_commit.is_none());
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), base);
+
+        // Even if the launched child reaches the receiver, the receiver
+        // cannot advance the branch. No rejection reaches the caller.
+        run(&remote, &["config", "receive.hideRefs", branch]);
+        let retry = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        ordinary::FAIL_PUSH_SETUP.set(true);
+        let failed = sync(&retry);
+        assert_eq!(failed.push_attempts, 1);
+        assert_eq!(failed.publication, SyncPublication::Indeterminate);
+        let candidate = git_text(
+            exchange.code(),
+            &["rev-parse", "refs/engram/data/engram-data"],
+        );
+        assert_eq!(failed.attempted_commit.as_deref(), Some(candidate.as_str()));
+        assert_ne!(candidate, base);
+        let blocked = sync(&retry);
+        assert_eq!(blocked.push_attempts, 0);
+        assert_eq!(blocked.publication, SyncPublication::Indeterminate);
+        assert_eq!(blocked.attempted_commit, failed.attempted_commit);
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), base);
+    }
+
+    #[test]
+    fn strict_sync_never_retries_an_unconfirmed_attempt_at_an_old_or_absent_tip() {
+        for unborn in [false, true] {
+            let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+            let branch = "refs/heads/engram-data";
+            if unborn {
+                run(&remote, &["update-ref", "-d", branch, &base]);
+            }
+            let sync = |options: &FolderSyncOptions<'_>| {
+                sync_runtime().block_on(exchange.a.service.sync_task_folder(
+                    &marker,
+                    options,
+                    |_| {},
+                ))
+            };
+            let abort = FolderSyncOptions {
+                conflict_action: SyncConflictAction::Abort {
+                    id: "unopened",
+                    mode: AbortConflictMode::KeepFiles,
+                },
+                ..strict_options()
+            };
+            assert!(
+                format!("{:#}", sync(&abort).unwrap_err())
+                    .contains("cannot start --require-full-apply")
+            );
+            let ids = exchange.ids();
+            exchange.a.rename(&ids[..1], "unconfirmed");
+            if unborn {
+                // A complete remote rejection settles this attempt. The
+                // next sync must validate the newer edit and dispatch again.
+                run(&remote, &["config", "receive.hideRefs", branch]);
+                let refused = sync(&strict_options()).unwrap_err();
+                let status = refused.downcast_ref::<PublicationStatus>().unwrap();
+                assert!(
+                    format!("{refused:#}").contains("publication rejected"),
+                    "{refused:#}"
+                );
+                assert_eq!(status.publication, SyncPublication::Blocked);
+                assert_eq!(status.push_attempts, 1);
+                assert!(status.attempted_commit.is_none());
+                assert_eq!(
+                    git_text(&remote, &["for-each-ref", "--format=%(objectname)", branch]),
+                    ""
+                );
+                run(&remote, &["config", "--unset", "receive.hideRefs"]);
+                exchange.a.rename(&ids[..1], "after rejection");
+            }
+            publication::INTERRUPT_DISPATCH.set(true);
+            let interrupted = sync(&strict_options()).unwrap_err();
+            assert!(
+                format!("{interrupted:#}").contains("recorded attempt"),
+                "{interrupted:#}"
+            );
+            let candidate = git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            );
+            assert_ne!(candidate, base);
+            if unborn {
+                assert!(
+                    read_task_doc(exchange.code(), &candidate, ids[0])
+                        .title
+                        .ends_with("after rejection")
+                );
+            }
+            let edited = if unborn { ids[0] } else { ids[1] };
+            exchange.a.rename(&[edited], "after interruption");
+            let retry = FolderSyncOptions {
+                no_push: false,
+                ..sync_options()
+            };
+            let err = sync(&retry).unwrap_err();
+            let status = err.downcast_ref::<PublicationStatus>().unwrap();
+            assert_eq!(
+                status.publication,
+                SyncPublication::Indeterminate,
+                "{err:#}"
+            );
+            assert_eq!(status.push_attempts, 0);
+            assert!(exchange.a.title(edited).ends_with("after interruption"));
+            assert_eq!(
+                git_text(
+                    exchange.code(),
+                    &["rev-parse", "refs/engram/data/engram-data"]
+                ),
+                candidate
+            );
+            let observed = git_text(&remote, &["for-each-ref", "--format=%(objectname)", branch]);
+            assert_eq!(observed, if unborn { "" } else { base.as_str() });
+            assert_eq!(status.attempted_commit.as_deref(), Some(candidate.as_str()));
+
+            // Uncertainty about publication need not stop local work.
+            // A later preparation cannot replace the original attempt.
+            let prepared = sync(&sync_options()).unwrap();
+            assert_ne!(prepared.local_head, candidate);
+            let json = serde_json::to_value(&prepared).unwrap();
+            assert_eq!(json["publication"], "indeterminate");
+            assert_eq!(json["attempted_commit"], candidate);
+            assert_eq!(json["push_attempts"], 0);
+            assert!(json.get("pushed").is_none());
+            assert_eq!(
+                git_text(&remote, &["for-each-ref", "--format=%(objectname)", branch]),
+                observed
+            );
+
+            let mut peer = read_task_doc(exchange.code(), &base, ids[1]);
+            peer.title = "new peer edit".into();
+            let tip = commit_fixture_paths_at_ref(
+                &remote,
+                branch,
+                &base,
+                &[&base],
+                "peer after interruption",
+                &std::collections::BTreeMap::from([(
+                    format!("tasks/{}.json", ids[1].0),
+                    Some(crate::task_sync::pretty(&peer).unwrap()),
+                )]),
+            );
+            if unborn {
+                let imported = sync(&sync_options()).unwrap();
+                assert_eq!(exchange.a.title(ids[1]), peer.title);
+                let status = imported.publication_status.unwrap();
+                assert_eq!(status.publication, SyncPublication::Indeterminate);
+                assert_eq!(status.push_attempts, 0);
+            } else {
+                let conflict = sync(&sync_options()).unwrap_err();
+                let id = conflict
+                    .downcast_ref::<FolderGitConflict>()
+                    .expect("peer edit must reach local reconciliation")
+                    .conflict_id();
+                let aborted = sync(&FolderSyncOptions {
+                    conflict_action: SyncConflictAction::Abort {
+                        id,
+                        mode: AbortConflictMode::KeepFiles,
+                    },
+                    ..sync_options()
+                })
+                .unwrap();
+                let json = serde_json::to_value(aborted).unwrap();
+                assert_eq!(json["publication"], "indeterminate");
+                assert_eq!(json["attempted_commit"], candidate);
+                assert!(json.get("pushed").is_none());
+            }
+            let blocked = sync(&retry).unwrap_err();
+            let status = blocked.downcast_ref::<PublicationStatus>().unwrap();
+            assert_eq!(status.attempted_commit.as_deref(), Some(candidate.as_str()));
+            assert_eq!(status.push_attempts, 0);
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), tip);
+            assert!(exchange.a.title(edited).ends_with("after interruption"));
+        }
+    }
+
+    #[test]
+    fn strict_sync_does_not_recreate_a_branch_deleted_after_observation() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let branch = "refs/heads/engram-data";
+        let peer_repo = remote.clone();
+        exchange.a.rename(&exchange.ids()[..1], "preserved");
+        publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+            run(&peer_repo, &["update-ref", "-d", branch, &base]);
+            Ok(())
+        })));
+        let retry = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        for (options, attempts) in [(strict_options(), 1), (retry, 0)] {
+            let err = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &options, |_| {}),
+                )
+                .unwrap_err();
+            let status = err.downcast_ref::<PublicationStatus>().unwrap();
+            assert_eq!(status.publication, SyncPublication::Blocked, "{err:#}");
+            assert_eq!(status.push_attempts, attempts);
+            assert_eq!(
+                git_text(&remote, &["for-each-ref", "--format=%(objectname)", branch]),
+                ""
+            );
+            assert!(exchange.a.title(exchange.ids()[0]).ends_with("preserved"));
+        }
+    }
+
+    #[test]
+    fn strict_sync_rechecks_local_planning_and_recovers_a_lost_push_response() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        exchange.a.rename(&ids[..1], "first edit");
+        let writer =
+            crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+        let later = ids[1];
+        publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+            writer.rename(&[later], "after preparation");
+            Ok(())
+        })));
+        let sync = |options: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, options, |_| {}),
+            )
+        };
+        let err = sync(&strict_options()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PublicationStatus>()
+                .unwrap()
+                .push_attempts,
+            0
+        );
+        assert!(format!("{err:#}").contains("local work changed"), "{err:#}");
+        let current = || git_text(&remote, &["rev-parse", "refs/heads/engram-data"]);
+        assert_eq!(current(), base);
+        let retry = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let foreign = exchange.new_peer();
+        let wrong = sync_runtime()
+            .block_on(foreign.service.sync_task_folder(&marker, &retry, |_| {}))
+            .unwrap_err();
+        assert!(format!("{wrong:#}").contains("another store"), "{wrong:#}");
+        assert_eq!(
+            wrong
+                .downcast_ref::<PublicationStatus>()
+                .unwrap()
+                .push_attempts,
+            0
+        );
+        assert_eq!(current(), base);
+        publication::AFTER_TRANSPORT.set(Some(Box::new(|| bail!("lost push response"))));
+        let interrupted = sync(&retry).unwrap_err();
+        let status = interrupted.downcast_ref::<PublicationStatus>().unwrap();
+        assert_eq!(status.push_attempts, 1, "{interrupted:#}");
+        assert_eq!(status.publication, SyncPublication::Indeterminate);
+        let published = current();
+        assert_ne!(published, base);
+        assert_eq!(
+            serde_json::to_value(status).unwrap()["attempted_commit"],
+            published
+        );
+        assert_eq!(
+            read_task_doc(exchange.code(), &published, later).title,
+            exchange.a.title(later)
+        );
+        let recovered = sync(&retry).unwrap();
+        let status = recovered.publication_status.unwrap();
+        assert_eq!(status.push_attempts, 0);
+        assert_eq!(status.publication, SyncPublication::AlreadyEqual);
+        assert_eq!(recovered.local_head, published);
+        assert_eq!(current(), published);
+        assert!(sync(&retry).unwrap().publication_status.is_none());
+
+        let record = ImportJournal::publication(
+            &exchange.code().join(".git"),
+            &exchange.tree.project.project_id,
+            retry.branch,
+        );
+        record
+            .write_record(&serde_json::json!({"dispatch": "Idle"}))
+            .unwrap();
+        exchange.a.rename(&ids[..1], "after recovery");
+        let malformed = sync(&retry).unwrap_err();
+        assert_eq!(
+            malformed
+                .downcast_ref::<PublicationStatus>()
+                .unwrap()
+                .push_attempts,
+            0
+        );
+        assert!(format!("{malformed:#}").contains("invalid sync publication record"));
+        assert_eq!(current(), published);
+    }
+
     #[test]
     fn sync_divergent_merge_fences_concurrent_claim_before_cas() {
-        let (exchange, marker, _, base_tip) = setup_migrated_sync_exchange();
+        let (exchange, marker, remote, base_tip) = setup_migrated_sync_exchange();
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
@@ -14211,14 +15244,26 @@ mod tests {
         // exported tip and opening NO isolated conflict directory.
         let claim_slot = claim_before_merge_admission(&exchange, ids[1]);
 
+        let strict = FolderSyncOptions {
+            require_full_apply: true,
+            no_push: false,
+            ..sync_options()
+        };
         let hold_err = sync_runtime()
             .block_on(
                 exchange
                     .a
                     .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+                    .sync_task_folder(&marker, &strict, |_| {}),
             )
             .unwrap_err();
+        let status = hold_err.downcast_ref::<PublicationStatus>().unwrap();
+        assert_eq!(status.push_attempts, 0);
+        assert_eq!(status.publication, SyncPublication::Blocked);
+        assert_eq!(
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            peer_tip
+        );
         assert!(
             matches!(
                 hold_err.downcast_ref(),
@@ -14254,6 +15299,34 @@ mod tests {
         // Release the concurrent claim before Part B.
         let claim = claim_slot.lock().unwrap().take().expect("claim acquired");
         exchange.a.release(&claim, Utc::now());
+
+        // The peer commit was fetched but the local merge never committed.
+        // A flagless retry must not mistake deletion for a new branch.
+        let branch = "refs/heads/engram-data";
+        run(&remote, &["update-ref", "-d", branch, &peer_tip]);
+        let retry = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let refusal = sync_runtime()
+            .block_on(exchange.a.service.sync_task_folder(&marker, &retry, |_| {}))
+            .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("branch disappeared"),
+            "{refusal:#}"
+        );
+        let status = refusal.downcast_ref::<PublicationStatus>().unwrap();
+        assert_eq!(status.push_attempts, 0);
+        assert_eq!(status.publication, SyncPublication::Blocked);
+        assert_eq!(
+            git_text(&remote, &["for-each-ref", "--format=%(objectname)", branch]),
+            ""
+        );
+        assert_eq!(
+            git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
+            local_after_export
+        );
+        run(&remote, &["update-ref", branch, &peer_tip]);
 
         // Part B: advance `sync_ref` via `BEFORE_SYNC_REF_CAS` INSIDE SQLite's
         // `BEGIN IMMEDIATE` transaction (after `apply_on` has applied the peer's
@@ -19093,36 +20166,10 @@ mod tests {
             new_tip: &str,
             old_tip: &str,
         ) -> std::io::Result<std::process::Output> {
-            let mut cmd = crate::task_sync::git::command(
-                repo,
-                &[
-                    "-c",
-                    "core.filesRefLockTimeout=0",
-                    "-c",
-                    "core.packedRefsTimeout=0",
-                    "-c",
-                    "reftable.lockTimeout=0",
-                    "update-ref",
-                    "refs/engram/data/engram-data",
-                    new_tip,
-                    old_tip,
-                ],
-            );
-            cmd.env("LC_ALL", "C")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .stderr(std::process::Stdio::piped());
-            cmd.output()
+            isolated_ref_update(repo, "refs/engram/data/engram-data", new_tip, old_tip)
         }
         fn is_git_ref_lock_contention(stderr_lower: &str) -> bool {
-            // Files backend: `cannot lock ref 'refs/engram/data/engram-data'`
-            // Reftable backend: `cannot lock ref 'refs/engram/data/engram-data'`
-            // or repository-wide `cannot lock references` / `unable to create ...tables.list.lock`.
-            (stderr_lower.contains("cannot lock ref")
-                && stderr_lower.contains("refs/engram/data/engram-data"))
-                || stderr_lower.contains("cannot lock references")
-                || stderr_lower.contains("tables.list.lock")
+            ref_lock_contention(stderr_lower, "refs/engram/data/engram-data")
         }
         run(
             code,

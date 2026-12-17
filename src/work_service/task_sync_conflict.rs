@@ -307,6 +307,11 @@ type ConflictTestHook = Box<dyn FnOnce() -> Result<()>>;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static AFTER_PUBLICATION_RENAME: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static FAIL_PUBLICATION_WRITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
     /// Fires right after durable `fsync` of `planned_merge_oid` and right after
     /// CAS `update-ref` succeeds (before import/cleanup), allowing tests to
     /// inject a simulated crash or post-CAS agent edit deterministically.
@@ -633,7 +638,13 @@ impl SyncConflictState {
     }
 
     pub(super) fn abort_command(&self, discard: bool) -> String {
-        format_abort_conflict_command(&self.invocation, &self.conflict_id, &self.branch, discard)
+        // Cancellation preserves any existing obligation and cannot start
+        // one, including when a first strict continuation was refused.
+        let invocation = match self.invocation.split_last() {
+            Some((flag, rest)) if flag == "--require-full-apply" => rest,
+            _ => &self.invocation,
+        };
+        format_abort_conflict_command(invocation, &self.conflict_id, &self.branch, discard)
     }
 
     pub(super) fn resolve_command(&self, prepare_only: bool) -> String {
@@ -915,6 +926,12 @@ fn write_file_atomic_confined(
         let _ = dir.dir().remove_file(tmp_path);
         return Err(error).with_context(|| format!("persisting {file_name}"));
     }
+    #[cfg(test)]
+    if file_name.starts_with("publication-")
+        && let Some(hook) = AFTER_PUBLICATION_RENAME.take()
+    {
+        hook()?;
+    }
     #[cfg(windows)]
     {
         let _ = ancestors;
@@ -966,6 +983,35 @@ pub(super) struct ImportJournal {
 }
 
 impl ImportJournal {
+    // Unlike progress receipts this obligation must be visible to another
+    // store using the same data branch. Its owner is checked after lookup.
+    pub(super) fn publication(common: &Path, project: &ProjectId, branch: &str) -> Self {
+        Self {
+            common: common.to_owned(),
+            name: format!("publication-{}.json", branch_key(project, branch)),
+        }
+    }
+
+    pub(super) fn read_record<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>> {
+        let (_, admin) = sync_admin_handles(&self.common)?;
+        admin
+            .read_bounded_up_to(Path::new(&self.name), MAX_ADMIN_STATE_BYTES)?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow::anyhow!("invalid sync publication record"))
+            })
+            .transpose()
+    }
+
+    pub(super) fn write_record(&self, value: &impl Serialize) -> Result<()> {
+        #[cfg(test)]
+        if self.name.starts_with("publication-") && FAIL_PUBLICATION_WRITE.take() {
+            bail!("simulated failure before publication record installation");
+        }
+        let (common, admin) = sync_admin_handles(&self.common)?;
+        write_file_atomic_confined(&admin, &[&common], &self.name, &serde_json::to_vec(value)?)
+    }
+
     pub(super) fn new(common: &Path, project: &ProjectId, branch: &str, owner: &ObjectId) -> Self {
         Self {
             common: common.to_owned(),
@@ -992,13 +1038,7 @@ impl ImportJournal {
         // Keep all verified entries until SQLite commits the new one.
         let mut receipts = prior.to_vec();
         receipts.push((commit.to_owned(), summary));
-        let (common, admin) = sync_admin_handles(&self.common)?;
-        write_file_atomic_confined(
-            &admin,
-            &[&common],
-            &self.name,
-            &serde_json::to_vec(&receipts)?,
-        )
+        self.write_record(&receipts)
     }
 
     pub(super) fn clear(&self) -> Result<()> {
@@ -1329,10 +1369,10 @@ pub(super) fn remove_legacy_journal_marker(
 /// `core.packedRefsTimeout=0`, and `reftable.lockTimeout=0` so this guard's
 /// own lock acquisition fails immediately on both files and reftable backends
 /// instead of hanging. Prevents any external `git update-ref` from advancing
-/// `sync_ref` across the durable conflict-opening transition. Note: on
+/// `sync_ref` across conflict opening, or either local ref through push launch. On
 /// reftable repositories Git locks the repository ref stack for this short
 /// window (covering ignore probes, root setup, `Opening` state persistence,
-/// and `<conflict_id>/` creation), delaying or refusing concurrent user ref
+/// and conflict directory creation, or strict launch), delaying other ref
 /// writes according to the writer's own lock-timeout settings until the guard
 /// releases; Engram performs no ref writes inside the window.
 ///
@@ -1346,7 +1386,7 @@ pub(super) struct HeldSyncRefGuard {
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
     child: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
-    files_lock_hint: String,
+    files_lock_hints: Vec<String>,
     reftable_lock_hint: String,
 }
 
@@ -1360,25 +1400,49 @@ impl HeldSyncRefGuard {
         sync_ref: &str,
         expected_oid: &str,
     ) -> Result<Self> {
+        Self::acquire_with_legacy(code_checkout, common_git_dir, sync_ref, expected_oid, None).await
+    }
+
+    /// Include the legacy tip (or its verified absence) in the same
+    /// transaction. Separate transactions would contend on reftable.
+    pub(super) async fn acquire_with_legacy(
+        code_checkout: &Path,
+        common_git_dir: &Path,
+        sync_ref: &str,
+        expected_oid: &str,
+        legacy: Option<(&str, Option<&str>)>,
+    ) -> Result<Self> {
+        use std::fmt::Write as _;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         const MAX_HANDSHAKE_LINES: usize = 16;
-
-        ensure!(
-            !sync_ref.contains('\0')
-                && !sync_ref.contains('\n')
-                && !expected_oid.contains('\0')
-                && !expected_oid.contains('\n'),
-            "invalid ref name or OID for Git ref lock guard"
-        );
-        let mut files_lock_os = sync_ref
-            .split('/')
-            .fold(common_git_dir.to_path_buf(), |path, segment| {
-                path.join(segment)
-            })
-            .into_os_string();
-        files_lock_os.push(".lock");
-        let files_lock_hint = PathBuf::from(files_lock_os).display().to_string();
+        let action = if legacy.is_some() {
+            "launching sync publication"
+        } else {
+            "persisting conflict checkout"
+        };
+        let refs = std::iter::once((sync_ref, Some(expected_oid))).chain(legacy);
+        let mut payload = String::from("start\0");
+        let mut files_lock_hints = Vec::new();
+        for (name, oid) in refs.clone() {
+            ensure!(
+                !name.contains(['\0', '\n']),
+                "invalid ref name for Git ref lock guard"
+            );
+            if let Some(oid) = oid {
+                crate::task_sync::ledger::oid(oid)?;
+                write!(payload, "verify {name}\0{oid}\0")?;
+            } else {
+                write!(
+                    payload,
+                    "verify {name}\0{}\0",
+                    "0".repeat(expected_oid.len())
+                )?;
+            }
+            let path = common_git_dir.join(format!("{name}.lock"));
+            files_lock_hints.push(path.display().to_string());
+        }
+        payload.push_str("prepare\0");
         let reftable_lock_hint = common_git_dir
             .join("reftable")
             .join("tables.list.lock")
@@ -1422,7 +1486,7 @@ impl HeldSyncRefGuard {
             stdin: None,
             stdout: None,
             child: Some(child),
-            files_lock_hint,
+            files_lock_hints,
             reftable_lock_hint,
         };
         let mut stdin = guard
@@ -1440,7 +1504,6 @@ impl HeldSyncRefGuard {
             .take()
             .context("capturing Git ref-lock transaction stdout")?;
 
-        let payload = format!("start\0verify {sync_ref}\0{expected_oid}\0prepare\0");
         let mut reader = BufReader::new(stdout);
         let handshake = async {
             stdin.write_all(payload.as_bytes()).await?;
@@ -1469,7 +1532,7 @@ impl HeldSyncRefGuard {
                 let recovery = guard.recovery_suffix(clean);
                 return Err(error).with_context(|| {
                     format!(
-                        "sync branch moved or is locked by another Git operation before persisting conflict checkout{recovery}"
+                        "sync branch moved or is locked by another Git operation before {action}{recovery}"
                     )
                 });
             }
@@ -1490,23 +1553,23 @@ impl HeldSyncRefGuard {
             let status = guard.wait_and_disarm(started).await?;
             let recovery = guard.recovery_suffix(Self::exited_normally_with_code(status));
             bail!(
-                "sync branch moved or is locked by another Git operation before persisting conflict checkout (Git ref-lock verify exited with {status}){recovery}"
+                "sync branch moved or is locked by another Git operation before {action} (Git ref-lock verify exited with {status}){recovery}"
             );
         }
 
         guard.stdin = Some(stdin);
         guard.stdout = Some(reader);
-        // Verify directness while holding the `--no-deref` ref lock on
-        // `sync_ref` so a concurrent replacement of `sync_ref` with a symref
-        // pointing to a branch at `expected_oid` is refused before conflict
-        // root creation or `Opening` persistence without locking the referent.
-        if let Err(direct_err) = ensure_direct_ref_in(code_checkout, sync_ref).await {
-            if let Err(release_err) = guard.release().await {
-                return Err(direct_err.context(format!(
-                    "sync reference directness check failed and Git expected-ref lock cleanup also reported: {release_err:#}"
-                )));
+        // A symbolic replacement could point at the expected commit
+        // without the transaction holding its referent.
+        for (name, _) in refs {
+            if let Err(direct_err) = ensure_direct_ref_in(code_checkout, name).await {
+                if let Err(release_err) = guard.release().await {
+                    return Err(direct_err.context(format!(
+                        "sync reference directness check failed and Git expected-ref lock cleanup also reported: {release_err:#}"
+                    )));
+                }
+                return Err(direct_err);
             }
-            return Err(direct_err);
         }
         Ok(guard)
     }
@@ -1537,13 +1600,17 @@ impl HeldSyncRefGuard {
         } else {
             format!(
                 "; lock cleanup could not be confirmed—after verifying no Git process is running, check for and remove any stale lock file at {} (files backend) or {} (reftable backend)",
-                crate::terminal_error_command(&self.files_lock_hint),
+                self.files_lock_hints
+                    .iter()
+                    .map(|path| crate::terminal_error_command(path))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
                 crate::terminal_error_command(&self.reftable_lock_hint),
             )
         }
     }
 
-    fn assert_alive(&mut self) -> Result<()> {
+    pub(super) fn assert_alive(&mut self) -> Result<()> {
         let child = self
             .child
             .as_mut()
@@ -1553,14 +1620,12 @@ impl HeldSyncRefGuard {
             self.stdout = None;
             self.child = None;
             let recovery = self.recovery_suffix(Self::exited_normally_with_code(status));
-            bail!(
-                "Git expected-ref lock transaction exited prematurely before persisting conflict checkout ({status}){recovery}"
-            );
+            bail!("Git expected-ref lock transaction exited prematurely ({status}){recovery}");
         }
         Ok(())
     }
 
-    async fn release(mut self) -> Result<()> {
+    pub(super) async fn release(mut self) -> Result<()> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         const MAX_ABORT_LINES: usize = 8;
@@ -2622,6 +2687,7 @@ pub(super) async fn open_isolated_conflict(
     opening: &ConflictOpening,
     shallow_bytes: Option<&[u8]>,
 ) -> Result<OpenedConflict> {
+    let verified_opening = opening.for_conflict(code_checkout, options.remote).await;
     let expected = import_parent.unwrap_or(local_parent);
     // Revalidate the live sync ref after preparation queries and before
     // pinning, seeding the scratch index, or creating any conflict checkout.
@@ -2749,7 +2815,7 @@ pub(super) async fn open_isolated_conflict(
             planned_merge_oid: None,
             publication_head: None,
             planned_import: None,
-            opening: opening.clone(),
+            opening: verified_opening,
             comparison: Some(ConflictComparison {
                 validation_base: validation_base.map(str::to_owned),
                 constraint: validation.map(OpeningConstraint::classify),

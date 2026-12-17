@@ -56,6 +56,69 @@ rules authorize it. Follow the
 in both directions and [verify the configured destination](../skills/engram-use/SKILL.md#verify-the-sync-destination)
 before any sync that can push, including opt-in, conflict resume and retries.
 Use `engram sync --no-push --json` to prepare locally without publishing.
+
+For a repair that requires complete local application, use
+`engram sync --require-full-apply --json`. Use the original store, project,
+destination and profile on every retry. If recovery began with tasks only,
+finish it before opting in locally with `--include-memories`. A retry without
+that flag can still adopt a memory profile that the peer has already published.
+Sync checks the profile on the destination branch before publishing memories.
+
+Strict sync requires one matching fetch
+and push address, either a credential-free HTTPS URL or an absolute local
+repository path. Strict sync refuses any `url.*`, `fetch.bundleURI` or
+`push.pushOption` setting in any Git configuration scope, even a global
+rewrite for an unrelated address. It allows fetching, resolving and
+preparing local changes while a task is held. Before each push, Engram checks
+the final commit against the committed import, the current local planning and
+memory state, and the observed destination branch. The update requires both
+a verified fast-forward and the exact observed branch tip. Creation requires
+the branch to remain absent. A selected source already in the destination's
+history is shared. Sync cannot introduce private selection ancestry.
+Any held task, withheld task or memory, incomplete application or missing
+proof blocks publication.
+Fresh ordinary sync still permits the independent changes described below.
+
+Strict receipts distinguish `application` (`complete`, `partial` or `unknown`)
+from `publication` (`blocked`, `no_push`, `already_equal`, `pushed` or
+`indeterminate`). `push_attempts` counts Git push launches in this invocation.
+A partial receipt exits 3 even for memory-only withholding. Resolve the
+reported hold or refusal and retry with the same options.
+
+If Git never launched, or Git returned a complete rejection of the exact
+commit and branch for this attempt, sync can retry after fresh validation.
+An exit code, an HTTP 403 message, a timeout or an unchanged or absent branch
+tip alone cannot establish rejection. An indeterminate receipt names
+`attempted_commit` and omits `pushed`, including after conflict cancellation.
+Report that ID and the original remote name and branch to the exchange owner.
+
+While the result remains uncertain, add `--no-push` to the original sync
+command to fetch incoming changes, resolve conflicts and prepare local work.
+The new `local_head` can differ from `attempted_commit`. Preparation preserves
+the original attempt. Sync can resume publication only after it observes the
+attempted commit in the destination history and checks the final candidate
+again. If the commit never arrived and the rejection was lost, publication
+from this checkout stays blocked even after restart. There is no local reset
+or override. An operator report of absence cannot settle the attempt.
+If the branch disappears or its history changes after a tip was observed,
+stop and ask the exchange owner to restore the original history.
+
+The requirement stays with this branch in the local checkout across retries,
+conflict cancellation and unpublished `--no-push` preparation, even if the flag
+is omitted. To start strict recovery, use the flag on sync or resolution.
+An abort alone cannot start it. The requirement clears after complete
+application and confirmed publication or matching tips. Keep using sync for
+this recovery. A manual push bypasses the check.
+
+When switching an ordinary conflict to strict recovery, restore the original
+remote name and address. Two repositories can have the same branch tip.
+Sync checks the destination fingerprint recorded when the conflict opened
+before it fetches or saves a strict requirement. If an older conflict or an
+unsupported configuration left no fingerprint, use the printed
+`--abort-conflict` command with `--keep-files` to preserve edits. Reopen
+with `--require-full-apply` at the verified destination and apply the saved
+edits to the new conflict if needed.
+
 Ordinary `sync` must be invoked from the main code checkout (linked code
 worktrees are refused). It publishes and reconciles exclusively on the direct
 detached local reference `refs/engram/data/<branch>` via compare-and-swap while
@@ -205,13 +268,16 @@ or dependent local changes in `withheld_tasks`. The receipt omits empty lists.
 If the final local candidate matches the fetched remote commit, sync skips
 the push and reports `pushed: false`.
 Equal `local_head` and `remote_head` leave no commit to push for that receipt.
-`--no-push` also skips the push. If sync runs a push and Git reports success,
-`pushed: true` records that result. Git can report success when it discovers
-at push time that the destination has already caught up. Use destination
-readback when attribution of a remote advance matters. Even on exit `0` with
-`pushed: true`, check `withheld_memories`. Report only the count and key IDs
-and leave those keys pending. Before an authorized
-manual push after successful preparation, follow the
+`--no-push` also skips the push. A strict receipt reports
+`publication: already_equal` and `pushed: false` even when Git discovers
+equality during a push. Check `push_attempts` for launches. Strict sync exits
+3 even if only memories were withheld. Continue strict preparation through
+sync with the original options, omitting `--no-push` when ready to publish.
+Outside strict mode, a successful Git push reports `pushed: true` even when
+Git discovers equality at push time. Use destination readback when attribution
+of an advance matters. Even on exit `0` with `pushed: true`, check
+`withheld_memories`. Report only the count and key IDs and leave those keys
+pending. Before an authorized manual push after ordinary preparation, follow the
 [destination checks](../skills/engram-use/SKILL.md#verify-a-manual-push-destination)
 using the receipt's exact `local_head` and `remote_head`. A new sync starts by
 retrying the held tasks. If that import reports an active run, resolve the hold
@@ -231,8 +297,10 @@ Sync prints each applied memory retirement and its affected local revision
 IDs to standard error as the import commits, even if sync later stops.
 After resolving the issues, repeat your original sync command with all its
 options, including any `--no-push` and `--remote`.
-A rejected fast-forward push triggers one re-fetch and reconciliation before
-a second refusal stops the command. Local commits remain available on
+A retryable push rejection triggers one fetch and reconciliation before
+a second refusal stops the command. A terminal rejection stops sync immediately.
+For an indeterminate strict push, follow the recovery guidance above.
+Local commits remain available on
 `refs/engram/data/<branch>` for recovery.
 
 The defaults are `--remote origin` and `--branch engram-data`. Configure a

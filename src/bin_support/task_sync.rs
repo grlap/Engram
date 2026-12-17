@@ -15,7 +15,7 @@ use engram::{
     terminal_error_line,
     work_service::{
         AbortConflictMode, FolderGitConflict, FolderSyncOptions, FolderSyncReceipt,
-        SyncCliInvocation, SyncConflictAction,
+        SyncApplication, SyncCliInvocation, SyncConflictAction, SyncPublication,
     },
 };
 use std::process::ExitCode;
@@ -74,6 +74,9 @@ pub(crate) struct SyncOptions {
     /// Prepare the exchange locally without publishing.
     #[arg(long)]
     no_push: bool,
+    /// Require complete local application before publishing, including on retry.
+    #[arg(long)]
+    require_full_apply: bool,
     /// Write true task-text comparison files to a new directory outside
     /// the shared data worktree instead of embedding operands in errors.
     #[arg(long)]
@@ -526,43 +529,13 @@ async fn run_observed(
         return Ok(ExitCode::SUCCESS);
     }
     match args.operation {
-        TaskSyncCommand::Sync(SyncOptions {
-            remote,
-            branch,
-            origin_machine,
-            include_memories,
-            no_push,
-            comparison_dir,
-            resolve_conflict,
-            abort_conflict,
-            keep_files,
-            discard_edits,
-            json,
-        }) => {
-            let abort_mode = if keep_files {
-                AbortConflictMode::KeepFiles
-            } else if discard_edits {
-                AbortConflictMode::DiscardEdits
-            } else {
-                AbortConflictMode::RefuseIfEdited
-            };
+        TaskSyncCommand::Sync(options) => {
             return Box::pin(run_sync_command(
                 &service,
                 project_file,
                 &attribution,
-                SyncCommandArgs {
-                    invocation: args.invocation,
-                    remote,
-                    branch,
-                    origin_machine,
-                    include_memories,
-                    no_push,
-                    comparison_dir,
-                    resolve_conflict,
-                    abort_conflict,
-                    abort_mode,
-                    json,
-                },
+                &args.invocation,
+                options,
             ))
             .await;
         }
@@ -741,25 +714,12 @@ async fn run_observed(
     Ok(ExitCode::SUCCESS)
 }
 
-struct SyncCommandArgs {
-    invocation: Box<SyncCliInvocation>,
-    remote: String,
-    branch: String,
-    origin_machine: Option<String>,
-    include_memories: bool,
-    no_push: bool,
-    comparison_dir: Option<PathBuf>,
-    resolve_conflict: Option<String>,
-    abort_conflict: Option<String>,
-    abort_mode: AbortConflictMode,
-    json: bool,
-}
-
 async fn run_sync_command(
     service: &LocalWorkService,
     project_file: &Path,
     attribution: &ShellWorkAttribution,
-    args: SyncCommandArgs,
+    invocation: &SyncCliInvocation,
+    args: SyncOptions,
 ) -> Result<ExitCode> {
     eprintln!("{REDACTOR_NOTICE}");
     let conflict_action = if let Some(id) = args.resolve_conflict.as_deref() {
@@ -767,7 +727,13 @@ async fn run_sync_command(
     } else if let Some(id) = args.abort_conflict.as_deref() {
         SyncConflictAction::Abort {
             id,
-            mode: args.abort_mode,
+            mode: if args.keep_files {
+                AbortConflictMode::KeepFiles
+            } else if args.discard_edits {
+                AbortConflictMode::DiscardEdits
+            } else {
+                AbortConflictMode::RefuseIfEdited
+            },
         }
     } else {
         SyncConflictAction::None
@@ -780,12 +746,13 @@ async fn run_sync_command(
             branch: &args.branch,
             origin_machine: args.origin_machine.as_deref(),
             no_push: args.no_push,
+            require_full_apply: args.require_full_apply,
             include_memories: args.include_memories,
             conflict_action,
         },
         print_memory_retirement,
         comparisons.as_mut(),
-        &args.invocation,
+        invocation,
         args.json,
     ))
     .await;
@@ -810,6 +777,17 @@ async fn run_sync_command(
     let receipt = match result {
         Ok(receipt) => receipt,
         Err(error) => {
+            if let Some(status) = error.downcast_ref::<engram::work_service::PublicationStatus>() {
+                if args.json {
+                    let mut receipt = serde_json::to_value(status)?;
+                    if status.publication != SyncPublication::Indeterminate {
+                        receipt["pushed"] = (status.publication == SyncPublication::Pushed).into();
+                    }
+                    println!("{receipt}");
+                } else if error.is::<FolderGitConflict>() {
+                    eprintln!("{status}");
+                }
+            }
             let Some(conflict) = error.downcast_ref::<FolderGitConflict>() else {
                 return Err(error);
             };
@@ -877,6 +855,11 @@ fn print_sync_receipt(
         println!("{}", serde_json::to_string_pretty(receipt)?);
     } else if let Some(conflict_id) = aborted_conflict {
         println!("Aborted sync conflict {conflict_id}");
+        if let Some(status) = &receipt.publication_status {
+            println!("{status}");
+        }
+    } else if let Some(status) = &receipt.publication_status {
+        println!("{status} local_head={}", receipt.local_head);
     } else if !receipt.held_tasks.is_empty() || !receipt.withheld_tasks.is_empty() {
         if receipt.pushed {
             println!("Published applicable changes at {}", receipt.local_head);
@@ -901,7 +884,13 @@ fn print_sync_receipt(
             print!("{prior}");
         }
     }
-    if !receipt.held_tasks.is_empty() || !receipt.withheld_tasks.is_empty() {
+    if !receipt.held_tasks.is_empty()
+        || !receipt.withheld_tasks.is_empty()
+        || receipt
+            .publication_status
+            .as_ref()
+            .is_some_and(|status| status.application == SyncApplication::Partial)
+    {
         return Ok(ExitCode::from(PARTIAL_IMPORT_EXIT));
     }
     Ok(ExitCode::SUCCESS)

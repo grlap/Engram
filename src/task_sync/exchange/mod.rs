@@ -67,6 +67,7 @@ mod phase_trace;
 mod push;
 mod retained;
 mod target;
+pub(crate) use target::single_url;
 #[cfg(test)]
 mod tests;
 

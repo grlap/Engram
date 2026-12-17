@@ -46,6 +46,32 @@ impl Drop for ChildGuard {
 pub(crate) struct NetworkCommand(Command);
 
 impl NetworkCommand {
+    pub(crate) fn bind_destination(mut self, token: &str, address: &str) -> Self {
+        // Use separate environment keys and values so even local paths
+        // containing '=' remain a single Git config subsection.
+        self.0
+            .env("GIT_CONFIG_COUNT", "4")
+            .env("GIT_CONFIG_KEY_0", format!("remote.{token}.url"))
+            .env("GIT_CONFIG_VALUE_0", token)
+            .env("GIT_CONFIG_KEY_1", format!("remote.{token}.pushurl"))
+            .env("GIT_CONFIG_VALUE_1", token)
+            .env("GIT_CONFIG_KEY_2", format!("url.{address}.insteadOf"))
+            .env("GIT_CONFIG_VALUE_2", token)
+            .env("GIT_CONFIG_KEY_3", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_3", "false");
+        if address.starts_with("https://") {
+            // An address-specific value outranks the generic HTTP default.
+            self.0
+                .env("GIT_CONFIG_COUNT", "5")
+                .env(
+                    "GIT_CONFIG_KEY_4",
+                    format!("http.{address}.followRedirects"),
+                )
+                .env("GIT_CONFIG_VALUE_4", "false");
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn into_command(self) -> Command {
         self.0
@@ -64,6 +90,183 @@ pub(crate) async fn run_network(command: NetworkCommand, action: &str) -> Result
         true,
     )
     .await
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_PUSH_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static MISSING_PUSH_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Tokio on Unix can return a spawn error after exec, while attaching
+// pipes or the reaper. Own the native group before any async setup.
+#[cfg(unix)]
+struct PushChild {
+    child: Option<std::process::Child>,
+    reaper: super::query::ReaperHandle,
+}
+
+#[cfg(unix)]
+impl Drop for PushChild {
+    fn drop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Some(child) = self.child.take() {
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            super::query::terminate_and_reap(child, Some(&self.reaper));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PushChild {
+    async fn output(mut self) -> Result<Output> {
+        let child = self.child.as_mut().context("missing Git child")?;
+        let pipe = child.stdout.take().context("missing Git stdout")?;
+        let stdout = read_output(tokio::process::ChildStdout::from_std(pipe)?).await?;
+        // EOF may precede Git exit. Keep the group owned and the deadline
+        // active without blocking the runtime on wait or spawning a waiter.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        self.child = None;
+        Ok(Output { status, stdout })
+    }
+}
+
+#[cfg(windows)]
+impl ChildGuard {
+    async fn output(mut self) -> Result<Output> {
+        let pipe = self
+            .as_mut()
+            .stdout()
+            .take()
+            .context("missing Git stdout")?;
+        let stdout = read_output(pipe).await?;
+        let status = self.as_mut().inner_mut().wait().await?;
+        self.disarm();
+        Ok(Output { status, stdout })
+    }
+}
+
+/// Own the launched process so the caller can release its local Git
+/// transaction before waiting for the remote result.
+pub(crate) struct DispatchedPush {
+    #[cfg(unix)]
+    child: PushChild,
+    #[cfg(windows)]
+    child: ChildGuard,
+    started: Instant,
+    action: &'static str,
+    _warning: crate::operation_time::Warning,
+}
+
+/// The admission callback sees an error from launch only for proven
+/// nonlaunch. Report every setup error after native creation outside the
+/// callback so the caller counts the launch and retains its durable intent.
+pub(crate) fn dispatch_network(
+    command: NetworkCommand,
+    action: &'static str,
+    admit: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<DispatchedPush> {
+    let mut started = Instant::now();
+    let warning = crate::operation_time::Warning::start("task-sync Git");
+    let limit = crate::operation_time::MINIMUM;
+    let mut command = command.0;
+    #[cfg(test)]
+    if MISSING_PUSH_PROGRAM.take() {
+        command = Command::new("");
+    }
+    command.stderr(Stdio::null());
+    #[cfg(unix)]
+    let reaper = {
+        use std::os::unix::process::CommandExt;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0);
+        super::query::ensure_reaper()?
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut wrapped = crate::task_sync::exchange::confined_command(command);
+        wrapped.command_mut().stderr(Stdio::null());
+        wrapped
+    };
+    let mut launched = None;
+    admit(&mut || {
+        ensure!(launched.is_none(), "duplicate Git launch");
+        ensure!(
+            started.elapsed() < limit,
+            "Git {action} exceeded {} seconds before launch",
+            limit.as_secs()
+        );
+        // Waiting for local admission must not consume Git's transport
+        // budget. Keep the pre-launch deadline above as a separate bound.
+        started = Instant::now();
+        #[cfg(unix)]
+        {
+            let child = command
+                .spawn()
+                .with_context(|| format!("start Git {action}"))?;
+            launched = Some(Ok::<_, std::io::Error>(PushChild {
+                child: Some(child),
+                reaper: reaper.clone(),
+            }));
+        }
+        #[cfg(windows)]
+        {
+            // JobObject creates a suspended child. Count it before the
+            // wrapper attaches the job and resumes the process.
+            let mut created = false;
+            let result = command.spawn_with(|cmd| {
+                let child = cmd.spawn()?;
+                created = true;
+                Ok(child)
+            });
+            launched = Some(match result {
+                Err(error) if !created => {
+                    return Err(error).with_context(|| format!("start Git {action}"));
+                }
+                other => other.map(ChildGuard::new),
+            });
+        }
+        Ok(())
+    })?;
+    let child = launched
+        .context("Git dispatch was not admitted")?
+        .with_context(|| format!("configure Git {action}"))?;
+    #[cfg(test)]
+    if FAIL_PUSH_SETUP.take() {
+        anyhow::bail!("failed Git setup after launch");
+    }
+    Ok(DispatchedPush {
+        child,
+        started,
+        action,
+        _warning: warning,
+    })
+}
+
+impl DispatchedPush {
+    pub(crate) async fn finish(self) -> Result<Output> {
+        let action = self.action;
+        let limit = crate::operation_time::MINIMUM;
+        tokio::time::timeout(
+            limit.saturating_sub(self.started.elapsed()),
+            self.child.output(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Git {action} exceeded {} seconds, inspect the data branch before retrying",
+                limit.as_secs()
+            )
+        })?
+        .with_context(|| format!("Git {action}"))
+    }
 }
 
 async fn run_with_deadline(

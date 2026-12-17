@@ -84,7 +84,11 @@ fn assert_ref_unavailable(repo: &Path, revision: &str) {
     assert!(output.stdout.is_empty(), "{revision}: {output:?}");
 }
 
-fn sync_private_selection(host: &Host, no_push: bool) -> engram::work_service::FolderSyncReceipt {
+fn sync_private_selection(
+    host: &Host,
+    no_push: bool,
+    require_full_apply: bool,
+) -> engram::work_service::FolderSyncReceipt {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -93,6 +97,7 @@ fn sync_private_selection(host: &Host, no_push: bool) -> engram::work_service::F
         .block_on(host.service().sync_task_folder(
             &host.marker,
             &engram::work_service::FolderSyncOptions {
+                require_full_apply,
                 remote: "origin",
                 branch: "engram-data",
                 origin_machine: None,
@@ -129,7 +134,23 @@ fn ordinary_sync_adopts_the_original_selection_without_the_private_merge() {
     peer.publish("Advance the remote without editing the selected task");
     push(&peer);
 
-    let receipt = sync_private_selection(&local, false);
+    let legacy = local.head();
+    let peer_tip = peer.head();
+    let receipt = sync_private_selection(&local, false, true);
+    let status = receipt.publication_status.as_ref().unwrap();
+    assert_eq!(
+        status.application,
+        engram::work_service::SyncApplication::Complete
+    );
+    assert_eq!(status.push_attempts, 1);
+    for ancestor in [legacy, peer_tip] {
+        local.git(&[
+            "merge-base",
+            "--is-ancestor",
+            &ancestor,
+            &receipt.local_head,
+        ]);
+    }
     assert!(
         receipt.pushed && receipt.held_tasks.is_empty(),
         "{receipt:?}"
@@ -157,7 +178,7 @@ fn ordinary_sync_adopts_the_original_selection_without_the_private_merge() {
     exported_id(&receiver, "Local-only task");
     exported_id(&receiver, "Independent peer task");
 
-    let repeat = sync_private_selection(&local, false);
+    let repeat = sync_private_selection(&local, false, false);
     assert!(!repeat.pushed && repeat.held_tasks.is_empty(), "{repeat:?}");
     assert_eq!(repeat.local_head, receipt.local_head);
     assert_eq!(
@@ -166,6 +187,90 @@ fn ordinary_sync_adopts_the_original_selection_without_the_private_merge() {
     );
     for repo in [local.data(), receiver.data(), remote] {
         assert_object_unavailable(&repo, &private_commit);
+    }
+}
+
+#[test]
+fn strict_sync_accepts_a_selected_source_already_in_shared_history() {
+    for advance in [false, true] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer) = published_on_a(fixture.path(), |host| host.work(&["add", "Parent"]));
+        let parent = exported_id(&local, "Parent");
+        peer.work(&["add", "Selected child", "--under", &parent.0.to_string()]);
+        peer.receipt("export", &[]);
+        peer.publish("Share the selected child");
+        push(&peer);
+        let task = exported_id(&peer, "Selected child");
+        let selection = Host {
+            home: local.home.clone(),
+            marker: peer.marker.clone(),
+        };
+        let selected = select_with_marker_attribution(&selection, &[task]);
+        assert_eq!(selected["changed"], true);
+        let selected_tip = peer.head();
+        if advance {
+            peer.work(&["add", "Peer after selection"]);
+            peer.receipt("export", &[]);
+            peer.publish("Advance beyond the shared selection");
+            push(&peer);
+            assert_ne!(peer.head(), selected_tip);
+            local.work(&["add", "Independent before strict publication"]);
+        }
+        // Only the code branch is shallow. The selected source is shared
+        // either at the peer tip or as a proper ancestor of that tip.
+        let code_tip = data_worktree::git(local.checkout(), &["rev-parse", "HEAD"]);
+        fs::write(local.checkout().join(".git/shallow"), code_tip).unwrap();
+        let peer_tip = peer.head();
+        if advance {
+            let (output, starts) = ordinary::traced_sync(
+                &local,
+                &fixture.path().join("shared-selection.jsonl"),
+                &["--require-full-apply"],
+            );
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                starts
+                    .iter()
+                    .filter(|args| args.iter().any(|arg| arg == "push"))
+                    .count(),
+                1
+            );
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["application"], "complete");
+            assert_eq!(receipt["publication"], "pushed");
+            assert_eq!(receipt["push_attempts"], 1);
+            let tip = ordinary::remote_tip(&fixture.path().join("data.git"));
+            assert_ne!(tip, peer_tip);
+            assert_eq!(receipt["local_head"], tip);
+            assert_eq!(receipt["remote_head"], tip);
+            for ancestor in [&selected_tip, &peer_tip] {
+                local.git(&["merge-base", "--is-ancestor", ancestor, &tip]);
+            }
+        } else {
+            let equal = sync_private_selection(&local, false, true);
+            assert_eq!(equal.local_head, peer.head());
+            assert_eq!(
+                equal.publication_status.unwrap().publication,
+                engram::work_service::SyncPublication::AlreadyEqual
+            );
+            assert_eq!(local.title(task), "Selected child");
+            local.work(&["add", "Independent after selection"]);
+            let published = sync_private_selection(&local, false, false);
+            assert!(published.publication_status.is_none());
+            assert!(published.pushed);
+            assert_eq!(
+                ordinary::remote_tip(&fixture.path().join("data.git")),
+                published.local_head
+            );
+        }
+        let store = SqliteStore::open(project_database_path(
+            &local.home,
+            &ProjectId(PROJECT.into()),
+        ))
+        .unwrap();
+        let child = store.get_work_item(task).unwrap();
+        assert_eq!(child.parent_id, Some(parent));
+        assert_eq!(child.title, "Selected child");
     }
 }
 
@@ -181,27 +286,43 @@ fn ordinary_sync_holds_a_missing_or_different_selection_without_the_private_merg
     } = select_from_private_merge(fixture.path());
     let reference = task.0.to_string();
     local.work(&["update", &reference, "--title", "Later edit on both sides"]);
-    let check_hold = |receipt: engram::work_service::FolderSyncReceipt| {
-        assert!(!receipt.pushed, "{receipt:?}");
+    let remote = fixture.path().join("data.git");
+    let check_hold = |flags: &[&str]| {
+        let before = ordinary::remote_tip(&remote);
+        let (output, commands) =
+            ordinary::traced_sync(&local, &fixture.path().join("selection-trace.jsonl"), flags);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert!(
-            receipt.held_tasks.iter().any(|row| {
-                row.task == task && row.reason.as_deref() == Some("selected_planning_pending")
+            !commands
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == "push"))
+        );
+        assert_eq!(ordinary::remote_tip(&remote), before);
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["pushed"], false);
+        assert_eq!(receipt["publication"], "blocked");
+        assert_eq!(receipt["push_attempts"], 0);
+        assert!(
+            receipt["held_tasks"].as_array().unwrap().iter().any(|row| {
+                row["task"] == reference && row["reason"] == "selected_planning_pending"
             }),
-            "{receipt:?}"
+            "{receipt}"
         );
         assert_eq!(local.title(task), "Later edit on both sides");
+        receipt
     };
     // The fixture has not published the peer's selection yet.
-    check_hold(sync_private_selection(&local, true));
+    check_hold(&["--require-full-apply"]);
 
     // Matching the current local edit does not prove the original selection.
     peer.work(&["update", &reference, "--title", "Later edit on both sides"]);
     peer.receipt("export", &[]);
     peer.publish("Publish a version different from the original selection");
     push(&peer);
-    check_hold(sync_private_selection(&local, true));
+    check_hold(&[]);
     local.work(&["add", "Independent local retry edit"]);
-    check_hold(sync_private_selection(&local, true));
+    let retry = check_hold(&[]);
+    assert_ne!(retry["local_head"], retry["remote_head"]);
     assert_object_unavailable(&local.data(), &private_commit);
 }
 
@@ -309,6 +430,7 @@ fn selective_import_survives_older_sync_ref_and_unrelated_hold() {
         runtime.block_on(host.service().sync_task_folder(
             &host.marker,
             &engram::work_service::FolderSyncOptions {
+                require_full_apply: false,
                 remote: "origin",
                 branch: "engram-data",
                 origin_machine: None,

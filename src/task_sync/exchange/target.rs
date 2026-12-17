@@ -205,7 +205,7 @@ fn validate_selection(selection: &TargetSelection) -> Result<(), RunError> {
     Ok(())
 }
 
-fn single_url(bytes: &[u8]) -> Result<String, RunError> {
+pub(crate) fn single_url(bytes: &[u8]) -> Result<String, RunError> {
     let value = std::str::from_utf8(bytes).map_err(|_| RunError::UnsupportedTarget)?;
     let value = value.strip_suffix('\n').unwrap_or(value);
     let tail = value
