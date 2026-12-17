@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published and installed R7 ordinary sync guidance on Central at 312d59b0a05c77efd739ebec2222d87afef31154. Enrolled agents use configured ordinary sync without a separate agent preflight. The docs preserve separately authorized manual exchange, removal approval, open-conflict preservation and strict recovery. Two independent exact-source reviews found no remaining issues. Independent acceptance b8981c02479b44a582189980f8d73733 passed all three criteria on this clean published source. The original DL560 sync, actual installed MCP reads of both resources, and TermAl's matching adoption candidate are recorded.",
+    "completed_at": "2026-12-17T17:19:32.062022300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

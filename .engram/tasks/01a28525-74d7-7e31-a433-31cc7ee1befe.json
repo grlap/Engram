@@ -1,0 +1,36 @@
+{
+  "id": "01a28525-74d7-7e31-a433-31cc7ee1befe",
+  "external_ref": null,
+  "title": "Restore the removal-authorization links in the documentation gate",
+  "outcome": "Restore the documentation gate on the published R7 base while preserving the authorization procedure and link destinations.",
+  "acceptance": [
+    "The five cross-file links to the removal-authorization rule resolve in the normal documentation link checker.",
+    "The published removal-authorization policy and its scope remain equivalent."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "central",
+    "docs",
+    "gate"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Restored the existing #removal-authorization destination in the portable Engram skill on 37c523047d4a7076f404ab48561dc5ef0c9398a6 and installed it on Central. The ordinary documentation checker changes from five missing-anchor reports on the published base to PASS on the clean published repair. Both internal links and all five cross-file links resolve to the same unchanged rule. Two independent final reviews have no findings and independent post-publication acceptance 71db431b41e14888b5555c7eef048f16 passes 2/2 on this exact clean source.",
+    "completed_at": "2026-12-17T18:15:43.133196500Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

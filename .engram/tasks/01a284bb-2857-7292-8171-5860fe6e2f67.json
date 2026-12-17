@@ -20,12 +20,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "cancelled",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
-  "disposal_reason": null,
+  "disposal_reason": "Withdrawn by its author. Greg, Central session-25654, direct instruction recorded 2026-12-17 16:05:39 UTC, “prosze BEZ HIPOTETYCZNYCH SYTUACJI, polegamy na gicie”. DL560 used the existing Git transport successfully. The observed block was a manual procedure. Drop the speculative validator and tests. The procedure correction and the observed Central import refusal remain separate.",
   "completion": null
 }
