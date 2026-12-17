@@ -3,9 +3,8 @@
 use super::{
     BTreeSet, Context, Deserialize, ExportProfile, FolderSyncOptions, ImportJournal,
     LocalWorkService, Path, Result, Serialize, SyncConflictAction, Utc, bail, check_commit_in,
-    check_ref_at, commit_exists_in, data_worktree, ensure, fetch, git, is_ancestor_in,
-    is_retryable_push_rejection, ordinary, push_command, resolve_ref_oid, sync_push_refspec,
-    sync_ref_name,
+    check_ref_at, commit_exists_in, data_worktree, ensure, fetch, git, is_ancestor_in, ordinary,
+    push_command, resolve_ref_oid, retryable_push_cause, sync_push_refspec, sync_ref_name,
 };
 use crate::work_service::task_sync_conflict::HeldSyncRefGuard;
 use crate::{ObjectId, ProjectId, task_sync::progress::ExportCut};
@@ -232,12 +231,13 @@ impl<'a> Route<'a> {
     }
 
     fn address(fetch: &[u8]) -> Result<String> {
-        let raw = std::str::from_utf8(fetch)?
+        let raw = std::str::from_utf8(fetch)
+            .context("strict sync destination check failed: address is not UTF-8")?
             .strip_suffix('\n')
-            .context("invalid sync destination")?;
+            .context("strict sync destination check failed: incomplete Git address output")?;
         ensure!(
             !raw.chars().any(char::is_control) && raw.len() <= 4096,
-            "strict sync requires a single destination"
+            "strict sync destination check failed: expected one address without control characters, at most 4096 bytes"
         );
         if Path::new(raw).is_absolute() {
             let path = std::fs::canonicalize(raw)
@@ -247,11 +247,59 @@ impl<'a> Route<'a> {
                 .filter(|text| !text.chars().any(char::is_control))
                 .context("invalid local sync destination");
         }
-        crate::task_sync::exchange::single_url(fetch).map_err(|_| {
-            anyhow::anyhow!(
-                "strict sync requires a credential-free HTTPS URL or absolute local destination"
-            )
-        })
+        if raw.starts_with("https://") {
+            return crate::task_sync::exchange::single_url(fetch).map_err(|_| {
+                anyhow::anyhow!("strict sync destination check failed: unsupported HTTPS address, expected a credential-free repository URL")
+            });
+        }
+        if raw.starts_with("ssh://") {
+            bail!(
+                "strict sync destination check failed: SSH URL syntax is unsupported, only SCP-style SSH is accepted"
+            );
+        }
+        // Git uses the colon before the first slash to recognize SCP syntax.
+        // Keep the original spelling for both the fingerprint and Git. In
+        // particular, a relative SSH path is relative to the remote user.
+        if let Some((peer, path)) = raw.split_once(':')
+            && !peer.contains(['/', '\\'])
+            && !path.starts_with(':')
+            && !path.starts_with("//")
+        {
+            let valid_name = |name: &str| {
+                !name.is_empty()
+                    && !name.starts_with('-')
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            };
+            let valid_peer = match peer.split_once('@') {
+                Some((user, host)) => valid_name(user) && valid_name(host),
+                // A drive-relative Windows path must never become SSH.
+                None => peer.len() > 1 && valid_name(peer),
+            };
+            ensure!(
+                valid_peer
+                    && !path.is_empty()
+                    && !path.starts_with('-')
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._~+/-%".contains(&b)),
+                "strict sync destination check failed: unsupported SCP-style SSH address, expected [user@]host:repository"
+            );
+            return Ok(raw.to_owned());
+        }
+        bail!(
+            "strict sync destination check failed: unsupported format, expected SCP-style SSH, credential-free HTTPS or an absolute local path"
+        )
+    }
+
+    pub(super) fn transport(&self) -> &'static str {
+        match self.strict.as_deref() {
+            None => "configured remote",
+            Some(guard) if Path::new(&guard.address).is_absolute() => "local path",
+            Some(guard) if guard.address.starts_with("https://") => "HTTPS",
+            Some(_) => "SCP-style SSH",
+        }
     }
 
     pub(super) async fn verify(&self, repo: &Path) -> Result<()> {
@@ -285,7 +333,7 @@ thread_local! {
 
 pub(super) enum Decision {
     Stop,
-    Retry,
+    Retry(&'static str),
     Published,
 }
 
@@ -343,10 +391,12 @@ impl Guard {
         let fresh = prior.is_none();
         let mut intent = if let Some(old) = prior {
             ensure!(
-                old.target == target
-                    && old.profile == profile
-                    && (!old.include_memories || include_memories),
-                "restore the original strict sync destination and profile before retrying"
+                old.target == target,
+                "strict sync destination changed, restore the original remote name and address before retrying"
+            );
+            ensure!(
+                old.profile == profile && (!old.include_memories || include_memories),
+                "strict sync profile changed, restore the original profile before retrying"
             );
             ensure!(
                 old.include_memories || !options.include_memories,
@@ -593,7 +643,9 @@ impl Guard {
         .as_deref()
             != incoming
         {
-            return Ok(Decision::Retry);
+            return Ok(Decision::Retry(
+                "the destination branch changed during the pre-push fetch",
+            ));
         }
         let route = Route::new(options.remote, Some(self));
         let equal = incoming == Some(candidate);
@@ -607,6 +659,7 @@ impl Guard {
             options.branch,
             incoming.unwrap_or_default()
         );
+        let transport = route.transport();
         let command = push_command(repo, &route, &spec, Some(&expected));
         let (cut, position) = self.export.as_ref().context("no final export plan")?;
         ensure!(
@@ -725,7 +778,12 @@ impl Guard {
             if let Some(hook) = AFTER_TRANSPORT.take() {
                 hook()?;
             }
-            self.finish_push(&output, &spec, status)
+            self.finish_push(&output, &spec, status).with_context(|| {
+                format!(
+                    "strict sync Git push over {transport} returned {}",
+                    output.status
+                )
+            })
         }
         .await;
         match (result, release) {
@@ -765,20 +823,30 @@ impl Guard {
             Some((kind, reason)) if reason.ends_with(')') => kind,
             _ => detail,
         };
-        if output.status.code() == Some(1)
-            && flag == "!"
-            && matches!(summary, "[rejected]" | "[remote rejected]")
-        {
+        // The reason can contain server-supplied text. Report only the
+        // side identified by Git's porcelain status.
+        let rejected_by = match (output.status.code(), flag, summary) {
+            (Some(1), "!", "[rejected]") => Some("local Git"),
+            (Some(1), "!", "[remote rejected]") => Some("the remote"),
+            _ => None,
+        };
+        if let Some(side) = rejected_by {
             self.intent.dispatch = Dispatch::Idle;
             self.file.write_record(&self.intent)?;
             status.publication = SyncPublication::Blocked;
             status.attempted_commit = None;
-            if detail == "[rejected] (stale info)" || is_retryable_push_rejection(text, spec) {
+            let retry = match detail {
+                "[rejected] (stale info)" => {
+                    Some("local Git rejected the push because the lease was stale")
+                }
+                _ => retryable_push_cause(detail),
+            };
+            if let Some(cause) = retry {
                 status.application = SyncApplication::Unknown;
-                return Ok(Decision::Retry);
+                return Ok(Decision::Retry(cause));
             }
             bail!(
-                "publication rejected. Check the destination with the exchange owner before retrying"
+                "publication rejected by {side}. Check the destination with the exchange owner before retrying"
             );
         }
         ensure!(
@@ -802,5 +870,40 @@ impl Guard {
         } else {
             Decision::Stop
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Route;
+
+    #[test]
+    fn strict_sync_preserves_scp_spelling_and_refuses_ambiguous_addresses() {
+        for address in [
+            "git@Host-A:Team/Data.git",
+            "alias:/srv/repo.git",
+            "git@host:~/data",
+        ] {
+            let output = format!("{address}\n");
+            assert_eq!(Route::address(output.as_bytes()).unwrap(), address);
+        }
+        for address in [
+            "ssh://git@host/path",
+            "https://user:secret@host/path",
+            "ext::helper",
+            "host::other",
+            "-option:path",
+            "user@-option:path",
+            "empty-path.invalid:",
+            "host:-option",
+            "C:relative",
+            "local/path:repo",
+            "git@host:path\nsecond:path",
+        ] {
+            let output = format!("{address}\n");
+            let error = Route::address(output.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("destination check failed"), "{error}");
+            assert!(!error.contains(address), "{error}");
+        }
     }
 }

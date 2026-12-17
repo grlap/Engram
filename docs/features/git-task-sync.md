@@ -70,9 +70,23 @@ finish it before opting in locally with `--include-memories`. A retry without
 that flag can still adopt a memory profile that the peer has already published.
 Sync checks the profile on the destination branch before publishing memories.
 
-Engram requires one matching fetch and push address for strict sync, either a
-credential-free HTTPS URL or an absolute local repository path. Strict sync
-refuses any `url.*`, `fetch.bundleURI` or
+Strict sync requires the same single address for fetch and push. It accepts
+a credential-free HTTPS URL, an absolute local repository path or the
+following subset of SCP-style SSH addresses.
+
+For SSH, configure OpenSSH access for BatchMode and use `[user@]host:path`,
+for example `git@host:team/data.git`. Engram keeps the exact spelling,
+including whether the path is relative or absolute.
+
+- The host and optional user can contain ASCII letters, digits, dots,
+  underscores and hyphens. Without a user, the host must have at least
+  two characters to avoid ambiguity with a Windows drive letter.
+- The path can also contain `/`, `~`, `+` and `%`. It cannot start with `//`.
+- Each supplied part must be nonempty and cannot start with a hyphen.
+  The full address can be at most 4096 bytes. Spaces, bracketed IPv6
+  addresses and `ssh://` URLs are unsupported.
+
+Strict sync refuses any `url.*`, `fetch.bundleURI` or
 `push.pushOption` setting in any Git configuration scope, even a global
 rewrite for an unrelated address. It allows fetching, resolving and
 preparing local changes while a task is held. Before each push, Engram checks

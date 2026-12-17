@@ -3705,9 +3705,20 @@ pub(super) fn traced_sync(
     trace_path: &Path,
     extra: &[&str],
 ) -> (Output, Vec<Vec<String>>) {
+    traced_sync_with(host, trace_path, extra, |_| {})
+}
+
+fn traced_sync_with(
+    host: &Host,
+    trace_path: &Path,
+    extra: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> (Output, Vec<Vec<String>>) {
     let trace = engram::task_sync::git::plain_path(trace_path).unwrap();
     let _ = fs::remove_file(&trace);
-    let output = command(&host.home, &host.marker)
+    let mut cli = command(&host.home, &host.marker);
+    configure(&mut cli);
+    let output = cli
         .env("GIT_TRACE2_EVENT", &trace)
         .env_remove("GIT_TRACE2_PARENT_SID")
         .args([
@@ -3738,6 +3749,141 @@ pub(super) fn traced_sync(
         .collect();
     assert!(!starts.is_empty(), "Git trace recorded no process start");
     (output, starts)
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_sync_uses_configured_scp_ssh_for_observation_and_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote, held, sibling) = retained_planning_hosts(root, true);
+    let incoming = peer.add_ref("Fetch through SSH");
+    publish_peer_edit(&peer, true, "Advance peer beside hold");
+    let before = remote_tip(&remote);
+    let destination = "git@sync.invalid:team/data.git";
+    local.git(&["remote", "set-url", "origin", destination]);
+    local.work(&[
+        "update",
+        &sibling.0.to_string(),
+        "--title",
+        "Independent edit",
+    ]);
+
+    // Only the CLI child sees this SSH stand-in. Accept exactly the configured
+    // destination and run the corresponding Git service on the fixture.
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+set -eu
+test "$1" = -o && test "$2" = BatchMode=yes || exit 2
+shift 2
+if test "$1" = -o && test "$2" = SendEnv=GIT_PROTOCOL; then shift 2; fi
+test "$#" = 2 && test "$1" = git@sync.invalid || exit 3
+case "$2" in
+    "git-upload-pack 'team/data.git'") service=upload-pack ;;
+    "git-receive-pack 'team/data.git'") service=receive-pack ;;
+    *) exit 4 ;;
+esac
+echo "$service" >> "$TEST_SSH_LOG"
+if test "$TEST_SSH_REFUSE" = yes; then
+    echo private-transport-detail >&2
+    exit 5
+fi
+exec git "$service" "$TEST_SSH_BARE"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let log = root.join("ssh.log");
+    let attempt = |flags: &[&str], expected: usize, refuse: bool| {
+        fs::write(&log, "").unwrap();
+        let (output, commands) = traced_sync_with(&local, &root.join("ssh.jsonl"), flags, |cli| {
+            cli.env("PATH", &path)
+                .env("GIT_SSH_VARIANT", "ssh")
+                .env("TEST_SSH_REFUSE", if refuse { "yes" } else { "no" })
+                .env("TEST_SSH_LOG", &log)
+                .env("TEST_SSH_BARE", &remote);
+        });
+        let pushes = commands
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "push"))
+            .count();
+        assert_eq!(pushes, expected, "{output:?}");
+        let receipt: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        assert_eq!(receipt["push_attempts"], expected as u64);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().filter(|call| *call == "receive-pack").count(),
+            expected
+        );
+        (output, receipt, calls)
+    };
+    let (output, partial, calls) = attempt(&["--require-full-apply"], 0, false);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(calls.lines().any(|call| call == "upload-pack"));
+    assert_eq!(partial["application"], "partial");
+    assert_eq!(partial["publication"], "blocked");
+    assert_eq!(partial["pushed"], false);
+    assert_eq!(title_ref(&local, &incoming), "Fetch through SSH");
+    assert_eq!(partial["held_tasks"][0]["task"], held.0.to_string());
+    assert_eq!(remote_tip(&remote), before);
+
+    local.work(&[
+        "update",
+        &held.0.to_string(),
+        "--release",
+        "--reason",
+        "Finished",
+    ]);
+    local.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "git@sync.invalid:other/data.git",
+    ]);
+    let (changed, refused, calls) = attempt(&[], 0, false);
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    let error = String::from_utf8_lossy(&changed.stderr);
+    assert!(error.contains("destination changed"), "{error}");
+    assert!(!error.contains("sync.invalid"));
+    assert_eq!(refused["publication"], "blocked");
+    assert_eq!(calls, "");
+    assert_eq!(remote_tip(&remote), before);
+
+    local.git(&["remote", "set-url", "origin", destination]);
+    let (offline, blocked, calls) = attempt(&[], 0, true);
+    assert_eq!(offline.status.code(), Some(1), "{offline:?}");
+    assert!(calls.lines().any(|call| call == "upload-pack"));
+    let error = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        error.contains("ls-remote") && error.contains("SSH"),
+        "{error}"
+    );
+    assert!(!error.contains("sync.invalid") && !error.contains("private-transport-detail"));
+    assert_eq!(blocked["application"], "unknown");
+    assert_eq!(blocked["publication"], "blocked");
+    assert_eq!(blocked["pushed"], false);
+    assert_eq!(remote_tip(&remote), before);
+
+    let (retry, published, calls) = attempt(&[], 1, false);
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(calls.lines().any(|call| call == "upload-pack"));
+    assert_eq!(published["application"], "complete");
+    assert_eq!(published["publication"], "pushed");
+    assert_eq!(published["pushed"], true);
+    assert_ne!(remote_tip(&remote), before);
+    assert_eq!(published["local_head"], remote_tip(&remote));
+    assert_eq!(published["remote_head"], published["local_head"]);
 }
 
 #[test]

@@ -2206,6 +2206,7 @@ impl LocalWorkService {
             .await?
         };
 
+        let mut last_strict_retry = None;
         for _ in 0..2 {
             let incoming = match std::mem::replace(&mut first_fetch, PrefetchedRemote::Unfetched) {
                 PrefetchedRemote::Fetched(incoming) => incoming,
@@ -2318,7 +2319,10 @@ impl LocalWorkService {
                 )
                 .await?
                 {
-                    publication::Decision::Retry => continue,
+                    publication::Decision::Retry(cause) => {
+                        last_strict_retry = Some(cause);
+                        continue;
+                    }
                     publication::Decision::Stop => false,
                     publication::Decision::Published => true,
                 }
@@ -2379,6 +2383,12 @@ impl LocalWorkService {
                 withheld_tasks,
                 conflict_notice,
             });
+        }
+        if let Some(cause) = last_strict_retry {
+            let transport = Route::new(options.remote, progress.guard.as_mut()).transport();
+            bail!(
+                "strict sync over {transport} reached the retry limit. On the final attempt, {cause}. The local commit is preserved. Check the remote branch and rerun your original sync invocation"
+            );
         }
         bail!(
             "the data branch changed or rejected publication twice. The local commit is preserved on {sync_ref}. Check the remote branch and rerun your original sync invocation"
@@ -5579,7 +5589,9 @@ async fn observe(code_checkout: &Path, route: &Route<'_>, branch: &str) -> Resul
     }
     ensure!(
         result.status.success(),
-        "Git could not observe the configured data branch"
+        "Git could not observe the configured data branch (ls-remote over {} returned {})",
+        route.transport(),
+        result.status
     );
     let row = std::str::from_utf8(&result.stdout)?.trim_end_matches(['\r', '\n']);
     let (oid, reference) = row
@@ -5621,7 +5633,8 @@ async fn fetch(
             ),
             "fetch the data commit",
         )
-        .await?;
+        .await
+        .with_context(|| format!("sync fetch over {} failed", route.transport()))?;
     }
     // Record the bound peer before any document checks, conflict
     // continuation or import can fail and leave local edits for retry.
@@ -6726,17 +6739,25 @@ async fn merge_divergent_ref(
     .into())
 }
 
+// Only these exact Git records authorize the ordinary retry. Keep the
+// diagnostic independent of any text supplied by the server.
+fn retryable_push_cause(detail: &str) -> Option<&'static str> {
+    match detail {
+        "[rejected] (fetch first)" => Some("local Git rejected the push and requested a fetch"),
+        "[rejected] (non-fast-forward)" => Some("local Git rejected a non-fast-forward push"),
+        "[remote rejected] (failed to update ref)" => {
+            Some("the remote rejected the push because it could not update the ref")
+        }
+        _ => None,
+    }
+}
+
 fn is_retryable_push_rejection(text: &str, spec: &str) -> bool {
     let rejection = format!("!\t{spec}\t");
     text.lines().any(|line| {
-        line.strip_prefix(rejection.as_str()).is_some_and(|reason| {
-            matches!(
-                reason,
-                "[rejected] (fetch first)"
-                    | "[rejected] (non-fast-forward)"
-                    | "[remote rejected] (failed to update ref)"
-            )
-        })
+        line.strip_prefix(rejection.as_str())
+            .and_then(retryable_push_cause)
+            .is_some()
     })
 }
 
@@ -14599,6 +14620,48 @@ mod tests {
     }
 
     #[test]
+    fn strict_sync_reports_the_final_rejection_when_both_leases_go_stale() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        exchange.a.rename(&exchange.ids()[..1], "pending edit");
+
+        // Prepare both successors before entering the sync runtime. Each
+        // admission hook only moves the branch after its tip was observed.
+        let changes = std::collections::BTreeMap::new();
+        let mut batch = FixtureBatch::new();
+        let mark = batch.commit(&base, &[&base], "first advance", &changes);
+        batch.commit(&mark, &[&mark], "second advance", &changes);
+        let [first, second]: [String; 2] = batch.finish(&remote, Some(&remote)).try_into().unwrap();
+        let branch = "refs/heads/engram-data";
+        publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+            run(&remote, &["update-ref", branch, &first, &base]);
+            publication::BEFORE_ADMISSION.set(Some(Box::new(move || {
+                run(&remote, &["update-ref", branch, &second, &first]);
+                Ok(())
+            })));
+            Ok(())
+        })));
+        let err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &strict_options(), |_| {}),
+            )
+            .unwrap_err();
+        let status = err.downcast_ref::<PublicationStatus>().unwrap();
+        assert_eq!(status.push_attempts, 2, "{err:#}");
+        assert_eq!(status.publication, SyncPublication::Blocked);
+        assert_eq!(status.application, SyncApplication::Unknown);
+        assert!(status.attempted_commit.is_none());
+        let diagnostic = format!("{err:#}");
+        assert!(
+            diagnostic.contains("local Git rejected the push"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("stale"), "{diagnostic}");
+    }
+
+    #[test]
     fn strict_sync_pins_transport_and_reports_concurrent_equality() {
         let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
         let code = exchange.code().to_owned();
@@ -14978,10 +15041,12 @@ mod tests {
                 run(&remote, &["config", "receive.hideRefs", branch]);
                 let refused = sync(&strict_options()).unwrap_err();
                 let status = refused.downcast_ref::<PublicationStatus>().unwrap();
+                let diagnostic = format!("{refused:#}");
                 assert!(
-                    format!("{refused:#}").contains("publication rejected"),
-                    "{refused:#}"
+                    diagnostic.contains("publication rejected by the remote"),
+                    "{diagnostic}"
                 );
+                assert!(!diagnostic.contains("hidden ref"), "{diagnostic}");
                 assert_eq!(status.publication, SyncPublication::Blocked);
                 assert_eq!(status.push_attempts, 1);
                 assert!(status.attempted_commit.is_none());
