@@ -214,7 +214,7 @@ async fn dropped_search_request_keeps_its_handle_for_shutdown() {
     let mut task = tokio::spawn(async move {
         caller
             .blocking_search(CancellationToken::new(), |verbs| {
-                verbs.search("needle", None, chrono::Utc::now())
+                verbs.prepare_search("needle", None, chrono::Utc::now())
             })
             .await
     });
@@ -243,11 +243,69 @@ async fn panicked_search_is_joined_and_does_not_poison_admission() {
     );
     let next = server
         .blocking_search(CancellationToken::new(), |verbs| {
-            verbs.search("STRASSE", None, chrono::Utc::now())
+            verbs.prepare_search("STRASSE", None, chrono::Utc::now())
         })
         .await;
     assert_ne!(next.is_error, Some(true), "{next:?}");
     server.shutdown_workers().await;
+}
+
+#[test]
+fn cancellation_after_worker_success_leaves_the_lapse_for_the_next_read() {
+    let (_home, server, work) = fixture();
+    let verbs = server.verbs();
+    let start = chrono::Utc::now();
+    verbs
+        .claim(
+            crate::ClaimInput {
+                work_ref: work.clone(),
+                ttl_seconds: Some(60),
+                recover: None,
+            },
+            start,
+        )
+        .unwrap();
+    verbs
+        .add(
+            crate::AddInput {
+                title: "Current focus".into(),
+                ..crate::AddInput::default()
+            },
+            start + chrono::Duration::seconds(1),
+        )
+        .unwrap();
+    let now = start + chrono::Duration::seconds(61);
+    let cancel = CancellationToken::new();
+    // Populate the shared slot before expiry. Even a successful worker
+    // must leave it empty until the caller accepts the result.
+    verbs
+        .ls(
+            &crate::LsInput::default(),
+            start + chrono::Duration::seconds(2),
+        )
+        .unwrap();
+    assert!(server.work_service.has_idle_read_store());
+    let pending = PendingReadStore::default();
+    let prepared = server
+        .work_service
+        .pending_search_result(&pending, || {
+            Request::new(cancel.clone()).run(|| verbs.prepare_search("needle", None, now))
+        })
+        .unwrap();
+    assert!(!server.work_service.has_idle_read_store());
+    cancel.cancel();
+    let refused = server.finish_search(Ok(prepared), &cancel, &pending);
+    drop(pending);
+    assert!(!server.work_service.has_idle_read_store());
+    assert_eq!(
+        refused.structured_content.unwrap()["error"]["code"],
+        "search_cancelled"
+    );
+    let next = verbs.ls(&crate::LsInput::default(), now).unwrap();
+    assert!(
+        next.reminders
+            .contains(&crate::work_service::own_claim_lapse_reminder(&work))
+    );
 }
 
 #[tokio::test]
@@ -255,10 +313,11 @@ async fn search_worker_phases_are_merged_into_the_awaiting_call() {
     let (_home, server, _) = fixture();
     let (result, phases) =
         crate::phase_trace::scoped(server.blocking_search(CancellationToken::new(), |verbs| {
-            verbs.search("STRASSE", None, chrono::Utc::now())
+            verbs.prepare_search("STRASSE", None, chrono::Utc::now())
         }))
         .await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(server.work_service.has_idle_read_store());
     assert!(phases.read_snapshot.count > 0, "{phases:?}");
     assert!(phases.sqlite_statement.count > 0, "{phases:?}");
     assert!(phases.receipt_serialize.count > 0, "{phases:?}");

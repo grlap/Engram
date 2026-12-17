@@ -165,7 +165,7 @@ impl AgentVerbs {
                 ),
             );
         }
-        let (lines, value, guidance) = if input.verbose {
+        let (lines, value, mut guidance) = if input.verbose {
             // The direction to list memories stays first among the reminders
             // and is never shed; its command is the first next command, which
             // the loop below keeps. The backup reminder follows it and is
@@ -181,7 +181,9 @@ impl AgentVerbs {
             }
             // The session's own lapsed claim follows, never shed either.
             if let Some(lapse) = &view.claim_lapse_reminder {
-                guidance.reminders.insert(kept_reminders, lapse.clone());
+                guidance
+                    .reminders
+                    .insert(kept_reminders, lapse.text.clone());
                 kept_reminders += 1;
             }
             let mut peek_omissions: Vec<super::super::receipts::CompactSectionOmission> =
@@ -440,6 +442,13 @@ impl AgentVerbs {
         {
             self.service.acknowledge_work_next_memories(&view, now);
         }
+        if let Some(reminder) = &view.claim_lapse_reminder
+            && !self
+                .service
+                .accept_lapse(reminder, input.peek || input.verbose)
+        {
+            guidance.reminders.retain(|text| text != &reminder.text);
+        }
         Ok(Receipt::assemble(lines, guidance, value, false)
             .with_build_identity(&view.read_cut, view.context_generation.as_deref()))
     }
@@ -450,7 +459,16 @@ impl AgentVerbs {
     ///
     /// Returns [`VerbError`] when the catalog cannot be read.
     pub fn ls(&self, input: &LsInput, now: DateTime<Utc>) -> Result<Receipt, VerbError> {
-        self.with_claim_lapse(now, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
+        self.prepare_ls(input, now)
+            .map(|read| read.finish(&self.service))
+    }
+
+    pub(crate) fn prepare_ls(
+        &self,
+        input: &LsInput,
+        now: DateTime<Utc>,
+    ) -> Result<crate::verbs::PreparedRead, VerbError> {
+        self.prepare_read(now, None, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
             self.ls_with_budget(input, now, budget)
         })
     }
@@ -479,7 +497,7 @@ impl AgentVerbs {
             ))
             .into());
         }
-        self.with_claim_lapse(now, page_bytes, |budget| {
+        self.with_claim_lapse(now, None, page_bytes, |budget| {
             self.ls_with_budget(input, now, budget)
         })
     }
@@ -548,9 +566,12 @@ impl AgentVerbs {
     ///
     /// Returns [`VerbError`] when the reference is unknown.
     pub fn show(&self, work_ref: &str, now: DateTime<Utc>) -> Result<Receipt, VerbError> {
-        self.with_claim_lapse(now, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
-            self.show_within(work_ref, now, budget)
-        })
+        self.with_claim_lapse(
+            now,
+            Some(work_ref),
+            MAX_AGENT_WORK_RESPONSE_BYTES,
+            |budget| self.show_within(work_ref, now, budget),
+        )
     }
 
     pub(in crate::verbs) fn show_within(

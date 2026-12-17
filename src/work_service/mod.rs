@@ -125,9 +125,9 @@ mod history_display;
 pub(crate) mod identity;
 mod memories;
 mod next;
-pub(crate) use next::CLAIM_LAPSE_UNAVAILABLE;
+pub(crate) use next::ClaimLapseReminder;
 #[cfg(test)]
-pub(crate) use next::own_claim_lapse_reminder;
+pub(crate) use next::{CLAIM_LAPSE_UNAVAILABLE, own_claim_lapse_reminder};
 mod observation_windows;
 mod operations;
 mod projection;
@@ -143,6 +143,7 @@ pub(crate) use record_windows::ASSESSMENT_CONTINUATION_REFUSAL;
 mod imported_evidence;
 mod note_admission;
 mod service;
+pub(crate) use service::PendingReadStore;
 mod status;
 mod task_sync_audit;
 mod task_sync_basis;
@@ -285,6 +286,8 @@ pub struct LocalWorkService {
     session_id: SessionId,
     attribution_defaults: WorkAttributionDefaults,
     source_skill: Option<String>,
+    // Advisory visibility belongs to the connection, never the claim or feed.
+    last_background_lapse: Mutex<Option<next::LapseKey>>,
     cached_store: OnceLock<Mutex<SqliteStore>>,
     /// Single bounded idle read-only slot for a long-lived MCP service; `None`
     /// for CLI and ordinary services that open a fresh read-only store per word.
@@ -320,6 +323,7 @@ impl Clone for LocalWorkService {
             // A clone is a separate protocol connection. Keeping its SQLite
             // handle independent preserves the real cross-connection CAS and
             // delivery-race semantics exercised by hosts and tests.
+            last_background_lapse: Mutex::default(),
             cached_store: OnceLock::new(),
             idle_read_store: self.idle_read_store.as_ref().map(|_| Mutex::new(None)),
             process_default_session_initialized: OnceLock::new(),

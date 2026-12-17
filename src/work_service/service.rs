@@ -117,6 +117,12 @@ impl std::fmt::Debug for IdleReadStore {
     }
 }
 
+/// Private to a single search until its caller accepts the joined result.
+/// Dropping the caller and worker discards the handle even if the server
+/// retains the finished job until the next search.
+#[derive(Default)]
+pub(crate) struct PendingReadStore(Mutex<Option<IdleReadStore>>);
+
 struct ReadCacheMeta {
     file_identity: StoreFileIdentity,
     schema_cookie: i64,
@@ -350,6 +356,7 @@ impl LocalWorkService {
             session_id,
             attribution_defaults,
             source_skill,
+            last_background_lapse: Mutex::default(),
             cached_store: OnceLock::new(),
             idle_read_store: None,
             process_default_session_initialized: OnceLock::new(),
@@ -795,7 +802,7 @@ impl LocalWorkService {
     /// idle slot); `Result`-returning MCP reads use
     /// [`Self::one_read_connection_result`].
     pub(crate) fn one_read_connection<T>(&self, read: impl FnOnce() -> T) -> T {
-        self.one_read_connection_inner(read, false)
+        self.one_read_connection_inner(read, None)
     }
 
     /// Runs a read word on one snapshot and marks the scope tainted whenever
@@ -805,6 +812,33 @@ impl LocalWorkService {
         &self,
         read: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        self.read_with_return_slot(read, self.idle_read_store.as_ref())
+    }
+
+    pub(crate) fn pending_search_result<T, E>(
+        &self,
+        pending: &PendingReadStore,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.read_with_return_slot(read, Some(&pending.0))
+    }
+
+    pub(crate) fn accept_search_store(&self, pending: &PendingReadStore) {
+        let store = pending.0.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(store) = store
+            && let Some(slot) = &self.idle_read_store
+            && let Ok(mut idle) = slot.lock()
+            && idle.is_none()
+        {
+            *idle = Some(store);
+        }
+    }
+
+    fn read_with_return_slot<T, E>(
+        &self,
+        read: impl FnOnce() -> Result<T, E>,
+        return_slot: Option<&Mutex<Option<IdleReadStore>>>,
+    ) -> Result<T, E> {
         self.one_read_connection_inner(
             || {
                 let result = read();
@@ -813,13 +847,18 @@ impl LocalWorkService {
                 }
                 result
             },
-            true,
+            return_slot,
         )
     }
 
-    fn one_read_connection_inner<T>(&self, read: impl FnOnce() -> T, allow_reuse: bool) -> T {
+    fn one_read_connection_inner<T>(
+        &self,
+        read: impl FnOnce() -> T,
+        return_slot: Option<&Mutex<Option<IdleReadStore>>>,
+    ) -> T {
         struct Restore<'a> {
             service: &'a LocalWorkService,
+            return_slot: Option<&'a Mutex<Option<IdleReadStore>>>,
             previous: Option<ReadScope>,
         }
         impl Drop for Restore<'_> {
@@ -849,7 +888,7 @@ impl LocalWorkService {
                             && let Ok(store) = Rc::try_unwrap(store_rc)
                             && probe_store_file_identity(&self.service.database).as_ref()
                                 == Some(&meta.file_identity)
-                            && let Some(slot) = &self.service.idle_read_store
+                            && let Some(slot) = self.return_slot
                             && let Ok(mut guard) = slot.lock()
                             && guard.is_none()
                         {
@@ -877,7 +916,7 @@ impl LocalWorkService {
         let outer = READ_SCOPE.with(|scope| {
             scope.borrow_mut().replace(ReadScope {
                 owner,
-                allow_reuse,
+                allow_reuse: return_slot.is_some(),
                 origin_scope: None,
                 deadline_wait: None,
                 store: None,
@@ -887,6 +926,7 @@ impl LocalWorkService {
         });
         let _restore = Restore {
             service: self,
+            return_slot,
             previous: outer,
         };
         read()

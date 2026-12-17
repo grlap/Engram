@@ -164,7 +164,7 @@ pub struct WorkNextView {
     /// The agent reminder that this session's own claim lapsed, filled by
     /// the agent `next`; kept like the backup reminder, never renewing.
     #[serde(skip)]
-    pub(crate) claim_lapse_reminder: Option<String>,
+    pub(crate) claim_lapse_reminder: Option<super::ClaimLapseReminder>,
 }
 
 /// Disclosure for a non-advancing orientation read, never a delivery capability.

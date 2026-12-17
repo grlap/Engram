@@ -372,22 +372,33 @@ holder mutation on a lapsed claim is refused with one recovery command:
 `engram work claim <ref>`. When the work is ready, that ordinary claim command
 retakes the same holder's claim under the stable project/session binding,
 advances the fence, preserves an active run, and needs no recovery reason.
-The session learns of the lapse before a write refuses: every agent read
-(`next` and `next --peek`, `ls`, `search`, every `show` form and every
-`memories` form) carries the reminder `your claim on REF lapsed; reads never
-renew it; renew it with engram work claim REF` while open work's current
-claim is still recorded as this session's and its expiry has passed. It names
-at most one item, preferring the session's focus, then the latest expiry. It
-is read in the same snapshot as the rest of the receipt (inside `next`'s
-advisory cut; for the other words in the one read transaction their read-only
-connection holds for the whole word), and changes nothing: no claim, fence,
-expiry or focus moves, and only `claim` renews. A released, ended or
-taken-over claim, terminal work, and other sessions' claims give no reminder.
-The check is advisory: if it fails, the read still answers and says `could not
-check whether your own claims lapsed`. Fitted reads reserve its bytes, so
-their `byte_budget` is the ceiling their content was fitted to, and `next`
-keeps it whole like the backup reminder. Every read with a lapsed claim
-carries it. A new project-memory version is admitted with 160 bytes of room
+Agent reads (`next` including peek, `ls`, `search`, all `show` and `memories`
+forms) check for a lapsed claim still held by this session on open work.
+They name at most one lapse and give the renewal command
+`engram work claim REF`. An explicitly shown item takes precedence,
+followed by the session's focus, then the
+latest expiry. A lapse on the shown or focused item stays visible.
+
+Each connection remembers the last unrelated lapse the service returned
+in a successful read. Routine reads skip that warning until a different
+claim, fence or expiry is selected. A search refused for cancellation or
+timeout leaves the warning available. A new MCP connection or standalone
+CLI process starts with no remembered warning.
+
+After a context change or a lost reply, use `engram work next --peek` to see
+the lapse again without advancing delivery. Add `--verbose` for more detail.
+Without `--peek`, `engram work next --verbose` also shows the lapse and can
+stage delivery. Use `engram work show REF` to inspect a particular claim. Notes on
+other items leave this reminder alone.
+
+The check shares the read snapshot, including the advisory cut for `next`.
+It never moves focus, changes a fence or renews a claim. Released, ended
+or taken-over claims, terminal work and other sessions' claims give no
+reminder. An unavailable check still reports `could not check whether your
+own claims lapsed`. Fitted reads reserve room for visible reminders and
+report the remaining content budget as `byte_budget`. The `next` receipt
+keeps the reminder whole like the backup reminder.
+A new project-memory version is admitted with 160 bytes of room
 for it in its full read, so that read fits within 12,288 bytes; versions
 stored before the reserve keep the bound they were admitted under, so they
 can still be revised and retried exactly. Such a stored version's `memories
@@ -396,7 +407,7 @@ bytes (12,288 plus the 160-byte reserve), in JSON and in text; the
 worst-case history navigation its admission reserved usually absorbs it.
 Every other fitted read stays within 12,288 with the reminder. The explicit
 complete reads (`show --full`, full-note detail and `show --evaluation`)
-remain unbounded, as before, and carry it as well.
+remain unbounded and follow the same visibility rules.
 `claim --under PARENT` (core update `claim_next_ready`) selects the parent's
 next ready direct child by the same derived readiness and the `ls --ready`
 order, then claims it inside that one write transaction under SQLite's single

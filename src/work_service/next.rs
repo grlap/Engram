@@ -16,6 +16,7 @@ use super::{
 #[derive(Clone, Copy)]
 struct AgentNextOptions {
     list_limit: u32,
+    peek: bool,
     verbose: bool,
 }
 
@@ -26,7 +27,29 @@ struct NextAdvisory {
     catalog: Option<WorkCatalogSummaryPage>,
     discovery: WorkDiscoveryView,
     agent_lists: Option<WorkAgentNextLists>,
-    claim_lapse_reminder: Option<String>,
+    claim_lapse_reminder: Option<ClaimLapseReminder>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LapseKey {
+    claim: crate::WorkClaimId,
+    fence: i64,
+    expiry: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClaimLapseReminder {
+    pub(crate) text: String,
+    background: Option<LapseKey>,
+}
+
+impl ClaimLapseReminder {
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            text: CLAIM_LAPSE_UNAVAILABLE.into(),
+            background: None,
+        }
+    }
 }
 
 mod peek;
@@ -67,12 +90,58 @@ impl LocalWorkService {
     /// be read.
     pub(crate) fn own_claim_lapse_reminder(
         &self,
+        target: Option<&str>,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<ClaimLapseReminder>, StoreError> {
         let store = self.read_store_at(now)?;
-        Ok(store
-            .own_lapsed_claim_ref(&self.project_id, &self.session_id, now)?
-            .map(|work_ref| own_claim_lapse_reminder(&work_ref)))
+        self.lapse_in_snapshot(&store, target, false, now)
+    }
+
+    fn lapse_in_snapshot(
+        &self,
+        store: &SqliteStore,
+        target: Option<&str>,
+        rediscover: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimLapseReminder>, StoreError> {
+        let Some(lapse) =
+            store.own_lapsed_claim(&self.project_id, &self.session_id, target, now)?
+        else {
+            return Ok(None);
+        };
+        let background = (!lapse.current).then_some(LapseKey {
+            claim: lapse.claim.claim_id,
+            fence: lapse.claim.fence,
+            expiry: lapse.claim.expires_at,
+        });
+        if !rediscover
+            && let Some(key) = background
+            && *self.background_lapse() == Some(key)
+        {
+            return Ok(None);
+        }
+        Ok(Some(ClaimLapseReminder {
+            text: own_claim_lapse_reminder(&lapse.work_ref),
+            background,
+        }))
+    }
+
+    fn background_lapse(&self) -> std::sync::MutexGuard<'_, Option<LapseKey>> {
+        self.last_background_lapse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Another successful read may have returned the warning while this
+    /// one was fitting its receipt. Decide and remember under one lock.
+    pub(crate) fn accept_lapse(&self, reminder: &ClaimLapseReminder, rediscover: bool) -> bool {
+        let Some(key) = reminder.background else {
+            return true;
+        };
+        let mut last = self.background_lapse();
+        let changed = *last != Some(key);
+        *last = Some(key);
+        changed || rediscover
     }
 
     /// Returns current focus, ready candidates, and the next bounded project delta.
@@ -136,6 +205,7 @@ impl LocalWorkService {
             now,
             Some(AgentNextOptions {
                 list_limit,
+                peek: false,
                 verbose,
             }),
         )
@@ -603,17 +673,13 @@ impl LocalWorkService {
             .transpose()?;
         // The agent words also say when this session's own claim lapsed,
         // read in this cut on this connection; nothing is renewed.
-        let claim_lapse_reminder = if agent_options.is_some() {
-            if let Ok(lapsed) = store.own_lapsed_claim_ref(&self.project_id, &self.session_id, now)
-            {
-                lapsed.map(|work_ref| own_claim_lapse_reminder(&work_ref))
-            } else {
-                self.taint_read_connection();
-                Some(CLAIM_LAPSE_UNAVAILABLE.to_owned())
-            }
-        } else {
-            None
-        };
+        let claim_lapse_reminder = agent_options.and_then(|options| {
+            self.lapse_in_snapshot(store, None, options.peek || options.verbose, now)
+                .unwrap_or_else(|_| {
+                    self.taint_read_connection();
+                    Some(ClaimLapseReminder::unavailable())
+                })
+        });
 
         Ok(NextAdvisory {
             read_cut,

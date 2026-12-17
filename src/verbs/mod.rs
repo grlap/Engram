@@ -44,6 +44,7 @@ pub(crate) use argument_wording::respell;
 mod attribution;
 mod child_obligations;
 mod claim_lapse;
+pub(crate) use claim_lapse::PreparedRead;
 pub(crate) mod error_rendering;
 pub use error_rendering::store_error_value;
 mod criterion_links;

@@ -1152,7 +1152,7 @@ pub(super) fn compact_next_receipt(
             next: guidance.next.clone(),
         },
         backup_reminder: view.backup_reminder.clone(),
-        claim_lapse_reminder: view.claim_lapse_reminder.clone(),
+        claim_lapse_reminder: view.claim_lapse_reminder.as_ref().map(|r| r.text.clone()),
     };
     if compact.peek.is_some() {
         super::next_recovery::prepare(&mut compact);

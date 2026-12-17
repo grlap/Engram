@@ -164,7 +164,7 @@ fn claim_state(
 }
 
 #[test]
-fn a_lapsed_own_claim_is_named_by_every_read_and_nothing_renews_it() {
+fn a_focused_lapse_is_named_by_every_read_and_nothing_renews_it() {
     let (_directory, holder, database, project) = fixture();
     let work = add(&holder, "Lapsing work", None, false, 0);
     holder
@@ -298,8 +298,8 @@ fn a_released_ended_or_taken_over_claim_is_not_a_lapse() {
 }
 
 #[test]
-fn the_reminder_prefers_the_focused_lapse_then_the_latest_expiry() {
-    let (_directory, holder, _database, _project) = fixture();
+fn focused_lapses_repeat_but_routine_reads_only_announce_a_new_background_expiry() {
+    let (_directory, holder, database, project) = fixture();
     let first = add(&holder, "First", None, false, 0);
     let second = add(&holder, "Second", None, false, 1);
     hold(&holder, &first, 120, 2);
@@ -316,8 +316,145 @@ fn the_reminder_prefers_the_focused_lapse_then_the_latest_expiry() {
     // With the focus on live work, the lapse with the latest expiry is named.
     let live = add(&holder, "Live", None, false, 201);
     hold(&holder, &live, 600, 202);
-    assert!(named(203).contains(&lapse(&first)));
-    assert!(!named(203).contains(&lapse(&second)));
+    // A failed read cannot use up the first warning.
+    assert!(holder.show("missing", at(203)).is_err());
+    let initial = named(203);
+    assert!(initial.contains(&lapse(&first)));
+    assert!(!initial.contains(&lapse(&second)));
+
+    // MCP creates a fresh verbs facade for each call over the same service.
+    let reader = AgentVerbs::with_shared_service(
+        holder.service.clone(),
+        "agent".into(),
+        SessionId("agent".into()),
+    )
+    .with_mcp_argument_names();
+    let recover = |peek, verbose| {
+        reader
+            .next(
+                &NextInput {
+                    peek,
+                    verbose,
+                    ..NextInput::default()
+                },
+                at(206),
+            )
+            .unwrap()
+    };
+    for receipt in [
+        reader.show(&live, at(204)).unwrap(),
+        reader.ls(&LsInput::default(), at(204)).unwrap(),
+        reader.search("Live", None, at(204)).unwrap(),
+        reader
+            .note(
+                &NoteInput {
+                    work_ref: Some(live.clone()),
+                    status: false,
+                    text: "Progress on live work".into(),
+                    refs: vec![],
+                },
+                at(205),
+            )
+            .unwrap(),
+    ] {
+        assert!(!receipt.text().contains(&lapse(&first)));
+        assert!(
+            !receipt.value["reminders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(lapse(&first)))
+        );
+    }
+    // Recovery after compaction can reuse this service without a generation.
+    for (peek, verbose) in [(true, false), (true, true), (false, true)] {
+        assert!(recover(peek, verbose).reminders.contains(&lapse(&first)));
+    }
+    let recovered = reader
+        .next(
+            &NextInput {
+                peek: true,
+                context_generation: Some("new-context".into()),
+                ..NextInput::default()
+            },
+            at(206),
+        )
+        .unwrap();
+    assert!(recovered.reminders.contains(&lapse(&first)));
+    assert!(!named(206).contains(&lapse(&first)));
+    // Either lapse is directly discoverable, including the older one.
+    for work in [&first, &second] {
+        let shown = reader.show(work, at(207)).unwrap();
+        assert!(shown.reminders.contains(&lapse(work)));
+        assert!(shown.next.contains(&format!("engram work claim {work}")));
+    }
+    let fresh = session(&database, &project, "agent");
+    assert!(
+        fresh
+            .show(&live, at(208))
+            .unwrap()
+            .reminders
+            .contains(&lapse(&first))
+    );
+
+    // Retake, return to live work, then let the same ref expire again
+    // without reading the intervening live claim.
+    hold(&holder, &first, 60, 210);
+    hold(&holder, &live, 600, 211);
+    assert!(
+        reader
+            .show(&live, at(271))
+            .unwrap()
+            .reminders
+            .contains(&lapse(&first))
+    );
+    assert!(!named(272).contains(&lapse(&first)));
+}
+
+#[test]
+fn cancelled_search_leaves_the_first_lapse_for_one_successful_read() {
+    let (_directory, reader, _database, _project) = fixture();
+    let old = add(&reader, "Old", None, false, 0);
+    hold(&reader, &old, 60, 1);
+    let live = add(&reader, "Live", None, false, 2);
+    hold(&reader, &live, 600, 3);
+    let now = at(70);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let request = crate::storage::search_budget::Request::new(cancel.clone());
+    let refused = request.run(|| {
+        let result = reader.prepare_search("Live", None, now)?;
+        // Cancel between fitting the receipt and the request's final check.
+        cancel.cancel();
+        Ok(result)
+    });
+    assert!(matches!(
+        refused,
+        Err(VerbError {
+            error: StoreError::SearchCancelled,
+            ..
+        })
+    ));
+
+    // Both reads fit before either returns. Only the first to finish warns.
+    let pending = reader
+        .prepare_ls(
+            &LsInput {
+                search: Some("Live".into()),
+                ..LsInput::default()
+            },
+            now,
+        )
+        .unwrap();
+    let warning = lapse(&old);
+    let shown = reader.show(&live, now).unwrap();
+    assert!(shown.reminders.contains(&warning));
+    let later = pending.finish(&reader.service);
+    assert!(!later.text().contains(&warning));
+    assert!(
+        !later.value["reminders"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(warning))
+    );
 }
 
 #[test]
@@ -365,19 +502,24 @@ fn the_reminder_and_its_read_share_one_snapshot() {
         + 10;
     let successor = session(&database, &project, "successor");
     let receipt = holder
-        .with_claim_lapse(at(lapsed), MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
-            successor
-                .claim(
-                    ClaimInput {
-                        work_ref: work.clone(),
-                        ttl_seconds: Some(600),
-                        recover: Some("The earlier holder lapsed".into()),
-                    },
-                    at(lapsed),
-                )
-                .expect("takeover between the lookup and the read");
-            holder.show_within(&work, at(lapsed), budget)
-        })
+        .with_claim_lapse(
+            at(lapsed),
+            Some(&work),
+            MAX_AGENT_WORK_RESPONSE_BYTES,
+            |budget| {
+                successor
+                    .claim(
+                        ClaimInput {
+                            work_ref: work.clone(),
+                            ttl_seconds: Some(600),
+                            recover: Some("The earlier holder lapsed".into()),
+                        },
+                        at(lapsed),
+                    )
+                    .expect("takeover between the lookup and the read");
+                holder.show_within(&work, at(lapsed), budget)
+            },
+        )
         .unwrap();
     // Both parts come from the cut before the takeover.
     assert!(receipt.reminders.contains(&lapse(&work)));

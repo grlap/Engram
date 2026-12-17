@@ -33,6 +33,7 @@ impl LocalWorkService {
                     now,
                     Some(AgentNextOptions {
                         list_limit,
+                        peek: true,
                         verbose,
                     }),
                     &mut omissions,

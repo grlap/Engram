@@ -312,7 +312,7 @@ async fn idle_read_cache_discards_on_refusal_cancellation_and_unwind() {
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _ = service.one_read_connection_result::<(), StoreError>(|| {
             let _ = service
-                .own_claim_lapse_reminder(chrono::Utc::now())
+                .own_claim_lapse_reminder(None, chrono::Utc::now())
                 .expect("read inside scope before panic");
             panic!("intentional unwind inside read scope");
         });
@@ -342,7 +342,7 @@ async fn idle_read_cache_discards_on_refusal_cancellation_and_unwind() {
     let mut search_task = tokio::spawn(async move {
         search_server
             .blocking_search(search_token, |verbs| {
-                verbs.search("initial idle read cache", Some(10), chrono::Utc::now())
+                verbs.prepare_search("initial idle read cache", Some(10), chrono::Utc::now())
             })
             .await
     });
@@ -532,7 +532,7 @@ fn idle_read_cache_enforces_operation_deadline_and_restores_ordinary_timeout() {
 
     // Re-warm and verify `show` (through `with_claim_lapse`) also refuses
     // immediately on an expired reuse deadline without falling back to a fresh
-    // open in either `claim_lapse_reminder` or `show_within`.
+    // open in either `own_claim_lapse_reminder` or `show_within`.
     let warm_for_show = server.show(Parameters(
         serde_json::from_value(json!({"work_ref": work_ref})).unwrap(),
     ));

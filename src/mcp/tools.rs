@@ -99,8 +99,10 @@ impl McpServer {
     ) -> CallToolResult {
         let input = LsInput::from(args);
         if input.search.is_some() {
-            self.blocking_search(context.ct, move |verbs| verbs.ls(&input, Utc::now()))
-                .await
+            self.blocking_search(context.ct, move |verbs| {
+                verbs.prepare_ls(&input, Utc::now())
+            })
+            .await
         } else {
             self.verb(self.verbs().ls(&input, Utc::now()))
         }
@@ -430,7 +432,7 @@ impl McpServer {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         self.blocking_search(context.ct, move |verbs| {
-            verbs.search(&args.query, args.limit, Utc::now())
+            verbs.prepare_search(&args.query, args.limit, Utc::now())
         })
         .await
     }

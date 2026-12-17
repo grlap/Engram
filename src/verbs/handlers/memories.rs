@@ -79,7 +79,7 @@ impl AgentVerbs {
         input: &MemoriesInput,
         now: DateTime<Utc>,
     ) -> Result<Receipt, VerbError> {
-        self.with_claim_lapse(now, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
+        self.with_claim_lapse(now, None, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
             self.memories_within(input, now, budget)
         })
     }

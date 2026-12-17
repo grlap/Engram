@@ -1,7 +1,9 @@
 //! One bounded blocking search job, owned until joined even if its caller drops.
 use super::McpServer;
 use crate::storage::search_budget::Request;
-use crate::{AgentVerbs, Receipt, VerbError};
+use crate::verbs::PreparedRead;
+use crate::work_service::PendingReadStore;
+use crate::{AgentVerbs, VerbError};
 use rmcp::model::CallToolResult;
 use std::sync::{
     Arc,
@@ -11,7 +13,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 type Output = (
-    Result<Receipt, VerbError>,
+    Result<PreparedRead, VerbError>,
     Option<crate::phase_trace::Phases>,
 );
 
@@ -78,7 +80,7 @@ impl McpServer {
     pub(super) async fn blocking_search(
         &self,
         request_cancel: CancellationToken,
-        read: impl FnOnce(AgentVerbs) -> Result<Receipt, VerbError> + Send + 'static,
+        read: impl FnOnce(AgentVerbs) -> Result<PreparedRead, VerbError> + Send + 'static,
     ) -> CallToolResult {
         if self.searches.is_closed() {
             return refusal("search_cancelled", "MCP server is shutting down");
@@ -114,6 +116,10 @@ impl McpServer {
         #[cfg(test)]
         let request = request.with_pause(self.searches.pause.lock().unwrap().clone());
         let work_service = Arc::clone(&self.work_service);
+        // End the snapshot in the worker, but keep its clean handle out of
+        // the shared idle slot until we also accept the prepared receipt.
+        let pending = Arc::new(PendingReadStore::default());
+        let worker_store = Arc::clone(&pending);
         let verbs = self.verbs();
         let diagnostic = crate::diagnostics::transaction::current();
         let traced = crate::phase_trace::active();
@@ -126,7 +132,7 @@ impl McpServer {
                 let _deadline = crate::storage::operation_deadline::OperationDeadlineScope::lasting(
                     request.remaining_allowance(),
                 );
-                work_service.one_read_connection_result(|| request.run(|| read(verbs)))
+                work_service.pending_search_result(&worker_store, || request.run(|| read(verbs)))
             };
             if traced {
                 let (output, phases) = crate::phase_trace::capture(run);
@@ -149,13 +155,31 @@ impl McpServer {
                 if let Some(phases) = phases {
                     crate::phase_trace::merge(phases);
                 }
-                self.verb(output)
+                self.finish_search(output, &request_cancel, &pending)
             }
             Err(_) => refusal(
                 "search_worker_failed",
                 "search worker failed; no partial result is returned",
             ),
         }
+    }
+
+    fn finish_search(
+        &self,
+        output: Result<PreparedRead, VerbError>,
+        request_cancel: &CancellationToken,
+        pending: &PendingReadStore,
+    ) -> CallToolResult {
+        // Cancellation may have won the select after the worker's final
+        // check. Discard its prepared warning along with the cancelled reply.
+        self.verb(output.and_then(|read| {
+            if request_cancel.is_cancelled() {
+                return Err(crate::StoreError::SearchCancelled.into());
+            }
+            let receipt = read.finish(&self.work_service);
+            self.work_service.accept_search_store(pending);
+            Ok(receipt)
+        }))
     }
 }
 

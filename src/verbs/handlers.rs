@@ -558,7 +558,17 @@ impl AgentVerbs {
         limit: Option<u32>,
         now: DateTime<Utc>,
     ) -> Result<Receipt, VerbError> {
-        self.ls(
+        self.prepare_search(query, limit, now)
+            .map(|read| read.finish(&self.service))
+    }
+
+    pub(crate) fn prepare_search(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<super::PreparedRead, VerbError> {
+        self.prepare_ls(
             &LsInput {
                 search: Some(query.to_owned()),
                 all: true,

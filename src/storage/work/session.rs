@@ -32,6 +32,13 @@ use crate::{
     },
 };
 
+/// A canonical expiry and its relevance in the same read snapshot.
+pub(crate) struct OwnClaimLapse {
+    pub work_ref: String,
+    pub claim: WorkClaim,
+    pub current: bool,
+}
+
 /// Comparison guard for one admitted, pending protocol attempt. It carries the
 /// recorded basis, never a refreshed live basis, and grants no mutation authority.
 pub(crate) struct PendingWorkProtocolAttempt {
@@ -1652,42 +1659,54 @@ impl SqliteStore {
         Ok(held)
     }
 
-    /// The short ref of open work whose current claim is still recorded as
-    /// this session's, but whose expiry has passed: the session's own lapsed
-    /// claim, for a read reminder. It prefers the session's focused item, then
-    /// the latest expiry, then work id. A released, ended, taken-over or
-    /// terminal claim never counts, and nothing here renews or reclaims.
+    /// This session's lapsed claim for a read reminder. Prefer an explicit
+    /// show target, then focus, then latest expiry and work id.
+    /// Released, ended, taken-over or terminal claims never count.
+    /// This read never renews or reclaims work.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the claim or item projection is invalid.
-    pub(crate) fn own_lapsed_claim_ref(
+    pub(crate) fn own_lapsed_claim(
         &self,
         project_id: &crate::domain::ProjectId,
         holder: &SessionId,
+        target: Option<&str>,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<OwnClaimLapse>, StoreError> {
         self.work_read_snapshot(|store| {
             let mut statement = store.connection.prepare(
-                "SELECT claim.work_id FROM work_claims claim
+                "SELECT claim.work_id,
+                        (item.short_ref = ?4 OR claim.work_id = ?4) AS targeted,
+                        claim.work_id IS (SELECT state.focused_work_id
+                            FROM work_session_state state
+                            WHERE state.project_id = ?1 AND state.session_id = ?2) AS focused
+                 FROM work_claims claim
                  JOIN work_items item ON item.work_id = claim.work_id
                      AND item.active_run_id = claim.run_id
                  WHERE claim.holder_session_id = ?2 AND claim.state = 'active'
                    AND claim.expires_at_ms <= ?3
                    AND item.project_id = ?1 AND item.lifecycle = 'open'
-                 ORDER BY claim.work_id IS (SELECT state.focused_work_id
-                     FROM work_session_state state
-                     WHERE state.project_id = ?1 AND state.session_id = ?2) DESC,
-                   claim.expires_at_ms DESC, claim.work_id
+                 ORDER BY targeted DESC, focused DESC, claim.expires_at_ms DESC, claim.work_id
                  LIMIT 8",
             )?;
             let candidates = statement
                 .query_map(
-                    params![project_id.0, holder.0, now.timestamp_millis()],
-                    |row| row.get::<_, String>(0),
+                    params![
+                        project_id.0,
+                        holder.0,
+                        now.timestamp_millis(),
+                        target.unwrap_or_default().trim()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)? || row.get::<_, bool>(2)?,
+                        ))
+                    },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
-            for work_id in candidates {
+            for (work_id, current) in candidates {
                 let work_id = super::query::parse_work_id(&work_id)?;
                 let item = super::query::load_work_item(&store.connection, work_id)?;
                 let claim = item
@@ -1699,13 +1718,16 @@ impl SqliteStore {
                 // narrows the candidates.
                 if item.project_id == *project_id
                     && item.lifecycle == crate::domain::WorkLifecycle::Open
-                    && claim.is_some_and(|claim| {
-                        claim.holder == *holder
-                            && claim.state == crate::domain::WorkClaimState::Active
-                            && claim.expires_at <= now
-                    })
+                    && let Some(claim) = claim
+                    && claim.holder == *holder
+                    && claim.state == crate::domain::WorkClaimState::Active
+                    && claim.expires_at <= now
                 {
-                    return Ok(Some(item.short_ref));
+                    return Ok(Some(OwnClaimLapse {
+                        work_ref: item.short_ref,
+                        claim,
+                        current,
+                    }));
                 }
             }
             Ok(None)

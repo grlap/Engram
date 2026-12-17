@@ -54,9 +54,12 @@ impl AgentVerbs {
         input: &ShowInput,
         now: DateTime<Utc>,
     ) -> Result<Receipt, VerbError> {
-        self.with_claim_lapse(now, MAX_AGENT_WORK_RESPONSE_BYTES, |budget| {
-            self.show_records_within(work_ref, input, now, budget)
-        })
+        self.with_claim_lapse(
+            now,
+            Some(work_ref),
+            MAX_AGENT_WORK_RESPONSE_BYTES,
+            |budget| self.show_records_within(work_ref, input, now, budget),
+        )
     }
 
     /// `show_records` fitted to `budget`; the explicit complete reads (full
