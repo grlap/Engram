@@ -35,19 +35,31 @@ impl AgentVerbs {
     /// Runs a read that fits its receipt to `budget`, within the protocol
     /// budget less the reminder's cost, and puts the reminder first. The
     /// lookup and the read share one read-only connection and one snapshot.
-    /// The lookup is advisory: when it fails, the read still answers, with a
-    /// reminder that the check was unavailable, and a refusal of the read
-    /// itself is what the caller sees.
+    /// A deadline or writer-admission refusal of the lookup refuses the word
+    /// immediately rather than starting another open past the deadline; other
+    /// lookup failures are advisory, so the read still answers with a reminder
+    /// that the check was unavailable, and a refusal of the read itself is
+    /// what the caller sees.
     pub(super) fn with_claim_lapse(
         &self,
         now: DateTime<Utc>,
         budget: usize,
         read: impl FnOnce(usize) -> Result<Receipt, VerbError>,
     ) -> Result<Receipt, VerbError> {
-        self.service.one_read_connection(|| {
-            let reminder = self
-                .claim_lapse_reminder(now)
-                .unwrap_or_else(|_| Some(CLAIM_LAPSE_UNAVAILABLE.into()));
+        self.service.one_read_connection_result(|| {
+            let reminder = match self.claim_lapse_reminder(now) {
+                Ok(reminder) => reminder,
+                Err(err) => {
+                    self.service.taint_read_connection();
+                    if matches!(
+                        err.error,
+                        crate::StoreError::WorkWriterAdmissionRefused { .. }
+                    ) {
+                        return Err(err);
+                    }
+                    Some(CLAIM_LAPSE_UNAVAILABLE.into())
+                }
+            };
             // Every read carries the reminder. Fitted reads made room for it;
             // a full memory stored before the reserve may run past the
             // protocol ceiling by at most READ_REMINDER_RESERVE; the explicit

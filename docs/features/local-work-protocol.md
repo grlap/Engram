@@ -215,8 +215,11 @@ are unchanged. See the [compact contract](cli-and-mcp.md#using-engram-as-an-agen
 This six-operation slice is shipped through one `LocalWorkService` used by
 both CLI and MCP. The long-lived MCP server retains one service instance for
 the process lifetime and shares it across the fifteen work tools and the
-separate `task_sync_settings` configuration tool. Work operations lazily retain
-one SQLite connection; settings operations do not open SQLite. Cloning a
+separate `task_sync_settings` configuration tool. Stateful work operations lazily retain
+one writable SQLite connection, while read-only work operations may retain at most
+one bounded idle read-only SQLite connection (4 MiB page-cache budget, no idle
+transaction, revalidated on checkout, and released on EOF/shutdown); settings
+operations do not open SQLite. Cloning a
 service explicitly creates an independent connection so concurrent delivery
 and CAS behavior remains real rather than process-local serialization. The
 serial scale benchmark samples that same retained-service lifecycle. The
@@ -331,10 +334,12 @@ turn boundary (see
 [acceptance evaluation](acceptance-evaluation.md#turns-focus-and-evaluation-timing)).
 Process-default session registration is lazy for these reads, catalog queries,
 and project-memory reads; a subsequent stateful operation registers normally.
-These reads open the existing store read-only for each call, as peek does, so
-they write no database or WAL bytes, need no write access to those files, and
-refuse `store_not_initialized` rather than creating a store; the list of reads
-that record nothing is in the
+These reads take a per-call read-only snapshot of the existing store, as peek
+does (opening fresh per call in CLI and ordinary services, or reusing the
+service's single bounded idle read-only slot in long-lived `engram mcp` until
+EOF/shutdown), so they write no database or WAL bytes, need no write access to
+those files, and refuse `store_not_initialized` rather than creating a store;
+the list of reads that record nothing is in the
 [agent read contract](cli-and-mcp.md#using-engram-as-an-agent).
 
 A staged page never blocks anything. Core explicit focus and mutation binding

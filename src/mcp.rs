@@ -121,7 +121,8 @@ impl McpServer {
             source_skill,
             actor_context,
             crate::WorkAttributionDefaults::default(),
-        );
+        )
+        .with_idle_read_cache();
         let work_service = Arc::new(if read_only {
             service.into_read_only()
         } else {

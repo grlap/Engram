@@ -197,6 +197,10 @@ impl Request {
         Ok(())
     }
 
+    pub(crate) fn remaining_allowance(&self) -> Duration {
+        self.allowance.remaining()
+    }
+
     pub(crate) fn run<T>(
         self,
         read: impl FnOnce() -> Result<T, crate::VerbError>,
@@ -209,6 +213,12 @@ impl Request {
         }
         self.check()?;
         let _restore = Restore(REQUEST.with_borrow_mut(|slot| slot.replace(self.clone())));
+        // Share the search request's remaining elapsed allowance across store
+        // checkout, revalidation, fresh fallback, and SQLite lock waits so a
+        // blocking search cannot stack separate 60-second SQLite busy timeouts.
+        let _deadline = crate::storage::operation_deadline::OperationDeadlineScope::lasting(
+            self.allowance.remaining(),
+        );
         let result = read();
         self.check()?;
         result
@@ -306,6 +316,10 @@ fn active(connection: &Connection) -> Option<Arc<State>> {
             .filter(|state| state.connection == key)
             .cloned()
     })
+}
+
+pub(crate) fn is_active_on_connection(connection: &Connection) -> bool {
+    active(connection).is_some()
 }
 
 struct Scope<'a> {

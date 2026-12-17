@@ -184,9 +184,12 @@ assurance.
    Every other call and writing
    form is refused as a tool error with a stable code (see
    [read-only mode](features/cli-and-mcp.md#read-only-mode)). Stateful work calls
-   reuse a cached store connection; each work read that records nothing
-   (`next --peek`, `ls`, `search`, `show`, and every `memories` form) opens a separate transient
-   read-only connection, needs no write access to the database or WAL file,
+   reuse a lazily opened writable store connection; each work read that records nothing
+   (`next --peek`, `ls`, `search`, `show`, and every `memories` form) uses a separate
+   read-only connection (with each long-lived `engram mcp` service reusing at most one
+   bounded idle read-only connection with a 4 MiB page-cache budget and no idle
+   transaction, revalidated on checkout, falling back to a fresh read-only open when
+   busy, and released on EOF/shutdown), needs no write access to the database or WAL file,
    and refuses `store_not_initialized` instead of creating a store. Settings
    status opens no SQLite and creates no setting path. Only the
    first page of an unfiltered `memories` listing that carries

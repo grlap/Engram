@@ -105,7 +105,7 @@ restriction, and `next`, the read to make instead: `engram work next
 --peek` after a tool that is not a read word or a `next` without the peek,
 `engram work memories` after a listing with a generation, and nothing after
 undeclared arguments; `engram task-sync status --json` follows a settings
-mutation refusal. The read words open the store read-only for each call, and the connection never opens or holds
+mutation refusal. Each read word takes a per-call read-only snapshot; the long-lived MCP service may retain at most one bounded idle read-only connection (4 MiB page-cache budget, no idle transaction, revalidated on checkout, falling back to a fresh read-only open when busy, and released on EOF/shutdown) and never opens or holds
 the writable one, so nothing it does writes the database or its WAL; SQLite
 may still coordinate through the shared-memory file. A missing or
 uninitialized store refuses and is not created. Ordinary `engram mcp`

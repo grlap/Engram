@@ -32,8 +32,9 @@ struct NextAdvisory {
 mod peek;
 mod stranded;
 
-/// The reminder a read carries when its own-claim lapse check failed; the
-/// check is advisory, so the read still answers.
+/// The reminder a read carries when its own-claim lapse check failed with a
+/// non-deadline error; deadline/admission refusals refuse the word, while
+/// other lookup failures stay advisory so the read still answers.
 pub(crate) const CLAIM_LAPSE_UNAVAILABLE: &str =
     "could not check whether your own claims lapsed; reads never renew a claim";
 
@@ -603,12 +604,13 @@ impl LocalWorkService {
         // The agent words also say when this session's own claim lapsed,
         // read in this cut on this connection; nothing is renewed.
         let claim_lapse_reminder = if agent_options.is_some() {
-            store
-                .own_lapsed_claim_ref(&self.project_id, &self.session_id, now)
-                .map_or_else(
-                    |_| Some(CLAIM_LAPSE_UNAVAILABLE.to_owned()),
-                    |lapsed| lapsed.map(|work_ref| own_claim_lapse_reminder(&work_ref)),
-                )
+            if let Ok(lapsed) = store.own_lapsed_claim_ref(&self.project_id, &self.session_id, now)
+            {
+                lapsed.map(|work_ref| own_claim_lapse_reminder(&work_ref))
+            } else {
+                self.taint_read_connection();
+                Some(CLAIM_LAPSE_UNAVAILABLE.to_owned())
+            }
         } else {
             None
         };

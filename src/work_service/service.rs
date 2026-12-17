@@ -27,6 +27,112 @@ use std::rc::Rc;
 /// operation's deadline bounds the wait.
 const CONNECTION_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// Bounded SQLite page-cache budget (in KiB) for a long-lived MCP service's
+/// single idle read-only connection: 4 MiB retains a hot working set across
+/// repeated reads without holding the 32 MiB per-connection budget while idle.
+const MCP_IDLE_READ_CACHE_KIB: i64 = 4_096;
+
+/// Lock-safe filesystem identity of the opened SQLite store file.
+///
+/// On Unix, identity is captured exclusively with `stat(2)` (`std::fs::metadata`)
+/// so this process never opens and closes an auxiliary descriptor that could
+/// drop SQLite's POSIX `fcntl` locks. While the parked `SqliteStore` keeps its
+/// own descriptor open, the kernel cannot reuse `(dev, ino)` for a replacement.
+///
+/// On Windows, `same_file::Handle::from_path` opens a read handle via
+/// `winapi-util` (`FILE_FLAG_BACKUP_SEMANTICS`, default `READ|WRITE|DELETE`
+/// share mode) to query volume serial and file index; Windows byte-range locks
+/// are per-handle, and the handle is dropped atomically with `IdleReadStore`.
+///
+/// On any other platform, probing returns `None` and reads stay on fresh opens.
+#[derive(Debug)]
+struct StoreFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    handle: same_file::Handle,
+}
+
+impl PartialEq for StoreFileIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.handle == other.handle
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+}
+
+impl Eq for StoreFileIdentity {}
+
+fn probe_store_file_identity(path: &std::path::Path) -> Option<StoreFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(StoreFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        same_file::Handle::from_path(path)
+            .ok()
+            .map(|handle| StoreFileIdentity { handle })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// One parked, clean, idle read-only connection owned by a single MCP
+/// [`LocalWorkService`]. Holds no open transaction or active search hook.
+pub(super) struct IdleReadStore {
+    store: SqliteStore,
+    file_identity: StoreFileIdentity,
+    schema_cookie: i64,
+    phase_profile_enabled: bool,
+}
+
+impl std::fmt::Debug for IdleReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdleReadStore")
+            .field("file_identity", &self.file_identity)
+            .field("schema_cookie", &self.schema_cookie)
+            .field("phase_profile_enabled", &self.phase_profile_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ReadCacheMeta {
+    file_identity: StoreFileIdentity,
+    schema_cookie: i64,
+    phase_profile_enabled: bool,
+}
+
+enum IdleCheckout {
+    Reused {
+        store: Rc<SqliteStore>,
+        origin_scope: crate::storage::WorkReadOriginScope,
+        deadline_wait: Option<crate::storage::OperationWaitToken>,
+        cache_meta: ReadCacheMeta,
+    },
+    Fresh,
+}
+
 /// Guard over the service's cached [`SqliteStore`] that also keeps its SQLite
 /// busy handler bounded to any active [`crate::storage::OperationDeadlineScope`]
 /// and restores its ordinary busy timeout before releasing the mutex.
@@ -73,8 +179,12 @@ struct ReadScope {
     /// The service whose word opened the scope; another service's reads on
     /// this thread, such as a test's second session, keep their own.
     owner: usize,
+    allow_reuse: bool,
     origin_scope: Option<crate::storage::WorkReadOriginScope>,
+    deadline_wait: Option<crate::storage::OperationWaitToken>,
     store: Option<Rc<SqliteStore>>,
+    cache_meta: Option<ReadCacheMeta>,
+    tainted: bool,
 }
 
 /// A read-only store connection, shared by the reads of one read word.
@@ -94,6 +204,17 @@ impl std::ops::Deref for ReadStore {
 pub(super) enum FocusText {
     Summary,
     Full,
+}
+
+/// Marks any active thread-local read scope tainted when an advisory read
+/// converts a [`StoreError`] into an informational field instead of failing
+/// the enclosing word.
+pub(super) fn taint_active_read_connection() {
+    let _ = READ_SCOPE.try_with(|scope| {
+        if let Some(scope) = scope.borrow_mut().as_mut() {
+            scope.tainted = true;
+        }
+    });
 }
 
 impl LocalWorkService {
@@ -230,6 +351,7 @@ impl LocalWorkService {
             attribution_defaults,
             source_skill,
             cached_store: OnceLock::new(),
+            idle_read_store: None,
             process_default_session_initialized: OnceLock::new(),
             read_only: false,
             #[cfg(test)]
@@ -249,6 +371,65 @@ impl LocalWorkService {
     pub fn into_read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// Enables the single bounded idle read-only connection slot for a
+    /// long-lived MCP service. CLI and ordinary services keep this disabled.
+    #[must_use]
+    pub(crate) fn with_idle_read_cache(mut self) -> Self {
+        self.idle_read_store = Some(Mutex::new(None));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_idle_read_store(&self) -> bool {
+        self.idle_read_store
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|guard| guard.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_has_idle_read_store(&self) -> Result<bool, &'static str> {
+        let Some(slot) = self.idle_read_store.as_ref() else {
+            return Err("idle read slot disabled");
+        };
+        match slot.try_lock() {
+            Ok(guard) => Ok(guard.is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => Err("idle read slot mutex contended"),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err("idle read slot mutex poisoned"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_read_cache_size(&self) -> Option<i64> {
+        let slot = self.idle_read_store.as_ref()?;
+        let guard = slot.lock().ok()?;
+        let idle = guard.as_ref()?;
+        idle.store.read_cache_size().ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_read_busy_timeout_ms(&self) -> Option<u32> {
+        let slot = self.idle_read_store.as_ref()?;
+        let guard = slot.lock().ok()?;
+        let idle = guard.as_ref()?;
+        idle.store.busy_timeout_ms().ok()
+    }
+
+    /// Marks the active thread-local read scope tainted so its read-only
+    /// connection is discarded on exit rather than parked in the idle slot.
+    pub(crate) fn taint_read_connection(&self) {
+        let owner = self.read_scope_owner();
+        READ_SCOPE.with(|scope| {
+            if let Some(scope) = scope
+                .borrow_mut()
+                .as_mut()
+                .filter(|scope| scope.owner == owner)
+            {
+                scope.tainted = true;
+            }
+        });
     }
 
     /// Refuses bindings that pin a stored record's id, by a read alone, so a
@@ -347,13 +528,142 @@ impl LocalWorkService {
         Ok(())
     }
 
-    /// Read words validate attribution, then open the existing store
-    /// read-only for this one call, as peek does: they record nothing, never
-    /// register a process-default session (a stateful word registers it
-    /// with `register_on`, on its own guard, just before its first write),
-    /// and never create or initialize a store; a
-    /// path without one refuses with `store_not_initialized`. A refusal is
-    /// never retried through the writable connection.
+    /// Checks out and revalidates this service's single idle read-only
+    /// connection, falling back to a fresh open (or refusing if the active
+    /// operation deadline has already expired) when the slot is empty, busy,
+    /// stale, or fails validation.
+    fn try_checkout_idle_read_store(&self) -> Result<IdleCheckout, StoreError> {
+        let Some(slot) = &self.idle_read_store else {
+            return Ok(IdleCheckout::Fresh);
+        };
+        let idle = {
+            let Ok(mut guard) = slot.lock() else {
+                return Ok(IdleCheckout::Fresh);
+            };
+            guard.take()
+        };
+        let Some(mut idle) = idle else {
+            return Ok(IdleCheckout::Fresh);
+        };
+        let fallback_or_expired = || {
+            if crate::storage::operation_deadline::is_expired() {
+                Err(crate::storage::deadline_passed_for(
+                    crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                ))
+            } else {
+                Ok(IdleCheckout::Fresh)
+            }
+        };
+        let _validate = crate::phase_trace::span(crate::phase_trace::Phase::ReadReuseValidate);
+        if probe_store_file_identity(&self.database).as_ref() != Some(&idle.file_identity) {
+            return fallback_or_expired();
+        }
+        let traced = crate::phase_trace::active();
+        if idle.phase_profile_enabled != traced {
+            idle.store.sync_phase_profile(traced);
+            idle.phase_profile_enabled = traced;
+        }
+        // Place the store in its stable `Rc` allocation before opening the
+        // held read so `WorkReadOriginScope` keys on the same `Connection`
+        // address that nested snapshots will observe.
+        let store = Rc::new(idle.store);
+        let mut deadline_wait = match store.enter_operation_deadline_wait() {
+            Ok(wait) => wait,
+            Err(error) => {
+                let mapped = crate::storage::map_expired_phase_error(
+                    crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                    error,
+                );
+                if matches!(mapped, StoreError::WorkWriterAdmissionRefused { .. }) {
+                    return Err(mapped);
+                }
+                return fallback_or_expired();
+            }
+        };
+        // With no active operation deadline, probe reuse with a zero busy
+        // timeout so lock contention falls straight to one ordinary fresh open
+        // instead of stacking two 60-second SQLite busy waits.
+        let saved_timeout = if deadline_wait.is_none() {
+            let Ok(ordinary) = store.busy_timeout_duration() else {
+                return fallback_or_expired();
+            };
+            if store.set_busy_timeout(std::time::Duration::ZERO).is_err() {
+                return fallback_or_expired();
+            }
+            Some(ordinary)
+        } else {
+            None
+        };
+        let origin_scope = match store.begin_held_read() {
+            Ok(scope) => scope,
+            Err(error) => {
+                if let Some(wait) = deadline_wait.take() {
+                    store.leave_operation_deadline_wait(wait);
+                }
+                let mapped = crate::storage::map_expired_phase_error(
+                    crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                    error,
+                );
+                if matches!(mapped, StoreError::WorkWriterAdmissionRefused { .. }) {
+                    return Err(mapped);
+                }
+                return fallback_or_expired();
+            }
+        };
+        match store.revalidate_reused_read_only(idle.schema_cookie) {
+            Ok(true) => {
+                if let Some(ordinary) = saved_timeout
+                    && store.set_busy_timeout(ordinary).is_err()
+                {
+                    drop(origin_scope);
+                    let _ = store.end_held_read();
+                    return fallback_or_expired();
+                }
+                Ok(IdleCheckout::Reused {
+                    store,
+                    origin_scope,
+                    deadline_wait,
+                    cache_meta: ReadCacheMeta {
+                        file_identity: idle.file_identity,
+                        schema_cookie: idle.schema_cookie,
+                        phase_profile_enabled: idle.phase_profile_enabled,
+                    },
+                })
+            }
+            Ok(false) => {
+                drop(origin_scope);
+                let _ = store.end_held_read();
+                if let Some(wait) = deadline_wait.take() {
+                    store.leave_operation_deadline_wait(wait);
+                }
+                fallback_or_expired()
+            }
+            Err(error) => {
+                drop(origin_scope);
+                let _ = store.end_held_read();
+                if let Some(wait) = deadline_wait.take() {
+                    store.leave_operation_deadline_wait(wait);
+                }
+                let mapped = crate::storage::map_expired_phase_error(
+                    crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                    error,
+                );
+                if matches!(mapped, StoreError::WorkWriterAdmissionRefused { .. }) {
+                    return Err(mapped);
+                }
+                fallback_or_expired()
+            }
+        }
+    }
+
+    /// Read words validate attribution, then acquire the existing store
+    /// read-only for this one call (reusing the MCP service's single bounded
+    /// idle read-only slot when enabled and valid, or opening fresh otherwise):
+    /// they record nothing, never register a process-default session (a
+    /// stateful word registers it with `register_on`, on its own guard, just
+    /// before its first write), and never create or initialize a store; a path
+    /// without one refuses with `store_not_initialized`. A refusal is never
+    /// retried through the writable connection.
     pub(super) fn read_store_at(&self, now: DateTime<Utc>) -> Result<ReadStore, StoreError> {
         self.validate_read_attribution(now)?;
         let owner = self.read_scope_owner();
@@ -363,17 +673,98 @@ impl LocalWorkService {
                 return Ok(None);
             };
             if scope.store.is_none() {
-                let store = Rc::new(
-                    SqliteStore::open_existing_read_only(&self.database).map_err(|error| {
-                        crate::storage::map_expired_phase_error(
-                            crate::storage::WorkWriterAdmissionPhase::StoreOpen,
-                            error,
-                        )
-                    })?,
-                );
+                let use_idle_cache = scope.allow_reuse && self.idle_read_store.is_some();
+                if use_idle_cache
+                    && let IdleCheckout::Reused {
+                        store,
+                        origin_scope,
+                        deadline_wait,
+                        cache_meta,
+                    } = self.try_checkout_idle_read_store()?
+                {
+                    scope.origin_scope = Some(origin_scope);
+                    scope.deadline_wait = deadline_wait;
+                    scope.cache_meta = Some(cache_meta);
+                    scope.store = Some(store);
+                    return Ok(scope.store.clone());
+                }
+                if use_idle_cache && crate::storage::operation_deadline::is_expired() {
+                    return Err(crate::storage::deadline_passed_for(
+                        crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                    ));
+                }
+                let before_id = use_idle_cache
+                    .then(|| probe_store_file_identity(&self.database))
+                    .flatten();
+                let opened = if use_idle_cache {
+                    SqliteStore::open_existing_read_only_with_cache_kib(
+                        &self.database,
+                        MCP_IDLE_READ_CACHE_KIB,
+                    )
+                } else {
+                    SqliteStore::open_existing_read_only(&self.database)
+                }
+                .map_err(|error| {
+                    crate::storage::map_expired_phase_error(
+                        crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                        error,
+                    )
+                })?;
+                let after_id = use_idle_cache
+                    .then(|| probe_store_file_identity(&self.database))
+                    .flatten();
+                let store = Rc::new(opened);
+                let mut deadline_wait = store.enter_operation_deadline_wait().map_err(|error| {
+                    crate::storage::map_expired_phase_error(
+                        crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                        error,
+                    )
+                })?;
                 // Every read of this word joins one transaction, so the
                 // word's parts share a single snapshot.
-                scope.origin_scope = Some(store.begin_held_read()?);
+                let origin_scope = match store.begin_held_read() {
+                    Ok(origin_scope) => origin_scope,
+                    Err(error) => {
+                        if let Some(wait) = deadline_wait.take() {
+                            store.leave_operation_deadline_wait(wait);
+                        }
+                        return Err(crate::storage::map_expired_phase_error(
+                            crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                            error,
+                        ));
+                    }
+                };
+                let cache_meta = if let (Some(before), Some(after), Some(admitted_cookie)) =
+                    (before_id, after_id, store.admitted_schema_cookie())
+                    && before == after
+                {
+                    match store.schema_cookie() {
+                        Ok(snapshot_cookie) if snapshot_cookie == admitted_cookie => {
+                            Some(ReadCacheMeta {
+                                file_identity: after,
+                                schema_cookie: admitted_cookie,
+                                phase_profile_enabled: crate::phase_trace::active(),
+                            })
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            drop(origin_scope);
+                            let _ = store.end_held_read();
+                            if let Some(wait) = deadline_wait.take() {
+                                store.leave_operation_deadline_wait(wait);
+                            }
+                            return Err(crate::storage::map_expired_phase_error(
+                                crate::storage::WorkWriterAdmissionPhase::StoreOpen,
+                                error,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                scope.origin_scope = Some(origin_scope);
+                scope.deadline_wait = deadline_wait;
+                scope.cache_meta = cache_meta;
                 scope.store = Some(store);
             }
             Ok(scope.store.clone())
@@ -399,19 +790,76 @@ impl LocalWorkService {
     /// a single read-only connection and one read transaction, opened by its
     /// first read and ended when the word returns: a word opens its store
     /// once and sees one snapshot, however many reads it makes. A word
-    /// already inside such a scope keeps it.
+    /// already inside such a scope keeps it. This non-`Result` wrapper stays
+    /// on the fresh read-only path (never checking out or parking the MCP
+    /// idle slot); `Result`-returning MCP reads use
+    /// [`Self::one_read_connection_result`].
     pub(crate) fn one_read_connection<T>(&self, read: impl FnOnce() -> T) -> T {
-        struct Restore(Option<ReadScope>);
-        impl Drop for Restore {
+        self.one_read_connection_inner(read, false)
+    }
+
+    /// Runs a read word on one snapshot and marks the scope tainted whenever
+    /// `read` returns `Err(_)`, so any refused, cancelled, or failed read
+    /// discards its read-only connection rather than parking it in the idle slot.
+    pub(crate) fn one_read_connection_result<T, E>(
+        &self,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.one_read_connection_inner(
+            || {
+                let result = read();
+                if result.is_err() {
+                    self.taint_read_connection();
+                }
+                result
+            },
+            true,
+        )
+    }
+
+    fn one_read_connection_inner<T>(&self, read: impl FnOnce() -> T, allow_reuse: bool) -> T {
+        struct Restore<'a> {
+            service: &'a LocalWorkService,
+            previous: Option<ReadScope>,
+        }
+        impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                let ended = READ_SCOPE
-                    .with(|scope| std::mem::replace(&mut *scope.borrow_mut(), self.0.take()));
+                let ended = READ_SCOPE.with(|scope| {
+                    std::mem::replace(&mut *scope.borrow_mut(), self.previous.take())
+                });
                 if let Some(mut ended) = ended {
                     drop(ended.origin_scope.take());
-                    if let Some(store) = ended.store.take() {
+                    if let Some(store_rc) = ended.store.take() {
                         // A read-only transaction holds nothing to keep; ending
-                        // it only releases the snapshot.
-                        let _ = store.end_held_read();
+                        // it under the active operation deadline releases the
+                        // snapshot before restoring the ordinary busy timeout.
+                        let end_ok = store_rc.end_held_read().is_ok();
+                        let wait_ok = ended.deadline_wait.take().is_none_or(|wait| {
+                            store_rc.leave_operation_deadline_wait_checked(wait).is_ok()
+                        });
+                        let can_reuse = ended.allow_reuse
+                            && !ended.tainted
+                            && !std::thread::panicking()
+                            && end_ok
+                            && wait_ok
+                            && self.service.idle_read_store.is_some();
+                        if can_reuse
+                            && store_rc.is_clean_idle_read_only()
+                            && let Some(meta) = ended.cache_meta.take()
+                            && let Ok(store) = Rc::try_unwrap(store_rc)
+                            && probe_store_file_identity(&self.service.database).as_ref()
+                                == Some(&meta.file_identity)
+                            && let Some(slot) = &self.service.idle_read_store
+                            && let Ok(mut guard) = slot.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(IdleReadStore {
+                                store,
+                                file_identity: meta.file_identity,
+                                schema_cookie: meta.schema_cookie,
+                                phase_profile_enabled: meta.phase_profile_enabled,
+                            });
+                        }
                     }
                 }
             }
@@ -429,11 +877,18 @@ impl LocalWorkService {
         let outer = READ_SCOPE.with(|scope| {
             scope.borrow_mut().replace(ReadScope {
                 owner,
+                allow_reuse,
                 origin_scope: None,
+                deadline_wait: None,
                 store: None,
+                cache_meta: None,
+                tainted: false,
             })
         });
-        let _restore = Restore(outer);
+        let _restore = Restore {
+            service: self,
+            previous: outer,
+        };
         read()
     }
 

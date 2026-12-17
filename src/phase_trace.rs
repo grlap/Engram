@@ -104,6 +104,8 @@ const TOOL_LABELS: &[&str] = &[
 pub(crate) enum Phase {
     /// Opening a store connection, schema checks included.
     StoreOpen,
+    /// Checking out and revalidating a reused idle read-only store connection.
+    ReadReuseValidate,
     /// Waiting for the service's shared store connection.
     StoreMutexWait,
     /// `BEGIN IMMEDIATE`, including any wait for the write lock.
@@ -140,6 +142,7 @@ impl Summary {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Phases {
     pub store_open: Summary,
+    pub read_reuse_validate: Summary,
     pub store_mutex_wait: Summary,
     pub begin_immediate: Summary,
     pub commit: Summary,
@@ -153,6 +156,7 @@ impl Phases {
     fn summary(&mut self, phase: Phase) -> &mut Summary {
         match phase {
             Phase::StoreOpen => &mut self.store_open,
+            Phase::ReadReuseValidate => &mut self.read_reuse_validate,
             Phase::StoreMutexWait => &mut self.store_mutex_wait,
             Phase::BeginImmediate => &mut self.begin_immediate,
             Phase::Commit => &mut self.commit,
@@ -193,6 +197,7 @@ pub(crate) fn merge(mut joined: Phases) {
         if let Some(current) = current {
             for phase in [
                 Phase::StoreOpen,
+                Phase::ReadReuseValidate,
                 Phase::StoreMutexWait,
                 Phase::BeginImmediate,
                 Phase::Commit,
@@ -667,6 +672,7 @@ fn render(
         "handler_start_ms": millis(record.ticket.started),
         "handler_total_ms": millis(record.handler),
         "store_open_total": summary_value(&record.phases.store_open),
+        "read_reuse_validate": summary_value(&record.phases.read_reuse_validate),
         "store_mutex_wait": summary_value(&record.phases.store_mutex_wait),
         "begin_immediate": summary_value(&record.phases.begin_immediate),
         "commit": summary_value(&record.phases.commit),

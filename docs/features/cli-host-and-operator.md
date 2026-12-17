@@ -846,11 +846,13 @@ it on its attribution, never on the principal.
 
 The optional actor context can equivalently arrive through
 `ENGRAM_ACTOR_CONTEXT`; it is fixed when the CLI invocation or MCP connection
-binds its session. The MCP process retains one `LocalWorkService` and its
-lazily opened SQLite connection for its lifetime. The fifteen work tools use
-that connection; the separate `task_sync_settings` operation uses the service
+binds its session. The MCP process retains one `LocalWorkService`, its lazily
+opened writable SQLite connection for stateful work calls, and at most one
+bounded idle read-only SQLite connection (4 MiB page-cache budget, no idle
+transaction, revalidated on checkout and released on EOF/shutdown) for read-only
+work calls; the separate `task_sync_settings` operation uses the service
 without opening SQLite. A failed store operation rolls back before the next call uses the
-connection.
+writable connection, and a failed read discards its read-only connection.
 
 The same variable, `ENGRAM_MCP_PHASE_TRACE=1`, at `engram control` start
 traces the host-private work-session transport too. Its records differ
@@ -894,9 +896,15 @@ The line carries:
 - `receive_ms` when known and `handler_start_ms`, relative to this trace's
   monotonic origin;
 - `count`, `total_ms` and `max_ms` for each of:
-  - `store_open_total`: opening a connection, schema checks included; a read
-    word, `next` with peek included, opens its own read-only connection per
-    call;
+  - `store_open_total`: opening a connection, schema checks included; CLI and
+    ordinary read words open a read-only connection per call, while each
+    long-lived `engram mcp` service reuses at most one idle read-only
+    connection (4 MiB page-cache budget, `0` physical opens on reuse, falling
+    back to a fresh open when busy or after discard);
+  - `read_reuse_validate`: checking out and revalidating that idle read-only
+    MCP connection (lock-safe file identity, read-only/`query_only` state,
+    schema cookie, work schema version, host-path policy, and active control
+    policy);
   - `store_mutex_wait`;
   - `begin_immediate`, including any wait for the write lock, whether it
     ends in the lock or in the one-minute busy timeout;

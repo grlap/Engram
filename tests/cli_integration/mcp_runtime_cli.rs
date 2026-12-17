@@ -362,3 +362,144 @@ fn mcp_stdio_phase_trace_exits_cleanly_on_eof() {
         );
     }
 }
+
+fn find_engram_db(home: &std::path::Path) -> PathBuf {
+    fn walk(dir: &std::path::Path) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("engram.db") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    walk(home).unwrap_or_else(|| panic!("engram.db not found under {}", home.display()))
+}
+
+#[test]
+fn mcp_stdio_idle_read_cache_reuses_releases_handles_on_eof_and_allows_offline_replace() {
+    let fixture = Fixture::new();
+    let db_path = find_engram_db(&fixture.home);
+    let mut mcp = McpProcess::spawn(&fixture, true);
+
+    let added = mcp.call(2, "add", &json!({ "title": "Original stdio item A" }));
+    assert_ne!(added["result"]["isError"], true, "{added}");
+    let work_ref_a = added["result"]["structuredContent"]["work"]["short_ref"]
+        .as_str()
+        .expect("short_ref")
+        .to_owned();
+
+    // First read opens the single bounded idle read-only connection; repeated
+    // reads reuse it with zero physical opens and honest validation/SQL counts.
+    let show_first = mcp.call(3, "show", &json!({ "work_ref": work_ref_a }));
+    assert_ne!(show_first["result"]["isError"], true, "{show_first}");
+    let show_second = mcp.call(4, "show", &json!({ "work_ref": work_ref_a }));
+    assert_eq!(
+        show_second["result"]["structuredContent"],
+        show_first["result"]["structuredContent"]
+    );
+    let peek = mcp.call(5, "next", &json!({ "peek": true }));
+    assert_ne!(peek["result"]["isError"], true, "{peek}");
+    let listed = mcp.call(6, "ls", &json!({}));
+    assert_ne!(listed["result"]["isError"], true, "{listed}");
+    let mems = mcp.call(7, "memories", &json!({}));
+    assert_ne!(mems["result"]["isError"], true, "{mems}");
+
+    // While the MCP process sits idle after reads, an independent CLI process
+    // commits a note and a WAL TRUNCATE checkpoint completes without a pinned
+    // reader, then the still-running MCP server sees the new note immediately.
+    let sentinel = "external-stdio-freshness-sentinel";
+    let ext_note = fixture
+        .base_command()
+        .env("ENGRAM_ACTOR_ID", "external-cli-actor")
+        .env("ENGRAM_SESSION_ID", "external-cli-session")
+        .args(["work", "note", &work_ref_a, sentinel])
+        .output()
+        .expect("run external work note");
+    assert!(
+        ext_note.status.success(),
+        "external note failed: {}",
+        String::from_utf8_lossy(&ext_note.stderr)
+    );
+    let checkpointer = rusqlite::Connection::open(&db_path).expect("open checkpointer");
+    let (busy, _log, _checkpointed): (i64, i64, i64) = checkpointer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .expect("wal_checkpoint(TRUNCATE)");
+    assert_eq!(busy, 0, "idle MCP read handle must not pin WAL checkpoint");
+    drop(checkpointer);
+
+    let show_after_ext = mcp.call(8, "show", &json!({ "work_ref": work_ref_a, "notes": true }));
+    assert_ne!(
+        show_after_ext["result"]["isError"], true,
+        "{show_after_ext}"
+    );
+    assert!(
+        show_after_ext.to_string().contains(sentinel),
+        "reused MCP read must observe external commit immediately: {show_after_ext}"
+    );
+
+    // Normal EOF shutdown must drain cleanly and release DB + sidecar handles.
+    let output = mcp.close_and_wait();
+    assert!(
+        output.status.success(),
+        "traced engram mcp failed on EOF: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let traces: std::collections::HashMap<u64, Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["engram_mcp_phase_trace"] == 1)
+        .filter_map(|v| Some((v["id"].as_u64()?, v)))
+        .collect();
+    assert_eq!(
+        traces[&3]["store_open_total"]["count"], 1,
+        "{:?}",
+        traces[&3]
+    );
+    assert_eq!(
+        traces[&3]["read_reuse_validate"]["count"], 0,
+        "{:?}",
+        traces[&3]
+    );
+    for reused_id in [4_u64, 5, 6, 7, 8] {
+        let rec = &traces[&reused_id];
+        assert_eq!(
+            rec["store_open_total"]["count"], 0,
+            "id {reused_id} should reuse idle read handle: {rec}"
+        );
+        assert_eq!(
+            rec["read_reuse_validate"]["count"], 1,
+            "id {reused_id} should record reuse validation: {rec}"
+        );
+        assert!(
+            rec["sqlite_statement"]["count"].as_u64().unwrap_or(0) > 0,
+            "id {reused_id} should still profile SQL statements honestly: {rec}"
+        );
+    }
+
+    // Confirm the drained stdio MCP process released DB and sidecar handles
+    // immediately on EOF (Windows fails rename/remove if any handle remains).
+    let backup_aside = db_path.with_extension("db.old");
+    fs::rename(&db_path, &backup_aside)
+        .expect("drained MCP must release engram.db handle for immediate offline rename");
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if sidecar.exists() {
+            fs::remove_file(&sidecar).unwrap_or_else(|err| {
+                panic!(
+                    "drained MCP must release sidecar {} handle: {err}",
+                    sidecar.display()
+                )
+            });
+        }
+    }
+    fs::rename(&backup_aside, &db_path).expect("restore engram.db after handle-release check");
+}

@@ -39,8 +39,12 @@ fn cold_open_restart_refusal() -> StoreError {
 
 /// What one attempt to open a store found.
 enum OpenAttempt {
-    /// The store is open, with this active work schema.
-    Opened { work_schema_version: i64 },
+    /// The store is open, with this active work schema and the SQLite schema
+    /// cookie verified during full admission (when the existing schema matched).
+    Opened {
+        work_schema_version: i64,
+        admitted_schema_cookie: Option<i64>,
+    },
     /// Another opener initialized the store between this attempt's probe and
     /// its write lock; nothing was written, and the open starts again.
     InitializedMeanwhile,
@@ -116,6 +120,101 @@ impl SqliteStore {
             .trace_v2(events, Some(crate::phase_trace::sql_profile));
     }
 
+    /// Installs or clears the opt-in MCP statement profile callback on an
+    /// already-open connection so reused connections stay honest in traced
+    /// calls and pay zero callback overhead when untraced.
+    pub(crate) fn sync_phase_profile(&self, enabled: bool) {
+        if enabled {
+            self.enable_phase_profile();
+        } else {
+            #[cfg(test)]
+            super::work_cost::sqlite::install(&self.connection);
+            #[cfg(not(test))]
+            self.connection
+                .trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+
+    /// Current `PRAGMA main.schema_version` cookie on this connection.
+    pub(crate) fn schema_cookie(&self) -> Result<i64, StoreError> {
+        Ok(schema_cookie(&self.connection)?)
+    }
+
+    /// The `PRAGMA main.schema_version` cookie verified during this store's
+    /// full admission snapshot, when the existing schema matched current.
+    pub(crate) const fn admitted_schema_cookie(&self) -> Option<i64> {
+        self.admitted_schema_cookie
+    }
+
+    /// Reads the connection's current `PRAGMA busy_timeout` duration.
+    pub(crate) fn busy_timeout_duration(&self) -> Result<std::time::Duration, StoreError> {
+        let millis: u32 = self
+            .connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        Ok(std::time::Duration::from_millis(u64::from(millis)))
+    }
+
+    /// Sets the connection's `PRAGMA busy_timeout`.
+    pub(crate) fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<(), StoreError> {
+        self.connection.busy_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Revalidates an idle read-only connection inside the caller's live read
+    /// snapshot. Returns `Ok(true)` when the connection is still read-only,
+    /// `query_only`, has an unchanged schema cookie and work schema version,
+    /// and passes host-path-policy and active control-policy admission.
+    /// Returns `Ok(false)` when schema or read-only invariants drifted so the
+    /// caller discards it and falls back to a fresh read-only open.
+    pub(crate) fn revalidate_reused_read_only(
+        &self,
+        expected_schema_cookie: i64,
+    ) -> Result<bool, StoreError> {
+        if !self.connection.is_readonly("main")? {
+            return Ok(false);
+        }
+        let query_only: bool = self
+            .connection
+            .pragma_query_value(None, "query_only", |row| row.get(0))?;
+        if !query_only {
+            return Ok(false);
+        }
+        if schema_cookie(&self.connection)? != expected_schema_cookie {
+            return Ok(false);
+        }
+        if work::schema_version(&self.connection)? != self.work_schema_version {
+            return Ok(false);
+        }
+        Self::preflight_host_path_policy(&self.connection, None)?;
+        Self::load_active_control_policy(&self.connection)?;
+        Ok(true)
+    }
+
+    /// True only when this connection is idle (autocommit, no open read
+    /// transaction), read-only, `query_only`, and has no active search budget
+    /// hook attached.
+    pub(crate) fn is_clean_idle_read_only(&self) -> bool {
+        if !self.connection.is_autocommit() {
+            return false;
+        }
+        if super::work::search_budget::is_active_on_connection(&self.connection) {
+            return false;
+        }
+        matches!(self.connection.is_readonly("main"), Ok(true))
+            && matches!(
+                self.connection
+                    .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0)),
+                Ok(true)
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_cache_size(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .connection
+            .pragma_query_value(Some("main"), "cache_size", |row| row.get(0))?)
+    }
+
     /// Opens a local database without asserting the project root's filesystem
     /// identity: work and memory operations proceed against any persisted
     /// policy, and path-bearing control requests fail closed. Agent-facing services
@@ -156,7 +255,21 @@ impl SqliteStore {
         // A read-only open can wait a minute for a writer, as a writable one can.
         let _warning = crate::operation_time::Warning::start("store read-only open");
         let started = crate::phase_trace::start();
-        let opened = Self::open_existing_read_only_untraced(path);
+        let opened = Self::open_existing_read_only_untraced(path, None);
+        Self::traced_open(started, opened)
+    }
+
+    /// Same as [`Self::open_existing_read_only`], but configures `PRAGMA main.cache_size`
+    /// directly to `-cache_kib` during open so a long-lived MCP idle read-only
+    /// connection stays within its bounded page-cache budget from its first read.
+    pub(crate) fn open_existing_read_only_with_cache_kib(
+        path: &Path,
+        cache_kib: i64,
+    ) -> Result<Self, StoreError> {
+        debug_assert!(cache_kib > 0);
+        let _warning = crate::operation_time::Warning::start("store read-only open");
+        let started = crate::phase_trace::start();
+        let opened = Self::open_existing_read_only_untraced(path, Some(cache_kib));
         Self::traced_open(started, opened)
     }
 
@@ -173,11 +286,18 @@ impl SqliteStore {
         Ok(store)
     }
 
-    fn open_existing_read_only_untraced(path: &Path) -> Result<Self, StoreError> {
-        Self::open_existing_read_only_with(path, ProtocolRetry::UntilWaitEnds)
+    fn open_existing_read_only_untraced(
+        path: &Path,
+        read_cache_kib: Option<i64>,
+    ) -> Result<Self, StoreError> {
+        Self::open_existing_read_only_with(path, ProtocolRetry::UntilWaitEnds, read_cache_kib)
     }
 
-    fn open_existing_read_only_with(path: &Path, retry: ProtocolRetry) -> Result<Self, StoreError> {
+    fn open_existing_read_only_with(
+        path: &Path,
+        retry: ProtocolRetry,
+        read_cache_kib: Option<i64>,
+    ) -> Result<Self, StoreError> {
         let connection = Self::open_existing_read_only_connection(path)?;
         connection.pragma_update(None, "query_only", true)?;
         // Inside an operation's deadline the open's waits end at it, as a
@@ -185,7 +305,7 @@ impl SqliteStore {
         let deadline = super::operation_deadline::current();
         let _deadline = deadline.map(|deadline| lock_wait::CopyWaitScope::enter(Some(deadline)));
         let ordinary = lock_wait::store_lock_wait();
-        let store = Self::from_connection_with_lock_wait(
+        let store = Self::from_connection_with_lock_wait_and_cache(
             connection,
             None,
             if deadline.is_some() {
@@ -194,6 +314,7 @@ impl SqliteStore {
                 LockWait::Timeout(ordinary)
             },
             retry,
+            read_cache_kib,
         )?;
         if deadline.is_some() {
             store.connection.busy_timeout(ordinary)?;
@@ -338,6 +459,7 @@ impl SqliteStore {
             connection_id: super::next_connection_id(),
             writer_admission: None,
             work_schema_version,
+            admitted_schema_cookie: None,
             host_path_policy: None,
         };
         let after = if verify_all {
@@ -724,7 +846,7 @@ impl SqliteStore {
                 Some(crate::phase_trace::control::sql_event),
             );
         }
-        let store = Self::admit(connection, identity, lock_wait, retry, &mut guard)?;
+        let store = Self::admit(connection, identity, lock_wait, retry, &mut guard, None)?;
         if expiry.is_some() {
             // The allowance bounded the open; the store keeps its own wait.
             store.connection.busy_timeout(ordinary)?;
@@ -762,14 +884,25 @@ impl SqliteStore {
     /// Restores the connection's ordinary busy timeout when no enclosing
     /// clock-read wait scope remains for this connection.
     pub(crate) fn leave_operation_deadline_wait(&self, token: OperationWaitToken) {
+        let _ = self.leave_operation_deadline_wait_checked(token);
+    }
+
+    /// Same as [`Self::leave_operation_deadline_wait`], returning any failure
+    /// to restore the connection's ordinary busy timeout so an idle slot can
+    /// discard a connection whose cleanup is uncertain.
+    pub(crate) fn leave_operation_deadline_wait_checked(
+        &self,
+        token: OperationWaitToken,
+    ) -> Result<(), StoreError> {
         let OperationWaitToken {
             ordinary_timeout,
             scope,
         } = token;
         drop(scope);
         if !lock_wait::in_copy_scope_for(self.connection_id) {
-            let _ = self.connection.busy_timeout(ordinary_timeout);
+            self.connection.busy_timeout(ordinary_timeout)?;
         }
+        Ok(())
     }
 
     /// Current `PRAGMA busy_timeout` in milliseconds on this connection.
@@ -978,6 +1111,7 @@ impl SqliteStore {
             connection_id: super::next_connection_id(),
             writer_admission: None,
             work_schema_version: crate::schema::WORK_SCHEMA_VERSION,
+            admitted_schema_cookie: None,
             host_path_policy: identity,
         })
     }
@@ -1014,6 +1148,24 @@ impl SqliteStore {
             lock_wait,
             retry,
             &mut OpenGuard::none(),
+            None,
+        )
+    }
+
+    fn from_connection_with_lock_wait_and_cache(
+        connection: Connection,
+        host_path_policy: Option<HostPathPolicy>,
+        lock_wait: LockWait,
+        retry: ProtocolRetry,
+        read_cache_kib: Option<i64>,
+    ) -> Result<Self, StoreError> {
+        Self::admit(
+            connection,
+            host_path_policy,
+            lock_wait,
+            retry,
+            &mut OpenGuard::none(),
+            read_cache_kib,
         )
     }
 
@@ -1026,6 +1178,7 @@ impl SqliteStore {
         lock_wait: LockWait,
         retry: ProtocolRetry,
         guard: &mut OpenGuard,
+        read_cache_kib: Option<i64>,
     ) -> Result<Self, StoreError> {
         #[cfg(test)]
         super::copy_trace::admission_entered();
@@ -1050,6 +1203,7 @@ impl SqliteStore {
                 host_path_policy,
                 lock_wait,
                 guard,
+                read_cache_kib,
             );
             #[cfg(test)]
             if let Err(error) = &attempt {
@@ -1064,12 +1218,14 @@ impl SqliteStore {
             match attempt {
                 Ok(OpenAttempt::Opened {
                     work_schema_version,
+                    admitted_schema_cookie,
                 }) => {
                     return Ok(Self {
                         connection,
                         connection_id: super::next_connection_id(),
                         writer_admission: None,
                         work_schema_version,
+                        admitted_schema_cookie,
                         host_path_policy,
                     });
                 }
@@ -1113,6 +1269,7 @@ impl SqliteStore {
         host_path_policy: Option<HostPathPolicy>,
         lock_wait: LockWait,
         guard: &mut OpenGuard,
+        read_cache_kib: Option<i64>,
     ) -> Result<OpenAttempt, StoreError> {
         use crate::phase_trace::control::{ControlPhase, enter};
         enter(ControlPhase::SchemaCheck);
@@ -1205,9 +1362,11 @@ impl SqliteStore {
         protocol_retry::enter_phase(phase, OpenPhase::ConnectionSettings)?;
         connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         // Raise SQLite's 2 MiB default cache to 32 MiB so multi-GB stores do
-        // not evict hot B-tree pages on every read; mmap_size stays untouched
-        // so damaged-file I/O errors remain catchable.
-        connection.pragma_update(Some("main"), "cache_size", -32_768_i64)?;
+        // not evict hot B-tree pages on every read (or the caller's bounded
+        // KiB budget for a long-lived MCP idle read-only slot); mmap_size stays
+        // untouched so damaged-file I/O errors remain catchable.
+        let cache_kib = read_cache_kib.unwrap_or(32_768_i64);
+        connection.pragma_update(Some("main"), "cache_size", -cache_kib)?;
         connection.execute_batch(crate::durability::sqlite_synchronous_normal())?;
         if !read_only {
             Self::use_write_ahead_log(connection, phase, lock_wait)?;
@@ -1468,6 +1627,7 @@ impl SqliteStore {
         };
         Ok(OpenAttempt::Opened {
             work_schema_version,
+            admitted_schema_cookie: matched_cookie,
         })
     }
 

@@ -2301,6 +2301,9 @@ pub struct SqliteStore {
     /// Every work mutation compares it with durable metadata inside the write
     /// transaction so a process with a non-current view cannot write.
     work_schema_version: i64,
+    /// `PRAGMA main.schema_version` cookie verified inside the full schema
+    /// admission snapshot when this store opened, if the schema matched current.
+    admitted_schema_cookie: Option<i64>,
     /// The project root's filesystem identity for this opener. `None` means
     /// unresolved: reads and work proceed, path intents fail closed.
     host_path_policy: Option<HostPathPolicy>,

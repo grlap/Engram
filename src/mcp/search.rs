@@ -113,12 +113,21 @@ impl McpServer {
         let request = Request::new(cancel.clone());
         #[cfg(test)]
         let request = request.with_pause(self.searches.pause.lock().unwrap().clone());
+        let work_service = Arc::clone(&self.work_service);
         let verbs = self.verbs();
         let diagnostic = crate::diagnostics::transaction::current();
         let traced = crate::phase_trace::active();
         *slot = Some(tokio::task::spawn_blocking(move || {
             let _diagnostic = diagnostic.map(crate::diagnostics::transaction::Scope::enter);
-            let run = || request.run(|| read(verbs));
+            // Keep the read-connection scope outside `Request::run` (under the
+            // same elapsed-budget deadline) so a final cancellation or budget
+            // refusal taints and discards the connection rather than parking it.
+            let run = || {
+                let _deadline = crate::storage::operation_deadline::OperationDeadlineScope::lasting(
+                    request.remaining_allowance(),
+                );
+                work_service.one_read_connection_result(|| request.run(|| read(verbs)))
+            };
             if traced {
                 let (output, phases) = crate::phase_trace::capture(run);
                 (output, Some(phases))

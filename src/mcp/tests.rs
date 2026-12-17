@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 mod agent_error_refs;
 mod criterion_links;
+mod idle_read_cache;
 mod sealed_source;
 mod served_root;
 mod task_sync_settings;

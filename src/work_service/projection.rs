@@ -71,7 +71,12 @@ pub(super) fn project_reconciliation(
 }
 
 /// A fixed diagnostic class, never an error body, path, hash, or actor text.
+///
+/// Any read scope that downgrades a [`StoreError`] into an advisory error class
+/// taints its read-only connection so the handle is discarded rather than
+/// parked in the MCP idle slot.
 pub(crate) fn advisory_error_class(error: &StoreError) -> &'static str {
+    super::service::taint_active_read_connection();
     match error {
         error if crate::storage::is_different_build_store_error(error) => "store_different_build",
         StoreError::InvalidWorkProjection(_) => "work_projection_invalid",

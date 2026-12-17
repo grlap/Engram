@@ -349,8 +349,13 @@ These are the reads that record nothing:
   page, `KEY --full` and `KEY --full --revision N`;
 - the host's `work core held` and `work core inspect`.
 
-Each opens the existing store read-only for that one call: it never writes
-database or WAL bytes, needs no write access to those files, and never
+Each takes a per-call read-only snapshot of the existing store: CLI and
+ordinary services open a fresh read-only connection per call, while each
+long-lived `engram mcp` service may retain at most one bounded idle read-only
+connection (4 MiB page-cache budget, no idle transaction, revalidated on
+checkout, falling back to a fresh read-only open when busy, and released on
+EOF/shutdown). None of these reads ever writes
+database or WAL bytes, needs write access to those files, or
 creates or initializes a store. On a path with no store, or a file with no
 schema, it refuses with `store_not_initialized` and `engram init` guidance,
 and it never retries through a writable connection. SQLite may still create

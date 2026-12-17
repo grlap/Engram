@@ -286,6 +286,9 @@ pub struct LocalWorkService {
     attribution_defaults: WorkAttributionDefaults,
     source_skill: Option<String>,
     cached_store: OnceLock<Mutex<SqliteStore>>,
+    /// Single bounded idle read-only slot for a long-lived MCP service; `None`
+    /// for CLI and ordinary services that open a fresh read-only store per word.
+    idle_read_store: Option<Mutex<Option<service::IdleReadStore>>>,
     process_default_session_initialized: OnceLock<()>,
     /// Fixed at construction: a read-only service never opens or returns the
     /// writable connection, so only the read words, which open the store
@@ -318,6 +321,7 @@ impl Clone for LocalWorkService {
             // handle independent preserves the real cross-connection CAS and
             // delivery-race semantics exercised by hosts and tests.
             cached_store: OnceLock::new(),
+            idle_read_store: self.idle_read_store.as_ref().map(|_| Mutex::new(None)),
             process_default_session_initialized: OnceLock::new(),
             #[cfg(test)]
             delivery_stage_hook: self.delivery_stage_hook.clone(),
