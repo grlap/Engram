@@ -1,0 +1,24 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "role-coordinator",
+    "revision_id": "31fafa531dcc4ed9a61786ba41026134",
+    "previous": "0d6f86e150ae4aa39d98ce564aaf5aaf",
+    "body_sha256": "195bd10921abe2d2f8b277c93f871332775722a51f2dda59b4353c960bb9a7ba",
+    "retiring_target": {
+      "kind": "local",
+      "work_id": "01a281fc-0076-7d41-a360-507ac2b5ebf2",
+      "work_ref": "w-507ac2b5ebf2"
+    },
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.2-sol;reasoning=medium",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-17T03:12:57.814624200Z"
+    }
+  },
+  "body": "A routine review round stays with its Coder. Recover a missing owner, a stalled handoff, a resource conflict or a decision that needs escalation. See .agents/skills/team-roles/references/coordinator.md.\n\nInterim cross-host handoff rule from Engram Architect mailbox #376 on the 2026-12-16 Greg-directed incident: if an assignment depends on a decision that may be host-local, include its full original decision ID and complete operative scope in that same assignment. Use existing routes and current sharing boundaries. Review this workaround when original-ID retrieval is delivered."
+}

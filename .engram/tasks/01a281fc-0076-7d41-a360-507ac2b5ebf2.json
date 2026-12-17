@@ -1,0 +1,33 @@
+{
+  "id": "01a281fc-0076-7d41-a360-507ac2b5ebf2",
+  "external_ref": null,
+  "title": "Make an architectural decision retrievable by its original ID on the host that receives the task",
+  "outcome": "An engineer on another host can open the exact decision cited in a task handoff without waking its author, searching prose or asking for a copy. Support a project that keeps ordinary work notes local, as Engram and TermAl do. Make the difference between shareable task decisions and host-local evidence explicit.",
+  "acceptance": [
+    "Reproduce on two independent stores of the same project. A non-holder Architect records a decision for a task. Under supported sharing, the receiving Coder can retrieve that decision on demand by the same task and full original decision ID through CLI and MCP after ordinary exchange, including when it is added after the task arrived. Preserve the exact text, original attribution, time and identity across retry and another native edit. No dependence on the author's session or manual forwarding.",
+    "Show a supported way to share a task decision when broad work-note export remains off. Keep unrelated notes, private evidence, gates and execution authority local. Respect the configured destination and sharing boundary. Do not republish historical notes automatically, change acceptance or grant execution, approval or verification credit. Preserve legacy tasks and local note locators.",
+    "Distinguish a known local-only or unavailable decision from an invalid reference when the facts permit. Give the next supported action without guessing, resolving a wrong task/project, or substituting a newer decision. No unrelated text in lookup or content in sync output. Ordinary sync and initial context must not expand decision bodies. Reuse synthetic exchange fixtures and verify both a retry and a negative case without adding a full scan."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "agent-ergonomics",
+    "area-storage",
+    "cross-project",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

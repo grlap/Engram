@@ -1,0 +1,37 @@
+{
+  "id": "01a281e9-998a-7c02-9d28-8c4db98fdc9a",
+  "external_ref": "recovery:w-b2d88ba4195f:central-c2c3",
+  "title": "Recover the historical Engram MCP C2/C3 experiment for its DL560 owner",
+  "outcome": "Recover usable historical C2/C3 experiment material for the existing DL560 owner while preserving the original mixed checkout.",
+  "acceptance": [
+    "Record the Central custodian, verify the original checkout is undisturbed, and isolate only the useful C2/C3 read-cache and storage contribution on a published parent in a separate named worktree.",
+    "Return the exact candidate and source identity through one eligible author-test ref with recipient readback, or record the concrete refusal and usable existing evidence. Record the ref removal after the requested evidence is received."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "mcp",
+    "recovery"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a27ce7-eedc-7c43-ab6a-b2d88ba4195f",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Historical Engram MCP C2/C3 evidence recovered on clean candidate 5dd9a767, sole published parent f46b036f, with original 9dd59cbe worktree verified undisturbed and still in Merger custody. DL560 native 410 confirmed exact source/parent/tree/eight paths and retained the object locally for its independent comparison. One eligible temporary author-test ref created/read back and then removed at 2026-12-17T03:02:07.6994420Z, absence verified. Independent Central acceptance d4453af5dc974362ab1085bf7c606b2f passed both criteria. No product landing, activation, or performance/test claim. Evidence 46a8fbaaefe04996ade8381f81744638, 12874cb3518f438f8c27c8560e09e0d8 and 5a266a4c4edd437dac2f61cefdc9988f.",
+    "completed_at": "2026-12-17T03:04:06.360839300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}
