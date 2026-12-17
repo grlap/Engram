@@ -173,18 +173,17 @@ fn intent(
 
 async fn apply(receiver: &Receiver, intent: &EvidenceIntent) -> anyhow::Result<StepReceipt> {
     let _phase = super::timing::phase("evidence-apply");
-    service(receiver)
-        .task_sync_exchange_step(
-            &StepRequest::ApplyEvidence {
-                request: Box::new(EvidenceRequest {
-                    binding: receiver.id.clone(),
-                    intent: intent.clone(),
-                }),
-            },
-            RunLimits::default(),
-            &Cancellation::default(),
-        )
-        .await
+    Box::pin(service(receiver).task_sync_exchange_step(
+        &StepRequest::ApplyEvidence {
+            request: Box::new(EvidenceRequest {
+                binding: receiver.id.clone(),
+                intent: intent.clone(),
+            }),
+        },
+        RunLimits::default(),
+        &Cancellation::default(),
+    ))
+    .await
 }
 
 fn outcome(receipt: &StepReceipt) -> (ObjectId, ObjectId, String) {

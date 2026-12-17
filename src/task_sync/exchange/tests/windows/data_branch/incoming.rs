@@ -46,9 +46,12 @@ async fn public_step(
         .unwrap();
     let wire = serde_json::to_vec(request).unwrap();
     let decoded = serde_json::from_slice(&wire).unwrap();
-    service
-        .task_sync_exchange_step(&decoded, RunLimits::default(), &Cancellation::default())
-        .await
+    Box::pin(service.task_sync_exchange_step(
+        &decoded,
+        RunLimits::default(),
+        &Cancellation::default(),
+    ))
+    .await
 }
 
 async fn assert_retention_admission_refusals(
