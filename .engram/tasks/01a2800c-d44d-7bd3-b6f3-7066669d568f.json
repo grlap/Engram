@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published engram task-sync basis provides read-only receiving-store metadata for both profiles. Original Central revision 1 independently passed all three criteria at the exact published source. Archived exact fixtures establish separate import/comparison and pending states, purpose-limited output, conservative memory reporting, and no store mutation or live exchange by this diagnostic.",
+    "completed_at": "2026-12-17T06:34:39.524755700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
