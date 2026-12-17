@@ -117,6 +117,7 @@ fn document(title: &str) -> TaskDocument {
         disposal_reason: None,
         completion: None,
         notes: Vec::new(),
+        decisions: Vec::new(),
         activity: BTreeMap::new(),
     }
 }

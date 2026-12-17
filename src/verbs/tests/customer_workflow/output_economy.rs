@@ -149,6 +149,7 @@ fn mutation_receipts_keep_one_item_and_measure_the_same_core_fixture() {
     let noted = verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work_ref.clone()),
                 text: body.clone(),

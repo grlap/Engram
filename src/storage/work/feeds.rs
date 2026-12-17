@@ -198,6 +198,55 @@ fn insert_reserved_feed_entry(
         {
             super::task_sync::closure::documents::record_on(transaction, object_kind, object)?;
         }
+    } else if let FeedId::RunExecution(run_id) = &position.feed
+        && let Some(reason) = super::sync_projections::run_execution_exclusion_reason(object_kind)
+    {
+        let target_work = if let Some(work_id) = work_id {
+            Some(work_id)
+        } else {
+            transaction
+                .prepare_cached("SELECT work_id FROM work_runs WHERE run_id = ?1")?
+                .query_row([run_id.0.to_string()], |row| row.get::<_, String>(0))
+                .optional()?
+                .map(|raw| parse_work_id(&raw))
+                .transpose()?
+        };
+        if let Some(target_work) = target_work {
+            super::sync_projections::record_fixed_note_exclusion_on(
+                transaction,
+                target_work,
+                reason,
+            )?;
+        }
+    } else if let FeedId::RootWork(root_id) = &position.feed
+        && object_kind == crate::domain::REMOTE_VERIFICATION_ASSOCIATION_KIND
+        && let Ok(parsed) = object.decode::<serde_json::Value>()
+        && let (Some(raw_work_id), Some(project_id)) = (
+            parsed
+                .pointer("/request/association/binding/work_id")
+                .and_then(serde_json::Value::as_str),
+            parsed.get("project_id").and_then(serde_json::Value::as_str),
+        )
+    {
+        let matched: bool = transaction
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM work_items
+                     WHERE work_id = ?1 AND root_id = ?2 AND project_id = ?3
+                 )",
+            )?
+            .query_row(
+                params![raw_work_id, root_id.0.to_string(), project_id],
+                |row| row.get(0),
+            )?;
+        if matched {
+            let target_work = parse_work_id(raw_work_id)?;
+            super::sync_projections::record_fixed_note_exclusion_on(
+                transaction,
+                target_work,
+                "host verification",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1265,21 +1314,28 @@ fn append_work_event_on(
             event.work_id
         )));
     }
+    let project_position = positions
+        .iter()
+        .find(|pos| matches!(pos.feed, FeedId::Project(_)))
+        .map(|pos| pos.position)
+        .ok_or_else(|| {
+            StoreError::InvalidWorkProjection("work event missing project feed position".into())
+        })?;
+    let grew_shareable_activity = super::sync_projections::record_work_event_on(
+        transaction,
+        object.key(),
+        &event,
+        project_position,
+    )?;
+    if grew_shareable_activity {
+        super::decision::validate_decision_bearing_activity_growth_on(transaction, &event.work)?;
+    }
     if matches!(
         event.transition,
         crate::domain::WorkTransition::Completed { .. }
             | crate::domain::WorkTransition::CompletionReported { .. }
             | crate::domain::WorkTransition::Reopened { .. }
     ) {
-        let project_position = positions
-            .iter()
-            .find(|pos| matches!(pos.feed, FeedId::Project(_)))
-            .map(|pos| pos.position)
-            .ok_or_else(|| {
-                StoreError::InvalidWorkProjection(
-                    "completion lifecycle event missing project feed position".into(),
-                )
-            })?;
         super::query::record_durable_latest_lifecycle_event(
             transaction,
             event.work_id,

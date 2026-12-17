@@ -369,6 +369,7 @@ fn word(prepared: &Prepared, operation: &str, child_index: usize, second: i64) {
                 .verbs
                 .note(
                     &NoteInput {
+                        decision: false,
                         status: false,
                         work_ref: Some(prepared.parent.clone()),
                         text: "Measured note".into(),
@@ -593,6 +594,7 @@ fn write_waive_benchmark_seed() {
         .verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(prepared.parent.clone()),
                 text: "Retained synthetic benchmark seed".into(),

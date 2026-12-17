@@ -165,6 +165,7 @@ impl LocalWorkService {
                 &work.short_ref,
                 &WorkNoteCapture {
                     non_holder: false,
+                    decision: false,
                     evidence: evidence.clone(),
                     checkpoint: None,
                 },
@@ -238,7 +239,14 @@ impl LocalWorkService {
         // or the immutable completed-seal basis inside the same transaction.
         if let Some(result) = attempt.result {
             let mut result: WorkUpdateResult = serde_json::from_value(result)?;
-            CommittedMutation::replay(committed, "gate", &result.receipt, &result.receipt, false)?;
+            CommittedMutation::replay(
+                committed,
+                "gate",
+                &result.receipt,
+                &result.receipt,
+                false,
+                false,
+            )?;
             replayed_obligation_page(&store, Some(run_id), &mut result.obligation_page)?;
             CommittedMutation::phase(committed, "focus_selection");
             return self.focus_held_result(
@@ -255,6 +263,7 @@ impl LocalWorkService {
             &work.short_ref,
             &WorkNoteCapture {
                 non_holder: false,
+                decision: false,
                 evidence: attempt.evidence.clone(),
                 checkpoint: None,
             },
@@ -302,6 +311,7 @@ impl LocalWorkService {
             work_ref,
             &WorkNoteIntent {
                 status,
+                decision: false,
                 summary,
                 refs,
             },
@@ -318,7 +328,35 @@ impl LocalWorkService {
         committed: &mut Option<CommittedMutation>,
     ) -> Result<WorkNoteResult, StoreError> {
         let summary = note.summary;
-        crate::storage::normalize_note_text(summary, crate::storage::refusal_labels::NOTE_SUMMARY)?;
+        if note.decision {
+            if note.status {
+                return Err(StoreError::InvalidWork(
+                    super::DECISION_WITH_STATUS_REFUSAL.cli.into(),
+                ));
+            }
+            if !note.refs.is_empty() {
+                return Err(StoreError::InvalidWork(
+                    super::DECISION_WITH_REFS_REFUSAL.cli.into(),
+                ));
+            }
+            if summary.trim().is_empty() {
+                return Err(StoreError::InvalidWork(format!(
+                    "{} must not be empty",
+                    crate::storage::refusal_labels::NOTE_SUMMARY
+                )));
+            }
+            if summary.len() > crate::domain::MAX_WORK_NOTE_BYTES {
+                return Err(StoreError::WorkNoteTooLarge {
+                    bytes: summary.len(),
+                    limit: crate::domain::MAX_WORK_NOTE_BYTES,
+                });
+            }
+        } else {
+            crate::storage::normalize_note_text(
+                summary,
+                crate::storage::refusal_labels::NOTE_SUMMARY,
+            )?;
+        }
         self.with_note_store_at(now, |store| {
             self.capture_note_on(store, work_ref, note, now, committed)
         })
@@ -341,6 +379,7 @@ impl LocalWorkService {
     ) -> Result<WorkNoteResult, StoreError> {
         let WorkNoteIntent {
             status,
+            decision,
             summary,
             refs,
         } = *note;
@@ -351,13 +390,25 @@ impl LocalWorkService {
         self.initialize_process_default_session_on(store, now)?;
         let note = WorkNoteIntent {
             status,
+            decision,
             summary,
             refs,
         };
         let intent = self.protocol_intent(&note);
         let protocol_operation = "work_update:note";
-        let raw_key =
-            self.effective_idempotency_key("", protocol_operation, &basis, &intent, now)?;
+        let raw_key = if decision {
+            let intent_obj = CanonicalObject::freeze(&intent)?;
+            let key_obj = CanonicalObject::freeze(&serde_json::json!({
+                "project": self.project_id,
+                "session": self.session_id,
+                "operation": protocol_operation,
+                "work": basis.focused_work.as_ref().map(|work| work.work_id),
+                "intent": intent_obj.key(),
+            }))?;
+            format!("decision:{}", key_obj.key().as_str())
+        } else {
+            self.effective_idempotency_key("", protocol_operation, &basis, &intent, now)?
+        };
         let attempt = store.begin_work_protocol_attempt(&BeginWorkProtocolAttempt {
             project_id: &self.project_id,
             session_id: &self.session_id,
@@ -375,6 +426,7 @@ impl LocalWorkService {
                 &result.receipt,
                 &result.evidence,
                 result.non_holder,
+                result.decision,
             )?;
             replayed_obligation_page(
                 store,
@@ -384,11 +436,16 @@ impl LocalWorkService {
             CommittedMutation::phase(committed, "focus_selection");
             return self.focus_held_result(store, target, basis.claim.as_ref(), Ok(result), now);
         }
-        let basis_matches =
+        let mut attempt_basis_value = attempt.basis.clone();
+        let mut basis_matches =
             retry_stable_basis_matches(attempt.basis_matches, attempt.basis.as_ref(), &basis)?;
-        let scoped_key =
-            self.core_operation_key(protocol_operation, &raw_key, "record_work_note")?;
-        if let Some(value) = store.work_operation_result_value("record_work_note", &scoped_key)? {
+        let store_operation = if decision {
+            "record_work_planning_decision"
+        } else {
+            "record_work_note"
+        };
+        let scoped_key = self.core_operation_key(protocol_operation, &raw_key, store_operation)?;
+        if let Some(value) = store.work_operation_result_value(store_operation, &scoped_key)? {
             let capture: WorkNoteCapture = serde_json::from_value(value)?;
             let durable_basis: WorkProtocolBasis =
                 serde_json::from_value(attempt.basis.ok_or_else(|| {
@@ -412,16 +469,45 @@ impl LocalWorkService {
             CommittedMutation::phase(committed, "focus_selection");
             return self.focus_held_result(store, target, basis.claim.as_ref(), Ok(result), now);
         }
+        // An uncommitted planning-decision attempt (for example, interrupted
+        // before core commit or before refusal retirement) carries no execution
+        // authority and is already bound to `(project, session, work, intent)`.
+        // Refresh its pending basis onto the same task so a later retry after a
+        // native edit or unrestriction is not stranded behind the stale basis.
+        if decision
+            && !basis_matches
+            && let Some(expected_basis) = attempt.basis.as_ref()
+        {
+            let durable_basis: WorkProtocolBasis = serde_json::from_value(expected_basis.clone())?;
+            if durable_basis
+                .focused_work
+                .as_ref()
+                .zip(basis.focused_work.as_ref())
+                .is_some_and(|(stored, current)| stored.work_id == current.work_id)
+            {
+                store.refresh_pending_work_protocol_attempt_basis(
+                    &self.project_id,
+                    &self.session_id,
+                    protocol_operation,
+                    &raw_key,
+                    expected_basis,
+                    &basis,
+                )?;
+                attempt_basis_value = Some(serde_json::to_value(&basis)?);
+                basis_matches = true;
+            }
+        }
         // A restored late note committed before an interrupted response is
         // recovered under the same key when its content is this intent's;
         // its stored request holds the original time, so a fresh capture
         // would conflict instead of replaying.
-        if let Some(work) = attempt
-            .basis
-            .as_ref()
-            .map(|basis| serde_json::from_value::<WorkProtocolBasis>(basis.clone()))
-            .transpose()?
-            .and_then(|durable| durable.focused_work)
+        if !decision
+            && let Some(work) = attempt
+                .basis
+                .as_ref()
+                .map(|basis| serde_json::from_value::<WorkProtocolBasis>(basis.clone()))
+                .transpose()?
+                .and_then(|durable| durable.focused_work)
             && let Some(evidence) = store.recover_restored_work_note(
                 &scoped_key,
                 work.work_id,
@@ -432,6 +518,7 @@ impl LocalWorkService {
         {
             let capture = WorkNoteCapture {
                 non_holder: false,
+                decision: false,
                 evidence,
                 checkpoint: None,
             };
@@ -455,6 +542,60 @@ impl LocalWorkService {
         let work = basis.focused_work.clone().ok_or_else(|| {
             StoreError::InvalidWorkProjection("note attempt has no bound focused work".into())
         })?;
+        if decision {
+            let pending_attempt = crate::storage::PendingWorkProtocolAttempt::new(
+                &self.project_id,
+                &self.session_id,
+                protocol_operation,
+                &raw_key,
+                &intent,
+                attempt_basis_value.as_ref().ok_or_else(|| {
+                    StoreError::InvalidWorkProjection(
+                        "planning decision attempt has no durable basis".into(),
+                    )
+                })?,
+            )?;
+            let capture = match store.record_work_planning_decision(
+                &crate::domain::RecordWorkPlanningDecisionRequest {
+                    project_id: self.project_id.clone(),
+                    work_id: work.work_id,
+                    expected_work_revision: work.revision,
+                    session_id: self.session_id.clone(),
+                    body: summary.to_owned(),
+                    actor: self.actor(
+                        "work_update",
+                        "record a shareable planning decision on open work",
+                    ),
+                    idempotency_key: scoped_key.clone(),
+                    recorded_at: now,
+                },
+                &DevelopmentNoopRedactor,
+            ) {
+                Ok(capture) => capture,
+                Err(error) => {
+                    if !matches!(error, StoreError::WorkOperationIdempotencyConflict { .. }) {
+                        store.retire_refused_work_protocol_attempt(
+                            &pending_attempt,
+                            store_operation,
+                            &scoped_key,
+                        )?;
+                    }
+                    return Err(error);
+                }
+            };
+            CommittedMutation::capture(committed, "note", &work.short_ref, &capture);
+            let result = self.work_note_result(store, work.work_id, &capture, now)?;
+            CommittedMutation::phase(committed, "protocol_result_recording");
+            store.finish_work_protocol_attempt(
+                &self.project_id,
+                &self.session_id,
+                protocol_operation,
+                &raw_key,
+                &result,
+            )?;
+            CommittedMutation::phase(committed, "focus_selection");
+            return self.focus_held_result(store, target, basis.claim.as_ref(), Ok(result), now);
+        }
         if store.work_completed_by_restored_record(work.work_id)? {
             let evidence = store.record_restored_work_evidence(
                 &RecordRestoredWorkEvidenceRequest {
@@ -477,6 +618,7 @@ impl LocalWorkService {
             )?;
             let capture = WorkNoteCapture {
                 non_holder: false,
+                decision: false,
                 evidence,
                 checkpoint: None,
             };
@@ -576,6 +718,7 @@ impl LocalWorkService {
                 .clone();
             let result = WorkNoteResult {
                 non_holder: capture.non_holder,
+                decision: capture.decision,
                 operation: "note".into(),
                 receipt: compact_mutation_receipt(
                     &guidance.status.work,

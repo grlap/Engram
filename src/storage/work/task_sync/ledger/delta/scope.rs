@@ -114,6 +114,7 @@ pub(super) fn apply(
         transaction,
         &input.binding.project,
         &input.binding.profile,
+        &input.binding.profile,
         &input.intent.actor,
         &changes,
         seeds,

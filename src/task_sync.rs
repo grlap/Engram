@@ -141,6 +141,8 @@ pub struct TaskDocument {
     pub completion: Option<SharedCompletion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<notes::SharedNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<notes::SharedDecision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub activity: activity::ActivityMap,
 }
@@ -185,6 +187,7 @@ pub(crate) fn validate_document_fields<'a>(
             return Err(invalid("shared notes require explicit notes_included"));
         }
         notes::validate_note_structure(&task.notes)?;
+        notes::validate_decision_structure(&task.decisions)?;
         activity::validate_structure(&task.activity, task.id)?;
         for (machine, entries) in &task.activity {
             for id in entries.keys() {
@@ -196,6 +199,11 @@ pub(crate) fn validate_document_fields<'a>(
         for note in &task.notes {
             if !note_ids.insert(&note.id) {
                 return Err(invalid("duplicate shared note id"));
+            }
+        }
+        for decision in &task.decisions {
+            if !note_ids.insert(&decision.id) {
+                return Err(invalid("duplicate shared decision or note id"));
             }
         }
         if (task.lifecycle == WorkLifecycle::Completed) != task.completion.is_some() {
@@ -258,6 +266,7 @@ pub(crate) fn validate_selected_documents<'a>(
             crate::storage::graph_snapshot::validate_snapshot_blocker_shape(&blocker)?;
         }
         notes::validate_notes(&task.notes, &task.labels)?;
+        notes::validate_decisions(&task.decisions, &task.labels)?;
         activity::validate_disclosure(&task.activity, &task.labels)?;
     }
     Ok(())
@@ -280,6 +289,7 @@ impl TaskTree {
         self.validate_stored()?;
         for task in &self.tasks {
             notes::validate_notes(&task.notes, &task.labels)?;
+            notes::validate_decisions(&task.decisions, &task.labels)?;
             activity::validate_disclosure(&task.activity, &task.labels)?;
         }
         Ok(())
@@ -636,7 +646,7 @@ impl TaskSyncRefusal {
     }
 }
 
-fn validate_shared_actor(actor: &SharedActor) -> Result<(), StoreError> {
+pub(crate) fn validate_shared_actor(actor: &SharedActor) -> Result<(), StoreError> {
     if [&actor.actor_id, &actor.actor_kind]
         .iter()
         .any(|text| text.trim().is_empty())
@@ -652,9 +662,58 @@ pub(crate) fn pretty(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
+fn validate_raw_decisions_shape(value: &serde_json::Value) -> Result<(), StoreError> {
+    let Some(decisions) = value.as_object().and_then(|map| map.get("decisions")) else {
+        return Ok(());
+    };
+    let malformed = || {
+        invalid(
+            "invalid task document: malformed decisions field (expected array of SharedDecision objects with id, body, author, recorded_at)",
+        )
+    };
+    let Some(entries) = decisions.as_array() else {
+        return Err(malformed());
+    };
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            return Err(malformed());
+        };
+        let Some(id_val) = obj.get("id") else {
+            return Err(malformed());
+        };
+        let Some(recorded_at_str) = obj.get("recorded_at").and_then(serde_json::Value::as_str)
+        else {
+            return Err(malformed());
+        };
+        if obj.len() != 4
+            || !id_val.is_string()
+            || serde_json::from_value::<crate::ObjectId>(id_val.clone()).is_err()
+            || !obj.get("body").is_some_and(serde_json::Value::is_string)
+            || chrono::DateTime::parse_from_rfc3339(recorded_at_str).is_err()
+        {
+            return Err(malformed());
+        }
+        let Some(author) = obj.get("author").and_then(serde_json::Value::as_object) else {
+            return Err(malformed());
+        };
+        if author.len() != 2
+            || !author
+                .get("actor_id")
+                .is_some_and(serde_json::Value::is_string)
+            || !author
+                .get("actor_kind")
+                .is_some_and(serde_json::Value::is_string)
+        {
+            return Err(malformed());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
     let value = crate::graph_snapshot::json_input::parse(bytes)
         .map_err(|error| invalid(error.to_string()))?;
+    validate_raw_decisions_shape(&value)?;
     serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
 }
 

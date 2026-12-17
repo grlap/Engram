@@ -92,6 +92,7 @@ fn capture_status(verbs: &AgentVerbs, reference: &str, body: &str, now: i64) {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: true,
                 work_ref: Some(reference.into()),
                 text: body.into(),

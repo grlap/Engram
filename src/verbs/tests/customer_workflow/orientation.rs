@@ -389,6 +389,7 @@ fn orientation_reason_cost_preserves_candidates_in_rich_peek_fixture() {
         verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(reference.into()),
                     status: true,
                     text: "Decision, waiting condition, and permitted next action. ".repeat(5),
@@ -418,6 +419,7 @@ fn orientation_reason_cost_preserves_candidates_in_rich_peek_fixture() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 work_ref: Some(held),
                 status: true,
                 text: "Implementing bounded orientation and validating continuation.".into(),

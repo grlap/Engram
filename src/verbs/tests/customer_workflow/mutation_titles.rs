@@ -455,6 +455,7 @@ fn claim_note_gate_and_done_bound_an_already_stored_oversized_title() {
     let noted = verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.clone()),
                 text: "holder note".into(),

@@ -674,3 +674,254 @@ fn outgoing_delta_history_refuses_changed_confirmed_snapshot_without_writes() {
         assert_eq!(state(&f.store), before, "{scenario}");
     }
 }
+
+#[test]
+fn confirmed_task_publication_lookup_stays_constant_across_unrelated_outgoing_deltas() {
+    let measure_confirmed_lookup = |unrelated_deltas: usize| -> u64 {
+        let mut f = ExportFixture::with_alias(2, Some("box-pub"));
+        let ids: Vec<crate::WorkId> = f.payload.documents.keys().copied().collect();
+        let target_id = ids[0];
+        let unrelated_id = ids[1];
+        let mut target_doc = f.payload.documents[&target_id].clone().unwrap();
+        let act_id = CanonicalObject::freeze(&"target-pub-activity")
+            .unwrap()
+            .key()
+            .clone();
+        target_doc.activity = BTreeMap::from([(
+            "box-pub".into(),
+            BTreeMap::from([(
+                act_id.clone(),
+                crate::task_sync::activity::ActivityNotice {
+                    activity_id: act_id.clone(),
+                    task_id: target_id,
+                    origin_machine: "box-pub".into(),
+                    actor: crate::task_sync::SharedActor {
+                        actor_id: "worker/pub".into(),
+                        actor_kind: "agent".into(),
+                    },
+                    state: crate::task_sync::activity::ActivityState::Started,
+                    state_revision: 1,
+                    event_id: act_id.clone(),
+                },
+            )]),
+        )]);
+        f.payload
+            .documents
+            .insert(target_id, Some(target_doc.clone()));
+        let base_root = match &f.intent.basis {
+            DeltaBasis::Outgoing { export_before, .. } => export_before.membership.inventory_root,
+            _ => panic!("expected outgoing basis"),
+        };
+        f.payload.output.inventory_root = f
+            .payload
+            .documents
+            .values()
+            .flatten()
+            .try_fold(base_root, InventoryRoot::including)
+            .unwrap();
+        f.intent.candidate.output = f.payload.output.clone();
+        f.intent.candidate.content_fingerprint =
+            CanonicalObject::freeze(&f.payload).unwrap().key().clone();
+        let mut prev_unrelated_doc = f.payload.documents[&unrelated_id].clone().unwrap();
+        let mut confirmed = f.confirmed();
+
+        // Append `unrelated_deltas` confirmed outgoing deltas touching only `unrelated_id`.
+        for i in 0..unrelated_deltas {
+            let (mut intent, mut payload) = f.next_intent(&confirmed);
+            let mut unrelated_doc = prev_unrelated_doc.clone();
+            unrelated_doc.title = format!("Unrelated delta title {i}");
+            let next_root = confirmed
+                .snapshot
+                .membership
+                .inventory_root
+                .excluding(&prev_unrelated_doc)
+                .unwrap()
+                .including(&unrelated_doc)
+                .unwrap();
+            let output = OutputMembership {
+                inventory_root: next_root,
+                profile: f.binding.profile.clone(),
+            };
+            intent.candidate.output = output.clone();
+            payload.output = output;
+            intent.candidate.changed.insert(unrelated_id);
+            payload
+                .documents
+                .insert(unrelated_id, Some(unrelated_doc.clone()));
+            intent.candidate.content_fingerprint =
+                CanonicalObject::freeze(&payload).unwrap().key().clone();
+            let prepared = f.event(Transition::DeltaPrepared {
+                intent: Box::new(intent.clone()),
+                payload: Box::new(payload),
+            });
+            let commit = crate::task_sync::ledger::RetainedCommit {
+                oid: CanonicalObject::freeze(&format!("unrelated-commit-{i}"))
+                    .unwrap()
+                    .key()
+                    .to_string(),
+                tree: CanonicalObject::freeze(&format!("unrelated-tree-{i}"))
+                    .unwrap()
+                    .key()
+                    .to_string(),
+                parents: vec![confirmed.snapshot.commit.oid.clone()],
+                retention_ref: format!(
+                    "refs/engram/task-sync/exchange/{}/commit",
+                    intent.operation
+                ),
+                raw_bytes_fingerprint: CanonicalObject::freeze(&format!("unrelated-bytes-{i}"))
+                    .unwrap()
+                    .key()
+                    .clone(),
+            };
+            f.event(Transition::DeltaLocalCommitRecorded {
+                prepared: prepared.clone(),
+                commit: commit.clone(),
+            });
+            f.event(Transition::PushStarted {
+                prepared: prepared.clone(),
+            });
+            let outcome = f.event(Transition::PushObserved {
+                prepared: prepared.clone(),
+                observation: crate::task_sync::ledger::PublicationObservation::Confirmed {
+                    observed_tip: commit.oid.clone(),
+                },
+            });
+            prev_unrelated_doc = unrelated_doc;
+            confirmed = ConfirmedExportBasis {
+                outcome,
+                prepared,
+                snapshot: MembershipSnapshot {
+                    commit,
+                    membership: intent.candidate.output.clone(),
+                },
+            };
+        }
+
+        // O(1) lookup for `target_id` must NOT walk the predecessor chain.
+        let target_item = f.store.get_work_item(target_id).unwrap();
+        crate::storage::work::cost::start();
+        let published = crate::storage::work::task_sync::ledger::publication_members::read_on(
+            &f.store.connection,
+            &target_item,
+        )
+        .unwrap();
+        let cost = crate::storage::work::cost::finish();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].activity["box-pub"].len(), 1);
+        assert!(published[0].activity["box-pub"].contains_key(&act_id));
+        // Confirm sparsity: unrelated plain tasks (without notes or activity) store ZERO rows.
+        let total_rows: i64 = f
+            .store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM work_task_sync_confirmed_task_publications",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            total_rows, 1,
+            "plain bootstrap and unrelated delta tasks must not be materialized in work_task_sync_confirmed_task_publications"
+        );
+        let steps = cost["total"]["sql"]
+            .get("confirmed_task_publication_lookup")
+            .and_then(|e| e["vm_steps"].as_u64())
+            .unwrap_or(0);
+        assert!(
+            steps > 0,
+            "expected confirmed_task_publication_lookup SQL: {cost}"
+        );
+
+        // Confirm removal of `target_id` removes it from the keyed publication projection.
+        let (mut rm_intent, mut rm_payload) = f.next_intent(&confirmed);
+        let rm_root = confirmed
+            .snapshot
+            .membership
+            .inventory_root
+            .excluding(&target_doc)
+            .unwrap();
+        let rm_output = OutputMembership {
+            inventory_root: rm_root,
+            profile: f.binding.profile.clone(),
+        };
+        rm_intent.candidate.output = rm_output.clone();
+        rm_payload.output = rm_output;
+        rm_intent.candidate.changed.insert(target_id);
+        rm_payload.documents.insert(target_id, None);
+        rm_intent.candidate.content_fingerprint =
+            CanonicalObject::freeze(&rm_payload).unwrap().key().clone();
+        let rm_prepared = f.event(Transition::DeltaPrepared {
+            intent: Box::new(rm_intent.clone()),
+            payload: Box::new(rm_payload),
+        });
+        let rm_commit = crate::task_sync::ledger::RetainedCommit {
+            oid: CanonicalObject::freeze(&"remove-target-commit")
+                .unwrap()
+                .key()
+                .to_string(),
+            tree: CanonicalObject::freeze(&"remove-target-tree")
+                .unwrap()
+                .key()
+                .to_string(),
+            parents: vec![confirmed.snapshot.commit.oid.clone()],
+            retention_ref: format!(
+                "refs/engram/task-sync/exchange/{}/commit",
+                rm_intent.operation
+            ),
+            raw_bytes_fingerprint: CanonicalObject::freeze(&"remove-target-bytes")
+                .unwrap()
+                .key()
+                .clone(),
+        };
+        f.event(Transition::DeltaLocalCommitRecorded {
+            prepared: rm_prepared.clone(),
+            commit: rm_commit.clone(),
+        });
+        f.event(Transition::PushStarted {
+            prepared: rm_prepared.clone(),
+        });
+        f.event(Transition::PushObserved {
+            prepared: rm_prepared,
+            observation: crate::task_sync::ledger::PublicationObservation::Confirmed {
+                observed_tip: rm_commit.oid,
+            },
+        });
+        let after_removal = crate::storage::work::task_sync::ledger::publication_members::read_on(
+            &f.store.connection,
+            &target_item,
+        )
+        .unwrap();
+        assert!(
+            after_removal.is_empty(),
+            "confirmed removal must clear target_id from confirmed task publications"
+        );
+
+        let unrelated_item = f.store.get_work_item(unrelated_id).unwrap();
+        let db = f.binding.store.database.clone();
+        drop(f.store);
+        assert!(
+            SqliteStore::repair_rebuildable_projections(&db)
+                .unwrap()
+                .is_healthy()
+        );
+        let reopened = SqliteStore::open(&db).unwrap();
+        assert!(reopened.verify_all().unwrap().is_healthy());
+        let after_repair = crate::storage::work::task_sync::ledger::publication_members::read_on(
+            &reopened.connection,
+            &unrelated_item,
+        )
+        .unwrap();
+        assert!(
+            after_repair.is_empty(),
+            "unrelated plain task with no notes or activity must remain absent from sparse confirmed publications after repair"
+        );
+        steps
+    };
+
+    let s2 = measure_confirmed_lookup(2);
+    let s20 = measure_confirmed_lookup(20);
+    assert_eq!(
+        s2, s20,
+        "confirmed_task_publication_lookup VM steps must stay identical across 2 vs 20 unrelated outgoing deltas: {s2} vs {s20}"
+    );
+}

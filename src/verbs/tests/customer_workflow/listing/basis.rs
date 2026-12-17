@@ -98,6 +98,7 @@ fn next_minted_ready_continuation_is_refused_by_an_unrelated_note_unlike_ls() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(unrelated),
                 text: "an observation that changes no listing".into(),

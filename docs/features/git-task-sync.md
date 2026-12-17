@@ -1572,8 +1572,8 @@ If a parent, prerequisite or replacement is missing locally, include its
 UUID in the same selection. If a referenced task differs locally, reconcile
 it or include it if its change can be applied safely. Conflicts refuse the
 whole selection. Use `--dry-run` to preview, and use ordinary import for
-differences in shared notes, activity or completion text on an existing task,
-including shared history present only on this host.
+differences in shared notes, portable planning decisions, activity or completion
+text on an existing task, including shared history present only on this host.
 
 Each key has `.engram/memories/KEY/head.json` and immutable `ID.json` revision
 files. The head selects one ordered predecessor chain, or an attributed
@@ -2078,7 +2078,10 @@ The resolved task tree must be committed; import progress names exactly that
 commit, including a locally created merge commit, not an arbitrary fetched tip.
 
 By default, ordinary sync reports isolated comparisons on stderr as
-`git_task_conflicts=` followed by a JSON array. When the importer refuses a
+`git_task_conflicts=` followed by a metadata-only JSON array: every
+conflicting task row—including legacy tasks and nested `held` comparisons—carries
+only `task` and `operands_omitted: "metadata_only"` so ordinary sync output
+never expands task, note, or decision prose. When the importer refuses a
 completion change, its short diagnostic identifies the refused task UUID,
 the admission stage, and `code=unsupported_fields field=completion`.
 For an initial merge, the short diagnostic replaces the
@@ -2095,16 +2098,28 @@ authorized comparison retry, repeat the original invocation with a fresh
 `--comparison-dir`.
 
 With `--comparison-dir COMPARISONS`,
-Engram writes the array to `COMPARISONS/git_task_conflicts.json` and any
-validation detail to `COMPARISONS/validation.json`. The operands stay off
+Engram writes the exact operands (including portable planning `decisions`) to
+`COMPARISONS/git_task_conflicts.json` and any validation detail to
+`COMPARISONS/validation.json`. In the isolated conflict worktree, unmerged
+index conflicts retain the three stages (`base`, `local`, and `incoming`),
+whereas a clean text merge that fails post-merge validation leaves no
+unmerged stages and writes the merged candidate to the editable file—for
+that case, inspect `--comparison-dir` or the retained parent commits and
+comparison base to recover all three operands and preserve any existing
+decisions. The operands stay off
 stderr even if writing fails. The printed continuation selects a fresh
 comparison directory beside the original one. Before retrying after a failed
 validation, apply the [removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization).
 If the rule permits retry, correct the file and use the new command in the
 diagnostic. If supplying the directory explicitly, use a fresh one.
-Each row names the task UUID and carries the isolated index operands
-as `base`, `local` and `incoming`.
-An absent stage is JSON null. Select conflict IDs outside the model and open
+In private `COMPARISONS/git_task_conflicts.json`, each row names the task UUID
+and carries the isolated index operands as `base`, `local` and `incoming` (an
+absent stage is JSON null). Inline `git_task_conflicts=` rows carry the task
+UUID and `operands_omitted: "metadata_only"` only; inspect `--comparison-dir`
+(or the isolated unmerged index stages, or the retained parent commits and
+comparison base after a post-merge validation failure) for `base`, `local`,
+and `incoming` operands (`engram work show` displays the local view only).
+Select conflict IDs outside the model and open
 operands only for the reported ticket being resolved. The attached data
 worktree is untouched. When the removal-authorization rule permits resume,
 edit that ticket in the isolated conflict directory and run
@@ -2135,9 +2150,14 @@ tasks, so an agent can compare or merge them with `git merge-file`.
 Its `resolution.json` records each comparison
 and uses JSON null for an absent operand, which has no file.
 Without the directory option, the refusal or held row includes
-`task_text_overlaps=` followed by the exact comparison documents. Keep the
-raw diagnostic outside agent context. Select the reported conflict IDs
-locally, then open operands only for the one conflicting ticket being resolved.
+`task_text_overlaps=` followed by metadata-only rows (`task` and
+`operands_omitted: "metadata_only"`) with zero task, note, or decision prose,
+and directs the caller to rerun with `--comparison-dir COMPARISONS` to write
+the exact comparison manifest for `--task-resolution` (or to the ordinary
+set-aside and Git workflow if an isolated sync comparison exceeds the output
+limit below). Keep the raw
+diagnostic outside agent context. Select the reported conflict IDs locally, then
+open operands only for the one conflicting ticket being resolved.
 A dependent hold instead reports a path of local,
 baseline, or incoming relations to the task whose planning is unpublished.
 For a long path, the receipt shows its first eight edges and the exact

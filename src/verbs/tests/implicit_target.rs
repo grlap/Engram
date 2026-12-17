@@ -74,6 +74,7 @@ fn claim(agent: &Agent, work_ref: &str, ttl: i64, second: i64) {
 fn note(agent: &Agent, work_ref: Option<&str>, second: i64) -> Result<Receipt, VerbError> {
     agent.verbs.note(
         &NoteInput {
+            decision: false,
             status: false,
             work_ref: work_ref.map(Into::into),
             text: format!("a finding at {second}"),
@@ -411,6 +412,7 @@ fn observation_guidance_holds_for_recover_blocked_replay_and_a_later_claim() {
     // again records nothing new and returns the same evidence.
     let open = add(&agent, "Open work", None, 204);
     let same_note = NoteInput {
+        decision: false,
         status: false,
         work_ref: Some(open.clone()),
         text: "one observed finding".into(),

@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-mod activity;
+pub(in crate::storage::work) mod activity;
 pub(in crate::storage::work) mod baseline;
 pub(in crate::storage) use baseline::{backfill_admitted_notes_on, backfill_planning_members_on};
 pub(in crate::storage::work) mod capture;

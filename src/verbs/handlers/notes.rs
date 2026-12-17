@@ -27,13 +27,27 @@ impl AgentVerbs {
         now: DateTime<Utc>,
         committed: &mut Option<crate::work_service::CommittedMutation>,
     ) -> Result<Receipt, VerbError> {
-        let text = input.text.trim().to_owned();
-        if text.is_empty() {
-            return Err(StoreError::InvalidWork("note text must not be empty".into()).into());
-        }
+        let text = if input.decision {
+            if input.text.trim().is_empty() {
+                return Err(StoreError::InvalidWork("note text must not be empty".into()).into());
+            }
+            input.text.clone()
+        } else {
+            let trimmed = input.text.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidWork("note text must not be empty".into()).into());
+            }
+            trimmed
+        };
         let view = self.target_unfocused("note", input.work_ref.as_deref(), now)?;
         let work_ref = view.status.work.short_ref.clone();
         let target = view.status.work.work_id.0.to_string();
+        if input.decision && !input.refs.is_empty() {
+            return Err(VerbError::at(
+                StoreError::InvalidWork(crate::work_service::DECISION_WITH_REFS_REFUSAL.cli.into()),
+                &work_ref,
+            ));
+        }
         let refs = trimmed(&input.refs);
         let result = self
             .service
@@ -41,6 +55,7 @@ impl AgentVerbs {
                 Some(&target),
                 &crate::work_service::WorkNoteIntent {
                     status: input.status,
+                    decision: input.decision,
                     summary: &text,
                     refs: &refs,
                 },
@@ -53,6 +68,46 @@ impl AgentVerbs {
         let mut guidance = self.guidance(&after, "note", now);
         // Chosen from the recorded result, not from who holds the item now:
         // a claim or a replay after the note cannot turn it into execution.
+        if result.decision {
+            let decision_id = result
+                .evidence
+                .result
+                .as_str()
+                .ok_or_else(|| {
+                    VerbError::at(
+                        crate::StoreError::InvalidWorkProjection(
+                            "portable planning decision capture did not return a string id".into(),
+                        ),
+                        &work_ref,
+                    )
+                })?
+                .to_owned();
+            let disclosure = super::super::mutation::DECISION_AUTHORING_DISCLOSURE;
+            guidance.reminders.push(disclosure.into());
+            let value = super::super::mutation::NoteResult::from(&result);
+            let lines = vec![
+                format!(
+                    "decision {decision_id} recorded on {work_ref} \"{}\": {}{}",
+                    short(&after.status.work.title),
+                    short(&text),
+                    held_suffix(self.holder(&after, now), now)
+                ),
+                disclosure.into(),
+            ];
+            let suffix = format!(" --note {decision_id}");
+            return Ok(
+                self.finish_mutation(super::super::mutation::receipt_with_detail_suffix(
+                    &after,
+                    "note",
+                    &suffix,
+                    value,
+                    lines,
+                    guidance,
+                    self.holder(&after, now),
+                    false,
+                )?),
+            );
+        }
         if result.non_holder && after.status.work.lifecycle == WorkLifecycle::Open {
             observation_guidance(&mut guidance, &work_ref);
         }

@@ -79,6 +79,7 @@ fn refuses_without_navigation_given_focus(
         .verbs
         .note(
             &NoteInput {
+                decision: false,
                 work_ref: None,
                 status: false,
                 text: "still working on second".into(),
@@ -200,6 +201,7 @@ fn oversized_note_leaves_focus_and_delivery_unchanged() {
         verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(first.into()),
                     status: false,
                     text: "x".repeat(65_537),

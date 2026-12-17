@@ -543,6 +543,9 @@ impl SqliteStore {
             return Ok(item);
         }
         let item = change_work_prerequisite_on(&transaction, request, add)?;
+        if add {
+            super::decision::validate_decision_bearing_planning_edit_on(&transaction, &item, None)?;
+        }
         persist_operation_result(
             &transaction,
             operation,
@@ -1138,11 +1141,17 @@ fn revise_work_on(
     {
         return Err(StoreError::WorkNotOpen(item.work_id));
     }
+    let previous_item = matches!(mutation, NativePlanningEvent::Ordinary).then(|| item.clone());
     let reauthored = apply_revision_fields_on(transaction, &mut item, &request.patch)?;
     item.revision += 1;
     item.updated_at = request.updated_at;
     if matches!(mutation, NativePlanningEvent::Ordinary) {
         refuse_longer_text_search_cannot_read(transaction, &item)?;
+        super::decision::validate_decision_bearing_planning_edit_on(
+            transaction,
+            &item,
+            previous_item.as_ref(),
+        )?;
     }
     persist_work_item(transaction, &item)?;
     let (claim_snapshot, rebased_run) =
@@ -1292,6 +1301,9 @@ fn add_work_blocker_on(
             event_id.as_str()
         ],
     )?;
+    if matches!(mutation, NativePlanningEvent::Ordinary) {
+        super::decision::validate_decision_bearing_planning_edit_on(transaction, &item, None)?;
+    }
     refresh_work_catalog_projection(transaction, &item)?;
     Ok(blocker)
 }

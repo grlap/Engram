@@ -26,6 +26,7 @@ fn task(title: &str, parent: Option<WorkId>) -> TaskDocument {
         disposal_reason: None,
         completion: None,
         notes: Vec::new(),
+        decisions: Vec::new(),
         activity: std::collections::BTreeMap::default(),
     }
 }

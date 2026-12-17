@@ -120,6 +120,7 @@ fn a_holder_that_contributed_releases_without_recording_a_waiver() {
     claim_ref(&one, &work, 1);
     one.note(
         &NoteInput {
+            decision: false,
             status: false,
             work_ref: Some(work.clone()),
             text: "recorded some progress".into(),

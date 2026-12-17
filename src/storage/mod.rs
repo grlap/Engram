@@ -1315,6 +1315,21 @@ pub struct MissingMemorySection {
     pub sections: Vec<String>,
 }
 
+/// Classifies why a single-record note/decision lookup failed so CLI and MCP
+/// guidance can offer the matching next step without misrouting callers into
+/// unrelated note windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkNoteReferenceFailureKind {
+    /// Malformed, ambiguous, or ordinary local note locator mismatch.
+    InvalidOrAmbiguous,
+    /// Prefix matches a known local-only history or execution record on this item.
+    LocalHistoryOnly,
+    /// Full 32- or 64-character hex original ID is not available locally on a synced/imported task.
+    UnavailableRemoteRecord,
+    /// Full 32- or 64-character hex original ID requested on a restricted task whose decisions/notes are withheld from exchange.
+    UnavailableRestrictedTask,
+}
+
 /// Errors at the immutable storage boundary.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -1641,6 +1656,7 @@ pub enum StoreError {
         reason: String,
         candidates: Vec<String>,
         more: usize,
+        kind: WorkNoteReferenceFailureKind,
     },
     #[error(
         "note body is {bytes} UTF-8 bytes; limit is {limit}; carry bulk content as a reference"

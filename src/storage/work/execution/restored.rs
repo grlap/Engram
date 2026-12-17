@@ -315,6 +315,15 @@ fn append_restored_work_evidence_on(
         object.key(),
         &super::super::note_index::NativeNote::Restored(&evidence),
     )?;
+    let added_shareable_note = super::super::sync_projections::record_restored_evidence_on(
+        transaction,
+        &item.project_id,
+        object.key(),
+        &evidence,
+    )?;
+    if added_shareable_note {
+        super::super::decision::validate_decision_bearing_note_growth_on(transaction, &item)?;
+    }
     Ok(object.key().clone())
 }
 

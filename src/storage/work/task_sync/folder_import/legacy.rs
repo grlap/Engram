@@ -158,8 +158,12 @@ impl Join {
             .filter(|id| !known.contains_key(id))
             .collect::<BTreeSet<_>>();
         if !joining.is_empty() {
-            let captured =
-                super::super::capture::capture_on(transaction, project, request.profile, joining)?;
+            let captured = super::super::capture::capture_on_without_omissions(
+                transaction,
+                project,
+                request.profile,
+                joining,
+            )?;
             for (id, task) in captured.documents {
                 if let crate::task_sync::CapturedTask::Present(document) = task {
                     recorded_changes.insert(id, Some(*document));

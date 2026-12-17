@@ -119,6 +119,7 @@ fn read_contention_explicit_reads_preserve_focus_and_staged_delivery_under_write
     let written = reader
         .note(
             &NoteInput {
+                decision: false,
                 work_ref: Some(target.clone()),
                 text: "Explicit observation after read".into(),
                 status: false,
@@ -256,6 +257,7 @@ fn read_contention_fresh_process_read_defers_session_registration() {
         let receipt = reader
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: Some(target.clone()),
                     text: "First actual write".into(),
                     status: false,
@@ -302,6 +304,7 @@ fn read_contention_reading_another_item_does_not_steer_a_bare_note() {
         let receipt = verbs
             .note(
                 &NoteInput {
+                    decision: false,
                     work_ref: None,
                     text: format!("Still working here {index}"),
                     status: false,

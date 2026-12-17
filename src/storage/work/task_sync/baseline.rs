@@ -197,22 +197,139 @@ pub(in crate::storage::work) fn last_noted_document(
         .transpose()
 }
 
-/// Keyed O(1) lookup of note ids withdrawn by a later notes-included baseline for `work_id`.
-pub(in crate::storage::work) fn withdrawn_note_ids(
+const DECISION_FIRST_ADMISSION_PREFIX: &str = "decision:";
+const DECISION_FIRST_ADMISSION_UPPER: &str = "decision;";
+
+fn decision_admission_key(id: &ObjectId) -> String {
+    format!("{DECISION_FIRST_ADMISSION_PREFIX}{}", id.as_str())
+}
+
+fn parse_first_admission_key(stored: String) -> Result<String, StoreError> {
+    if let Some(raw_id) = stored.strip_prefix(DECISION_FIRST_ADMISSION_PREFIX) {
+        parse_record(raw_id.to_owned())?;
+        Ok(stored)
+    } else {
+        parse_record(stored.clone())?;
+        Ok(stored)
+    }
+}
+
+/// Keyed O(1) lookup of one admitted shared planning decision for `(project, id, decision_id)`
+/// from `work_task_sync_note_first_admissions` (strictly disjoint from ordinary note IDs
+/// via the `"decision:"` key prefix and never touching `work_task_sync_admitted_notes`).
+pub(in crate::storage::work) fn admitted_decision(
     connection: &Connection,
     project: &ProjectId,
     id: WorkId,
-) -> Result<BTreeSet<ObjectId>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT note_id FROM work_task_sync_withdrawn_notes
-         WHERE project_id = ?1 AND work_id = ?2",
+    decision_id: &ObjectId,
+) -> Result<Option<crate::task_sync::notes::SharedDecision>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT note_json
+         FROM work_task_sync_note_first_admissions
+         WHERE project_id = ?1
+           AND work_id = ?2
+           AND note_id = ?3",
     )?;
-    let ids = statement
-        .query_map(params![project.0, id.0.to_string()], |row| {
-            row.get::<_, String>(0)
-        })?
+    let key = decision_admission_key(decision_id);
+    let bytes: Option<Vec<u8>> = statement
+        .query_row(params![project.0, id.0.to_string(), key], |row| row.get(0))
+        .optional()?;
+    #[cfg(test)]
+    super::super::cost::sql("admitted_decision_pk", &statement);
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let decision: crate::task_sync::notes::SharedDecision = serde_json::from_slice(&bytes)?;
+    if decision.id != *decision_id {
+        return Err(invalid(
+            "admitted decision record differs from decision identity",
+        ));
+    }
+    Ok(Some(decision))
+}
+
+/// Keyed B-tree prefix seek (`note_id >= 'decision:' AND note_id < 'decision;'`)
+/// returning every admitted shared planning decision ever recorded for `(project, id)`
+/// across arbitrary restriction or withdrawal cycles, touching zero ordinary-note rows
+/// and zero planning-member rows when a task has no decisions.
+pub(in crate::storage::work) fn admitted_decisions(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+) -> Result<Vec<crate::task_sync::notes::SharedDecision>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT note_json
+         FROM work_task_sync_note_first_admissions
+         WHERE project_id = ?1
+           AND work_id = ?2
+           AND note_id >= ?3
+           AND note_id < ?4
+         ORDER BY note_id",
+    )?;
+    let rows = statement
+        .query_map(
+            params![
+                project.0,
+                id.0.to_string(),
+                DECISION_FIRST_ADMISSION_PREFIX,
+                DECISION_FIRST_ADMISSION_UPPER,
+            ],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
-    ids.into_iter().map(parse_record).collect()
+    #[cfg(test)]
+    super::super::cost::sql("admitted_decisions_scan", &statement);
+    let mut decisions = Vec::with_capacity(rows.len());
+    for bytes in rows {
+        decisions.push(serde_json::from_slice(&bytes)?);
+    }
+    Ok(decisions)
+}
+
+/// Keyed O(1) existence check for any admitted shared planning decision on `(project, id)`.
+pub(in crate::storage::work) fn has_admitted_decisions(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+) -> Result<bool, StoreError> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_task_sync_note_first_admissions
+                 WHERE project_id = ?1
+                   AND work_id = ?2
+                   AND note_id >= ?3
+                   AND note_id < ?4
+             )",
+        )?
+        .query_row(
+            params![
+                project.0,
+                id.0.to_string(),
+                DECISION_FIRST_ADMISSION_PREFIX,
+                DECISION_FIRST_ADMISSION_UPPER,
+            ],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
+/// Keyed O(1) point check whether `note_id` is currently recorded as withdrawn for `work_id`.
+pub(in crate::storage::work) fn is_note_withdrawn(
+    connection: &Connection,
+    project: &ProjectId,
+    id: WorkId,
+    note_id: &ObjectId,
+) -> Result<bool, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM work_task_sync_withdrawn_notes
+             WHERE project_id = ?1 AND work_id = ?2 AND note_id = ?3
+         )",
+    )?;
+    Ok(statement.query_row(
+        params![project.0.as_str(), id.0.to_string(), note_id.as_str()],
+        |row| row.get::<_, bool>(0),
+    )?)
 }
 
 /// Note disclosure stays bound to the admitted exchange baseline. Machine
@@ -672,8 +789,8 @@ pub(in crate::storage::work) fn rebuild(
     for ((project, id), withdrawn) in &derived.withdrawn_notes {
         view.apply_withdrawn_notes_delta(project, *id, withdrawn, &BTreeSet::new())?;
     }
-    for ((project, id, note_id), row) in &derived.note_first_admissions {
-        view.put_first_note_admission(project, *id, note_id, row)?;
+    for ((project, id, note_key), row) in &derived.note_first_admissions {
+        view.put_first_note_admission(project, *id, note_key, row)?;
     }
     Ok(findings)
 }
@@ -1031,7 +1148,7 @@ trait View {
         &mut self,
         project: &str,
         id: WorkId,
-        note_id: &ObjectId,
+        note_key: &str,
         row: &FirstNoteAdmissionRow,
     ) -> Result<(), StoreError>;
 }
@@ -1121,6 +1238,24 @@ fn apply(
     }
     for (id, row) in &staged {
         view.put_row(project, *id, row)?;
+        if let Some(Some(document)) = planning.changes.get(id)
+            && !document.decisions.is_empty()
+        {
+            for (decision_index, decision) in document.decisions.iter().enumerate() {
+                let decision_json = serde_json::to_vec(decision)?;
+                view.put_first_note_admission(
+                    project,
+                    *id,
+                    &decision_admission_key(&decision.id),
+                    &FirstNoteAdmissionRow {
+                        record: record.clone(),
+                        position,
+                        note_index: decision_index,
+                        note_json: decision_json,
+                    },
+                )?;
+            }
+        }
         if planning.profile.include_notes
             && let Some(bytes) = &row.document
             && let Some(Some(document)) = planning.changes.get(id)
@@ -1157,7 +1292,7 @@ fn apply(
                         view.put_first_note_admission(
                             project,
                             *id,
-                            &note.id,
+                            note.id.as_str(),
                             &FirstNoteAdmissionRow {
                                 record: record.clone(),
                                 position,
@@ -1331,6 +1466,9 @@ impl View for SqlView<'_> {
                 #[cfg(test)]
                 WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
                 insert.execute(params![project, work_id, note_id.as_str()])?;
+                super::super::sync_projections::set_shareable_native_note_withdrawn_on(
+                    self.0, id, note_id, true,
+                )?;
             }
         }
         if !restored.is_empty() {
@@ -1342,6 +1480,9 @@ impl View for SqlView<'_> {
                 #[cfg(test)]
                 WITHDRAWN_NOTE_WRITES.with(|count| count.set(count.get().saturating_add(1)));
                 delete.execute(params![project, work_id, note_id.as_str()])?;
+                super::super::sync_projections::set_shareable_native_note_withdrawn_on(
+                    self.0, id, note_id, false,
+                )?;
             }
         }
         Ok(())
@@ -1351,7 +1492,7 @@ impl View for SqlView<'_> {
         &mut self,
         project: &str,
         id: WorkId,
-        note_id: &ObjectId,
+        note_key: &str,
         row: &FirstNoteAdmissionRow,
     ) -> Result<(), StoreError> {
         let note_index = i64::try_from(row.note_index)
@@ -1365,7 +1506,7 @@ impl View for SqlView<'_> {
             .execute(params![
                 project,
                 id.0.to_string(),
-                note_id.as_str(),
+                note_key,
                 row.record.as_str(),
                 row.position,
                 note_index,
@@ -1381,7 +1522,7 @@ struct MemoryView {
     heads: BTreeMap<String, BaselineHead>,
     last_noted: BTreeMap<(String, WorkId), (ObjectId, Vec<u8>)>,
     withdrawn_notes: BTreeMap<(String, WorkId), BTreeSet<ObjectId>>,
-    note_first_admissions: BTreeMap<(String, WorkId, ObjectId), FirstNoteAdmissionRow>,
+    note_first_admissions: BTreeMap<(String, WorkId, String), FirstNoteAdmissionRow>,
 }
 
 impl View for MemoryView {
@@ -1458,11 +1599,11 @@ impl View for MemoryView {
         &mut self,
         project: &str,
         id: WorkId,
-        note_id: &ObjectId,
+        note_key: &str,
         row: &FirstNoteAdmissionRow,
     ) -> Result<(), StoreError> {
         self.note_first_admissions
-            .entry((project.to_owned(), id, note_id.clone()))
+            .entry((project.to_owned(), id, note_key.to_owned()))
             .or_insert_with(|| row.clone());
         Ok(())
     }
@@ -1604,7 +1745,11 @@ fn stored(connection: &Connection) -> Result<MemoryView, StoreError> {
         let note_index = usize::try_from(note_index)
             .map_err(|_| invalid("shared note first-admission index is negative"))?;
         view.note_first_admissions.insert(
-            (project, parse_work_id(&work_id)?, parse_record(note_id)?),
+            (
+                project,
+                parse_work_id(&work_id)?,
+                parse_first_admission_key(note_id)?,
+            ),
             FirstNoteAdmissionRow {
                 record: parse_record(record)?,
                 position,

@@ -493,6 +493,7 @@ fn dispose_work_on(
         root_execution.updated_at = request.disposed_at;
         persist_root_execution(transaction, &root_execution)?;
     }
+    let disposal_reason = reason.clone();
     let event = WorkEventDraft {
         schema_version: SCHEMA_VERSION,
         project_id: item.project_id.clone(),
@@ -515,6 +516,12 @@ fn dispose_work_on(
         created_at: request.disposed_at,
     };
     append_work_event(transaction, &event)?;
+    super::super::decision::validate_decision_bearing_lifecycle_transition_on(
+        transaction,
+        &item,
+        Some(disposal_reason),
+        None,
+    )?;
     persist_operation_result(
         transaction,
         "dispose_work",

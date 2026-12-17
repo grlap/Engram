@@ -78,6 +78,7 @@ fn note(verbs: &AgentVerbs, work_ref: &str, second: i64) -> Receipt {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work_ref.into()),
                 text: format!("finding {second}"),

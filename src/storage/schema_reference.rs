@@ -218,6 +218,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "index",
+        "work_activity_events_shareable",
+        "CREATE INDEX work_activity_events_shareable ON work_activity_events(work_id, position) WHERE shareable = 1",
+    ),
+    (
+        "index",
         "work_blockers_active",
         "CREATE INDEX work_blockers_active ON work_blockers(work_id, state)",
     ),
@@ -235,6 +240,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "index",
         "work_completion_seals_work",
         "CREATE INDEX work_completion_seals_work ON work_completion_seals(work_id, seal_id)",
+    ),
+    (
+        "index",
+        "work_completion_supersession_members_open",
+        "CREATE INDEX work_completion_supersession_members_open ON work_completion_supersession_members(project_id, work_id) WHERE reopen_position IS NULL",
     ),
     (
         "index",
@@ -380,6 +390,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "index",
         "work_session_state_retention",
         "CREATE INDEX work_session_state_retention ON work_session_state(project_id, updated_at_ms, session_id)",
+    ),
+    (
+        "index",
+        "work_task_sync_activity_witness_event",
+        "CREATE INDEX work_task_sync_activity_witness_event ON work_task_sync_activity_witnesses (machine, activity_id, event_id)",
     ),
     (
         "index",
@@ -583,6 +598,16 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
+        "work_activity_events",
+        "CREATE TABLE work_activity_events ( work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE, position INTEGER NOT NULL CHECK(position > 0), event_id TEXT NOT NULL UNIQUE REFERENCES objects(object_id), pending_transfer_json BLOB, shareable INTEGER NOT NULL DEFAULT 1 CHECK(shareable IN (0, 1)), episode_shareable INTEGER NOT NULL DEFAULT 0 CHECK(episode_shareable IN (0, 1)), PRIMARY KEY(work_id, position) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "work_activity_excluded_counts",
+        "CREATE TABLE work_activity_excluded_counts ( work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE, reason TEXT NOT NULL, count INTEGER NOT NULL CHECK(count > 0), PRIMARY KEY(work_id, reason) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
         "work_blockers",
         "CREATE TABLE work_blockers ( blocker_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work_items(work_id), state TEXT NOT NULL, blocker_json BLOB NOT NULL, created_event_id TEXT NOT NULL REFERENCES objects(object_id), cleared_event_id TEXT REFERENCES objects(object_id) ) STRICT",
     ),
@@ -633,6 +658,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
+        "work_completion_supersession_members",
+        "CREATE TABLE work_completion_supersession_members ( project_id TEXT NOT NULL, work_id TEXT NOT NULL, member_id TEXT NOT NULL, completion_position INTEGER NOT NULL CHECK(completion_position > 0), completion_event_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, seal_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, checkpoint_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, reopen_position INTEGER CHECK(reopen_position IS NULL OR reopen_position > completion_position), PRIMARY KEY(project_id, work_id, member_id, completion_position) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
         "work_feed_entries",
         "CREATE TABLE work_feed_entries ( feed_kind TEXT NOT NULL, feed_id TEXT NOT NULL, position INTEGER NOT NULL, object_kind TEXT NOT NULL, object_id TEXT NOT NULL REFERENCES objects(object_id), work_id TEXT REFERENCES work_items(work_id), PRIMARY KEY(feed_kind, feed_id, position), UNIQUE(feed_kind, feed_id, object_id), FOREIGN KEY(feed_kind, feed_id) REFERENCES work_feed_heads(feed_kind, feed_id) ) STRICT",
     ),
@@ -660,6 +690,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "table",
         "work_native_completion_counts",
         "CREATE TABLE work_native_completion_counts ( work_id TEXT PRIMARY KEY REFERENCES work_items(work_id) ON DELETE CASCADE, native_completed INTEGER NOT NULL DEFAULT 0 CHECK(native_completed >= 0), native_lifecycle_count INTEGER NOT NULL DEFAULT 0 CHECK(native_lifecycle_count >= 0), latest_lifecycle_position INTEGER, latest_lifecycle_event_id TEXT REFERENCES objects(object_id), CHECK(native_completed > 0 OR native_lifecycle_count > 0 OR latest_lifecycle_event_id IS NOT NULL), CHECK((latest_lifecycle_position IS NULL) = (latest_lifecycle_event_id IS NULL)), CHECK(latest_lifecycle_position IS NULL OR latest_lifecycle_position > 0), CHECK((native_lifecycle_count = 0) = (latest_lifecycle_event_id IS NULL)), CHECK(native_completed = 0 OR latest_lifecycle_event_id IS NOT NULL) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "work_note_excluded_counts",
+        "CREATE TABLE work_note_excluded_counts ( work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE, category TEXT NOT NULL CHECK(category IN ('fixed', 'note')), reason TEXT NOT NULL, count INTEGER NOT NULL CHECK(count > 0), PRIMARY KEY(work_id, category, reason) ) STRICT, WITHOUT ROWID",
     ),
     (
         "table",
@@ -783,8 +818,23 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
+        "work_shareable_native_notes",
+        "CREATE TABLE work_shareable_native_notes ( work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE CASCADE, note_id TEXT NOT NULL UNIQUE REFERENCES objects(object_id), withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0, 1)), family TEXT NOT NULL CHECK(family IN ('run', 'restored', 'observation')), object_kind TEXT NOT NULL CHECK(object_kind IN ('work_evidence', 'work_restored_evidence', 'work_observation')), PRIMARY KEY(work_id, withdrawn, note_id) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
         "work_task_sync_acceptance_uses",
         "CREATE TABLE work_task_sync_acceptance_uses (decision_id TEXT PRIMARY KEY REFERENCES objects(object_id),project_id TEXT NOT NULL,eligible INTEGER NOT NULL CHECK(eligible IN (0,1))) STRICT",
+    ),
+    (
+        "table",
+        "work_task_sync_activity_owners",
+        "CREATE TABLE work_task_sync_activity_owners ( machine TEXT NOT NULL, activity_id TEXT NOT NULL, project_id TEXT NOT NULL, work_id TEXT NOT NULL, actor_json BLOB NOT NULL, PRIMARY KEY(machine, activity_id, project_id, work_id, actor_json) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "work_task_sync_activity_witnesses",
+        "CREATE TABLE work_task_sync_activity_witnesses ( machine TEXT NOT NULL, activity_id TEXT NOT NULL, state_revision TEXT NOT NULL, event_id TEXT NOT NULL, notice_json BLOB NOT NULL, PRIMARY KEY(machine, activity_id, state_revision, event_id, notice_json) ) STRICT, WITHOUT ROWID",
     ),
     (
         "table",
@@ -800,6 +850,16 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "table",
         "work_task_sync_baseline_heads",
         "CREATE TABLE work_task_sync_baseline_heads ( project_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position > 0), inventory_root TEXT NOT NULL, export_basis TEXT NOT NULL, include_notes INTEGER NOT NULL CHECK(include_notes IN (0, 1)) ) STRICT",
+    ),
+    (
+        "table",
+        "work_task_sync_confirmed_publication_heads",
+        "CREATE TABLE work_task_sync_confirmed_publication_heads ( binding_id TEXT PRIMARY KEY REFERENCES objects(object_id) ON DELETE CASCADE, outcome_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, prepared_id TEXT REFERENCES objects(object_id) ON DELETE CASCADE ) STRICT",
+    ),
+    (
+        "table",
+        "work_task_sync_confirmed_task_publications",
+        "CREATE TABLE work_task_sync_confirmed_task_publications ( binding_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, work_id TEXT NOT NULL, witness_json BLOB NOT NULL, PRIMARY KEY(binding_id, work_id) ) STRICT, WITHOUT ROWID",
     ),
     (
         "table",
@@ -868,6 +928,16 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "table",
+        "work_task_sync_folder_head_dirty_tasks",
+        "CREATE TABLE work_task_sync_folder_head_dirty_tasks ( project_id TEXT NOT NULL, profile_key TEXT NOT NULL, work_id TEXT NOT NULL, PRIMARY KEY(project_id, profile_key, work_id) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "work_task_sync_folder_head_profiles",
+        "CREATE TABLE work_task_sync_folder_head_profiles ( project_id TEXT NOT NULL, profile_key TEXT NOT NULL, record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, include_notes INTEGER NOT NULL CHECK(include_notes IN (0, 1)), origin_machine TEXT, cut_position INTEGER NOT NULL, decision_position INTEGER NOT NULL, disk_committed INTEGER NOT NULL CHECK(disk_committed IN (0, 1)), PRIMARY KEY(project_id, profile_key) ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "table",
         "work_task_sync_folder_heads",
         "CREATE TABLE work_task_sync_folder_heads ( project_id TEXT NOT NULL, profile_key TEXT NOT NULL, record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, PRIMARY KEY(project_id, profile_key) ) STRICT, WITHOUT ROWID",
     ),
@@ -905,6 +975,11 @@ pub(super) const CURRENT_SCHEMA_DEFINITIONS: &[(&str, &str, &str)] = &[
         "table",
         "work_task_sync_note_first_admissions",
         "CREATE TABLE work_task_sync_note_first_admissions ( project_id TEXT NOT NULL, work_id TEXT NOT NULL, note_id TEXT NOT NULL, record_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position > 0), note_index INTEGER NOT NULL CHECK(note_index >= 0), note_json BLOB NOT NULL, PRIMARY KEY(project_id, work_id, note_id) ) STRICT",
+    ),
+    (
+        "table",
+        "work_task_sync_origin_decisions",
+        "CREATE TABLE work_task_sync_origin_decisions ( project_id TEXT NOT NULL, work_id TEXT NOT NULL, decision_id TEXT NOT NULL, record_id TEXT NOT NULL REFERENCES objects(object_id) ON DELETE CASCADE, decision_index INTEGER NOT NULL CHECK(decision_index >= 0), decision_json BLOB NOT NULL, PRIMARY KEY(project_id, work_id, decision_id, record_id) ) STRICT, WITHOUT ROWID",
     ),
     (
         "table",

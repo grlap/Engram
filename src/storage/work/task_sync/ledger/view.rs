@@ -82,6 +82,7 @@ pub(in crate::storage::work) fn create_schema(connection: &Connection) -> Result
                AND json_extract(canonical_json,'$.transition.reconciliation.step') IN ('resolved','delta_resolved');",
     )?;
     super::custody::managed::create_schema(connection)?;
+    super::publication_members::create_schema(connection)?;
     select::create_schema(connection)
 }
 
@@ -183,6 +184,15 @@ pub(super) fn record(
     {
         put_head(connection, previous, &derived(ledger, previous)?.head)?;
     }
+    if matches!(
+        event.transition,
+        Transition::PushObserved {
+            observation: crate::task_sync::ledger::PublicationObservation::Confirmed { .. },
+            ..
+        }
+    ) {
+        super::publication_members::sync_binding_on(connection, &event.binding)?;
+    }
     Ok(())
 }
 
@@ -195,6 +205,7 @@ pub(in crate::storage::work) fn rebuild(connection: &Connection) -> Result<(), S
             put_operation(connection, id, row)?;
         }
     }
+    super::publication_members::rebuild_all(connection, &ledger)?;
     Ok(())
 }
 
@@ -291,7 +302,8 @@ pub(super) fn verify(connection: &Connection, ledger: &Ledger) -> Result<(), Sto
     require(
         actual == operations,
         "exchange operation projection differs; repair projections explicitly",
-    )
+    )?;
+    super::publication_members::verify_all(connection, ledger)
 }
 
 impl SqliteStore {

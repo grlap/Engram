@@ -289,6 +289,7 @@ fn evaluate_accepts_the_locators_show_prints_and_refuses_observations() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(item.work_ref.clone()),
                 text: "implementation finding: the boundary is covered".into(),
@@ -306,6 +307,7 @@ fn evaluate_accepts_the_locators_show_prints_and_refuses_observations() {
     );
     peer.note(
         &NoteInput {
+            decision: false,
             status: false,
             work_ref: Some(item.work_ref.clone()),
             text: "observation from a peer that does not hold the run".into(),
@@ -319,6 +321,7 @@ fn evaluate_accepts_the_locators_show_prints_and_refuses_observations() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(other.work_ref.clone()),
                 text: "a note that belongs to the other run".into(),

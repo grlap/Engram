@@ -323,6 +323,7 @@ fn refusal_rows<'a>(item: &'a str, record: &'a str, now: i64) -> Vec<Refusal<'a>
                 words
                     .note(
                         &NoteInput {
+                            decision: false,
                             status: false,
                             work_ref: Some(item.to_owned()),
                             text: "x".repeat(64 * 1024 + 1),

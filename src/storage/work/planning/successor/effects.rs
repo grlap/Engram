@@ -166,6 +166,8 @@ fn derive_in_snapshot(
             connection,
             &item,
             document,
+            None,
+            &payload.output.profile,
             &mut witnessed,
         )?;
         let reopen = document.lifecycle == WorkLifecycle::Open

@@ -428,9 +428,31 @@ fn task_sync_cli_any_host_execution_and_three_host_chain_preserve_outcomes_and_c
     let error = refusal_json(&output);
     assert_eq!(error["error"]["code"], "task_sync_divergent_planning");
     let detail = error["error"]["message"].as_str().unwrap();
+    let (_, conflict_json) = detail
+        .rsplit_once("; ")
+        .unwrap_or_else(|| panic!("expected metadata-only conflict JSON suffix: {detail}"));
+    let conflict_payload: Value = serde_json::from_str(conflict_json).unwrap();
+    assert_eq!(
+        conflict_payload,
+        serde_json::json!({
+            "conflicts": [{
+                "task": chain.0.to_string(),
+                "operands_omitted": "metadata_only",
+                "next": "inspect the retained local and incoming comparison inputs",
+            }],
+            "omitted_tasks": 0,
+        })
+    );
     assert!(
-        detail.contains("A concurrent title") && detail.contains("B concurrent title"),
-        "{detail}"
+        !detail.contains("A concurrent title") && !detail.contains("B concurrent title"),
+        "snapshot import refusal must emit metadata-only inline: {detail}"
+    );
+    assert!(
+        tree(&c2)
+            .tasks
+            .iter()
+            .any(|task| task.id == chain && task.title == "B concurrent title"),
+        "retained incoming folder operand must still carry B's concurrent title"
     );
     let store = SqliteStore::open(&database).unwrap();
     assert_eq!(

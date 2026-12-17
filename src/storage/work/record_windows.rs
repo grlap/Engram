@@ -2,7 +2,7 @@
 //! here creates identities, persists cursors, or grants execution authority.
 
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -111,12 +111,24 @@ impl WorkRecordOrder {
     pub(crate) fn project_position(&self) -> Option<i64> {
         (self.layer == 1).then_some(self.position)
     }
+
+    /// Order token for a portable planning decision read by explicit single ID.
+    pub(crate) const fn decision() -> Self {
+        Self {
+            layer: 0,
+            generation: 0,
+            position: 0,
+        }
+    }
 }
 
 pub(crate) struct WorkRecordIndex {
     pub address: WorkRecordAddress,
     pub order: WorkRecordOrder,
     pub locator: String,
+    /// Original immutable identity from the producing host for admitted shared
+    /// notes (initial import or late addition), kept distinct from `locator`.
+    pub original_id: Option<ObjectId>,
     pub record_family: WorkRecordFamily,
     family: String,
     object_kind: String,
@@ -276,6 +288,7 @@ impl WorkRecordReader<'_> {
                             .map_err(|_| invalid("record order overflow"))?,
                     },
                     locator: String::new(),
+                    original_id: None,
                     family: "inherited".into(),
                     object_kind: "work_restored_record".into(),
                     restored: Some(Arc::clone(&record)),
@@ -330,6 +343,7 @@ impl WorkRecordReader<'_> {
                         .ok_or_else(|| invalid("record is missing its project-feed position"))?,
                 },
                 locator: String::new(),
+                original_id: None,
                 family: row.get(1)?,
                 object_kind: row.get(3)?,
                 restored: None,
@@ -575,6 +589,416 @@ impl WorkRecordReader<'_> {
 }
 
 impl SqliteStore {
+    /// Keyed lookup for a bare full original record ID (32 or 64 lowercase hex)
+    /// without enumerating unrelated notes, gates, restored layers, or history.
+    /// When `id` is 32 hex chars, uses O(log N) PK range seeks `[id, upper)`
+    /// on local tables so 32-hex unique prefixes of legacy 64-hex local record
+    /// IDs continue to resolve (and surface ambiguity if both match).
+    /// Returns `(local_matches, alias_matches)` scoped strictly to `item`.
+    pub(crate) fn lookup_full_id_note_matches(
+        &self,
+        project: &ProjectId,
+        item: &crate::WorkItem,
+        id: &ObjectId,
+    ) -> Result<(Vec<WorkRecordIndex>, Vec<WorkRecordIndex>), StoreError> {
+        if item.project_id != *project {
+            return Err(invalid("record lookup cannot cross projects"));
+        }
+        let work_id = item.work_id;
+        let work_id_str = work_id.0.to_string();
+        let lower = id.as_str();
+        let upper = hex_prefix_upper_bound(lower);
+        let mut local_matches = Vec::new();
+        // 1. Keyed native note/observation/gate/restored-evidence match (O(log N) PK seek per branch).
+        //    Unary `+work_id` prevents SQLite's heuristic planner from picking a
+        //    `work_id` index over the primary-key range seek on the record ID.
+        let mut statement = self.connection.prepare_cached(
+            "SELECT notes.hash, notes.family, entry.position, entry.object_kind,
+                CASE WHEN notes.family IN ('observation', 'remote') THEN 'observations'
+                     WHEN notes.family = 'restored' THEN
+                         CASE WHEN notes.restored_gate THEN 'gates' ELSE 'notes' END
+                     WHEN entry.object_kind = 'work_evidence' THEN
+                         CASE WHEN json_type(object.canonical_json, '$.gate') = 'object'
+                              THEN 'gates' ELSE 'notes' END
+                     ELSE 'notes' END
+             FROM (
+                 SELECT evidence_id AS hash, 'run' AS family, NULL AS restored_gate
+                 FROM work_run_evidence WHERE evidence_id >= ?3 AND evidence_id < ?4 AND +work_id = ?1
+                 UNION ALL
+                 SELECT evidence_id, 'restored', gate_name IS NOT NULL
+                 FROM work_restored_evidence WHERE evidence_id >= ?3 AND evidence_id < ?4 AND +work_id = ?1
+                 UNION ALL
+                 SELECT observation_id, 'observation', NULL
+                 FROM work_observations WHERE observation_id >= ?3 AND observation_id < ?4 AND +work_id = ?1
+                 UNION ALL
+                 SELECT object.object_id, 'remote', NULL
+                 FROM objects object CROSS JOIN work_items item
+                 WHERE object.object_id >= ?3 AND object.object_id < ?4
+                   AND +object.object_kind = 'remote_verification_association'
+                   AND item.work_id = ?1
+                   AND +json_extract(CAST(object.canonical_json AS TEXT), '$.request.association.binding.work_id') = ?1
+                   AND json_extract(CAST(object.canonical_json AS TEXT), '$.project_id') = item.project_id
+                   AND EXISTS(SELECT 1 FROM work_feed_entries entry
+                     WHERE entry.feed_kind = 'root_work' AND entry.feed_id = item.root_id
+                       AND entry.object_id = object.object_id)
+             ) notes
+             LEFT JOIN work_feed_entries entry
+               ON entry.object_id = notes.hash AND entry.feed_kind = 'project' AND entry.feed_id = ?2
+             LEFT JOIN objects object ON notes.family = 'run'
+               AND entry.object_kind = 'work_evidence' AND object.object_id = notes.hash",
+        )?;
+        let mut rows = statement.query(params![work_id_str, project.0, lower, upper.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let position: Option<i64> = row.get(2)?;
+            let address = WorkRecordAddress {
+                hash: parse_record_id(row.get(0)?)?,
+                member: None,
+            };
+            local_matches.push(WorkRecordIndex {
+                record_family: match row.get::<_, String>(4)?.as_str() {
+                    "gates" => WorkRecordFamily::Gates,
+                    "observations" => WorkRecordFamily::Observations,
+                    "notes" => WorkRecordFamily::Notes,
+                    "history" => WorkRecordFamily::History,
+                    _ => return Err(invalid("unknown record family")),
+                },
+                locator: address.locator(64),
+                original_id: None,
+                address,
+                order: WorkRecordOrder {
+                    layer: 1,
+                    generation: 0,
+                    position: position
+                        .ok_or_else(|| invalid("record is missing its project-feed position"))?,
+                },
+                family: row.get(1)?,
+                object_kind: row.get(3)?,
+                restored: None,
+                shared: None,
+            });
+        }
+        drop(rows);
+        #[cfg(test)]
+        super::cost::sql("lookup_full_id_native_notes", &statement);
+        drop(statement);
+
+        // 2. If `id` names (or is a 32-hex prefix of) a bare restored record or
+        //    shared-note planning record on this task without its `:member`
+        //    index, surface its member locators as ambiguity candidates without
+        //    scanning unrelated records. Unary `+work_id` forces the UNIQUE
+        //    `record_id` index seek on `work_restored_records`.
+        let mut restored_stmt = self.connection.prepare_cached(
+            "SELECT record_id, generation_index FROM work_restored_records
+             WHERE +work_id = ?1 AND record_id >= ?2 AND record_id < ?3
+             ORDER BY generation_index",
+        )?;
+        let restored_rows: Vec<(String, i64)> = restored_stmt
+            .query_map(params![work_id_str, lower, upper.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        super::cost::sql("lookup_full_id_restored_records", &restored_stmt);
+        for (restored_id_str, generation_index) in restored_rows {
+            let restored_id = parse_record_id(restored_id_str)?;
+            let record: RestoredRecord =
+                load_typed_work_object(&self.connection, &restored_id, "work_restored_record")?;
+            if record.work_id == work_id && record.project_id == *project {
+                let record = Arc::new(record);
+                let generation = usize::try_from(generation_index)
+                    .map_err(|_| invalid("restored generation is negative"))?;
+                for idx in 1..=record.history.notes.len() {
+                    let member = RestoredMember::Note(idx);
+                    let address = WorkRecordAddress {
+                        hash: restored_id.clone(),
+                        member: Some(member),
+                    };
+                    let note = &record.history.notes[idx - 1];
+                    local_matches.push(WorkRecordIndex {
+                        locator: address.locator(64),
+                        original_id: None,
+                        address,
+                        order: WorkRecordOrder {
+                            layer: 0,
+                            generation,
+                            position: i64::try_from(idx - 1)
+                                .map_err(|_| invalid("member position overflow"))?,
+                        },
+                        record_family: inherited_note_family(note),
+                        family: "restored".into(),
+                        object_kind: "work_restored_record".into(),
+                        restored: Some(Arc::clone(&record)),
+                        shared: None,
+                    });
+                }
+            }
+        }
+        let mut planning_stmt = self.connection.prepare_cached(
+            "SELECT record_id, position, document_json
+             FROM work_task_sync_planning_members INDEXED BY work_task_sync_planning_members_record
+             WHERE project_id = ?1
+               AND work_id = ?2
+               AND record_id >= ?3
+               AND record_id < ?4
+               AND document_json IS NOT NULL",
+        )?;
+        let planning_records: Vec<(String, i64, Vec<u8>)> = planning_stmt
+            .query_map(
+                params![project.0, work_id_str, lower, upper.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        super::cost::sql("lookup_full_id_planning_records", &planning_stmt);
+        for (planning_record_str, position, document_json) in planning_records {
+            let document: crate::task_sync::TaskDocument = serde_json::from_slice(&document_json)?;
+            if document.notes.is_empty() {
+                continue;
+            }
+            let planning_record_id = parse_record_id(planning_record_str.clone())?;
+            let mut admitted_stmt = self.connection.prepare_cached(
+                "SELECT record_id, note_index, note_json
+                 FROM work_task_sync_admitted_notes
+                 WHERE project_id = ?1
+                   AND work_id = ?2
+                   AND note_id = ?3",
+            )?;
+            let mut planning_rows = Vec::new();
+            for doc_note in &document.notes {
+                let row: Option<(String, i64, Vec<u8>)> = admitted_stmt
+                    .query_row(
+                        params![project.0, work_id_str, doc_note.id.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                #[cfg(test)]
+                super::cost::sql("lookup_full_id_planning_admitted_notes", &admitted_stmt);
+                if let Some((admitted_record_id, admitted_index, admitted_json)) = row
+                    && admitted_record_id == planning_record_str
+                {
+                    if super::task_sync::shared::lookup_initial_origin_note(
+                        &self.connection,
+                        item,
+                        &doc_note.id,
+                    )?
+                    .is_some()
+                    {
+                        continue;
+                    }
+                    let native: bool = self.connection.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM ({}) notes WHERE notes.hash=?2)",
+                            super::notes::NOTE_OBJECTS
+                        ),
+                        params![work_id_str, doc_note.id.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    if native {
+                        continue;
+                    }
+                    planning_rows.push((doc_note.id.clone(), admitted_index, admitted_json));
+                }
+            }
+            planning_rows.sort_by_key(|(_, admitted_index, _)| *admitted_index);
+            for (note_id, admitted_index, admitted_json) in planning_rows {
+                let index = usize::try_from(admitted_index)
+                    .map_err(|_| invalid("admitted note first-admission index is negative"))?;
+                let note: crate::task_sync::notes::SharedNote =
+                    serde_json::from_slice(&admitted_json)?;
+                let address = WorkRecordAddress {
+                    hash: planning_record_id.clone(),
+                    member: Some(RestoredMember::SharedNote(index + 1)),
+                };
+                local_matches.push(WorkRecordIndex {
+                    locator: address.locator(64),
+                    original_id: Some(note_id),
+                    address: address.clone(),
+                    order: WorkRecordOrder {
+                        layer: 1,
+                        generation: 0,
+                        position,
+                    },
+                    record_family: WorkRecordFamily::Notes,
+                    family: "reported".into(),
+                    object_kind: super::task_sync::folder::IMPORT_PLANNING_KIND.into(),
+                    restored: None,
+                    shared: Some(SharedNoteRecord {
+                        project: project.clone(),
+                        work: work_id,
+                        address,
+                        note,
+                    }),
+                });
+            }
+        }
+
+        // 3. Keyed admitted shared-note alias matches (initial origin + late admitted).
+        //    Suppress self-echoes when this host already holds the exact native
+        //    note/observation/gate with the same full ID, while preserving
+        //    ambiguity if a distinct legacy 64-hex local record shares a 32-hex
+        //    prefix (`row.address.hash != *id`).
+        let mut alias_matches = Vec::new();
+        let exact_native_match = local_matches
+            .iter()
+            .any(|row| row.address.member.is_none() && row.address.hash == *id);
+        let mut in_origin = exact_native_match;
+        if !exact_native_match
+            && let Some((origin_record_id, idx, origin_note_count)) =
+                super::task_sync::shared::lookup_initial_origin_note(&self.connection, item, id)?
+        {
+            in_origin = true;
+            let record: RestoredRecord = load_typed_work_object(
+                &self.connection,
+                &origin_record_id,
+                "work_restored_record",
+            )?;
+            if record.work_id == work_id
+                && record.project_id == *project
+                && record.history.notes.len() == origin_note_count
+            {
+                let note = &record.history.notes[idx];
+                let member = RestoredMember::Note(idx + 1);
+                let address = WorkRecordAddress {
+                    hash: origin_record_id,
+                    member: Some(member),
+                };
+                let generation = record.generation_index;
+                alias_matches.push(WorkRecordIndex {
+                    locator: address.locator(64),
+                    original_id: Some(id.clone()),
+                    address,
+                    order: WorkRecordOrder {
+                        layer: 0,
+                        generation,
+                        position: i64::try_from(idx)
+                            .map_err(|_| invalid("member position overflow"))?,
+                    },
+                    record_family: inherited_note_family(note),
+                    family: "restored".into(),
+                    object_kind: "work_restored_record".into(),
+                    restored: Some(Arc::new(record)),
+                    shared: None,
+                });
+            }
+        }
+        if !in_origin {
+            use rusqlite::OptionalExtension as _;
+            let late: Option<(String, i64, Vec<u8>, i64)> = self
+                .connection
+                .prepare_cached(
+                    "SELECT admitted.record_id, admitted.note_index, admitted.note_json, entry.position
+                     FROM work_task_sync_admitted_notes AS admitted
+                     JOIN work_feed_entries AS entry
+                       ON entry.feed_kind = 'project'
+                      AND entry.feed_id = admitted.project_id
+                      AND entry.object_id = admitted.record_id
+                     WHERE admitted.project_id = ?1
+                       AND admitted.work_id = ?2
+                       AND admitted.note_id = ?3
+                     LIMIT 1",
+                )?
+                .query_row(params![project.0, work_id_str, id.as_str()], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((record_str, admitted_index, admitted_json, position)) = late {
+                let record = parse_record_id(record_str)?;
+                let index = usize::try_from(admitted_index)
+                    .map_err(|_| invalid("admitted note first-admission index is negative"))?;
+                let note: crate::task_sync::notes::SharedNote =
+                    serde_json::from_slice(&admitted_json)?;
+                if note.id != *id {
+                    return Err(invalid("admitted note record differs from note identity"));
+                }
+                let address = WorkRecordAddress {
+                    hash: record,
+                    member: Some(RestoredMember::SharedNote(index + 1)),
+                };
+                alias_matches.push(WorkRecordIndex {
+                    locator: address.locator(64),
+                    original_id: Some(id.clone()),
+                    address: address.clone(),
+                    order: WorkRecordOrder {
+                        layer: 1,
+                        generation: 0,
+                        position,
+                    },
+                    record_family: WorkRecordFamily::Notes,
+                    family: "reported".into(),
+                    object_kind: super::task_sync::folder::IMPORT_PLANNING_KIND.into(),
+                    restored: None,
+                    shared: Some(SharedNoteRecord {
+                        project: project.clone(),
+                        work: work_id,
+                        address,
+                        note,
+                    }),
+                });
+            }
+        }
+        Ok((local_matches, alias_matches))
+    }
+
+    /// Keyed check for whether `prefix` (8–64 lowercase hex) matches a local-only
+    /// history record on THIS task without enumerating the history window.
+    pub(crate) fn task_has_history_prefix(
+        &self,
+        project: &ProjectId,
+        work_id: WorkId,
+        prefix: &str,
+    ) -> Result<bool, StoreError> {
+        let work_id_str = work_id.0.to_string();
+        let upper = hex_prefix_upper_bound(prefix);
+        let event_match: bool = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM work_feed_entries
+                     WHERE feed_kind = 'project'
+                       AND feed_id = ?1
+                       AND object_id >= ?2
+                       AND object_id < ?3
+                       AND object_kind = 'work_event'
+                       AND work_id = ?4
+                 )",
+            )?
+            .query_row(
+                params![project.0, prefix, upper.as_str(), work_id_str],
+                |row| row.get(0),
+            )?;
+        if event_match {
+            return Ok(true);
+        }
+        let mut restored_history_stmt = self.connection.prepare_cached(
+            "SELECT record_id FROM work_restored_records
+             WHERE +work_id = ?1 AND record_id >= ?2 AND record_id < ?3",
+        )?;
+        let restored_ids: Vec<String> = restored_history_stmt
+            .query_map(params![work_id_str, prefix, upper.as_str()], |row| {
+                row.get(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        super::cost::sql("lookup_full_id_history_restored", &restored_history_stmt);
+        for stored in restored_ids {
+            let record_id = parse_record_id(stored)?;
+            let record: RestoredRecord =
+                load_typed_work_object(&self.connection, &record_id, "work_restored_record")?;
+            if record.work_id == work_id
+                && record.project_id == *project
+                && (!record.history.events.is_empty() || record.history.completion.is_some())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn work_record_index(
         &self,
         project: &ProjectId,
@@ -584,13 +1008,29 @@ impl SqliteStore {
         let mut indexed =
             WorkRecordReader::new(&self.connection).work_record_index(project, work_id, kind)?;
         let item = load_work_item(&self.connection, work_id)?;
-        for member in super::task_sync::shared::additional_notes(&self.connection, &item)? {
+        let shared = super::task_sync::shared::shared_note_index(&self.connection, &item)?;
+        if let Some((origin_record_id, origin_note_ids)) = shared.initial_origin {
+            for entry in &mut indexed {
+                if entry.address.hash == origin_record_id
+                    && let Some(RestoredMember::Note(index)) = entry.address.member
+                    && let Some(record) = entry.restored.as_deref()
+                    && record.history.notes.len() == origin_note_ids.len()
+                    && let Some(original) =
+                        index.checked_sub(1).and_then(|i| origin_note_ids.get(i))
+                {
+                    entry.original_id = Some(original.clone());
+                }
+            }
+        }
+        for member in shared.additional {
             let address = WorkRecordAddress {
                 hash: member.record,
                 member: Some(RestoredMember::SharedNote(member.index)),
             };
+            let original_id = Some(member.note.id.clone());
             indexed.push(WorkRecordIndex {
                 locator: address.locator(64),
+                original_id,
                 address: address.clone(),
                 order: WorkRecordOrder {
                     layer: 1,
@@ -747,6 +1187,19 @@ fn inherited_content(
             }
         }
     })
+}
+
+/// Computes the tight exclusive upper bound for a non-empty lowercase hex
+/// prefix under SQLite's `BINARY` collation (`'0'..='9'`, `'a'..='f'`).
+/// Incrementing the final ASCII byte (`<= 0x66`) always yields a valid ASCII
+/// byte (`':'` after `'9'`, `'g'` after `'f'`) strictly above every string
+/// sharing `prefix` and strictly below every greater hex string.
+fn hex_prefix_upper_bound(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    if let Some(last) = bytes.last_mut() {
+        *last = last.saturating_add(1);
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| format!("{prefix}\u{7f}"))
 }
 
 fn parse_record_id(raw: String) -> Result<ObjectId, StoreError> {

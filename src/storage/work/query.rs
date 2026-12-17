@@ -54,9 +54,8 @@ pub(in crate::storage) use activity::{
 };
 pub(in crate::storage) use activity::{
     LifecycleBoundaryEntry, canonical_work_event_records_for_item,
-    canonical_work_event_records_with_positions_for_item, completion_lifecycle_events_for_item,
-    latest_completion_lifecycle_event_with_position_for_item, validate_lifecycle_boundary_entries,
-    verify_completion_lifecycle_events_against_durable,
+    completion_lifecycle_events_for_item, latest_completion_lifecycle_event_with_position_for_item,
+    latest_verified_completion_event_for_item, validate_lifecycle_boundary_entries,
 };
 pub(in crate::storage) use references::{resolve_work_id_on, resolve_work_ref_on};
 /// Test builds observe the executed statement, rather than estimating SQL work.

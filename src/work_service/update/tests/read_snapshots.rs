@@ -240,6 +240,7 @@ fn a_note_receipt_reads_its_guidance_and_obligations_from_one_commit() {
     let (_directory, service, database, work) = claimed_root("snapshot-note-receipt");
     let reader = SqliteStore::open(&database).expect("reader store");
     let capture = WorkNoteCapture {
+        decision: false,
         non_holder: false,
         evidence: ObjectId::from_canonical_bytes(b"snapshot note evidence"),
         checkpoint: None,

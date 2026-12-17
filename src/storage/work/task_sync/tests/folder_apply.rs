@@ -46,6 +46,7 @@ fn document(title: &str, parent: Option<WorkId>) -> TaskDocument {
         disposal_reason: None,
         completion: None,
         notes: Vec::new(),
+        decisions: Vec::new(),
         activity: std::collections::BTreeMap::default(),
     }
 }
@@ -1027,6 +1028,11 @@ fn folder_removal_is_one_run_free_disposal_and_preserves_history() {
                 | "work_task_sync_planning_members"
                 | "work_task_sync_admitted_notes"
                 | "work_completion_episode_bounds"
+                | "work_activity_events"
+                | "work_activity_excluded_counts"
+                | "work_note_excluded_counts"
+                | "work_task_sync_folder_head_dirty_tasks"
+                | "work_task_sync_folder_head_profiles"
         ) || name.starts_with("work_catalog_fts")
         {
             continue;

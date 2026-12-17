@@ -367,16 +367,16 @@ pub(in crate::storage) fn durable_episode_bounds(
     connection: &Connection,
     work_id: WorkId,
 ) -> Result<Option<DurableEpisodeBounds>, StoreError> {
-    let row = connection
-        .prepare_cached(
-            "SELECT has_restored, inherited_restored_count,
-                    latest_restored_generation, latest_restored_record_id,
-                    max_explicit_episode, untagged_episode_slots, restored_note_total,
-                    native_completed, native_lifecycle_count,
-                    latest_lifecycle_position, latest_lifecycle_event_id
-             FROM work_completion_episode_bounds
-             WHERE work_id = ?1",
-        )?
+    let mut stmt = connection.prepare_cached(
+        "SELECT has_restored, inherited_restored_count,
+                latest_restored_generation, latest_restored_record_id,
+                max_explicit_episode, untagged_episode_slots, restored_note_total,
+                native_completed, native_lifecycle_count,
+                latest_lifecycle_position, latest_lifecycle_event_id
+         FROM work_completion_episode_bounds
+         WHERE work_id = ?1",
+    )?;
+    let row = stmt
         .query_row([work_id.0.to_string()], |row| {
             Ok((
                 row.get::<_, i64>(0)? != 0,
@@ -393,6 +393,8 @@ pub(in crate::storage) fn durable_episode_bounds(
             ))
         })
         .optional()?;
+    #[cfg(test)]
+    super::super::cost::sql("durable_episode_bounds", &stmt);
     row.map(
         |(
             has_restored,

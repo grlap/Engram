@@ -136,7 +136,7 @@ impl TaskComparisonOutput {
                 "comparisons name different incoming commits"
             );
             if !group.overlaps.contains_key(&overlap.task) {
-                budget.charge(overlap, false)?;
+                budget.charge(overlap)?;
             }
         }
         group.budget = budget;
@@ -272,7 +272,7 @@ fn read_overlaps<'de, D: serde::Deserializer<'de>>(
             let mut budget = ComparisonBudget::default();
             let mut overlaps = Vec::new();
             while let Some(overlap) = sequence.next_element()? {
-                budget.charge(&overlap, false).map_err(de::Error::custom)?;
+                budget.charge(&overlap).map_err(de::Error::custom)?;
                 overlaps.push(overlap);
             }
             Ok(overlaps)
@@ -300,7 +300,7 @@ impl fmt::Display for ComparisonLimit {
 impl std::error::Error for ComparisonLimit {}
 
 impl ComparisonBudget {
-    pub(crate) fn charge(&mut self, overlap: &TaskTextOverlap, inline: bool) -> Result<()> {
+    pub(crate) fn charge(&mut self, overlap: &TaskTextOverlap) -> Result<()> {
         let mut sizes = self.side_bytes;
         let rows = self.rows + 1;
         ensure!(
@@ -326,14 +326,6 @@ impl ComparisonBudget {
                 ComparisonLimit("task resolution operands exceed 256 MiB on one side")
             );
         }
-        // Inline receipts use single-line escaping. Bound its worst-case
-        // expansion before keeping any operand for subsequent rendering.
-        ensure!(
-            !inline || 6 * (sizes.iter().sum::<usize>() + 256 * rows) <= 16 * 1024 * 1024,
-            ComparisonLimit(
-                "inline task comparisons exceed the receipt budget; use task-sync sync --comparison-dir"
-            )
-        );
         self.side_bytes = sizes;
         self.rows = rows;
         Ok(())
@@ -433,7 +425,7 @@ impl<R: Read> Read for ResolutionInput<R> {
 }
 
 /// Preserve JSON string contents through the single-line terminal renderer.
-pub(crate) fn terminal_json(overlaps: &[TaskTextOverlap]) -> Result<String> {
+pub(crate) fn terminal_json<T: serde::Serialize + ?Sized>(overlaps: &T) -> Result<String> {
     let json = serde_json::to_string(overlaps)?;
     let mut escaped = String::with_capacity(json.len());
     for character in json.chars() {

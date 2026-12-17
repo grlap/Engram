@@ -15,6 +15,7 @@ pub(super) fn disclose(documents: &Documents) -> Result<TaskTree> {
         .filter(|task| {
             notes::restricted(&task.labels)
                 || notes::validate_notes(&task.notes, &task.labels).is_err()
+                || notes::validate_decisions(&task.decisions, &task.labels).is_err()
                 || crate::task_sync::activity::validate_disclosure(&task.activity, &task.labels)
                     .is_err()
         })

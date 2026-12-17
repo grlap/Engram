@@ -188,3 +188,35 @@ pub(crate) struct RecordWorkObservationRequest {
     pub idempotency_key: String,
     pub recorded_at: DateTime<Utc>,
 }
+
+/// Canonical object kind for an explicit portable planning decision.
+pub const WORK_PLANNING_DECISION_KIND: &str = "work_planning_decision";
+
+/// An explicit portable planning decision on open work. It carries no
+/// execution, approval, gate, or acceptance-evidence authority, never enters
+/// `--notes` evidence catalogs, and travels in task planning exchange even
+/// when broad work-note export is off.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPlanningDecision {
+    pub schema_version: u16,
+    pub project_id: ProjectId,
+    pub root_id: WorkId,
+    pub work_id: WorkId,
+    pub sequence: i64,
+    pub body: String,
+    pub actor: ActorContext,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct RecordWorkPlanningDecisionRequest {
+    pub project_id: ProjectId,
+    pub work_id: WorkId,
+    pub expected_work_revision: i64,
+    pub session_id: SessionId,
+    pub body: String,
+    pub actor: ActorContext,
+    pub idempotency_key: String,
+    pub recorded_at: DateTime<Utc>,
+}

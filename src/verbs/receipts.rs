@@ -500,6 +500,7 @@ impl VerbError {
             reason,
             candidates,
             more,
+            kind,
         } = &self.error
         {
             let target = super::record_windows::safe_reference_argument(target);
@@ -509,11 +510,23 @@ impl VerbError {
                     "{more} additional candidate locators omitted; inspect the note windows"
                 ));
             }
-            let mut next = candidates
-                .iter()
-                .map(|locator| format!("engram work show {target} --note {locator}"))
-                .collect::<Vec<_>>();
-            next.push(format!("engram work show {target} --notes"));
+            let next = match kind {
+                crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous => {
+                    let mut commands = candidates
+                        .iter()
+                        .map(|locator| format!("engram work show {target} --note {locator}"))
+                        .collect::<Vec<_>>();
+                    commands.push(format!("engram work show {target} --notes"));
+                    commands
+                }
+                crate::storage::WorkNoteReferenceFailureKind::LocalHistoryOnly => {
+                    vec![format!("engram work show {target} --history")]
+                }
+                crate::storage::WorkNoteReferenceFailureKind::UnavailableRemoteRecord
+                | crate::storage::WorkNoteReferenceFailureKind::UnavailableRestrictedTask => {
+                    Vec::new()
+                }
+            };
             return Guidance { reminders, next };
         }
         let message = self.error.to_string();

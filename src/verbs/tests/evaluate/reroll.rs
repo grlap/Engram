@@ -183,6 +183,7 @@ fn show_full_show_and_next_disclose_the_standing_cause_a_refusal_carries() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work_ref.clone()),
                 text: "correction: the docs are updated".into(),

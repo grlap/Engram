@@ -194,7 +194,7 @@ pub(super) fn inspect_on(
         retained.validate(binding_id, &binding, intent)?;
         retained.documents.clone()
     } else {
-        capture::capture_on(
+        capture::capture_on_without_omissions(
             connection,
             &binding.project,
             &binding.profile,

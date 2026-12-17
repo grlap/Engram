@@ -153,6 +153,7 @@ impl SqliteStore {
         item.active_run_id = None;
         item.revision += 1;
         item.updated_at = request.detached_at;
+        let disposal_reason = reason.clone();
         persist_work_item(&transaction, &item)?;
         append_work_event(
             &transaction,
@@ -177,6 +178,15 @@ impl SqliteStore {
                 actor: request.actor.clone(),
                 created_at: request.detached_at,
             },
+        )?;
+        // Measure after appending the actual `Disposed` event inside the same
+        // transaction (matching native disposal) so any expired-claim
+        // `started` -> `abandoned` activity growth is included in the 1 MiB check.
+        super::super::decision::validate_decision_bearing_lifecycle_transition_on(
+            &transaction,
+            &item,
+            Some(disposal_reason),
+            None,
         )?;
         persist_operation_result(
             &transaction,

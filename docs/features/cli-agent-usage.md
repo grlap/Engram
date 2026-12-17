@@ -384,7 +384,8 @@ engram work claim REF [--ttl SECONDS] [--recover "why"]   # same holder renews; 
 engram work claim --under PARENT [--ttl SECONDS] [--recover "why"]   # hold the parent's next ready child, chosen in ls --ready order and claimed in one transaction
 engram work update REF [--release [--reason "why"] | --blocked "why" | --unblock [--blocker SELECTOR] | --cancel "why" | --reject "why" | --after OTHER | --drop-after OTHER | --waive CHILD --reason "why" | --supersede-with NEW --reason "why" | --assignee A | --priority N | --defer DATE | --accept "criterion"... | --bind POSITION=KIND[:FINGERPRINT]... | --title "..." | --kind KIND | --label L | --unlabel L]
 engram work gate NAME [--work-ref REF] [--failed FAILURE]... [--ref opaque-reference]
-engram work note [REF] "What you found or decided" [--ref path-or-url]
+engram work note [REF] "What you found" [--status] [--ref path-or-url]
+engram work note [REF] "What you decided" --decision
 engram work done ["What was delivered"] [--link POSITION=LOCATOR --link-basis N] [--landed COMMIT --remote R --branch B --pushed-at RFC3339 [--installed-build FINGERPRINT]]
 engram work handoff REF --to SESSION | --accept | --cancel "why"
 engram work remember ("Project note" | --text "Project note") [--key KEY [--revise [--expected-revision N [--append | --section NAME]] [--clear-retires-with]]] [--retires-with local:REF|external:PROJECT#REFERENCE]
@@ -993,12 +994,29 @@ Rules that matter:
   returns the complete body and references, with `body_bytes` in UTF-8, and
   deliberately may exceed 12 KiB. Ambiguous or wrong-item references refuse
   with `work_note_reference_invalid` and candidate locators when available.
+  On a synced task, `show REF --note FULL_ORIGINAL_ID` (MCP
+  `note: FULL_ORIGINAL_ID`, 32 or 64 hex characters) also resolves admitted
+  shared notes and portable planning decisions by their immutable original
+  record ID without changing local member locators; unavailable full IDs are
+  distinguished from malformed syntax and local-only history records without
+  probing other tasks or projects.
   A body too large for a window is represented by `body_omitted: true`, its
   byte size and a `detail` command instead of `summary`/`refs`; its member
   still advances continuation, so it cannot hide older notes. Bodies and
   reference lines are framed as data in text; JSON preserves exact content.
   These existing canonical locators are read-navigation exceptions, not
   execution tokens. No per-note identity is invented for inherited members.
+- Explicit portable planning decisions are authored on open work with
+  `engram work note [REF] "text" --decision` (MCP `note` with
+  `decision: true`), including by non-holders. This text syncs with the task
+  even when broad work-note export is off (`notes_included: false`) and may
+  become public. Repository paths and commit IDs in decision prose are inert
+  planning text; task restrictions (`restricted`, `secret`, `secret-ref`),
+  shareable attribution, and the 64 KiB body limit still apply. `--decision`
+  cannot combine with `--status` or `--ref` (`refs`), never promotes historical
+  notes, and never enters `show --notes` / `--notes --gates`, evidence
+  catalogs, acceptance basis, or execution credit; retrieve it on demand by
+  task and full original ID through `show REF --note ID`.
 - Native verification rows in the notes window and full-note detail carry
   `verification` with `result`, `check_kind`, `source_revision`, and
   `producer_outcome`. Its additive `source_workspace` is the recorded
