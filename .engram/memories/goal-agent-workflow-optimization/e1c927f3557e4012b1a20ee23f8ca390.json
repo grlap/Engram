@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "goal-agent-workflow-optimization",
+    "revision_id": "e1c927f3557e4012b1a20ee23f8ca390",
+    "previous": "405f4b646c18450cb548193e868190cd",
+    "body_sha256": "f4651e8f44b743dc88e380cf63680f2002c45201e3cc3913c855c8383060c8f3",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=xhigh",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-17T00:12:38.358178400Z"
+    }
+  },
+  "body": "Deliver verified results with fewer interruptions, repeated runs and tokens spent on context. Keep questions to Greg short, send them in a regular message and continue independent work.\n\nThe Coordinator assigns work, schedules it and handles operational recovery. The Coordinator routes architectural choices to the responsible Architect without selecting a variant, including through acceptance criteria or review instructions. The Coordinator forwards the question, its impact and any available evidence immediately, then returns to scheduling and unblocking the team. The Architect investigates and compares options. The Architect decides within the agreed scope, records the rationale and verification criteria on the work item and sends the decision directly to the Coder and Coordinator. Only work that depends on that decision waits. The Coder owns routine implementation choices. Decisions reserved to the human owner stay with that owner. This adds no approval step. Use one responsible Architect for a shared decision across projects and involve the counterpart in review.\n\nKeep current priorities, staffing and queues on work items. For role references see `.agents/skills/team-roles/SKILL.md`. The older role and recovery references in revision 11 are unavailable on Central.\n\nTermAl Architect relayed Greg’s throughput goal on 16 Dec 2026 (Central mailbox 4f66e621-6608-43e9-8e36-46156b2d082d, #85). Aim for an average of one integrated PR per hour in each project separately. Keep a reviewed candidate ready before the FULL slot frees. Split a change only when each part delivers an independently useful outcome. If a Medium finding remains after the third completed review round, the Coder brings it directly to the responsible Architect for a scope decision, even when the changed paths are identical. Record the decision on the item. Critical and High findings require fixes. Keep both required reviews and all existing landing rules. A scope decision cannot defer a Medium or waive a required check."
+}

@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the exact standalone Markdown Architect role clarification at a43c2c78, installed the matching Engram build on Central and sent the complete published commit to both project Architects. Carried one-file diff identical to independently reviewed 986c0b45. Engram Architect decision, Greg wording notice and Merger (c) bound to the exact scope. Independent evaluation 10c5e6943b004dba88edff438c1dc0dd passed 2/2 on the unchanged clean landed source in attempt 2. Earlier attempt was refused after late source observation; it did not supply the verdict. Evidence ee9d2ec78f2747f699bab0dcb114cba4. Markdown-only validation relied on the two reviews, with no focused/link/FULL gate.",
+    "completed_at": "2026-12-16T18:30:17.584551700Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

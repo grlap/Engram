@@ -1,0 +1,29 @@
+{
+  "id": "01a282e9-c3a5-7041-a79f-37190ac5921a",
+  "external_ref": null,
+  "title": "Clear large-future Clippy advisories in Windows data-branch tests",
+  "outcome": "Resolve the Windows data-branch test large_futures advisories observed in the exact C2/C3 R6 Windows FULL while preserving test coverage and behavior.",
+  "acceptance": [
+    "The corresponding Windows Clippy check no longer emits the 15 recorded large_futures diagnostics.",
+    "The affected Windows data-branch tests retain behavior and pass their focused checks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "clippy",
+    "task-sync",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,30 @@
+{
+  "id": "01a2801c-3ec9-7870-a8b6-d67d08b83553",
+  "external_ref": null,
+  "title": "Give the sync caller an operational result without piping exchange output through an agent",
+  "outcome": "One ordinary sync invocation should tell an agent what applied, what remains unresolved and what was published without a separate log reader or another import. Keep all exchanged text outside the model. Reuse the supported short command and existing service rather than introducing a separate exchange.",
+  "acceptance": [
+    "A supported content-free CLI result covers success, unchanged, held, withheld, refused, conflict, interrupted recovery and retry. Report local application separately from Git publication, distinguish a skipped push from one attempted, and use explicit unknown when no reliable observation exists. Do not infer application from equal heads or remote advancement from a successful push alone.",
+    "Project only typed statuses, counts and necessary identifiers on both output streams. Keep free-form details, task and memory fields, paths, command echoes and raw Git and error messages out. Handle multiple conflicts by selecting one ticket ID at a time with the supported continuation. Preserve a compatible route for existing callers. Do not inspect or filter the exchanged content.",
+    "Use synthetic checks with known distinct sentinels on both streams and a real retry. Verify that successful batches do not enumerate their members. No additional scan, replay, network roundtrip or operator inspection for the common success path. Document the operator invocation."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 1,
+  "labels": [
+    "agent-ergonomics",
+    "cli",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

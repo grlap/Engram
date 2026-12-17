@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Central original X0 completed on clean published ccc28d97 after independent_session 9d690c90557a47cbbbddf56c46ea68c3 passed all three criteria. Original isolated integration fixtures and read-only source evidence establish selected addition recovery without object M, preserved identity/relationships/live-local state and later edits, clean rerun, guarded missing/different input, and bounded documented fallback. Exact DL560 2/2 and 10/10 and WinB launcher FULL PASS retained as attributed judgment evidence, with host credit not transferred. Central held no DL560 claim, ran no tests or live exchange. STOP #61 unchanged. See 875531a6aa704e07a2d2eb3c62eeb878, a52ad2bde1c7415eb7048e52e5e70939 and landing 2505179c941d4c55a580af95bf2e6d1f.",
+    "completed_at": "2026-12-16T22:30:07.493869300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
