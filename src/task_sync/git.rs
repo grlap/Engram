@@ -20,7 +20,9 @@ pub(crate) use delta::{
     read_legacy_writes, read_unmerged_task_text_in_env, require_immutable_memory_revisions,
     require_sole_parent, task_path,
 };
-pub(crate) use delta::{ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at};
+pub(crate) use delta::{
+    ImportTaskSelection, read_choice_tasks_at, read_import_task_selection, read_tasks_with_sizes_at,
+};
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;
 pub(crate) use evidence::read_selected_evidence_remaining;

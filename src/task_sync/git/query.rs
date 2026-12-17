@@ -10,6 +10,12 @@ use std::{
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
+// A resolution commit can name every task in the folder. Allow a space
+// and one hyphenated UUID per task in addition to the usual header and
+// message budget. Snapshot admission and choice verification both use
+// cat-file commit. Leave other queries and stderr at their existing limits.
+const MAX_COMMIT_BYTES: u64 = MAX_BYTES + 37 * super::super::directory::MAX_TASKS as u64;
+
 /// The output limit of a listing that names folder paths: two records for
 /// each of the 100,000 tasks a folder may hold, such as a diff's old and new
 /// side or a status that lists a deleted file beside an untracked one, of at
@@ -106,7 +112,10 @@ pub(crate) fn run_observed(
         input.map(|bytes| (bytes, MAX_BYTES)),
         bound,
         StderrPolicy::ErrorOnly,
-        MAX_BYTES,
+        match args {
+            ["cat-file", "commit", _] => MAX_COMMIT_BYTES,
+            _ => MAX_BYTES,
+        },
     )
 }
 

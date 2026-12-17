@@ -181,21 +181,91 @@ pub(in crate::storage) fn revised_completion_text(
         item,
         original,
         &verified_durable_bounds,
+        retained_with_notes_and_position(connection, item, false)?,
     )
 }
 
-pub(in crate::storage) fn revised_completion_text_with_verified_bounds(
+/// Both sides of an ordinary conflict have recorded their own completion
+/// before the verified merge can replace it. Require that losing basis in
+/// this episode. The first member after completion can instead be a late
+/// confirmation of an export captured before the task was reopened.
+fn has_completion_basis(
+    connection: &Connection,
+    item: &WorkItem,
+    original: &crate::WorkGraphSnapshotCompletion,
+    actor: &crate::task_sync::SharedActor,
+    start: i64,
+    before: i64,
+) -> Result<bool, StoreError> {
+    let mut statement = connection.prepare_cached(COMPLETION_PLANNING_MEMBERS_BOUNDED_SQL)?;
+    let mut rows = statement.query(rusqlite::params![
+        item.project_id.0,
+        item.work_id.0.to_string(),
+        start,
+        before,
+    ])?;
+    while let Some(row) = rows.next()? {
+        let Some(bytes) = row.get::<_, Option<Vec<u8>>>(1)? else {
+            continue;
+        };
+        let document: TaskDocument = serde_json::from_slice(&bytes)?;
+        if let Some(completion) = document.completion
+            && completion.completed_at == original.completed_at
+            && &completion.actor == actor
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Only exchange reads project the agent's choice.
+pub(super) fn completion_for_exchange(
+    connection: &Connection,
+    item: &WorkItem,
+    original: &crate::WorkGraphSnapshotCompletion,
+    verified: &super::super::VerifiedDurableEpisodeBounds,
+    latest_lifecycle: Option<i64>,
+) -> Result<super::SharedCompletion, StoreError> {
+    let retained = retained_with_notes_and_position(connection, item, false)?;
+    let actor = crate::task_sync::SharedActor::from_actor(&original.actor);
+    if let Some((document, Some(position))) = &retained
+        && latest_lifecycle.is_none_or(|last| *position > last)
+        && let Some(selected) = &document.completion
+        && (selected.completed_at != original.completed_at || selected.actor != actor)
+        && has_completion_basis(
+            connection,
+            item,
+            original,
+            &actor,
+            latest_lifecycle.unwrap_or(0),
+            *position,
+        )?
+    {
+        return Ok(selected.clone());
+    }
+    let revised = revised_completion_text_with_verified_bounds(
+        connection, item, original, verified, retained,
+    )?;
+    Ok(super::SharedCompletion {
+        summary: revised.unwrap_or_else(|| original.summary.clone()),
+        completed_at: original.completed_at,
+        actor,
+    })
+}
+
+fn revised_completion_text_with_verified_bounds(
     connection: &Connection,
     item: &WorkItem,
     original: &crate::WorkGraphSnapshotCompletion,
     verified_durable_bounds: &super::super::query::VerifiedDurableEpisodeBounds,
+    retained: Option<(TaskDocument, Option<i64>)>,
 ) -> Result<Option<String>, StoreError> {
     // Enforce the caller's verified-bounds token covers this work item.
     let _ = verified_durable_bounds.bounds_for(item.work_id)?;
     if item.lifecycle != crate::WorkLifecycle::Completed {
         return Ok(None);
     }
-    let retained = retained_with_notes_and_position(connection, item, false)?;
     let (shared, candidate_pos) = match retained {
         Some((task, pos)) => (task.completion, pos),
         None => (None, None),
@@ -289,9 +359,11 @@ pub(in crate::storage) fn revised_completion_text_with_episodes(
     original: &crate::WorkGraphSnapshotCompletion,
     episodes: &[CompletionEpisode],
 ) -> Result<Option<String>, StoreError> {
-    let shared = retained_with_notes(connection, item, false)?.and_then(|task| task.completion);
+    let retained = retained_with_notes_and_position(connection, item, false)?;
+    let (shared, position) =
+        retained.map_or((None, None), |(task, position)| (task.completion, position));
     let original_actor = crate::task_sync::SharedActor::from_actor(&original.actor);
-    let current_episode_last = episodes
+    let current_episode = episodes
         .iter()
         .enumerate()
         .rev()
@@ -303,8 +375,9 @@ pub(in crate::storage) fn revised_completion_text_with_episodes(
                     .completion_episode
                     .is_none_or(|tag| ep.episode_id(*idx) == tag)
         })
-        .and_then(|(_, ep)| ep.revisions.last());
-    if let Some(last) = current_episode_last
+        .map(|(_, ep)| ep);
+    if let Some(episode) = current_episode
+        && let Some(last) = episode.revisions.last()
         && last.summary != original.summary
     {
         let Some(shared_comp) = shared.as_ref() else {
@@ -312,10 +385,15 @@ pub(in crate::storage) fn revised_completion_text_with_episodes(
                 "retained shared task baseline disagrees with admitted planning completion",
             ));
         };
-        if shared_comp.completed_at != original.completed_at
-            || shared_comp.actor != original_actor
-            || shared_comp.summary != last.summary
-        {
+        // A later choice of the other completion does not undo a text
+        // correction already admitted for the native episode. Graph snapshots
+        // keep that episode's own text, never the peer's actor or summary.
+        let other_completion = shared_comp.completed_at != original.completed_at
+            || shared_comp.actor != original_actor;
+        if other_completion && position.is_some_and(|p| p > episode.start_position) {
+            return Ok(Some(last.summary.clone()));
+        }
+        if other_completion || shared_comp.summary != last.summary {
             return Err(super::invalid(
                 "retained shared task baseline disagrees with admitted planning completion",
             ));

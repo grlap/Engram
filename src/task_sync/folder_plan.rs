@@ -387,7 +387,14 @@ pub fn plan_selected(
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     membership: &BTreeSet<WorkId>,
 ) -> Result<DeltaPlan, StoreError> {
-    plan_selected_preserving(project, current, changes, membership, &BTreeSet::new())
+    plan_selected_preserving(
+        project,
+        current,
+        changes,
+        membership,
+        &BTreeSet::new(),
+        None,
+    )
 }
 
 /// Classify the peer's own document, using only its shared fields for tasks
@@ -398,6 +405,7 @@ pub(crate) fn plan_selected_preserving(
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     membership: &BTreeSet<WorkId>,
     preserve_planning: &BTreeSet<WorkId>,
+    completion_choices: Option<&BTreeMap<WorkId, super::SharedCompletion>>,
 ) -> Result<DeltaPlan, StoreError> {
     if current.len() > 200_000 || changes.len() > 200_000 || membership.len() > 200_000 {
         return Err(
@@ -427,7 +435,20 @@ pub(crate) fn plan_selected_preserving(
                     ..TaskChange::default()
                 }))
             }
-            (Some(held), Some(next)) => compare(held, next)?,
+            (Some(held), Some(next)) => {
+                if let Some(previous) = completion_choices.and_then(|choices| choices.get(id)) {
+                    // The caller verified the competing versions in Git. Check the
+                    // losing version against the actual store under its writer.
+                    // Compare every other field under the usual admission rules.
+                    if held.completion.as_ref() != Some(previous) {
+                        return Err(TaskSyncRefusal::DivergentPlanning
+                            .invalid(format!("completion changed while resolving task {}", id.0)));
+                    }
+                    compare_fields(held, next, true)?
+                } else {
+                    compare(held, next)?
+                }
+            }
             (None, Some(_)) => TaskDelta::Added,
             (Some(_), None) if membership.contains(id) => TaskDelta::Deleted,
             (_, None) => {
@@ -444,6 +465,14 @@ pub(crate) fn plan_selected_preserving(
 }
 
 fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, StoreError> {
+    compare_fields(held, incoming, false)
+}
+
+fn compare_fields(
+    held: &TaskDocument,
+    incoming: &TaskDocument,
+    completion_chosen: bool,
+) -> Result<TaskDelta, StoreError> {
     macro_rules! changed_fields {
         ($($field:ident => $name:ident),+ $(,)?) => {
             [$((TaskField::$name, *$field != incoming.$field)),+]
@@ -528,15 +557,16 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
                 | crate::WorkLifecycle::Completed,
             ) => false,
         };
-    let completion_text_changed = held.lifecycle == crate::WorkLifecycle::Completed
+    let shared_completion_changed = held.lifecycle == crate::WorkLifecycle::Completed
         && incoming.lifecycle == crate::WorkLifecycle::Completed
         && completion
             .as_ref()
             .zip(incoming.completion.as_ref())
             .is_some_and(|(before, after)| {
-                before.completed_at == after.completed_at
-                    && before.actor == after.actor
-                    && before.summary != after.summary
+                completion_chosen
+                    || (before.completed_at == after.completed_at
+                        && before.actor == after.actor
+                        && before.summary != after.summary)
             });
     let unsupported = changed_fields![
         external_ref => ExternalRef,
@@ -553,7 +583,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
     .into_iter()
     .filter_map(|(field, changed)| {
         (changed
-            && !(completion_text_changed && field == TaskField::Completion)
+            && !(shared_completion_changed && field == TaskField::Completion)
             && !(reported_completion
                 && matches!(field, TaskField::Lifecycle | TaskField::Completion))
             && !((reported_disposal || shared_disposal)
@@ -577,7 +607,7 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
     };
     let relations = compare_relations(held, incoming);
     let shared =
-        *notes != incoming.notes || *activity != incoming.activity || completion_text_changed;
+        *notes != incoming.notes || *activity != incoming.activity || shared_completion_changed;
     if unsupported.is_empty()
         && scalar.is_empty()
         && relations.is_empty()

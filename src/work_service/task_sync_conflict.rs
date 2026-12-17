@@ -3079,7 +3079,7 @@ where
     let envelope_bytes = files
         .get("project.json")
         .context("resolved conflict directory is missing .engram/project.json")?;
-    ensure_no_conflict_markers("project.json", envelope_bytes)?;
+    ensure_no_conflict_markers(state, "project.json", envelope_bytes)?;
     let envelope = directory::folder_basis_from_bytes(envelope_bytes)
         .context("parsing resolved .engram/project.json")?;
     ensure!(
@@ -3106,11 +3106,11 @@ where
         if matches!(relative.as_str(), ".gitignore" | ".gitattributes")
             || relative.starts_with("tasks/")
         {
-            ensure_no_conflict_markers(relative, bytes)?;
+            ensure_no_conflict_markers(state, relative, bytes)?;
             continue;
         }
         if relative.starts_with("memories/") {
-            ensure_no_conflict_markers(relative, bytes)?;
+            ensure_no_conflict_markers(state, relative, bytes)?;
             has_memory_files = true;
         }
     }
@@ -3124,6 +3124,14 @@ where
     let planned_tree =
         build_tree_from_admitted_paths(code_checkout, &admin_dir, None, &admitted).await?;
     let parents = [state.local_parent.as_str(), state.incoming_parent.as_str()];
+    let message = super::task_sync_completion::message(
+        code_checkout,
+        common_git_dir,
+        state,
+        &planned_tree,
+        &admitted,
+    )
+    .await?;
     let planned_merge = commit_tree_in(
         code_checkout,
         &planned_tree,
@@ -3132,7 +3140,7 @@ where
         } else {
             &parents
         },
-        "Merge shared project task data",
+        &message,
     )
     .await?;
 
@@ -3366,17 +3374,45 @@ fn is_conflict_marker_line(line: &str) -> bool {
     }
 }
 
-fn ensure_no_conflict_markers(relative: &str, bytes: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(bytes)
-        .with_context(|| format!("resolved file .engram/{relative} is not valid UTF-8"))?;
-    for line in text.lines() {
-        if is_conflict_marker_line(line) {
-            bail!(
-                "resolved file .engram/{relative} still contains Git conflict markers; resolve all markers and retry"
-            );
+/// Only a task recorded at conflict opening may be identified on private stderr.
+#[derive(Debug, thiserror::Error)]
+#[error("The file for task {task} {reason}. conflict_id={conflict_id} Retry with `{retry}`")]
+pub(super) struct UnresolvedTaskFile {
+    task: uuid::Uuid,
+    reason: &'static str,
+    conflict_id: String,
+    retry: String,
+}
+
+fn ensure_no_conflict_markers(
+    state: &SyncConflictState,
+    relative: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let reason = match std::str::from_utf8(bytes) {
+        Err(_) => "is not valid UTF-8",
+        Ok(text) if text.lines().any(is_conflict_marker_line) => {
+            "still contains Git conflict markers. Resolve all markers before retrying"
         }
+        Ok(_) => return Ok(()),
+    };
+    let path = format!(".engram/{relative}");
+    if let Ok(id) = git::task_path(&path)
+        && (state.conflicted_paths.contains(&path)
+            || state
+                .additional_task_conflicts
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&id)))
+    {
+        return Err(UnresolvedTaskFile {
+            task: id.0,
+            reason,
+            conflict_id: state.conflict_id.clone(),
+            retry: state.resolve_command(false),
+        }
+        .into());
     }
-    Ok(())
+    bail!("resolved file {path} {reason}")
 }
 
 /// Extract conflicted path list from `git merge-tree --write-tree --name-only -z`

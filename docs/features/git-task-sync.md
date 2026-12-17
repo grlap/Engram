@@ -224,6 +224,39 @@ untouched. For task edits, load only the reported conflicting ticket, one
 task ID at a time, and edit it as plain text in the isolated directory
 without committing.
 
+If both stores independently completed the same shared open task and the two Git
+parents conflict on its file, check the work and evidence before resolving
+the conflict. For that task UUID, copy the
+`completion.actor` and `completion.completed_at` together from one of the
+two reported parents. You can edit the summary and other permitted text.
+Preserve unrelated edits. A mixed or invented identity fails before
+publication. Correct the file and repeat the printed resolution command
+when the removal-authorization rule permits retry.
+
+The same editor can show a released hold on another task. Resolve each
+file separately. If the peer completed a held task, keep its completed
+state and identity. Restoring the open copy or deleting the file cannot
+reopen it. A row shown for graph validation alone cannot replace the
+incoming completion identity. Only a conflict between
+the two Git versions of that task can carry a completion choice. Each
+merge base must show the task open. A title conflict cannot authorize a
+change to an agreed completion. If you already reopened the task locally
+and the peer kept the prior completion, retaining the exported open version
+goes through ordinary lifecycle checks and records no completion choice.
+If a later text conflict overlaps a previously resolved completion,
+keep the verified completion while resolving the text. Sync checks the
+earlier decision in Git history and records no second choice.
+
+The resolved Git merge records the chosen task IDs and binds them to its
+two parents and result tree. Ordinary sync checks those versions and uses
+the selected completion for shared planning and subsequent exports, even
+when the other store fast-forwards and the file exactly matches one parent.
+The store adopting the other completion needs Git 2.43 or newer to verify
+the conflict, even on a fast-forward. Upgrade Git and retry sync if needed.
+Neither store repeats completion or replaces its native seal, evidence or
+verification credit. An ordinary edit to a completed task cannot change
+its completion identity.
+
 If both hosts exported changes, Git can also mark `.engram/project.json`.
 When `edit=.engram/project.json` appears alongside a task conflict and the
 file contains markers, restore the whole envelope outside model context.
@@ -615,6 +648,13 @@ remain retained. This is an explicit library/service path for complete retained
 candidates; managed proportional publication and the ordinary CLI
 exchange workflow remain separate implementation work. The transport still has
 the existing Windows-only process-confinement boundary.
+
+The Windows HTTPS exchange allows at most 1 MiB of standard output per
+Git process. This includes the whole commit object when the exchange
+inspects a retained commit or fetches a publication tip. A resolution
+that lists tens of thousands of completion choices can exceed that limit.
+The exchange then refuses the read, even if ordinary sync can read the
+same commit.
 
 `SqliteStore::completed_task_sync_exchange` is a read-only library seam taking
 `CompletedExchangeRequest { binding, intent }`. It compares the complete original
@@ -1807,6 +1847,7 @@ they never fall through the compatible-completion case:
 | No existing task or only imported history / completed | Retain an attributed inert completion record, display the task as reported completed, exclude it from ready work, and allow its completed planning status to satisfy an ordinary prerequisite. It conveys no native verification credit. |
 | Existing native unfinished run / terminal state or incompatible governing basis | Require explicit local import reconciliation: hold new affected-run admission, drain/checkpoint in-flight activity, release the claim with an attributed reason, and append a superseded-by-import disposition retaining the run's evidence. Then apply reported planning state without fabricating successful native completion. If safe reconciliation cannot finish, retain the candidate and refuse this attempt; the state is not permanently unimportable. Independent shared notes may proceed if they do not change admission basis. |
 | Existing native completed run / same completed outcome | Preserve the immutable seal and its exact original basis; record compatible shared changes as later attributed versions, never revise the seal or claim that it covers those later changes. |
+| Independently completed task / explicit completion choice in ordinary sync | Use the selected parent’s actor and completion time together for shared planning. Each store retains its original native completion, seal and verification credit. |
 | Existing completed task / reopened final state | Require an explicit locally admitted reopen with a new execution generation before applying the resolved open state. Preserve old completion and evidence as history, without crediting the new generation. |
 | Cancelled/superseded final state | Keep the task document and immutable history, reconcile any unfinished local run as above, and enforce explicit required-child disposal/waiver and remaining graph-reference rules. File removal is never a waiver. |
 | Missing document / first import into an empty, unenrolled store | There is no prior exchange inventory or existing task to dispose. Missing referenced tasks refuse; an omitted isolated task is undetectable. On an enrolled destination, omission instead follows the [folder-removal rules](task-planning-text.md#edits-on-an-enrolled-destination), including permanent id retirement; inspect `--dry-run` before applying partial input. |

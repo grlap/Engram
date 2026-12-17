@@ -73,6 +73,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
     seeds: BTreeSet<WorkId>,
     published: &BTreeSet<WorkId>,
     preserve_planning: BTreeSet<WorkId>,
+    completion_choices: Option<&BTreeMap<WorkId, task_sync::SharedCompletion>>,
     unchanged: impl FnOnce(BTreeSet<WorkId>) -> Result<(), StoreError>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
@@ -105,6 +106,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
             record_shared_updates: true,
             preserve_planning,
         },
+        completion_choices,
         now,
         allow_partial,
     )
@@ -248,6 +250,7 @@ pub(super) fn admit_import_on(
             record_shared_updates: false,
             preserve_planning: BTreeSet::new(),
         },
+        None,
         now,
         false,
     )?;
@@ -302,6 +305,7 @@ fn admit_captured_on(
     seeds: BTreeSet<WorkId>,
     published: &BTreeSet<WorkId>,
     component: CapturedComponent,
+    completion_choices: Option<&BTreeMap<WorkId, task_sync::SharedCompletion>>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
 ) -> Result<(Vec<ReconciliationWorkBasis>, folder_admission::Application), StoreError> {
@@ -352,6 +356,7 @@ fn admit_captured_on(
         changes,
         &members,
         &preserve_planning,
+        completion_choices,
     )?;
     if !record_shared_updates {
         for task in &plan.tasks {

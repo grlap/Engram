@@ -152,6 +152,16 @@ pub struct TaskTree {
     pub tasks: Vec<TaskDocument>,
 }
 
+pub(crate) fn validate_completion_summary(summary: &str) -> Result<(), &'static str> {
+    if summary.trim().is_empty() {
+        return Err("empty reported completion");
+    }
+    if summary.trim() != summary {
+        return Err("reported completion summary must be normalized");
+    }
+    Ok(())
+}
+
 /// Document-local fields and identities, without resolving graph references.
 pub(crate) fn validate_document_fields<'a>(
     project: &ProjectDocument,
@@ -193,12 +203,7 @@ pub(crate) fn validate_document_fields<'a>(
         }
         if let Some(completion) = &task.completion {
             validate_shared_actor(&completion.actor)?;
-            if completion.summary.trim().is_empty() {
-                return Err(invalid("empty reported completion"));
-            }
-            if completion.summary.trim() != completion.summary {
-                return Err(invalid("reported completion summary must be normalized"));
-            }
+            validate_completion_summary(&completion.summary).map_err(invalid)?;
         }
         let mut positions = HashSet::new();
         for binding in &task.acceptance_bindings {

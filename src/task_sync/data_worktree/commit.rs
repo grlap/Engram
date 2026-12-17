@@ -1064,15 +1064,23 @@ pub(crate) async fn commit_tree_in(
         args.push("-p");
         args.push(parent);
     }
-    args.push("-m");
-    args.push(message);
+    // An explicit merge can record many task UUIDs. Keep the message
+    // outside platform command-line limits.
     let mut command = git::command(repo, &args);
     command
         .env("GIT_AUTHOR_NAME", "Engram task sync")
         .env("GIT_AUTHOR_EMAIL", "task-sync@engram.invalid")
         .env("GIT_COMMITTER_NAME", "Engram task sync")
         .env("GIT_COMMITTER_EMAIL", "task-sync@engram.invalid");
-    ordinary::oid(&ordinary::checked(command, "create exact data commit").await?)
+    if !message.contains('\n') {
+        command.args(["-m", message]);
+        return ordinary::oid(&ordinary::checked(command, "create exact data commit").await?);
+    }
+    let input = format!("{message}\n");
+    ordinary::oid(
+        &ordinary::checked_with_stdin(command, input.as_bytes(), "create exact data commit")
+            .await?,
+    )
 }
 
 impl DataWorktree {

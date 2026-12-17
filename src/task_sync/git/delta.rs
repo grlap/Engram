@@ -30,7 +30,7 @@ pub(crate) use verified::{
     read_unmerged_task_text_in_env, require_sole_parent,
 };
 pub(crate) use verified::{
-    ImportTaskSelection, read_import_task_selection, read_tasks_with_sizes_at,
+    ImportTaskSelection, read_choice_tasks_at, read_import_task_selection, read_tasks_with_sizes_at,
 };
 pub(crate) use written::read_legacy_writes;
 

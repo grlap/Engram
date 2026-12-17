@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Connection, ProjectId, SharedActor, SharedBlocker, SharedCompletion, SqliteStore, StoreError,
-    TaskDocument, TaskSyncRefusal, WorkId, WorkItem, activity, baseline, graph_snapshot, notes,
-    origin, query, with_origin_scope,
+    Connection, ProjectId, SharedActor, SharedBlocker, SqliteStore, StoreError, TaskDocument,
+    TaskSyncRefusal, WorkId, WorkItem, activity, baseline, graph_snapshot, notes, origin, query,
+    with_origin_scope,
 };
 use crate::task_sync::{
     CapturedTask, TaskDocumentCapture, notes::NoteOmissions, progress::ExportProfile,
@@ -165,17 +165,18 @@ pub(in crate::storage::work) fn capture_document_on(
         } else {
             (item.lifecycle, item.superseded_by, native_disposal_reason)
         };
-    let completion = graph_snapshot::completion_from_events_indexed(
-        connection,
-        &item,
-        &events,
-        &verified_durable_bounds,
-    )?
-    .map(|completion| SharedCompletion {
-        summary: completion.summary,
-        completed_at: completion.completed_at,
-        actor: SharedActor::from_actor(&completion.actor),
-    });
+    let completion =
+        graph_snapshot::original_completion_from_events_indexed(connection, &item, &events)?
+            .map(|original| {
+                super::shared::completion_for_exchange(
+                    connection,
+                    &item,
+                    &original,
+                    &verified_durable_bounds,
+                    lifecycle_events.last().map(|(position, _, _)| *position),
+                )
+            })
+            .transpose()?;
     let mut blockers = query::load_active_blocker_projections(connection, id)?
         .into_iter()
         .map(|blocker| SharedBlocker {

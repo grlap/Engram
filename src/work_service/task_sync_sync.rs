@@ -154,6 +154,15 @@ fn private_sync_error(
 }
 
 fn private_sync_message(error: &anyhow::Error, recovery: &PrivateRecovery) -> String {
+    if let Some(version) = error.downcast_ref::<ChoiceGitVersion>() {
+        return format!("{version}. Use a fresh --comparison-dir");
+    }
+    if let Some(choice) = error.downcast_ref::<super::task_sync_completion::InvalidChoice>() {
+        return choice.to_string();
+    }
+    if let Some(file) = error.downcast_ref::<super::task_sync_conflict::UnresolvedTaskFile>() {
+        return file.to_string();
+    }
     if let Some(refusal) = error.downcast_ref::<ReplayRefusal>() {
         return refusal.to_string();
     }
@@ -5036,10 +5045,31 @@ fn first_outcome_unapplied_reason<'a>(
         .unwrap_or_else(|| "invalid task or memory state".to_owned())
 }
 
+// Only an unmerged path in the original Git comparison represents two
+// published inputs. A mixed editor also stages SQLite overlaps against
+// a synthetic base, and graph validation displays rows for context.
+pub(super) fn is_git_conflict(state: &SyncConflictState, id: WorkId) -> bool {
+    let Some(comparison) = &state.comparison else {
+        return false;
+    };
+    if state.initial_task_changes.is_none() || state.local_parent == state.incoming_parent {
+        return false;
+    }
+    match &state.opening.held {
+        Some(held) => held.private.as_ref().is_some_and(|private| {
+            private.validation_base.is_none() && !private.held_tasks.contains(&id)
+        }),
+        None => comparison.validation_base.is_none() && !comparison.omitted.contains(&id),
+    }
+}
+
 // A decision can match either parent byte-for-byte. Carry the actual
 // conflicting IDs into both freshness checks. Independent edits carried
 // through by Git are governed by the ordinary importer and hold rules.
-fn conflict_task_ids(repo: &Path, state: &SyncConflictState) -> Result<BTreeSet<WorkId>> {
+pub(super) fn conflict_task_ids(
+    repo: &Path,
+    state: &SyncConflictState,
+) -> Result<BTreeSet<WorkId>> {
     let mut ids = state.additional_task_conflicts.clone().unwrap_or_default();
     if state.initial_task_changes.is_none() {
         // Older records cannot distinguish an automatic merge from a choice
@@ -5554,6 +5584,15 @@ async fn require_sync_git_version(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`), found Git {major}.{minor}; upgrade Git or merge the data branch manually"
+)]
+struct OldSyncGit {
+    major: u32,
+    minor: u32,
+}
+
 fn parse_sync_git_version(bytes: &[u8]) -> Result<()> {
     let version = std::str::from_utf8(bytes)
         .ok()
@@ -5563,9 +5602,7 @@ fn parse_sync_git_version(bytes: &[u8]) -> Result<()> {
     let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
     match (major, minor) {
         (Some(major), Some(minor)) if (major, minor) >= (2, 43) => Ok(()),
-        (Some(major), Some(minor)) => bail!(
-            "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`), found Git {major}.{minor}; upgrade Git or merge the data branch manually"
-        ),
+        (Some(major), Some(minor)) => Err(OldSyncGit { major, minor }.into()),
         _ => bail!(
             "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`); could not determine Git version"
         ),
@@ -5751,8 +5788,95 @@ struct DataMerge {
 
 enum MergeHistory<'a> {
     Current,
+    // Reproduce the conflicting paths without retaining any merge objects.
+    VerifyChoices,
     // None explicitly means the original merge used complete history.
     Recorded(Option<&'a str>),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Verifying a completion choice requires Git 2.43 or newer, even on fast-forward. Upgrade Git and retry sync"
+)]
+struct ChoiceGitVersion;
+
+/// Reuse the opening's shallow boundary even if the repository has since
+/// deepened. In a mixed editor the real Git comparison is the private one.
+pub(super) async fn completion_bases(
+    common: &Path,
+    state: &SyncConflictState,
+) -> Result<Vec<String>> {
+    let shallow = match &state.opening.held {
+        Some(held) => held
+            .private
+            .as_ref()
+            .context("missing private comparison")?
+            .shallow
+            .as_deref(),
+        None => state
+            .comparison
+            .as_ref()
+            .context("missing Git comparison")?
+            .shallow
+            .as_deref(),
+    };
+    let staging = branch_staging_dir(common, &state.project_id, &state.branch)?;
+    let env = IsolatedMergeEnv::new(
+        &staging,
+        common,
+        state.local_parent.len(),
+        shallow.map(str::as_bytes),
+    )?;
+    let bases =
+        all_merge_bases_optional_in_env(&env, &state.local_parent, &state.incoming_parent).await?;
+    ensure!(
+        !bases.is_empty() && bases.len() <= MAX_RECURSIVE_MERGE_BASES,
+        "cannot establish bounded completion ancestry"
+    );
+    Ok(bases)
+}
+
+/// Ref import selects its delta synchronously, before taking the store writer.
+/// Run the existing async merge in a scoped worker so this also works on the
+/// CLI's current-thread runtime. Only marked completion changes reach here.
+pub(super) fn completion_conflicts(
+    repo: &Path,
+    project: &crate::ProjectId,
+    sync_ref: &str,
+    left: &str,
+    right: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let common = data_worktree::sync_common_dir(repo)?;
+    let branch = sync_ref
+        .strip_prefix("refs/engram/data/")
+        .context("invalid private sync ref")?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let merge = runtime.block_on(compute_data_merge(
+                    repo,
+                    &common,
+                    project,
+                    branch,
+                    left,
+                    right,
+                    MergeHistory::VerifyChoices,
+                ))?;
+                match merge.tree_result.status.code() {
+                    Some(0) => Ok((Vec::new(), merge.bases)),
+                    Some(1) => Ok((
+                        parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
+                        merge.bases,
+                    )),
+                    _ => bail!("Git could not verify completion conflict paths"),
+                }
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("completion conflict verification failed"))?
+    })
 }
 
 async fn compute_data_merge(
@@ -5766,12 +5890,19 @@ async fn compute_data_merge(
 ) -> Result<DataMerge> {
     // Previews can authorize an irreversible import before the final merge.
     // Require attribute isolation for both paths before staging anything.
-    require_sync_git_version(code_checkout).await?;
+    if let Err(error) = require_sync_git_version(code_checkout).await {
+        if matches!(history, MergeHistory::VerifyChoices) && error.is::<OldSyncGit>() {
+            return Err(ChoiceGitVersion.into());
+        }
+        return Err(error);
+    }
     // Pin the repository's shallow boundary ONCE and use the exact same
     // `IsolatedMergeEnv` ancestry view for pre-merge merge-base closure
     // bounding, `git merge-tree --write-tree`, and isolated conflict staging.
     let shallow_bytes = match history {
-        MergeHistory::Current => read_repo_shallow_bytes(common_git_dir)?,
+        MergeHistory::Current | MergeHistory::VerifyChoices => {
+            read_repo_shallow_bytes(common_git_dir)?
+        }
         MergeHistory::Recorded(saved) => saved.map(|data| data.as_bytes().to_vec()),
     };
     let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
@@ -5839,7 +5970,7 @@ async fn compute_data_merge(
             local,
             incoming,
         ],
-        true,
+        !matches!(history, MergeHistory::VerifyChoices),
     )?;
     let tree_result = ordinary::run(
         merge_tree_cmd,
@@ -5848,6 +5979,11 @@ async fn compute_data_merge(
     .await?;
     drop(merge_env);
     if tree_result.status.code() == Some(129) {
+        if matches!(history, MergeHistory::VerifyChoices) {
+            bail!(
+                "Git could not run merge-tree to verify a completion choice. Check Git support and retry sync"
+            );
+        }
         bail!(
             "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`); upgrade Git or merge the data branch manually and rerun sync"
         );
@@ -9147,12 +9283,20 @@ mod tests {
 
         assert!(parse_sync_git_version(b"git version 2.43.0\n").is_ok());
         assert!(parse_sync_git_version(b"git version 2.51.2.windows.1\n").is_ok());
-        assert!(parse_sync_git_version(b"git version 2.42.9\n").is_err());
+        assert!(
+            parse_sync_git_version(b"git version 2.42.9\n")
+                .unwrap_err()
+                .is::<OldSyncGit>()
+        );
         assert!(parse_sync_git_version(b"git version 2.40.0\n").is_err());
         assert!(parse_sync_git_version(b"git version 2.39.9\n").is_err());
         assert!(parse_sync_git_version(b"git version 2.38.0\n").is_err());
         assert!(parse_sync_git_version(b"git version 2.31.0\n").is_err());
-        assert!(parse_sync_git_version(b"unexpected").is_err());
+        assert!(
+            !parse_sync_git_version(b"unexpected")
+                .unwrap_err()
+                .is::<OldSyncGit>()
+        );
 
         let spec = "deadbeef:refs/heads/engram-data";
         assert!(is_retryable_push_rejection(
@@ -9182,6 +9326,39 @@ mod tests {
         // First local edit: inject a simulated crash right after CAS `update-ref`
         // and before SQLite confirmation.
         exchange.a.rename(&ids[..1], "first edit before crash");
+        let service = &exchange.a.service;
+        let task = ids[1].0.to_string();
+        let now = Utc::now();
+        let complete = |name: &str, at| {
+            let verbs = crate::AgentVerbs::new(
+                exchange.a.database().to_owned(),
+                service.project_id.clone(),
+                name.into(),
+                crate::SessionId(name.into()),
+                None,
+            );
+            verbs
+                .claim(
+                    crate::ClaimInput {
+                        work_ref: task.clone(),
+                        ttl_seconds: None,
+                        recover: None,
+                    },
+                    at,
+                )
+                .unwrap();
+            verbs
+                .done(
+                    crate::DoneInput {
+                        work_ref: Some(task.clone()),
+                        summary: Some(name.into()),
+                        ..Default::default()
+                    },
+                    at,
+                )
+                .unwrap();
+        };
+        complete("first", now);
         AFTER_EXPORT_CAS_BEFORE_CONFIRM.with(|slot| {
             slot.set(Some(Box::new(|| {
                 anyhow::bail!("simulated crash after export CAS before SQLite confirmation")
@@ -9200,6 +9377,22 @@ mod tests {
 
         // Before retrying sync, the agent makes ANOTHER local edit to the SAME task.
         exchange.a.rename(&ids[..1], "second edit after crash");
+        let first = read_task_doc(&code, &crashed_tip, ids[1])
+            .completion
+            .unwrap();
+        assert_eq!(first.summary, "first");
+        service
+            .work_update_on(
+                Some(&task),
+                crate::WorkUpdateInput::Reopen {
+                    reason: "new execution".into(),
+                    idempotency_key: "reopen".into(),
+                },
+                now + chrono::Duration::seconds(1),
+            )
+            .unwrap();
+        let second = now + chrono::Duration::seconds(2);
+        complete("second", second);
 
         // Retry sync: write-ahead export intent must recover confirmation for
         // `crashed_tip` (no false peer overlap!), then export and push the
@@ -9226,6 +9419,12 @@ mod tests {
             "unexpected recovered title: {}",
             final_doc.title
         );
+        let published = read_task_doc(&code, &recovered.local_head, ids[1])
+            .completion
+            .unwrap();
+        assert_eq!(published.summary, "second");
+        assert_eq!(published.completed_at, second);
+        assert_ne!(published.actor, first.actor);
     }
 
     #[test]
@@ -11409,9 +11608,10 @@ mod tests {
 
     #[test]
     fn sync_divergent_checkout_removal_preserves_the_competing_task_before_import() {
-        for (exchange, marker, remote, base) in [
-            setup_sync_exchange_with_head(2),
-            setup_migrated_sync_exchange(),
+        for ((exchange, marker, remote, base), delete) in [
+            (setup_sync_exchange_with_head(2), false),
+            (setup_migrated_sync_exchange(), false),
+            (setup_migrated_sync_exchange(), true),
         ] {
             let code = exchange.code();
             let branch = "refs/heads/engram-data";
@@ -11429,6 +11629,17 @@ mod tests {
             let deletion = git_text(code, &["rev-parse", branch]);
             let mut peer = task.clone();
             peer.title = "Peer still needs B".into();
+            if delete {
+                peer.lifecycle = crate::WorkLifecycle::Completed;
+                peer.completion = Some(crate::task_sync::SharedCompletion {
+                    actor: crate::task_sync::SharedActor {
+                        actor_id: "peer".into(),
+                        actor_kind: "test_agent".into(),
+                    },
+                    completed_at: Utc::now(),
+                    summary: "Peer finished B".into(),
+                });
+            }
             let edits = [(path.clone(), Some(crate::task_sync::pretty(&peer).unwrap()))].into();
             let incoming =
                 commit_fixture_paths_at_ref(&remote, branch, &base, &[&base], "Keep B", &edits);
@@ -11473,9 +11684,13 @@ mod tests {
                 .unwrap();
             assert_eq!(head.import_basis().unwrap().commit, base);
 
-            let file = conflict.conflict_worktree().join(".engram").join(path);
+            let file = conflict.conflict_worktree().join(".engram").join(&path);
             assert!(file.is_file());
-            std::fs::write(&file, crate::task_sync::pretty(&peer).unwrap()).unwrap();
+            if delete {
+                std::fs::remove_file(&file).unwrap();
+            } else {
+                std::fs::write(&file, crate::task_sync::pretty(&peer).unwrap()).unwrap();
+            }
             let mut opts = sync_options();
             opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
             let resolve = || {
@@ -11500,7 +11715,22 @@ mod tests {
             );
             assert_eq!(git_text(code, &["rev-parse", branch]), deletion);
             assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
-            assert_eq!(exchange.a.title(task.id), peer.title);
+            if delete {
+                assert_eq!(
+                    git_text(
+                        code,
+                        &[
+                            "ls-tree",
+                            &receipt.local_head,
+                            "--",
+                            &format!(".engram/{path}")
+                        ]
+                    ),
+                    ""
+                );
+            } else {
+                assert_eq!(exchange.a.title(task.id), peer.title);
+            }
             assert_eq!(sync().unwrap().local_head, receipt.local_head);
         }
     }

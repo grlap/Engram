@@ -1620,27 +1620,6 @@ fn snapshot_note_from_row(
     Ok((note, hash))
 }
 
-pub(in crate::storage) fn completion_from_events_indexed(
-    connection: &Connection,
-    item: &crate::WorkItem,
-    events: &[crate::WorkEvent],
-    verified_durable_bounds: &super::work::VerifiedDurableEpisodeBounds,
-) -> Result<Option<WorkGraphSnapshotCompletion>, StoreError> {
-    let mut completion = original_completion_from_events_indexed(connection, item, events)?;
-    if let Some(original) = completion.as_mut()
-        && let Some(text) =
-            super::work::task_sync::shared::revised_completion_text_with_verified_bounds(
-                connection,
-                item,
-                original,
-                verified_durable_bounds,
-            )?
-    {
-        original.summary = text;
-    }
-    Ok(completion)
-}
-
 pub(in crate::storage) fn original_completion_from_events_indexed(
     connection: &Connection,
     item: &crate::WorkItem,

@@ -1,5 +1,7 @@
 use super::*;
 use std::sync::OnceLock;
+#[path = "completion_choice.rs"]
+mod completion_choice;
 
 fn sync_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();

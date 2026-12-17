@@ -140,6 +140,15 @@ type BeforeLockHook<'a> = &'a mut dyn FnMut(RefImportPreCommitMeta) -> Result<()
 type BeforeCommitHook<'a> =
     &'a mut dyn FnMut(&crate::storage::FolderDeltaOutcome, RefImportPreCommitMeta) -> Result<()>;
 
+#[derive(Clone, Copy)]
+enum ImportRoute<'a> {
+    Sync(&'a str),
+    Folder {
+        resolved_parent: Option<&'a str>,
+        resolutions: &'a BTreeMap<WorkId, &'a TaskTextOverlap>,
+    },
+}
+
 struct SelectedImport {
     root: InventoryRoot,
     added: u64,
@@ -148,6 +157,7 @@ struct SelectedImport {
     bytes_after: u64,
     prior_members: BTreeMap<WorkId, [u8; 32]>,
     changes: TaskChanges,
+    completion_choices: BTreeMap<WorkId, crate::task_sync::SharedCompletion>,
     selections: PendingSelections,
     legacy: Option<LegacyFolderWrites>,
     memories: BTreeMap<String, KeyHistory>,
@@ -727,8 +737,7 @@ impl LocalWorkService {
                 incoming,
                 include_memories,
                 read_memories,
-                None,
-                &BTreeMap::new(),
+                ImportRoute::Sync(sync_ref),
                 now,
             )?;
             if read_memories {
@@ -873,6 +882,7 @@ impl LocalWorkService {
         } else {
             FolderDeltaBasis::Sync {
                 prior_members: &selection.prior_members,
+                completion_choices: &selection.completion_choices,
                 decisions,
                 deferred: progress
                     .opening
@@ -1557,8 +1567,10 @@ impl LocalWorkService {
                     &incoming,
                     include_memories,
                     select_memories,
-                    resolved_parent,
-                    &resolutions,
+                    ImportRoute::Folder {
+                        resolved_parent,
+                        resolutions: &resolutions,
+                    },
                     now,
                 )?;
                 if select_memories {
@@ -1877,10 +1889,17 @@ impl LocalWorkService {
         incoming: &str,
         include_memories: bool,
         read_memories: bool,
-        resolved_parent: Option<&str>,
-        resolutions: &BTreeMap<WorkId, &TaskTextOverlap>,
+        route: ImportRoute<'_>,
         now: DateTime<Utc>,
     ) -> Result<SelectedImport> {
+        let empty = BTreeMap::new();
+        let (resolved_parent, resolutions) = match route {
+            ImportRoute::Sync(_) => (None, &empty),
+            ImportRoute::Folder {
+                resolved_parent,
+                resolutions,
+            } => (resolved_parent, resolutions),
+        };
         let resolved_ids = resolutions.keys().copied().collect::<BTreeSet<_>>();
         let selection = git::FolderTaskSelection {
             held: None,
@@ -1942,6 +1961,12 @@ impl LocalWorkService {
                     _ => true,
                 });
         let selections = self.selection_holds(repo, head, &delta, &read.held, now)?;
+        let completion_choices = match route {
+            ImportRoute::Sync(sync_ref) => {
+                super::task_sync_completion::verified(repo, &self.project_id, sync_ref, &delta)?
+            }
+            ImportRoute::Folder { .. } => BTreeMap::new(),
+        };
         let mut changes = delta
             .changed
             .into_iter()
@@ -1957,6 +1982,7 @@ impl LocalWorkService {
             bytes_before: delta.bytes_before,
             bytes_after: delta.bytes_after,
             prior_members: read.prior_members,
+            completion_choices,
             changes,
             legacy: None,
             memories: read.memories,
@@ -2155,6 +2181,7 @@ impl LocalWorkService {
             bytes_before: delta.bytes_before,
             bytes_after: delta.bytes_after,
             prior_members: BTreeMap::new(),
+            completion_choices: BTreeMap::new(),
             changes,
             legacy: Some(LegacyFolderWrites {
                 shared,

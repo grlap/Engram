@@ -204,8 +204,8 @@ fn cold_snapshot_reads_committed_documents_and_keeps_the_unverified_envelope() {
     assert_ne!(identity, dirty_identity);
 }
 
-#[test]
-fn complete_snapshot_preserves_merge_parents_and_accepts_an_explicit_empty_tree() {
+#[tokio::test]
+async fn complete_snapshot_preserves_merge_parents_and_accepts_an_explicit_empty_tree() {
     let fixture = Fixture::new(2);
     let base = fixture.commit();
     fixture.git(&["checkout", "-b", "other"]);
@@ -219,7 +219,18 @@ fn complete_snapshot_preserves_merge_parents_and_accepts_an_explicit_empty_tree(
     fixture.write(&main);
     let main_commit = fixture.commit();
     fixture.git(&["merge", "--no-ff", "--no-edit", "other"]);
-    let merged = fixture.text(&["rev-parse", "HEAD"]);
+    // Exercise the ordinary writer and reader at full choice-list size
+    // without creating a hundred thousand task files.
+    let tree = fixture.text(&["rev-parse", "HEAD^{tree}"]);
+    let list = " 00000000-0000-0000-0000-000000000001".repeat(directory::MAX_TASKS);
+    let merged = task_sync::data_worktree::commit_tree_in(
+        &fixture.root,
+        &tree,
+        &[&main_commit, &other_commit],
+        &format!("Merge tasks\n\nChoices:{list}"),
+    )
+    .await
+    .unwrap();
     let actual = snapshot(&fixture, &merged).unwrap();
     assert_eq!(actual.commit.parents, vec![main_commit, other_commit]);
     assert!(actual.tree.tasks.contains(&main));
@@ -289,6 +300,52 @@ fn complete_snapshot_refuses_unknown_paths_and_unchanged_unsafe_modes() {
         );
         fs::remove_file(fixture.root.join(path)).unwrap();
     }
+}
+
+#[test]
+fn completion_evidence_requires_completed_lifecycle_with_completion_fields() {
+    let fixture = Fixture::new(3);
+    let mut invalid = fixture.tree.tasks[0].clone();
+    invalid.completion = Some(task_sync::SharedCompletion {
+        summary: "Done".into(),
+        completed_at: chrono::Utc::now(),
+        actor: task_sync::SharedActor {
+            actor_id: "worker".into(),
+            actor_kind: "agent".into(),
+        },
+    });
+    let mut valid = fixture.tree.tasks[1].clone();
+    valid.lifecycle = WorkLifecycle::Completed;
+    valid.completion.clone_from(&invalid.completion);
+    fixture.write(&invalid);
+    fixture.write(&valid);
+    let malformed = &fixture.tree.tasks[2];
+    let mut json = serde_json::to_value(malformed).unwrap();
+    json["lifecycle"] = "mistyped".into();
+    fs::write(
+        fixture.root.join(Fixture::relative(malformed.id)),
+        task_sync::pretty(&json).unwrap(),
+    )
+    .unwrap();
+    let commit = fixture.commit();
+    let documents = read_choice_tasks_at(
+        &fixture.root,
+        &fixture.tree.project.project_id,
+        &commit,
+        &BTreeSet::from([invalid.id, valid.id, malformed.id]),
+    )
+    .unwrap();
+    assert_eq!(documents, BTreeMap::from([(valid.id, valid)]));
+    assert!(
+        read_tasks_at(
+            &fixture.root,
+            &fixture.tree.project.project_id,
+            &commit,
+            [malformed.id],
+            crate::operation_time::MINIMUM,
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -2610,9 +2610,14 @@ pub(crate) fn resolve_sync_repository(
     project: &crate::ProjectId,
 ) -> Result<(PathBuf, PathBuf)> {
     let code = project::code_for_project(marker, project)?;
+    let common = sync_common_dir(&code)?;
+    Ok((code, common))
+}
+
+pub(crate) fn sync_common_dir(code: &Path) -> Result<PathBuf> {
     let (toplevel, git_dir_raw, common_raw) = {
         let out = query_within(
-            &code,
+            code,
             &[
                 "rev-parse",
                 "--show-toplevel",
@@ -2652,7 +2657,7 @@ pub(crate) fn resolve_sync_repository(
         git_dir == common_dir,
         "task-sync sync must run from the main code checkout, not a linked Git worktree"
     );
-    Ok((code, common_dir))
+    Ok(common_dir)
 }
 
 /// Validate a sync branch name and verify `commit` is an orphan data-only

@@ -200,6 +200,7 @@ pub(crate) enum FolderDeltaBasis<'a> {
     Sync {
         prior_members: &'a BTreeMap<WorkId, [u8; 32]>,
         decisions: Option<&'a BTreeSet<WorkId>>,
+        completion_choices: &'a BTreeMap<WorkId, crate::task_sync::SharedCompletion>,
         deferred: Option<(
             &'a crate::task_sync::progress::ExportCut,
             &'a BTreeSet<WorkId>,
@@ -1781,6 +1782,12 @@ fn apply_on(
         seeds,
         &published,
         preserve_planning.clone(),
+        match basis {
+            FolderDeltaBasis::Sync {
+                completion_choices, ..
+            } => Some(completion_choices),
+            _ => None,
+        },
         |mut read| {
             if let Some(ids) = decisions {
                 read.extend(ids.intersection(&local).copied());

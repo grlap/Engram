@@ -885,6 +885,35 @@ pub(crate) fn read_tasks_with_sizes_at(
 
 type TaskBlobs = BTreeMap<WorkId, Option<(TaskDocument, u64)>>;
 
+/// Historical commits may lack snapshot admission. Only a valid
+/// document in the named project can serve as evidence for a completion.
+pub(crate) fn read_choice_tasks_at(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    ids: &BTreeSet<WorkId>,
+) -> Result<BTreeMap<WorkId, TaskDocument>> {
+    let reader = Reader::bounded(repository, project, crate::operation_time::MINIMUM)?;
+    let tree = reader.commit_tree(commit, "completion evidence")?;
+    let (basis, _, _) = reader.metadata_with_size(&tree, project)?;
+    let profile = task_sync::ProjectDocument {
+        format: task_sync::FORMAT.into(),
+        project_id: project.clone(),
+        notes_included: basis.profile.include_notes,
+    };
+    let selected = ids.iter().map(|&id| (id, ())).collect();
+    let listed = list_task_paths(&reader, &tree, &selected)?;
+    Ok(task_blobs(&reader, listed)?
+        .filter_map(|(id, bytes)| {
+            // Invalid historical content disqualifies only this task as
+            // evidence. Git, structure and size checks above still fail the read.
+            let doc = document(&bytes, id).ok()?;
+            task_sync::validate_selected_documents(&profile, [&doc]).ok()?;
+            Some((id, doc))
+        })
+        .collect())
+}
+
 /// The requested committed documents and their immediate relation endpoints.
 pub(crate) struct ImportTaskSelection {
     pub(crate) tasks: BTreeMap<WorkId, Option<TaskDocument>>,
@@ -987,16 +1016,23 @@ fn list_task_paths<T>(
     Ok(listed)
 }
 
-fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
-    let listed = list_task_paths(reader, tree, selected)?;
+fn task_blobs(
+    reader: &Reader<'_>,
+    listed: Vec<(WorkId, super::Entry)>,
+) -> Result<impl Iterator<Item = (WorkId, Vec<u8>)>> {
     let wanted = listed
         .iter()
         .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str()))
         .collect::<Vec<_>>();
     let blobs = reader.blobs(&wanted)?;
-    for ((id, _), bytes) in listed.iter().zip(blobs) {
+    Ok(listed.into_iter().map(|(id, _)| id).zip(blobs))
+}
+
+fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
+    let listed = list_task_paths(reader, tree, selected)?;
+    for (id, bytes) in task_blobs(reader, listed)? {
         let size = u64::try_from(bytes.len())?;
-        selected.insert(*id, Some((document(&bytes, *id)?, size)));
+        selected.insert(id, Some((document(&bytes, id)?, size)));
     }
     Ok(())
 }
