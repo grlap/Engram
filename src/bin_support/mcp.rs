@@ -96,7 +96,7 @@ async fn serve(server: McpServer, home: &Path, session: &str) -> Result<()> {
             Fault::transport_failed(),
         ));
     }
-    let _ = sink.flush(engram::diagnostics::EXIT_FLUSH);
+    let _ = observer.flush_at_exit(engram::diagnostics::EXIT_FLUSH);
     result
 }
 

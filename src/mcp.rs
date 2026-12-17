@@ -1,5 +1,4 @@
-//! MCP stdio surface for fourteen work words, `search`, and the separate
-//! `task_sync_settings` configuration tool.
+//! MCP stdio surface for work tools, task-sync settings and public skills.
 
 mod action_fields;
 mod arguments;
@@ -10,6 +9,8 @@ mod parameters;
 pub(crate) mod prose_sweep;
 mod read_only;
 mod search;
+mod skills;
+pub(crate) use skills::is_skills_request;
 mod sync_calls;
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,11 @@ use crate::{AgentVerbs, LocalWorkService, ProjectId, Receipt, SessionId, VerbErr
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext},
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, CustomRequest, CustomResult,
+        DiscoverResult, ExtensionCapabilities, ListResourceTemplatesResult, ListResourcesResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    },
     service::RequestContext,
     tool_handler,
 };
@@ -46,6 +51,8 @@ pub struct McpServer {
     admission_closed: Arc<AtomicBool>,
     searches: Arc<search::Searches>,
     sync_calls: Arc<sync_calls::SyncCalls>,
+    #[cfg(test)]
+    skill_package: Option<Arc<skills::SkillPackage>>,
 }
 
 impl McpServer {
@@ -142,6 +149,8 @@ impl McpServer {
             searches: Arc::new(search::Searches::new(Arc::clone(&admission_closed))),
             sync_calls: Arc::new(sync_calls::SyncCalls::new(Arc::clone(&admission_closed))),
             admission_closed,
+            #[cfg(test)]
+            skill_package: None,
         }
     }
 
@@ -246,6 +255,24 @@ impl McpServer {
         )
         .with_mcp_argument_names()
     }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "transport tests supply synthetic packages"
+        )
+    )]
+    fn skills_for(&self, context: &RequestContext<RoleServer>) -> Option<&skills::SkillPackage> {
+        if !skills::supports_skills(&context.meta) {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(package) = self.skill_package.as_deref() {
+            return Some(package);
+        }
+        skills::published()
+    }
 }
 
 /// What `initialize` tells an ordinary connection.
@@ -269,6 +296,72 @@ impl ServerHandler for McpServer {
         } else {
             INSTRUCTIONS.to_string()
         })
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        let mut info = self.get_info();
+        if self.skills_for(&context).is_some() {
+            let mut extensions = ExtensionCapabilities::new();
+            extensions.insert(skills::EXTENSION.into(), serde_json::Map::new());
+            info.capabilities = rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_extensions_with(extensions)
+                .build();
+        }
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        self.skills_for(&context)
+            .ok_or_else(|| skills::method_not_found(&request.method))?
+            .request(&request)
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let Some(package) = self.skills_for(&context) else {
+            return Ok(ListResourcesResult::default());
+        };
+        skills::check_resource_list_params(request.as_ref())?;
+        Ok(package.list_resources())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        if self.skills_for(&context).is_none() {
+            return Ok(ListResourceTemplatesResult::default());
+        }
+        skills::check_resource_list_params(request.as_ref())?;
+        Ok(skills::empty_resource_templates())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        Ok(self
+            .skills_for(&context)
+            .ok_or_else(|| skills::method_not_found("resources/read"))?
+            .read(&request.uri)?
+            .into())
     }
 
     async fn call_tool(

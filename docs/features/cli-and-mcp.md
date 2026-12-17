@@ -152,6 +152,10 @@ The field table stays here because the receipt contract test reads this path. Th
 
 Continue in [MCP tools](cli-mcp-and-work-protocols.md#mcp-tools).
 
+#### Skills over MCP
+
+Continue in [Skills over MCP](cli-mcp-and-work-protocols.md#skills-over-mcp).
+
 #### Read-only mode
 
 Continue in [Read-only mode](cli-mcp-and-work-protocols.md#read-only-mode).

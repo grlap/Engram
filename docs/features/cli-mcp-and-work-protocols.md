@@ -43,6 +43,40 @@ an already admitted pending operation can finish after opt-out. See
 [selected materialization](task-planning-text.md#materializing-a-selected-preparation)
 for admission, refusal, ownership, filesystem and recovery limits.
 
+#### Skills over MCP
+
+Engram serves its public `engram-use` skill and `references/task-sync-manual.md`
+as one embedded package. A client can discover and read the pair using an
+installed Engram executable without an Engram checkout. Both ordinary and
+read-only MCP connections offer the same public package, independently of
+SQLite. A skill request never opens a path supplied by the client.
+
+A compatible stdio host uses the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+(`io.modelcontextprotocol/skills`, SEP-2640) over MCP `2026-07-28` or later.
+Send the required per-request metadata and check `server/discover` for both
+the extension and `resources` capabilities. `skills/list` returns the skill's
+frontmatter and manifest without instruction bodies. `skills/get` returns the
+same entry for its URI. Use `resources/read` on demand for `SKILL.md` and resolve
+`references/task-sync-manual.md` relative to that URI. Verify each response against
+the manifest's digest and size before loading it. Both URIs include the package
+revision, so a cached manifest cannot silently combine files from two builds.
+If an older URI is unavailable, refresh the entry before reading either file
+again. The server exposes only the files named in its manifest.
+Release builds use the portable directory in their published source revision.
+In development builds from an earlier revision, links outside the manifest
+require the corresponding published documentation or checkout.
+
+For TermAl adoption, connect a consumer that supports this discovery and
+per-request metadata, then present MCP entries through TermAl's skill selection
+and approval flow. Keep server identity and the revisioned URI with that
+selection. Show the server identity when loading the skill, request approval
+again when its manifest changes, and let the operator resolve a name
+collision with an installed local skill. Discovery and resource reads do not
+activate skills or grant permissions. TermAl can keep using the existing
+[local import](../skills/engram-use/SKILL.md#pointer-for-a-consuming-project)
+until its client supports the extension. Legacy `initialize` and `tools/list`
+remain available for tools-only consumers.
+
 #### Read-only mode
 
 `engram mcp --read-only`, with the same identity arguments, serves a host
@@ -81,11 +115,10 @@ returns may still suggest a writing command; in this mode such a call is
 refused. `initialize` gives a read-only connection its own instructions,
 naming the five read words, configuration status and their
 admitted forms. The settings status read creates no files and opens no SQLite.
-The process still writes bounded [operational diagnostics](diagnostics.md)
-outside SQLite under the selected home's `diagnostics/` directory, including
-refused calls and its exit summary. Read-only mode restricts store operations;
-it does not promise a filesystem with no writes. An unwritable diagnostic
-destination preserves responses and may lose diagnostics as documented.
+The process can write bounded [operational diagnostics](diagnostics.md) under
+the selected home's `diagnostics/` directory. A Skills-only connection without
+diagnostic activity leaves no files there. An unwritable diagnostic destination
+preserves responses and may lose diagnostics as documented.
 
 A read-only child cannot record a memories listing, so when its host passes
 a context generation, the peek's direction to run `memories` with that

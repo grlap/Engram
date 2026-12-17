@@ -5,7 +5,7 @@ use super::{
     Correlation, CorrelationLoss, Diagnostics, Event, Fault, Fingerprint,
     record::{label, millis},
 };
-use rmcp::model::{NumberOrString, RequestId};
+use rmcp::model::{ErrorCode, NumberOrString, RequestId};
 use std::{
     cell::Cell,
     future::Future,
@@ -58,6 +58,7 @@ struct Pending {
     key: Key,
     sequence: u64,
     operation: &'static str,
+    skill_request: bool,
     received: Instant,
     started: Option<Instant>,
     settled: Option<Instant>,
@@ -96,6 +97,7 @@ struct State {
     quarantined: usize,
     quarantine_overflow: bool,
     sequence: u64,
+    non_skill_requests: u64,
     eof: Option<Instant>,
     stage: &'static str,
     overrun: bool,
@@ -183,6 +185,7 @@ impl Observer {
                 quarantined: 0,
                 quarantine_overflow: false,
                 sequence: 0,
+                non_skill_requests: 0,
                 eof: None,
                 stage: "running",
                 overrun: false,
@@ -193,13 +196,16 @@ impl Observer {
         })
     }
 
-    fn requested(&self, id: &RequestId, operation: &str, now: Instant) {
+    fn requested(&self, id: &RequestId, operation: &str, skill_request: bool, now: Instant) {
         let Ok(mut state) = self.state.lock() else {
             self.sink.tracking_lost();
             return;
         };
         let key = Key::of(id);
         state.sequence = state.sequence.saturating_add(1);
+        state.non_skill_requests = state
+            .non_skill_requests
+            .saturating_add(u64::from(!skill_request));
         let sequence = state.sequence;
         if state.uncorrelated(key).is_some() {
             self.sink.tracking_lost();
@@ -223,6 +229,7 @@ impl Observer {
                 key,
                 sequence,
                 operation: label(operation),
+                skill_request,
                 received: now,
                 started: None,
                 settled: None,
@@ -255,6 +262,7 @@ impl Observer {
             key,
             sequence: 0,
             operation: label(operation),
+            skill_request: false,
             received: Instant::now(),
             started: Some(Instant::now()),
             settled: None,
@@ -324,7 +332,7 @@ impl Observer {
         }
     }
 
-    fn dispatching(&self, id: &RequestId, rpc_error: bool) -> Option<Pending> {
+    fn dispatching(&self, id: &RequestId, error: Option<ErrorCode>) -> Option<Pending> {
         let key = Key::of(id);
         let Ok(mut state) = self.state.lock() else {
             return None;
@@ -336,7 +344,12 @@ impl Observer {
             .iter()
             .position(|slot| slot.is_some_and(|item| item.key == key))?;
         let item = state.take(index)?;
-        if rpc_error && item.fault.is_none() {
+        // Expected parameter refusals from the public package are part of
+        // ordinary discovery/refresh and do not enqueue a persistent record.
+        if error.is_some()
+            && !(item.skill_request && error == Some(ErrorCode::INVALID_PARAMS))
+            && item.fault.is_none()
+        {
             self.sink
                 .emit(item.event(Instant::now(), Fault::rpc_error()));
         }
@@ -489,6 +502,20 @@ impl Observer {
 
     pub fn finished(&self) {
         self.finished_at(Instant::now());
+    }
+
+    /// Flushes real diagnostic activity and keeps the existing summary on
+    /// ordinary MCP connections. A quiet Skills-only session has no records.
+    pub fn flush_at_exit(&self, allowance: Duration) -> bool {
+        !self.needs_exit_summary() || self.sink.flush(allowance)
+    }
+
+    pub(crate) fn needs_exit_summary(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .is_ok_and(|state| state.closed && state.sequence != 0 && state.non_skill_requests == 0)
+            || self.sink.writer.has_activity()
     }
 
     fn finished_at(&self, now: Instant) {

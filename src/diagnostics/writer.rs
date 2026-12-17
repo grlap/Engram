@@ -281,6 +281,23 @@ impl Writer {
         }
     }
 
+    pub(super) fn has_activity(&self) -> bool {
+        let counters = &self.shared.counters;
+        self.shared.accepted.load(Ordering::Acquire) != 0
+            || [
+                &counters.queue,
+                &counters.io,
+                &counters.lock,
+                &counters.start,
+                &counters.oversized,
+                &counters.tracking,
+                &counters.quarantine_overflow,
+                &counters.timeout,
+            ]
+            .iter()
+            .any(|counter| counter.load(Ordering::Relaxed) != 0)
+    }
+
     pub(super) fn tracking_lost(&self) {
         increment(&self.shared.counters.tracking);
     }

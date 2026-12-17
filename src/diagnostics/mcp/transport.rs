@@ -48,12 +48,12 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for DiagnosticTransport<T> 
         message: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let item = match &message {
-            JsonRpcMessage::Response(response) => self.observer.dispatching(&response.id, false),
+            JsonRpcMessage::Response(response) => self.observer.dispatching(&response.id, None),
             JsonRpcMessage::Error(error) => {
                 let item = error
                     .id
                     .as_ref()
-                    .and_then(|id| self.observer.dispatching(id, true));
+                    .and_then(|id| self.observer.dispatching(id, Some(error.error.code)));
                 if item.is_none() {
                     self.observer.sink.emit(super::Event::failure(
                         "unknown",
@@ -130,7 +130,12 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for DiagnosticTransport<T> 
                         ClientRequest::CallToolRequest(request) => request.params.name.as_ref(),
                         _ => "unknown",
                     };
-                    observer.requested(&request.id, operation, Instant::now());
+                    observer.requested(
+                        &request.id,
+                        operation,
+                        crate::mcp::is_skills_request(&request.request),
+                        Instant::now(),
+                    );
                 }
                 Some(JsonRpcMessage::Notification(notification)) => {
                     if let ClientNotification::CancelledNotification(cancelled) =

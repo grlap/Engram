@@ -5,15 +5,17 @@ diagnostics by default under the explicitly selected Engram home, in
 `diagnostics/engram-0.jsonl` through `engram-3.jsonl`. These logs are separate
 from SQLite and canonical memory. They do not change admission, receipts,
 stdout, response bytes or store configuration.
-Read-only MCP mode also writes these operational logs and its exit summary;
-its read-only guarantee applies to store mutations, not diagnostic files.
+Read-only MCP mode follows the same operational logging and exit-summary
+rules below. The logs are separate from the read-only store.
 
 MCP records observed tool/request errors, failed response delivery, requested
 cancellation, unfinished tracked calls, and calls whose server duration from
 handler start through response delivery exceeds 2,000 milliseconds. Durations
 separate handler, dispatch wait and send where those boundaries were observed;
 handler duration is not SQLite lock-wait duration. Successful fast calls do
-not produce records. Control records actual typed refusals, including refusals
+not produce records. Expected invalid-parameter replies to compatible Skills
+and Resources requests do not produce error records. A Skills-only connection without
+diagnostic activity leaves no exit summary. Control records actual typed refusals, including refusals
 inside successful envelopes, and observed read/parse/write failures. Read
 failure before a frame has no frame sequence. Errors enter
 the bounded queue before response delivery is awaited.

@@ -101,10 +101,10 @@ async fn abandoned_send_is_incomplete_and_string_id_never_leaks() {
         },
         Arc::clone(&observer),
     );
-    observer.requested(&NumberOrString::Number(3), "show", Instant::now());
+    observer.requested(&NumberOrString::Number(3), "show", false, Instant::now());
     drop(transport.send(response(3, false)));
     let private_id = NumberOrString::String(Arc::from("PRIVATE-token"));
-    observer.requested(&private_id, "PRIVATE-word", Instant::now());
+    observer.requested(&private_id, "PRIVATE-word", false, Instant::now());
     observer.cancelled(&private_id);
     observer.finished();
     drain(&sink);
@@ -175,7 +175,7 @@ fn pending_tracking_is_bounded_and_discloses_overflow() {
     let sink = Diagnostics::start(home.path(), "session-1", Surface::Mcp);
     let observer = Observer::new(sink.clone());
     for id in 0..=i64::try_from(super::super::super::QUEUE_CAPACITY).unwrap() {
-        observer.requested(&NumberOrString::Number(id), "note", Instant::now());
+        observer.requested(&NumberOrString::Number(id), "note", false, Instant::now());
     }
     assert_eq!(
         observer
