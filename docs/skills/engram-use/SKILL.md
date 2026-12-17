@@ -58,9 +58,9 @@ Reuse the gate runner's complete `source_id`, or capture it with `engram source 
 
 ## Synchronize project tasks between hosts
 
-Run ordinary sync from the main checkout when project rules authorize it. The existing `engram task-sync sync` spelling accepts the same options. Enrollment requires an initialized dedicated data worktree and one successful import of its committed task folder. The defaults are `--remote origin` and `--branch engram-data`. Coordinate one writer at a time per local data folder and follow active operational holds. Under routine project authorization, sync whenever useful and after each code push. Where project instructions are silent, ask the operator and stay within the stated scope.
-
 Run `engram sync` without a separate preflight check. Errors are reported on `stderr`.
+
+Use the enrolled project's main checkout and its configured remote for the same project repository and authorized data branch. Git handles the configured transport. Use the existing enrollment for routine exchange. Coordinate one writer at a time per local data folder and follow active operational holds. Under routine project authorization, sync whenever useful and after each code push. Where project instructions are silent, ask the operator and stay within the stated scope.
 
 ### Removal authorization
 
@@ -99,6 +99,10 @@ git push --no-follow-tags <remote> LOCAL_HEAD:refs/heads/<branch>
 ```
 
 If the destination moved, stop this attempt, fetch and reconcile within the same scope, then repeat the technical checks for the new tips.
+
+### Enrollment and configuration
+
+To enroll a host, the operator initializes the dedicated data worktree and imports its committed task folder once. The defaults are `--remote origin` and `--branch engram-data`. The `engram task-sync sync` spelling accepts the same options as `engram sync`.
 
 ### Manual recovery
 
