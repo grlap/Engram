@@ -21,12 +21,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Closed Central original against stable clean published d7cd5e27. Independent evaluation 670f9fa360a54beb9fd584693eba499b passed 3/3. Original reconciliation coverage plus exact C3 isolated CLI test prove unchanged shared prefix and other work, convergence in three stores, divergent-memory partial report with exact recoverable input IDs and applied counts, and same-operation retry without additional writes/duplication. The exact DL560 focused 71/71 and WinB launcher FULL PASS are attributed prior run evidence, with no formal host-credit transfer or Central rerun/live exchange. This completion is Central scope only; DL560 custody and local completion remain separate. Evidence 1188afceecc3435faeb0688cfba45d0d and Merger exact landing cc6cca63a9c247e7b570365f2e309658.",
+    "completed_at": "2026-12-17T04:41:18.908053300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
