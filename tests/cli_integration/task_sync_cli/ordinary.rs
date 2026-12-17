@@ -151,6 +151,25 @@ fn ordinary_sync_output(host: &Host, extra: &[&str]) -> Output {
     sync_cli(host, &["task-sync", "sync"], extra)
 }
 
+fn plain_sync(host: &Host, extra: &[&str]) -> Output {
+    command(&host.home, &host.marker)
+        .args([
+            "sync",
+            "--actor-id",
+            "operator",
+            "--session-id",
+            "sync-operator",
+        ])
+        .args(extra)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            host.checkout().join(".gitconfig-absent"),
+        )
+        .output()
+        .unwrap()
+}
+
 fn sync_cli(host: &Host, command_path: &[&str], extra: &[&str]) -> Output {
     command(&host.home, &host.marker)
         .args(command_path)
@@ -2598,6 +2617,384 @@ fn one_command_rechecks_an_edit_reverting_a_clean_merge_to_incoming() {
     assert_eq!(sync_head(&local), before);
     assert_eq!(local.title(second), "Local B");
     assert_eq!(remote_tip(&remote), peer.head());
+}
+
+#[test]
+fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let refused = local.add_ref("Synthetic completed task");
+    let local_edit = local.add_ref("Synthetic local comparison");
+    local.add_ref("Synthetic incoming comparison");
+    complete(&local, &refused, "Synthetic completion summary");
+    publish_seed(&local, &peer, false);
+    let [refused, local_id, incoming_id] = sync_task_ids(
+        &local,
+        [
+            "Synthetic completed task",
+            "Synthetic local comparison",
+            "Synthetic incoming comparison",
+        ],
+    );
+    peer.add_ref("Synthetic earlier arrival");
+    publish_peer_edit(&peer, false, "Prepare a clean legacy descendant");
+    let earlier = sync_task_id(&peer, "Synthetic earlier arrival");
+    local.merge_from(&peer);
+    local.work(&[
+        "update",
+        &local_edit,
+        "--title",
+        "Synthetic private local edit",
+    ]);
+    let mut completion = peer.task_file(refused);
+    let previous = completion["completion"]["completed_at"].as_str().unwrap();
+    let later =
+        chrono::DateTime::parse_from_rfc3339(previous).unwrap() + chrono::TimeDelta::seconds(1);
+    completion["completion"]["completed_at"] = later.to_rfc3339().into();
+    let mut incoming = peer.task_file(incoming_id);
+    incoming["title"] = "Synthetic private incoming edit".into();
+    // A relation edit participates in validation comparisons even when it is
+    // one-sided and the importer can admit it.
+    incoming["prerequisites"] = serde_json::json!([local_id.0]);
+    for (task, document) in [(refused, completion), (incoming_id, incoming)] {
+        fs::write(
+            peer.data().join(format!(".engram/tasks/{}.json", task.0)),
+            serde_json::to_vec_pretty(&document).unwrap(),
+        )
+        .unwrap();
+    }
+    peer.commit("Change synthetic completion metadata and independent planning");
+    push(&peer);
+    let remote_before = remote_tip(&remote);
+
+    let outcome = plain_sync(&local, &[]);
+    let stderr = String::from_utf8(outcome.stderr).unwrap();
+    let stdout = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(outcome.status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    let refused_id = refused.0.to_string();
+    assert_eq!(stderr.matches(&refused_id).count(), 1, "{stderr}");
+    let conflict_id = conflict_id_from_stderr(&stderr);
+    assert!(uuid::Uuid::parse_str(&conflict_id).is_ok(), "{stderr}");
+    assert_ne!(conflict_id, refused_id);
+    assert!(stderr.contains("next=--resolve-conflict"), "{stderr}");
+    assert!(stderr.contains("cannot apply the incoming change to completion metadata"));
+    assert!(stderr.contains("stage=merge_import_admission"), "{stderr}");
+    assert!(
+        stderr.contains("code=unsupported_fields field=completion"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("candidate_application=rolled_back"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("candidate_publication=not_attempted"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("earlier_application=committed earlier_applied_tasks=1 earlier_applied_memories=0 earlier_counts_complete=true"),
+        "{stderr}"
+    );
+    for private in [
+        local_id.0.to_string().as_str(),
+        incoming_id.0.to_string().as_str(),
+        earlier.0.to_string().as_str(),
+        "Synthetic earlier arrival",
+        "Synthetic completion summary",
+        "Synthetic private local edit",
+        "Synthetic private incoming edit",
+        "git_task_conflicts",
+        ".engram-conflicts",
+        "--home",
+        "--project-file",
+    ] {
+        assert!(
+            !stderr.contains(private) && !stdout.contains(private),
+            "{stderr}"
+        );
+    }
+    assert_eq!(remote_tip(&remote), remote_before);
+    assert_eq!(local.title(earlier), "Synthetic earlier arrival");
+    assert_eq!(local.title(incoming_id), "Synthetic incoming comparison");
+    print_synthetic_completion_refusal(&stderr);
+
+    let retry = plain_sync(&local, &[]);
+    assert!(!retry.status.success());
+    assert_eq!(String::from_utf8(retry.stderr).unwrap(), stderr);
+
+    // The private comparison describes the unrelated relation edit. The
+    // refused task's one-sided completion change is outside those rows.
+    let directory = fixture.path().join("private-comparisons");
+    let detail = plain_sync(&local, &["--comparison-dir", directory.to_str().unwrap()]);
+    assert!(!detail.status.success());
+    let detail_err = String::from_utf8(detail.stderr).unwrap();
+    assert_eq!(conflict_id_from_stderr(&detail_err), conflict_id);
+    assert!(
+        detail_err.contains(&format!("task={refused_id} stage=merge_import_admission code=unsupported_fields field=completion")),
+        "{detail_err}"
+    );
+    assert!(!detail_err.contains(" edit="), "{detail_err}");
+    assert!(
+        detail_err.contains("Follow the removal-authorization rule")
+            && detail_err.contains("If it permits resuming")
+            && detail_err.contains("If it permits cancellation")
+            && detail_err.contains("Otherwise preserve the open conflict"),
+        "{detail_err}"
+    );
+    let continuation = printed_sync_args(&detail_err);
+    assert!(
+        continuation
+            .windows(2)
+            .any(|pair| pair == ["--resolve-conflict", &conflict_id]),
+        "{continuation:?}"
+    );
+    let next_directory = continuation
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--comparison-dir="))
+        .map(Path::new)
+        .unwrap();
+    assert_ne!(next_directory, directory.as_path());
+    assert_eq!(next_directory.parent(), directory.parent());
+    assert!(!next_directory.exists(), "{next_directory:?}");
+    let comparisons: Vec<Value> =
+        serde_json::from_slice(&fs::read(directory.join("git_task_conflicts.json")).unwrap())
+            .unwrap();
+    assert!(
+        comparisons
+            .iter()
+            .any(|row| row["task"] == incoming_id.0.to_string())
+    );
+    assert!(comparisons.iter().all(|row| row["task"] != refused_id));
+    assert_eq!(remote_tip(&remote), remote_before);
+
+    // Selecting the same incompatible completion still requires receiver
+    // admission. The refusal must identify the exact task and open ticket.
+    let conflict_dir = local
+        .checkout()
+        .join(".engram-conflicts")
+        .join(&conflict_id);
+    for path in [
+        format!(".engram/tasks/{refused_id}.json"),
+        ".engram/project.json".into(),
+    ] {
+        fs::copy(peer.data().join(&path), conflict_dir.join(path)).unwrap();
+    }
+    let local_before = sync_head(&local);
+    let seals_before = seal_ids(&local, refused);
+    let private_resolution = fixture.path().join("private-resolution");
+    for args in [
+        vec!["--resolve-conflict", &conflict_id],
+        vec![
+            "--resolve-conflict",
+            &conflict_id,
+            "--comparison-dir",
+            private_resolution.to_str().unwrap(),
+        ],
+    ] {
+        let outcome = plain_sync(&local, &args);
+        let stderr = String::from_utf8(outcome.stderr).unwrap();
+        assert_eq!(outcome.status.code(), Some(1), "{stderr}");
+        assert_eq!(outcome.stdout.as_slice(), b"");
+        assert_eq!(stderr.matches(&refused_id).count(), 1, "{stderr}");
+        assert_eq!(conflict_id_from_stderr(&stderr), conflict_id);
+        assert!(
+            stderr.contains("stage=resolution_import_admission"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("code=unsupported_fields field=completion"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("candidate_application=rolled_back"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("candidate_publication=not_attempted"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("next=--resolve-conflict"), "{stderr}");
+        assert!(!stderr.contains("blocking claim"), "{stderr}");
+        assert!(
+            stderr.contains("Follow the removal-authorization rule")
+                && stderr.contains("original branch"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Synthetic"), "{stderr}");
+        assert!(
+            stderr.contains("earlier_application=committed earlier_applied_tasks=1 earlier_applied_memories=0 earlier_counts_complete=true"),
+            "{stderr}"
+        );
+        print_synthetic_completion_refusal(&stderr);
+        assert_eq!(sync_head(&local), local_before);
+        assert_eq!(remote_tip(&remote), remote_before);
+        assert_eq!(seal_ids(&local, refused), seals_before);
+        assert!(conflict_dir.is_dir());
+    }
+    let cancel = stderr
+        .split_once("cancel=")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .map(|(flag, _)| flag)
+        .unwrap();
+    assert_eq!(cancel, "--abort-conflict");
+    assert!(stderr.contains("--keep-files"), "{stderr}");
+    let aborted = plain_sync(&local, &[cancel, &conflict_id, "--keep-files"]);
+    assert!(
+        aborted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aborted.stderr)
+    );
+    let absent = plain_sync(&local, &["--resolve-conflict", &conflict_id]);
+    assert!(
+        !absent.status.success()
+            && String::from_utf8_lossy(&absent.stderr).contains("no open sync conflict"),
+        "{}",
+        String::from_utf8_lossy(&absent.stderr)
+    );
+    assert!(conflict_dir.is_dir());
+    assert_eq!(remote_tip(&remote), remote_before);
+}
+
+fn print_synthetic_completion_refusal(stderr: &str) {
+    let refusal = stderr
+        .lines()
+        .find(|line| line.starts_with("error: sync refused task="))
+        .expect("structured completion refusal on stderr");
+    println!("synthetic stderr: {refusal}");
+}
+
+#[test]
+fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
+    let fixture = test_support::temp_home().unwrap();
+    let (receiver, sender, remote) = new_hosts(fixture.path());
+    let task_ref = receiver.add_ref("Synthetic shared completion");
+    let held_ref = receiver.add_ref("Synthetic running task");
+    publish_seed(&receiver, &sender, false);
+    for host in [&receiver, &sender] {
+        start_at_confirmed_head(host);
+    }
+    let task = sync_task_id(&receiver, "Synthetic shared completion");
+    let held = sync_task_id(&receiver, "Synthetic running task");
+    let filepath = format!(".engram/tasks/{}.json", task.0);
+    let held_filepath = format!(".engram/tasks/{}.json", held.0);
+    for (host, actor, summary) in [
+        (
+            &sender,
+            "synthetic-sender",
+            "Synthetic sender completion summary",
+        ),
+        (
+            &receiver,
+            "synthetic-receiver",
+            "Synthetic receiver completion summary",
+        ),
+    ] {
+        let verbs = engram::verbs::AgentVerbs::new(
+            project_database_path(&host.home, &ProjectId(PROJECT.into())),
+            ProjectId(PROJECT.into()),
+            actor.into(),
+            engram::SessionId(actor.into()),
+            None,
+        );
+        let now = chrono::Utc::now();
+        verbs
+            .claim(
+                engram::verbs::ClaimInput {
+                    work_ref: task_ref.clone(),
+                    ttl_seconds: None,
+                    recover: None,
+                },
+                now,
+            )
+            .unwrap();
+        verbs
+            .done(
+                engram::DoneInput {
+                    work_ref: Some(task_ref.clone()),
+                    summary: Some(summary.into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+    }
+    sender.work(&["update", &held_ref, "--title", "Synthetic held change"]);
+    run_sync(&sender, &["--no-push"]);
+    let incoming_completion = sync_file(&sender, &filepath);
+    let incoming_held_change = sync_file(&sender, &held_filepath);
+    let receiver_seals = seal_ids(&receiver, task);
+    assert_eq!(receiver_seals.len(), 1);
+    assert_eq!(run_sync(&receiver, &[])["pushed"], true);
+    receiver.work(&["claim", &held_ref]);
+    let before = sync_head(&receiver);
+
+    // Present a competing completion in a fast-forward without a
+    // resolution decision. A future supported resolution can converge
+    // without changing how this unsigned choice is refused.
+    sender.git(&["fetch", "origin", "engram-data"]);
+    sender.git(&["merge", "--ff-only", "FETCH_HEAD"]);
+    fs::write(sender.data().join(&filepath), incoming_completion).unwrap();
+    fs::write(sender.data().join(&held_filepath), incoming_held_change).unwrap();
+    sender.commit("Prepare a synthetic fast-forward with a competing completion");
+    push(&sender);
+    let incoming = remote_tip(&remote);
+    assert_ne!(incoming, before);
+    let task_id = task.0.to_string();
+    let mut initial = None;
+    for options in [&[][..], &[], &["--require-full-apply", "--no-push"]] {
+        let result = plain_sync(&receiver, options);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert_eq!(result.stdout.as_slice(), b"");
+        assert_eq!(stderr.matches(&task_id).count(), 1, "{stderr}");
+        assert!(
+            stderr.contains("stage=fast_forward_import_admission"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("code=unsupported_fields field=completion"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("candidate_application=rolled_back"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("candidate_publication=not_attempted"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("cannot apply the incoming change to completion metadata"));
+        assert!(stderr.contains("other_unapplied_tasks=1"), "{stderr}");
+        assert!(!stderr.contains(&held.0.to_string()), "{stderr}");
+        assert!(!stderr.contains("Synthetic held change"), "{stderr}");
+        assert!(!stderr.contains("conflict_id="), "{stderr}");
+        assert!(
+            !stderr.contains("Synthetic sender completion summary"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("Synthetic receiver completion summary"),
+            "{stderr}"
+        );
+        if !options.is_empty() {
+            assert!(
+                stderr.lines().any(|line| line.starts_with("application=")
+                    && line.contains("publication=")
+                    && line.contains("push_attempts=0")),
+                "{stderr}"
+            );
+        } else if let Some(first) = &initial {
+            assert_eq!(first, &stderr);
+        } else {
+            print_synthetic_completion_refusal(&stderr);
+            initial = Some(stderr);
+        }
+        assert_eq!(sync_head(&receiver), before);
+        assert_eq!(remote_tip(&remote), incoming);
+        assert_eq!(seal_ids(&receiver, task), receiver_seals);
+        assert_eq!(receiver.title(held), "Synthetic running task");
+    }
 }
 
 #[test]

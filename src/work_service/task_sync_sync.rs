@@ -41,6 +41,7 @@ use crate::{
             is_ancestor_in, replace_tree_envelope_in, resolve_ref_oid, resolve_sync_repository,
         },
         directory,
+        folder_plan::TaskField,
         folder_resolution::{PendingPlanning, ReleasedTask, TaskComparisonOutput, TaskTextOverlap},
         git::{self, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey},
@@ -71,7 +72,7 @@ struct AdmittedMerge {
 /// calls this observer, including legacy migration and recovery.
 pub(super) struct SyncProgress<F> {
     pub(super) on_retirement: F,
-    applied: String,
+    applied: CommittedSyncImports,
     reported: BTreeSet<crate::ObjectId>,
     journal: Option<ImportJournal>,
     pub(super) released: Option<ReleasedPlanning>,
@@ -119,6 +120,8 @@ pub(super) enum ResolutionIssue {
     Stale,
     #[error("a local hold or import refusal blocked the resolution")]
     Held,
+    #[error("the importer refused the resolution")]
+    ImportRefused,
     #[error("could not verify the checkout or publish the resolution")]
     Publication,
 }
@@ -145,7 +148,10 @@ fn private_sync_error(
     let message = private_sync_message(error, recovery);
     // Keep the machine-readable family, but never attach the original
     // cause chain to an error that will be rendered on the terminal.
-    if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) = error.downcast_ref()
+    if let Some(refusal) = error.downcast_ref::<CompletionImportRefusal>() {
+        anyhow::Error::msg(message).context(*refusal)
+    } else if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) =
+        error.downcast_ref()
     {
         refusal.invalid(message).into()
     } else {
@@ -201,6 +207,7 @@ fn private_sync_message(error: &anyhow::Error, recovery: &PrivateRecovery) -> St
             "Peer validation failed. For a stale conflict resolution, cancel with --keep-files and reopen on fresh inputs"
         }
         Some(ResolutionIssue::Held) => "Import blocked. Resolve any active hold before retrying",
+        Some(ResolutionIssue::ImportRefused) => "The importer refused the resolution",
         Some(ResolutionIssue::Publication) => {
             "Publication failed. Check the branch and private ref before retrying"
         }
@@ -302,7 +309,7 @@ impl<F> SyncProgress<F> {
     fn new(on_retirement: F) -> Self {
         Self {
             on_retirement,
-            applied: String::new(),
+            applied: CommittedSyncImports::default(),
             reported: BTreeSet::new(),
             journal: None,
             released: None,
@@ -413,17 +420,21 @@ impl<F> SyncProgress<F> {
         let receipts = &mut self.opening.receipts;
         if summary.task_count != 0 || summary.memory_count != 0 {
             let _ = write_import_report(
-                &mut self.applied,
+                &mut self.applied.details,
                 commit,
                 summary.task_count,
                 summary.memory_count,
                 &summary.tasks,
                 &summary.memories,
             );
+            self.applied.task_count += summary.task_count;
+            self.applied.memory_count += summary.memory_count;
             if receipts.len() == ImportSummary::MAX_RECEIPTS {
                 receipts.remove(0);
             }
             receipts.push((commit.to_owned(), summary));
+            // A full window may have dropped older entries on a prior retry.
+            self.applied.counts_incomplete |= receipts.len() == ImportSummary::MAX_RECEIPTS;
         }
     }
 }
@@ -767,13 +778,45 @@ impl Serialize for FolderSyncReceipt {
     }
 }
 
+/// Verified imports that preceded a later outcome in the same sync sequence.
+#[derive(Debug, Default)]
+pub struct CommittedSyncImports {
+    details: String,
+    task_count: usize,
+    memory_count: usize,
+    counts_incomplete: bool,
+}
+
+impl CommittedSyncImports {
+    /// Report committed progress without sampling task IDs or memory keys.
+    ///
+    /// # Errors
+    /// Returns an output write error.
+    pub fn write_counts(&self, output: &mut impl io::Write) -> io::Result<()> {
+        if !self.details.is_empty() {
+            writeln!(
+                output,
+                "earlier_application=committed earlier_applied_tasks={} earlier_applied_memories={} earlier_counts_complete={}",
+                self.task_count, self.memory_count, !self.counts_incomplete,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for CommittedSyncImports {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.details)
+    }
+}
+
 /// An isolated Git merge conflict prepared for text resolution outside any
 /// shared checkout.
 pub struct FolderGitConflict {
     state: SyncConflictState,
     tasks: Vec<git::GitTaskConflict>,
     validation_detail: Option<String>,
-    prior_imports: String,
+    prior_imports: CommittedSyncImports,
 }
 
 impl fmt::Debug for FolderGitConflict {
@@ -795,7 +838,7 @@ impl fmt::Debug for FolderGitConflict {
 
 impl fmt::Display for FolderGitConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.prior_imports)?;
+        write!(formatter, "{}", self.prior_imports)?;
         let dir = crate::terminal_error_command(
             &self
                 .state
@@ -807,6 +850,13 @@ impl fmt::Display for FolderGitConflict {
         let resolve_cmd = self.state.resolve_command(false);
         let abort_keep_cmd = self.state.abort_command(false);
         let abort_discard_cmd = self.state.abort_command(true);
+        if let Some(refusal) = self.completion_refusal() {
+            return write!(
+                formatter,
+                "sync refused task={} stage={} code=unsupported_fields field=completion. Follow the removal-authorization rule. If it permits resuming, edit that task under {dir} and resume with `{resolve_cmd}`. If it permits cancellation, use `{abort_keep_cmd}` or `{abort_discard_cmd}`. Otherwise preserve the open conflict.",
+                refusal.task.0, refusal.stage,
+            );
+        }
         if let Some(detail) = &self.validation_detail {
             write!(
                 formatter,
@@ -836,6 +886,25 @@ impl fmt::Display for FolderGitConflict {
 impl std::error::Error for FolderGitConflict {}
 
 impl FolderGitConflict {
+    #[must_use]
+    pub fn earlier_imports(&self) -> &CommittedSyncImports {
+        &self.prior_imports
+    }
+
+    /// A completion-field refusal recorded when opening this conflict.
+    #[must_use]
+    pub fn completion_refusal(&self) -> Option<CompletionImportRefusal> {
+        self.state.comparison.as_ref().and_then(|comparison| {
+            comparison
+                .unsupported_completion_task
+                .map(|task| CompletionImportRefusal {
+                    task,
+                    stage: CompletionImportStage::Merge,
+                    other_unapplied_tasks: comparison.other_unapplied_tasks.unwrap_or_default(),
+                })
+        })
+    }
+
     #[must_use]
     pub fn conflict_id(&self) -> &str {
         &self.state.conflict_id
@@ -993,7 +1062,7 @@ impl LocalWorkService {
                         error = private_sync_error(&error, output, &recovery);
                     }
                 }
-                if !progress.applied.is_empty() {
+                if !progress.applied.details.is_empty() {
                     error = error.context(progress.applied);
                 }
             }
@@ -1170,6 +1239,7 @@ impl LocalWorkService {
             Some((commit.clone(), previous, summary.head_id.clone(), plan))
         });
         if !receipts.is_empty() {
+            progress.applied.counts_incomplete |= receipts.len() >= ImportSummary::MAX_RECEIPTS;
             let store = self.read_store_at(Utc::now())?;
             // Up to one provisional entry beyond the verified window.
             for (commit, summary) in receipts.into_iter().take(ImportSummary::MAX_RECEIPTS + 1) {
@@ -1204,6 +1274,8 @@ impl LocalWorkService {
             // Opening can be durable before the first diagnostic reaches
             // the caller. An export may have advanced the head since then.
             if !state.opening.receipts.is_empty() {
+                progress.applied.counts_incomplete |=
+                    state.opening.receipts.len() >= ImportSummary::MAX_RECEIPTS;
                 let store = self.read_store_at(Utc::now())?;
                 for (commit, summary) in state
                     .opening
@@ -1250,10 +1322,11 @@ impl LocalWorkService {
                             && is_ancestor_in(&code_checkout, planned, &source.commit).await?))
                 {
                     let _ = writeln!(
-                        progress.applied,
+                        progress.applied.details,
                         "SQLite basis {} includes resolution {planned}. The earlier version did not retain item counts.",
                         source.commit
                     );
+                    progress.applied.counts_incomplete = true;
                 }
             }
         }
@@ -1429,7 +1502,7 @@ impl LocalWorkService {
                         state: state.clone(),
                         tasks,
                         validation_detail,
-                        prior_imports: String::new(),
+                        prior_imports: CommittedSyncImports::default(),
                     }
                     .into());
                 }
@@ -1920,11 +1993,26 @@ impl LocalWorkService {
                                         if outcome.memory_partial || !rejected.is_empty() {
                                             let reason = first_outcome_unapplied_reason(
                                                 &outcome.memories,
-                                                rejected,
+                                                rejected.iter().copied(),
                                             );
-                                            return Err(anyhow::anyhow!(
-                                                "merge candidate commit {candidate} failed pre-CAS importer admission: {reason}; release any blocking claim or cancel with `{abort_keep_cmd}` and rerun sync so unpublished local edits export before re-merging"
-                                            ).context(ResolutionIssue::Held));
+                                            let active_run = rejected.iter().any(|task| {
+                                                task.status == TaskSyncTaskStatus::Held
+                                                    && task.reason.as_deref() == Some("active_run")
+                                            });
+                                            let (issue, claim_remedy) = if active_run {
+                                                (ResolutionIssue::Held, "release the blocking claim and retry after addressing any other blockers, or ")
+                                            } else {
+                                                (ResolutionIssue::ImportRefused, "")
+                                            };
+                                            let message = format!(
+                                                "merge candidate commit {candidate} failed pre-CAS importer admission: {reason}; when project rules permit, {claim_remedy}cancel with `{abort_keep_cmd}` and rerun sync so unpublished local edits export before re-merging"
+                                            );
+                                            return Err(completion_admission_error(
+                                                CompletionImportStage::Resolution,
+                                                &rejected,
+                                                &outcome.result.tasks,
+                                                message,
+                                            ).context(issue));
                                         }
                                         publish_on_admitted(ImportSummary::from_outcome(outcome)).context(ResolutionIssue::Publication)
                                     },
@@ -4387,11 +4475,17 @@ impl LocalWorkService {
                 if memory_refused(&outcome.memories) || !fast_forward_rejected.is_empty() {
                     let reason = first_outcome_unapplied_reason(
                         &outcome.memories,
-                        fast_forward_rejected,
+                        fast_forward_rejected.iter().copied(),
                     );
-                    bail!(
+                    let message = format!(
                         "fast-forward candidate commit {incoming} failed pre-CAS admission: {reason}"
                     );
+                    return Err(completion_admission_error(
+                        CompletionImportStage::FastForward,
+                        &fast_forward_rejected,
+                        &outcome.result.tasks,
+                        message,
+                    ));
                 }
                 // Fallback for local divergence or holds newly discovered inside
                 // the SQLite write transaction (for example a local edit committed
@@ -4550,13 +4644,18 @@ impl LocalWorkService {
                     let active = rejected_tasks.iter()
                         .find(|task| task.reason.as_deref() == Some("active_run"))
                         .map(|task| task.task.0);
-                    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks);
+                    let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks.iter().copied());
                     let message = format!("merge candidate commit {candidate} failed pre-CAS importer admission: {reason}");
                     if direct_failure && let Some(id) = active {
                         return Err(anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(message))
                             .context(ActiveRunHold(id)));
                     }
-                    bail!(message);
+                    return Err(completion_admission_error(
+                        CompletionImportStage::Merge,
+                        &rejected_tasks,
+                        &outcome.result.tasks,
+                        message,
+                    ));
                 }
                 if let Err(err) = commit_sync_tip(repo, sync_ref, expected_ref_tip, candidate, meta.has_task_removals)
                 .context("advance the sync branch reference")
@@ -4799,7 +4898,7 @@ fn admit_legacy_outcome(outcome: &crate::storage::FolderDeltaOutcome) -> Result<
     let released = !memory_refused(&outcome.memories) && outcome.released.len() == rejected.len();
     let reason = first_outcome_unapplied_reason(&outcome.memories, rejected);
     if graph || released {
-        return Err(LegacyPlanningConflict(reason).into());
+        return Err(LegacyPlanningConflict(reason.to_string()).into());
     }
     bail!("{reason}")
 }
@@ -5021,10 +5120,88 @@ pub(super) fn task_hold_admitted(
         }
 }
 
+enum UnappliedOutcomeReason<'a> {
+    Memory(String),
+    Task(&'a TaskSyncTaskResult),
+    Unknown,
+}
+
+impl fmt::Display for UnappliedOutcomeReason<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(reason) => formatter.write_str(reason),
+            Self::Task(task) => match (task.reason.as_deref(), task.detail.as_deref()) {
+                (Some(reason), Some(detail)) => write!(formatter, "{reason}: {detail}"),
+                (Some(text), None) | (None, Some(text)) => formatter.write_str(text),
+                (None, None) => formatter.write_str("invalid task or memory state"),
+            },
+            Self::Unknown => formatter.write_str("invalid task or memory state"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CompletionImportStage {
+    Merge,
+    Resolution,
+    FastForward,
+}
+
+impl fmt::Display for CompletionImportStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Merge => "merge_import_admission",
+            Self::Resolution => "resolution_import_admission",
+            Self::FastForward => "fast_forward_import_admission",
+        })
+    }
+}
+
+/// A completion change refused before the candidate import and ref advance.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("task {} refused during {stage}: unsupported_fields (completion)", .task.0)]
+pub struct CompletionImportRefusal {
+    pub task: WorkId,
+    pub stage: CompletionImportStage,
+    pub other_unapplied_tasks: usize,
+}
+
+fn completion_admission_error(
+    stage: CompletionImportStage,
+    rejected: &[&TaskSyncTaskResult],
+    tasks: &[TaskSyncTaskResult],
+    message: String,
+) -> anyhow::Error {
+    // The general failure can lead with a memory or an unrelated task.
+    // Select the UUID and completion code together from a blocking row.
+    let refused = rejected.iter().find(|task| {
+        task.status == TaskSyncTaskStatus::Refused
+            && task.reason.as_deref() == Some("unsupported_fields")
+            && task.detail.as_deref().is_some_and(|fields| {
+                fields
+                    .split(',')
+                    .any(|field| field.trim() == TaskField::Completion.as_str())
+            })
+    });
+    let Some(refused) = refused else {
+        return anyhow::Error::msg(message);
+    };
+    let other_unapplied_tasks = tasks
+        .iter()
+        .filter(|task| task.task != refused.task && task.status != TaskSyncTaskStatus::Applied)
+        .count();
+    anyhow::Error::new(CompletionImportRefusal {
+        task: refused.task,
+        stage,
+        other_unapplied_tasks,
+    })
+    .context(message)
+}
+
 fn first_outcome_unapplied_reason<'a>(
     memories: &[KeyImportResult],
     rejected_tasks: impl IntoIterator<Item = &'a TaskSyncTaskResult>,
-) -> String {
+) -> UnappliedOutcomeReason<'a> {
     let first_memory = memories.iter().find_map(|result| match result {
         KeyImportResult::Applied { .. } | KeyImportResult::Deferred { .. } => None,
         KeyImportResult::Refused { key, reason } => Some(format!("memory `{key}`: {reason}")),
@@ -5032,17 +5209,15 @@ fn first_outcome_unapplied_reason<'a>(
             Some(format!("memory `{key}`: {remedy}"))
         }
     });
-    let first_task = rejected_tasks.into_iter().next().and_then(|task| {
-        match (task.reason.as_deref(), task.detail.as_deref()) {
-            (Some(reason), Some(detail)) => Some(format!("{reason}: {detail}")),
-            (Some(reason), None) => Some(reason.to_owned()),
-            (None, Some(detail)) => Some(detail.to_owned()),
-            (None, None) => None,
-        }
-    });
     first_memory
-        .or(first_task)
-        .unwrap_or_else(|| "invalid task or memory state".to_owned())
+        .map(UnappliedOutcomeReason::Memory)
+        .or_else(|| {
+            rejected_tasks
+                .into_iter()
+                .next()
+                .map(UnappliedOutcomeReason::Task)
+        })
+        .unwrap_or(UnappliedOutcomeReason::Unknown)
 }
 
 // Only an unmerged path in the original Git comparison represents two
@@ -5272,7 +5447,7 @@ impl CheckoutPreview<'_> {
         .await?;
         Ok(FolderGitConflict {
             state: opened.state,
-            prior_imports: String::new(),
+            prior_imports: CommittedSyncImports::default(),
             tasks: if validation.is_some() {
                 tasks
             } else {
@@ -6397,7 +6572,7 @@ async fn reconcile_released_planning(
         state: opened.state,
         tasks,
         validation_detail: validation.map(|err| format!("{err:#}")),
-        prior_imports: String::new(),
+        prior_imports: CommittedSyncImports::default(),
     }
     .into())
 }
@@ -6733,7 +6908,7 @@ async fn merge_divergent_ref(
             .await?;
             Err(FolderGitConflict {
                 state: opened.state,
-                prior_imports: String::new(),
+                prior_imports: CommittedSyncImports::default(),
                 tasks,
                 validation_detail: Some(detail),
             }
@@ -6868,7 +7043,7 @@ async fn merge_divergent_ref(
     .await?;
     Err(FolderGitConflict {
         state: opened.state,
-        prior_imports: String::new(),
+        prior_imports: CommittedSyncImports::default(),
         tasks: opened.tasks,
         validation_detail: None,
     }
@@ -6957,6 +7132,45 @@ mod tests {
     };
     use crate::work_service::task_sync_folder_counts::{Exchange, run};
     use std::path::PathBuf;
+
+    #[test]
+    fn completion_refusal_selects_the_blocking_field_and_counts_other_unapplied_tasks() {
+        let row = |status, reason: &str, detail: &str| TaskSyncTaskResult {
+            task: WorkId(uuid::Uuid::now_v7()),
+            status,
+            reason: Some(reason.into()),
+            detail: Some(detail.into()),
+        };
+        let unrelated = row(TaskSyncTaskStatus::Refused, "unsupported_fields", "kind");
+        let completion = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "kind, completion",
+        );
+        let held = row(TaskSyncTaskStatus::Held, "active_run", "");
+        let applied = row(TaskSyncTaskStatus::Applied, "", "");
+        let tasks = [unrelated, completion, held, applied];
+        let generic_reason = "the first admission error concerned a memory".to_owned();
+        let error = completion_admission_error(
+            CompletionImportStage::FastForward,
+            &[&tasks[0], &tasks[1]],
+            &tasks,
+            generic_reason.clone(),
+        );
+        let refusal = error.downcast_ref::<CompletionImportRefusal>().unwrap();
+        assert_eq!(refusal.task, tasks[1].task);
+        assert_eq!(refusal.other_unapplied_tasks, 2);
+        assert_eq!(error.to_string(), generic_reason);
+
+        let error = completion_admission_error(
+            CompletionImportStage::FastForward,
+            &[&tasks[0]],
+            &tasks,
+            generic_reason.clone(),
+        );
+        assert!(error.downcast_ref::<CompletionImportRefusal>().is_none());
+        assert_eq!(error.to_string(), generic_reason);
+    }
 
     async fn build_tree_from_admitted_paths(
         repo: &Path,
@@ -11247,6 +11461,10 @@ mod tests {
         assert!(
             format!("{resolve_err:#}").contains("active_run"),
             "expected pre-CAS active_run refusal, got: {resolve_err:#}"
+        );
+        assert!(
+            format!("{resolve_err:#}").contains("release the blocking claim and retry"),
+            "{resolve_err:#}"
         );
         // `sync_ref` MUST NOT advance on the rejected resolution!
         assert_eq!(

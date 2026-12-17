@@ -16,8 +16,9 @@ use engram::{
     },
     terminal_error_line,
     work_service::{
-        AbortConflictMode, FolderGitConflict, FolderSyncOptions, FolderSyncReceipt,
-        SyncApplication, SyncCliInvocation, SyncConflictAction, SyncPublication,
+        AbortConflictMode, CommittedSyncImports, CompletionImportRefusal, CompletionImportStage,
+        FolderGitConflict, FolderSyncOptions, FolderSyncReceipt, SyncApplication,
+        SyncCliInvocation, SyncConflictAction, SyncPublication,
     },
 };
 use std::process::ExitCode;
@@ -806,6 +807,14 @@ async fn run_sync_command(
     let receipt = match result {
         Ok(receipt) => receipt,
         Err(error) => {
+            let conflict = error.downcast_ref::<FolderGitConflict>();
+            let merge_refusal = if comparisons.is_none() {
+                conflict.and_then(FolderGitConflict::completion_refusal)
+            } else {
+                None
+            };
+            let refusal =
+                merge_refusal.or_else(|| error.downcast_ref::<CompletionImportRefusal>().copied());
             if let Some(status) = error.downcast_ref::<engram::work_service::PublicationStatus>() {
                 if args.json {
                     let mut receipt = serde_json::to_value(status)?;
@@ -813,11 +822,15 @@ async fn run_sync_command(
                         receipt["pushed"] = (status.publication == SyncPublication::Pushed).into();
                     }
                     println!("{receipt}");
-                } else if error.is::<FolderGitConflict>() {
+                } else if conflict.is_some() || refusal.is_some() {
                     eprintln!("{status}");
                 }
             }
-            let Some(conflict) = error.downcast_ref::<FolderGitConflict>() else {
+            if let Some(refusal) = refusal {
+                write_completion_refusal(&error, conflict, refusal, &args)?;
+                return Ok(ExitCode::FAILURE);
+            }
+            let Some(conflict) = conflict else {
                 return Err(error);
             };
             let mut output = io::BufWriter::new(io::stderr().lock());
@@ -870,6 +883,58 @@ async fn run_sync_command(
         args.json,
         args.abort_conflict.as_deref(),
     )
+}
+
+fn write_completion_refusal(
+    error: &anyhow::Error,
+    conflict: Option<&FolderGitConflict>,
+    refusal: CompletionImportRefusal,
+    args: &SyncOptions,
+) -> io::Result<()> {
+    let mut output = io::stderr().lock();
+    if let Some(imports) = conflict
+        .map(FolderGitConflict::earlier_imports)
+        .or_else(|| error.downcast_ref::<CommittedSyncImports>())
+    {
+        imports.write_counts(&mut output)?;
+    }
+    write!(
+        output,
+        "error: sync refused task={} stage={} code=unsupported_fields field=completion candidate_application=rolled_back candidate_publication=not_attempted",
+        refusal.task.0, refusal.stage
+    )?;
+    if refusal.other_unapplied_tasks != 0 {
+        write!(
+            output,
+            " other_unapplied_tasks={}",
+            refusal.other_unapplied_tasks
+        )?;
+    }
+    let conflict_id = conflict.map(FolderGitConflict::conflict_id).or({
+        // Resolution admission runs only after the supplied ID is matched
+        // against the saved conflict.
+        match refusal.stage {
+            CompletionImportStage::Resolution => args.resolve_conflict.as_deref(),
+            _ => None,
+        }
+    });
+    if let Some(id) = conflict_id {
+        write!(
+            output,
+            " conflict_id={id} next=--resolve-conflict cancel=--abort-conflict"
+        )?;
+    }
+    writeln!(
+        output,
+        ": the importer cannot apply the incoming change to completion metadata"
+    )?;
+    if conflict_id.is_some() {
+        writeln!(
+            output,
+            "Follow the removal-authorization rule. If resume is authorized, correct the isolated task and use the conflict ID and original options. If cancellation is authorized, use the original branch and the conflict ID with --keep-files or --discard-edits. For an authorized comparison retry use the original options and a fresh --comparison-dir. Otherwise preserve the open conflict."
+        )?;
+    }
+    Ok(())
 }
 
 fn print_sync_receipt(

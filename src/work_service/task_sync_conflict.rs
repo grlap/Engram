@@ -558,6 +558,10 @@ pub(super) struct ConflictComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) constraint: Option<OpeningConstraint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unsupported_completion_task: Option<WorkId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) other_unapplied_tasks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shallow: Option<String>,
     pub(super) omitted: BTreeSet<WorkId>,
 }
@@ -2784,6 +2788,9 @@ pub(super) async fn open_isolated_conflict(
             .then(|| paths.filter(|path| path.starts_with(".engram/tasks/"))
                 .map(|path| git::task_path(&path)).collect::<Result<BTreeSet<_>>>())
             .transpose()?;
+        let completion_refusal = validation.and_then(|error| {
+            error.downcast_ref::<super::task_sync_sync::CompletionImportRefusal>()
+        });
         let mut state = SyncConflictState {
             invocation: default_invocation(),
             schema_version: CONFLICT_STATE_SCHEMA_VERSION,
@@ -2819,6 +2826,10 @@ pub(super) async fn open_isolated_conflict(
             comparison: Some(ConflictComparison {
                 validation_base: validation_base.map(str::to_owned),
                 constraint: validation.map(OpeningConstraint::classify),
+                unsupported_completion_task: completion_refusal.map(|refusal| refusal.task),
+                other_unapplied_tasks: completion_refusal
+                    .map(|refusal| refusal.other_unapplied_tasks)
+                    .filter(|&count| count != 0),
                 shallow: shallow_bytes.filter(|_| validation_base.is_none())
                     .map(std::str::from_utf8).transpose()?.map(str::to_owned),
                 omitted: if local_parent == merge_operand || opening.held.is_some() {

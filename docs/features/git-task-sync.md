@@ -2078,7 +2078,23 @@ The resolved task tree must be committed; import progress names exactly that
 commit, including a locally created merge commit, not an arbitrary fetched tip.
 
 By default, ordinary sync reports isolated comparisons on stderr as
-`git_task_conflicts=` followed by a JSON array. With `--comparison-dir COMPARISONS`,
+`git_task_conflicts=` followed by a JSON array. When the importer refuses a
+completion change, its short diagnostic identifies the refused task UUID,
+the admission stage, and `code=unsupported_fields field=completion`.
+For an initial merge, the short diagnostic replaces the
+`git_task_conflicts=` array. An explicit `--comparison-dir` selects the
+comparison files and the conditional recovery commands. Stderr still names
+the refused task UUID, which may be absent from the comparison rows. The short
+diagnostic reports earlier committed imports separately from
+the rejected candidate. If a conflict is
+open, apply the removal-authorization rule before resuming, canceling or
+retrying. When permitted, use the separate conflict ID and original sync
+options to resume after correcting that task. For authorized cancellation,
+use the same branch and choose `--keep-files` or `--discard-edits`. For an
+authorized comparison retry, repeat the original invocation with a fresh
+`--comparison-dir`.
+
+With `--comparison-dir COMPARISONS`,
 Engram writes the array to `COMPARISONS/git_task_conflicts.json` and any
 validation detail to `COMPARISONS/validation.json`. The operands stay off
 stderr even if writing fails. The printed continuation selects a fresh
