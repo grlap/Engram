@@ -1,0 +1,31 @@
+{
+  "id": "01a284aa-9f0c-78e1-8249-158919ac14cf",
+  "external_ref": null,
+  "title": "Prevent a reviewed documentation change from stalling overnight between DL560 and Central",
+  "outcome": "Give the Merger a working route from a reviewed documentation commit on the author host to publication with explicit ownership of any required checks. Keep task-data recovery separate from the code branch. Distinguish ordinary prose from content compiled into the product.",
+  "acceptance": [
+    "Resolve the live 55f7b31f incident or its reviewed successor. Record how the exact input reached Central, actual publication and any required readiness and install evidence on the original work. Do not infer publication from a local import or from READY.",
+    "Make the documented handoff executable for the next standalone documentation change. Identify the eligible Git route, author, receiving owner and cleanup. Distinguish ordinary prose and build inputs such as embedded MCP skills. Preserve required checks for build changes and use the authority-text process before any change to standing permissions.",
+    "Use the incident to show that a previous completed landing and a later independent task-data conflict do not require a successful future sync before pushing code. Name the owner and exact remedy if the delivery route is missing so independent candidates can continue."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-integration",
+    "docs",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
