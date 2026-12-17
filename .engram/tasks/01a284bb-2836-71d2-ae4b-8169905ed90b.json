@@ -1,0 +1,31 @@
+{
+  "id": "01a284bb-2836-71d2-ae4b-8169905ed90b",
+  "external_ref": null,
+  "title": "Remove the agent URL comparison and manual preflight from ordinary engram sync instructions",
+  "outcome": "An enrolled agent uses the configured bidirectional sync directly. The tool reports failures. No agent shell probes, content inspection or duplicate checks are prerequisites for ordinary sync or its continuation. Keep the manual operator procedure distinct.",
+  "acceptance": [
+    "The canonical engram-use skill, its manual references, Git task-sync guide and integration instructions give one normal route without an agent-side get-url, destination string comparison, preflight, or manual Git fallback on tool refusal. Keep authorization, scope, active holds, deletion policy, content-free handling, one reported conflict at a time, and strict recovery intact.",
+    "Review the procedure from enrollment through recovery for duplicated manual checks. Keep operator-only actions outside the routine path and report gaps requiring tool support. Do not claim diagnostics that have not shipped. No change to Git publication authority beyond the user's explicit removal of the routine manual check.",
+    "Record the exact instruction change through the existing authority process. Verify the live DL560 case with the original operational receipts and confirm the published skill reaches its actual consumers. No tests pin Markdown wording."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "agent-ergonomics",
+    "docs",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

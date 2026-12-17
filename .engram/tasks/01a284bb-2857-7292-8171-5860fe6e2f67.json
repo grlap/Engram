@@ -1,0 +1,31 @@
+{
+  "id": "01a284bb-2857-7292-8171-5860fe6e2f67",
+  "external_ref": null,
+  "title": "Let engram sync validate the configured Git destination and explain failures for both directions",
+  "outcome": "On a normally enrolled project the caller can run engram sync without a manual preflight. Engram owns validation and gives an operational reason on refusal. Resolve the observed DL560 HTTPS fetch and SSH push combination without changing the configured repository or making the agent inspect URLs.",
+  "acceptance": [
+    "Exercise the actual ordinary CLI path for a single supported repository with distinct configured fetch and push transports, including the DL560 case. Keep the configured transports and branch. Validate the effective targets in the tool without new agent checks. Do not trust matching path text alone or silently redirect either side.",
+    "On a missing, ambiguous, unsupported or mismatched destination fail with a specific stage, reason and supported next action before unintended publication. Show local application and publication outcomes separately, including zero attempts where applicable. Do not emit URLs, credentials or exchanged content. Preserve strict intent, retry pinning and existing scope limits. Never silently downgrade strict mode.",
+    "Exercise same-target success, a different target and change on retry through focused deterministic tests. Reuse the existing exchange and receipt machinery plus live operational evidence. Avoid a second exchange, full scan or synthetic live task."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cli",
+    "greg-directed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
