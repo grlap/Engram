@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     WorkId,
-    storage::{FolderExportConfirmation, TaskSyncTaskResult, TaskSyncTaskStatus},
+    storage::{FolderExportConfirmation, FolderSource, TaskSyncTaskResult, TaskSyncTaskStatus},
     task_sync::{
         TaskSyncRefusal,
         data_worktree::{
@@ -4902,6 +4902,24 @@ impl LocalWorkService {
         }
 
         let opening = progress.opening.clone();
+        let recorded = if progress.guard.is_none()
+            && progress.preview.is_none()
+            && !local_memories
+            && !incoming_memories
+            && matches!(merge_basis, MergeBasis::Ordinary(held) if held.is_empty())
+        {
+            self.task_sync_folder_head(&local_basis.profile, Utc::now())
+                .ok()
+                .flatten()
+                .filter(|(_, head)| head.pending.is_empty() && head.unexported.is_empty())
+                .and_then(|(id, head)| {
+                    head.import_basis()
+                        .filter(|source| source.commit == *sync_tip)
+                        .map(|source| (id, source))
+                })
+        } else {
+            None
+        };
         let imported_held = merge_divergent_ref(
             code_checkout,
             common_git_dir,
@@ -4913,6 +4931,7 @@ impl LocalWorkService {
             local_memories,
             incoming_memories,
             merge_basis,
+            recorded.as_ref().map(|(_, source)| source),
             progress.preview.take(),
             &opening,
             &|local_parent, incoming_parent, candidate| {
@@ -4923,19 +4942,33 @@ impl LocalWorkService {
                     candidate,
                 )
             },
-            &mut |expected_tip, candidate, include_memories| {
+            &mut |expected_tip, candidate, include_memories, incremental| {
                 let unchanged = merge_basis
                     .unchanged_holds(code_checkout, expected_tip, candidate)
                     .map_err(MergeDryRunFailure::Other)?;
+                let (admission, expected_head) = if incremental {
+                    (
+                        MergeAdmission::FromTip {
+                            source: expected_tip,
+                            basis: local_basis,
+                        },
+                        recorded.as_ref().map(|(id, _)| id),
+                    )
+                } else {
+                    (
+                        MergeAdmission::Full {
+                            memories: include_memories,
+                        },
+                        merge_basis.expected_head(),
+                    )
+                };
                 self.admit_and_publish_merge_commit(
                     code_checkout,
                     sync_ref,
                     expected_tip,
                     candidate,
-                    MergeAdmission::Full {
-                        memories: include_memories,
-                    },
-                    merge_basis.expected_head(),
+                    admission,
+                    expected_head,
                     progress,
                     unchanged.as_ref(),
                     comparisons.as_deref_mut(),
@@ -6098,10 +6131,12 @@ struct DataMerge {
     shallow_bytes: Option<Vec<u8>>,
     // Same nonempty ancestry view for profile checks and comparison text.
     bases: Vec<String>,
+    incremental_bounds: bool,
 }
 
 enum MergeHistory<'a> {
     Current,
+    RecordedTaskBasis(&'a FolderSource),
     // Reproduce the conflicting paths without retaining any merge objects.
     VerifyChoices { refused: bool },
     // None explicitly means the original merge used complete history.
@@ -6308,7 +6343,9 @@ async fn compute_data_merge(
         // from either side of a clean-merge decision. Missing objects
         // must stop verification rather than create artificial divergence.
         MergeHistory::VerifyChoices { refused: true } => None,
-        MergeHistory::Current | MergeHistory::VerifyChoices { refused: false } => {
+        MergeHistory::Current
+        | MergeHistory::RecordedTaskBasis(_)
+        | MergeHistory::VerifyChoices { refused: false } => {
             read_repo_shallow_bytes(common_git_dir)?
         }
         MergeHistory::Recorded(saved) => saved.map(|data| data.as_bytes().to_vec()),
@@ -6365,8 +6402,26 @@ async fn compute_data_merge(
         }
         idx += 1;
     }
-    for oid in &commits_to_bound {
-        admit_tree_structure_and_bounds_in(code_checkout, oid, false)?;
+    let incremental_bounds = if let (MergeHistory::RecordedTaskBasis(source), [base]) =
+        (history, env_bases.as_slice())
+    {
+        verify_task_merge_bounds(
+            code_checkout,
+            common_git_dir,
+            project,
+            source,
+            base,
+            incoming,
+        )
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    if !incremental_bounds {
+        for oid in &commits_to_bound {
+            admit_tree_structure_and_bounds_in(code_checkout, oid, false)?;
+        }
     }
 
     let merge_tree_cmd = merge_env.command(
@@ -6400,7 +6455,40 @@ async fn compute_data_merge(
         tree_result,
         shallow_bytes,
         bases: env_bases,
+        incremental_bounds,
     })
+}
+
+async fn verify_task_merge_bounds(
+    repo: &Path,
+    common_git_dir: &Path,
+    project: &crate::ProjectId,
+    source: &FolderSource,
+    base: &str,
+    incoming: &str,
+) -> Result<()> {
+    let local = git::task_merge_delta(repo, project, source, &source.commit)?;
+    let base = git::task_merge_delta(repo, project, source, base)?;
+    let incoming = git::task_merge_delta(repo, project, source, incoming)?;
+    // Git canonicalizes modes in diff output. Replaying both directions
+    // across the task changes forces Git to rewrite the flat tasks tree and
+    // proves exact raw tree identity, including modes and empty directories.
+    ensure!(
+        base.changes_tasks(),
+        "no task change to verify the recorded merge tree"
+    );
+    let admin = sync_admin_dir(common_git_dir)?;
+    data_worktree::verify_merge_tree_deltas(
+        repo,
+        &admin,
+        &local.tree,
+        &[
+            (&base.tree, base.index_updates(false)),
+            (&local.tree, base.index_updates(true)),
+            (&incoming.tree, incoming.index_updates(false)),
+        ],
+    )
+    .await
 }
 
 async fn pending_operand(
@@ -7069,12 +7157,14 @@ async fn merge_divergent_ref(
     local_memories: bool,
     incoming_memories: bool,
     merge_basis: MergeBasis<'_>,
+    recorded: Option<&FolderSource>,
     preview: Option<AdmittedMerge>,
     opening: &ConflictOpening,
     validate_merge_memories: &impl Fn(&str, &str, &str) -> Result<()>,
     admit_and_publish_merge: &mut impl FnMut(
         &str,
         &str,
+        bool,
         bool,
     ) -> std::result::Result<
         Vec<TaskSyncTaskResult>,
@@ -7101,16 +7191,21 @@ async fn merge_divergent_ref(
         tree_result,
         shallow_bytes,
         bases,
-    } = compute_data_merge(
-        code_checkout,
-        common_git_dir,
-        &local_basis.project_id,
-        options.branch,
-        operand,
-        incoming,
-        MergeHistory::Current,
-    )
-    .await?;
+        incremental_bounds,
+    } = {
+        #[cfg(test)]
+        let _phase = crate::task_sync::folder_counts::GitPhase::preparation();
+        compute_data_merge(
+            code_checkout,
+            common_git_dir,
+            &local_basis.project_id,
+            options.branch,
+            operand,
+            incoming,
+            recorded.map_or(MergeHistory::Current, MergeHistory::RecordedTaskBasis),
+        )
+        .await?
+    };
     let mut parts = tree_result.stdout.split(|byte| *byte == 0);
     // Until SQLite catches up, the private tip is not a valid basis for
     // another editable resolution. Keep any existing plan and pins intact.
@@ -7189,7 +7284,19 @@ async fn merge_divergent_ref(
         }
     };
     let mut admit_merge = |tree: &str, merged_commit: &str| {
+        #[cfg(test)]
+        let _phase = crate::task_sync::folder_counts::GitPhase::admission();
         let required = local_memories || incoming_memories;
+        let incremental = incremental_bounds
+            && recorded.is_some_and(|source| {
+                git::task_merge_delta(
+                    code_checkout,
+                    &local_basis.project_id,
+                    source,
+                    merged_commit,
+                )
+                .is_ok()
+            });
         let admitted = if let Some(proof) = &preview
             && proof.local == local
             && proof.incoming == incoming
@@ -7197,6 +7304,11 @@ async fn merge_divergent_ref(
             && (!required || proof.memories)
         {
             check_commit_in(code_checkout, merged_commit).map(|()| proof.memories)
+        } else if incremental {
+            // The exact operands were bounded before merge-tree. Validate
+            // the result's bytes here; the fenced delta importer validates
+            // the changed documents, escalating graph changes to full admission.
+            Ok(false)
         } else {
             admit_sync_candidate_commit(
                 code_checkout,
@@ -7212,7 +7324,7 @@ async fn merge_divergent_ref(
             validate_merge_memories(&local, incoming, merged_commit)
                 .map_err(classify_merge_admission_error)?;
         }
-        admit_and_publish_merge(&local, merged_commit, include_memories)
+        admit_and_publish_merge(&local, merged_commit, include_memories, incremental)
     };
     if tree_result.status.success() {
         let merged_tree = ordinary::oid(
@@ -7997,6 +8109,130 @@ mod tests {
             require_full_apply: false,
             include_memories: false,
             conflict_action: SyncConflictAction::None,
+        }
+    }
+
+    #[test]
+    #[ignore = "counts Git work at project scale"]
+    fn root_delta_scale_divergent_merge_metadata() {
+        use crate::task_sync::exchange::test_support::DisableWallClockDeadlines;
+        use crate::task_sync::folder_counts;
+
+        let _no_wall_clock_deadlines = DisableWallClockDeadlines::enter();
+        let mut small = None;
+        for size in [200, 2_000] {
+            let (exchange, peer) = Exchange::with_peer(size);
+            let code = exchange.code();
+            let marker = code.join(".engram-project");
+            std::fs::write(&marker, &exchange.tree.project.project_id.0).unwrap();
+            let remote = exchange.root().join("remote.git");
+            std::fs::create_dir(&remote).unwrap();
+            run(&remote, &["init", "--bare", "--template="]);
+            let remote_url = git_config_path(&remote);
+            run(code, &["remote", "add", "origin", &remote_url]);
+            run(code, &["config", "fetch.unpackLimit", "1"]);
+            git_push(
+                &exchange.checkout,
+                &["push", "origin", "HEAD:refs/heads/engram-data"],
+            );
+            let peer_code = exchange.root().join("peer-code");
+            copy_dir_recursive(code, &peer_code);
+            relink_data_worktree(&peer_code);
+            let peer_marker = peer_code.join(".engram-project");
+            let runtime = sync_runtime();
+            let sync =
+                |service: &LocalWorkService, marker: &Path, options: &FolderSyncOptions<'_>| {
+                    runtime.block_on(service.sync_task_folder(marker, options, |_| {}))
+                };
+            let prepare = sync_options();
+            let mut publish = sync_options();
+            publish.no_push = false;
+            let local = &exchange.a.service;
+            let other = &peer.service;
+            let basis = sync(local, &marker, &prepare).unwrap().local_head;
+            assert_eq!(
+                sync(other, &peer_marker, &prepare).unwrap().local_head,
+                basis
+            );
+            let ids = exchange.ids();
+            exchange.a.rename(&ids[..1], "edited locally");
+            let local_tip = sync(local, &marker, &prepare).unwrap().local_head;
+            peer.rename(&ids[1..2], "edited remotely");
+            let incoming = sync(other, &peer_marker, &publish).unwrap().local_head;
+            assert_ne!(local_tip, basis);
+            assert_ne!(incoming, basis);
+            assert_ne!(local_tip, incoming);
+            run(code, &["repack", "-ad"]);
+            run(&remote, &["repack", "-ad"]);
+            assert!(
+                git_text(code, &["count-objects", "-v"])
+                    .lines()
+                    .any(|line| line.starts_with("in-pack: ") && line != "in-pack: 0")
+            );
+
+            folder_counts::start_git();
+            let result = sync(local, &marker, &publish);
+            let [preparation, admission] = folder_counts::finish_git();
+            let merged = result.unwrap();
+            assert_eq!(
+                git_text(code, &["show", "-s", "--format=%P", &merged.local_head]),
+                format!("{local_tip} {incoming}")
+            );
+            assert_eq!(
+                sync(other, &peer_marker, &publish).unwrap().local_head,
+                merged.local_head
+            );
+            for host in [&exchange.a, &peer] {
+                assert_eq!(host.title(ids[0]), "task 0 edited locally");
+                assert_eq!(host.title(ids[1]), "task 1 edited remotely");
+            }
+            eprintln!("tasks={size} preparation={preparation:?} admission={admission:?}");
+            let counts = [
+                preparation.task_entries,
+                preparation.object_metadata,
+                admission.task_entries,
+                admission.object_metadata,
+            ];
+            assert!(
+                counts.into_iter().all(|count| (1..200).contains(&count)),
+                "a full task pass or missing observation at size {size}: {counts:?}"
+            );
+            if let Some(small) = small {
+                assert_eq!(counts, small, "unrelated tasks increased Git work");
+            } else {
+                small = Some(counts);
+            }
+
+            if size == 200 {
+                exchange.a.rename(&ids[..1], "competing local edit");
+                let local_tip = sync(local, &marker, &prepare).unwrap().local_head;
+                peer.rename(&ids[..1], "competing remote edit");
+                let incoming = sync(other, &peer_marker, &publish).unwrap().local_head;
+                let error = sync(local, &marker, &publish).unwrap_err();
+                let conflict = error.downcast_ref::<FolderGitConflict>().unwrap();
+                let path = format!(".engram/tasks/{}.json", ids[0].0);
+                let chosen = read_task_doc(code, &incoming, ids[0]);
+                std::fs::write(
+                    conflict.conflict_worktree().join(path),
+                    crate::task_sync::pretty(&chosen).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(
+                    conflict.conflict_worktree().join(".engram/project.json"),
+                    run(
+                        code,
+                        &["show", &format!("{local_tip}:.engram/project.json")],
+                    ),
+                )
+                .unwrap();
+                let mut resolve = sync_options();
+                resolve.no_push = false;
+                resolve.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
+                sync(local, &marker, &resolve).unwrap();
+                sync(other, &peer_marker, &publish).unwrap();
+                assert_eq!(exchange.a.title(ids[0]), chosen.title);
+                assert_eq!(peer.title(ids[0]), chosen.title);
+            }
         }
     }
 

@@ -987,6 +987,54 @@ pub(crate) async fn build_tree_from_admitted_paths(
     Ok(tree)
 }
 
+/// Verify consecutive trees from exact, already checked object IDs. The
+/// scratch index reuses unchanged blobs without requesting their sizes.
+pub(crate) async fn verify_merge_tree_deltas(
+    repo: &Path,
+    admin_dir: &ConfinedDir,
+    base: &str,
+    steps: &[(&str, Vec<u8>)],
+) -> Result<()> {
+    use super::git::ordinary;
+
+    let temp_index = TempAdminFile::in_confined(admin_dir, "engram-sync-index")?;
+    let index_command = |args: &[&str]| {
+        let mut command = git::command(repo, args);
+        command.env("GIT_INDEX_FILE", &temp_index.path);
+        command
+    };
+    admin_dir.verify_identity()?;
+    ordinary::checked(
+        index_command(&["read-tree", "--no-sparse-checkout", base]),
+        "load recorded task merge tree",
+    )
+    .await?;
+    for (expected, updates) in steps {
+        if !updates.is_empty() {
+            admin_dir.verify_identity()?;
+            ordinary::checked_with_stdin(
+                index_command(&["update-index", "-z", "--index-info"]),
+                updates,
+                "stage exact task merge paths",
+            )
+            .await?;
+        }
+        admin_dir.verify_identity()?;
+        let rebuilt = ordinary::oid(
+            &ordinary::checked(
+                index_command(&["write-tree", "--missing-ok"]),
+                "verify exact task merge tree",
+            )
+            .await?,
+        )?;
+        ensure!(
+            rebuilt == *expected,
+            "task merge delta did not reproduce the exact tree"
+        );
+    }
+    Ok(())
+}
+
 /// Replace `.engram/project.json` in `base_tree` with the exact blob from
 /// `envelope_commit` inside a private temporary index, returning the new tree OID.
 pub(crate) async fn replace_tree_envelope_in(

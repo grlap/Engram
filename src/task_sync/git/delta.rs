@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     ProjectId, WorkId,
-    storage::StoreError,
+    storage::{FolderSource, StoreError},
     task_sync::{
         self, TaskDocument, TaskSyncRefusal,
         directory::{self, FolderBasis},
@@ -2076,6 +2076,15 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
                 .invalid("duplicate Git metadata entry")
                 .into());
         }
+        #[cfg(test)]
+        {
+            if task_path(&format!(".engram/tasks/{name}")).is_ok() {
+                task_sync::folder_counts::git_task_entry();
+            }
+            if fields.get(3).is_some_and(|&value| value != "-") {
+                task_sync::folder_counts::git_object_metadata(1);
+            }
+        }
         entries.push(Entry {
             mode: fields[0].into(),
             kind: fields[1].into(),
@@ -2100,6 +2109,10 @@ pub(super) struct Change {
 }
 
 fn parse_changes(bytes: &[u8]) -> Result<Vec<Change>> {
+    parse_prefixed_changes(bytes, "")
+}
+
+fn parse_prefixed_changes(bytes: &[u8], prefix: &str) -> Result<Vec<Change>> {
     let records = nul_records(bytes)?;
     if !records.len().is_multiple_of(2) {
         return Err(TaskSyncRefusal::InvalidGraph
@@ -2124,7 +2137,13 @@ fn parse_changes(bytes: &[u8]) -> Result<Vec<Change>> {
                 .invalid("invalid Git delta object ids")
                 .into());
         }
-        let path = pair[1];
+        let full_path;
+        let path = if prefix.is_empty() {
+            pair[1]
+        } else {
+            full_path = format!("{prefix}{}", pair[1]);
+            &full_path
+        };
         if path != ".engram/project.json"
             && !policy_path(path)
             && !evidence_path(path)
@@ -2165,13 +2184,17 @@ fn parse_changes(bytes: &[u8]) -> Result<Vec<Change>> {
         if fields[4] != "D" {
             task_sync::ledger::oid(fields[3])?;
         }
-        if !seen.insert(path) {
+        if !seen.insert(pair[1]) {
             return Err(TaskSyncRefusal::InvalidGraph
                 .invalid("duplicate Git delta path")
                 .into());
         }
         if directory_path(path) {
             continue;
+        }
+        #[cfg(test)]
+        if path.starts_with(".engram/tasks/") {
+            task_sync::folder_counts::git_task_entry();
         }
         changes.push(Change {
             path: path.into(),
@@ -2181,6 +2204,200 @@ fn parse_changes(bytes: &[u8]) -> Result<Vec<Change>> {
         });
     }
     Ok(changes)
+}
+
+/// The exact committed paths and modes a task-only merge can reuse. The
+/// ordinary importer still admits the merged task documents and their graph.
+pub(crate) struct TaskMergeDelta {
+    pub(crate) tree: String,
+    changes: Vec<Change>,
+}
+
+impl TaskMergeDelta {
+    pub(crate) fn changes_tasks(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|change| change.path.starts_with(".engram/tasks/"))
+    }
+
+    /// Apply the exact object IDs to a private index, without opening blobs.
+    /// The reverse stream reconstructs the recorded side of the same diff.
+    pub(crate) fn index_updates(&self, reverse: bool) -> Vec<u8> {
+        let mut updates = Vec::new();
+        for change in &self.changes {
+            let oid = if reverse {
+                &change.old_oid
+            } else {
+                &change.new_oid
+            };
+            let mode = if oid.bytes().all(|byte| byte == b'0') {
+                "0"
+            } else {
+                "100644"
+            };
+            updates.extend_from_slice(format!("{mode} {oid}\t{}\0", change.path).as_bytes());
+        }
+        updates
+    }
+}
+
+/// Check the raw-size budget of an exact task-only commit relative to an
+/// admitted local folder head. A caller falls back to full admission if it
+/// cannot prove this shape or reproduce the exact target tree.
+pub(crate) fn task_merge_delta(
+    repository: &Path,
+    project: &ProjectId,
+    source: &FolderSource,
+    target: &str,
+) -> Result<TaskMergeDelta> {
+    let reader = Reader::new(repository, project)?;
+    let tree = reader.commit_tree(target, "task-only merge target")?;
+    task_sync::data_worktree::check_root_tree_in(repository, &tree)?;
+    let folder = format!("{tree}:.engram");
+    let entries = parse_entries(&reader.query(&["ls-tree", "-z", "--long", &folder])?)?;
+    let mut metadata_bytes = 0_u64;
+    let mut has_project = false;
+    let mut tasks_tree_bytes = 0_u64;
+    // Raw Git entries use a mode, space, canonical UUID filename, NUL,
+    // and binary OID. Bound this one flat tree before asking Git to diff it.
+    let task_entry_bytes =
+        u64::try_from("100644 ".len() + 36 + ".json".len() + 1 + tree.len() / 2)?;
+    for entry in entries {
+        match (
+            entry.name.as_str(),
+            entry.mode.as_str(),
+            entry.kind.as_str(),
+        ) {
+            ("tasks", "040000", "tree") => {
+                let bytes = reader.query(&["cat-file", "-s", &entry.oid])?;
+                tasks_tree_bytes = std::str::from_utf8(&bytes)?.trim().parse()?;
+                ensure!(
+                    tasks_tree_bytes <= directory::MAX_TASKS as u64 * task_entry_bytes,
+                    "task merge tree exceeds the flat task entry bound"
+                );
+            }
+            ("project.json" | ".gitignore" | ".gitattributes", "100644", "blob") => {
+                has_project |= entry.name == "project.json";
+                let size = entry.size.context("missing merge policy blob size")?;
+                ensure!(
+                    size <= directory::MAX_FILE_BYTES,
+                    "oversized merge policy blob"
+                );
+                metadata_bytes += size;
+            }
+            _ => bail!("merge has entries outside the task-only layout"),
+        }
+    }
+    ensure!(has_project, "task-only merge has no project envelope");
+
+    let changes = if source.commit == target {
+        Vec::new()
+    } else {
+        // The exact recorded local folder has no task subdirectories. Compare
+        // only immediate entries so a new directory is rejected as an invalid
+        // task mode without asking Git to open any of its descendants.
+        let mut changes = reader.flat_tree_changes(
+            &format!("{}:.engram/tasks", source.commit),
+            &format!("{folder}/tasks"),
+            ".engram/tasks/",
+        )?;
+        changes.extend(reader.flat_tree_changes(
+            &format!("{}:.engram", source.commit),
+            &folder,
+            ".engram/",
+        )?);
+        changes
+    };
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut added = 0;
+    let mut removed = 0;
+    for change in &changes {
+        if !change.path.starts_with(".engram/tasks/") {
+            continue;
+        }
+        if change.status == "A" {
+            added += 1;
+        } else {
+            before.push((change.old_oid.as_str(), change.path.as_str()));
+        }
+        if change.status == "D" {
+            removed += 1;
+        } else {
+            after.push((change.new_oid.as_str(), change.path.as_str()));
+        }
+    }
+    let count = source
+        .task_count
+        .checked_sub(removed)
+        .and_then(|count| count.checked_add(added))
+        .context("merge delta does not fit the recorded task count")?;
+    ensure!(
+        count.checked_mul(task_entry_bytes) == Some(tasks_tree_bytes),
+        "task merge tree does not fit the recorded task count"
+    );
+    let sizes = |wanted: &[(&str, &str)]| {
+        reader.check_sizes(
+            wanted,
+            directory::MAX_FILE_BYTES,
+            directory::MAX_TREE_BYTES,
+            super::QueryStderrPolicy::RequireEmpty,
+            &|_| anyhow::anyhow!("task merge blob is missing or exceeds its size bound"),
+        )
+    };
+    let prior_bytes = sizes(&before)? as u64;
+    let next_bytes = sizes(&after)? as u64;
+    let total = source
+        .task_bytes
+        .checked_sub(prior_bytes)
+        .and_then(|bytes| bytes.checked_add(next_bytes))
+        .and_then(|bytes| bytes.checked_add(metadata_bytes))
+        .context("merge delta does not fit the recorded task bytes")?;
+    directory::admit_folder_size(count, total)?;
+    Ok(TaskMergeDelta { tree, changes })
+}
+
+impl Reader<'_> {
+    fn flat_tree_changes(&self, base: &str, incoming: &str, prefix: &str) -> Result<Vec<Change>> {
+        parse_prefixed_changes(
+            &self.listing(&[
+                "diff-tree",
+                "--raw",
+                "-z",
+                "--no-commit-id",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-abbrev",
+                base,
+                incoming,
+                "--",
+            ])?,
+            prefix,
+        )
+    }
+
+    fn folder_changes(&self, base: &str, incoming: &str) -> Result<Vec<Change>> {
+        if base == incoming {
+            return Ok(Vec::new());
+        }
+        parse_changes(&self.listing(&[
+            "diff-tree",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--no-commit-id",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-abbrev",
+            base,
+            incoming,
+            "--",
+            ".engram",
+        ])?)
+    }
 }
 
 fn policy_path(path: &str) -> bool {

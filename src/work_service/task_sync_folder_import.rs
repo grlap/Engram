@@ -692,7 +692,7 @@ impl LocalWorkService {
             && &id != expected_id
         {
             return Err(TaskSyncRefusal::BaselineHeadMoved
-                .invalid("SQLite folder head moved after memory continuity validation; retry sync")
+                .invalid("SQLite folder head moved after sync candidate validation; retry sync")
                 .into());
         }
         // A provisional export can account for a task as shared even

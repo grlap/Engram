@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     BatchRefusal, MAX_DELTA_BYTES, Reader, decode_folder_basis, evidence_path, memory_path,
-    nul_records, parse_changes, policy_path, query_error, task_path,
+    nul_records, policy_path, query_error, task_path,
 };
 use crate::task_sync::{
     git::snapshot::memories::{MAX_TOTAL_BYTES, MemoryFiles},
@@ -551,29 +551,9 @@ fn read(
     let base_envelope = reader.folder_envelope(&base_object.tree)?;
     let (incoming_envelope, memory_root, metadata_bytes) =
         reader.folder_metadata(&incoming_object.tree, read_memories, count_metadata_bytes)?;
-    let raw = if base == incoming {
-        Vec::new()
-    } else {
-        reader.listing(&[
-            "diff-tree",
-            "-r",
-            "-t",
-            "--raw",
-            "-z",
-            "--no-commit-id",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-abbrev",
-            base,
-            incoming,
-            "--",
-            ".engram",
-        ])?
-    };
     let mut tasks = Vec::new();
     let mut policies = Vec::new();
-    for change in parse_changes(&raw)? {
+    for change in reader.folder_changes(base, incoming)? {
         if policy_path(&change.path) {
             policies.push(change);
             continue;

@@ -209,7 +209,7 @@ pub(crate) use commit::{
     build_tree_from_admitted_paths, cas_update_ref, check_added_paths_not_ignored_in, check_ref_at,
     check_ref_contains_commit, commit_exists_in, commit_tree_in, delete_ref_in,
     ensure_direct_ref_in, is_ancestor_in, is_ancestor_sync, pin_ref_sync, replace_tree_envelope_in,
-    resolve_ref_oid, resolve_ref_oid_sync,
+    resolve_ref_oid, resolve_ref_oid_sync, verify_merge_tree_deltas,
 };
 pub use evidence::PackFile;
 pub use initialize::{Initialization, initialize};
@@ -2047,6 +2047,8 @@ pub(crate) fn committed_task_files_in(
             ));
         };
         let path = entry.path;
+        #[cfg(test)]
+        super::folder_counts::git_object_metadata(1);
         let limit = super::directory::MAX_FILE_BYTES;
         if size > limit {
             return Err(super::TaskSyncRefusal::DestinationFileLimit
@@ -2056,6 +2058,8 @@ pub(crate) fn committed_task_files_in(
                 .into());
         }
         if path.starts_with(".engram/tasks/") {
+            #[cfg(test)]
+            super::folder_counts::git_task_entry();
             task_bytes = task_bytes
                 .checked_add(size)
                 .context("committed task byte count overflow")?;
@@ -2291,6 +2295,10 @@ fn visit_raw_git_tree_entries(
         }
         let oid_bytes = &tree_bytes[cursor..cursor + oid_byte_len];
         cursor += oid_byte_len;
+        #[cfg(test)]
+        if dir_prefix == "tasks" {
+            super::folder_counts::git_task_entry();
+        }
         visitor(mode, name, oid_bytes)?;
     }
     Ok(())

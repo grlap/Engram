@@ -90,6 +90,10 @@ pub(crate) fn run_observed(
         "Git admission input exceeded byte bound"
     );
     let command_name = query_name(args)?;
+    #[cfg(test)]
+    if matches!(args, ["cat-file", _, _]) {
+        super::super::folder_counts::git_object_metadata(1);
+    }
     let mut command = super::command(root, args);
     command.env_remove("GIT_ATTR_SOURCE");
     command.env("GIT_LITERAL_PATHSPECS", "1");
@@ -294,6 +298,8 @@ pub(crate) fn batch_blobs_observed(
     stderr_policy: StderrPolicy,
     sizes_only: bool,
 ) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    super::super::folder_counts::git_batch_metadata(input);
     let mode = if sizes_only {
         "--batch-check"
     } else {
@@ -319,6 +325,8 @@ pub(crate) fn batch_path_metadata(
     bound: Duration,
     output_limit: u64,
 ) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    super::super::folder_counts::git_batch_metadata(input);
     let command = super::command(root, &["cat-file", "--batch-check"]);
     run_command_bounded(
         command,

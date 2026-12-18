@@ -89,6 +89,53 @@ fn unchanged_metadata_modes_are_checked_in_each_basis() {
 }
 
 #[test]
+fn task_merge_delta_rejects_task_directory_without_reading_its_tree() {
+    let _no_wall_clock_deadlines =
+        task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+    let fixture = Fixture::new(1);
+    let base = fixture.commit();
+    let task = &fixture.tree.tasks[0];
+    let envelope = fixture.text(&["rev-parse", &format!("{base}:.engram/project.json")]);
+    let missing = format!("{:0>width$}", 1, width = base.len());
+    let make_tree = |entries: String| {
+        let bytes = task_sync::git::query(
+            &fixture.root,
+            &["mktree", "--missing"],
+            false,
+            Some(entries.as_bytes()),
+            crate::operation_time::MINIMUM,
+        )
+        .unwrap();
+        String::from_utf8(bytes).unwrap().trim().to_owned()
+    };
+    let tasks = make_tree(format!("040000 tree {missing}\t{}.json\n", task.id.0));
+    let folder = make_tree(format!(
+        "100644 blob {envelope}\tproject.json\n040000 tree {tasks}\ttasks\n"
+    ));
+    let tree = make_tree(format!("040000 tree {folder}\t.engram\n"));
+    let candidate = fixture.text(&["commit-tree", &tree, "-p", &base, "-m", "Task directory"]);
+    let source = FolderSource {
+        commit: base,
+        inventory_root: task_sync::inventory::InventoryRoot::ZERO
+            .including(task)
+            .unwrap(),
+        task_bytes: fs::metadata(fixture.root.join(Fixture::relative(task.id)))
+            .unwrap()
+            .len(),
+        task_count: 1,
+    };
+    let Err(error) = task_merge_delta(
+        &fixture.root,
+        &fixture.tree.project.project_id,
+        &source,
+        &candidate,
+    ) else {
+        panic!("task directory passed merge delta admission");
+    };
+    assert_eq!(code(&error), "task_sync_destination_not_file");
+}
+
+#[test]
 fn origin_alias_changes_are_admitted_and_embedded_bases_remain_unverified() {
     let fixture = Fixture::new(1);
     fixture.profile(true, Some("first"));
