@@ -854,6 +854,9 @@ async fn run_sync_command(
     if let Some(notice) = &receipt.conflict_notice {
         eprintln!("{}", terminal_error_line(notice));
     }
+    if let Some(notice) = &receipt.retry_notice {
+        eprintln!("{}", terminal_error_line(notice));
+    }
     for withheld in &receipt.withheld_memories {
         eprintln!("Memory key {} withheld: {}", withheld.key, withheld.reason);
     }

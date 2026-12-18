@@ -24,6 +24,44 @@ fn cat_file_launches<T>(run: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
+fn prerequisite_depth_does_not_increase_git_launches() {
+    let fixture = Fixture::new(12);
+    let tasks = &fixture.tree.tasks;
+    for pair in tasks.windows(2) {
+        let mut task = pair[0].clone();
+        task.prerequisites = vec![pair[1].id];
+        fixture.write(&task);
+    }
+    let commit = fixture.commit();
+    let walk = |start: usize| {
+        let first = tasks[start].id;
+        cat_file_launches(|| {
+            with_task_links(
+                &fixture.root,
+                &fixture.tree.project.project_id,
+                &commit,
+                move |read| {
+                    let mut path = vec![first];
+                    let mut id = first;
+                    while let Some(&(_, next)) = read(id)?.first() {
+                        path.push(next);
+                        id = next;
+                    }
+                    Ok(path)
+                },
+            )
+            .unwrap()
+        })
+    };
+    let (short, few) = walk(10);
+    let (long, many) = walk(0);
+    assert_eq!(long, tasks.iter().map(|task| task.id).collect::<Vec<_>>());
+    assert_eq!(short, long[10..]);
+    assert!(few > 0);
+    assert_eq!(few, many);
+}
+
+#[test]
 fn task_document_count_does_not_change_git_launches() {
     let mut launches = Vec::new();
     for count in [2, 8] {

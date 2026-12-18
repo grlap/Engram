@@ -32,8 +32,8 @@ pub use work::task_sync::folder_head::{
 };
 pub(crate) use work::task_sync::folder_head::{FolderExportConfirmation, FolderExportTarget};
 pub(crate) use work::task_sync::folder_import::{
-    AppliedSync, FolderDeltaBasis, LegacyFolderWrites, OwnedRebuildSource, PendingSelections,
-    is_local_planning_freshness_refusal,
+    AppliedSync, FolderDeltaBasis, HeldClaim, LegacyFolderWrites, OwnedRebuildSource,
+    PendingSelections, is_local_planning_freshness_refusal,
 };
 pub use work::task_sync::folder_import::{
     FolderCompleteApply, FolderDeltaApply, FolderDeltaOutcome, FolderImportApplied,

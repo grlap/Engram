@@ -63,6 +63,8 @@ pub(super) struct Conflict {
 pub(super) struct Application {
     pub(super) plan: DeltaPlan,
     pub(super) tasks: Vec<super::TaskSyncTaskResult>,
+    pub(super) direct_run_holds: BTreeMap<WorkId, Option<super::folder_import::HeldClaim>>,
+    pub(super) required_children: Vec<(WorkId, WorkId)>,
 }
 
 /// The folder's prospective shared planning: the destination's current
@@ -393,6 +395,7 @@ pub(super) fn apply_on(
     let mut conflicts = BTreeMap::new();
     let mut batch = Vec::new();
     let mut reads = HeldReads::new(now);
+    let mut direct_run_holds = BTreeMap::new();
     let mut witnessed = super::evidence::WitnessedStarts::default();
     let additions = plan.additions().collect::<Vec<_>>();
     if !additions.is_empty() && origins.is_none() {
@@ -554,6 +557,18 @@ pub(super) fn apply_on(
             },
             TaskDelta::Unchanged | TaskDelta::RetainedLocal | TaskDelta::Changed(_) => None,
         };
+        // Only the task's own eligibility check can authorize deferral.
+        // The descendant barrier below uses the same public reason.
+        if matches!(&task.delta, TaskDelta::Changed(_))
+            && conflict.as_ref().is_some_and(|c| c.reason == "active_run")
+        {
+            let claim = super::folder_import::HeldClaim::capture(
+                transaction,
+                prospective.current.get(&task.id).copied(),
+                now,
+            )?;
+            direct_run_holds.insert(task.id, claim);
+        }
         let conflict = if conflict.is_none()
             && matches!(&task.delta, TaskDelta::Changed(change)
                 if change.reported_completion || change.reported_disposal)
@@ -1094,6 +1109,8 @@ pub(super) fn apply_on(
     Ok(Application {
         plan: selected,
         tasks,
+        direct_run_holds,
+        required_children: Vec::new(),
     })
 }
 

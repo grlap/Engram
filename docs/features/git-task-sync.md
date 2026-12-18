@@ -368,7 +368,43 @@ advances, including after a rejected push, that allowance survives the merge
 only for previously held task files whose contents or absence are unchanged
 from the pre-merge local tip. A separate `selected_planning_pending` hold
 can follow an older file across a fast-forward when the incoming history
-shows that the selection is still ahead. Fresh imports stop on other hold reasons.
+shows that the selection is still ahead. Other fresh holds stop the exchange
+before a push, with one exception for divergent histories. On a fast-forward,
+sync can commit the local import, record an active run's pending edit and
+advance the private ref together before reporting the hold.
+
+On a fresh divergent merge, ordinary push-enabled sync can leave a peer edit
+pending when the edited task's own run holds it and publish independent work.
+The local run and claim stay in place. The merged task file must match the
+peer's file exactly. Local edits or claim activity since the shared base
+that would change that file block the merge. A new claim on the task after
+export also blocks it. A descendant's live execution still blocks a parent
+completion or disposal.
+
+Sync stops if a parent, prerequisite or replacement path connects the
+pending task to an outgoing change in either direction, including a link
+the change removes. A parent depends on its required children for completion.
+Sharing a parent alone does not connect two optional siblings.
+Waiting for a separate correction to land does not by
+itself create a task graph dependency. If a local edit competes with the
+pending edit during a follow-up export or push retry, sync stops before
+publication and reports the task ID without its text. After the run ends,
+retry sync to apply the pending edit. If the edits still conflict, sync
+opens the isolated editor.
+
+After a rejected push, sync checks the pending edit again before retrying,
+even if the remote tip is unchanged. If unpublished local planning now
+blocks the edit, sync stops and reports the dependency path.
+Once sync has deferred the edit,
+renewing the same live claim leaves independent work eligible for
+publication if the local task is unchanged. Reacquiring a released claim
+changes its fence and blocks that retry. If publication fails or needs a retry,
+sync reports the original hold and each push outcome separately on stderr.
+This includes retries that succeed, apply the pending edit or open a conflict.
+The receipt's `held_tasks` and `pushed` describe the final outcome.
+The fresh deferral exception excludes strict sync, `--no-push`, conflict
+recovery and reuse of a cached merge preview during legacy checkout migration.
+
 Sync exits 3 if the JSON receipt lists any pending imports in `held_tasks`
 or dependent local changes in `withheld_tasks`. The receipt omits empty lists.
 If the final local candidate matches the fetched remote commit, sync skips
@@ -386,8 +422,9 @@ unknown when the receipt leaves it uncertain. Even on exit `0` with
 pending. For a separately authorized manual exchange without an open sync
 conflict, the operator follows the
 [manual push procedure](../skills/engram-use/SKILL.md#verify-a-manual-push-destination).
-A new sync starts by retrying the held tasks. If that import reports an active run, resolve the hold
-before preparing further changes.
+A new sync starts by retrying the held tasks. If the active run still
+blocks that import, resolve the hold before preparing further changes.
+
 For a memory conflict, including different tombstones for the same key, stop
 the affected operation and preserve both histories. Report only status, counts,
 the key and any reported revision IDs to the exchange owner. Resolve memory
@@ -2176,7 +2213,9 @@ task files named by task UUID. They use the same multiline JSON as exported
 tasks, so an agent can compare or merge them with `git merge-file`.
 Its `resolution.json` records each comparison
 and uses JSON null for an absent operand, which has no file.
-Without the directory option, the refusal or held row includes
+If a local edit competes with a deferred peer edit during merge confirmation,
+sync stops and reports the task ID without an inline comparison.
+For other comparisons without the directory option, the refusal or held row includes
 `task_text_overlaps=` followed by metadata-only rows (`task` and
 `operands_omitted: "metadata_only"`) with zero task, note, or decision prose,
 and directs the caller to rerun with `--comparison-dir COMPARISONS` to write

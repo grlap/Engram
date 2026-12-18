@@ -337,6 +337,42 @@ pub(super) enum Decision {
     Published,
 }
 
+pub(super) fn push_record<'a>(
+    text: &'a str,
+    spec: &str,
+    code: Option<i32>,
+) -> Result<(&'a str, &'a str, Option<&'static str>)> {
+    ensure!(text.ends_with('\n'), "incomplete sync publication result");
+    // The bound Git child was asked to update exactly one ref. An
+    // excerpt among unrelated or malformed records proves nothing.
+    let mut records = text.lines().filter(|line| line.contains('\t'));
+    let mut fields = records
+        .next()
+        .context("missing sync publication result")?
+        .split('\t');
+    let (Some(flag), Some(reference), Some(detail), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        bail!("invalid sync publication result");
+    };
+    ensure!(
+        reference == spec && records.next().is_none(),
+        "ambiguous sync publication result"
+    );
+    let summary = match detail.split_once(" (") {
+        Some((kind, reason)) if reason.ends_with(')') => kind,
+        _ => detail,
+    };
+    // The reason can contain server-supplied text. Report only the
+    // side identified by Git's porcelain status.
+    let rejected_by = match (code, flag, summary) {
+        (Some(1), "!", "[rejected]") => Some("local Git"),
+        (Some(1), "!", "[remote rejected]") => Some("the remote"),
+        _ => None,
+    };
+    Ok((flag, detail, rejected_by))
+}
+
 impl Guard {
     pub(super) async fn open(
         service: &LocalWorkService,
@@ -802,34 +838,7 @@ impl Guard {
         status: &mut PublicationStatus,
     ) -> Result<Decision> {
         let text = std::str::from_utf8(&output.stdout)?;
-        ensure!(text.ends_with('\n'), "incomplete sync publication result");
-        // The bound Git child was asked to update exactly one ref. An
-        // excerpt among unrelated or malformed records proves nothing.
-        let mut records = text.lines().filter(|line| line.contains('\t'));
-        let mut fields = records
-            .next()
-            .context("missing sync publication result")?
-            .split('\t');
-        let (Some(flag), Some(reference), Some(detail), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            bail!("invalid sync publication result");
-        };
-        ensure!(
-            reference == spec && records.next().is_none(),
-            "ambiguous sync publication result"
-        );
-        let summary = match detail.split_once(" (") {
-            Some((kind, reason)) if reason.ends_with(')') => kind,
-            _ => detail,
-        };
-        // The reason can contain server-supplied text. Report only the
-        // side identified by Git's porcelain status.
-        let rejected_by = match (output.status.code(), flag, summary) {
-            (Some(1), "!", "[rejected]") => Some("local Git"),
-            (Some(1), "!", "[remote rejected]") => Some("the remote"),
-            _ => None,
-        };
+        let (flag, detail, rejected_by) = push_record(text, spec, output.status.code())?;
         if let Some(side) = rejected_by {
             self.intent.dispatch = Dispatch::Idle;
             self.file.write_record(&self.intent)?;

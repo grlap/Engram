@@ -616,6 +616,631 @@ fn one_command_preserves_retained_planning_while_advancing_with_memories_no_push
 }
 
 #[test]
+fn ordinary_divergent_merge_defers_active_run_and_delivers_independent_correction() {
+    use engram::{HostControlRequest, HostControlServer, NamedRootBindingKind};
+
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let acceptance = local.add_ref("Acceptance");
+    let prerequisite = local.add_ref("Existing prerequisite");
+    local.work(&["claim", &acceptance]);
+    local.work(&["note", &acceptance, "Checks finished, awaiting correction"]);
+    let project = ProjectId(PROJECT.into());
+    let database = project_database_path(&local.home, &project);
+    let store = SqliteStore::open(&database).unwrap();
+    let task = store
+        .resolve_work_ref(&project, &acceptance)
+        .unwrap()
+        .work_id;
+    let claim = store.current_work_claim(task).unwrap().unwrap();
+    let mut host = HostControlServer::open(
+        &database,
+        project.clone(),
+        "author".into(),
+        claim.holder.clone(),
+        None,
+    )
+    .unwrap();
+    host.handle(HostControlRequest::NamedRootBind {
+        claim_id: claim.claim_id,
+        claim_fence: claim.fence,
+        workspace_id: "acceptance-workspace".into(),
+        generation: 1,
+        named_at: chrono::Utc::now(),
+        kind: NamedRootBindingKind::Bound,
+        end_reason: None,
+        idempotency_key: "acceptance-root".into(),
+    })
+    .unwrap();
+    let mut root = || {
+        host.handle(HostControlRequest::NamedRootRead {
+            run_id: claim.run_id,
+            claim_id: claim.claim_id,
+        })
+        .unwrap()
+    };
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    peer.work(&["update", &acceptance, "--title", "Incoming acceptance"]);
+    peer.work(&["update", &acceptance, "--after", &prerequisite]);
+    let prerequisite_id = sync_task_id(&local, "Existing prerequisite");
+    let incoming = run_sync(&peer, &[])["local_head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!(".engram/tasks/{}.json", task.0);
+    let peer_bytes = sync_file(&peer, &path);
+
+    // Acceptance waits for delivery, but the correction has no graph edge to it.
+    let correction = local.add_ref("Independent correction");
+    let correction_id = store
+        .resolve_work_ref(&project, &correction)
+        .unwrap()
+        .work_id;
+    let before = store.get_work_item(task).unwrap();
+    assert_eq!(before.active_run_id, Some(claim.run_id));
+    let binding = root();
+    let evidence = store.work_run_evidence(claim.run_id).unwrap();
+    assert_eq!(evidence.len(), 1);
+    let output = sync_cli(&local, &["sync"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["held_tasks"][0]["task"], task.0.to_string());
+    assert_eq!(receipt["held_tasks"][0]["reason"], "active_run");
+    assert!(
+        stderr.contains(&task.0.to_string()) && stderr.contains("active_run"),
+        "{stderr}"
+    );
+    let merged = remote_tip(&remote);
+    assert_eq!(receipt["pushed"], true);
+    assert_eq!(receipt["local_head"], merged);
+    assert_eq!(receipt["remote_head"], merged);
+    assert_eq!(sync_file(&local, &path), peer_bytes);
+    local.git(&["merge-base", "--is-ancestor", &incoming, &merged]);
+    let first_parent = format!("{merged}^1");
+    let local_export = data_worktree::git(
+        local.checkout(),
+        &[
+            "show",
+            &format!("{first_parent}:.engram/tasks/{}.json", correction_id.0),
+        ],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&local_export).unwrap()["id"],
+        correction_id.0.to_string()
+    );
+    assert_eq!(
+        sync_file(&local, &format!(".engram/tasks/{}.json", correction_id.0)),
+        local_export
+    );
+    assert_eq!(run_sync(&peer, &[])["pushed"], false);
+    assert_eq!(peer.title(correction_id), "Independent correction");
+    assert_eq!(sync_file(&peer, &path), peer_bytes);
+    assert_eq!(store.get_work_item(task).unwrap(), before);
+    assert_eq!(store.current_work_claim(task).unwrap(), Some(claim.clone()));
+    assert_eq!(store.work_run_evidence(claim.run_id).unwrap(), evidence);
+    assert_eq!(root(), binding);
+    let pending = || {
+        store
+            .task_sync_folder_head(
+                &project,
+                &ExportProfile {
+                    include_notes: false,
+                    origin_machine: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .1
+            .pending
+    };
+    assert!(pending().contains_key(&task));
+    let held_retry = ordinary_sync_output(&local, &[]);
+    assert!(
+        String::from_utf8_lossy(&held_retry.stderr).contains("active_run"),
+        "{held_retry:?}"
+    );
+    assert_eq!(sync_head(&local), merged);
+    assert_eq!(remote_tip(&remote), merged);
+    assert_eq!(store.current_work_claim(task).unwrap(), Some(claim));
+
+    local.work(&[
+        "update",
+        &acceptance,
+        "--release",
+        "--reason",
+        "Correction received",
+    ]);
+    let retry = run_sync(&local, &[]);
+    assert!(retry.get("held_tasks").is_none(), "{retry}");
+    assert_eq!(local.title(task), "Incoming acceptance");
+    let applied = store.work_prerequisites(task).unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].work_id, prerequisite_id);
+    assert!(pending().is_empty());
+    assert_eq!(retry["pushed"], false);
+    assert_eq!(retry["local_head"], merged);
+    assert_eq!(retry["remote_head"], merged);
+    assert_eq!(remote_tip(&remote), merged);
+    for side in [&peer, &local] {
+        assert_eq!(run_sync(side, &[])["local_head"], merged);
+    }
+    assert_eq!(remote_tip(&remote), merged);
+}
+
+#[test]
+fn ordinary_divergent_merge_keeps_barriers_for_linked_changes_local_edits_and_no_push() {
+    for (linked, no_push) in [(true, false), (false, false), (false, true)] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        let active = local.add_ref("Local acceptance");
+        let prerequisite = local.add_ref("Existing prerequisite");
+        local.work(&["claim", &active]);
+        publish_seed(&local, &peer, false);
+        for side in [&local, &peer] {
+            start_at_confirmed_head(side);
+        }
+        let task = sync_task_id(&local, "Local acceptance");
+        peer.work(&["update", &active, "--title", "Private peer title"]);
+        peer.work(&["update", &active, "--after", &prerequisite]);
+        run_sync(&peer, &[]);
+        let incoming = remote_tip(&remote);
+        let correction = local.add_ref("Local correction");
+        if linked {
+            local.work(&["update", &correction, "--after", &active]);
+        } else if !no_push {
+            // Git can merge this with the title, but the result would
+            // publish a local edit of the very task being held.
+            local.work(&["update", &active, "--priority", "3"]);
+        }
+        let args: &[&str] = if no_push { &["--no-push"] } else { &[] };
+        let output = ordinary_sync_output(&local, args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            error.contains("active_run") && error.contains(&task.0.to_string()),
+            "{error}"
+        );
+        assert!(!error.contains("Private peer title"), "{error}");
+        assert_eq!(remote_tip(&remote), incoming);
+        assert_eq!(local.title(task), "Local acceptance");
+        assert_eq!(sync_task_file(&local, task)["title"], "Local acceptance");
+        let other = sync_task_id(&local, "Local correction");
+        if linked {
+            assert!(
+                error.contains("prerequisite") && error.contains(&other.0.to_string()),
+                "{error}"
+            );
+        } else if !no_push {
+            assert_eq!(sync_task_file(&local, task)["priority"], 3);
+        }
+    }
+}
+
+fn add_child(local: &Host, parent: &str, title: &str, optional: bool) -> String {
+    let child = local
+        .verbs()
+        .add(
+            engram::verbs::AddInput {
+                title: title.into(),
+                under: Some(parent.into()),
+                optional,
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    child.value["work"]["short_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn ordinary_divergent_merge_follows_required_children_but_allows_optional_siblings() {
+    for (optional, through_child) in [(false, false), (false, true), (true, false)] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        let parent = local.add_ref("Parent");
+        let child = add_child(&local, &parent, "Child", optional);
+        let active = if through_child {
+            let task = local.add_ref("Acceptance");
+            local.work(&["update", &child, "--after", &task]);
+            task
+        } else {
+            child
+        };
+        let other = if optional {
+            add_child(&local, &parent, "Correction", true)
+        } else {
+            local.add_ref("Correction")
+        };
+        let prerequisite = local.add_ref("Prerequisite");
+        local.work(&["claim", &active]);
+        publish_seed(&local, &peer, false);
+        for side in [&local, &peer] {
+            start_at_confirmed_head(side);
+        }
+        let [held, outgoing, bridge] = sync_task_ids(
+            &local,
+            [
+                if through_child { "Acceptance" } else { "Child" },
+                "Correction",
+                if through_child { "Child" } else { "Parent" },
+            ],
+        );
+        peer.work(&["update", &active, "--after", &prerequisite]);
+        if optional {
+            local.work(&["update", &other, "--title", "Updated correction"]);
+        } else {
+            local.work(&["update", &other, "--after", &parent]);
+        }
+        run_sync(&peer, &[]);
+        let incoming = remote_tip(&remote);
+        let output = ordinary_sync_output(&local, &[]);
+        if optional {
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["pushed"], true);
+            assert_eq!(receipt["held_tasks"][0]["task"], held.0.to_string());
+            assert_ne!(remote_tip(&remote), incoming);
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let message = String::from_utf8_lossy(&output.stderr);
+            for expected in [
+                "active_run",
+                if through_child {
+                    "prerequisite"
+                } else {
+                    "required child"
+                },
+                &held.0.to_string(),
+                &outgoing.0.to_string(),
+                &bridge.0.to_string(),
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert_eq!(remote_tip(&remote), incoming);
+        }
+    }
+}
+
+#[test]
+fn ordinary_divergent_merge_names_both_tasks_when_the_active_parent_holds_a_child_edit() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let parent = local.add_ref("Parent");
+    let child = add_child(&local, &parent, "Optional child", true);
+    let prerequisite = local.add_ref("Prerequisite");
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    let [parent_id, child_id] = sync_task_ids(&local, ["Parent", "Optional child"]);
+    local.work(&["update", &child, "--title", "Private local title"]);
+    local.work(&["claim", &parent]);
+    peer.work(&["update", &parent, "--title", "Private peer title"]);
+    peer.work(&["update", &parent, "--priority", "3"]);
+    peer.work(&["update", &child, "--after", &prerequisite]);
+    run_sync(&peer, &[]);
+    let incoming = remote_tip(&remote);
+
+    // The child's title merges cleanly with the incoming prerequisite,
+    // but admission holds the relation change under the active parent.
+    let directory = fixture.path().join("comparisons");
+    for args in [&[][..], &["--comparison-dir", directory.to_str().unwrap()]] {
+        let output = ordinary_sync_output(&local, args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        for expected in [
+            "active_run",
+            "parent link",
+            &parent_id.0.to_string(),
+            &child_id.0.to_string(),
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert!(
+            !message.contains("Private local title") && !message.contains("Private peer title")
+        );
+        assert_eq!(remote_tip(&remote), incoming);
+        assert_eq!(sync_task_file(&local, parent_id)["title"], "Parent");
+        assert_eq!(
+            sync_task_file(&local, child_id)["prerequisites"],
+            serde_json::json!([])
+        );
+    }
+}
+
+#[test]
+fn ordinary_divergent_merge_keeps_parent_completion_blocked_by_a_live_child() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let parent = local.add_ref("Parent");
+    let child = add_child(&local, &parent, "Optional child", true);
+    local.work(&["claim", &child]);
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    let [parent_id, child_id] = sync_task_ids(&local, ["Parent", "Optional child"]);
+    let store = SqliteStore::open(project_database_path(
+        &local.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    let claim = store.current_work_claim(child_id).unwrap().unwrap();
+    let before = sync_task_file(&local, parent_id);
+    complete(&peer, &parent, "Peer completion");
+    publish_peer_edit(&peer, false, "Complete parent");
+    let incoming = remote_tip(&remote);
+    local.add_ref("Independent correction");
+
+    let output = ordinary_sync_output(&local, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("active_run") && error.contains(&parent_id.0.to_string()),
+        "{error}"
+    );
+    assert_eq!(remote_tip(&remote), incoming);
+    assert_eq!(sync_task_file(&local, parent_id), before);
+    assert_eq!(
+        store.get_work_item(parent_id).unwrap().lifecycle,
+        engram::WorkLifecycle::Open
+    );
+    assert_eq!(store.current_work_claim(child_id).unwrap(), Some(claim));
+}
+
+#[test]
+fn ordinary_divergent_merge_names_the_overlapping_task_among_multiple_holds() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let first = local.add_ref("First acceptance");
+    let second = local.add_ref("Second acceptance");
+    let prerequisite = local.add_ref("Prerequisite");
+    local.work(&["claim", &first]);
+    local.work(&["claim", &second]);
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    let mut ids = sync_task_ids(&local, ["First acceptance", "Second acceptance"]);
+    ids.sort();
+    let [separable, overlap] = ids.map(|id| id.0.to_string());
+    for id in [&separable, &overlap] {
+        peer.work(&["update", id, "--after", &prerequisite]);
+    }
+    run_sync(&peer, &[]);
+    let incoming = remote_tip(&remote);
+    local.work(&["update", &overlap, "--priority", "3"]);
+    let output = ordinary_sync_output(&local, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    for expected in ["active_run", "overlap", &overlap] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!message.contains(&separable), "{message}");
+    assert_eq!(remote_tip(&remote), incoming);
+    assert_eq!(sync_task_file(&local, ids[1])["priority"], 3);
+}
+
+#[test]
+fn ordinary_divergent_merge_blocks_removed_and_incoming_prerequisite_links() {
+    for removing in [true, false] {
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = new_hosts(fixture.path());
+        let active = local.add_ref("Acceptance");
+        let other = local.add_ref("Correction");
+        let prerequisite = local.add_ref("Existing prerequisite");
+        if removing {
+            local.work(&["update", &other, "--after", &active]);
+        } else {
+            // Neither side changes this intermediate task during the merge.
+            local.work(&["update", &prerequisite, "--after", &other]);
+        }
+        local.work(&["claim", &active]);
+        publish_seed(&local, &peer, false);
+        for side in [&local, &peer] {
+            start_at_confirmed_head(side);
+        }
+        let [held, outgoing, intermediate] = sync_task_ids(
+            &local,
+            ["Acceptance", "Correction", "Existing prerequisite"],
+        );
+        peer.work(&["update", &active, "--after", &prerequisite]);
+        if removing {
+            local.work(&["update", &other, "--drop-after", &active]);
+        } else {
+            local.work(&["update", &other, "--title", "Updated correction"]);
+        }
+        run_sync(&peer, &[]);
+        let incoming = remote_tip(&remote);
+        let output = ordinary_sync_output(&local, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        for expected in [
+            "active_run",
+            "prerequisite",
+            &held.0.to_string(),
+            &outgoing.0.to_string(),
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        if !removing {
+            assert!(message.contains(&intermediate.0.to_string()), "{message}");
+        }
+        assert_eq!(remote_tip(&remote), incoming);
+        assert_eq!(
+            sync_task_file(&local, held)["prerequisites"],
+            serde_json::json!([])
+        );
+    }
+}
+
+#[test]
+fn ordinary_divergent_merge_reports_the_hold_when_a_retry_opens_a_conflict() {
+    rejected_deferral_retry(false);
+}
+
+#[test]
+fn ordinary_divergent_merge_distinguishes_a_rejected_push_from_a_blocked_retry() {
+    rejected_deferral_retry(true);
+}
+
+fn rejected_deferral_retry(link_on_retry: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let root = fixture.path();
+    let (local, peer, remote) = new_hosts(root);
+    let active = local.add_ref("Acceptance");
+    let correction = local.add_ref("Correction");
+    let prerequisite = local.add_ref("Existing prerequisite");
+    local.work(&["claim", &active]);
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    let [held, competing] = sync_task_ids(&local, ["Acceptance", "Correction"]);
+    peer.work(&["update", &active, "--after", &prerequisite]);
+    run_sync(&peer, &[]);
+    // The first fetch sees only the held edit. The first push races a
+    // second peer edit that either links or conflicts with the correction.
+    if link_on_retry {
+        peer.work(&["update", &prerequisite, "--after", &correction]);
+    } else {
+        peer.work(&["update", &correction, "--title", "Peer correction"]);
+    }
+    run_sync(&peer, &["--no-push"]);
+    advance_remote_on_first_push(root, &local, &peer, None);
+    local.work(&["update", &correction, "--title", "Local correction"]);
+    let output = ordinary_sync_output(&local, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(remote_tip(&remote), sync_head(&peer));
+    assert_eq!(
+        fs::read_to_string(root.join("receive-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    if link_on_retry {
+        let blocked = sync_head(&local);
+        let first_parent =
+            data_worktree::git(local.checkout(), &["rev-parse", &format!("{blocked}^1")]);
+        let attempted = std::str::from_utf8(&first_parent).unwrap().trim();
+        for expected in [
+            "prerequisite",
+            &format!("local import at {attempted}"),
+            &format!("attempted_commit={attempted} publication=rejected"),
+            &format!("candidate_commit={blocked} publication=blocked"),
+            &format!("held_task={} reason=active_run", held.0),
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(message.matches("attempted_commit=").count(), 1, "{message}");
+        return;
+    }
+    let (status, details) = message
+        .split_once("git_task_conflicts=")
+        .unwrap_or_else(|| panic!("{message}"));
+    for expected in [
+        "publication=rejected",
+        "reason=active_run",
+        &held.0.to_string(),
+        "--resolve-conflict",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    assert_eq!(status.matches("conflict_id=").count(), 1);
+    let rows: Vec<Value> = serde_json::from_str(details).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["task"], competing.0.to_string());
+}
+
+#[test]
+fn ordinary_divergent_merge_reports_committed_hold_on_rejected_push() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let active = local.add_ref("Acceptance");
+    let prerequisite = local.add_ref("Existing prerequisite");
+    local.work(&["claim", &active]);
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    let task = sync_task_id(&local, "Acceptance");
+    peer.work(&["update", &active, "--after", &prerequisite]);
+    run_sync(&peer, &[]);
+    let incoming = remote_tip(&remote);
+    local.add_ref("Independent correction");
+    data_worktree::git(
+        &remote,
+        &["config", "receive.hideRefs", "refs/heads/engram-data"],
+    );
+    let output = ordinary_sync_output(&local, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "publication=rejected",
+        "reason=active_run",
+        &task.0.to_string(),
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!message.contains("hidden ref"), "{message}");
+    assert_ne!(sync_head(&local), incoming);
+    assert_eq!(remote_tip(&remote), incoming);
+    let retry = ordinary_sync_output(&local, &[]);
+    assert!(
+        String::from_utf8_lossy(&retry.stderr).contains("active_run"),
+        "{retry:?}"
+    );
+    assert_eq!(remote_tip(&remote), incoming);
+}
+
+#[test]
+fn ordinary_divergent_merge_keeps_competing_active_titles_in_one_editable_conflict() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let active = local.add_ref("Acceptance");
+    local.work(&["claim", &active]);
+    publish_seed(&local, &peer, false);
+    for side in [&local, &peer] {
+        start_at_confirmed_head(side);
+    }
+    let task = sync_task_id(&local, "Acceptance");
+    let db = SqliteStore::open(project_database_path(
+        &local.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    peer.work(&["update", &active, "--title", "Peer choice"]);
+    run_sync(&peer, &[]);
+    let incoming = remote_tip(&remote);
+    local.work(&["update", &active, "--title", "Local choice"]);
+    local.add_ref("Independent correction");
+    let claim = db.current_work_claim(task).unwrap().unwrap();
+    let open = || {
+        let output = ordinary_sync_output(&local, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("--resolve-conflict"), "{error}");
+        let (_, json) = error.split_once("git_task_conflicts=").unwrap();
+        let rows: Vec<Value> = serde_json::from_str(json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task"], task.0.to_string());
+        conflict_id_from_stderr(&error)
+    };
+    let conflict = open();
+    assert_eq!(open(), conflict);
+    assert_eq!(remote_tip(&remote), incoming);
+    assert_eq!(local.title(task), "Local choice");
+    assert_eq!(db.current_work_claim(task).unwrap(), Some(claim));
+}
+
+#[test]
 fn one_command_retries_released_hold_beside_unchanged_local_child() {
     let fixture = test_support::temp_home().unwrap();
     let (local, peer, _) = new_hosts(fixture.path());

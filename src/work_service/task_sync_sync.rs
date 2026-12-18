@@ -44,7 +44,7 @@ use crate::{
         directory,
         folder_plan::TaskField,
         folder_resolution::{PendingPlanning, ReleasedTask, TaskComparisonOutput, TaskTextOverlap},
-        git::{self, ordinary},
+        git::{self, TaskLink, TaskLinks, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey},
         progress::ExportProfile,
     },
@@ -80,6 +80,7 @@ pub(super) struct SyncProgress<F> {
     pub(super) resolving: Vec<TaskTextOverlap>,
     pub(super) opening: ConflictOpening,
     preview: Option<AdmittedMerge>,
+    deferred_merge: Option<DeferredMerge>,
     // Only for this invocation, after the destination and profile checks.
     private_recovery: Option<PrivateRecovery>,
     guard: Option<Guard>,
@@ -137,8 +138,36 @@ struct ReplayRefusal {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Task {0} is held (active_run). Retry sync after release")]
-struct ActiveRunHold(uuid::Uuid);
+enum ActiveRunHold {
+    #[error("Task {0} is held (active_run). Retry sync after release")]
+    Held(uuid::Uuid),
+    #[error("Task {0} is held (active_run). {1}. Retry sync after release")]
+    Overlap(uuid::Uuid, &'static str),
+    #[error(
+        "Cannot confirm the active_run hold. Blocking local_planning_unpublished path {0}. Resolve the dependency before retrying sync"
+    )]
+    Unpublished(String),
+    #[error(
+        "Local planning changed on previously held task {0}. Retry sync to reconcile the competing edits"
+    )]
+    Changed(uuid::Uuid),
+}
+
+fn blocked_by_active_run(id: WorkId, reason: &'static str) -> anyhow::Error {
+    anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid("merge blocked before publication"))
+        .context(ActiveRunHold::Overlap(id.0, reason))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Cannot separate task {start} during merge. Blocking {relation} link from {owner} to {target}. Retry sync after resolving the active_run hold"
+)]
+struct LinkedHold {
+    start: uuid::Uuid,
+    owner: uuid::Uuid,
+    relation: &'static str,
+    target: uuid::Uuid,
+}
 
 fn private_sync_error(
     error: &anyhow::Error,
@@ -184,6 +213,11 @@ fn private_sync_message(error: &anyhow::Error, recovery: &PrivateRecovery) -> St
             );
         }
         PrivateRecovery::Comparison { local, incoming } => {
+            if let Some(link) = error.downcast_ref::<LinkedHold>() {
+                return format!(
+                    "{link} with a fresh --comparison-dir. local_parent={local} incoming_parent={incoming}"
+                );
+            }
             if let Some(hold) = error.downcast_ref::<ActiveRunHold>() {
                 return format!(
                     "{hold} with a fresh --comparison-dir. local_parent={local} incoming_parent={incoming}. See validation.json in the comparison output"
@@ -320,6 +354,7 @@ impl<F> SyncProgress<F> {
             resolving: Vec::new(),
             opening: ConflictOpening::default(),
             preview: None,
+            deferred_merge: None,
             private_recovery: None,
             guard: None,
             application: None,
@@ -370,6 +405,40 @@ impl<F> SyncProgress<F> {
         commit: &str,
         outcome: &crate::storage::FolderDeltaOutcome,
     ) -> Result<()> {
+        // A competing local edit can leave the Git path, task UUID and
+        // active_run reason unchanged. Recheck the hold at the import cut.
+        if let Some(merge) = &self.deferred_merge {
+            for row in &outcome.result.tasks {
+                if !merge.held.contains(&row.task) {
+                    continue;
+                }
+                if changed_held_planning(row) {
+                    return Err(anyhow::Error::new(
+                        TaskSyncRefusal::DivergentPlanning
+                            .invalid("competing planning on a deferred task"),
+                    )
+                    .context(ActiveRunHold::Changed(row.task.0)));
+                }
+                if row.status == TaskSyncTaskStatus::Applied {
+                    continue;
+                }
+                if let Some(path) = outcome.unpublished_paths.get(&row.task) {
+                    return Err(anyhow::Error::new(
+                        TaskSyncRefusal::ActiveRun.invalid("merge blocked before publication"),
+                    )
+                    .context(ActiveRunHold::Unpublished(path.clone())));
+                }
+                if row.status != TaskSyncTaskStatus::Held
+                    || row.reason.as_deref() != Some("active_run")
+                {
+                    return Err(blocked_by_active_run(
+                        row.task,
+                        "The original direct hold no longer applies",
+                    ));
+                }
+                check_direct_hold(outcome, row.task, merge.claims.get(&row.task))?;
+            }
+        }
         if let Some(journal) = &self.journal {
             let mut summary = ImportSummary::from_outcome(outcome);
             // The ref may land before SQLite commits. Keep the export cut
@@ -391,6 +460,21 @@ impl<F> SyncProgress<F> {
     }
 
     pub(super) fn committed(&mut self, commit: &str, outcome: &crate::storage::FolderDeltaOutcome) {
+        if let Some(report) = self.applied.deferred.last_mut() {
+            report.pending_candidate = Some(commit.to_owned());
+        }
+        if let Some(merge) = &mut self.deferred_merge {
+            merge
+                .held
+                .retain(|id| outcome.head.pending.contains_key(id));
+            if merge.held.is_empty() {
+                self.deferred_merge = None;
+            } else {
+                merge
+                    .required_children
+                    .clone_from(&outcome.required_children);
+            }
+        }
         self.confirmed(
             commit,
             outcome.head_id.clone(),
@@ -588,7 +672,10 @@ enum ExportImport<'a> {
 // a gap between SQLite and Git lacks an agreed parent for an editable merge.
 #[derive(Clone, Copy)]
 enum MergeBasis<'a> {
-    Ordinary(&'a [TaskSyncTaskResult]),
+    Ordinary {
+        held: &'a [TaskSyncTaskResult],
+        recovering_conflict: bool,
+    },
     Pending(
         &'a crate::ObjectId,
         &'a BTreeSet<WorkId>,
@@ -600,7 +687,7 @@ enum MergeBasis<'a> {
 impl<'a> MergeBasis<'a> {
     fn expected_head(self) -> Option<&'a crate::ObjectId> {
         match self {
-            Self::Ordinary(_) => None,
+            Self::Ordinary { .. } => None,
             Self::Pending(id, ..) | Self::Replay(id) => Some(id),
         }
     }
@@ -612,7 +699,9 @@ impl<'a> MergeBasis<'a> {
         after: &str,
     ) -> Result<Option<BTreeSet<WorkId>>> {
         match self {
-            Self::Ordinary(held) => unchanged_held_tasks(repo, before, after, held).map(Some),
+            Self::Ordinary { held, .. } => {
+                unchanged_held_tasks(repo, before, after, held).map(Some)
+            }
             Self::Pending(..) | Self::Replay(_) => Ok(None),
         }
     }
@@ -758,6 +847,9 @@ pub struct FolderSyncReceipt {
     pub withheld_tasks: Vec<WithheldTask>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_notice: Option<String>,
+    /// Earlier local deferral and push attempts, separate from the final holds.
+    #[serde(skip)]
+    pub retry_notice: Option<String>,
 }
 
 impl Serialize for FolderSyncReceipt {
@@ -786,17 +878,44 @@ impl Serialize for FolderSyncReceipt {
 #[derive(Debug, Default)]
 pub struct CommittedSyncImports {
     details: String,
+    deferred: Vec<DeferredReport>,
     task_count: usize,
     memory_count: usize,
     counts_incomplete: bool,
 }
 
 impl CommittedSyncImports {
-    /// Report committed progress without sampling task IDs or memory keys.
+    // On success the final receipt covers the current holds and publication.
+    // Retain the attempt history only if an earlier push led to a retry.
+    fn retry_notice(&mut self) -> Option<String> {
+        if !self.deferred.iter().any(|report| {
+            report
+                .attempts
+                .iter()
+                .any(|attempt| attempt.publication != "pushed")
+        }) {
+            return None;
+        }
+        let mut notice = String::new();
+        for report in &mut self.deferred {
+            // The retry can discover the tip is already published.
+            report.pending_candidate = None;
+            if !notice.is_empty() {
+                notice.push_str(". ");
+            }
+            let _ = write!(notice, "{report}");
+        }
+        Some(notice)
+    }
+
+    /// Report held task IDs and publication separately from applied counts.
     ///
     /// # Errors
     /// Returns an output write error.
     pub fn write_counts(&self, output: &mut impl io::Write) -> io::Result<()> {
+        for report in &self.deferred {
+            writeln!(output, "{report}")?;
+        }
         if !self.details.is_empty() {
             writeln!(
                 output,
@@ -810,6 +929,15 @@ impl CommittedSyncImports {
 
 impl fmt::Display for CommittedSyncImports {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, report) in self.deferred.iter().enumerate() {
+            if index != 0 {
+                formatter.write_str(". ")?;
+            }
+            write!(formatter, "{report}")?;
+        }
+        if !self.deferred.is_empty() && !self.details.is_empty() {
+            formatter.write_str(". ")?;
+        }
         formatter.write_str(&self.details)
     }
 }
@@ -843,6 +971,9 @@ impl fmt::Debug for FolderGitConflict {
 impl fmt::Display for FolderGitConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.prior_imports)?;
+        if !self.prior_imports.deferred.is_empty() && self.prior_imports.details.is_empty() {
+            formatter.write_str(". ")?;
+        }
         let dir = crate::terminal_error_command(
             &self
                 .state
@@ -1069,6 +1200,8 @@ impl LocalWorkService {
         )
         .await
         .map_err(|mut error| {
+            // The conflict and completion renderers consume earlier imports
+            // directly, without printing the outer error chain.
             if let Some(conflict) = error.downcast_mut::<FolderGitConflict>() {
                 conflict.state.invocation = invocation;
                 conflict.prior_imports = progress.applied;
@@ -1083,7 +1216,7 @@ impl LocalWorkService {
                         error = private_sync_error(&error, output, &recovery);
                     }
                 }
-                if !progress.applied.details.is_empty() {
+                if !progress.applied.details.is_empty() || !progress.applied.deferred.is_empty() {
                     error = error.context(progress.applied);
                 }
             }
@@ -1248,6 +1381,7 @@ impl LocalWorkService {
                 withheld_memories: Vec::new(),
                 withheld_tasks: Vec::new(),
                 conflict_notice: notice,
+                retry_notice: None,
             });
         }
 
@@ -2365,7 +2499,10 @@ impl LocalWorkService {
                     incoming,
                     &basis,
                     sync_memories,
-                    MergeBasis::Ordinary(&held_tasks),
+                    MergeBasis::Ordinary {
+                        held: &held_tasks,
+                        recovering_conflict: pending_conflict_cleanup.is_some(),
+                    },
                     progress,
                     comparisons.as_deref_mut(),
                     &mut verified_memory_tree,
@@ -2384,6 +2521,26 @@ impl LocalWorkService {
                     admitted = Some((incoming.clone(), sync_tip.clone()));
                 }
                 held_tasks = imported_held.clone();
+            } else if incoming.is_some()
+                && let Some(merge) = &progress.deferred_merge
+            {
+                // A rejected push can leave the peer tip unchanged. The holder
+                // may still have edited or released a pending task since admission.
+                let confirming = merge.held.clone();
+                if let Some(report) = progress.applied.deferred.last_mut() {
+                    report.pending_candidate = Some(sync_tip.clone());
+                }
+                held_tasks = self.import_sync_commit(
+                    &code_checkout,
+                    &sync_ref,
+                    &sync_tip,
+                    sync_memories,
+                    progress,
+                    Some(&confirming),
+                    None,
+                    comparisons.as_deref_mut(),
+                    Some(&mut verified_memory_tree),
+                )?;
             }
             if held_tasks.iter().any(changed_held_planning) {
                 return refuse_unapplied(&[], false, &held_tasks);
@@ -2450,6 +2607,10 @@ impl LocalWorkService {
             } else if options.no_push || same {
                 false
             } else {
+                let mut report = progress.applied.deferred.last_mut();
+                if let Some(report) = &mut report {
+                    report.pending_candidate = Some(sync_tip.clone());
+                }
                 // Recheck the legacy branch before pushing so an unpublished legacy
                 // commit created while a conflict was open or being resolved is
                 // never silently bypassed by remote publication.
@@ -2467,8 +2628,28 @@ impl LocalWorkService {
                         "legacy data branch {legacy_ref} ({legacy_tip}) contains commits not included in {sync_ref} ({sync_tip}); preserve or reconcile those legacy commits before pushing"
                     );
                 }
+                if let Some(deferred) = &mut progress.deferred_merge {
+                    deferred.recheck(
+                        &code_checkout,
+                        &self.project_id,
+                        incoming.as_deref(),
+                        &sync_tip,
+                    )?;
+                }
                 check_ref_at(&code_checkout, &sync_ref, &sync_tip)?;
-                if !push(&code_checkout, options.remote, options.branch, &sync_tip).await? {
+                if !push(
+                    &code_checkout,
+                    options.remote,
+                    options.branch,
+                    &sync_tip,
+                    report,
+                )
+                .await?
+                {
+                    #[cfg(test)]
+                    if let Some(hook) = super::task_sync_conflict::AFTER_PUSH_REJECTION.take() {
+                        hook()?;
+                    }
                     continue;
                 }
                 true
@@ -2503,6 +2684,7 @@ impl LocalWorkService {
                 withheld_memories,
                 withheld_tasks,
                 conflict_notice,
+                retry_notice: progress.applied.retry_notice(),
             });
         }
         if let Some(cause) = last_strict_retry {
@@ -4144,7 +4326,7 @@ impl LocalWorkService {
                 };
             return Err(
                 anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(detail))
-                    .context(ActiveRunHold(id.0)),
+                    .context(ActiveRunHold::Held(id.0)),
             );
         }
         *released = planning.released;
@@ -4227,6 +4409,24 @@ impl LocalWorkService {
         }
         progress.opening.deferred = plan.deferred;
         let Some(planned) = plan.admitted else {
+            // A pending file is excluded from export. Even an empty plan
+            // can observe a release or a new claim after merge admission.
+            if let ExportImport::RetryHolds(tasks) = import
+                && let Some(merge) = &progress.deferred_merge
+            {
+                let confirming = merge.held.clone();
+                *tasks = self.import_sync_commit(
+                    repo,
+                    sync_ref,
+                    sync_tip,
+                    include_memories,
+                    progress,
+                    Some(&confirming),
+                    None,
+                    comparisons,
+                    Some(verified_memory_tree),
+                )?;
+            }
             return Ok((plan.withheld, plan.withheld_tasks));
         };
         let confirming_holds = match &import {
@@ -4364,6 +4564,9 @@ impl LocalWorkService {
             },
         )?;
         sync_tip.clone_from(&new_commit);
+        if let Some(report) = progress.applied.deferred.last_mut() {
+            report.pending_candidate = Some(new_commit.clone());
+        }
         #[cfg(test)]
         if let Some(hook) = super::task_sync_conflict::AFTER_EXPORT_CONFIRM_BEFORE_IMPORT
             .with(std::cell::Cell::take)
@@ -4557,6 +4760,7 @@ impl LocalWorkService {
         replay_head: Option<&crate::ObjectId>,
         progress: &mut SyncProgress<impl Fn(&ImportOutcome)>,
         confirming_holds: Option<&BTreeSet<WorkId>>,
+        fresh: Option<&FreshMerge<'_>>,
         comparisons: Option<&mut TaskComparisonOutput>,
         verified_memory_tree: &mut Option<(Option<String>, u64)>,
     ) -> std::result::Result<Vec<TaskSyncTaskResult>, MergeDryRunFailure> {
@@ -4626,6 +4830,7 @@ impl LocalWorkService {
         {
             hook().map_err(MergeDryRunFailure::HoldOnly)?;
         }
+        let mut deferral = None;
         let result = self.import_and_publish_merge_from_ref(
             repo,
             sync_ref,
@@ -4660,8 +4865,13 @@ impl LocalWorkService {
                             && !task_hold_admitted(task, confirming_holds)
                     })
                     .collect();
-                if memory_refused(&outcome.memories) || !rejected_tasks.is_empty() {
-                    direct_failure = !memory_refused(&outcome.memories)
+                let memory_failure = memory_refused(&outcome.memories);
+                if let Some(merge) = fresh && !memory_failure && !rejected_tasks.is_empty() {
+                    deferral = merge.admit(repo, candidate, &rejected_tasks, outcome)
+                        .inspect_err(|_| direct_failure = true)?;
+                }
+                if memory_failure || (!rejected_tasks.is_empty() && deferral.is_none()) {
+                    direct_failure = !memory_failure
                         && rejected_tasks
                             .iter()
                             .all(|task| task.status == TaskSyncTaskStatus::Held);
@@ -4672,7 +4882,7 @@ impl LocalWorkService {
                     let message = format!("merge candidate commit {candidate} failed pre-CAS importer admission: {reason}");
                     if direct_failure && let Some(id) = active {
                         return Err(anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(message))
-                            .context(ActiveRunHold(id)));
+                            .context(ActiveRunHold::Held(id)));
                     }
                     return Err(completion_admission_error(
                         CompletionImportStage::Merge,
@@ -4699,6 +4909,24 @@ impl LocalWorkService {
         );
         match result {
             Ok((receipt, memory_bytes)) => {
+                if let Some(merge) = deferral {
+                    // If a retry creates a fresh hold, its candidate belongs
+                    // to this new receipt alone.
+                    if let Some(previous) = progress.applied.deferred.last_mut() {
+                        previous.pending_candidate = None;
+                    }
+                    progress.applied.deferred.push(DeferredReport {
+                        hold_commit: candidate.to_owned(),
+                        held: merge.held.iter().copied().collect(),
+                        pending_candidate: Some(candidate.to_owned()),
+                        attempts: Vec::new(),
+                    });
+                    progress.deferred_merge = Some(merge);
+                    #[cfg(test)]
+                    if let Some(hook) = super::task_sync_conflict::AFTER_DEFERRED_MERGE.take() {
+                        hook().map_err(MergeDryRunFailure::HoldOnly)?;
+                    }
+                }
                 if include_memories
                     && !receipt.memory_partial
                     && let Some(oid) = candidate_memories_oid
@@ -4715,6 +4943,7 @@ impl LocalWorkService {
             }
             Err(err) => Err(
                 if direct_failure
+                    || err.is::<ActiveRunHold>()
                     || is_local_merge_contention_error(&err)
                     || check_ref_at(repo, sync_ref, expected_ref_tip).is_err()
                 {
@@ -4780,6 +5009,7 @@ impl LocalWorkService {
                         Some(head),
                         progress,
                         None,
+                        None,
                         comparisons.as_deref_mut(),
                         verified_memory_tree,
                     )
@@ -4836,7 +5066,7 @@ impl LocalWorkService {
                     let Some(refusal) =
                         error.downcast_ref::<CompletionImportRefusal>().filter(|_| {
                             progress.guard.is_none()
-                                && matches!(merge_basis, MergeBasis::Ordinary(_))
+                                && matches!(merge_basis, MergeBasis::Ordinary { .. })
                         })
                     else {
                         return Err(error);
@@ -4902,11 +5132,24 @@ impl LocalWorkService {
         }
 
         let opening = progress.opening.clone();
+        // A strict obligation can outlive its command-line flag. Keep legacy
+        // previews and conflict recovery on their existing admission paths.
+        let can_defer = progress.guard.is_none()
+            && progress.preview.is_none()
+            && !options.no_push
+            && options.conflict_action == SyncConflictAction::None
+            && matches!(
+                merge_basis,
+                MergeBasis::Ordinary {
+                    held: [],
+                    recovering_conflict: false
+                }
+            );
         let recorded = if progress.guard.is_none()
             && progress.preview.is_none()
             && !local_memories
             && !incoming_memories
-            && matches!(merge_basis, MergeBasis::Ordinary(held) if held.is_empty())
+            && matches!(merge_basis, MergeBasis::Ordinary { held: [], .. })
         {
             self.task_sync_folder_head(&local_basis.profile, Utc::now())
                 .ok()
@@ -4962,6 +5205,10 @@ impl LocalWorkService {
                         merge_basis.expected_head(),
                     )
                 };
+                let fresh = can_defer.then_some(FreshMerge {
+                    incoming,
+                    local: expected_tip,
+                });
                 self.admit_and_publish_merge_commit(
                     code_checkout,
                     sync_ref,
@@ -4971,6 +5218,7 @@ impl LocalWorkService {
                     expected_head,
                     progress,
                     unchanged.as_ref(),
+                    fresh.as_ref(),
                     comparisons.as_deref_mut(),
                     verified_memory_tree,
                 )
@@ -5009,7 +5257,7 @@ fn admit_legacy_outcome(outcome: &crate::storage::FolderDeltaOutcome) -> Result<
                 "the checkout import was rolled back. {}",
                 task.detail.as_deref().unwrap_or_default()
             )))
-            .context(ActiveRunHold(task.task.0)),
+            .context(ActiveRunHold::Held(task.task.0)),
         );
     }
     let graph = !memory_refused(&outcome.memories)
@@ -5227,9 +5475,352 @@ enum MergeDryRunFailure {
     Other(anyhow::Error),
 }
 
+/// The same validated merge tree must serve both decisions. A path absent
+/// from the delta against the peer will publish exactly the peer's bytes.
+struct FreshMerge<'a> {
+    incoming: &'a str,
+    local: &'a str,
+}
+
+impl FreshMerge<'_> {
+    fn admit(
+        &self,
+        repo: &Path,
+        candidate: &str,
+        rejected: &[&TaskSyncTaskResult],
+        outcome: &crate::storage::FolderDeltaOutcome,
+    ) -> Result<Option<DeferredMerge>> {
+        if rejected
+            .iter()
+            .any(|row| row.status != TaskSyncTaskStatus::Held)
+        {
+            return Ok(None);
+        }
+        let imported = &outcome.head;
+        let mut held = BTreeSet::new();
+        for row in rejected {
+            if row.reason.as_deref() == Some("active_run") {
+                check_direct_hold(outcome, row.task, None)?;
+                held.insert(row.task);
+            }
+        }
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let outgoing = task_changes(repo, self.incoming, candidate)?;
+        check_held_overlap(&held, &outgoing)?;
+        let merge = DeferredMerge {
+            candidate: candidate.to_owned(),
+            incoming: self.incoming.to_owned(),
+            required_children: outcome.required_children.clone(),
+            retained_links: task_links_at(
+                repo,
+                &imported.project_id,
+                self.local,
+                held.iter().copied(),
+            )?,
+            claims: outcome
+                .direct_run_holds
+                .iter()
+                .filter_map(|(&id, claim)| claim.clone().map(|claim| (id, claim)))
+                .collect(),
+            held,
+        };
+        // An outgoing child can itself be held by its ancestor. Diagnose
+        // that link before refusing mixed holds, regardless of row order.
+        merge.check_links(repo, &imported.project_id, &outgoing)?;
+        Ok((merge.held.len() == rejected.len()).then_some(merge))
+    }
+}
+
+fn check_direct_hold(
+    outcome: &crate::storage::FolderDeltaOutcome,
+    id: WorkId,
+    previous: Option<&crate::storage::HeldClaim>,
+) -> Result<()> {
+    // The project feed includes renewals. Only a confirmation has a
+    // previously admitted claim to compare against. Leave export debt intact.
+    let direct = outcome.direct_run_holds.get(&id);
+    if outcome.head.unexported.contains(&id)
+        && !direct
+            .and_then(Option::as_ref)
+            .zip(previous)
+            .is_some_and(|(current, original)| current.renews(original))
+    {
+        return Err(blocked_by_active_run(
+            id,
+            "Unexported local activity overlaps the peer edit",
+        ));
+    }
+    if direct.is_none() {
+        return Err(blocked_by_active_run(
+            id,
+            "Only unchanged holds by the edited task's own run can be deferred",
+        ));
+    }
+    if !matches!(outcome.head.pending.get(&id), Some(Some(_))) {
+        return Err(blocked_by_active_run(
+            id,
+            "No pending peer document to retain",
+        ));
+    }
+    Ok(())
+}
+
+fn check_held_overlap(held: &BTreeSet<WorkId>, outgoing: &BTreeSet<WorkId>) -> Result<()> {
+    if let Some(id) = held.intersection(outgoing).next() {
+        return Err(blocked_by_active_run(
+            *id,
+            "Outgoing changes overlap the peer edit on this task",
+        ));
+    }
+    Ok(())
+}
+
+fn task_changes(repo: &Path, before: &str, after: &str) -> Result<BTreeSet<WorkId>> {
+    changed_task_paths(repo, before, after)?
+        .iter()
+        .map(|path| git::task_path(path))
+        .collect()
+}
+
+#[derive(Default)]
+struct EndpointLinks {
+    forward: TaskLinks,
+    required_children: Vec<(WorkId, WorkId)>,
+}
+
+fn task_links_at(
+    repo: &Path,
+    project: &crate::ProjectId,
+    commit: &str,
+    ids: impl IntoIterator<Item = WorkId>,
+) -> Result<EndpointLinks> {
+    let documents = git::read_tasks_at(repo, project, commit, ids, crate::operation_time::MINIMUM)?;
+    let mut links = EndpointLinks::default();
+    for (id, document) in documents {
+        let Some(task) = document else { continue };
+        if task.child_requirement == crate::ChildRequirement::Required
+            && let Some(parent) = task.parent_id
+        {
+            links.required_children.push((parent, id));
+        }
+        links.forward.insert(id, git::task_links(&task));
+    }
+    Ok(links)
+}
+
+// Keep only the admitted graph, never task text. A follow-up export or a
+// retry can change the commit that will actually be sent to the peer.
+struct DeferredMerge {
+    candidate: String,
+    incoming: String,
+    held: BTreeSet<WorkId>,
+    claims: std::collections::BTreeMap<WorkId, crate::storage::HeldClaim>,
+    retained_links: EndpointLinks,
+    required_children: Vec<(WorkId, WorkId)>,
+}
+
+// A retry can apply some or all pending tasks. Keep the original receipt
+// and push attempts even when the admission graph is no longer needed.
+#[derive(Debug)]
+struct DeferredReport {
+    hold_commit: String,
+    held: Vec<WorkId>,
+    pending_candidate: Option<String>,
+    attempts: Vec<DeferredPush>,
+}
+
+#[derive(Debug)]
+struct DeferredPush {
+    commit: String,
+    publication: &'static str,
+}
+
+impl fmt::Display for DeferredReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "local import at {} deferred task edits. earlier_held_tasks={}",
+            self.hold_commit,
+            self.held.len()
+        )?;
+        for id in &self.held {
+            write!(formatter, " held_task={} reason=active_run", id.0)?;
+        }
+        for attempt in &self.attempts {
+            write!(
+                formatter,
+                " attempted_commit={} publication={}",
+                attempt.commit, attempt.publication
+            )?;
+        }
+        if let Some(commit) = &self.pending_candidate {
+            write!(formatter, " candidate_commit={commit} publication=blocked")?;
+        }
+        Ok(())
+    }
+}
+
+impl DeferredMerge {
+    fn recheck(
+        &mut self,
+        repo: &Path,
+        project: &crate::ProjectId,
+        incoming: Option<&str>,
+        tip: &str,
+    ) -> Result<()> {
+        let peer = incoming.context("peer branch disappeared while a task edit was pending")?;
+        if self.candidate == tip && self.incoming == peer {
+            return Ok(());
+        }
+        let outgoing = task_changes(repo, peer, tip)?;
+        check_held_overlap(&self.held, &outgoing)?;
+        tip.clone_into(&mut self.candidate);
+        peer.clone_into(&mut self.incoming);
+        self.check_links(repo, project, &outgoing)
+    }
+
+    fn check_links(
+        &self,
+        repo: &Path,
+        project: &crate::ProjectId,
+        outgoing: &BTreeSet<WorkId>,
+    ) -> Result<()> {
+        // Incremental admission has no decoded snapshot. Read both sets
+        // of endpoints, including any outgoing removals.
+        let roots = self.held.union(outgoing).copied();
+        let links = task_links_at(repo, project, &self.candidate, roots)?;
+        // A held removal has no peer document to retain.
+        if let Some(id) = self.held.iter().find(|id| !links.forward.contains_key(id)) {
+            return Err(blocked_by_active_run(
+                *id,
+                "No pending peer document to retain",
+            ));
+        }
+        if outgoing.is_empty() {
+            return Ok(());
+        }
+        // A removed link is itself a graph change. Check the peer's old
+        // outgoing rows and the local rows the importer leaves in place.
+        let previous = task_links_at(repo, project, &self.incoming, outgoing.iter().copied())?;
+        // Completion edges run from parent to child. For an unchanged
+        // child use the importer's validated overlay. For an endpoint use
+        // the exact Git documents, including any removed requirement.
+        let mut search = LinkSearch::new(&self.held, outgoing);
+        for &(parent, child) in self
+            .required_children
+            .iter()
+            .filter(|(_, child)| !self.held.contains(child) && !outgoing.contains(child))
+            .chain(&links.required_children)
+            .chain(&previous.required_children)
+            .chain(
+                self.retained_links
+                    .required_children
+                    .iter()
+                    .filter(|(_, child)| self.held.contains(child)),
+            )
+        {
+            search
+                .completion
+                .entry(parent)
+                .or_default()
+                .push(("required child", child));
+        }
+        // Check both sets of endpoints before opening the intermediate
+        // reader. A direct refusal must not depend on unrelated branches.
+        for (starts, before) in [(outgoing, &previous), (&self.held, &self.retained_links)] {
+            for &id in starts {
+                let edges = links
+                    .forward
+                    .get(&id)
+                    .into_iter()
+                    .chain(before.forward.get(&id))
+                    .flatten();
+                search.follow(id, id, edges)?;
+            }
+        }
+        if search.queue.is_empty() {
+            return Ok(());
+        }
+        git::with_task_links(repo, project, &self.candidate, move |read| {
+            search.finish(read)
+        })
+    }
+}
+
+// Search from both sets of endpoints in breadth-first order. Reaching a
+// common ancestor alone proves no dependency, so keep visited sets separate.
+struct LinkSearch {
+    completion: TaskLinks,
+    held: BTreeSet<WorkId>,
+    outgoing: BTreeSet<WorkId>,
+    from_held: BTreeSet<WorkId>,
+    from_outgoing: BTreeSet<WorkId>,
+    queue: std::collections::VecDeque<(WorkId, WorkId)>,
+}
+
+impl LinkSearch {
+    fn new(held: &BTreeSet<WorkId>, outgoing: &BTreeSet<WorkId>) -> Self {
+        Self {
+            completion: TaskLinks::new(),
+            held: held.clone(),
+            outgoing: outgoing.clone(),
+            from_held: held.clone(),
+            from_outgoing: outgoing.clone(),
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn follow<'a>(
+        &mut self,
+        start: WorkId,
+        owner: WorkId,
+        edges: impl IntoIterator<Item = &'a TaskLink>,
+    ) -> Result<()> {
+        let (ends, visited) = if self.held.contains(&start) {
+            (&self.outgoing, &mut self.from_held)
+        } else {
+            (&self.held, &mut self.from_outgoing)
+        };
+        let children = self.completion.get(&owner).into_iter().flatten();
+        for (relation, target) in edges.into_iter().copied().chain(children.copied()) {
+            if ends.contains(&target) {
+                let link = LinkedHold {
+                    start: start.0,
+                    owner: owner.0,
+                    relation,
+                    target: target.0,
+                };
+                return Err(anyhow::Error::new(
+                    TaskSyncRefusal::ActiveRun.invalid("merge blocked before publication"),
+                )
+                .context(link));
+            }
+            if visited.insert(target) {
+                self.queue.push_back((start, target));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, read: &mut dyn FnMut(WorkId) -> Result<Vec<TaskLink>>) -> Result<()> {
+        let mut links = TaskLinks::new();
+        while let Some((start, owner)) = self.queue.pop_front() {
+            let edges = match links.entry(owner) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(read(owner)?),
+            };
+            self.follow(start, owner, edges.iter())?;
+        }
+        Ok(())
+    }
+}
+
 /// The committed reader proves a pending selection against Git history.
 /// A confirming import also checks that other holds were already allowed
-/// for these paths. A fresh import cannot admit an active run hold.
+/// for these paths. Only ordinary divergent publication checks new holds
+/// separately against the validated merge tree.
 pub(super) fn task_hold_admitted(
     task: &TaskSyncTaskResult,
     confirming_holds: Option<&BTreeSet<WorkId>>,
@@ -7487,18 +8078,43 @@ fn push_command(
     route.network(code_checkout, &args, &[spec])
 }
 
-async fn push(code_checkout: &Path, remote: &str, branch: &str, local: &str) -> Result<bool> {
+async fn push(
+    code_checkout: &Path,
+    remote: &str,
+    branch: &str,
+    local: &str,
+    deferred: Option<&mut DeferredReport>,
+) -> Result<bool> {
     let remote_ref = format!("refs/heads/{branch}");
     let spec = sync_push_refspec(local, branch);
-    let output = ordinary::run_network(
-        push_command(code_checkout, &Route::new(remote, None), &spec, None),
-        "push the data branch",
-    )
-    .await?;
+    let command = push_command(code_checkout, &Route::new(remote, None), &spec, None);
+    let action = "push the data branch";
+    let (output, attempt) = if let Some(report) = deferred {
+        let dispatch = ordinary::dispatch_network(command, action, |launch| {
+            launch()?;
+            report.pending_candidate = None;
+            report.attempts.push(DeferredPush {
+                commit: local.to_owned(),
+                publication: "unknown",
+            });
+            Ok(())
+        })?;
+        (dispatch.finish().await?, report.attempts.last_mut())
+    } else {
+        (ordinary::run_network(command, action).await?, None)
+    };
     if output.status.success() {
+        if let Some(attempt) = attempt {
+            attempt.publication = "pushed";
+        }
         return Ok(true);
     }
     let text = std::str::from_utf8(&output.stdout)?;
+    if let Some(attempt) = attempt
+        && let Ok((_, _, Some(_))) = publication::push_record(text, &spec, output.status.code())
+    {
+        attempt.publication = "rejected";
+    }
     if output.status.code() == Some(1) && is_retryable_push_rejection(text, &spec) {
         return Ok(false);
     }
@@ -7512,8 +8128,8 @@ mod tests {
     use crate::work_service::AbortConflictMode;
     use crate::work_service::task_sync_conflict::{
         AFTER_CONFLICT_CAS_BEFORE_CLEANUP, AFTER_EXPORT_CAS_BEFORE_CONFIRM,
-        AFTER_EXPORT_CONFIRM_BEFORE_IMPORT, BEFORE_DIVERGENT_MERGE_ADMIT, BEFORE_EXPORT_PUBLISH,
-        BEFORE_REF_IMPORT_SQLITE_LOCK,
+        AFTER_EXPORT_CONFIRM_BEFORE_IMPORT, AFTER_PUSH_REJECTION, BEFORE_DIVERGENT_MERGE_ADMIT,
+        BEFORE_EXPORT_PUBLISH, BEFORE_REF_IMPORT_SQLITE_LOCK,
     };
     use crate::work_service::task_sync_folder_counts::{Exchange, run};
     use std::path::PathBuf;
@@ -13143,6 +13759,39 @@ mod tests {
         assert_eq!(sync().unwrap().local_head, recovered.local_head);
     }
 
+    fn holder_service(
+        host: &crate::work_service::task_sync_folder_counts::Host,
+        claim: &crate::WorkClaim,
+    ) -> LocalWorkService {
+        LocalWorkService::new(
+            host.database().to_owned(),
+            host.service.project_id.clone(),
+            "planner".into(),
+            claim.holder.clone(),
+            None,
+        )
+    }
+
+    fn revise_held_title(
+        host: &crate::work_service::task_sync_folder_counts::Host,
+        claim: &crate::WorkClaim,
+        title: &str,
+    ) {
+        holder_service(host, claim)
+            .work_update_on(
+                Some(&claim.work_id.0.to_string()),
+                crate::work_service::WorkUpdateInput::Revise {
+                    patch: crate::WorkRevisionPatch {
+                        title: Some(title.into()),
+                        ..Default::default()
+                    },
+                    idempotency_key: "holder-title".into(),
+                },
+                Utc::now(),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn sync_released_revert_needs_only_incremental_fast_forward_support() {
         let (exchange, marker, remote, base) = setup_sync_exchange_with_head(3);
@@ -13174,25 +13823,7 @@ mod tests {
         assert!(format!("{error:#}").contains("active_run"), "{error:#}");
         // The edit predates release, so perform it as the active holder.
         let local = "Holder title";
-        LocalWorkService::new(
-            exchange.a.database().to_owned(),
-            exchange.a.service.project_id.clone(),
-            "planner".into(),
-            claim.holder.clone(),
-            None,
-        )
-        .work_update_on(
-            Some(&original.id.0.to_string()),
-            crate::work_service::WorkUpdateInput::Revise {
-                patch: crate::WorkRevisionPatch {
-                    title: Some(local.into()),
-                    ..Default::default()
-                },
-                idempotency_key: "holder-title".into(),
-            },
-            Utc::now(),
-        )
-        .unwrap();
+        revise_held_title(&exchange.a, &claim, local);
         assert_eq!(exchange.a.title(original.id), local);
         exchange.a.release(&claim, Utc::now());
         edit(&held, original);
@@ -16407,6 +17038,608 @@ mod tests {
         );
         assert!(format!("{malformed:#}").contains("invalid sync publication record"));
         assert_eq!(current(), published);
+    }
+
+    fn ordinary_sync(exchange: &Exchange, marker: &Path) -> Result<FolderSyncReceipt> {
+        let options = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        sync_runtime().block_on(
+            exchange
+                .a
+                .service
+                .sync_task_folder(marker, &options, |_| {}),
+        )
+    }
+
+    fn prepare_active_run_merge(
+        exchange: &Exchange,
+        marker: &Path,
+        remote: &Path,
+    ) -> (crate::WorkClaim, String) {
+        let ids = exchange.ids();
+        let active = ids[1];
+        let claim = exchange.a.claim(active, Utc::now());
+        let base = ordinary_sync(exchange, marker).unwrap().local_head;
+        let branch = "refs/heads/engram-data";
+        let mut peer = read_task_doc(exchange.code(), &base, active);
+        peer.title = "Peer change".into();
+        peer.priority = 2;
+        let incoming = commit_fixture_paths_at_ref(
+            remote,
+            branch,
+            &base,
+            &[&base],
+            "Peer edit",
+            &[(
+                format!("tasks/{}.json", active.0),
+                Some(crate::task_sync::pretty(&peer).unwrap()),
+            )]
+            .into(),
+        );
+        exchange.a.rename(&ids[..1], "independent");
+        (claim, incoming)
+    }
+
+    #[test]
+    fn ordinary_merge_counts_a_deferred_push_only_after_launch() {
+        for launched in [false, true] {
+            let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+            let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+            let branch = "refs/heads/engram-data";
+            if launched {
+                // Keep the remote fixed even if the child reaches the receiver.
+                run(&remote, &["config", "receive.hideRefs", branch]);
+                ordinary::FAIL_PUSH_SETUP.set(true);
+            } else {
+                ordinary::MISSING_PUSH_PROGRAM.set(true);
+            }
+            let error = ordinary_sync(&exchange, &marker).unwrap_err();
+            let message = format!("{error:#}");
+            let candidate = git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            );
+            assert!(
+                message.contains(&format!("held_task={} reason=active_run", claim.work_id.0)),
+                "{message}"
+            );
+            if launched {
+                assert!(
+                    message.contains(&format!("attempted_commit={candidate} publication=unknown")),
+                    "{message}"
+                );
+                assert!(!message.contains("publication=blocked"), "{message}");
+            } else {
+                assert!(
+                    message.contains(&format!("candidate_commit={candidate} publication=blocked")),
+                    "{message}"
+                );
+                assert!(!message.contains("attempted_commit="), "{message}");
+            }
+            assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+        }
+    }
+
+    #[test]
+    fn deferred_link_search_stops_at_the_first_blocking_edge() {
+        let [held, outgoing, bridge, unrelated] =
+            [1, 2, 3, 4].map(|n| WorkId(uuid::Uuid::from_u128(n)));
+        for direct in [true, false] {
+            let mut search = LinkSearch::new(&[held].into(), &[outgoing].into());
+            let target = if direct { held } else { bridge };
+            let mut reads = Vec::new();
+            let result = (|| {
+                search.follow(outgoing, outgoing, &[("prerequisite", target)])?;
+                search.follow(held, held, &[("parent", unrelated)])?;
+                search.finish(&mut |id| {
+                    reads.push(id);
+                    Ok(vec![("prerequisite", held)])
+                })
+            })();
+            let error = result.unwrap_err();
+            let link = error.downcast_ref::<LinkedHold>().unwrap();
+            assert_eq!(link.start, outgoing.0);
+            assert_eq!(link.owner, if direct { outgoing.0 } else { bridge.0 });
+            assert_eq!(link.target, held.0);
+            assert_eq!(reads, if direct { vec![] } else { vec![bridge] });
+        }
+    }
+
+    #[test]
+    fn ordinary_merge_confirms_the_claim_even_without_follow_up_files() {
+        for reclaim in [false, true] {
+            let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+            let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+            let active = claim.work_id;
+            let fence = claim.fence;
+            let writer =
+                crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+            super::super::task_sync_conflict::AFTER_DEFERRED_MERGE.set(Some(Box::new(move || {
+                writer.release(&claim, Utc::now());
+                if reclaim {
+                    holder_service(&writer, &claim).work_update_on(
+                        Some(&active.0.to_string()),
+                        crate::work_service::WorkUpdateInput::Claim {
+                            ttl_seconds: Some(7200),
+                            recovery_reason: None,
+                            idempotency_key: String::new(),
+                        },
+                        Utc::now(),
+                    )?;
+                }
+                Ok(())
+            })));
+            let result = ordinary_sync(&exchange, &marker);
+            let tip = git_text(&remote, &["rev-parse", "refs/heads/engram-data"]);
+            let candidate = git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            );
+            assert_eq!(
+                git_text(exchange.code(), &["show", "-s", "--format=%P", &candidate])
+                    .split_whitespace()
+                    .nth(1),
+                Some(incoming.as_str())
+            );
+            if reclaim {
+                let error = result.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("active_run") && message.contains(&active.0.to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("attempted_commit="), "{message}");
+                assert_eq!(tip, incoming);
+                let current = crate::SqliteStore::open(exchange.a.database())
+                    .unwrap()
+                    .current_work_claim(active)
+                    .unwrap()
+                    .unwrap();
+                assert!(current.fence > fence);
+            } else {
+                let receipt = result.unwrap();
+                assert!(
+                    receipt.held_tasks.is_empty() && receipt.pushed,
+                    "{receipt:?}"
+                );
+                assert_eq!(tip, candidate);
+                assert_eq!(exchange.a.title(active), "Peer change");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_merge_rechecks_local_holds_when_a_rejected_push_refetches_the_same_tip() {
+        #[derive(Clone, Copy)]
+        enum Change {
+            Edit,
+            Link,
+            Release,
+            Renew,
+            Reclaim,
+        }
+        use Change::{Edit, Link, Reclaim, Release, Renew};
+
+        for change in [Edit, Link, Release, Renew, Reclaim] {
+            let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+            let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+            let active = claim.work_id;
+            let correction = exchange.ids()[0];
+            let initial = claim.clone();
+            let title = exchange.a.title(active);
+            let branch = "refs/heads/engram-data";
+            let advance = commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/peer",
+                &incoming,
+                &[&incoming],
+                "Transient peer advance",
+                &std::collections::BTreeMap::new(),
+            );
+            let writer =
+                crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+            let repo = remote.clone();
+            let original = incoming.clone();
+            BEFORE_DIVERGENT_MERGE_ADMIT.set(Some(Box::new(move || {
+                // Race the first push, then restore the fixture tip before
+                // refetch so only the SQLite side has changed on retry.
+                run(&repo, &["update-ref", branch, &advance, &original]);
+                AFTER_PUSH_REJECTION.set(Some(Box::new(move || {
+                    run(&repo, &["update-ref", branch, &original, &advance]);
+                    if matches!(change, Edit) {
+                        revise_held_title(&writer, &claim, "private competing title");
+                    }
+                    if matches!(change, Link) {
+                        writer.service.work_update_on(
+                            Some(&correction.0.to_string()),
+                            crate::work_service::WorkUpdateInput::AddPrerequisite {
+                                prerequisite: active.0.to_string(),
+                                idempotency_key: "link-after-rejection".into(),
+                            },
+                            Utc::now(),
+                        )?;
+                    }
+                    if matches!(change, Release | Reclaim) {
+                        writer.release(&claim, Utc::now());
+                    }
+                    if matches!(change, Renew | Reclaim) {
+                        holder_service(&writer, &claim).work_update_on(
+                            Some(&active.0.to_string()),
+                            crate::work_service::WorkUpdateInput::Claim {
+                                ttl_seconds: Some(7200),
+                                recovery_reason: None,
+                                idempotency_key: String::new(),
+                            },
+                            Utc::now(),
+                        )?;
+                    }
+                    Ok(())
+                })));
+                Ok(())
+            })));
+            let result = ordinary_sync(&exchange, &marker);
+            let candidate = git_text(
+                exchange.code(),
+                &["rev-parse", "refs/engram/data/engram-data"],
+            );
+            let tip = git_text(&remote, &["rev-parse", branch]);
+            let current_claim = || {
+                crate::SqliteStore::open(exchange.a.database())
+                    .unwrap()
+                    .current_work_claim(active)
+                    .unwrap()
+                    .unwrap()
+            };
+            let message = if matches!(change, Edit | Link | Reclaim) {
+                let error = result.unwrap_err();
+                assert_eq!(tip, incoming, "{error:#}");
+                let message = format!("{error:#}");
+                if matches!(change, Edit) {
+                    assert_eq!(exchange.a.title(active), "private competing title");
+                } else if matches!(change, Link) {
+                    for expected in [
+                        "local_planning_unpublished",
+                        "prerequisite",
+                        &correction.0.to_string(),
+                        &active.0.to_string(),
+                    ] {
+                        assert!(message.contains(expected), "{message}");
+                    }
+                    assert_eq!(current_claim(), initial);
+                    assert_eq!(exchange.a.title(active), title);
+                    assert!(
+                        read_task_doc(exchange.code(), &candidate, correction)
+                            .prerequisites
+                            .is_empty()
+                    );
+                } else {
+                    assert!(current_claim().fence > initial.fence);
+                }
+                assert!(
+                    message.contains(&format!("candidate_commit={candidate} publication=blocked")),
+                    "{message}"
+                );
+                assert_eq!(message.matches("attempted_commit=").count(), 1);
+                message
+            } else {
+                let receipt = result.unwrap();
+                assert!(receipt.pushed, "{receipt:?}");
+                assert_eq!(tip, candidate);
+                if matches!(change, Renew) {
+                    let renewed = current_claim();
+                    assert!(renewed.revision > initial.revision);
+                    assert_eq!(renewed.run_id, initial.run_id);
+                    assert_eq!(renewed.holder, initial.holder);
+                    assert_eq!(renewed.claim_id, initial.claim_id);
+                    assert_eq!(renewed.fence, initial.fence);
+                    assert_eq!(exchange.a.title(active), title);
+                    assert_eq!(receipt.held_tasks.len(), 1);
+                    let held = &receipt.held_tasks[0];
+                    assert_eq!(held.task, active);
+                    assert_eq!(held.reason.as_deref(), Some("active_run"));
+                    assert_eq!(
+                        read_task_doc(&remote, &tip, active),
+                        read_task_doc(&remote, &incoming, active)
+                    );
+                } else {
+                    assert!(receipt.held_tasks.is_empty(), "{receipt:?}");
+                    assert_eq!(exchange.a.title(active), "Peer change");
+                }
+                let message = receipt.retry_notice.unwrap();
+                assert!(
+                    message.contains(&format!("attempted_commit={candidate} publication=pushed")),
+                    "{message}"
+                );
+                assert!(!message.contains("publication=blocked"));
+                message
+            };
+            assert!(
+                message.contains(&format!(
+                    "attempted_commit={candidate} publication=rejected"
+                )),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("held_task={} reason=active_run", active.0)),
+                "{message}"
+            );
+            assert!(
+                !message.contains("private competing title") && !message.contains("Peer change")
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_merge_keeps_the_hold_and_both_rejections_after_release_on_retry() {
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+        let active = claim.work_id;
+        let branch = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let advance = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/peer",
+            &incoming,
+            &[&incoming],
+            "Race the first push",
+            &std::collections::BTreeMap::new(),
+        );
+        let writer =
+            crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+        let repo = remote.clone();
+        let code = exchange.code().to_path_buf();
+        let raced = advance.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        BEFORE_DIVERGENT_MERGE_ADMIT.set(Some(Box::new(move || {
+            run(&repo, &["update-ref", branch, &raced, &incoming]);
+            // The second admission follows the first push rejection.
+            BEFORE_DIVERGENT_MERGE_ADMIT.set(Some(Box::new(move || {
+                send.send(git_text(&code, &["rev-parse", private]))?;
+                writer.release(&claim, Utc::now());
+                run(&repo, &["config", "receive.hideRefs", branch]);
+                Ok(())
+            })));
+            Ok(())
+        })));
+        let error = ordinary_sync(&exchange, &marker).unwrap_err();
+        let first = receive.try_recv().unwrap_or_else(|_| panic!("{error:#}"));
+        let second = git_text(exchange.code(), &["rev-parse", private]);
+        assert_ne!(first, second, "{error:#}");
+        assert_eq!(exchange.a.title(active), "Peer change", "{error:#}");
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), advance);
+        let message = format!("{error:#}");
+        for expected in [
+            format!("local import at {first} deferred task edits. earlier_held_tasks=1"),
+            format!("held_task={} reason=active_run", active.0),
+            format!("attempted_commit={first} publication=rejected"),
+            format!("attempted_commit={second} publication=rejected"),
+        ] {
+            assert!(message.contains(&expected), "{message}");
+        }
+        assert!(!message.contains("publication=blocked"), "{message}");
+    }
+
+    #[test]
+    fn ordinary_merge_stops_on_a_competing_edit_during_export_confirmation() {
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+        let active = claim.work_id;
+        let holder = claim.clone();
+        let writer =
+            crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+        BEFORE_DIVERGENT_MERGE_ADMIT.set(Some(Box::new(move || {
+            // Force a follow-up export, then change the held task after its cut.
+            writer.add("Another independent edit");
+            AFTER_EXPORT_CONFIRM_BEFORE_IMPORT.set(Some(Box::new(move || {
+                revise_held_title(&writer, &holder, "private local title");
+                Ok(())
+            })));
+            Ok(())
+        })));
+
+        let Err(error) = ordinary_sync(&exchange, &marker) else {
+            panic!("a newly competing edit must stop publication");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains(&active.0.to_string()));
+        let candidate = git_text(
+            exchange.code(),
+            &["rev-parse", "refs/engram/data/engram-data"],
+        );
+        assert!(message.contains("active_run"));
+        assert!(message.contains(&format!("candidate_commit={candidate} publication=blocked")));
+        assert!(!message.contains("attempted_commit="));
+        assert!(!message.contains("private local title") && !message.contains("Peer change"));
+        assert!(!message.contains("task_text_overlaps"));
+        assert_eq!(exchange.a.title(active), "private local title");
+        let tip = || git_text(&remote, &["rev-parse", "refs/heads/engram-data"]);
+        assert_eq!(tip(), incoming);
+
+        exchange.a.release(&claim, Utc::now());
+        let retry = ordinary_sync(&exchange, &marker).unwrap_err();
+        let conflict = retry.downcast_ref::<FolderGitConflict>().unwrap();
+        assert_eq!(conflict.tasks.len(), 1);
+        let file = conflict
+            .conflict_worktree()
+            .join(format!(".engram/tasks/{}.json", active.0));
+        let markers = std::fs::read_to_string(file).unwrap();
+        assert!(markers.contains("private local title") && markers.contains("Peer change"));
+        assert_eq!(tip(), incoming);
+    }
+
+    #[test]
+    fn ordinary_merge_rechecks_a_late_prerequisite_before_push() {
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let (claim, incoming) = prepare_active_run_merge(&exchange, &marker, &remote);
+        let active = claim.work_id;
+        let branch = "refs/heads/engram-data";
+        let writer =
+            crate::work_service::task_sync_folder_counts::Host::at(exchange.root(), "home-a");
+        let (send, receive) = std::sync::mpsc::channel();
+        BEFORE_DIVERGENT_MERGE_ADMIT.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                let late = writer.add("Late dependent");
+                writer.service.work_update_on(
+                    Some(&late.0.to_string()),
+                    crate::work_service::WorkUpdateInput::AddPrerequisite {
+                        prerequisite: active.0.to_string(),
+                        idempotency_key: "late-prerequisite".into(),
+                    },
+                    Utc::now(),
+                )?;
+                send.send(late)?;
+                Ok(())
+            })));
+        });
+        let error = ordinary_sync(&exchange, &marker).unwrap_err();
+        let late = receive.try_recv().unwrap_or_else(|_| panic!("{error:#}"));
+        // The completion-refusal renderer relies on this separate report.
+        let mut counts = Vec::new();
+        error
+            .downcast_ref::<CommittedSyncImports>()
+            .unwrap()
+            .write_counts(&mut counts)
+            .unwrap();
+        let counts = String::from_utf8(counts).unwrap();
+        assert!(
+            counts.contains(&format!("held_task={} reason=active_run", active.0)),
+            "{counts}"
+        );
+        assert!(counts.contains("publication=blocked"), "{counts}");
+        assert!(!counts.contains(&late.0.to_string()), "{counts}");
+        let message = format!("{error:#}");
+        for expected in [
+            "active_run",
+            "prerequisite",
+            &late.0.to_string(),
+            &active.0.to_string(),
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+        exchange.a.release(&claim, Utc::now());
+        let published = ordinary_sync(&exchange, &marker).unwrap();
+        assert!(published.pushed);
+        assert_eq!(
+            read_task_doc(exchange.code(), &published.local_head, late).prerequisites,
+            vec![active]
+        );
+    }
+
+    #[test]
+    fn ordinary_merge_does_not_defer_during_plain_conflict_recovery() {
+        let (exchange, marker, remote, _) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let branch = "refs/heads/engram-data";
+        let private = "refs/engram/data/engram-data";
+        let options = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let sync = |opts: &FolderSyncOptions<'_>| {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder(&marker, opts, |_| {}))
+        };
+        exchange.a.claim(ids[1], Utc::now());
+        let base = sync(&options).unwrap().local_head;
+        let mut task = read_task_doc(exchange.code(), &base, ids[0]);
+        task.title = "Peer choice".into();
+        let path = format!("tasks/{}.json", task.id.0);
+        let first = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Conflict",
+            &[(path.clone(), Some(crate::task_sync::pretty(&task).unwrap()))].into(),
+        );
+        exchange.a.rename(&ids[..1], "Local choice");
+        let error = sync(&options).unwrap_err();
+        let conflict = error.downcast_ref::<FolderGitConflict>().unwrap();
+        task.title = "Resolved".into();
+        std::fs::write(
+            conflict.conflict_worktree().join(".engram").join(path),
+            crate::task_sync::pretty(&task).unwrap(),
+        )
+        .unwrap();
+        // Keep the committed resolution open by rejecting its first push.
+        run(&remote, &["config", "receive.hideRefs", branch]);
+        let resolve = FolderSyncOptions {
+            conflict_action: SyncConflictAction::Resolve(conflict.conflict_id()),
+            no_push: false,
+            ..sync_options()
+        };
+        let rejected = sync(&resolve).unwrap_err();
+        assert_eq!(exchange.a.title(ids[0]), "Resolved", "{rejected:#}");
+        let resolved = git_text(exchange.code(), &["rev-parse", private]);
+        run(&remote, &["config", "--unset", "receive.hideRefs"]);
+        let mut active = read_task_doc(exchange.code(), &base, ids[1]);
+        active.priority = 2;
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &first,
+            &[&first],
+            "Edit active task",
+            &[(
+                format!("tasks/{}.json", active.id.0),
+                Some(crate::task_sync::pretty(&active).unwrap()),
+            )]
+            .into(),
+        );
+        let retry = sync(&options).unwrap_err();
+        assert!(format!("{retry:#}").contains("active_run"), "{retry:#}");
+        assert_eq!(git_text(exchange.code(), &["rev-parse", private]), resolved);
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+    }
+
+    #[test]
+    fn sync_divergent_merge_keeps_the_concurrent_claim_fence_without_strict_mode() {
+        let (exchange, marker, remote, base) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let mut peer = read_task_doc(exchange.code(), &base, ids[1]);
+        peer.title = "Incoming edit".into();
+        peer.priority = i32::from(peer.priority == 0);
+        let branch = "refs/heads/engram-data";
+        let incoming = commit_fixture_paths_at_ref(
+            &remote,
+            branch,
+            &base,
+            &[&base],
+            "Peer edit",
+            &[(
+                format!("tasks/{}.json", peer.id.0),
+                Some(crate::task_sync::pretty(&peer).unwrap()),
+            )]
+            .into(),
+        );
+        exchange.a.rename(&ids[..1], "Independent edit");
+        let claim = claim_before_merge_admission(&exchange, peer.id);
+        let options = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let error = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &options, |_| {}),
+            )
+            .unwrap_err();
+        assert!(claim.lock().unwrap().is_some());
+        assert!(format!("{error:#}").contains("active_run"), "{error:#}");
+        assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
+        assert_ne!(exchange.a.title(peer.id), peer.title);
+        let tip = git_text(
+            exchange.code(),
+            &["rev-parse", "refs/engram/data/engram-data"],
+        );
+        assert_ne!(
+            read_task_doc(exchange.code(), &tip, peer.id).title,
+            peer.title
+        );
     }
 
     #[test]

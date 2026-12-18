@@ -41,6 +41,80 @@ pub(super) const MAX_DELTA_BYTES: usize = 128 * 1024 * 1024;
 // with the longest object ids, plus the tree entries.
 use super::query::MAX_LISTING_BYTES;
 
+pub(crate) type TaskLink = (&'static str, WorkId);
+pub(crate) type TaskLinks = BTreeMap<WorkId, Vec<TaskLink>>;
+
+pub(crate) fn task_links(task: &TaskDocument) -> Vec<TaskLink> {
+    task.parent_id
+        .map(|id| ("parent", id))
+        .into_iter()
+        .chain(task.prerequisites.iter().map(|&id| ("prerequisite", id)))
+        .chain(task.superseded_by.map(|id| ("replacement", id)))
+        .collect()
+}
+
+/// Serve the caller's directed walk on demand from one admitted tree.
+/// Admission has checked file modes. Every removal is an endpoint, so a
+/// missing intermediate must fail closed.
+pub(crate) fn with_task_links<T: Send + 'static>(
+    repo: &Path,
+    project: &ProjectId,
+    commit: &str,
+    walk: impl FnOnce(&mut dyn FnMut(WorkId) -> Result<Vec<TaskLink>>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let reader = Reader::new(repo, project)?;
+    let tree = reader.commit_tree(commit, "admitted task graph")?;
+    let bound = reader.batch_time(&["cat-file", "--batch"])?;
+    let batch = super::query::batch_task_paths(repo, bound, move |mut input, output| {
+        let mut stream = BufReader::new(output);
+        let mut reads = 0;
+        let mut remaining = MAX_DELTA_BYTES;
+        let result = walk(&mut |id| {
+            reads += 1;
+            if reads > directory::MAX_TASKS {
+                return Err(TaskSyncRefusal::DestinationTreeLimit
+                    .invalid("task graph exceeds folder count limit")
+                    .into());
+            }
+            let path = format!(".engram/tasks/{}.json", id.0);
+            writeln!(input, "{tree}:{path}")?;
+            let mut header = String::new();
+            stream.by_ref().take(64).read_line(&mut header)?;
+            let size = header
+                .strip_prefix("blob ")
+                .and_then(|s| s.strip_suffix('\n'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| malformed_batch(&path))?;
+            if size as u64 > directory::MAX_FILE_BYTES {
+                return Err(TaskSyncRefusal::DestinationFileLimit
+                    .invalid(format!("linked task {path} exceeds the file limit"))
+                    .into());
+            }
+            remaining = remaining.checked_sub(size).ok_or_else(|| {
+                TaskSyncRefusal::DestinationTreeLimit
+                    .invalid("linked tasks exceed folder byte limit")
+            })?;
+            let mut bytes = vec![0; size + 1];
+            stream.read_exact(&mut bytes)?;
+            if bytes.pop() != Some(b'\n') {
+                return Err(malformed_batch(&path).into());
+            }
+            Ok(task_links(&verified::document(&bytes, id)?))
+        })?;
+        drop(input);
+        ensure!(
+            stream.fill_buf()?.is_empty(),
+            "unexpected extra Git batch output"
+        );
+        Ok((result, reads))
+    })?;
+    #[cfg(test)]
+    task_sync::folder_counts::git_object_metadata(batch.1);
+    Ok(batch.0)
+}
+
 /// Reject an edited shared revision before a resolved commit is imported.
 pub(crate) fn require_immutable_memory_revisions(
     repository: &Path,

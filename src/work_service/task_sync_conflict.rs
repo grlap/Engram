@@ -364,6 +364,14 @@ thread_local! {
     pub(crate) static BEFORE_DIVERGENT_MERGE_ADMIT: std::cell::Cell<Option<ConflictTestHook>> =
         const { std::cell::Cell::new(None) };
 
+    /// After the merge import commits, before the follow-up export cut.
+    pub(crate) static AFTER_DEFERRED_MERGE: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
+    /// After a retryable ordinary push rejection, before refetching the peer.
+    pub(crate) static AFTER_PUSH_REJECTION: std::cell::Cell<Option<ConflictTestHook>> =
+        const { std::cell::Cell::new(None) };
+
     /// Fires in `run_task_sync_commit_from_ref` right after reading the baseline
     /// `FolderHead` and before acquiring SQLite's `BEGIN IMMEDIATE` write lock,
     /// allowing tests to simulate a concurrent `BaselineHeadMoved` race.

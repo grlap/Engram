@@ -208,6 +208,55 @@ pub(crate) enum FolderDeltaBasis<'a> {
     },
 }
 
+/// A renewal advances the claim revision without changing the local task
+/// or its execution authority. Keep only a comparison key for this sync.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldClaim {
+    basis: ObjectId,
+    revision: i64,
+}
+
+impl HeldClaim {
+    pub(super) fn capture(
+        transaction: &rusqlite::Transaction<'_>,
+        current: Option<&TaskDocument>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(document) = current else {
+            return Ok(None);
+        };
+        let item = super::super::query::load_work_item(transaction, document.id)?;
+        let Some(run) = item.active_run_id else {
+            return Ok(None);
+        };
+        let Some(claim) = super::super::query::load_work_claim_optional(transaction, run)? else {
+            return Ok(None);
+        };
+        if claim.state != crate::WorkClaimState::Active
+            || claim.expires_at <= now
+            || super::super::execution::live_handoff_on(transaction, run, now)?.is_some()
+        {
+            return Ok(None);
+        }
+        let basis = CanonicalObject::freeze(&(
+            document,
+            item.revision,
+            run,
+            claim.holder,
+            claim.claim_id,
+            claim.fence,
+        ))?;
+        Ok(Some(Self {
+            basis: basis.key().clone(),
+            revision: claim.revision,
+        }))
+    }
+
+    pub(crate) fn renews(&self, previous: &Self) -> bool {
+        self.revision > previous.revision && self.basis == previous.basis
+    }
+}
+
 /// What an incremental folder import applied, and the head it recorded.
 #[derive(Debug)]
 pub struct FolderDeltaOutcome {
@@ -217,6 +266,12 @@ pub struct FolderDeltaOutcome {
     pub head_id: ObjectId,
     /// Governing edits to pending tasks whose execution hold has ended.
     pub(crate) released: Vec<ReleasedTask>,
+    /// Peer edits held by the edited task's own engaged run in this transaction.
+    pub(crate) direct_run_holds: BTreeMap<WorkId, Option<HeldClaim>>,
+    /// Completion edges in the touched baseline components after overlay.
+    pub(crate) required_children: Vec<(WorkId, WorkId)>,
+    /// UUIDs and relation names only, before any memory details are appended.
+    pub(crate) unpublished_paths: BTreeMap<WorkId, String>,
     pub head: FolderHead,
     pub memories: Vec<crate::task_sync::memories::KeyImportResult>,
     pub memory_partial: bool,
@@ -1419,6 +1474,9 @@ fn apply_on(
             },
             head_id: request.head.clone(),
             released: Vec::new(),
+            direct_run_holds: BTreeMap::new(),
+            required_children: Vec::new(),
+            unpublished_paths: BTreeMap::new(),
             head,
             memories: Vec::new(),
             memory_partial: false,
@@ -1711,6 +1769,7 @@ fn apply_on(
     // not the incoming commit changed it. Beside this host's unpublished
     // planning it stays held, and the rest of the import goes ahead. Only
     // evaluate local governing differences when retried held tasks are present.
+    let mut unpublished_paths = BTreeMap::new();
     if changes.keys().any(|id| head.pending.contains_key(id)) {
         let mut refusing = local
             .iter()
@@ -1777,8 +1836,8 @@ fn apply_on(
                 }
             }
         }
-        if !refusing.is_empty()
-            && hold_back_beside_unpublished(
+        if !refusing.is_empty() {
+            unpublished_paths = hold_back_beside_unpublished(
                 transaction,
                 request,
                 &head,
@@ -1786,8 +1845,9 @@ fn apply_on(
                 &refusing,
                 &mut changes,
                 &mut set_aside,
-            )?
-        {
+            )?;
+        }
+        if !unpublished_paths.is_empty() {
             seeds = changes.keys().copied().collect();
             for document in changes.values().flatten() {
                 seeds.extend(
@@ -2223,6 +2283,9 @@ fn apply_on(
     Ok(FolderDeltaOutcome {
         head_id,
         released,
+        direct_run_holds: application.direct_run_holds,
+        required_children: application.required_children,
+        unpublished_paths,
         result: TaskSyncImportResult {
             task_count: usize::try_from(request.incoming.task_count).unwrap_or(usize::MAX),
             changed: !applied.is_empty(),
@@ -2515,7 +2578,7 @@ fn comparison_limit_detail(error: &anyhow::Error) -> String {
 /// host has not held, so no local planning is ever passed over. When what
 /// remains would not form a valid graph without them, nothing is held back
 /// and the import refuses as before. Their next retry follows the export of
-/// that planning. Returns whether anything was held back.
+/// that planning. Returns each held task's path to unpublished planning.
 fn hold_back_beside_unpublished(
     transaction: &rusqlite::Transaction<'_>,
     request: &FolderDeltaApply<'_>,
@@ -2524,7 +2587,7 @@ fn hold_back_beside_unpublished(
     refusing: &BTreeSet<WorkId>,
     changes: &mut BTreeMap<WorkId, Option<TaskDocument>>,
     set_aside: &mut Vec<TaskSyncTaskResult>,
-) -> Result<bool, StoreError> {
+) -> Result<BTreeMap<WorkId, String>, StoreError> {
     let project = request.project;
     let retried = changes
         .keys()
@@ -2606,7 +2669,7 @@ fn hold_back_beside_unpublished(
         }
     }
     if held_back.is_empty() {
-        return Ok(false);
+        return Ok(BTreeMap::new());
     }
     let remaining = changes
         .iter()
@@ -2617,9 +2680,10 @@ fn hold_back_beside_unpublished(
     if super::closure::overlay::capture_published_on(transaction, project, &remaining, published)
         .is_err()
     {
-        return Ok(false);
+        return Ok(BTreeMap::new());
     }
     *changes = remaining;
+    let mut paths = BTreeMap::new();
     for (&task, route) in &held_back {
         let path = route.describe(task, &held_back, &native_paths, &recorded_paths);
         set_aside.push(TaskSyncTaskResult {
@@ -2630,8 +2694,9 @@ fn hold_back_beside_unpublished(
                 "this task depends on unpublished local planning along {path}. Export and commit that planning, then import again to retry this held task"
             )),
         });
+        paths.insert(task, path);
     }
-    Ok(true)
+    Ok(paths)
 }
 
 #[derive(Clone, Copy)]

@@ -442,7 +442,7 @@ fn admit_captured_on(
         documents: origins.documents.into_values().collect(),
         notes_included: origins.notes_included,
     };
-    let application = folder_admission::apply_on(
+    let mut application = folder_admission::apply_on(
         transaction,
         &plan,
         &prospective,
@@ -468,5 +468,16 @@ fn admit_captured_on(
         now,
         allow_partial,
     )?;
+    // A parent depends on its required children, but only the child file
+    // names the parent. Reuse the complete touched components already
+    // validated above, including the incoming changes to pending tasks.
+    if !application.direct_run_holds.is_empty() {
+        application.required_children = local_tree
+            .tasks
+            .iter()
+            .filter(|task| task.child_requirement == crate::ChildRequirement::Required)
+            .filter_map(|task| Some((task.parent_id?, task.id)))
+            .collect();
+    }
     Ok((before, application))
 }

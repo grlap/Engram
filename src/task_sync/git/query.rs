@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},
     path::Path,
-    process::{Child, ChildStdout, ExitStatus, Stdio},
+    process::{Child, ChildStdin, ChildStdout, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -472,13 +472,55 @@ fn absolute_spawn_deadline(deadline: QueryDeadline) -> Option<Instant> {
 }
 
 fn run_command_read_stdout_at<T: Send + 'static>(
-    mut command: std::process::Command,
+    command: std::process::Command,
     command_name: &str,
     missing: bool,
     input: Option<(&[u8], u64)>,
     deadline: QueryDeadline,
     stderr_policy: StderrPolicy,
     read: impl FnOnce(ChildStdout) -> Result<(T, bool)> + Send + 'static,
+) -> Result<T> {
+    run_command_io(
+        command,
+        command_name,
+        missing,
+        input,
+        deadline,
+        stderr_policy,
+        move |_, stdout| read(stdout),
+    )
+}
+
+/// The worker alternates one path request and one reply. Reads and writes
+/// share the same deadline, stderr policy and child cleanup as fixed queries.
+pub(super) fn batch_task_paths<T: Send + 'static>(
+    root: &Path,
+    bound: Duration,
+    visit: impl FnOnce(ChildStdin, ChildStdout) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut command = super::command(root, &["cat-file", "--batch=%(objecttype) %(objectsize)"]);
+    command.stdin(Stdio::piped());
+    run_command_io(
+        command,
+        "cat-file",
+        false,
+        None,
+        QueryDeadline::Relative(bound),
+        StderrPolicy::RequireEmpty,
+        move |stdin, stdout| {
+            visit(stdin.context("missing Git batch stdin")?, stdout).map(|value| (value, false))
+        },
+    )
+}
+
+fn run_command_io<T: Send + 'static>(
+    mut command: std::process::Command,
+    command_name: &str,
+    missing: bool,
+    input: Option<(&[u8], u64)>,
+    deadline: QueryDeadline,
+    stderr_policy: StderrPolicy,
+    read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> Result<(T, bool)> + Send + 'static,
 ) -> Result<T> {
     match deadline {
         QueryDeadline::Relative(bound) => {
@@ -630,6 +672,7 @@ fn run_command_read_stdout_at<T: Send + 'static>(
     } else {
         None
     };
+    let stdin = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
         terminate_and_reap(child, reaper.as_ref());
         anyhow::bail!("missing Git stdout");
@@ -640,7 +683,7 @@ fn run_command_read_stdout_at<T: Send + 'static>(
         .name("engram-git-stdout".into())
         .spawn(move || {
             let _permit = permit;
-            let _ = sender.send(read(stdout));
+            let _ = sender.send(read(stdin, stdout));
         })
     {
         terminate_and_reap(child, reaper.as_ref());
