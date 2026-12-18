@@ -1,0 +1,11 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "rules-greg-dl560-cli-upgrade",
+  "head": {
+    "state": "active",
+    "chain": [
+      "46f56e21afaf482a8f248aea07f36214"
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-dl560-cli-upgrade",
+    "revision_id": "46f56e21afaf482a8f248aea07f36214",
+    "previous": null,
+    "body_sha256": "2c8ca45e0d2105fef56b3e75dcf51144b24921221010f18c5781ebbfdbea1e20",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-18T03:11:58.978433800Z"
+    }
+  },
+  "body": "Central Engram::Architect session-25654, 2026-12-17 PST. Pytanie message-3372975 19:10:37: „Czy dajesz stałą zgodę na aktualizowanie CLI Engrama na DL560 do latest po pozytywnym readiness?” „Bez restartowania TermAl i bez migracji.” Greg bezpośrednio message-3372981 19:11:30 verbatim:\nsluchaj! nawet sie mnie wiecej nie pytaj \nlecimy\n\nStanding authorization for the DL560 Merger to update the Engram CLI at /home/greg/.cargo/bin/engram to the latest published release after positive readiness on all live DL560 stores. Applies now and to future releases without asking Greg again. Use the qualified artifact for the current published source and verify the installed CLI and readiness. No TermAl restart, MCP or sidecar changes, data migration or deployment granted by this decision. Ordinary sync follows the existing project authorization independently. This direct decision is the current source for DL560 CLI upgrades."
+}

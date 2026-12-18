@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the current ordinary Engram sync guidance on Central. The canonical skill, feature guide and repository procedure describe direct ordinary sync applying compatible task removals and memory tombstones, existing task conflict resolution, preservation of edits before reopening, and separate memory, strict and manual recovery boundaries. Exact Markdown review pair and authority comparison completed. Independent acceptance 1961ef15337e42d09fb4c321145a617f passed all three criteria on the published source. TermAl received the published skill and runbook object identities for byte-identical adoption.",
+    "completed_at": "2026-12-18T02:22:55.820869100Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

@@ -1,0 +1,30 @@
+{
+  "id": "01a286fb-1699-7f20-bb05-e12b5f9e178a",
+  "external_ref": null,
+  "title": "Remove obsolete saved-comparison recovery instructions from current sync documentation",
+  "outcome": "Give TermAl one current canonical skill and guide after its review identified a recovery branch that requires pre-upgrade conflict state.",
+  "acceptance": [
+    "Remove the missing-original-conflict-paths diagnostic-specific procedure from docs/skills/engram-use/SKILL.md and docs/features/git-task-sync.md. Keep ordinary sync direct, actual refusal and conflict handling, saved edits, original options, holds, strict and manual scope intact.",
+    "Publish the independently reviewed Markdown change under the existing wording procedure and send TermAl's author the verified commit, skill subtree and exact skill, guide and manual blobs for adoption. No runtime or live changes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "cross-project",
+    "docs",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
