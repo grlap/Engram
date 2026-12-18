@@ -2118,12 +2118,9 @@ diagnostic reports earlier committed imports separately from
 the rejected candidate. Respect active holds and keep required strict publication
 in strict sync when following the reported continuation.
 
-If the diagnostic says `Saved comparison lacks the original conflict paths`,
-preserve the edits with its branch-qualified `--abort-conflict` command and
-`--keep-files`, then rerun sync with the original options to reopen against
-fresh inputs. For a refusal that points to an edit in the isolated task,
+For a refusal that points to an edit in the isolated task,
 correct only that task and resume with the conflict ID and original options.
-For other cancellation, use the original branch and conflict ID, and choose
+For cancellation, use the original branch and conflict ID, and choose
 `--keep-files` to preserve files or `--discard-edits` to discard them deliberately.
 If the diagnostic offers a comparison retry, use the original options and a
 fresh `--comparison-dir`. Keep recovery within ordinary sync.
