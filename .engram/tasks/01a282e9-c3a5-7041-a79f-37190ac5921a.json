@@ -26,10 +26,10 @@
   "superseded_by": null,
   "disposal_reason": null,
   "completion": {
-    "summary": "Central independently accepted the published and installed d4666675aae5bf00cd6e544b9a58ca41bc283436. C1 PASS: the exact Windows Clippy result has zero of the 15 prior large_futures diagnostics. C2 PASS: both affected isolated Windows data-branch tests preserve behavior and pass on the exact source. Independent evaluation 6c781816a8c144ac9d1bac4bd544feda passes 2/2 on the clean published commit.",
-    "completed_at": "2026-12-17T23:02:33.115905100Z",
+    "summary": "Boxed the immediately awaited exchange steps in the two Windows data-branch tests. Windows Clippy reports zero large_futures warnings and both incoming delta and evidence tests pass.\n\nCentral independently accepted the published and installed d4666675aae5bf00cd6e544b9a58ca41bc283436. Independent evaluation 6c781816a8c144ac9d1bac4bd544feda passes 2/2 on the clean published commit.",
+    "completed_at": "2026-12-17T22:57:36.905722560Z",
     "actor": {
-      "actor_id": "greg/codex",
+      "actor_id": "dev/codex",
       "actor_kind": "agent"
     }
   }

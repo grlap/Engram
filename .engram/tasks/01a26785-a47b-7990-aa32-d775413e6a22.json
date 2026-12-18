@@ -30,10 +30,10 @@
   "superseded_by": null,
   "disposal_reason": null,
   "completion": {
-    "summary": "Central independently accepted published and installed e642a1ee960a973a936b736e43db9d94dc894da5. A lapsed claim remains discoverable and recoverable. The first unrelated warning is retained while subsequent routine reads and note receipts on active work avoid repeating it. Current-item expiry and explicit recovery navigation are preserved. Central independent evaluation 178d020652e4469c854eb889446f52c4 passes both criteria on this exact clean published source.",
-    "completed_at": "2026-12-17T19:12:59.154388300Z",
+    "summary": "Routine reads on the same connection suppress an unchanged background claim lapse after its first successful report. Notes on other work stay quiet. Focused and explicitly requested items retain expiry guidance, and next --peek restores visibility without advancing delivery.\n\nCentral independently accepted published and installed e642a1ee960a973a936b736e43db9d94dc894da5. Central independent evaluation 178d020652e4469c854eb889446f52c4 passes both criteria on this exact clean published source.",
+    "completed_at": "2026-12-17T19:08:07.849696973Z",
     "actor": {
-      "actor_id": "greg/codex",
+      "actor_id": "dev/codex",
       "actor_kind": "agent"
     }
   }

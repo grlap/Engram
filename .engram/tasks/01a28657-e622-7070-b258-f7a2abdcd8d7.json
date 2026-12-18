@@ -1,0 +1,32 @@
+{
+  "id": "01a28657-e622-7070-b258-f7a2abdcd8d7",
+  "external_ref": null,
+  "title": "Preserve a live claim when syncing or resolving a shared task title",
+  "outcome": "Ordinary sync applies an uncontested title-only change to an open actively held task. Competing title-only edits use the existing textual conflict resolution. The same local run and claim continue after the chosen revision with unchanged lease, evidence and acceptance basis.",
+  "acceptance": [
+    "An isolated two-store ordinary sync applies an uncontested title-only update to the active open task. The same transaction advances the task and live holder's revision basis while preserving run ID, holder, claim ID, fence, expiry, existing evidence and acceptance basis.",
+    "The existing holder can perform another ordinary holder operation at the new revision and complete a normal local handoff to a successor. An offer stale against the imported revision is refused without transferring authority.",
+    "A second ordinary sync reports no new changes and publishes no title echo. The ordinary rules for lifecycle, acceptance, graph and ownership changes remain in force.",
+    "When both hosts change the title of the same active open task, ordinary sync reports the genuine conflict and existing conflict ID. An authorized standard --resolve-conflict with the corrected title applies the chosen planning while preserving the live claim and its evidence, and the holder can continue at the new revision."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "execution-authority",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,29 @@
+{
+  "id": "01a286f6-4aac-7890-97b2-c88193395001",
+  "external_ref": null,
+  "title": "Skip title-proof Git replay when a sync resolution has no engaged run",
+  "outcome": "Reduce repository work when a sync conflict resolution affects no engaged local run, while keeping the writer's active-run fence for a claim acquired after any preliminary check.",
+  "acceptance": [
+    "A resolution with no engaged run among its affected tasks avoids replay needed only for live title eligibility.",
+    "A run that starts after a preliminary check still receives the conservative writer hold, without advancing Git or SQLite for a mixed choice.",
+    "A resolution with a live claim and only title changes still applies with the same claim, and tests measure Git starts without timing assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

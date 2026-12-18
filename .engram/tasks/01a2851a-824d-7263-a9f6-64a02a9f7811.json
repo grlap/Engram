@@ -1,0 +1,28 @@
+{
+  "id": "01a2851a-824d-7263-a9f6-64a02a9f7811",
+  "external_ref": null,
+  "title": "Report other unapplied tasks in the explicit sync comparison refusal",
+  "outcome": "When an initial merge reports a saved completion refusal with an explicit private comparison directory, report the verified number of other unapplied task rows as the ordinary short refusal does.",
+  "acceptance": [
+    "Given a saved merge completion refusal with another unapplied task, explicit comparison stderr reports the same other_unapplied_tasks count as compact stderr while preserving the exact refused UUID and conditional recovery instructions.",
+    "Keep unrelated task identities and documents out of the refusal line and retain the existing explicit comparison files."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "agent-ergonomics",
+    "cli"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

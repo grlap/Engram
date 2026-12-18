@@ -1,0 +1,28 @@
+{
+  "id": "01a2862b-113a-7a73-86db-1aaab7c0aadb",
+  "external_ref": null,
+  "title": "Classify local work_checkpoint IDs passed to show --note as local history on synced tasks",
+  "outcome": "Classify local work_checkpoint IDs passed to show --note on synced tasks as local execution history rather than unavailable remote records.",
+  "acceptance": [
+    "On an open synced task, passing a local work_checkpoint ID (from a normal holder note receipt) to show --note / MCP show(note: ...) recognizes it as local execution history via a keyed same-project, same-task lookup instead of falling through to the unavailable-remote sync remedy.",
+    "The refusal directs the caller to local history or the corresponding note evidence ID without scanning unrelated tasks or leaking prose from other tasks or projects."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "agent-ergonomics",
+    "area-storage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
