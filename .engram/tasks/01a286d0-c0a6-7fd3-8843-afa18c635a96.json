@@ -1,0 +1,30 @@
+{
+  "id": "01a286d0-c0a6-7fd3-8843-afa18c635a96",
+  "external_ref": null,
+  "title": "Remove per-removal approval prompts from ordinary sync conflict diagnostics",
+  "outcome": "Keep the CLI aligned with the simplified ordinary sync rule. Give the agent the actual refusal, affected task and supported resolution with original options, without requiring a manual authorization check per deletion. Preserve saved work and existing data semantics.",
+  "acceptance": [
+    "Ordinary CLI recovery text for completion refusal, stale completion choice and comparison retry no longer directs agents to a removal permission check. Keep precise failure information, original destination/profile, strict recovery and a usable conflict continuation when supported.",
+    "Update the affected CLI assertions and exercise the supported recovery paths without exposing unrelated exchanged content. No production data, protection settings, new preflight or changes to the manual publication route."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "cli",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

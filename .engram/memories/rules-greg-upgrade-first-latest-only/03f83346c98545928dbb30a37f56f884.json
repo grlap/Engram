@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-upgrade-first-latest-only",
+    "revision_id": "03f83346c98545928dbb30a37f56f884",
+    "previous": "2a554a2f8dce4486954219d208d5fed4",
+    "body_sha256": "fdbfcd9081b5c26ca484ed89023f90fa2bea091c61f640389d900bbce3489c26",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-18T02:07:56.642500200Z"
+    }
+  },
+  "body": "Greg, Central session-25654/message-3371434, 2026-12-17 18:05:14 PST, verbatim:\nok, zapisz sobie, ze nie wspieramy cross legacy, zawsze najpierw jest upgrade to latest\nZAWSZE, zadnego wspierania starszych wersji\n\nAlways upgrade to the latest published Engram version first. Only the current version is supported. When versions differ, upgrade the outdated installation before proceeding. Keep one current workflow across hosts, CLI, MCP, skills and documentation. Do not build or document compatibility paths, fallbacks or separate instructions for earlier versions. Fix problems reproducible on the current version there. This is a version support policy. It adds no manual preflight to ordinary sync and grants no new installation, restart or data migration authority.\n\nGreg, Central session-25654/message-3371546, 2026-12-17 18:07:24 PST, verbatim: “termal tak samo”. This same rule applies to TermAl itself, including its clients, server, CLI, MCP, skills and documentation. Always upgrade to the latest published TermAl version first. Only the current version of each product is supported."
+}

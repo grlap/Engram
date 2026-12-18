@@ -1,0 +1,38 @@
+{
+  "id": "01a28649-e407-7600-85d1-f6da0c385c23",
+  "external_ref": null,
+  "title": "Scope routine data sync to the project repository without per-transport approvals",
+  "outcome": "An enrolled agent runs engram sync once. Git uses its configured transport. Stop requiring separate authorization for a remote spelling, protocol or checkout location for the same project's data branch. Keep the exchange scoped to that repository and branch. The WinB incident exposed an origin-only clause in both projects. Engram owns its wording. TermAl owns the WinB cleanup and its corresponding instructions.",
+  "acceptance": [
+    "In the Engram task-data branch rule replace the literal origin and MAIN path authorization with repository-scoped ordinary sync and fast-forward engram-data only. Keep the existing scope for code, installation, history, profile, unresolved operations, removal and manual recovery. Do not introduce destination matching or extra commands.",
+    "Make the ordinary path in engram-use immediately usable from an enrolled project. Keep configuration defaults, setup and manual exchange instructions separate from ordinary use. Preserve stderr reporting, one writer, and access to just the reported conflicting task. Review applicable Engram instructions and keep mirrors consistent.",
+    "Record the exact wording change, consequence, applicable authority evidence and publication. Show from the edited instructions that a routine sync on the same repository requires no agent preflight, approval by transport, alias, or folder, and no duplicated data worktree."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "docs",
+    "greg-directed",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Published and installed ordinary same-repository task sync instructions on exact 0e86fe63787e3a25f5ecefc9d89bd5b22b9d09a3. The data-only grant applies to fast-forward engram-data in the same repository using Git's configured remote, without separate alias, transport or path approval. The canonical skill puts engram sync and stderr first, preserves the actual main checkout, enrollment, one writer, loss prevention, stop and scoped recovery requirements. Exact authority and landing evidence retained. Independent acceptance 2837de56bcc348e6bc3b2e79e1fa3505 passed 3/3 on this clean published input.",
+    "completed_at": "2026-12-17T23:37:32.190974800Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

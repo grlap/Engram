@@ -1,0 +1,27 @@
+{
+  "id": "01a286ce-83a1-7022-ab0f-28fed93d235d",
+  "external_ref": null,
+  "title": "Document task-sync removal protection in the MCP reference",
+  "outcome": "Correct the MCP client reference after removal protection is published. Refer to the canonical task-sync settings contract for action details and make the status-only read-only rule clear for all setters.",
+  "acceptance": [
+    "The public MCP reference points to the current task-sync settings contract for protect_removals and documents that a read-only connection allows status and refuses every setter."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "mcp"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Greg withdrew the protect-removals feature before publication (d5c274f12aec4cf4a2a1688d2925f356). This Low refers exclusively to documenting that unshipped action; no work started and no delivery.",
+  "completion": null
+}

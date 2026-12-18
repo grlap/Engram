@@ -1,0 +1,27 @@
+{
+  "id": "01a286ce-83d8-76c2-8280-0600e397cc3b",
+  "external_ref": null,
+  "title": "Verify task-sync protection contention preserves enrollment bytes",
+  "outcome": "Strengthen the existing activation-contention fixtures to distinguish their operator-facing causes and verify the entire file remains unchanged when the settings writer is held.",
+  "acceptance": [
+    "The existing settings-writer and active-sync fixtures distinguish the reported busy causes, and the settings-writer fixture verifies byte-for-byte preservation of the enrollment document across the refusal."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "task-sync",
+    "testing"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Greg withdrew the protect-removals feature before publication (d5c274f12aec4cf4a2a1688d2925f356). This Low refers exclusively to testing contention in that unshipped action; no work started and no delivery.",
+  "completion": null
+}
