@@ -1,0 +1,30 @@
+{
+  "id": "01a286d0-9103-76b0-ad28-c5720eed8107",
+  "external_ref": null,
+  "title": "Describe ordinary Engram sync as automatic Git-style exchange",
+  "outcome": "Align published Engram sync instructions with ordinary exchange after Greg withdrew removal protection.",
+  "acceptance": [
+    "Canonical engram-use and applicable docs give one ordinary engram sync path with automatic nonconflicting changes including deletions, and route actual delete/modify conflicts through existing resolve.",
+    "Keep enrolled scope, strict mode and publication and manual recovery authority. Remove per-removal approval or manual preview from ordinary sync without introducing settings, commands, or live changes.",
+    "Land exact Markdown authority wording under the existing Architect decision, Greg notice, independent reviews and final Git checks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "docs",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -11,8 +11,9 @@
   "acceptance_bindings": [],
   "evaluation_mode": null,
   "kind": "feature",
-  "priority": 1,
+  "priority": 0,
   "labels": [
+    "Critical",
     "agent-ergonomics",
     "cli",
     "task-sync"

@@ -1,0 +1,12 @@
+{
+  "format": "engram-project-memories-v1",
+  "project_id": "github.com/grlap/Engram",
+  "key": "rules-greg-upgrade-first-latest-only",
+  "head": {
+    "state": "active",
+    "chain": [
+      "2a554a2f8dce4486954219d208d5fed4",
+      "03f83346c98545928dbb30a37f56f884"
+    ]
+  }
+}

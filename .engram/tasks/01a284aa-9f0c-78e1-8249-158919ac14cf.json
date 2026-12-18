@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Resolved the 55f7b31f documentation delivery incident. An authorized author-test for a real Windows readiness run supplied the exact missing commit. Windows release, seven stores, published master, installation and separate post-push sync were recorded on the original Upgrade item. The operational handoff and independent-sync boundary are recorded and independently evaluated 3/3. Standing authority wording proposals remain on the existing authority item.",
+    "completed_at": "2026-12-17T15:55:34.089417600Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

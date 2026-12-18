@@ -1,0 +1,25 @@
+{
+  "id": "01a28670-8d81-7812-8b29-c3df43c5d3f2",
+  "external_ref": null,
+  "title": "Document evidence handoff and artifact cleanup after investigations",
+  "outcome": "Document evidence handoff and artifact cleanup after investigations",
+  "acceptance": [
+    "Engram skills require recording investigation outcomes and decisive evidence on the tracked item before cleanup.",
+    "Engram skills require prompt verified removal of disposable investigation artifacts after retention ends, with explicit handling of retained evidence and existing stops."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

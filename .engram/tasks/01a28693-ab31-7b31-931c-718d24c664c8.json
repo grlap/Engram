@@ -1,0 +1,32 @@
+{
+  "id": "01a28693-ab31-7b31-931c-718d24c664c8",
+  "external_ref": null,
+  "title": "Enforce a project’s existing task removal policy before local application in ordinary sync",
+  "outcome": "Let TermAl Central use a single ordinary sync invocation for exchanges with no task removals. Where the operator already requires advance removal permission, Engram must stop an unapproved retirement before local application. A minimal implementation can reject all removals on this protected route and leave actual removals to the existing authorized procedure. Do not create new approvals, change default sync in other projects or require an agent preflight.",
+  "acceptance": [
+    "On the protected route a real task removal without authorization fails before applying the affected candidate, advancing its managed ref or publishing it. Report the cause and affected UUIDs on stderr without task text. Preserve any open resolution and edits. Keep prior successful operations distinguishable.",
+    "Cover the actual candidate at each local apply, including --no-push, pending and previously selected tasks, automatic retry after a changed tip, and --resolve-conflict or interrupted replay. An earlier check cannot authorize a different input. Preserve the existing distinction between missing selected history and real retirement.",
+    "Show a normal update without removals still succeeds in one invocation without a separate preview, full inventory pass, or agent-side comparison. Preserve current unprotected behavior and strict publication semantics."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "feature",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "cross-project",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Greg objected to landing the entire protect-removals change (d5c274f12aec4cf4a2a1688d2925f356, native mailbox #76). Withdrawn R4 d4907eca and all earlier candidates; READY withdrawn in Merger mailbox #70. Merger #69 confirmed no FULL or test ref launched. Independent readback left origin/master at sole parent 0e86fe63 with no scoped test/author-test ref. Never published, installed or enabled by this Coder. Synthetic review and tests are historical evidence, not delivery. The exact clean gen6136 worktree remains in custody for owned cleanup after readers release it. The two dependent Low follow-ups are canceled separately; the independent Resolver and ordinary-sync documentation coordination stay separate.",
+  "completion": null
+}
