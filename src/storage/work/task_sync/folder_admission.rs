@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod relations;
 
 use super::{origin, query};
+use crate::storage::work::planning::SyncTitleClaim;
 use crate::{
     ActorContext, ProjectId, WorkId, WorkLifecycle,
     domain::WorkTransition,
@@ -90,6 +91,8 @@ pub(super) struct Prospective<'a> {
     /// The peer's shared history can be admitted while the task's local
     /// planning and relations remain part of the effective native graph.
     pub(super) preserve_planning: BTreeSet<WorkId>,
+    /// Ordinary sync can retain a claim except for choices from mixed Git stages.
+    pub(super) sync_title_exclusions: Option<&'a BTreeSet<WorkId>>,
 }
 
 impl<'a> Prospective<'a> {
@@ -138,6 +141,7 @@ impl<'a> Prospective<'a> {
                 origin_machine: None,
             },
             preserve_planning: BTreeSet::new(),
+            sync_title_exclusions: None,
         }
     }
 
@@ -396,6 +400,7 @@ pub(super) fn apply_on(
     let mut batch = Vec::new();
     let mut reads = HeldReads::new(now);
     let mut direct_run_holds = BTreeMap::new();
+    let mut retained_claims = HashMap::new();
     let mut witnessed = super::evidence::WitnessedStarts::default();
     let additions = plan.additions().collect::<Vec<_>>();
     if !additions.is_empty() && origins.is_none() {
@@ -539,13 +544,36 @@ pub(super) fn apply_on(
                         reconciliation_conflict(transaction, task.id)?
                     }
                 } else {
-                    reads
-                        .eligibility(transaction, task.id)?
-                        .map(|(reason, detail)| Conflict {
+                    match reads.eligibility(transaction, task.id)? {
+                        Some(("active_run", _))
+                            if prospective
+                                .sync_title_exclusions
+                                .is_some_and(|ids| !ids.contains(&task.id))
+                                && change.changes_only_title_planning()
+                                && let Some(claim) =
+                                    SyncTitleClaim::admit(transaction, item, now)? =>
+                        {
+                            retained_claims.insert(task.id, claim);
+                            None
+                        }
+                        Some(("active_run", detail))
+                            if prospective
+                                .sync_title_exclusions
+                                .is_some_and(|ids| ids.contains(&task.id)) =>
+                        {
+                            Some(Conflict {
+                                id: task.id,
+                                reason: "active_run",
+                                detail: title_resolution_hold_detail(task.id, &detail),
+                            })
+                        }
+                        Some((reason, detail)) => Some(Conflict {
                             id: task.id,
                             reason,
                             detail,
-                        })
+                        }),
+                        None => None,
+                    }
                 }
             }
             TaskDelta::Changed(change) if change.shared_disposal => {
@@ -1048,6 +1076,13 @@ pub(super) fn apply_on(
         }
     }
     for (id, change) in plan.scalar_changes() {
+        if let Some(claim) = retained_claims.remove(&id) {
+            let title = change.title.as_deref().ok_or_else(|| {
+                StoreError::InvalidWorkProjection("admitted sync title is missing".into())
+            })?;
+            claim.apply(transaction, title, actor, now)?;
+            continue;
+        }
         super::super::planning::apply_folder_scalar_revision_on(
             transaction,
             id,
@@ -1335,6 +1370,13 @@ pub(super) fn engaged_run(
             .into_iter()
             .any(|(_, event)| event.run_id == Some(run) && !is_planning(&event.transition))
             .then_some(run),
+    )
+}
+
+pub(super) fn title_resolution_hold_detail(task: WorkId, run: &str) -> String {
+    format!(
+        "task {} is held by {run}. The comparison and choice must be title-only to apply under a live claim. Retry after release if you keep this resolution",
+        task.0
     )
 }
 

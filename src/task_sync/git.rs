@@ -21,7 +21,8 @@ pub(crate) use delta::{
     require_sole_parent, task_links, task_merge_delta, task_path, with_task_links,
 };
 pub(crate) use delta::{
-    ImportTaskSelection, read_choice_tasks_at, read_import_task_selection, read_tasks_with_sizes_at,
+    ImportTaskSelection, ResolutionMergeTasks, read_choice_tasks_at, read_import_task_selection,
+    read_resolution_merge_tasks, read_resolution_task_proof_at, read_tasks_with_sizes_at,
 };
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;

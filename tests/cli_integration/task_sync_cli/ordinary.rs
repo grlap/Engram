@@ -1252,6 +1252,7 @@ fn one_command_retries_released_hold_beside_unchanged_local_child() {
     start_at_confirmed_head(&local);
     let [held_id, child_id] = sync_task_ids(&local, ["Held", "Required child"]);
     peer.work(&["update", &held, "--title", "Peer edit"]);
+    peer.work(&["update", &held, "--priority", "0"]);
     publish_peer_edit(&peer, false, "Edit held task");
     let blocked = ordinary_sync_output(&local, &["--no-push"]);
     let error = String::from_utf8_lossy(&blocked.stderr);
@@ -1645,6 +1646,7 @@ fn check_released_hold_conflict(removal: bool, dependent_title: Option<&str>) {
         push(&peer);
     } else {
         peer.work(&["update", &held, "--title", "Released edit"]);
+        peer.work(&["update", &held, "--priority", "0"]);
         publish_peer_edit(&peer, false, "Edit held task");
     }
     let blocked = sync_cli(&local, &["sync"], &["--no-push"]);
@@ -1806,7 +1808,155 @@ fn check_released_hold_conflict(removal: bool, dependent_title: Option<&str>) {
 }
 
 #[test]
-fn released_conflict_exports_a_child_beside_another_pending_edit() {
+fn ordinary_sync_rebases_a_live_claim_for_a_peer_title() {
+    use engram::work_service::{WorkHandoffInput, WorkUpdateInput};
+
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = enrolled_hosts(fixture.path());
+    let [id] = sync_task_ids(&local, ["Shared task"]);
+    let task = id.0.to_string();
+    let project = ProjectId(PROJECT.into());
+    let database = project_database_path(&local.home, &project);
+    let store = SqliteStore::open(&database).unwrap();
+    local.work(&["claim", &task]);
+    local.work(&["note", &task, "Existing local evidence"]);
+    local.work(&["update", &task, "--priority", "0"]);
+    assert_eq!(run_sync(&local, &["--no-push"])["pushed"], false);
+    let claim = store.current_work_claim(id).unwrap().unwrap();
+    let holder = engram::LocalWorkService::new(
+        database.clone(),
+        project.clone(),
+        "author".into(),
+        claim.holder.clone(),
+        None,
+    );
+    let successor = engram::LocalWorkService::new(
+        database,
+        project.clone(),
+        "successor".into(),
+        engram::SessionId("successor-session".into()),
+        None,
+    );
+    let offer = |key: &str| {
+        holder
+            .work_handoff_on(
+                Some(&task),
+                WorkHandoffInput::Offer {
+                    to: "successor-session".into(),
+                    ttl_seconds: None,
+                    checkpoint_summary: "Pass on the existing work".into(),
+                    idempotency_key: key.into(),
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+    };
+    let accept = |key: &str| {
+        successor.work_handoff_on(
+            Some(&task),
+            WorkHandoffInput::Accept {
+                idempotency_key: key.into(),
+            },
+            chrono::Utc::now(),
+        )
+    };
+    offer("original-title-offer");
+    let original_offer = store.work_handoff_offers(id).unwrap().pop().unwrap();
+    let before = store.current_work_claim(id).unwrap().unwrap();
+    let before_item = store.get_work_item(id).unwrap();
+    let feed = engram::FeedId::RunExecution(before.run_id);
+    let prior_feed = store.work_feed_after(&feed, 0, 100).unwrap();
+    assert!(
+        prior_feed
+            .iter()
+            .any(|entry| entry.object_kind == "work_evidence")
+    );
+
+    peer.work(&["update", &task, "--title", "Peer title"]);
+    let published = run_sync(&peer, &[]);
+    assert_eq!(published["pushed"], true);
+    let output = plain_sync(&local, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let item = store.get_work_item(id).unwrap();
+    assert_eq!(item.title, "Peer title");
+    assert_eq!(item.priority, 0);
+    assert_eq!(item.active_run_id, before_item.active_run_id);
+    assert_eq!(item.acceptance, before_item.acceptance);
+    assert_eq!(item.acceptance_bindings, before_item.acceptance_bindings);
+    assert_eq!(item.revision, before_item.revision + 1);
+    assert_eq!(
+        store.current_work_claim(id).unwrap().unwrap(),
+        engram::domain::WorkClaim {
+            accepted_work_revision: item.revision,
+            revision: before.revision + 1,
+            ..before.clone()
+        }
+    );
+    assert_eq!(store.work_handoff_offers(id).unwrap(), vec![original_offer]);
+    assert!(
+        store
+            .work_feed_after(&feed, 0, 100)
+            .unwrap()
+            .starts_with(&prior_feed)
+    );
+
+    let tip = remote_tip(&remote);
+    let repeated = run_sync(&local, &[]);
+    assert_eq!(repeated["local_head"], tip);
+    assert_eq!(repeated["pushed"], false);
+    assert_eq!(remote_tip(&remote), tip);
+    let peer_store = SqliteStore::open(project_database_path(&peer.home, &project)).unwrap();
+    assert!(peer_store.current_work_claim(id).unwrap().is_none());
+
+    let stale = accept("accept-stale-title-offer").unwrap_err();
+    assert!(
+        matches!(
+            stale,
+            engram::storage::StoreError::WorkRevisionConflict { work, expected, current }
+                if work == id && expected == before_item.revision && current == item.revision
+        ),
+        "{stale}"
+    );
+    assert_eq!(
+        store.current_work_claim(id).unwrap().unwrap().holder,
+        before.holder
+    );
+    holder
+        .work_handoff_on(
+            Some(&task),
+            WorkHandoffInput::Cancel {
+                reason: "Prepare a new offer at the imported revision".into(),
+                idempotency_key: "cancel-stale-title-offer".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    holder
+        .work_update_on(
+            Some(&task),
+            WorkUpdateInput::Checkpoint {
+                summary: "Continue after the title import".into(),
+                evidence: None,
+                idempotency_key: "checkpoint-after-title-import".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    offer("new-title-offer");
+    accept("accept-new-title-offer").unwrap();
+    let transferred = store.current_work_claim(id).unwrap().unwrap();
+    assert_eq!(transferred.holder.0, "successor-session");
+    assert_eq!(transferred.run_id, before.run_id);
+    assert_eq!(transferred.accepted_work_revision, item.revision);
+    assert_eq!(transferred.fence, before.fence + 1);
+}
+
+#[test]
+fn active_title_resolution_exports_a_child_beside_another_pending_edit() {
     let fixture = test_support::temp_home().unwrap();
     let (local, peer, remote) = new_hosts(fixture.path());
     let held = local.add_ref("Held");
@@ -1815,24 +1965,43 @@ fn released_conflict_exports_a_child_beside_another_pending_edit() {
         local.work(&["claim", task]);
     }
     publish_seed(&local, &peer, false);
-    start_at_confirmed_head(&local);
     let [held_id, parent_id] = sync_task_ids(&local, ["Held", "Parent"]);
     peer.work(&["update", &held, "--title", "Peer title"]);
     peer.work(&["update", &parent, "--title", "Peer parent"]);
     publish_peer_edit(&peer, false, "Edit two claimed tasks");
-    let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
-    let blocked = sync();
-    let error = String::from_utf8_lossy(&blocked.stderr);
-    assert!(
-        !blocked.status.success() && error.contains("active_run"),
-        "{error}"
+    // The separate folder importer still holds active title edits. Its
+    // recorded pending operands exercise ordinary sync on an older hold.
+    local.merge_from(&peer);
+    let blocked = local.sync("import", &[]);
+    assert_eq!(
+        blocked.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
     );
+    let pending: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert!(
+        pending["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["task"] == held_id.0.to_string() && entry["reason"] == "active_run")
+    );
+    start_at_confirmed_head(&local);
+    let sync = || sync_cli(&local, &["sync"], &["--no-push"]);
     assert_eq!(sync_head(&local), peer.head());
-    for task in [&held, &parent] {
-        local.work(&["update", task, "--release", "--reason", "Ready for sync"]);
-    }
+    local.work(&["update", &parent, "--release", "--reason", "Ready for sync"]);
     local.work(&["update", &held, "--title", "Local title"]);
     local.add_ref_under("Unpublished child", Some(&parent));
+    local.work(&["note", &held, "Progress before the title conflict"]);
+    let store = SqliteStore::open(project_database_path(
+        &local.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    let claim = store.current_work_claim(held_id).unwrap().unwrap();
+    let feed = engram::FeedId::RunExecution(claim.run_id);
+    let prior_feed = store.work_feed_after(&feed, 0, 100).unwrap();
 
     let opened = sync();
     let message = String::from_utf8_lossy(&opened.stderr);
@@ -1875,8 +2044,29 @@ fn released_conflict_exports_a_child_beside_another_pending_edit() {
         .join(".engram-conflicts")
         .join(&id)
         .join(format!(".engram/tasks/{}.json", held_id.0));
-    fs::write(path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
-    let resumed = sync_cli(&local, &["sync"], &["--resolve-conflict", &id, "--no-push"]);
+    let resolve = || sync_cli(&local, &["sync"], &["--resolve-conflict", &id, "--no-push"]);
+    let tip_before_resolve = sync_head(&local);
+    let priority = choice["priority"].clone();
+    choice["priority"] = 0.into();
+    fs::write(&path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+    let mixed = resolve();
+    let message = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        !mixed.status.success()
+            && message.contains("active_run")
+            && message.contains(&claim.run_id.0.to_string()),
+        "{message}"
+    );
+    assert_eq!(sync_head(&local), tip_before_resolve);
+    assert_eq!(
+        store.current_work_claim(held_id).unwrap(),
+        Some(claim.clone())
+    );
+    assert_eq!(local.title(held_id), "Local title");
+
+    choice["priority"] = priority;
+    fs::write(&path, serde_json::to_vec_pretty(&choice).unwrap()).unwrap();
+    let resumed = resolve();
     assert!(
         resumed.status.success(),
         "{}",
@@ -1890,10 +2080,387 @@ fn released_conflict_exports_a_child_beside_another_pending_edit() {
         parent_id.0.to_string()
     );
     assert_eq!(sync_task_file(&local, held_id)["title"], "Chosen title");
+    let current = store.get_work_item(held_id).unwrap();
+    assert_eq!(
+        store.current_work_claim(held_id).unwrap().unwrap(),
+        engram::domain::WorkClaim {
+            accepted_work_revision: current.revision,
+            revision: claim.revision + 1,
+            ..claim
+        }
+    );
+    assert!(
+        store
+            .work_feed_after(&feed, 0, 100)
+            .unwrap()
+            .starts_with(&prior_feed)
+    );
     let prepared = sync_head(&local);
     assert!(sync().status.success());
     assert_eq!(sync_head(&local), prepared);
     assert_eq!(remote_tip(&remote), peer.head());
+    assert_eq!(run_sync(&local, &[])["pushed"], true);
+    assert_eq!(run_sync(&peer, &[])["pushed"], false);
+    assert_eq!(peer.title(held_id), "Chosen title");
+}
+
+#[test]
+fn sync_resolution_rechecks_the_pinned_peer_after_a_new_claim() {
+    check_held_resolution_after_a_new_claim(false);
+}
+
+#[test]
+fn sync_refuses_the_malformed_peer_before_opening_a_held_conflict() {
+    check_held_resolution_after_a_new_claim(true);
+}
+
+fn check_held_resolution_after_a_new_claim(malformed_peer: bool) {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = enrolled_hosts(fixture.path());
+    let id = sync_task_id(&local, "Shared task");
+    let task = id.0.to_string();
+    let path = format!(".engram/tasks/{task}.json");
+    let original: engram::task_sync::TaskDocument =
+        serde_json::from_slice(&sync_file(&local, &path)).unwrap();
+    let encode = |document: &engram::task_sync::TaskDocument| {
+        let mut bytes = serde_json::to_vec_pretty(document).unwrap();
+        bytes.push(b'\n');
+        bytes
+    };
+
+    // A previously received title is pending on one side of a fork.
+    local.work(&["claim", &task]);
+    let mut older = original.clone();
+    older.title = "Deferred title".into();
+    fs::write(local.data().join(&path), encode(&older)).unwrap();
+    local.commit("Record the earlier incoming title");
+    let pending = local.sync("import", &[]);
+    let pending_stderr = String::from_utf8_lossy(&pending.stderr);
+    assert_eq!(pending.status.code(), Some(3), "{pending_stderr}");
+    let pending: Value = serde_json::from_slice(&pending.stdout).unwrap();
+    assert_eq!(pending["tasks"][0]["task"], task);
+    assert_eq!(pending["tasks"][0]["reason"], "active_run");
+    start_at_confirmed_head(&local);
+    local.work(&[
+        "update",
+        &task,
+        "--release",
+        "--reason",
+        "Prepare comparison",
+    ]);
+    local.work(&["update", &task, "--title", "Local title"]);
+
+    if malformed_peer {
+        fs::write(peer.data().join(&path), b"{\"title\":").unwrap();
+        peer.commit("Publish a malformed competing task");
+        push(&peer);
+    } else {
+        peer.work(&["update", &task, "--title", "Newer peer title"]);
+        peer.work(&["update", &task, "--priority", "0"]);
+        publish_peer_edit(&peer, false, "Publish a competing title and priority");
+    }
+    let remote_before = remote_tip(&remote);
+    let opened = plain_sync(&local, &["--no-push"]);
+    let message = String::from_utf8_lossy(&opened.stderr);
+    if malformed_peer {
+        assert!(
+            !opened.status.success()
+                && message.contains("EOF while parsing a value")
+                && !message.contains("--resolve-conflict"),
+            "{message}"
+        );
+        assert_eq!(local.title(id), "Local title");
+        assert_eq!(remote_tip(&remote), remote_before);
+        return;
+    }
+    assert!(
+        !opened.status.success()
+            && message.contains("--resolve-conflict")
+            && message.contains(&task),
+        "{message}"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    let conflict_file = dir.join(&path);
+    assert!(
+        fs::read_to_string(&conflict_file)
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+
+    local.work(&["claim", &task]);
+    let store = SqliteStore::open(project_database_path(
+        &local.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    let claim = store.current_work_claim(id).unwrap().unwrap();
+    let local_before = sync_head(&local);
+    let mut chosen = original;
+    chosen.title = "Chosen title preserving the local priority".into();
+    let edited = encode(&chosen);
+    fs::write(&conflict_file, &edited).unwrap();
+    let resolve = || plain_sync(&local, &["--no-push", "--resolve-conflict", &conflict]);
+    let refused = resolve();
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && message.contains("active_run")
+            && message.contains(&claim.run_id.0.to_string()),
+        "{message}"
+    );
+    assert_eq!(sync_head(&local), local_before);
+    assert_eq!(remote_tip(&remote), remote_before);
+    assert_eq!(local.title(id), "Local title");
+    assert_eq!(store.current_work_claim(id).unwrap(), Some(claim));
+    assert_eq!(fs::read(&conflict_file).unwrap(), edited);
+
+    local.work(&[
+        "update",
+        &task,
+        "--release",
+        "--reason",
+        "Ready to apply choice",
+    ]);
+    let resolved = resolve();
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    assert_eq!(local.title(id), chosen.title);
+    assert_eq!(store.get_work_item(id).unwrap().priority, chosen.priority);
+}
+
+#[test]
+fn ordinary_git_title_resolution_checks_both_parents_under_a_live_claim() {
+    check_git_title_resolution_under_live_claim([
+        GitTitleResolutionCase::TitleOnly,
+        GitTitleResolutionCase::MixedPeer,
+        GitTitleResolutionCase::MixedChoice,
+    ]);
+}
+
+#[test]
+fn ordinary_git_title_resolution_waits_for_release_if_peer_title_is_empty() {
+    check_git_title_resolution_under_live_claim([GitTitleResolutionCase::InvalidPeer]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitTitleResolutionCase {
+    TitleOnly,
+    MixedPeer,
+    MixedChoice,
+    InvalidPeer,
+}
+
+fn check_git_title_resolution_under_live_claim(
+    cases: impl IntoIterator<Item = GitTitleResolutionCase>,
+) {
+    for case in cases {
+        let mixed_peer = case == GitTitleResolutionCase::MixedPeer;
+        let mixed_choice = case == GitTitleResolutionCase::MixedChoice;
+        let invalid_peer = case == GitTitleResolutionCase::InvalidPeer;
+        let fixture = test_support::temp_home().unwrap();
+        let (local, peer, remote) = enrolled_hosts(fixture.path());
+        let id = sync_task_id(&local, "Shared task");
+        let task = id.0.to_string();
+        local.work(&["claim", &task]);
+        local.work(&["update", &task, "--title", "Local title"]);
+        assert_eq!(run_sync(&local, &["--no-push"])["pushed"], false);
+
+        if invalid_peer {
+            let mut invalid = sync_task_file(&peer, id);
+            invalid["title"] = "".into();
+            let mut bytes = serde_json::to_vec_pretty(&invalid).unwrap();
+            bytes.push(b'\n');
+            fs::write(
+                peer.data().join(format!(".engram/tasks/{task}.json")),
+                bytes,
+            )
+            .unwrap();
+            peer.commit("Publish an empty task title");
+            push(&peer);
+        } else {
+            peer.work(&["update", &task, "--title", "Peer title"]);
+            if mixed_peer {
+                peer.work(&["update", &task, "--priority", "0"]);
+            }
+            publish_peer_edit(&peer, false, "Publish the peer change");
+        }
+        let remote_before = remote_tip(&remote);
+        let opened = plain_sync(&local, &["--no-push"]);
+        let message = String::from_utf8_lossy(&opened.stderr);
+        assert!(
+            !opened.status.success()
+                && message.contains("--resolve-conflict")
+                && message.contains(&task),
+            "{message}"
+        );
+        let conflict = conflict_id_from_stderr(&message);
+        let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+        let path = dir.join(format!(".engram/tasks/{task}.json"));
+        assert!(fs::read_to_string(&path).unwrap().contains("<<<<<<<"));
+        let local_before = sync_head(&local);
+        let store = SqliteStore::open(project_database_path(
+            &local.home,
+            &ProjectId(PROJECT.into()),
+        ))
+        .unwrap();
+        let mut chosen = sync_task_file(&local, id);
+        if mixed_choice {
+            // A current native document can require no scalar write while
+            // still introducing new planning into the pinned resolution.
+            local.work(&["update", &task, "--priority", "0"]);
+            chosen["priority"] = 0.into();
+        } else {
+            chosen["title"] = "Chosen title".into();
+        }
+        let claim = store.current_work_claim(id).unwrap().unwrap();
+        let bytes = serde_json::to_vec_pretty(&chosen).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::write(
+            dir.join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+        let resolve = || plain_sync(&local, &["--no-push", "--resolve-conflict", &conflict]);
+        let mut resolved = if case == GitTitleResolutionCase::TitleOnly {
+            let (output, starts) = traced_sync(
+                &local,
+                &fixture.path().join("resolve.trace.json"),
+                &["--no-push", "--resolve-conflict", &conflict],
+            );
+            let has = |args: &[String], word: &str| args.iter().any(|arg| arg == word);
+            assert_eq!(
+                starts.iter().filter(|args| has(args, "merge-tree")).count(),
+                1,
+                "{starts:?}"
+            );
+            assert!(
+                !starts
+                    .iter()
+                    .any(|args| has(args, "merge") && has(args, "--no-commit")
+                        || has(args, "read-tree") && has(args, "-u")),
+                "{starts:?}"
+            );
+            output
+        } else {
+            resolve()
+        };
+        if case != GitTitleResolutionCase::TitleOnly {
+            let message = String::from_utf8_lossy(&resolved.stderr);
+            assert!(
+                !resolved.status.success()
+                    && message.contains("active_run")
+                    && message.contains(&claim.run_id.0.to_string()),
+                "{message}"
+            );
+            assert_eq!(sync_head(&local), local_before);
+            assert_eq!(local.title(id), "Local title");
+            assert_eq!(store.current_work_claim(id).unwrap(), Some(claim.clone()));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(remote_tip(&remote), remote_before);
+            if mixed_choice {
+                assert_eq!(store.get_work_item(id).unwrap().priority, 0);
+                continue;
+            }
+            release_restoration(&local, &task);
+            resolved = resolve();
+        }
+        assert!(
+            resolved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+        assert_eq!(remote_tip(&remote), remote_before);
+        assert_eq!(local.title(id), "Chosen title");
+        if case == GitTitleResolutionCase::TitleOnly {
+            let current = store.get_work_item(id).unwrap();
+            assert_eq!(
+                store.current_work_claim(id).unwrap().unwrap(),
+                engram::domain::WorkClaim {
+                    accepted_work_revision: current.revision,
+                    revision: claim.revision + 1,
+                    ..claim
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_resolution_rechecks_an_edited_automatic_row_on_a_claimed_task() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let claimed = local.add_ref("Claimed task");
+    let conflict_task = local.add_ref("Disputed task");
+    publish_seed(&local, &peer, false);
+    start_at_confirmed_head(&local);
+    start_at_confirmed_head(&peer);
+    let [id, disputed_id] = sync_task_ids(&local, ["Claimed task", "Disputed task"]);
+    local.work(&["claim", &claimed]);
+    local.work(&["update", &conflict_task, "--title", "Local choice"]);
+    assert_eq!(run_sync(&local, &["--no-push"])["pushed"], false);
+    peer.work(&["update", &claimed, "--title", "Peer title"]);
+    peer.work(&["update", &claimed, "--priority", "0"]);
+    peer.work(&["update", &conflict_task, "--title", "Peer choice"]);
+    publish_peer_edit(&peer, false, "Edit both tasks on the peer");
+    let remote_before = remote_tip(&remote);
+    let opened = plain_sync(&local, &["--no-push"]);
+    let message = String::from_utf8_lossy(&opened.stderr);
+    assert!(
+        !opened.status.success() && message.contains("--resolve-conflict"),
+        "{message}"
+    );
+    let conflict = conflict_id_from_stderr(&message);
+    let dir = local.checkout().join(".engram-conflicts").join(&conflict);
+    for path in [
+        format!(".engram/tasks/{}.json", disputed_id.0),
+        ".engram/project.json".into(),
+    ] {
+        fs::write(dir.join(&path), sync_file(&local, &path)).unwrap();
+    }
+    let relative = format!(".engram/tasks/{}.json", id.0);
+    let path = dir.join(&relative);
+    let mut automatic: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(automatic["title"], "Peer title");
+    assert_eq!(automatic["priority"], 0);
+    let prior = sync_task_file(&local, id);
+    automatic["priority"] = prior["priority"].clone();
+    let local_parent = sync_file(&local, &relative);
+    let mut reformatted = local_parent.clone();
+    reformatted.extend_from_slice(b"\n\n");
+    let choices = [
+        serde_json::to_vec_pretty(&automatic).unwrap(),
+        local_parent,
+        reformatted,
+    ];
+
+    let store = SqliteStore::open(project_database_path(
+        &local.home,
+        &ProjectId(PROJECT.into()),
+    ))
+    .unwrap();
+    let claim = store.current_work_claim(id).unwrap().unwrap();
+    let before = sync_head(&local);
+    for choice in choices {
+        fs::write(&path, &choice).unwrap();
+        let refused = plain_sync(&local, &["--no-push", "--resolve-conflict", &conflict]);
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success()
+                && message.contains("active_run")
+                && message.contains(&claim.run_id.0.to_string())
+                && message.contains(&id.0.to_string()),
+            "{message}"
+        );
+        assert_eq!(sync_head(&local), before);
+        assert_eq!(remote_tip(&remote), remote_before);
+        assert_eq!(local.title(id), "Claimed task");
+        assert_eq!(store.current_work_claim(id).unwrap(), Some(claim.clone()));
+        assert_eq!(fs::read(&path).unwrap(), choice);
+    }
 }
 
 #[test]
@@ -3836,6 +4403,7 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
             .unwrap();
     }
     sender.work(&["update", &held_ref, "--title", "Synthetic held change"]);
+    sender.work(&["update", &held_ref, "--priority", "0"]);
     run_sync(&sender, &["--no-push"]);
     let incoming_completion = sync_file(&sender, &filepath);
     let incoming_held_change = sync_file(&sender, &held_filepath);

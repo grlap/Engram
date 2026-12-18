@@ -201,6 +201,10 @@ pub(crate) enum FolderDeltaBasis<'a> {
         prior_members: &'a BTreeMap<WorkId, [u8; 32]>,
         decisions: Option<&'a BTreeSet<WorkId>>,
         completion_choices: &'a BTreeMap<WorkId, crate::task_sync::SharedCompletion>,
+        // Unmerged pending tasks require a pinned peer proof. A present
+        // entry with no usable document cannot preserve the claim.
+        resolution_peer: &'a BTreeMap<WorkId, Option<TaskDocument>>,
+        title_exclusions: &'a BTreeSet<WorkId>,
         deferred: Option<(
             &'a crate::task_sync::progress::ExportCut,
             &'a BTreeSet<WorkId>,
@@ -1367,18 +1371,10 @@ fn apply_on(
     ) {
         deferred.insert(task, format!("this task depends on pending selection {}. Reconcile that selection and retry sync", root.0));
     }
-    let changed_held = super::incremental::held_changed(
-        transaction,
-        project,
-        request.profile.include_notes,
-        &head.pending,
-        local
-            .iter()
-            .copied()
-            .filter(|id| !deferred.contains_key(id)),
-    )?;
     let mut changes = request.changes.clone();
     let mut set_aside = Vec::new();
+    let mut deferred_ids = deferred.keys().copied().collect::<BTreeSet<_>>();
+    let mut held_title_choices = BTreeSet::new();
     for (task, detail) in deferred {
         if resolutions.contains_key(&task) {
             return Err(resolution_held(task, &detail));
@@ -1391,6 +1387,43 @@ fn apply_on(
             detail: Some(detail),
         });
     }
+    if let FolderDeltaBasis::Sync {
+        decisions: Some(_),
+        title_exclusions,
+        ..
+    } = basis
+    {
+        for &task in title_exclusions {
+            // A governing choice can discard peer planning even if the
+            // selected document needs no write to native planning.
+            if !deferred_ids.contains(&task)
+                && !resolutions.contains_key(&task)
+                && connection_project(transaction, task)?.as_deref() == Some(project.0.as_str())
+                && let Some(run) =
+                    super::folder_admission::engaged_run(transaction, task, request.now)?
+            {
+                changes.remove(&task);
+                deferred_ids.insert(task);
+                held_title_choices.insert(task);
+                set_aside.push(TaskSyncTaskResult {
+                    task,
+                    status: TaskSyncTaskStatus::Held,
+                    reason: Some("active_run".into()),
+                    detail: Some(super::folder_admission::title_resolution_hold_detail(
+                        task,
+                        &format!("run {}", run.0),
+                    )),
+                });
+            }
+        }
+    }
+    let changed_held = super::incremental::held_changed(
+        transaction,
+        project,
+        request.profile.include_notes,
+        &head.pending,
+        local.difference(&deferred_ids).copied(),
+    )?;
     let mut comparison_budget = ComparisonBudget::default();
     let comparison_basis = baseline::entries(
         transaction,
@@ -1403,21 +1436,34 @@ fn apply_on(
     )?;
     let mut selected_resolutions = BTreeSet::new();
     for (&task, expected) in resolutions {
-        // A run can start after sync captured the released operands. Its
-        // activity can change the local document too. Return the hold to
-        // the pre-publication hook before comparing or applying that choice.
-        if matches!(basis, FolderDeltaBasis::Sync { .. })
+        // A run can start after sync captured the operands. Only a local
+        // live claim and a title-only choice can proceed to freshness checks.
+        if let FolderDeltaBasis::Sync {
+            resolution_peer, ..
+        } = basis
             && head.pending.contains_key(&task)
             && let Some(run) = super::folder_admission::engaged_run(transaction, task, request.now)?
+            && !(open_title_operands(
+                &head,
+                expected.base.as_ref(),
+                expected.local.as_ref(),
+                expected.incoming.as_ref(),
+            ) && open_title_pair(
+                expected.local.as_ref(),
+                changes.get(&task).and_then(Option::as_ref),
+            ) && resolution_peer
+                .get(&task)
+                .is_none_or(|peer| open_title_pair(expected.base.as_ref(), peer.as_ref()))
+                && has_live_title_claim(transaction, task, request.now)?)
         {
             changes.remove(&task);
             set_aside.push(TaskSyncTaskResult {
                 task,
                 status: TaskSyncTaskStatus::Held,
                 reason: Some("active_run".into()),
-                detail: Some(format!(
-                    "run {} holds this task. Retry sync after release",
-                    run.0
+                detail: Some(super::folder_admission::title_resolution_hold_detail(
+                    task,
+                    &format!("run {}", run.0),
                 )),
             });
             continue;
@@ -1548,7 +1594,7 @@ fn apply_on(
             retry_roots.insert(task);
             continue;
         }
-        let active = if current.is_some() && matches!(basis, FolderDeltaBasis::Sync { .. }) {
+        let engaged = if current.is_some() && matches!(basis, FolderDeltaBasis::Sync { .. }) {
             super::folder_admission::engaged_run(transaction, task, request.now)?
         } else {
             None
@@ -1556,6 +1602,10 @@ fn apply_on(
         let base_eq_incoming = governing_equal(base, incoming);
         let is_real_overlap =
             !current_eq_incoming && !base_eq_incoming && !governing_equal(base, current.as_ref());
+        let keep_live_claim = engaged.is_some()
+            && open_title_operands(&head, base, current.as_ref(), incoming)
+            && has_live_title_claim(transaction, task, request.now)?;
+        let active = engaged.filter(|_| !keep_live_claim);
         // A peer can retract a held change or catch up with our edit
         // before release. Recheck the actual incoming document under the
         // writer, keeping one-sided local planning owed to the next export.
@@ -1621,7 +1671,12 @@ fn apply_on(
                     }
                     None => {
                         if needs_released {
-                            released.push(released_task(transaction, &head, overlap.clone())?);
+                            released.push(released_task(
+                                transaction,
+                                &head,
+                                overlap.clone(),
+                                keep_live_claim,
+                            )?);
                         }
                         detail.push_str(&overlap_detail(
                             vec![overlap],
@@ -1932,7 +1987,14 @@ fn apply_on(
                 if unchanged_neighbour(&id) {
                     continue;
                 }
-                let incoming_doc = changes.get(&id).and_then(Option::as_ref);
+                // The original choice is still freshness evidence even if
+                // the active-run hold excluded it from scalar admission.
+                let incoming_doc = if held_title_choices.contains(&id) {
+                    request.changes.get(&id)
+                } else {
+                    changes.get(&id)
+                }
+                .and_then(Option::as_ref);
                 if before.is_none() && incoming_doc.is_none() {
                     touched.push(id);
                     continue;
@@ -2026,6 +2088,12 @@ fn apply_on(
         },
         request.now,
         true,
+        match basis {
+            FolderDeltaBasis::Sync {
+                title_exclusions, ..
+            } => Some(title_exclusions),
+            _ => None,
+        },
     )?;
     let unapplied = application
         .tasks
@@ -2341,7 +2409,7 @@ fn resolution_held(task: WorkId, detail: &str) -> StoreError {
 // A private export before a restoring merge keeps the pending files
 // unchanged. Capture the operands on its read snapshot so the merge can
 // compare the actual peer tip before deciding whether to open an editor.
-// Live claims and unrepresentable comparisons still refuse the export.
+// A live claim allows a comparison of titles on otherwise equal open tasks.
 pub(super) fn capture_released_planning(
     connection: &rusqlite::Connection,
     head: &FolderHead,
@@ -2370,9 +2438,16 @@ pub(super) fn capture_released_planning(
             local: Some(current),
             incoming: incoming.clone(),
         };
-        if super::folder_admission::engaged_run(connection, task, now)?.is_some() {
-            // A private pre-merge export cannot select either version while
-            // the claim is live. Leave the pending fingerprint untouched.
+        let engaged = super::folder_admission::engaged_run(connection, task, now)?.is_some();
+        let keep_live_claim = engaged
+            && open_title_operands(
+                head,
+                overlap.base.as_ref(),
+                overlap.local.as_ref(),
+                overlap.incoming.as_ref(),
+            )
+            && has_live_title_claim(connection, task, now)?;
+        if engaged && !keep_live_claim {
             planning.active = Some(Box::new(overlap));
             return Err(TaskSyncRefusal::ActiveRun.invalid(format!(
                 "Task {} is held (active_run). After release, rerun your original sync invocation with the same options",
@@ -2384,7 +2459,7 @@ pub(super) fn capture_released_planning(
         } else if retain_comparison(&mut budget, &overlap)?.is_none() {
             planning
                 .released
-                .push(released_task(connection, head, overlap)?);
+                .push(released_task(connection, head, overlap, keep_live_claim)?);
             conflicting.remove(&task);
         }
     }
@@ -2395,6 +2470,7 @@ fn released_task(
     connection: &rusqlite::Connection,
     head: &FolderHead,
     comparison: TaskTextOverlap,
+    keep_live_claim: bool,
 ) -> Result<ReleasedTask, StoreError> {
     let item = super::super::query::load_work_item(connection, comparison.task)?;
     let (publication, _) = super::capture::capture_document_without_omissions_on(
@@ -2408,7 +2484,43 @@ fn released_task(
     Ok(ReleasedTask {
         comparison,
         publication,
+        keep_live_claim,
     })
+}
+
+fn has_live_title_claim(
+    connection: &rusqlite::Connection,
+    id: WorkId,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let item = super::super::query::load_work_item(connection, id)?;
+    Ok(super::super::planning::SyncTitleClaim::admit(connection, item, now)?.is_some())
+}
+
+fn open_title_pair(base: Option<&TaskDocument>, other: Option<&TaskDocument>) -> bool {
+    base.zip(other).is_some_and(|(base, other)| {
+        crate::task_sync::folder_plan::same_open_planning_except_title(base, other)
+    })
+}
+
+fn open_title_operands(
+    head: &FolderHead,
+    base: Option<&TaskDocument>,
+    local: Option<&TaskDocument>,
+    incoming: Option<&TaskDocument>,
+) -> bool {
+    if !open_title_pair(base, local) || !open_title_pair(base, incoming) {
+        return false;
+    }
+    let project = crate::task_sync::ProjectDocument {
+        format: crate::task_sync::FORMAT.into(),
+        project_id: head.project_id.clone(),
+        notes_included: head.profile.include_notes,
+    };
+    [base, local, incoming]
+        .into_iter()
+        .flatten()
+        .all(|doc| crate::task_sync::validate_selected_documents(&project, [doc]).is_ok())
 }
 
 fn comparison_document(

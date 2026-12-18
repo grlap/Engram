@@ -33,8 +33,7 @@ pub struct TaskTextOverlap {
     pub incoming: Option<TaskDocument>,
 }
 
-/// One pre-merge export snapshot. A live claim stops the plan, but
-/// keeps the local and agreed operands for comparison after the read.
+/// One pre-merge export snapshot. Holds keep the local and agreed operands.
 #[derive(Default)]
 pub(crate) struct PendingPlanning {
     pub released: Vec<ReleasedTask>,
@@ -47,6 +46,8 @@ pub(crate) struct PendingPlanning {
 pub(crate) struct ReleasedTask {
     pub comparison: TaskTextOverlap,
     pub publication: TaskDocument,
+    /// The overlap was eligible only for a title change under a live claim.
+    pub keep_live_claim: bool,
 }
 
 /// The ordinary Git commit containing the agent's resolved task documents

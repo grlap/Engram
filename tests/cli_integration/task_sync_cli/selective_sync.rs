@@ -378,7 +378,16 @@ fn selective_import_survives_older_sync_ref_and_unrelated_hold() {
     peer.work(&["update", &shared, "--title", "Selected prerequisite"]);
     let late = peer.add_ref_under("New sibling", Some(&root));
     peer.work(&["update", &late, "--after", &shared]);
-    peer.work(&["update", &held_ref, "--title", "Peer edit"]);
+    // Include a priority change so the unrelated task must wait even
+    // though ordinary sync can apply a title-only edit during a live claim.
+    peer.work(&[
+        "update",
+        &held_ref,
+        "--title",
+        "Peer edit",
+        "--priority",
+        "0",
+    ]);
     peer.receipt("export", &flags);
     peer.publish("Publish selected tree and unrelated edit");
     let parent = identify(&peer, &root);

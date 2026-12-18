@@ -425,6 +425,15 @@ conflict, the operator follows the
 A new sync starts by retrying the held tasks. If the active run still
 blocks that import, resolve the hold before preparing further changes.
 
+For an open task under a live local claim, ordinary sync can apply an
+incoming change to the title alone. The same claim, holder, fence, expiry
+and run remain in effect at the new task revision. A handoff offer issued
+for the previous revision is stale. The holder can cancel it and make a
+new offer. If both hosts edited the title, use the existing
+`--resolve-conflict` procedure to choose the title for that task.
+A resolution that discards an incoming change to another planning field
+waits for release of the claim, even when it keeps the local version.
+
 For a memory conflict, including different tombstones for the same key, stop
 the affected operation and preserve both histories. Report only status, counts,
 the key and any reported revision IDs to the exchange owner. Resolve memory

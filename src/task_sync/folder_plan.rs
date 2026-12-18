@@ -119,6 +119,16 @@ impl TaskChange {
     pub fn is_applicable(&self) -> bool {
         self.unsupported.is_empty()
     }
+
+    /// Shared notes and activity have their own admission checks.
+    pub(crate) fn changes_only_title_planning(&self) -> bool {
+        self.unsupported.is_empty()
+            && self.relations.is_empty()
+            && !self.reported_completion
+            && !self.reported_disposal
+            && !self.shared_disposal
+            && self.scalar.as_ref().is_none_or(ScalarChange::is_title_only)
+    }
 }
 
 /// The scalar fields a resolved task changes, each carrying its new value.
@@ -135,6 +145,16 @@ pub struct ScalarChange {
 }
 
 impl ScalarChange {
+    fn is_title_only(&self) -> bool {
+        self.title.is_some()
+            && self.outcome.is_none()
+            && self.priority.is_none()
+            && self.acceptance.is_none()
+            && self.acceptance_bindings.is_none()
+            && self.labels.is_none()
+            && self.assigned_to.is_none()
+    }
+
     fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.outcome.is_none()
@@ -468,11 +488,41 @@ fn compare(held: &TaskDocument, incoming: &TaskDocument) -> Result<TaskDelta, St
     compare_fields(held, incoming, false)
 }
 
+/// Both operands describe the same open task with at most a governing title
+/// change. Compare relation sets as the import planner does, without
+/// attempting to validate a revision from a potentially discarded operand.
+pub(crate) fn same_open_planning_except_title(base: &TaskDocument, other: &TaskDocument) -> bool {
+    if base.id != other.id
+        || base.lifecycle != crate::WorkLifecycle::Open
+        || other.lifecycle != crate::WorkLifecycle::Open
+    {
+        return false;
+    }
+    match diff_fields(base, other, false) {
+        TaskDelta::Unchanged => true,
+        TaskDelta::Changed(change) => change.changes_only_title_planning(),
+        _ => false,
+    }
+}
+
 fn compare_fields(
     held: &TaskDocument,
     incoming: &TaskDocument,
     completion_chosen: bool,
 ) -> Result<TaskDelta, StoreError> {
+    let delta = diff_fields(held, incoming, completion_chosen);
+    if let TaskDelta::Changed(change) = &delta
+        && change.unsupported.is_empty()
+        && let Some(scalar) = &change.scalar
+    {
+        // The ordinary revision rules, applied to exactly the values stored.
+        crate::storage::validate_revision_patch(&scalar.patch())
+            .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
+    }
+    Ok(delta)
+}
+
+fn diff_fields(held: &TaskDocument, incoming: &TaskDocument, completion_chosen: bool) -> TaskDelta {
     macro_rules! changed_fields {
         ($($field:ident => $name:ident),+ $(,)?) => {
             [$((TaskField::$name, *$field != incoming.$field)),+]
@@ -619,17 +669,10 @@ fn compare_fields(
         && !shared_disposal
         && !shared
     {
-        return Ok(TaskDelta::Unchanged);
+        return TaskDelta::Unchanged;
     }
     let scalar = (!scalar.is_empty()).then_some(scalar);
-    if unsupported.is_empty()
-        && let Some(change) = &scalar
-    {
-        // The ordinary revision rules, applied to exactly the values stored.
-        crate::storage::validate_revision_patch(&change.patch())
-            .map_err(|error| TaskSyncRefusal::InvalidGraph.classify(error))?;
-    }
-    Ok(TaskDelta::Changed(Box::new(TaskChange {
+    TaskDelta::Changed(Box::new(TaskChange {
         scalar,
         relations,
         reported_completion,
@@ -637,7 +680,7 @@ fn compare_fields(
         shared_disposal,
         shared,
         unsupported,
-    })))
+    }))
 }
 
 fn compare_relations(held: &TaskDocument, incoming: &TaskDocument) -> RelationChange {

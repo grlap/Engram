@@ -25,11 +25,14 @@ use crate::task_sync::{
 use crate::{
     ProjectId, WorkId,
     task_sync::{
-        self, TaskDocument, TaskSyncRefusal,
+        self, ProjectDocument, TaskDocument, TaskSyncRefusal,
         directory::{self, FolderBasis},
         inventory::InventoryRoot,
     },
 };
+
+const MAX_CONFLICT_STAGE_BYTES: usize = 3 * directory::MAX_TREE_BYTES;
+const MAX_RESOLUTION_REPLAY_BYTES: usize = MAX_CONFLICT_STAGE_BYTES + directory::MAX_TREE_BYTES;
 
 /// One changed task path: its document at the base commit and at the
 /// incoming one. A rename is a removal and an addition.
@@ -188,6 +191,27 @@ impl GitTaskConflict {
         }
         Some((self.local.as_deref()?, self.incoming.as_deref()?))
     }
+
+    /// Check both original Git stages and the selected document against
+    /// the same base, including when Git synthesized it.
+    pub(crate) fn permits_title_choice(
+        &self,
+        project: &ProjectDocument,
+        selected: &TaskDocument,
+    ) -> bool {
+        let read =
+            |text: Option<&str>| resolution_proof_document(project, self.task, text?.as_bytes());
+        let (Some(base), Some(local), Some(incoming)) = (
+            read(self.base.as_deref()),
+            read(self.local.as_deref()),
+            read(self.incoming.as_deref()),
+        ) else {
+            return false;
+        };
+        task_sync::folder_plan::same_open_planning_except_title(&base, &local)
+            && task_sync::folder_plan::same_open_planning_except_title(&base, &incoming)
+            && task_sync::folder_plan::same_open_planning_except_title(&base, selected)
+    }
 }
 
 /// Read the exact task blobs named by the unmerged index stages strictly
@@ -207,19 +231,8 @@ pub(crate) async fn read_unmerged_task_text_in_env(
         let (header, path) = record
             .split_once('\t')
             .context("invalid Git conflict stage entry")?;
-        let fields = header.split(' ').collect::<Vec<_>>();
-        ensure!(
-            fields.len() == 3 && fields[0] == "100644",
-            "invalid task conflict stage"
-        );
-        let index = match fields[2] {
-            "1" => 0,
-            "2" => 1,
-            "3" => 2,
-            _ => anyhow::bail!("invalid Git conflict stage number"),
-        };
-        task_sync::ledger::oid(fields[1])?;
-        stages.push((task_path(path)?, index, fields[1], path));
+        let (index, oid) = task_conflict_stage(header)?;
+        stages.push((task_path(path)?, index, oid, path));
     }
     if stages.is_empty() {
         return Ok(Vec::new());
@@ -229,18 +242,8 @@ pub(crate) async fn read_unmerged_task_text_in_env(
         .map(|&(_, _, oid, path)| (oid, path))
         .collect::<Vec<_>>();
     let input = super::blob_input(&wanted)?;
-    let refuse = |refusal: BatchRefusal<'_>| match refusal {
-        BatchRefusal::File(path) => {
-            anyhow::anyhow!("Git conflict stage for {path} exceeds the task file limit")
-        }
-        BatchRefusal::Missing(path) => {
-            anyhow::anyhow!("a Git conflict stage blob for {path} is missing")
-        }
-        BatchRefusal::Output | BatchRefusal::Total => {
-            anyhow::anyhow!("Git task conflict stages exceed the combined three-folder byte limit")
-        }
-    };
-    let max_total = 3 * directory::MAX_TREE_BYTES;
+    let refuse = |refusal: BatchRefusal<'_>| conflict_stage_refusal(&refusal);
+    let max_total = MAX_CONFLICT_STAGE_BYTES;
     let header_budget = wanted
         .len()
         .checked_mul(128)
@@ -315,20 +318,70 @@ pub(crate) async fn read_unmerged_task_text_in_env(
         "local Git cat-file returned more conflict stage blobs than asked"
     );
 
+    Ok(conflict_stage_rows(
+        stages
+            .into_iter()
+            .zip(blobs)
+            .map(|((task, index, _, _), text)| (task, index, text)),
+    )?
+    .into_values()
+    .collect())
+}
+
+fn task_conflict_stage(header: &str) -> Result<(usize, &str)> {
+    let mut fields = header.split(' ');
+    ensure!(
+        fields.next() == Some("100644"),
+        "invalid task conflict stage"
+    );
+    let oid = fields.next().context("missing task conflict stage blob")?;
+    task_sync::ledger::oid(oid)?;
+    let index = match fields.next() {
+        Some("1") => 0,
+        Some("2") => 1,
+        Some("3") => 2,
+        _ => anyhow::bail!("invalid Git conflict stage number"),
+    };
+    ensure!(fields.next().is_none(), "invalid task conflict stage");
+    Ok((index, oid))
+}
+
+fn conflict_stage_refusal(refusal: &BatchRefusal<'_>) -> anyhow::Error {
+    match refusal {
+        BatchRefusal::File(path) => {
+            anyhow::anyhow!("Git conflict stage for {path} exceeds the task file limit")
+        }
+        BatchRefusal::Missing(path) => {
+            anyhow::anyhow!("a Git conflict stage blob for {path} is missing")
+        }
+        BatchRefusal::Output | BatchRefusal::Total => {
+            anyhow::anyhow!("Git task conflict stages exceed the combined three-folder byte limit")
+        }
+    }
+}
+
+fn conflict_stage_rows(
+    stages: impl IntoIterator<Item = (WorkId, usize, Vec<u8>)>,
+) -> Result<BTreeMap<WorkId, GitTaskConflict>> {
     let mut tasks = BTreeMap::<WorkId, [Option<String>; 3]>::new();
-    for ((task, index, _, _), text) in stages.into_iter().zip(blobs) {
+    for (task, index, text) in stages {
         let slot = &mut tasks.entry(task).or_default()[index];
         ensure!(slot.is_none(), "duplicate Git task conflict stage");
         *slot = Some(String::from_utf8(text).context("invalid UTF-8 task conflict stage")?);
     }
     Ok(tasks
         .into_iter()
-        .map(|(task, [base, local, incoming])| GitTaskConflict {
-            task,
-            base,
-            local,
-            incoming,
-            held: None,
+        .map(|(task, [base, local, incoming])| {
+            (
+                task,
+                GitTaskConflict {
+                    task,
+                    base,
+                    local,
+                    incoming,
+                    held: None,
+                },
+            )
         })
         .collect())
 }
@@ -879,6 +932,224 @@ pub fn read_tasks_at(
     )
 }
 
+#[derive(Default)]
+pub(crate) struct ResolutionMergeTasks {
+    pub(crate) stages: BTreeMap<WorkId, GitTaskConflict>,
+    pub(crate) automatic: BTreeMap<WorkId, Option<TaskDocument>>,
+    stage_bytes: usize,
+}
+
+impl ResolutionMergeTasks {
+    pub(crate) fn read_automatic_at(
+        &mut self,
+        repository: &Path,
+        project: &ProjectDocument,
+        commit: &str,
+        ids: &BTreeSet<WorkId>,
+    ) -> Result<()> {
+        // The combined source was admitted for opening an editor. Its
+        // automatic rows may be larger in aggregate than the final choice.
+        let expansion = usize::try_from(task_sync::data_worktree::CONFLICT_OPEN_EXPANSION_FACTOR)?;
+        // The held editor already retains its replayed stages while reading
+        // the automatic rows from the combined source.
+        let limit = (directory::MAX_TREE_BYTES * expansion)
+            .min(MAX_RESOLUTION_REPLAY_BYTES - self.stage_bytes);
+        self.automatic = read_resolution_task_proof_at(repository, project, commit, ids, limit)?;
+        Ok(())
+    }
+}
+
+/// Optional originals for judging a live-title choice. A malformed document
+/// cannot establish eligibility, and an absent path remains visible as such.
+pub(crate) fn read_resolution_task_proof_at(
+    repository: &Path,
+    project: &ProjectDocument,
+    commit: &str,
+    ids: &BTreeSet<WorkId>,
+    limit: usize,
+) -> Result<BTreeMap<WorkId, Option<TaskDocument>>> {
+    let mut proof = ids.iter().map(|&id| (id, None)).collect::<BTreeMap<_, _>>();
+    if proof.is_empty() {
+        return Ok(proof);
+    }
+    let reader = Reader::bounded(
+        repository,
+        &project.project_id,
+        crate::operation_time::MINIMUM,
+    )?;
+    let tree = reader.commit_tree(commit, "resolution proof")?;
+    let listed = automatic_task_entries(&reader, &tree, &mut proof, limit as u64)?;
+    let wanted = listed
+        .iter()
+        .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str()))
+        .collect::<Vec<_>>();
+    let blobs = reader.blobs_with_limit(&wanted, limit, "engram sync --resolve-conflict")?;
+    retain_automatic_tasks(
+        project,
+        &mut proof,
+        listed
+            .into_iter()
+            .zip(blobs)
+            .map(|((id, _), bytes)| (id, bytes)),
+    );
+    Ok(proof)
+}
+
+/// Read selected stages and automatic documents from one isolated merge-tree
+/// result. Unmerged or invalid documents never witness an automatic choice.
+pub(crate) fn read_resolution_merge_tasks(
+    repository: &Path,
+    project: &ProjectDocument,
+    output: &[u8],
+    stage_ids: &BTreeSet<WorkId>,
+    automatic_ids: &BTreeSet<WorkId>,
+) -> Result<ResolutionMergeTasks> {
+    read_resolution_merge_tasks_with_budget(
+        repository,
+        project,
+        output,
+        stage_ids,
+        automatic_ids,
+        MAX_RESOLUTION_REPLAY_BYTES,
+    )
+}
+
+pub(super) fn read_resolution_merge_tasks_with_budget(
+    repository: &Path,
+    project: &ProjectDocument,
+    output: &[u8],
+    stage_ids: &BTreeSet<WorkId>,
+    automatic_ids: &BTreeSet<WorkId>,
+    limit: usize,
+) -> Result<ResolutionMergeTasks> {
+    let mut parts = output.split(|byte| *byte == 0);
+    let tree = super::super::ordinary::oid(parts.next().context("missing automatic merge tree")?)?;
+    let mut automatic = automatic_ids
+        .iter()
+        .map(|&id| (id, None))
+        .collect::<BTreeMap<_, _>>();
+    let mut stages = Vec::new();
+    for part in parts.take_while(|part| !part.is_empty()) {
+        let (header, path) = std::str::from_utf8(part)?
+            .split_once('\t')
+            .context("invalid Git merge-tree conflict stage")?;
+        if !path.starts_with(".engram/tasks/") {
+            continue;
+        }
+        let id = task_path(path)?;
+        automatic.remove(&id);
+        if stage_ids.contains(&id) {
+            let (index, oid) = task_conflict_stage(header)?;
+            stages.push((id, index, oid, path));
+        }
+    }
+    let reader = Reader::bounded(
+        repository,
+        &project.project_id,
+        crate::operation_time::MINIMUM,
+    )?;
+    let mut wanted = stages
+        .iter()
+        .map(|&(_, _, oid, path)| (oid, path))
+        .collect::<Vec<_>>();
+    let stage_bytes = reader.check_sizes(
+        &wanted,
+        directory::MAX_FILE_BYTES,
+        MAX_CONFLICT_STAGE_BYTES,
+        super::super::QueryStderrPolicy::ErrorOnly,
+        &|refusal| conflict_stage_refusal(&refusal),
+    )?;
+    let remaining = limit
+        .checked_sub(stage_bytes)
+        .context("Git task conflict stages exceed the replay byte limit")?;
+    let listed = automatic_task_entries(&reader, &tree, &mut automatic, remaining as u64)?;
+    wanted.extend(
+        listed
+            .iter()
+            .map(|(_, entry)| (entry.oid.as_str(), entry.name.as_str())),
+    );
+    let mut blobs = reader
+        .blobs_with_limit(&wanted, limit, "engram sync --resolve-conflict")?
+        .into_iter();
+    let stage_blobs = blobs.by_ref().take(stages.len());
+    let stages = conflict_stage_rows(
+        stages
+            .into_iter()
+            .zip(stage_blobs)
+            .map(|((id, index, _, _), bytes)| (id, index, bytes)),
+    )?;
+    retain_automatic_tasks(
+        project,
+        &mut automatic,
+        listed
+            .into_iter()
+            .zip(blobs)
+            .map(|((id, _), bytes)| (id, bytes)),
+    );
+    Ok(ResolutionMergeTasks {
+        stages,
+        automatic,
+        stage_bytes,
+    })
+}
+
+fn automatic_task_entries(
+    reader: &Reader<'_>,
+    tree: &str,
+    automatic: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    limit: u64,
+) -> Result<Vec<(WorkId, super::Entry)>> {
+    let mut listed = list_task_paths(reader, tree, automatic, true)?;
+    retain_automatic_entries(&mut listed, automatic, limit);
+    Ok(listed)
+}
+
+fn retain_automatic_entries(
+    listed: &mut Vec<(WorkId, super::Entry)>,
+    automatic: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    mut remaining: u64,
+) {
+    listed.retain(|(id, entry)| {
+        // An opening can contain larger files than a publishable choice.
+        // An unread original is neither usable proof nor a deletion.
+        if let Some(left) = entry
+            .size
+            .filter(|&size| size <= directory::MAX_FILE_BYTES)
+            .and_then(|size| remaining.checked_sub(size))
+        {
+            remaining = left;
+            true
+        } else {
+            automatic.remove(id);
+            false
+        }
+    });
+}
+
+fn retain_automatic_tasks(
+    project: &ProjectDocument,
+    automatic: &mut BTreeMap<WorkId, Option<TaskDocument>>,
+    blobs: impl IntoIterator<Item = (WorkId, Vec<u8>)>,
+) {
+    for (id, bytes) in blobs {
+        if let Some(doc) = resolution_proof_document(project, id, &bytes) {
+            automatic.insert(id, Some(doc));
+        } else {
+            automatic.remove(&id);
+        }
+    }
+}
+
+fn resolution_proof_document(
+    project: &ProjectDocument,
+    id: WorkId,
+    bytes: &[u8],
+) -> Option<TaskDocument> {
+    let doc = document(bytes, id).ok()?;
+    task_sync::validate_selected_documents(project, [&doc]).ok()?;
+    Some(doc)
+}
+
 /// Read selected task documents and their exact stored Git blob byte lengths
 /// at `commit` in bounded path batches (`O(ids.len())`).
 pub(crate) fn read_tasks_with_sizes_at(
@@ -920,7 +1191,7 @@ pub(crate) fn read_choice_tasks_at(
         notes_included: basis.profile.include_notes,
     };
     let selected = ids.iter().map(|&id| (id, ())).collect();
-    let listed = list_task_paths(&reader, &tree, &selected)?;
+    let listed = list_task_paths(&reader, &tree, &selected, false)?;
     Ok(task_blobs(&reader, listed)?
         .filter_map(|(id, bytes)| {
             // Invalid historical content disqualifies only this task as
@@ -994,7 +1265,7 @@ pub(crate) fn absent_task_ids(
     let reader = Reader::new(repository, project)?;
     let tree = reader.commit_tree(commit, "pending tasks")?;
     let mut missing = ids.iter().map(|&id| (id, ())).collect::<BTreeMap<_, _>>();
-    for (id, _) in list_task_paths(&reader, &tree, &missing)? {
+    for (id, _) in list_task_paths(&reader, &tree, &missing, false)? {
         missing.remove(&id);
     }
     Ok(missing.into_keys().collect())
@@ -1004,6 +1275,7 @@ fn list_task_paths<T>(
     reader: &Reader<'_>,
     tree: &str,
     selected: &BTreeMap<WorkId, T>,
+    with_sizes: bool,
 ) -> Result<Vec<(WorkId, super::Entry)>> {
     let paths = selected
         .keys()
@@ -1014,7 +1286,11 @@ fn list_task_paths<T>(
     // bounds them all.
     let mut listed = Vec::new();
     for batch in path_batches(&paths) {
-        let mut args = vec!["ls-tree", "-z", "--full-name", tree, "--"];
+        let mut args = vec!["ls-tree", "-z", "--full-name"];
+        if with_sizes {
+            args.push("--long");
+        }
+        args.extend([tree, "--"]);
         args.extend(batch.iter().map(String::as_str));
         for entry in super::parse_entries(&reader.query(&args)?)? {
             let id = task_path(&entry.name)?;
@@ -1047,7 +1323,7 @@ fn task_blobs(
 }
 
 fn read_task_paths(reader: &Reader<'_>, tree: &str, selected: &mut TaskBlobs) -> Result<()> {
-    let listed = list_task_paths(reader, tree, selected)?;
+    let listed = list_task_paths(reader, tree, selected, false)?;
     for (id, bytes) in task_blobs(reader, listed)? {
         let size = u64::try_from(bytes.len())?;
         selected.insert(id, Some((document(&bytes, id)?, size)));
@@ -1237,5 +1513,40 @@ mod selection_limit_tests {
         }
         assert!(encoded_legacy.contains(&legacy_conflict.task.0.to_string()));
         assert!(encoded_legacy.contains("\"operands_omitted\":\"metadata_only\""));
+    }
+
+    #[test]
+    fn automatic_proof_budget_omits_rows_without_treating_them_as_deletions() {
+        let [first, excess, last, absent] = std::array::from_fn(|_| WorkId::new());
+        let mut automatic = [first, excess, last, absent]
+            .into_iter()
+            .map(|id| (id, None))
+            .collect();
+        let mut entries = [(first, 6), (excess, 5), (last, 4)]
+            .into_iter()
+            .map(|(id, size)| {
+                (
+                    id,
+                    super::super::Entry {
+                        mode: "100644".into(),
+                        kind: "blob".into(),
+                        oid: String::new(),
+                        name: format!(".engram/tasks/{}.json", id.0),
+                        size: Some(size),
+                    },
+                )
+            })
+            .collect();
+
+        let replay_limit = 15;
+        let stage_bytes = 5;
+        retain_automatic_entries(&mut entries, &mut automatic, replay_limit - stage_bytes);
+
+        assert_eq!(
+            entries.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [first, last]
+        );
+        assert!(!automatic.contains_key(&excess));
+        assert_eq!(automatic[&absent], None);
     }
 }

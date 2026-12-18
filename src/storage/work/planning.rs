@@ -1072,6 +1072,91 @@ pub(super) fn apply_folder_scalar_revision_on(
     )
 }
 
+/// Same-transaction proof that a sync title edit can retain local execution.
+pub(super) struct SyncTitleClaim {
+    item: WorkItem,
+    run: WorkRun,
+    claim: WorkClaim,
+}
+
+impl SyncTitleClaim {
+    pub(super) fn admit(
+        connection: &Connection,
+        item: WorkItem,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(run_id) = item.active_run_id else {
+            return Ok(None);
+        };
+        let Some(claim) = load_work_claim_optional(connection, run_id)? else {
+            return Ok(None);
+        };
+        if item.lifecycle != WorkLifecycle::Open
+            || claim.state != WorkClaimState::Active
+            || claim.expires_at <= now
+        {
+            return Ok(None);
+        }
+        let revision = item.revision;
+        match validate_live_claim_for_item_on(
+            connection,
+            item,
+            run_id,
+            revision,
+            &claim.holder,
+            claim.claim_id,
+            claim.fence,
+            now,
+            // The offer keeps its original revision, which becomes stale.
+            true,
+        ) {
+            Ok((item, run, claim)) => Ok(Some(Self { item, run, claim })),
+            Err(StoreError::WorkClaimMismatch { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        transaction: &Transaction<'_>,
+        title: &str,
+        actor: &crate::domain::ActorContext,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let Self {
+            mut item,
+            run,
+            mut claim,
+        } = self;
+        NativePlanningEvent::Ordinary.check(transaction, item.work_id)?;
+        let patch = crate::domain::WorkRevisionPatch {
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        validate_revision_patch(&patch)?;
+        apply_revision_fields_on(transaction, &mut item, &patch)?;
+        item.revision += 1;
+        item.updated_at = at;
+        refuse_longer_text_search_cannot_read(transaction, &item)?;
+        persist_work_item(transaction, &item)?;
+        claim.accepted_work_revision = item.revision;
+        claim.revision += 1;
+        persist_claim(transaction, &claim)?;
+        append_work_event(
+            transaction,
+            &revised_event(
+                &item,
+                Some(run),
+                Some(claim),
+                WorkPlanningAuthority::Project,
+                actor.clone(),
+                at,
+            ),
+        )?;
+        Ok(())
+    }
+}
+
 /// Materializes an admitted folder removal without creating execution state.
 /// The caller owns the fresh eligibility check in this transaction.
 /// Ordinary disposal retains its separate runtime reconciliation contract.

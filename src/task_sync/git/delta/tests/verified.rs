@@ -5,6 +5,50 @@ use super::*;
 use crate::task_sync::inventory::InventoryRoot;
 use std::{io::Write, process::Stdio};
 
+#[test]
+fn resolution_replay_reserves_stage_bytes_before_reading_automatic_tasks() {
+    let fixture = Fixture::new(2);
+    let commit = fixture.commit();
+    let [stage_id, automatic_id] = [fixture.tree.tasks[0].id, fixture.tree.tasks[1].id];
+    let stage_path = Fixture::relative(stage_id);
+    let blob = fixture.text(&["rev-parse", &format!("{commit}:{stage_path}")]);
+    let stage_bytes: usize = fixture.text(&["cat-file", "-s", &blob]).parse().unwrap();
+    let automatic_bytes: usize = fixture
+        .text(&[
+            "cat-file",
+            "-s",
+            &format!("{commit}:{}", Fixture::relative(automatic_id)),
+        ])
+        .parse()
+        .unwrap();
+    let tree = fixture.text(&["rev-parse", &format!("{commit}^{{tree}}")]);
+    let output = format!(
+        "{tree}{nul}100644 {blob} 1\t{stage_path}{nul}{nul}",
+        nul = '\0'
+    );
+    let stage_ids = BTreeSet::from([stage_id]);
+    let absent = WorkId::new();
+    let automatic_ids = BTreeSet::from([automatic_id, absent]);
+    let read = |limit| {
+        super::super::verified::read_resolution_merge_tasks_with_budget(
+            &fixture.root,
+            &fixture.tree.project,
+            output.as_bytes(),
+            &stage_ids,
+            &automatic_ids,
+            limit,
+        )
+        .unwrap()
+    };
+    let _deadlines = crate::task_sync::exchange::test_support::DisableWallClockDeadlines::enter();
+    let exact = read(stage_bytes + automatic_bytes);
+    assert!(exact.automatic[&automatic_id].is_some());
+    let limited = read(stage_bytes + automatic_bytes - 1);
+    assert!(limited.stages.contains_key(&stage_id));
+    assert!(!limited.automatic.contains_key(&automatic_id));
+    assert!(limited.automatic[&absent].is_none());
+}
+
 fn root(tasks: &[TaskDocument]) -> InventoryRoot {
     tasks
         .iter()

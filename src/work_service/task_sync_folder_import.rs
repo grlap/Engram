@@ -511,6 +511,7 @@ impl LocalWorkService {
             comparisons,
             None,
             None,
+            &BTreeSet::new(),
             known_basis.map(|(_, head)| head),
             None,
             None,
@@ -538,6 +539,7 @@ impl LocalWorkService {
         progress: &mut super::task_sync_sync::SyncProgress<impl Fn(&ImportOutcome)>,
         comparisons: Option<&mut TaskComparisonOutput>,
         decisions: Option<&BTreeSet<WorkId>>,
+        title_exclusions: &BTreeSet<WorkId>,
         expected_head_id: &crate::ObjectId,
         mut before_commit: impl FnMut(&crate::storage::FolderDeltaOutcome) -> Result<()>,
         now: DateTime<Utc>,
@@ -560,6 +562,7 @@ impl LocalWorkService {
             comparisons,
             Some(expected_ref_tip),
             decisions,
+            title_exclusions,
             Some(expected_head_id),
             None,
             Some(&mut adapted),
@@ -612,6 +615,7 @@ impl LocalWorkService {
             comparisons,
             Some(expected_ref_tip),
             None,
+            &BTreeSet::new(),
             expected_head_id,
             Some(&mut before_lock),
             Some(&mut before_commit),
@@ -639,6 +643,7 @@ impl LocalWorkService {
         comparisons: Option<&mut TaskComparisonOutput>,
         expected_ref_tip: Option<&str>,
         decisions: Option<&BTreeSet<WorkId>>,
+        title_exclusions: &BTreeSet<WorkId>,
         expected_head_id: Option<&crate::ObjectId>,
         before_lock: Option<BeforeLockHook<'_>>,
         before_commit: Option<BeforeCommitHook<'_>>,
@@ -877,6 +882,7 @@ impl LocalWorkService {
         // The native import and ref fence still cover every pending removal.
         let structural_changes = selection.structural_changes;
         let actor = self.actor("task-sync:import", "import reported task planning state");
+        let resolution_peer = std::mem::take(&mut progress.resolution_peer);
         let basis = if selection.legacy.is_some() {
             FolderDeltaBasis::Recovered
         } else {
@@ -884,6 +890,8 @@ impl LocalWorkService {
                 prior_members: &selection.prior_members,
                 completion_choices: &selection.completion_choices,
                 decisions,
+                resolution_peer: &resolution_peer,
+                title_exclusions,
                 deferred: progress
                     .opening
                     .deferred

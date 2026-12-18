@@ -78,6 +78,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
     unchanged: impl FnOnce(BTreeSet<WorkId>) -> Result<(), StoreError>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
+    sync_title_exclusions: Option<&BTreeSet<WorkId>>,
 ) -> Result<(Vec<ReconciliationWorkBasis>, folder_admission::Application), StoreError> {
     let local = overlay::capture_published_on(transaction, project, changes, published)?;
     let durable = native::capture_on(transaction, project, profile, seeds.clone())?;
@@ -107,6 +108,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
             after: local.after,
             record_shared_updates: true,
             preserve_planning,
+            sync_title_exclusions,
         },
         completion_choices,
         now,
@@ -259,6 +261,7 @@ pub(super) fn admit_import_on(
             after: native_overlay.after,
             record_shared_updates: false,
             preserve_planning: BTreeSet::new(),
+            sync_title_exclusions: None,
         },
         None,
         now,
@@ -280,12 +283,13 @@ pub(super) fn admit_import_on(
     Ok(application)
 }
 
-struct CapturedComponent {
+struct CapturedComponent<'a> {
     durable: TaskGraphComponent,
     native_snapshots: HashMap<WorkId, WorkGraphSnapshotItem>,
     after: BTreeMap<WorkId, TaskDocument>,
     record_shared_updates: bool,
     preserve_planning: BTreeSet<WorkId>,
+    sync_title_exclusions: Option<&'a BTreeSet<WorkId>>,
 }
 
 fn shared_update_refusal(id: WorkId) -> StoreError {
@@ -315,7 +319,7 @@ fn admit_captured_on(
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     seeds: BTreeSet<WorkId>,
     published: &BTreeSet<WorkId>,
-    component: CapturedComponent,
+    component: CapturedComponent<'_>,
     completion_choices: Option<&BTreeMap<WorkId, task_sync::SharedCompletion>>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
@@ -326,6 +330,7 @@ fn admit_captured_on(
         after,
         record_shared_updates,
         preserve_planning,
+        sync_title_exclusions,
     } = component;
     let origins = component::capture(
         transaction,
@@ -438,6 +443,7 @@ fn admit_captured_on(
     );
     prospective.profile = publication_profile.clone();
     prospective.preserve_planning = preserve_planning;
+    prospective.sync_title_exclusions = sync_title_exclusions;
     let original = OriginGraph {
         documents: origins.documents.into_values().collect(),
         notes_included: origins.notes_included,

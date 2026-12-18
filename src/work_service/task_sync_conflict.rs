@@ -573,6 +573,8 @@ pub(super) struct ConflictComparison {
     // string for full history. Older refusals omitted this field in both cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shallow: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) recorded_history: bool,
     pub(super) omitted: BTreeSet<WorkId>,
 }
 
@@ -2894,9 +2896,9 @@ pub(super) async fn open_isolated_conflict(
                 shallow: if completion_refusal.is_some() {
                     Some(std::str::from_utf8(shallow_bytes.unwrap_or_default())?.to_owned())
                 } else {
-                    shallow_bytes.filter(|_| validation_base.is_none())
-                        .map(std::str::from_utf8).transpose()?.map(str::to_owned)
+                    shallow_bytes.map(std::str::from_utf8).transpose()?.map(str::to_owned)
                 },
+                recorded_history: true,
                 omitted: if local_parent == merge_operand || opening.held.is_some() {
                     BTreeSet::new()
                 } else {
@@ -3101,6 +3103,7 @@ pub(super) async fn publish_conflict_resolution<F, Fut>(
     fenced_import_and_publish: impl FnOnce(
         &str,
         bool,
+        &BTreeSet<WorkId>,
         &mut dyn FnMut(ImportSummary) -> Result<()>,
     ) -> Result<()>,
 ) -> Result<String>
@@ -3287,6 +3290,13 @@ where
         validate_merge_memories(&state.local_parent, &state.incoming_parent, &planned_merge)?;
     }
     validate_remote(planned_merge.clone(), include_memories).await?;
+    let title_exclusions = Box::pin(super::task_sync_sync::resolution_title_exclusions(
+        code_checkout,
+        common_git_dir,
+        state,
+        &planned_merge,
+    ))
+    .await?;
 
     // Do the Git reads outside the writer. Keep local admission errors
     // first, then stop an unverified reverse edit before pinning or CAS.
@@ -3357,7 +3367,12 @@ where
         save_conflict_state_atomic(common_git_dir, state)?;
         Ok(())
     };
-    fenced_import_and_publish(&planned_merge, include_memories, &mut publish_on_admitted)?;
+    fenced_import_and_publish(
+        &planned_merge,
+        include_memories,
+        &title_exclusions,
+        &mut publish_on_admitted,
+    )?;
     Ok(planned_merge)
 }
 

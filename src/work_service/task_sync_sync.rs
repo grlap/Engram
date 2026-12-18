@@ -32,7 +32,7 @@ use crate::{
     WorkId,
     storage::{FolderExportConfirmation, FolderSource, TaskSyncTaskResult, TaskSyncTaskStatus},
     task_sync::{
-        TaskSyncRefusal,
+        ProjectDocument, TaskSyncRefusal,
         data_worktree::{
             self, DataWorktree, IgnorePolicySource, IsolatedMergeEnv, MAX_RECURSIVE_MERGE_BASES,
             RefTxOp, admit_tree_structure_and_bounds_in, atomic_sync_ref_tx_sync,
@@ -42,7 +42,7 @@ use crate::{
             is_ancestor_in, replace_tree_envelope_in, resolve_ref_oid, resolve_sync_repository,
         },
         directory,
-        folder_plan::TaskField,
+        folder_plan::{TaskField, same_open_planning_except_title},
         folder_resolution::{PendingPlanning, ReleasedTask, TaskComparisonOutput, TaskTextOverlap},
         git::{self, TaskLink, TaskLinks, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey},
@@ -53,7 +53,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
     io,
     path::Path,
@@ -78,6 +78,8 @@ pub(super) struct SyncProgress<F> {
     journal: Option<ImportJournal>,
     pub(super) released: Option<ReleasedPlanning>,
     pub(super) resolving: Vec<TaskTextOverlap>,
+    /// Pinned peer versions where the pending overlap uses an older local tip.
+    pub(super) resolution_peer: BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
     pub(super) opening: ConflictOpening,
     preview: Option<AdmittedMerge>,
     deferred_merge: Option<DeferredMerge>,
@@ -352,6 +354,7 @@ impl<F> SyncProgress<F> {
             journal: None,
             released: None,
             resolving: Vec::new(),
+            resolution_peer: BTreeMap::new(),
             opening: ConflictOpening::default(),
             preview: None,
             deferred_merge: None,
@@ -1868,6 +1871,19 @@ impl LocalWorkService {
                         .collect();
                     let mut docs = read(&held.incoming, &clean)?;
                     docs.extend(read(&state.local_parent, &private.unmerged_held)?);
+                    let project = resolution_proof_project(&state.project_id, state.include_notes);
+                    progress.resolution_peer = git::read_resolution_task_proof_at(
+                        &code_checkout,
+                        &project,
+                        &state.incoming_parent,
+                        &private.unmerged_held,
+                        directory::MAX_TREE_BYTES,
+                    )?;
+                    // Every unmerged held task needs proof from the pinned
+                    // peer. Record unusable proof for the writer as well.
+                    for &task in &private.unmerged_held {
+                        progress.resolution_peer.entry(task).or_insert(None);
+                    }
                     docs
                 } else {
                     read(&held.incoming, released)?
@@ -2053,6 +2069,13 @@ impl LocalWorkService {
                         &state.conflict_id,
                     );
                     validate_remote(sync_tip.clone(), import_memories).await?;
+                    let title_exclusions = Box::pin(resolution_title_exclusions(
+                        &code_checkout,
+                        &common_git_dir,
+                        &state,
+                        &sync_tip,
+                    ))
+                    .await?;
                     let (receipt, memory_bytes) =
                         self.import_and_publish_conflict_resolution_from_ref(
                             &code_checkout,
@@ -2064,6 +2087,7 @@ impl LocalWorkService {
                             progress,
                             comparisons.as_deref_mut(),
                             Some(&local_decisions(&sync_tip)?),
+                            &title_exclusions,
                             &head_id,
                             |outcome| {
                                 let rejected: Vec<&TaskSyncTaskResult> = outcome
@@ -2128,7 +2152,7 @@ impl LocalWorkService {
                             )
                         },
                         validate_remote,
-                        |candidate, include_memories, publish_on_admitted| {
+                        |candidate, include_memories, title_exclusions, publish_on_admitted| {
                             let (receipt, memory_bytes) =
                                 self.import_and_publish_conflict_resolution_from_ref(
                                     &code_checkout,
@@ -2140,6 +2164,7 @@ impl LocalWorkService {
                                     progress,
                                     resolve_comparisons,
                                     Some(&local_decisions(candidate)?),
+                                    title_exclusions,
                                     &head_id,
                                     |outcome| {
                                         let rejected: Vec<&TaskSyncTaskResult> = outcome
@@ -6017,6 +6042,252 @@ pub(super) fn conflict_task_ids(
     Ok(ids)
 }
 
+fn resolution_proof_project(project_id: &crate::ProjectId, include_notes: bool) -> ProjectDocument {
+    ProjectDocument {
+        format: crate::task_sync::FORMAT.into(),
+        project_id: project_id.clone(),
+        notes_included: include_notes,
+    }
+}
+
+pub(super) async fn resolution_title_exclusions(
+    repo: &Path,
+    common: &Path,
+    state: &SyncConflictState,
+    candidate: &str,
+) -> Result<BTreeSet<WorkId>> {
+    let mut excluded = changed_task_paths(repo, state.import_parent(), candidate)?
+        .iter()
+        .map(|path| git::task_path(path))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let decisions = conflict_task_ids(repo, state)?;
+    excluded.extend(&decisions);
+    if let Some(initial) = &state.initial_task_changes {
+        // Choosing the local parent can erase the whole candidate delta
+        // while still rejecting the staged peer change.
+        excluded.extend(&initial.from_local);
+    }
+    let Some(comparison) = &state.comparison else {
+        return Ok(excluded);
+    };
+    if excluded.is_empty() || state.initial_task_changes.is_none() {
+        return Ok(excluded);
+    }
+    if state.opening.held.is_none()
+        && comparison.validation_base.is_some()
+        && comparison.shallow.is_none()
+        && !comparison.recorded_history
+    {
+        // Older validation records did not retain evidence of the original
+        // history boundary. Keep ordinary admission and its active-run holds.
+        return Ok(excluded);
+    }
+
+    if let Some(held) = &state.opening.held {
+        // The writer has a separate proof for these pending operands.
+        let held_tasks = held
+            .private
+            .as_ref()
+            .map_or(&decisions, |private| &private.held_tasks);
+        excluded.retain(|id| !held_tasks.contains(id));
+    }
+    if excluded.is_empty() {
+        return Ok(excluded);
+    }
+    let stages: BTreeSet<_> = excluded
+        .iter()
+        .copied()
+        .filter(|&task| decisions.contains(&task) && is_git_conflict(state, task))
+        .collect();
+    let other = excluded.difference(&stages).copied().collect();
+    let project = resolution_proof_project(&state.project_id, state.include_notes);
+    let (original, mut bases) =
+        resolution_merge_tasks(repo, common, state, &project, comparison, &stages, &other).await?;
+    let chosen = git::read_tasks_at(
+        repo,
+        &state.project_id,
+        candidate,
+        excluded.iter().copied(),
+        crate::operation_time::MINIMUM,
+    )?;
+    for (id, stage) in original.stages {
+        if let Some(document) = &chosen[&id]
+            && stage.permits_title_choice(&project, document)
+        {
+            excluded.remove(&id);
+        }
+    }
+    // Untouched automatic results use ordinary incoming admission.
+    for (id, automatic) in original.automatic {
+        let unchanged = match (automatic.as_ref(), chosen[&id].as_ref()) {
+            (Some(a), Some(b)) => crate::task_sync::shared::governing_equal(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            excluded.remove(&id);
+        }
+    }
+
+    let edited = excluded
+        .difference(&stages)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if !edited.is_empty() {
+        if bases.is_empty()
+            && state
+                .opening
+                .held
+                .as_ref()
+                .and_then(|held| held.private.as_ref())
+                .is_some_and(|private| private.validation_base.is_none())
+        {
+            bases = completion_bases(common, state).await?;
+        }
+        let allowed = title_only_resolution_parents(
+            repo, state, &project, comparison, bases, &chosen, edited,
+        )?;
+        excluded.retain(|id| !allowed.contains(id));
+    }
+    Ok(excluded)
+}
+
+async fn resolution_merge_tasks(
+    repo: &Path,
+    common: &Path,
+    state: &SyncConflictState,
+    project: &ProjectDocument,
+    comparison: &super::task_sync_conflict::ConflictComparison,
+    stages: &BTreeSet<WorkId>,
+    automatic: &BTreeSet<WorkId>,
+) -> Result<(git::ResolutionMergeTasks, Vec<String>)> {
+    let local = state.local_parent.as_str();
+    if let Some(held) = &state.opening.held {
+        let mut result = git::ResolutionMergeTasks::default();
+        let mut bases = Vec::new();
+        if let Some(private) = &held.private
+            && !stages.is_empty()
+        {
+            (result, bases) = replay_resolution_tasks(
+                repo,
+                common,
+                state,
+                project,
+                private.operand.as_deref().unwrap_or(local),
+                private.shallow.as_deref(),
+                (stages, &BTreeSet::new()),
+            )
+            .await?;
+        }
+        // Outside the pending operands and unmerged stages, the held
+        // editor uses the exact combined source it already retained.
+        result.read_automatic_at(repo, project, &held.incoming, automatic)?;
+        return Ok((result, bases));
+    }
+    let scratch;
+    let operand = if comparison.omitted.is_empty() {
+        local
+    } else {
+        scratch = pending_operand(repo, common, local, &comparison.omitted).await?;
+        scratch.as_str()
+    };
+    replay_resolution_tasks(
+        repo,
+        common,
+        state,
+        project,
+        operand,
+        comparison.shallow.as_deref(),
+        (stages, automatic),
+    )
+    .await
+}
+
+async fn replay_resolution_tasks(
+    repo: &Path,
+    common: &Path,
+    state: &SyncConflictState,
+    project: &ProjectDocument,
+    operand: &str,
+    shallow: Option<&str>,
+    selection: (&BTreeSet<WorkId>, &BTreeSet<WorkId>),
+) -> Result<(git::ResolutionMergeTasks, Vec<String>)> {
+    let merge = compute_data_merge(
+        repo,
+        common,
+        &state.project_id,
+        &state.branch,
+        operand,
+        &state.incoming_parent,
+        MergeHistory::Resolution(shallow),
+    )
+    .await?;
+    ensure!(
+        matches!(merge.tree_result.status.code(), Some(0 | 1)),
+        "could not reproduce the pinned task resolution inputs"
+    );
+    let rows = git::read_resolution_merge_tasks(
+        repo,
+        project,
+        &merge.tree_result.stdout,
+        selection.0,
+        selection.1,
+    )?;
+    Ok((rows, merge.bases))
+}
+
+fn title_only_resolution_parents(
+    repo: &Path,
+    state: &SyncConflictState,
+    project: &ProjectDocument,
+    comparison: &super::task_sync_conflict::ConflictComparison,
+    mut bases: Vec<String>,
+    chosen: &BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>,
+    mut ids: BTreeSet<WorkId>,
+) -> Result<BTreeSet<WorkId>> {
+    let validation_base = match &state.opening.held {
+        Some(held) => held
+            .private
+            .as_ref()
+            .and_then(|private| private.validation_base.as_ref()),
+        None => comparison.validation_base.as_ref(),
+    };
+    if state.local_parent == state.incoming_parent {
+        bases = vec![state.local_parent.clone()];
+    } else if let Some(base) = validation_base {
+        bases = vec![base.clone()];
+    } else if bases.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let read = |commit, ids: &BTreeSet<WorkId>| {
+        git::read_resolution_task_proof_at(repo, project, commit, ids, directory::MAX_TREE_BYTES)
+    };
+    let local = read(&state.local_parent, &ids)?;
+    let peer = read(&state.incoming_parent, &ids)?;
+    for base in &bases {
+        let agreed = read(base, &ids)?;
+        let mut title_only = BTreeSet::new();
+        for &id in &ids {
+            let (Some(Some(base)), Some(Some(local)), Some(Some(peer)), Some(chosen)) =
+                (agreed.get(&id), local.get(&id), peer.get(&id), &chosen[&id])
+            else {
+                continue;
+            };
+            if same_open_planning_except_title(base, local)
+                && same_open_planning_except_title(base, peer)
+                && same_open_planning_except_title(base, chosen)
+            {
+                title_only.insert(id);
+            }
+        }
+        ids = title_only;
+        if ids.is_empty() {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
 // An independent remote advance can be merged by the ordinary follow-up
 // exchange. A competing edit needs a new comparison before local publication.
 async fn check_resolution_tip(
@@ -6732,6 +7003,8 @@ enum MergeHistory<'a> {
     VerifyChoices { refused: bool },
     // None explicitly means the original merge used complete history.
     Recorded(Option<&'a str>),
+    // The exact resolution needs the numbered stage records as well as the tree.
+    Resolution(Option<&'a str>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -6940,6 +7213,9 @@ async fn compute_data_merge(
             read_repo_shallow_bytes(common_git_dir)?
         }
         MergeHistory::Recorded(saved) => saved.map(|data| data.as_bytes().to_vec()),
+        MergeHistory::Resolution(saved) => saved
+            .filter(|data| !data.is_empty())
+            .map(|data| data.as_bytes().to_vec()),
     };
     let staging_dir = branch_staging_dir(common_git_dir, project, branch)?;
     let merge_env = IsolatedMergeEnv::new(
@@ -6994,7 +7270,7 @@ async fn compute_data_merge(
         idx += 1;
     }
     let incremental_bounds = if let (MergeHistory::RecordedTaskBasis(source), [base]) =
-        (history, env_bases.as_slice())
+        (&history, env_bases.as_slice())
     {
         verify_task_merge_bounds(
             code_checkout,
@@ -7015,17 +7291,12 @@ async fn compute_data_merge(
         }
     }
 
-    let merge_tree_cmd = merge_env.command(
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            local,
-            incoming,
-        ],
-        !verifying,
-    )?;
+    let mut args = vec!["merge-tree", "--write-tree"];
+    if !matches!(history, MergeHistory::Resolution(_)) {
+        args.push("--name-only");
+    }
+    args.extend(["-z", local, incoming]);
+    let merge_tree_cmd = merge_env.command(&args, !verifying)?;
     let tree_result = ordinary::run(
         merge_tree_cmd,
         "compute the exact divergent data merge tree",
@@ -7102,6 +7373,57 @@ async fn pending_operand(
         "Compare local edits before pending restoration",
     )
     .await
+}
+
+fn verify_claimed_pending_peer(
+    repo: &Path,
+    project: &ProjectDocument,
+    incoming: &str,
+    overlaps: &[ReleasedTask],
+    unmerged_held: &BTreeSet<WorkId>,
+    latest: Option<&BTreeMap<WorkId, Option<crate::task_sync::TaskDocument>>>,
+) -> Result<()> {
+    // Capture used the confirmed tip. A fetched edit can add governing
+    // changes before the editor opens. Use the actual peer side where the
+    // combined preview holds Git markers.
+    let claimed = overlaps.iter().filter(|entry| entry.keep_live_claim);
+    let claimed_unmerged: BTreeSet<_> = claimed
+        .clone()
+        .map(|entry| entry.comparison.task)
+        .filter(|task| unmerged_held.contains(task))
+        .collect();
+    let fetched = git::read_resolution_task_proof_at(
+        repo,
+        project,
+        incoming,
+        &claimed_unmerged,
+        directory::MAX_TREE_BYTES,
+    )?;
+    for entry in claimed.map(|entry| &entry.comparison) {
+        let peer = if unmerged_held.contains(&entry.task) {
+            fetched.get(&entry.task).and_then(Option::as_ref)
+        } else {
+            latest
+                .map_or(entry.incoming.as_ref(), |docs| {
+                    docs.get(&entry.task).and_then(Option::as_ref)
+                })
+                .filter(|doc| {
+                    crate::task_sync::validate_selected_documents(project, [*doc]).is_ok()
+                })
+        };
+        let title_only = match (entry.base.as_ref(), peer) {
+            (Some(base), Some(peer)) => same_open_planning_except_title(base, peer),
+            _ => false,
+        };
+        if !title_only {
+            return Err(anyhow::Error::new(TaskSyncRefusal::ActiveRun.invalid(format!(
+                "Task {} is held (active_run). After release, rerun your original sync invocation with the same options",
+                entry.task.0
+            )))
+            .context(ActiveRunHold::Held(entry.task.0)));
+        }
+    }
+    Ok(())
 }
 
 // A pending edit is already present in Git. Recover its three versions
@@ -7195,12 +7517,21 @@ async fn reconcile_released_planning(
             crate::operation_time::MINIMUM,
         )?)
     };
+    verify_claimed_pending_peer(
+        repo,
+        &resolution_proof_project(project, notes),
+        incoming,
+        overlaps,
+        &unmerged_held,
+        latest.as_ref(),
+    )?;
     let mut agreed = std::collections::BTreeMap::new();
     let mut current = std::collections::BTreeMap::new();
     let mut paths = BTreeSet::new();
     for ReleasedTask {
         comparison: entry,
         publication,
+        ..
     } in overlaps
     {
         ensure!(
@@ -7399,6 +7730,7 @@ async fn reconcile_released_planning(
     for ReleasedTask {
         comparison,
         publication,
+        ..
     } in overlaps
     {
         let path = format!("tasks/{}.json", comparison.task.0);
@@ -9175,6 +9507,35 @@ mod tests {
 
     #[test]
     fn sync_conflict_isolated_text_resolution_validation_and_resume() {
+        check_isolated_text_resolution(false, AutomaticResolutionRow::Unchanged);
+    }
+
+    #[test]
+    fn sync_resolves_a_conflict_by_preserving_local_acceptance() {
+        check_isolated_text_resolution(true, AutomaticResolutionRow::Unchanged);
+    }
+
+    #[test]
+    fn sync_resolves_after_reducing_an_oversized_automatic_task() {
+        check_isolated_text_resolution(false, AutomaticResolutionRow::Oversized);
+    }
+
+    #[test]
+    fn sync_resolves_after_replacing_a_malformed_automatic_task() {
+        check_isolated_text_resolution(false, AutomaticResolutionRow::Malformed);
+    }
+
+    #[derive(Clone, Copy)]
+    enum AutomaticResolutionRow {
+        Unchanged,
+        Oversized,
+        Malformed,
+    }
+
+    fn check_isolated_text_resolution(
+        peer_clears_acceptance: bool,
+        automatic: AutomaticResolutionRow,
+    ) {
         let (exchange, marker, _, seed) = setup_migrated_sync_exchange();
         let code = exchange.code().to_path_buf();
         let ids = exchange.ids();
@@ -9185,14 +9546,47 @@ mod tests {
             &code,
             &["show", &format!("{seed}:.engram/tasks/{}.json", ids[0].0)],
         );
-        let mut peer_doc: crate::task_sync::TaskDocument =
+        let agreed: crate::task_sync::TaskDocument =
             crate::task_sync::parse(task0_blob.as_bytes()).unwrap();
+        let mut peer_doc = agreed.clone();
         peer_doc.title = "Peer resolved candidate".into();
+        if peer_clears_acceptance {
+            assert!(!agreed.acceptance.is_empty() && agreed.acceptance_bindings.is_empty());
+            peer_doc.acceptance.clear();
+        }
         let mut remote_paths = std::collections::BTreeMap::new();
         remote_paths.insert(
             format!("tasks/{}.json", ids[0].0),
             Some(crate::task_sync::pretty(&peer_doc).unwrap()),
         );
+        if matches!(automatic, AutomaticResolutionRow::Malformed) {
+            remote_paths.insert(
+                format!("tasks/{}.json", ids[1].0),
+                Some(b"{\"title\":".to_vec()),
+            );
+        } else if matches!(automatic, AutomaticResolutionRow::Oversized) {
+            let mut peer_task1 = read_task_doc(&code, &seed, ids[1]);
+            peer_task1.assigned_to = Some("p".repeat(600 * 1024));
+            remote_paths.insert(
+                format!("tasks/{}.json", ids[1].0),
+                Some(crate::task_sync::pretty(&peer_task1).unwrap()),
+            );
+            exchange
+                .a
+                .service
+                .work_update_on(
+                    Some(&ids[1].0.to_string()),
+                    crate::work_service::WorkUpdateInput::Revise {
+                        patch: crate::WorkRevisionPatch {
+                            outcome: Some("l".repeat(600 * 1024)),
+                            ..Default::default()
+                        },
+                        idempotency_key: "large-local-outcome".into(),
+                    },
+                    crate::work_service::task_sync_folder_counts::fixture_now(),
+                )
+                .unwrap();
+        }
         let remote_tree = sync_runtime()
             .block_on(build_tree_from_admitted_paths(
                 &code,
@@ -9250,8 +9644,7 @@ mod tests {
         let expected = format!("--resolve-conflict {conflict_id} --no-push");
         assert!(format!("{blocked:#}").contains(&expected), "{blocked:#}");
 
-        // Attempting `--resolve-conflict` while conflict markers remain refuses
-        // and preserves the isolated worktree.
+        // An unresolved editor must fail without discarding its files.
         let mut resolve_opts = sync_options();
         resolve_opts.conflict_action = SyncConflictAction::Resolve(&conflict_id);
         // The first ordinary retry requested prepare-only. Reusing
@@ -9267,7 +9660,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{refused:#}").contains(&expected), "{refused:#}");
         resolve_opts.no_push = true;
-        let marker_err = sync_runtime()
+        let unresolved = sync_runtime()
             .block_on(
                 exchange
                     .a
@@ -9275,14 +9668,19 @@ mod tests {
                     .sync_task_folder(&marker, &resolve_opts, |_| {}),
             )
             .unwrap_err();
+        let expected = if matches!(automatic, AutomaticResolutionRow::Oversized) {
+            "exceeds the per-file size limit"
+        } else {
+            "conflict markers"
+        };
         assert!(
-            format!("{marker_err:#}").contains("conflict markers"),
-            "got: {marker_err:#}"
+            format!("{unresolved:#}").contains(expected),
+            "{unresolved:#}"
         );
         assert!(conflict_wt.is_dir());
 
         // Agent edits the task file directly in the isolated worktree (no manual git commit).
-        let mut resolved_doc = peer_doc;
+        let mut resolved_doc = agreed;
         resolved_doc.title = "Agent merged title".into();
         let task0_file = conflict_wt.join(format!(".engram/tasks/{}.json", ids[0].0));
         std::fs::write(
@@ -9297,6 +9695,24 @@ mod tests {
             &["show", &format!("{local_parent}:.engram/project.json")],
         );
         std::fs::write(conflict_wt.join(".engram/project.json"), local_env).unwrap();
+        let repaired = (!matches!(automatic, AutomaticResolutionRow::Unchanged)).then(|| {
+            let path = conflict_wt.join(format!(".engram/tasks/{}.json", ids[1].0));
+            let original = std::fs::read(&path).unwrap();
+            if matches!(automatic, AutomaticResolutionRow::Oversized) {
+                assert!(original.len() as u64 > directory::MAX_FILE_BYTES);
+                let merged: crate::task_sync::TaskDocument =
+                    crate::task_sync::parse(&original).unwrap();
+                assert_eq!(merged.outcome.len(), 600 * 1024);
+                assert_eq!(merged.assigned_to.as_ref().unwrap().len(), 600 * 1024);
+            } else {
+                assert!(
+                    crate::task_sync::parse::<crate::task_sync::TaskDocument>(&original).is_err()
+                );
+            }
+            let kept = read_task_doc(&code, &local_parent, ids[1]);
+            std::fs::write(path, crate::task_sync::pretty(&kept).unwrap()).unwrap();
+            kept
+        });
 
         let receipt = sync_runtime()
             .block_on(
@@ -9326,6 +9742,13 @@ mod tests {
             vec![local_parent.as_str(), remote_tip.as_str()]
         );
         assert_eq!(exchange.a.title(ids[0]), "Agent merged title");
+        assert_eq!(
+            read_task_doc(&code, &receipt.local_head, ids[0]).acceptance,
+            resolved_doc.acceptance,
+        );
+        if let Some(kept) = repaired {
+            assert_eq!(read_task_doc(&code, &receipt.local_head, ids[1]), kept);
+        }
 
         // Only a separate ordinary sync can now publish the reviewed result.
         let followup = sync_runtime()
@@ -11033,22 +11456,69 @@ mod tests {
 
     #[test]
     fn sync_divergent_merge_cycle_refuses_before_cas_and_opens_editable_conflict() {
-        check_merge_cycle(setup_migrated_sync_exchange(), false);
+        check_merge_cycle(setup_migrated_sync_exchange(), false, false);
+    }
+
+    #[test]
+    fn sync_legacy_shallow_validation_conflict_resolves_with_pinned_base() {
+        check_merge_cycle(setup_migrated_sync_exchange(), false, true);
     }
 
     #[test]
     fn sync_checkout_fast_forward_opens_editable_cycle_on_migration_and_adoption() {
-        check_merge_cycle(setup_sync_exchange_with_head(2), true);
-        check_merge_cycle(setup_migrated_sync_exchange(), true);
+        check_merge_cycle(setup_sync_exchange_with_head(2), true, false);
+        check_merge_cycle(setup_migrated_sync_exchange(), true, false);
     }
 
     fn check_merge_cycle(
         (exchange, marker, _, seed): (Exchange, PathBuf, PathBuf, String),
         fast_forward: bool,
+        legacy_shallow: bool,
     ) {
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
+        let seed = if legacy_shallow {
+            let tree = git_text(&code, &["show", "-s", "--format=%T", &seed]);
+            let older = sync_runtime()
+                .block_on(commit_tree_in(
+                    &code,
+                    &tree,
+                    &[&seed],
+                    "Parent below shallow boundary",
+                ))
+                .unwrap();
+            let boundary = sync_runtime()
+                .block_on(commit_tree_in(&code, &tree, &[&older], "Shallow boundary"))
+                .unwrap();
+            git_push(
+                &code,
+                &[
+                    "push",
+                    "origin",
+                    &format!("{boundary}:refs/heads/engram-data"),
+                ],
+            );
+            let enrolled = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &sync_options(), |_| {}),
+                )
+                .unwrap();
+            assert_eq!(enrolled.local_head, boundary);
+            exchange.git(&["merge", "--ff-only", &boundary]);
+            std::fs::write(common_dir.join("shallow"), format!("{boundary}\n")).unwrap();
+            let loose_parent = common_dir
+                .join("objects")
+                .join(&older[..2])
+                .join(&older[2..]);
+            std::fs::rename(loose_parent, exchange.root().join("shallow-parent")).unwrap();
+            boundary
+        } else {
+            seed
+        };
 
         // Peer makes task1 depend on task0 (valid on its own) and pushes.
         let mut peer_doc1 = read_task_doc(&code, &seed, ids[1]);
@@ -11160,7 +11630,7 @@ mod tests {
                 assert_eq!(doc, read_task_doc(&code, commit, *id));
             }
         }
-        let state = load_conflict_state(
+        let mut state = load_conflict_state(
             &code,
             &common_dir,
             &exchange.tree.project.project_id,
@@ -11168,6 +11638,27 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        if legacy_shallow {
+            let comparison = state.comparison.as_mut().unwrap();
+            assert_eq!(comparison.validation_base.as_deref(), Some(seed.as_str()));
+            assert!(comparison.shallow.is_some());
+            let absent_history = sync_runtime().block_on(compute_data_merge(
+                &code,
+                &common_dir,
+                &state.project_id,
+                &state.branch,
+                &local_parent,
+                &peer_tip,
+                MergeHistory::Recorded(None),
+            ));
+            assert!(absent_history.is_err());
+            // Validation conflicts written before recorded_history
+            // omitted the shallow boundary, even when one was in use.
+            comparison.recorded_history = false;
+            comparison.shallow = None;
+            super::super::task_sync_conflict::save_conflict_state_atomic(&common_dir, &state)
+                .unwrap();
+        }
         let decisions = conflict_task_ids(&code, &state).unwrap();
         assert_eq!(decisions, ids.iter().copied().collect());
 
@@ -11219,6 +11710,32 @@ mod tests {
         .unwrap();
         let mut resolve_opts = sync_options();
         resolve_opts.conflict_action = SyncConflictAction::Resolve(&conflict_id);
+        if legacy_shallow {
+            let claim = exchange.a.claim(ids[1], Utc::now());
+            let refused = sync_runtime()
+                .block_on(
+                    exchange
+                        .a
+                        .service
+                        .sync_task_folder(&marker, &resolve_opts, |_| {}),
+                )
+                .unwrap_err();
+            let message = format!("{refused:#}");
+            assert!(
+                message.contains("active_run") && message.contains(&claim.run_id.0.to_string()),
+                "{message}"
+            );
+            assert_eq!(
+                git_text(&code, &["rev-parse", &state.sync_ref]),
+                local_parent
+            );
+            assert_eq!(
+                std::fs::read(conflict_wt.join(format!(".engram/tasks/{}.json", ids[1].0)))
+                    .unwrap(),
+                crate::task_sync::pretty(&fixed_doc1).unwrap(),
+            );
+            exchange.a.release(&claim, Utc::now());
+        }
         let receipt = sync_runtime()
             .block_on(
                 exchange
@@ -12623,13 +13140,24 @@ mod tests {
     }
 
     #[test]
-    fn sync_conflict_resolve_refuses_active_run_held_task_before_cas() {
-        let (exchange, marker, _) = setup_sync_exchange();
+    fn sync_conflict_resolve_applies_an_independent_title_to_a_claimed_task() {
+        let (exchange, marker, remote) = setup_sync_exchange();
         let code = exchange.code().to_path_buf();
         let common_dir = code.join(".git");
         let ids = exchange.ids();
+        let (receiver_exchange, receiver_marker, _) = setup_sync_exchange();
+        run(
+            receiver_exchange.code(),
+            &["remote", "set-url", "origin", &git_config_path(&remote)],
+        );
+        let receiver = open_peer_service(
+            receiver_exchange.root(),
+            &exchange.tree.project.project_id,
+            "receiver",
+            &receiver_exchange.data(),
+        );
 
-        // Local claims ids[1] (active run) and publishes the claim first.
+        // The local claim stays live while both sides publish their planning.
         let claim = exchange.a.claim(ids[1], Utc::now());
         let mut push_opts = sync_options();
         push_opts.no_push = false;
@@ -12643,8 +13171,39 @@ mod tests {
             .unwrap();
         let base_tip = initial.local_head;
 
-        // Peer edits both ids[0] (conflicting with local) and ids[1] (held by
-        // local's active claim).
+        let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        store
+            .revise_work(
+                &crate::ReviseWorkRequest {
+                    work_id: ids[1],
+                    expected_revision: claim.accepted_work_revision,
+                    patch: crate::WorkRevisionPatch {
+                        priority: Some(0),
+                        ..Default::default()
+                    },
+                    authority: crate::WorkPlanningAuthority::Claim {
+                        run_id: claim.run_id,
+                        holder: claim.holder.clone(),
+                        claim_id: claim.claim_id,
+                        claim_fence: claim.fence,
+                    },
+                    actor: crate::ActorContext {
+                        session_id: Some(claim.holder.clone()),
+                        ..exchange
+                            .a
+                            .service
+                            .actor("test", "Revise the claimed task locally")
+                    },
+                    idempotency_key: "revise-local-priority".into(),
+                    updated_at: Utc::now(),
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        let claim = store.current_work_claim(ids[1]).unwrap().unwrap();
+
+        // Both sides edit ids[0]. On ids[1], the peer's title merges
+        // automatically beside the priority already accepted here.
         let mut peer_task0 = read_task_doc(&code, &base_tip, ids[0]);
         peer_task0.title = "Peer conflicting task0".into();
         let mut peer_task1 = read_task_doc(&code, &base_tip, ids[1]);
@@ -12690,12 +13249,23 @@ mod tests {
                 exchange
                     .a
                     .service
-                    .sync_task_folder(&marker, &sync_options(), |_| {}),
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
             )
             .unwrap_err();
         let conflict = err
             .downcast_ref::<FolderGitConflict>()
             .unwrap_or_else(|| panic!("expected isolated conflict, got: {err:#}"));
+        let automatic: crate::task_sync::TaskDocument = serde_json::from_slice(
+            &std::fs::read(
+                conflict
+                    .conflict_worktree()
+                    .join(format!(".engram/tasks/{}.json", ids[1].0)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(automatic.title, peer_task1.title);
+        assert_eq!(automatic.priority, 0);
 
         // Resolver fixes ids[0]'s conflict markers while leaving peer's edit to
         // locally claimed ids[1] in the conflict tree.
@@ -12710,9 +13280,15 @@ mod tests {
         .unwrap();
 
         let local_before_resolve = git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]);
-        let mut resolve_opts = sync_options();
+        let mut resolve_opts = push_opts;
         resolve_opts.conflict_action = SyncConflictAction::Resolve(conflict.conflict_id());
-        let resolve_err = sync_runtime()
+        let before_item = store.get_work_item(ids[1]).unwrap();
+        AFTER_CONFLICT_CAS_BEFORE_CLEANUP.with(|slot| {
+            slot.set(Some(Box::new(|| {
+                bail!("stop before committing the admitted title")
+            })));
+        });
+        let interrupted = sync_runtime()
             .block_on(
                 exchange
                     .a
@@ -12721,22 +13297,18 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            format!("{resolve_err:#}").contains("active_run"),
-            "expected pre-CAS active_run refusal, got: {resolve_err:#}"
+            format!("{interrupted:#}").contains("stop before committing the admitted title"),
+            "{interrupted:#}"
         );
-        assert!(
-            format!("{resolve_err:#}").contains("release the blocking claim and retry"),
-            "{resolve_err:#}"
-        );
-        // `sync_ref` MUST NOT advance on the rejected resolution!
         assert_eq!(
-            git_text(&code, &["rev-parse", "refs/engram/data/engram-data"]),
-            local_before_resolve
+            store.get_work_item(ids[1]).unwrap().title,
+            before_item.title
+        );
+        assert_eq!(
+            store.current_work_claim(ids[1]).unwrap(),
+            Some(claim.clone())
         );
 
-        // Once the local claim is released, `--resolve-conflict` publishes and
-        // imports cleanly.
-        exchange.a.release(&claim, Utc::now());
         let resolved = sync_runtime()
             .block_on(
                 exchange
@@ -12746,6 +13318,41 @@ mod tests {
             )
             .unwrap();
         assert_ne!(resolved.local_head, local_before_resolve);
+        assert_eq!(exchange.a.title(ids[0]), resolved_task0.title);
+        assert_eq!(exchange.a.title(ids[1]), peer_task1.title);
+        assert_eq!(
+            git_text(&remote, &["rev-parse", "refs/heads/engram-data"]),
+            resolved.local_head
+        );
+        let item = store.get_work_item(ids[1]).unwrap();
+        let retained = store.current_work_claim(ids[1]).unwrap().unwrap();
+        assert_eq!(item.priority, 0);
+        assert_eq!(item.active_run_id, Some(claim.run_id));
+        assert_eq!(item.acceptance, before_item.acceptance);
+        assert_eq!(item.acceptance_bindings, before_item.acceptance_bindings);
+        assert_eq!(retained.accepted_work_revision, item.revision);
+        assert!(item.revision > claim.accepted_work_revision);
+        assert_eq!(
+            retained,
+            crate::domain::WorkClaim {
+                accepted_work_revision: item.revision,
+                revision: claim.revision + 1,
+                ..claim
+            }
+        );
+        let pulled = sync_runtime()
+            .block_on(receiver.sync_task_folder(&receiver_marker, &sync_options(), |_| {}))
+            .unwrap();
+        assert_eq!(pulled.local_head, resolved.local_head);
+        let peer = receiver.read_store_at(Utc::now()).unwrap();
+        assert_eq!(
+            peer.get_work_item(ids[0]).unwrap().title,
+            resolved_task0.title
+        );
+        let peer_item = peer.get_work_item(ids[1]).unwrap();
+        assert_eq!(peer_item.title, peer_task1.title);
+        assert_eq!(peer_item.priority, 0);
+        assert!(peer.current_work_claim(ids[1]).unwrap().is_none());
     }
 
     #[test]
@@ -13818,6 +14425,7 @@ mod tests {
         let claim = exchange.a.claim(original.id, Utc::now());
         let mut peer = original.clone();
         peer.title = "Peer title".into();
+        peer.priority = 0;
         let held = edit(&base, &peer);
         let error = sync().unwrap_err();
         assert!(format!("{error:#}").contains("active_run"), "{error:#}");
@@ -14245,6 +14853,7 @@ mod tests {
         // locally claimed `ids[1]`.
         let mut legacy_task1 = read_task_doc(&code, &base_tip, ids[1]);
         legacy_task1.title = "Legacy edit on claimed task1".into();
+        legacy_task1.priority = 0;
         let mut legacy_paths = std::collections::BTreeMap::new();
         legacy_paths.insert(
             format!("tasks/{}.json", ids[1].0),
@@ -14387,6 +14996,7 @@ mod tests {
         peer_task0.title = "Peer conflicting task0".into();
         let mut peer_task1 = read_task_doc(&code, &base_tip, ids[1]);
         peer_task1.title = "Peer updated task1".into();
+        peer_task1.priority = 0;
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[0].0),
@@ -15121,6 +15731,7 @@ mod tests {
 
             let mut peer_task0 = exchange.tree.tasks[0].clone();
             peer_task0.title = "Peer conflicting task0".into();
+            peer_task0.priority = 0;
             let mut peer_paths = std::collections::BTreeMap::new();
             peer_paths.insert(
                 format!("tasks/{}.json", ids[0].0),
@@ -15267,6 +15878,36 @@ mod tests {
                     "{report}"
                 );
             }
+            // The mixed resolution committed before the interruption. A
+            // later ordinary import must evaluate its own title change.
+            let expected = if retry_with_resolve {
+                let claim = exchange.a.claim(ids[0], Utc::now());
+                let mut next = resolved_task0.clone();
+                next.title = "Title received during conflict cleanup".into();
+                let successor = commit_fixture_paths(
+                    &code,
+                    &common_dir,
+                    &published_tip,
+                    &[&published_tip],
+                    "Rename after the resolved commit",
+                    &[(
+                        format!("tasks/{}.json", ids[0].0),
+                        Some(crate::task_sync::pretty(&next).unwrap()),
+                    )]
+                    .into(),
+                );
+                git_push(
+                    &code,
+                    &[
+                        "push",
+                        "origin",
+                        &format!("{successor}:refs/heads/engram-data"),
+                    ],
+                );
+                Some((next.title, successor, claim))
+            } else {
+                None
+            };
             let recovered = sync_runtime()
                 .block_on(
                     exchange
@@ -15275,7 +15916,22 @@ mod tests {
                         .sync_task_folder(&marker, &retry_opts, |_| {}),
                 )
                 .unwrap();
-            assert_eq!(recovered.local_head, published_tip);
+            if let Some((title, successor, claim)) = expected {
+                assert_eq!(recovered.local_head, successor);
+                assert_eq!(exchange.a.title(ids[0]), title);
+                let store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+                let item = store.get_work_item(ids[0]).unwrap();
+                assert_eq!(
+                    store.current_work_claim(ids[0]).unwrap(),
+                    Some(crate::domain::WorkClaim {
+                        accepted_work_revision: item.revision,
+                        revision: claim.revision + 1,
+                        ..claim
+                    })
+                );
+            } else {
+                assert_eq!(recovered.local_head, published_tip);
+            }
             assert!(
                 load_conflict_state(
                     &code,
@@ -16293,6 +16949,7 @@ mod tests {
             let ids = exchange.ids();
             let mut peer = read_task_doc(code, &base, ids[1]);
             peer.title = "Peer after observation".into();
+            peer.priority = 0;
             let updated = commit_fixture_paths_at_ref(
                 &remote,
                 "refs/heads/peer",
@@ -17654,6 +18311,7 @@ mod tests {
         // produces a clean divergent auto-merge commit touching `ids[1]`.
         let mut peer_task1 = read_task_doc(&code, &base_tip, ids[1]);
         peer_task1.title = "Peer divergent update on task1".into();
+        peer_task1.priority = 0;
         let mut peer_paths = std::collections::BTreeMap::new();
         peer_paths.insert(
             format!("tasks/{}.json", ids[1].0),
