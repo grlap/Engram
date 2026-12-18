@@ -50,22 +50,21 @@ remote.
 `engram sync` (also available as `engram task-sync sync`) runs a full two-way exchange, the task-data equivalent of `git pull` plus `git push`.
 
 After initializing the dedicated data worktree and importing its committed
-task folder once to enroll this host, apply the
-[removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization)
-when advance approval is required. It applies to preparation with `--no-push`
-and to canceling, reopening, resuming or retrying a conflict. Under project
-authorization, run `engram sync` with the authorized remote, branch and profile.
+task folder once to enroll this host, run `engram sync` with the authorized
+remote, branch and profile. Sync automatically applies compatible changes,
+including committed task deletions and project memory tombstones that pass
+the existing import checks. Resolve task delete/modify conflicts and competing
+task edits with the reported conflict ID.
 Use the same options on resume and retry. Follow the [ordinary sync procedure](../skills/engram-use/SKILL.md#synchronize-project-tasks-between-hosts)
 and report the failure information Engram supplies. Keep separate Git preflights
 and manual pushes out of ordinary sync, including opt-in, conflict resume and
 retries.
-When the rule permits preparation, use `engram sync --no-push --json` to prepare
-locally without publishing.
+Use `engram sync --no-push --json` to prepare locally without publishing.
+It can still apply changes, including deletions, to the local store.
 
-Apply the removal-authorization rule before strict recovery. When it permits
-a repair that requires complete local application, use
+When recovery requires complete local application before publication, use
 `engram sync --require-full-apply --json`. Keep the original store, project,
-destination and profile on any permitted retry. If recovery began with tasks only,
+destination and profile on retry. If recovery began with tasks only,
 finish it before opting in locally with `--include-memories`. A retry without
 that flag can still adopt a memory profile that the peer has already published.
 Sync checks the profile on the destination branch before publishing memories.
@@ -102,23 +101,19 @@ Fresh ordinary sync still permits the independent changes described below.
 Strict receipts distinguish `application` (`complete`, `partial` or `unknown`)
 from `publication` (`blocked`, `no_push`, `already_equal`, `pushed` or
 `indeterminate`). `push_attempts` counts Git push launches in this invocation.
-A partial receipt exits 3 even for memory-only withholding. When the
-removal-authorization rule permits a retry, address the reported hold or refusal
-and retry with the same options.
+A partial receipt exits 3 even for memory-only withholding. Address the
+reported hold or refusal before retrying with the same options.
 
 If Git never launched, or Git returned a complete rejection of the exact
-commit and branch for this attempt, sync can retry after fresh validation when
-the removal-authorization rule permits retry.
+commit and branch for this attempt, sync can retry after fresh validation.
 An exit code, an HTTP 403 message, a timeout or an unchanged or absent branch
 tip alone cannot establish rejection. An indeterminate receipt names
 `attempted_commit` and omits `pushed`, including after conflict cancellation.
 Report that ID and the original remote name and branch to the exchange owner.
 
-While the result remains uncertain, apply the removal-authorization rule before
-preparing, because `--no-push` can apply changes. Only when it permits preparation,
-add `--no-push` to the original sync command to fetch incoming changes and prepare
-local work. Any open conflict still follows the same authorization rule before
-resolution.
+While the result remains uncertain, add `--no-push` to the original sync command
+to fetch and apply changes locally while publication stays blocked. Resolve an
+open conflict through the reported continuation.
 The new `local_head` can differ from `attempted_commit`. Preparation preserves
 the original attempt. Sync can resume publication only after it observes the
 attempted commit in the destination history and checks the final candidate
@@ -130,8 +125,7 @@ stop and ask the exchange owner to restore the original history.
 
 The requirement stays with this branch in the local checkout across retries,
 conflict cancellation and unpublished `--no-push` preparation, even if the flag
-is omitted. When the removal-authorization rule permits starting strict
-recovery, use the flag on sync or resolution.
+is omitted. To start strict recovery, use the flag on sync or resolution.
 An abort alone cannot start it. The requirement clears after complete
 application and confirmed publication or matching tips. Keep publication in
 strict sync throughout this recovery.
@@ -139,14 +133,11 @@ strict sync throughout this recovery.
 When switching an ordinary conflict to strict recovery, keep the original
 remote configuration. Two repositories can have the same branch tip.
 Sync checks the destination fingerprint recorded when the conflict opened
-before it fetches or saves a strict requirement. If Engram refuses because an
-older conflict or an unsupported configuration left no fingerprint, apply the
-[removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization)
-first. If it requires a stop, leave the conflict open. Only when the rule
-permits cancellation and reopening may you use the printed `--abort-conflict`
-command with `--keep-files` and reopen with `--require-full-apply` under the
-original authorized configuration. Apply the saved edits to the new conflict
-if needed.
+before it fetches or saves a strict requirement. If Engram refuses because the
+conflict lacks a destination fingerprint, preserve the edits with the printed
+`--abort-conflict` command and `--keep-files`.
+Reopen with `--require-full-apply` under the original authorized configuration.
+Apply the saved edits to the new conflict if needed.
 
 Ordinary `sync` must be invoked from the main code checkout (linked code
 worktrees are refused). It publishes and reconciles exclusively on the direct
@@ -191,11 +182,9 @@ If an interruption left the private ref ahead of SQLite, sync checks
 the current remote before applying removals. If reconciliation of that
 gap requires a conflicting merge, sync can refuse while preserving the
 ref and any pending resolution. Report the commit IDs to the exchange
-owner. Apply the [removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization)
-before retrying, even with `--no-push`. If the rule requires a stop, leave any
-conflict open with both parents and the edits. When the rule permits retry
-and the incoming branch owner has published a compatible successor under
-project rules, retry with the original options.
+owner. Preserve any open conflict, both parents and the saved edits while
+waiting for reconciliation. When the incoming branch owner has published a
+compatible successor under project rules, retry with the original options.
 
 Sync incrementally exports and commits local planning directly into Git objects,
 fetches the configured data branch, and imports the incoming changes from the
@@ -230,8 +219,7 @@ before resolving the conflict. For that task UUID, copy the
 `completion.actor` and `completion.completed_at` together from one of the
 two reported parents. You can edit the summary and other permitted text.
 Preserve unrelated edits. A mixed or invented identity fails before
-publication. Correct the file and repeat the printed resolution command
-when the removal-authorization rule permits retry.
+publication. Correct the file and repeat the printed resolution command.
 
 Git can also merge a task cleanly when the common version and local parent
 already share one completion and only the incoming parent changes it.
@@ -245,22 +233,17 @@ tries compact JSON in memory and checks both limits again.
 Use the separate conflict ID with `--resolve-conflict` to confirm the
 choice. It applies only to the reported task. Restoring another task's
 local completion over a different incoming identity requires a verified
-decision for that task. Both hosts need a version that recognizes
-clean-merge completion choices before they exchange the decision.
-For a saved comparison from an earlier version the file may already contain
-the incoming version without markers. Request the original versions with a
-fresh `--comparison-dir` when authorized, then explicitly confirm or correct
-the file before resuming. Sync preserves existing edits on comparison retry.
-If a saved editor reports `edit=.engram/project.json`, restore the original
-local envelope or the incoming one if only that version carries the memory
-profile. New comparisons preserve the original history boundary. Older
-comparisons can resume if sync can establish that the recorded merge base
-was the only one. Before publishing either choice, sync replays the merge
-of the two actual parents without the checkout's shallow boundary. If it
-cannot reproduce the original merge bases and a clean task merge between
-divergent parents, it leaves the editor open. Keep the files and follow
-the removal-authorization rule before cancelling and reopening on fresh
-inputs.
+decision for that task. If sync offers a comparison retry, a fresh
+`--comparison-dir` preserves edits in the isolated task file. If the conflict
+reports `edit=.engram/project.json`, restore the original local envelope or
+the incoming one if only that version carries the memory profile.
+
+Before publishing either choice, sync replays the merge of the two actual
+parents without the checkout's shallow boundary. If it cannot reproduce the
+original merge bases and a clean task merge between divergent parents, it
+leaves the editor open. Preserve the files with the printed branch-qualified
+`--abort-conflict` command and `--keep-files`, then rerun sync with the original
+options and any required strict mode to reopen against fresh inputs.
 
 The same editor can show a released hold on another task. Resolve each
 file separately. If the peer completed a held task, keep its completed
@@ -301,25 +284,21 @@ and report the conflict and parent IDs to the exchange owner.
 
 Resolution fetches again and checks local choices, the remote history
 and the combined graph. It can incorporate independent remote advances.
-Even `--no-push` can permanently retire an ID. When removals require advance
-authorization, the operator approves removal IDs across the full candidate,
-including cleanly merged paths. Resume only while the operator can keep the
-approved incoming tip and local import basis fixed through application. If
-either changes or cannot be kept fixed, leave the conflict open, preserve both
-parents and the edits, and report the precise blocker. The operator can proceed
-only through a separately authorized, supported route that preserves both
-histories, the active sync basis and the saved edits in the exact candidate.
-Keep any required strict publication in strict sync.
+Compatible changes, including task deletions and memory tombstones, can apply
+on resume even with `--no-push`. If Engram reports a new conflict or refuses
+the recorded
+resolution, preserve both parents and the saved edits and address the reported
+blocker. Keep any required strict publication in strict sync.
 
 When Git merges cleanly but graph validation fails, comparison rows can
 include unchanged context. For an interrupted merge, a conflicting task
 can have a nested `held` comparison of its agreed, SQLite and private
 versions alongside the Git stages. Select only the reported ticket
-outside the model. When the removal-authorization rule permits retry, sync
-can redisplay the original comparison and continuation without overwriting edits.
+outside the model. Sync can redisplay the original comparison and continuation
+without overwriting edits.
 
-When the rule permits resume, use the printed command from the original
-directory. For a prepare-only exchange, run
+Use the printed command from the original directory. For a prepare-only
+exchange, run
 `engram sync --resolve-conflict <conflict-id> --no-push --json` with the same
 destination and profile. Explicit `--home` and `--project-file` precede
 `sync`. Explicit attribution flags follow it. Keep the original environment
@@ -328,11 +307,10 @@ binds recovery to that option until preparation completes, including after
 a failed validation. Repeat explicit `--include-memories` and
 `--origin-machine` options even on an ordinary retry after interruption.
 
-When the rule permits cancellation and reopening after a stale choice, use
-the branch-qualified cancellation below with `--keep-files` first. An
-interrupted plan can be rolled back only while the private ref and recorded
-SQLite history still prove it unapplied. Once imported, resume the exchange
-to finish cleanup only if the rule permits resume.
+When a stale choice prevents resume, use the branch-qualified cancellation
+below with `--keep-files` before reopening. An interrupted plan can be rolled
+back only while the private ref and recorded SQLite history still prove it
+unapplied. Once imported, resume the exchange to finish cleanup.
 
 Sync reports earlier committed imports on a later refusal and on
 successful recovery. The JSON receipt includes `prior_imports` when
@@ -352,13 +330,12 @@ advancing `refs/engram/data/<branch>`, imports the result, closes the conflict
 record after the invocation completes, and preserves the plain editable directory on disk for inspection or
 manual removal (never auto-deleting user files). `sync` verifies effective ignore before creating `MAIN/.engram-conflicts/`, installs (or requires an existing catch-all `*` rule without later negations in) `MAIN/.engram-conflicts/.gitignore` so concurrent edits to the root `.gitignore` or `info/exclude` cannot expose conflict files to `git add -A`, and refuses if effective ignore is overridden before materialization. If opening a conflict was
 interrupted before materialization finished, `sync` reports the incomplete
-conflict directory and refuses `--resolve-conflict`. When the removal-authorization
-rule permits rerunning sync, preserve the files and cancel with
-`engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`
-first. When the removal-authorization rule permits cancellation without
-rerunning sync, use the same branch-qualified command to preserve files or
-replace `--keep-files` with `--discard-edits` to delete the isolated directory
-explicitly.
+conflict directory and refuses `--resolve-conflict`. To rerun sync, preserve
+the files and cancel first with
+`engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`.
+To cancel without rerunning sync, use the same branch-qualified command to
+preserve files or replace `--keep-files` with `--discard-edits` to delete the
+isolated directory explicitly.
 When the only unapplied tasks are already pending and set aside for
 unpublished local planning, sync can export and publish the applicable changes
 after the normal task graph and memory checks. A task from that set can remain
@@ -376,9 +353,8 @@ Equal `local_head` and `remote_head` leave no commit to push for that receipt.
 `--no-push` also skips the push. A strict receipt reports
 `publication: already_equal` and `pushed: false` even when Git discovers
 equality during a push. Check `push_attempts` for launches. Strict sync exits
-3 even if only memories were withheld. When the removal-authorization rule
-permits continuation, use sync with the original options, omitting `--no-push`
-when ready to publish.
+3 even if only memories were withheld. Continue through sync with the
+original options, omitting `--no-push` when ready to publish.
 Outside strict mode, a successful Git push reports `pushed: true` even when
 Git discovers equality at push time. Report attribution of a remote advance as
 unknown when the receipt leaves it uncertain. Even on exit `0` with
@@ -388,21 +364,21 @@ conflict, the operator follows the
 [manual push procedure](../skills/engram-use/SKILL.md#verify-a-manual-push-destination).
 A new sync starts by retrying the held tasks. If that import reports an active run, resolve the hold
 before preparing further changes.
-When resolving a Git conflict, preserve each fetched memory's revision history
-and keep its tombstone if it was retired (when both sides independently retired
-the same key with different tombstones, adopt the incoming parent's exact
-tombstone). Sync accepts new revisions that
-extend the fetched history and retirements of active histories the local store
-has seen. Keep each existing revision file's bytes intact.
-For a memory conflict, stop the affected operation and report only status,
-counts and IDs to the exchange owner. Preserve both histories. Any explicit
-memory maintenance takes separate authority and a recorded resolution before
-retrying sync. For an incomplete import, sync lists the affected tasks or
+For a memory conflict, including different tombstones for the same key, stop
+the affected operation and preserve both histories. Report only status, counts,
+the key and any reported revision IDs to the exchange owner. Resolve memory
+conflicts outside the task editor. Any explicit memory maintenance takes
+separate authority and a recorded resolution before retrying sync.
+
+Sync admission preserves the fetched revision history and existing revision
+bytes. It accepts new revisions that extend the fetched history and
+retirements of active histories the local store has seen. If both sides retired
+the same key with different tombstones, an admitted resolution keeps the
+incoming parent's exact tombstone. For an incomplete import, sync lists the affected tasks or
 memory keys and their reasons.
 Sync prints each applied memory retirement and its affected local revision
 IDs to standard error as the import commits, even if sync later stops.
-After resolving the issues, apply the removal-authorization rule before
-retrying. When it permits retry, repeat the original sync command with all its
+After resolving the issues, repeat the original sync command with all its
 options, including any `--no-push` and `--remote`.
 A retryable push rejection triggers one fetch and reconciliation before
 a second refusal stops the command. A terminal rejection stops sync immediately.
@@ -423,11 +399,11 @@ The [author guidance](../skills/engram-use/SKILL.md) applies when writing tasks
 and project memories. Saving, preparation, sync and retry require no content
 inspection or attestation. The folder import applies committed task-file
 deletions that reconcile without conflict and permanently retires the task IDs.
-When removals need authorization before apply, refer the exchange to the operator.
 The [manual exchange procedure](../skills/engram-use/references/task-sync-manual.md#manual-refresh-bidirectional-exchange-and-recovery)
 applies to a separately authorized manual exchange without an open sync conflict.
-The operator checks deletions since the last ordinary import and compares every
-UUID marked `applied` in the full dry run with the exact candidate's task paths.
+For that exchange, the operator checks deletions since the last ordinary import
+and compares every UUID marked `applied` in the full dry run with the exact
+candidate's task paths.
 A selectively imported task can be absent from both trees. Before applying the
 same import, the operator confirms authorization for every deletion and every
 applied UUID missing from the candidate.
@@ -1513,10 +1489,10 @@ An empty receiving store enrolls by importing the published commit with
 `--empty-basis --include-memories`.
 Export captures task and memory text from the same SQLite snapshot and withholds
 a whole key when one of its historical task targets is outside the selected task
-profile. When the removal-authorization rule permits retry, use the original
-sync command. For a separately
-authorized manual preview or recovery, first verify that the selected memory
-files match the intended committed contents. Use explicit
+profile. Leave the withheld key pending and retain the original profile.
+Use hold recovery when sync reports a hold. For a separately authorized manual
+preview or recovery, first verify that the selected memory files match the
+intended committed contents. Use explicit
 `task-sync import MAIN/.engram-data/.engram --include-memories` with
 `--dry-run` for a preview, or `--rebuild --basis BASIS/project.json` when
 recovery requires the saved basis. This command applies tasks before their
@@ -1566,8 +1542,7 @@ A successful push may include other changes while these remain local.
 The confirmed addition can catch up without copying the preview commit.
 For selections that still wait because the preview commit is missing,
 recover that commit locally from its original repository or an available
-branch. When the removal-authorization rule permits retry, use the original
-sync command.
+branch, then retry with the original sync command.
 If a dependent stayed held during an active run and the peer withdrew the
 unapplied change, sync keeps your local edit and exports it on retry.
 Reconcile the selection before manually exporting a dependent change.
@@ -1575,9 +1550,8 @@ If the selection cannot be recovered, preserve both histories and reconcile
 them before using `export --rebuild`, which can replace held planning with
 local versions. A later removal follows the ordinary retirement rules
 when the incoming branch descends from the selection or a common
-ancestor already contained the task. Apply the
-[removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization)
-when confirmation is required, even if the ordinary Git diff shows no deletion.
+ancestor already contained the task. Retirement can apply even if the ordinary
+Git diff shows no deletion.
 The [exact-candidate import steps](../skills/engram-use/references/task-sync-manual.md#preview-and-import-an-exact-candidate)
 apply only to a separately authorized manual exchange without an open sync conflict.
 
@@ -1590,10 +1564,9 @@ Keep the original store offline during recovery. Reconcile the selected
 commit and any later peer changes there. Compare the original and recovered
 histories, replay later local planning through the work commands and retain
 the original evidence with its attribution. A new note may reference that
-evidence but cannot replace its verification credit. When the removal-authorization
-rule permits preparation, use `--no-push` to prepare locally. Check each affected
-task and dependent against the retained evidence for its original UUID
-and relationships. Verify the remaining holds, withheld changes and a
+evidence but cannot replace its verification credit. Use `--no-push` to prepare
+locally within that recovery. Check each affected task and dependent against
+the retained evidence for its original UUID and relationships. Verify the remaining holds, withheld changes and a
 clean `doctor` result before resuming publication. If there is no suitable
 backup or local history cannot be reconciled, preserve the originals and
 stop for operator review.
@@ -2118,43 +2091,44 @@ the refused task UUID. A clean merge refusal for distinct completions
 includes that task's original versions in the private comparison even
 when only the incoming side changed it. The short
 diagnostic reports earlier committed imports separately from
-the rejected candidate. If a conflict is
-open, apply the removal-authorization rule before resuming, canceling or
-retrying. When permitted, use the separate conflict ID and original sync
-options to resume after correcting that task. For authorized cancellation,
-use the same branch and choose `--keep-files` or `--discard-edits`. For an
-authorized comparison retry, repeat the original invocation with a fresh
-`--comparison-dir`.
+the rejected candidate. Respect active holds and keep required strict publication
+in strict sync when following the reported continuation.
+
+If the diagnostic says `Saved comparison lacks the original conflict paths`,
+preserve the edits with its branch-qualified `--abort-conflict` command and
+`--keep-files`, then rerun sync with the original options to reopen against
+fresh inputs. For a refusal that points to an edit in the isolated task,
+correct only that task and resume with the conflict ID and original options.
+For other cancellation, use the original branch and conflict ID, and choose
+`--keep-files` to preserve files or `--discard-edits` to discard them deliberately.
+If the diagnostic offers a comparison retry, use the original options and a
+fresh `--comparison-dir`. Keep recovery within ordinary sync.
 
 With `--comparison-dir COMPARISONS`,
 Engram writes the array to `COMPARISONS/git_task_conflicts.json` and any
 validation detail to `COMPARISONS/validation.json`. The operands stay off
 stderr even if writing fails. The printed continuation selects a fresh
-comparison directory beside the original one. Before retrying after a failed
-validation, apply the [removal-authorization rule](../skills/engram-use/SKILL.md#removal-authorization).
-If the rule permits retry, correct the file and use the new command in the
-diagnostic. If supplying the directory explicitly, use a fresh one.
+comparison directory beside the original one. After a failed validation,
+correct the file and use the new command in the diagnostic. If supplying the
+directory explicitly, use a fresh one.
 Each row names the task UUID and carries the isolated index operands
 as `base`, `local` and `incoming`.
 An absent stage is JSON null. Select conflict IDs outside the model and open
 operands only for the reported ticket being resolved. The attached data
-worktree is untouched. When the removal-authorization rule permits resume,
-edit that ticket in the isolated conflict directory and run
-`engram sync --resolve-conflict <conflict-id>` with
+worktree is untouched. Edit that ticket in the isolated conflict directory and
+run `engram sync --resolve-conflict <conflict-id>` with
 the original options. After validation, the resolution commit has both
 exchange tips as parents. If the tips coincide, as they can after a claim
 ends, the commit has one parent.
-If the recorded conflict basis prevents resume and the removal-authorization
-rule permits cancellation and reopening, preserve the edits using
+If the recorded conflict basis prevents resume, preserve the edits using
 `engram task-sync sync --branch <branch> --abort-conflict <conflict-id> --keep-files`
 with the original data branch, then reopen against the new basis.
 The manual Git commit route applies to manual merges and the compared import
 below.
 
-After a claim ends, retry ordinary sync if the removal-authorization rule
-permits it. Sync compares local planning and the peer's version against the
-last agreed task. Compatible edits merge
-automatically. Competing edits open the isolated editor. The private
+After the claim that caused the hold ends, retry ordinary sync. Sync compares
+local planning and the peer's version against the last agreed task. Compatible
+edits merge automatically. Competing edits open the isolated editor. The private
 comparison commits stay out of the published history.
 
 When unpublished SQLite planning and incoming Git planning both differ from
@@ -2183,8 +2157,8 @@ escaping and row identifiers, so saving the emitted text keeps it readable.
 If a comparison exceeds a limit, follow the reported recovery within the same
 exchange route. A held task still lets unrelated changes apply.
 For a hold from ordinary sync, address the reported hold and retry ordinary
-sync when the removal-authorization rule permits it. Comparison files from a
-hold do not authorize manual Git or explicit import.
+sync. Comparison files from a hold do not authorize manual Git or explicit
+import.
 
 In a separately authorized manual exchange using explicit import, resolve
 the selected ticket's files and commit them with Git directly on the
