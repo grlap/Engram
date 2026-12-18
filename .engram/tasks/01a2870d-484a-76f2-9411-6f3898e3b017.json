@@ -1,0 +1,29 @@
+{
+  "id": "01a2870d-484a-76f2-9411-6f3898e3b017",
+  "external_ref": null,
+  "title": "Identify descendant execution when ordinary sync blocks a parent completion",
+  "outcome": "Tell operators when a live descendant prevents applying a parent completion or disposal during a divergent merge.",
+  "acceptance": [
+    "For a parent blocked by a live optional child, ordinary divergent sync identifies descendant execution and the parent UUID without task contents.",
+    "The original active_run refusal still stops the merge before private ref publication or push.",
+    "Direct run holds remain eligible under the existing independence checks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

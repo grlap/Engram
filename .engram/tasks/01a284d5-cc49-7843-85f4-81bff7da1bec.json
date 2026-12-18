@@ -1,0 +1,35 @@
+{
+  "id": "01a284d5-cc49-7843-85f4-81bff7da1bec",
+  "external_ref": null,
+  "title": "Verify explicit task-sync resolution of two different completions on isolated stores",
+  "outcome": "Establish what the existing sync command can do when the same shared task was completed independently with different actors or times. Use disposable stores only. Report a supported path to convergence or the first precise refusal. No product or live data changes.",
+  "acceptance": [
+    "From a common open task on two isolated stores, identify the actual producer, affected task and continuation for distinct valid completions, or the exact point and code at which identification fails. Distinguish an identity disagreement from serialization.",
+    "Exercise the supported explicit resolution where available. Verify local completion seals and second-store convergence on retry, or record the exact refusing stage and code with the state preserved."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "research",
+  "priority": 0,
+  "labels": [
+    "diagnostic",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Isolated diagnostic completed on 55f7b31f. Initial sync identified the exact synthetic task and continuation. Both explicit choices preserved both seals. Choosing the incoming identity failed at pre-CAS importer admission. Choosing the local identity published only to the fixture and left the peer refusing fast-forward and retry with unsupported_fields: completion. No convergence. No product or live changes.",
+    "completed_at": "2026-12-17T16:35:48.260719140Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

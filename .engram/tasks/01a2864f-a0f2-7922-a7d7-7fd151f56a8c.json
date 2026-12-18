@@ -1,0 +1,32 @@
+{
+  "id": "01a2864f-a0f2-7922-a7d7-7fd151f56a8c",
+  "external_ref": null,
+  "title": "Defer a peer edit held by an active run during ordinary merge and publish independent work",
+  "outcome": "An open acceptance run can wait for an independent correction to reach the receiving store without blocking that correction in a divergent ordinary sync. Preserve the active task locally, the peer edit in shared history, and the real dependency barriers.",
+  "acceptance": [
+    "Use two isolated local stores and the current published CLI to reproduce a fresh divergent ordinary merge. Acceptance A remains engaged with a holder, named root and evidence after its tests finish, and needs correction B to land and be installed before A can close. The peer edits A. Demonstrate that independent B reaches the receiving store under its original UUID before A is released or completed, without a second completion.",
+    "Defer A locally with the existing pending state. Preserve its local state, run ID, claim ID and fence, evidence, unreconciled local changes, both histories and the pending peer edit. Do not export a stale A. After normal resolution converge on retry with no duplicate commit.",
+    "Determine independence by actual task and graph effects. Keep the admission barrier when edits cannot be separated and identify the blocking relation and affected IDs. A workflow dependency alone does not establish a data dependency.",
+    "Report held and published outcomes separately, with truthful status, identifiers and a content-free cause on stderr. Preserve strict full application and no-push behavior, including the existing concurrent-claim strict regression. Use synthetic local data only, without a live retry, TTL workaround, forced release or manual publication."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "agent-experience",
+    "area-storage",
+    "task-sync",
+    "termal-reported"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

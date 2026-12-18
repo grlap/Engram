@@ -1,0 +1,29 @@
+{
+  "id": "01a2870d-4811-7500-b6ea-2fbd548740cb",
+  "external_ref": null,
+  "title": "Require a confirmed rejection before retrying a deferred task-sync push",
+  "outcome": "Use the same Git porcelain result to report a deferred push and decide whether it can be retried.",
+  "acceptance": [
+    "A mixed success and rejection for one ref in a failed deferred push leaves publication unknown and launches no automatic retry.",
+    "A single matching rejection with a recognized retryable cause still permits the existing bounded retry.",
+    "Ordinary pushes without deferral retain their current behavior."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

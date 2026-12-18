@@ -22,12 +22,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a1e0e5-aa30-70f1-876a-89709bab749b",
   "child_requirement": "optional",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Routine reads on the same connection suppress an unchanged background claim lapse after its first successful report. Notes on other work stay quiet. Focused and explicitly requested items retain expiry guidance, and next --peek restores visibility without advancing delivery.",
+    "completed_at": "2026-12-17T19:08:07.849696973Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

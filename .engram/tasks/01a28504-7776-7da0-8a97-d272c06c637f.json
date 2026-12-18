@@ -1,0 +1,28 @@
+{
+  "id": "01a28504-7776-7da0-8a97-d272c06c637f",
+  "external_ref": null,
+  "title": "Keep a late MCP search from repeating a newer lapsed-claim reminder",
+  "outcome": "Preserve first visibility and the warning on each read snapshot while keeping an older completion from replacing the newer background warning remembered on that connection.",
+  "acceptance": [
+    "With live focus C, prepare a search that sees lapsed A. Let B lapse, accept B on a routine read, then finish the older search. A later routine read must omit unchanged B. Exercise this deterministically with controlled timestamps and explicit receipt ordering.",
+    "Keep focus, explicit target, recovery, failed-read and changed-claim behavior intact. Avoid permanently suppressing genuine later changes when the most recent lapsed item is released."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "agent-experience",
+    "context-recovery"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,38 @@
+{
+  "id": "01a284ea-e9e2-7ac1-ad56-af150ef495f7",
+  "external_ref": null,
+  "title": "Allow strict sync to use the configured Git SSH destination in SCP form",
+  "outcome": "Let the recovery operator use --require-full-apply --json with the same named remote and exact configured Git SSH destination supported by ordinary sync. Preserve publication safety and give a content-free reason when the operation refuses.",
+  "acceptance": [
+    "An isolated existing Git fixture with an SCP-style SSH destination and a noninteractive test double reproduces strict address refusal on the base and demonstrates observation and successful strict publication through the configured transport on the corrected input. No live connection or endpoint translation.",
+    "Incomplete application results in zero push attempts. Strict capture, dispatch, continuation and retry retain the exact destination, application, publication, pinning and recovery guarantees. The separate HTTPS-only explicit exchange remains unchanged.",
+    "Remaining refusals explain the actual failing step and reason on stderr without disclosing content. JSON receipts, exit status, application, publication, push attempts and identifiers reflect what actually happened."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "agent-experience",
+    "area-storage",
+    "strict-sync",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Strict sync supports the documented SCP-style SSH subset with the configured named remote and exact destination. Partial application prevents publication. Safe refusal diagnostics identify the failed step and known rejection category while retaining accurate receipts.",
+    "completed_at": "2026-12-17T20:04:21.191784752Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

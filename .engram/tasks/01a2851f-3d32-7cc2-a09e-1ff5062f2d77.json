@@ -1,0 +1,28 @@
+{
+  "id": "01a2851f-3d32-7cc2-a09e-1ff5062f2d77",
+  "external_ref": null,
+  "title": "Restore the preserved local ref in strict sync retry-limit guidance",
+  "outcome": "Help an operator locate a preserved local commit when strict sync exhausts its retries. Retain the final step and category without exposing remote details.",
+  "acceptance": [
+    "After the retry limit, the operator can identify the local sync ref for the preserved commit, consistent with ordinary sync guidance, without disclosing raw transport details or a remote address.",
+    "Keep exact launch accounting, settlement and retry behavior. Extend the existing deterministic lease-exhaustion case."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 1,
+  "labels": [
+    "agent-experience",
+    "area-storage"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,37 @@
+{
+  "id": "01a28608-4643-75b3-89d8-30adcff3c1a8",
+  "external_ref": null,
+  "title": "Resolve distinct task completions explicitly after a clean Git merge on a completed base",
+  "outcome": "When the shared base and local task have completion A and the incoming task has completion B, turn an ordinary clean-merge refusal into one explicit text decision. Carry the decision to both stores without reopening completed work or changing native evidence.",
+  "acceptance": [
+    "With no applicable prior decision, identify the exact refused UUID, reason and conflict ID, expose both originals in the existing isolation, and require an explicit --resolve-conflict decision choosing either parent’s actor and completed_at together. Preserve independent edits, leave validation neighbours unselected, and respect any prior applicable decision.",
+    "Record the choice on the normal merge. Ordinary receipt including fast-forward must apply the choice even for a byte-identical parent result, with no repeat decision, second done or manual push. Preserve native seals, history, evidence, stale-input checks and publication fences.",
+    "Exercise both winners separately from A/A/B in two isolated stores, covering refusal without implicit acceptance, text resolution, push, peer receipt, shared completion, unchanged seals and clean repeats on both without a new data commit. Exercise resume of a 1319054b saved comparison or document the precise missing inputs. Use synthetic data only."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Ordinary sync now presents the refused completion after a clean divergent merge on a completed base. One explicit text choice selects a parent identity and reaches the other store on normal sync, preserving independent edits, seals and history.",
+    "completed_at": "2026-12-18T02:18:14.863125041Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

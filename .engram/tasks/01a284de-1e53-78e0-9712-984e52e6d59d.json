@@ -1,0 +1,37 @@
+{
+  "id": "01a284de-1e53-78e0-9712-984e52e6d59d",
+  "external_ref": null,
+  "title": "Apply one explicit completion choice across both stores during ordinary task sync",
+  "outcome": "When two stores complete one shared task independently, let an agent explicitly select either observed completion in the existing conflict flow. Carry that shared planning decision through Git to the other store without a second agent choice. Preserve local completion history and verification on each host.",
+  "acceptance": [
+    "Resolve only the named task against the actual conflicting parents, preserving the chosen actor and completion time together, permitted text edits and unrelated changes. Unchosen identity changes still refuse. Failed or stale choices stay recoverable without publication.",
+    "A receiving ordinary sync, including a fast-forward to the resolved merge, recognizes the exact decision even for an unchanged parent choice. A generic merge subject or parent count confers no decision. Both stores retain native completion, seals, evidence and verification credit while comparison and export use the selected shared completion across reopen.",
+    "Exercise separate local and incoming choices from a common open task completed independently on two isolated stores. Verify first conflict, explicit resolution, publication, ordinary receipt, repeated sync on both sides with no new data commit or pending conflict, byte-identical native seals and refusal of an unchosen identity change."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "greg-directed",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Ordinary sync now carries one explicit parent completion choice to both stores while preserving native history, seals and verification. Invalid choices fail before publication with scoped retry diagnostics. Landed and verified on 913916f2. Isolated two-store tests and WinB FULL passed. No live exchange.",
+    "completed_at": "2026-12-17T20:59:13.265402229Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

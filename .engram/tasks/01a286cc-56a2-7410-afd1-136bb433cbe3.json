@@ -1,0 +1,29 @@
+{
+  "id": "01a286cc-56a2-7410-afd1-136bb433cbe3",
+  "external_ref": null,
+  "title": "Release the decoded task tree early on merges ineligible for fresh deferral",
+  "outcome": "Keep the decoded merge snapshot alive only where ordinary sync may need it to establish independence of a direct run hold.",
+  "acceptance": [
+    "When fresh deferral is excluded, including strict, prepare-only and conflict recovery merges, the decoded tree is released before memory publication checks and SQLite import.",
+    "Eligible fresh ordinary merges still use the validated candidate for graph checks without another full snapshot read.",
+    "Existing strict, no-push, recovery and ordinary active-run scenarios retain their admission and publication outcomes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
