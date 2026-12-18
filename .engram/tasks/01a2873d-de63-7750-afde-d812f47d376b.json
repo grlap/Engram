@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published change-driven Git metadata validation for ordinary divergent task sync. At 200 and 2,000 tasks the exact landed candidate examined 3 task entries and requested 15 object metadata records in preparation, then 2 entries and 12 requests during merged-result admission. The two-store test preserved both independent edits and resolved a competing edit through the existing conflict flow. Exact focused 7/7, WinB FULL 10/10 and Central readiness 7/7. Independent acceptance passed both criteria.",
+    "completed_at": "2026-12-18T19:29:58.638024200Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
