@@ -1,0 +1,31 @@
+{
+  "id": "01a28b78-7bf0-70b3-a44a-522ad335e5d5",
+  "external_ref": null,
+  "title": "Route conflicting changes to completed-task acceptance through the existing sync resolver",
+  "outcome": "An agent using ordinary Engram sync can identify and resolve the actual conflict in a completed task’s criteria or bindings. Preserve both histories. Let uncontested edits merge and avoid a second refusal when the agent confirms the result.",
+  "acceptance": [
+    "Reproduce the observed strict merge refusal and resume on isolated stores with a completed task and unrelated comparison rows. The first refusal identifies the exact task, reason, phase and supported continuation on stderr without leaking other tickets or pushing an unresolved result. Use the same typed task decision for equivalent fast-forward and merge facts.",
+    "The existing resolver accepts the selected criteria and matching bindings on a completed task, including keeping the local version, accepting the incoming version or reconciling both. A saved validation conflict can be resumed and identify the offending task. The writer applies the selected shared state without reopening or repeating completion, or attributing old local evidence to a different revision.",
+    "Demonstrate convergence through publication and peer receive. A second unchanged sync creates no duplicate change. Retain strict and no-push guarantees and preserve independent edits. Reuse existing fixtures and avoid a new scan over all tasks."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "pre-coordination",
+    "refactor",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Duplicate created concurrently with the first required refactor item w-375c145f080f, which is retained in full. No execution or acceptance scope removed.",
+  "completion": null
+}

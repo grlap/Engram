@@ -1,0 +1,29 @@
+{
+  "id": "01a28b73-0fdb-7952-b63c-0a226cbaca54",
+  "external_ref": null,
+  "title": "WinB backup test reports SQLite CannotOpen on clean published Engram master",
+  "outcome": "Determine why the WinB backup test fails on the published base, and verify the expected backup behavior in a registered run without relaxing the test.",
+  "acceptance": [
+    "Identify the failing fixture operation and path condition from an attributed observation on a clean published base.",
+    "The original backup test passes on a supported Windows launcher path with its behavioral assertions intact."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "gate-failure",
+    "post-drain",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
