@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the current-only saved-comparison documentation correction. The canonical skill and Git task-sync guide remove the pre-upgrade missing-original-paths recipe and retain current task resolution, preserve-edits recovery, original options, privacy, holds, strict and manual boundaries. The exact two-file Markdown R2 on published fast-forward Resolver passed both original static reviews, exact wording review and final Git comparison; at publication its exact Central CLI passed 7/7 readiness. Independent acceptance 115ea4bd5bb041538b7eb67ba86437be passed both criteria on the published clean input. TermAl's author received the verified published commit, skill subtree and skill, guide and manual blobs.",
+    "completed_at": "2026-12-18T03:40:27.559223300Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

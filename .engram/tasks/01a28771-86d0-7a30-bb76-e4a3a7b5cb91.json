@@ -1,0 +1,28 @@
+{
+  "id": "01a28771-86d0-7a30-bb76-e4a3a7b5cb91",
+  "external_ref": null,
+  "title": "Resolve verified Clippy advisories from the decision lookup Windows gate",
+  "outcome": "Clear actionable Clippy diagnostics on the decision lookup contribution while preserving task-sync behavior and test coverage. Keep earlier advisories in their existing scopes.",
+  "acceptance": [
+    "Reconcile the original Windows diagnostics with the affected files and the recorded base, and clear the advisories attributable to this contribution on the current input.",
+    "Run the relevant Clippy and focused decision lookup or task-sync checks on the fixed committed input without reducing coverage."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "clippy",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

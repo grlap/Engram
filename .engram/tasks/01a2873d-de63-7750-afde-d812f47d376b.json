@@ -1,0 +1,31 @@
+{
+  "id": "01a2873d-de63-7750-afde-d812f47d376b",
+  "external_ref": null,
+  "title": "Avoid scanning every task’s Git metadata when ordinary sync merges divergent histories",
+  "outcome": "After a shared sync, two hosts editing different tasks should merge through ordinary engram sync without Engram walking the metadata of every unchanged task. Use Git’s change information and the existing recorded basis. Keep the command and conflict workflow unchanged.",
+  "acceptance": [
+    "Exercise ordinary engram sync after a shared basis with one independent task edit per host. Count task entries examined and object metadata requested by Engram across divergent merge preparation and result validation, including batches, at 200 and 2,000 tasks. Record the baseline and demonstrate that unchanged tasks no longer cause a full metadata pass at either size. Count entries, not just Git process starts.",
+    "Both edits survive the ordinary merge and reach the other store on sync. A competing edit still goes through the existing conflict and resolve flow. Preserve existing limits and error reporting without a new user preflight."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 0,
+  "labels": [
+    "Critical",
+    "area-storage",
+    "greg-directed",
+    "performance",
+    "sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
