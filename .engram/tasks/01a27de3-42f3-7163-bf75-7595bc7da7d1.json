@@ -1,0 +1,30 @@
+{
+  "id": "01a27de3-42f3-7163-bf75-7595bc7da7d1",
+  "external_ref": null,
+  "title": "Persist authored memory-merge shared predecessor so superseded selections refuse on the author host",
+  "outcome": "A host that authors a compared project-memory merge over an earlier common ancestor durably retains its chosen shared predecessor so reimporting or re-exporting a superseded branch cannot silently rewrite the merge revision's portable predecessor bytes.",
+  "acceptance": [
+    "Authored compared memory merges record or bind their chosen shared predecessor durably without mutating immutable canonical memory versions or corrupting ordinary subsequent local revisions.",
+    "Reimporting or re-exporting an older superseded selection on a merge author host (both positional `[r1, A, M1]` and non-positional `[r1, b_losing, M0, A, M1]`) refuses instead of treating the superseded selection as a duplicate or re-emitting M1 with a different shared predecessor.",
+    "Ordinary subsequent untagged local revisions after a published head (`[r1, M0, A, B]`) continue to import `[r1, M0, A]` as duplicate and export `[r1, M0, A, B]` cleanly."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "area-storage",
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

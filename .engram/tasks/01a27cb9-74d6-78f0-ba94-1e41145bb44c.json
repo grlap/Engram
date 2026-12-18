@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published Skills over MCP in 146719cf. A compatible client discovers engram-use metadata and the package version, then retrieves the canonical skill and relative manual under that same revision. Read-only delivery uses only the published package, preserves the consumer fixture, rejects stale and unlisted URIs, and retains existing tools-only and local import routes. All four revision-one criteria linked. Exact landed DL560 102/102 and links PASS and Windows B FULL 10/10 + 3/3 passed; Central installation ready 7/7 per Merger.",
+    "completed_at": "2026-12-17T05:33:07.734074677Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

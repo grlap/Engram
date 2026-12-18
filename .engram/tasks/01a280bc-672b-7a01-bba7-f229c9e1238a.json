@@ -1,0 +1,27 @@
+{
+  "id": "01a280bc-672b-7a01-bba7-f229c9e1238a",
+  "external_ref": null,
+  "title": "Document project and attribution refusals for task-sync basis",
+  "outcome": "Explain the operator actions for two content-free refusals before a basis can be read.",
+  "acceptance": [
+    "Explain project_selection_failed and invalid_attribution beside the existing store failure guidance, with remedies for marker/home selection and actor/session input consistent with both output modes."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "docs",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

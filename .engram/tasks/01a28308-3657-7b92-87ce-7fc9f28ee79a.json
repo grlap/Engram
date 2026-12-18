@@ -1,0 +1,38 @@
+{
+  "id": "01a28308-3657-7b92-87ce-7fc9f28ee79a",
+  "external_ref": null,
+  "title": "Prepare an isolated Windows MCP probe for idle-reader memory release",
+  "outcome": "Provide the exact disposable diagnostic input on published 90e4b14f for one synthetic WinB run using the original reuse-side workload and explicit idle-reader close.",
+  "acceptance": [
+    "The disposable input is exact and separate from the published product. The same synthetic MCP PID records pager-cache use before a confirmed idle connection close and default heap Commit and private bytes before and after, without an intervening reopen. Missing values are reported as unavailable.",
+    "The private transfer records source identities, original reuse-side settings, exact command and local validation. A native WinB run is separately scheduled by Central."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "diagnostics",
+    "greg-directed",
+    "mcp",
+    "test-only"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "completed",
+  "parent_id": "01a27ce7-eedc-7c43-ab6a-b2d88ba4195f",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": {
+    "summary": "Delivered the exact disposable 25ffbfaa idle-reader diagnostic and the one Central-scheduled WinB observation. Same PID 6784, 214 calls and traces, successful confirmed close and EOF without another work request. Before close: SQLite pager-cache usage 2,838,571 B. Default ProcessHeap Commit remained 6,025,216 B and process private bytes fell by 3,436,544 B. Original evidence 9c62ddcc7aaf45a7b8503c6374dfec39; no additional run or release. Own author-test ref deleted and confirmed absent, 0f01323e2ddf4463af5b88c869062569. Main C3 remains open for the Architect, local parent note 142642fdaf774f9cb757fc86a2a88eaa.",
+    "completed_at": "2026-12-17T08:54:23.207591083Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
+}

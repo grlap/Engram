@@ -1,0 +1,29 @@
+{
+  "id": "01a27e56-6a55-7c92-8da0-f398394027a8",
+  "external_ref": null,
+  "title": "Clean up MCP C1 Round 7 Low admission and blocking-pool test nits",
+  "outcome": "Clean up the four non-blocking Low review findings deferred from standalone Engram MCP C1 Round 7 (b96720dd7e21b939ef639ded5af7381b38bbc208).",
+  "acceptance": [
+    "src/mcp/search.rs removes the redundant pre-child_token is_closed() check and unused Default impl for Searches (keeping Default for SyncCalls cfg(test)-only).",
+    "src/bin_support/mcp.rs blocking-pool cap test derives its counts from RUNTIME_MAX_BLOCKING_THREADS and counts runtime thread starts without waiting for the expected cap before releasing the burst.",
+    "MCP search-worker routing is single-sourced or verified exhaustively against every blocking_search caller in src/mcp/tools.rs."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "area-mcp",
+    "review-followup"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

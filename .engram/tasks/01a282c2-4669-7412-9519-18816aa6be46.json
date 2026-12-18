@@ -1,0 +1,31 @@
+{
+  "id": "01a282c2-4669-7412-9519-18816aa6be46",
+  "external_ref": null,
+  "title": "Measure Windows ProcessHeap in the synthetic MCP diagnostics child",
+  "outcome": "Add a test-only in-process adapter for the existing MCP diagnostic harness. Enable comparable ProcessHeap snapshots for the corrected reuse candidate and its exact parent, without affecting the production server or timed requests.",
+  "acceptance": [
+    "Only the harness-owned measured synthetic MCP child samples its own default Windows ProcessHeap at existing phase boundaries outside timed requests. Report allocated, committed and reserved bytes when available, and explicit unknowns for unavailable ProcessHeap and separate SQLite cache observations.",
+    "The parent and the corrected, verified reuse input can receive the same diagnostic instrumentation. Retain exact input identities and focused evidence, then hand the supported test ref and scope to the Central Merger for the existing Windows B window."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "task",
+  "priority": 0,
+  "labels": [
+    "area-storage",
+    "diagnostics",
+    "greg-directed",
+    "mcp",
+    "windows"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "cancelled",
+  "parent_id": "01a27ce7-eedc-7c43-ab6a-b2d88ba4195f",
+  "child_requirement": "optional",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": "Unused diagnostic-only adapter R4 1523a97e per Engram::Architect #44–45 and Central acceptance decision 0055f6c8b1364263a33c3de2701d7e5e. No Windows numerical smoke or adapter A/B. Author-test ref deletion confirmed in afb865fabf8c45f89c256a3f0895be1c. Existing WinB A/B and remaining retention question belong to the open parent; assessment ee1bf5c0d642485eb3844adc49550b5a.",
+  "completion": null
+}

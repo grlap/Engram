@@ -1,0 +1,27 @@
+{
+  "id": "01a27fb4-3061-7e63-85e7-38d8fa1c100c",
+  "external_ref": null,
+  "title": "Detect invalid embedded Engram skill metadata before release",
+  "outcome": "Make invalid embedded engram-use frontmatter observable during the release or supported diagnostic workflow, so a future metadata edit cannot quietly remove Skills discovery.",
+  "acceptance": [
+    "A malformed embedded package produces an explicit diagnostic or fails a supported release check before consumers silently lose interactive Skills discovery.",
+    "Verification exercises observable metadata and discovery behavior without pinning Markdown prose or hashing files on disk."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 2,
+  "labels": [
+    "mcp"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

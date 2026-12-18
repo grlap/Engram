@@ -1,0 +1,28 @@
+{
+  "id": "01a27e2f-fdd9-74b3-b6eb-9a81ca516058",
+  "external_ref": null,
+  "title": "Report pending selective planning during published conflict recovery",
+  "outcome": "Report pending selective planning during published conflict recovery",
+  "acceptance": [
+    "Recover a published resolution while an unrelated preview is pending and expose the selection UUID and retry guidance without relaxing unresolved conflicts, active execution, memory or pre-publication guards.",
+    "Exercise recovery through the current ordinary sync orchestrator including the no-push policy and held export dependencies."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

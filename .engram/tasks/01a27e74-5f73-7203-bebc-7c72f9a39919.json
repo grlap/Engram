@@ -1,0 +1,28 @@
+{
+  "id": "01a27e74-5f73-7203-bebc-7c72f9a39919",
+  "external_ref": null,
+  "title": "Report all pending retirement targets of a deferred incoming memory key",
+  "outcome": "Report all pending retirement targets of a deferred incoming memory key",
+  "acceptance": [
+    "When distinct revisions of one incoming key target two or more selection-held tasks, the receipt identifies all missing targets and each affected task detail names the key.",
+    "The key waits until every target is admitted, then applies on the next retry even with unchanged memory files. Invalid identities and conflicting histories still refuse."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

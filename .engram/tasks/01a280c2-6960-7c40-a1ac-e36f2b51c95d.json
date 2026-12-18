@@ -1,0 +1,25 @@
+{
+  "id": "01a280c2-6960-7c40-a1ac-e36f2b51c95d",
+  "external_ref": null,
+  "title": "Document incoming-only task changes blocked by a live run in the task_sync_active_run entry",
+  "outcome": "Operators can identify temporary holds even when only the peer edited the held task.",
+  "acceptance": [
+    "Describe both incoming-only changes and unpublished edits under task_sync_active_run in docs/features/task-planning-text.md. Retain release-and-retry guidance for the original sync command.",
+    "Check the entry against the concurrent claim and restoration fixtures by inspection. No Markdown-pinning tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

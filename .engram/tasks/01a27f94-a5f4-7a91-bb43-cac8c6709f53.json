@@ -1,0 +1,28 @@
+{
+  "id": "01a27f94-a5f4-7a91-bb43-cac8c6709f53",
+  "external_ref": null,
+  "title": "Recover a conflicting task-sync replay locally when a private merge with a removal precedes SQLite",
+  "outcome": "Let the host reconcile competing peer edits after an interrupted private merge containing a removal without requiring a compatible successor from the peer.",
+  "acceptance": [
+    "Reproduce a private ref update followed by interruption before SQLite commit and an incompatible peer advance. Offer local editable recovery with original operands while preserving pending choices, pins, and unpublished changes.",
+    "Check the SQLite basis and current Git refs before any mutation. Prove no premature retirement or remote publication and convergence on resume."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

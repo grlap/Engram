@@ -1,0 +1,29 @@
+{
+  "id": "01a280fa-691c-7070-b3bc-df15df24afab",
+  "external_ref": null,
+  "title": "Follow up Round 10 Low docs and cost-test refinements for live ls pagination",
+  "outcome": "Align public ls filter naming in live-pagination docs and tighten two catalog cost test assertions from Round 10 review Lows.",
+  "acceptance": [
+    "docs/features/local-work-model.md and docs/shipped.md use the public --mine spelling (referencing assigned_to/held_by only as internal query fields) when describing note-search post-filter eligibility bounds.",
+    "The ParentReady scoped ready fixture in src/storage/work/query/catalog/tests/label_cost.rs either accurately describes the early band-probe path or reaches the window cap to exercise the ParentReady lockstep path.",
+    "The growing-source-band crossing check in ready_continuation_crossing_into_large_priority_band_stays_page_proportional directly bounds step growth relative to the added emitted rows (or verifies fallback drive selection)."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "docs"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

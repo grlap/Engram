@@ -20,12 +20,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed strict task-sync publication with --require-full-apply. Sync confirms complete application of the exact candidate and validates the bound destination before launching Git. Retries retain the obligation and uncertain attempts block publication. Local preparation and ordinary independent partial publication remain supported.",
+    "completed_at": "2026-12-17T03:44:49.966692194Z",
+    "actor": {
+      "actor_id": "dev/codex",
+      "actor_kind": "agent"
+    }
+  }
 }

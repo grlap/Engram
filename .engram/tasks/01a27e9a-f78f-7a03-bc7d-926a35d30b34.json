@@ -1,0 +1,25 @@
+{
+  "id": "01a27e9a-f78f-7a03-bc7d-926a35d30b34",
+  "external_ref": null,
+  "title": "Avoid repeating a checkout conflict when its local operand omits earlier SQLite planning",
+  "outcome": "Avoid repeating a checkout conflict when its local operand omits earlier SQLite planning",
+  "acceptance": [
+    "With an attached deletion, a divergent peer edit and a governing local change on the same task before sync, preserve all three inputs and give a usable resolution or an actionable refusal before opening the editor.",
+    "Verify an actual edit after opening still invalidates a stale choice and that cancellation preserves the files."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

@@ -1,0 +1,28 @@
+{
+  "id": "01a28135-6f9a-7e82-8c57-bf92cd5a5593",
+  "external_ref": null,
+  "title": "Use Skills frontmatter metadata for the SKILL.md resource listing",
+  "outcome": "Make the ordinary resources/list SKILL.md descriptor use the name and description recommended by SEP-2640 without changing URIs, bytes or the Skills manifest.",
+  "acceptance": [
+    "On a compatible MCP connection, resources/list gives the SKILL.md resource its frontmatter name and description while supporting file descriptors and revisioned URIs keep working."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "mcp",
+    "skills",
+    "specification"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

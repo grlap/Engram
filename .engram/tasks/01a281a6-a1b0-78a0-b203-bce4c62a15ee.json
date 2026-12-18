@@ -1,0 +1,28 @@
+{
+  "id": "01a281a6-a1b0-78a0-b203-bce4c62a15ee",
+  "external_ref": null,
+  "title": "Avoid blocking unrelated reftable updates during strict sync writer contention",
+  "outcome": "Limit the time Git refs are reserved while strict sync waits for the store writer. Preserve the full operation budget and the local checks through native launch.",
+  "acceptance": [
+    "Exercise concurrent store writer admission with deterministic synchronization. Show unrelated reftable updates can proceed during a prolonged store wait and stale local refs cannot authorize publication.",
+    "Keep the existing writer policy and operation budget. Do not hold a SQLite writer across a network wait or add timer-based tests."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "bug",
+  "priority": 3,
+  "labels": [
+    "area-storage",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

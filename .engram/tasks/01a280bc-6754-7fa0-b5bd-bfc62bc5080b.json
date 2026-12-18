@@ -1,0 +1,27 @@
+{
+  "id": "01a280bc-6754-7fa0-b5bd-bfc62bc5080b",
+  "external_ref": null,
+  "title": "Check task-sync basis error attribution when integrating shared CLI setup",
+  "outcome": "Preserve correct error attribution where task-sync basis and the separately owned sync push barrier share CLI setup.",
+  "acceptance": [
+    "Trace the actual combined dispatch. Keep invalid_attribution specific to attribution failures and exclude sync-only checks from basis. Record a no-change decision if no other error can reach the mapping."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "cli",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
