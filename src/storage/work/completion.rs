@@ -924,6 +924,29 @@ impl SqliteStore {
             created_at: request.completed_at,
         };
         append_work_event(&transaction, &event)?;
+        if super::decision::item_has_decisions_on(&transaction, &item)? {
+            let summary = match seal.checkpoint.as_ref() {
+                Some(cp) => {
+                    load_typed_work_object::<crate::WorkCheckpoint>(
+                        &transaction,
+                        cp,
+                        "work_checkpoint",
+                    )?
+                    .summary
+                }
+                None => "completed".into(),
+            };
+            super::decision::validate_decision_bearing_lifecycle_transition_on(
+                &transaction,
+                &item,
+                None,
+                Some(crate::task_sync::SharedCompletion {
+                    summary,
+                    completed_at: seal.completed_at,
+                    actor: crate::task_sync::SharedActor::from_actor(&seal.actor),
+                }),
+            )?;
+        }
         let updated_projected = transaction.execute(
             "UPDATE work_native_completion_counts
              SET native_completed = native_completed + 1
@@ -2064,6 +2087,23 @@ fn append_control_typed_evidence_on(
             projection.components_json.as_deref(),
         ],
     )?;
+    match projection.kind {
+        WorkEvidenceKind::Verification => {
+            super::sync_projections::record_fixed_note_exclusion_on(
+                transaction,
+                item.work_id,
+                "host verification",
+            )?;
+        }
+        WorkEvidenceKind::Environment => {
+            super::sync_projections::record_fixed_note_exclusion_on(
+                transaction,
+                item.work_id,
+                "environment",
+            )?;
+        }
+        WorkEvidenceKind::Generic | WorkEvidenceKind::Imported => {}
+    }
     let positions = append_to_work_feeds(
         transaction,
         &item.project_id,

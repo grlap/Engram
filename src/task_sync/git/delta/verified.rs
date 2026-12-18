@@ -51,7 +51,33 @@ pub(crate) struct GitTaskConflict {
     held: Option<Box<GitTaskConflict>>,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct TerminalGitTaskConflict {
+    task: WorkId,
+    operands_omitted: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held: Option<Box<TerminalGitTaskConflict>>,
+}
+
 impl GitTaskConflict {
+    /// Returns an inline-safe metadata-only projection for terminal
+    /// `git_task_conflicts=` output across every conflicting task (including
+    /// legacy tasks and nested `held` comparisons), with zero payload sniffing
+    /// and zero task document content (titles, outcomes, notes, or decision
+    /// bodies). Exact operands remain in isolated conflict worktree files and
+    /// explicit private `--comparison-dir` output.
+    pub(crate) fn for_terminal_json(&self) -> TerminalGitTaskConflict {
+        TerminalGitTaskConflict {
+            task: self.task,
+            operands_omitted: "metadata_only",
+            held: self
+                .held
+                .as_deref()
+                .map(Self::for_terminal_json)
+                .map(Box::new),
+        }
+    }
+
     /// A clean text merge can still violate a document constraint (e.g.
     /// criterion positions) or a relationship between tasks. There are no
     /// unmerged stages, so compare the parents to their base in batches.
@@ -125,6 +151,7 @@ impl GitTaskConflict {
                                 || a.blockers != b.blockers
                                 || a.external_ref != b.external_ref
                                 || a.notes != b.notes
+                                || a.decisions != b.decisions
                                 || a.activity != b.activity
                         }
                         _ => true,
@@ -1155,5 +1182,80 @@ mod selection_limit_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn terminal_conflict_always_emits_metadata_only_across_decision_legacy_and_nested_held_rows() {
+        let sentinel = "SECRET_ESCAPED_DECISION_BODY";
+        let malformed = format!(
+            "{{\"title\":\"Peer edit\",\"\\u0064ecisions\":[{{\"body\":\"{sentinel}\"}}],}}"
+        );
+        let malformed_conflict = GitTaskConflict {
+            task: WorkId::new(),
+            base: None,
+            local: Some(malformed),
+            incoming: Some("{\"title\":\"Local edit\"}".into()),
+            held: None,
+        };
+        let encoded_malformed =
+            serde_json::to_string(&malformed_conflict.for_terminal_json()).unwrap();
+        assert!(!encoded_malformed.contains(sentinel), "{encoded_malformed}");
+        assert!(
+            !encoded_malformed.contains("Peer edit") && !encoded_malformed.contains("Local edit"),
+            "malformed conflict must emit metadata only: {encoded_malformed}"
+        );
+        assert!(encoded_malformed.contains("\"operands_omitted\":\"metadata_only\""));
+
+        let nested_held_conflict = GitTaskConflict {
+            task: WorkId::new(),
+            base: Some("{\"title\":\"Outer base\"}".into()),
+            local: Some(format!(
+                "{{\"title\":\"Outer local\",\"decisions\":[{{\"body\":\"{sentinel}\"}}]}}"
+            )),
+            incoming: Some("{\"title\":\"Outer incoming\"}".into()),
+            held: Some(Box::new(GitTaskConflict {
+                task: WorkId::new(),
+                base: Some("{\"title\":\"Held base title\"}".into()),
+                local: Some("{\"title\":\"Held local title\"}".into()),
+                incoming: Some("{\"title\":\"Held incoming title\"}".into()),
+                held: None,
+            })),
+        };
+        let encoded_nested =
+            serde_json::to_string(&nested_held_conflict.for_terminal_json()).unwrap();
+        assert!(!encoded_nested.contains(sentinel), "{encoded_nested}");
+        for prose in [
+            "Outer base",
+            "Outer local",
+            "Outer incoming",
+            "Held base title",
+            "Held local title",
+            "Held incoming title",
+        ] {
+            assert!(
+                !encoded_nested.contains(prose),
+                "nested held row must emit metadata only: {encoded_nested}"
+            );
+        }
+        assert!(encoded_nested.contains("\"held\":{\"task\":"));
+        assert!(encoded_nested.contains("\"operands_omitted\":\"metadata_only\""));
+
+        // Legacy non-decision conflicts ALSO emit metadata only inline with zero content.
+        let legacy_conflict = GitTaskConflict {
+            task: WorkId::new(),
+            base: Some("{\"title\":\"Base legacy\"}".into()),
+            local: Some("{\"title\":\"Local legacy edit\"}".into()),
+            incoming: Some("{\"title\":\"Peer legacy edit\"}".into()),
+            held: None,
+        };
+        let encoded_legacy = serde_json::to_string(&legacy_conflict.for_terminal_json()).unwrap();
+        for prose in ["Base legacy", "Local legacy edit", "Peer legacy edit"] {
+            assert!(
+                !encoded_legacy.contains(prose),
+                "legacy conflict must emit metadata only inline: {encoded_legacy}"
+            );
+        }
+        assert!(encoded_legacy.contains(&legacy_conflict.task.0.to_string()));
+        assert!(encoded_legacy.contains("\"operands_omitted\":\"metadata_only\""));
     }
 }

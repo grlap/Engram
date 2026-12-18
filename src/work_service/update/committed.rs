@@ -16,6 +16,7 @@ pub(crate) struct CommittedMutation {
     pub(crate) evidence: ObjectId,
     pub(crate) checkpoint: Option<ObjectId>,
     pub(crate) non_holder: bool,
+    pub(crate) decision: bool,
     pub(crate) phase: &'static str,
 }
 
@@ -32,6 +33,7 @@ impl CommittedMutation {
             evidence: capture.evidence.clone(),
             checkpoint: capture.checkpoint.clone(),
             non_holder: capture.non_holder,
+            decision: capture.decision,
             phase: "response_projection",
         });
     }
@@ -48,9 +50,11 @@ impl CommittedMutation {
         receipt: &WorkMutationReceipt,
         evidence: &WorkMutationReceipt,
         non_holder: bool,
+        decision: bool,
     ) -> Result<(), StoreError> {
         let capture = WorkNoteCapture {
             non_holder,
+            decision,
             evidence: serde_json::from_value(evidence.result.clone())?,
             checkpoint: (receipt.result != evidence.result)
                 .then(|| serde_json::from_value(receipt.result.clone()))

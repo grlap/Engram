@@ -502,6 +502,7 @@ fn compare_fields(
         disposal_reason,
         completion,
         notes,
+        decisions,
         activity,
     } = held;
     let reported_completion = incoming.lifecycle == crate::WorkLifecycle::Completed
@@ -606,8 +607,10 @@ fn compare_fields(
         assigned_to: (*assigned_to != incoming.assigned_to).then(|| incoming.assigned_to.clone()),
     };
     let relations = compare_relations(held, incoming);
-    let shared =
-        *notes != incoming.notes || *activity != incoming.activity || shared_completion_changed;
+    let shared = *notes != incoming.notes
+        || *decisions != incoming.decisions
+        || *activity != incoming.activity
+        || shared_completion_changed;
     if unsupported.is_empty()
         && scalar.is_empty()
         && relations.is_empty()

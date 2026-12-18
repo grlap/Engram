@@ -610,6 +610,7 @@ impl SqliteStore {
         super::super::note_index::verify(connection, &mut checked, &mut invalid)?;
         super::super::feed_tasks::verify(connection, &mut checked, &mut invalid)?;
         super::super::open_participation::verify(connection, &mut checked, &mut invalid)?;
+        super::super::sync_projections::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::baseline::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::shared_disposal::verify(connection, &mut checked, &mut invalid)?;
         super::super::task_sync::folder_head::verify(

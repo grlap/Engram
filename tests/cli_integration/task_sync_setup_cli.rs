@@ -2469,6 +2469,7 @@ fn data_init_then_setup_prepare_and_setup_materialize_succeed_on_same_worktree()
             disposal_reason: None,
             completion: None,
             notes: Vec::new(),
+            decisions: Vec::new(),
             activity: BTreeMap::new(),
         }],
     };

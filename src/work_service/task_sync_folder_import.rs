@@ -1956,6 +1956,7 @@ impl LocalWorkService {
                             || before.lifecycle != after.lifecycle
                             || before.blockers != after.blockers
                             || before.notes != after.notes
+                            || before.decisions != after.decisions
                             || before.activity != after.activity
                     }
                     _ => true,
@@ -2048,6 +2049,7 @@ impl LocalWorkService {
             .collect::<BTreeSet<_>>();
         let resolved_ids = resolutions.keys().copied().collect::<BTreeSet<_>>();
         let resolved_parent_arg = resolved_parent.map(|parent| (parent, &resolved_ids));
+        let collect_historical = head.profile.include_notes || !files.is_empty();
         let versions = git::read_legacy_writes(
             repo,
             &head.project_id,
@@ -2056,7 +2058,7 @@ impl LocalWorkService {
             files,
             &selected,
             resolved_parent_arg,
-            head.profile.include_notes,
+            collect_historical,
             GIT_DEADLINE,
         )?;
         for (id, overlap) in resolutions {
@@ -2072,7 +2074,7 @@ impl LocalWorkService {
             .copied()
             .collect::<BTreeSet<_>>();
         let mut uncertain_notes = BTreeMap::<WorkId, BTreeSet<crate::ObjectId>>::new();
-        if head.profile.include_notes && !discarded.is_empty() {
+        if !discarded.is_empty() {
             let store = self.read_store_at(now)?;
             for &id in &discarded {
                 let Some(historical_blobs) = versions.historical.get(&id) else {
@@ -2081,7 +2083,11 @@ impl LocalWorkService {
                 if historical_blobs.is_empty() {
                     continue;
                 }
-                let local = store.task_sync_local_unadmitted_native_notes(&self.project_id, id)?;
+                let local = store.task_sync_local_unadmitted_native_members(
+                    &self.project_id,
+                    id,
+                    head.profile.include_notes,
+                )?;
                 if local.is_empty() {
                     continue;
                 }
@@ -2098,23 +2104,34 @@ impl LocalWorkService {
                     if let Ok(document) = crate::task_sync::parse::<TaskDocument>(bytes)
                         && document.id == id
                     {
-                        for note in document.notes {
-                            if local.contains(&note.id) {
-                                matched_unadmitted.insert(note.id);
+                        if head.profile.include_notes {
+                            for note in document.notes {
+                                if local.contains(&note.id) {
+                                    matched_unadmitted.insert(note.id);
+                                }
+                            }
+                        }
+                        for decision in document.decisions {
+                            if local.contains(&decision.id) {
+                                matched_unadmitted.insert(decision.id);
                             }
                         }
                     }
                 }
                 if !matched_unadmitted.is_empty() {
                     let current = versions.incoming.get(&id).and_then(Option::as_ref);
-                    let current_note_ids: std::collections::HashSet<&crate::ObjectId> = current
+                    let current_ids: std::collections::HashSet<&crate::ObjectId> = current
                         .map_or_default(|task| {
-                            task.notes.iter().map(|present| &present.id).collect()
+                            task.notes
+                                .iter()
+                                .map(|present| &present.id)
+                                .chain(task.decisions.iter().map(|present| &present.id))
+                                .collect()
                         });
                     for note in matched_unadmitted {
-                        if !current_note_ids.contains(&note) {
+                        if !current_ids.contains(&note) {
                             return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-                                "unconfirmed local note {} appeared in Git for task {}; restore it to the task file and import it before removing it in a later commit",
+                                "unconfirmed local note or decision {} appeared in Git for task {}; restore it to the task file and import it before removing it in a later commit",
                                 note.as_str(),
                                 id.0
                             )).into());

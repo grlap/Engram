@@ -128,6 +128,7 @@ fn pending_handoff_words_omit_blocked_holder_actions_and_keep_peer_notes() {
         let error = owner
             .note(
                 &NoteInput {
+                    decision: false,
                     status,
                     work_ref: Some(reference.clone()),
                     text: "Waiting for recipient".into(),
@@ -165,6 +166,7 @@ fn pending_handoff_words_omit_blocked_holder_actions_and_keep_peer_notes() {
     let noted = recipient
         .note(
             &NoteInput {
+                decision: false,
                 status: true,
                 work_ref: Some(reference.clone()),
                 text: "Recipient waiting".into(),

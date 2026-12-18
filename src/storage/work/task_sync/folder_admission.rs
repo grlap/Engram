@@ -84,6 +84,7 @@ pub(super) struct Prospective<'a> {
     /// Snapshots of the validated resolved scope, including added tasks.
     snapshots: HashMap<WorkId, crate::WorkGraphSnapshotItem>,
     notes_included: bool,
+    pub(super) profile: crate::task_sync::progress::ExportProfile,
     /// The peer's shared history can be admitted while the task's local
     /// planning and relations remain part of the effective native graph.
     pub(super) preserve_planning: BTreeSet<WorkId>,
@@ -130,6 +131,10 @@ impl<'a> Prospective<'a> {
             current_roots,
             snapshots,
             notes_included: project.notes_included,
+            profile: crate::task_sync::progress::ExportProfile {
+                include_notes: project.notes_included,
+                origin_machine: None,
+            },
             preserve_planning: BTreeSet::new(),
         }
     }
@@ -304,6 +309,7 @@ fn activity_keys(task: &TaskDocument) -> impl Iterator<Item = (String, String)> 
 /// and new relations, dispose removals in hierarchy postorder, then record
 /// reported outcomes, children before parents. The caller checks
 /// the result against the new membership and records it.
+#[cfg(test)]
 pub(super) fn apply_plan(
     transaction: &rusqlite::Transaction<'_>,
     plan: &DeltaPlan,
@@ -312,7 +318,24 @@ pub(super) fn apply_plan(
     actor: &ActorContext,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Application, StoreError> {
-    let prospective = Prospective::new(current, resolved)?;
+    let profile = crate::task_sync::progress::ExportProfile {
+        include_notes: resolved.project.notes_included,
+        origin_machine: None,
+    };
+    apply_plan_with_profile(transaction, plan, current, resolved, &profile, actor, now)
+}
+
+pub(super) fn apply_plan_with_profile(
+    transaction: &rusqlite::Transaction<'_>,
+    plan: &DeltaPlan,
+    current: &TaskTree,
+    resolved: &TaskTree,
+    profile: &crate::task_sync::progress::ExportProfile,
+    actor: &ActorContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Application, StoreError> {
+    let mut prospective = Prospective::new(current, resolved)?;
+    prospective.profile = profile.clone();
     let origins = if plan.additions().next().is_some() {
         Some(OriginGraph::read(transaction, prospective.project)?)
     } else {
@@ -415,11 +438,35 @@ pub(super) fn apply_on(
         let shared_validation = match &task.delta {
             TaskDelta::Changed(change) if change.shared => {
                 let item = query::load_work_item(transaction, task.id)?;
+                let incoming = prospective.resolved_task(task.id)?;
+                let governing = prospective
+                    .preserve_planning
+                    .contains(&task.id)
+                    .then(|| prospective.current.get(&task.id).copied())
+                    .flatten();
                 Some(super::shared::validate_update(
                     transaction,
                     &item,
-                    prospective.resolved_task(task.id)?,
+                    incoming,
+                    governing,
+                    &prospective.profile,
                     &mut witnessed,
+                ))
+            }
+            TaskDelta::Changed(change) if change.is_applicable() => {
+                let item = query::load_work_item(transaction, task.id)?;
+                let incoming = prospective.resolved_task(task.id)?;
+                let governing = prospective
+                    .preserve_planning
+                    .contains(&task.id)
+                    .then(|| prospective.current.get(&task.id).copied())
+                    .flatten();
+                Some(super::shared::validate_prospective_decision_budget(
+                    transaction,
+                    &item,
+                    incoming,
+                    governing,
+                    &prospective.profile,
                 ))
             }
             _ => None,
@@ -434,6 +481,8 @@ pub(super) fn apply_on(
             } else {
                 [
                     "note_removal",
+                    "decision_removal",
+                    "decision_size_limit",
                     "activity_removal",
                     "activity_rollback",
                     "activity_conflict",
@@ -1386,6 +1435,20 @@ fn admit_addition(
             None,
         )? {
             return collision(format!("note {} is already held", note.id.as_str()));
+        }
+    }
+    for decision in &task.decisions {
+        if super::closure::graph::identities::original_held(
+            transaction,
+            "note",
+            "",
+            decision.id.as_str(),
+        )? || held(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id = ?1)",
+            decision.id.as_str(),
+            None,
+        )? {
+            return collision(format!("decision {} is already held", decision.id.as_str()));
         }
     }
     for key in activity_keys(task) {

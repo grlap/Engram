@@ -2,7 +2,11 @@
 //! compose them with native facts; imports never create executable authority.
 
 use super::{Connection, ObjectId, StoreError, TaskDocument, WorkItem, baseline, origin};
-use crate::task_sync::{TaskSyncRefusal, activity::ActivityMap, notes::SharedNote};
+use crate::task_sync::{
+    TaskSyncRefusal,
+    activity::ActivityMap,
+    notes::{SharedDecision, SharedNote},
+};
 use rusqlite::OptionalExtension;
 use std::collections::BTreeMap;
 
@@ -62,38 +66,67 @@ impl super::SqliteStore {
         })
     }
 
-    /// Returns all native notes on this host for `work` that have not yet been
-    /// admitted into shared planning for `project`, bounded by the local
-    /// store's own native notes for that single task.
-    pub(crate) fn task_sync_local_unadmitted_native_notes(
+    /// Checks a batch of candidate portable planning decision IDs for one task
+    /// inside a single snapshot using keyed decision probes only (never probing
+    /// ordinary `NOTE_OBJECTS` or remote verification associations).
+    pub(crate) fn task_sync_unadmitted_native_decisions(
         &self,
         project: &crate::ProjectId,
         work: crate::WorkId,
+        candidates: &std::collections::BTreeSet<ObjectId>,
+    ) -> Result<Vec<ObjectId>, StoreError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        super::query::on_one_snapshot(&self.connection, |connection| {
+            unadmitted_native_decisions_on(connection, project, work, candidates)
+        })
+    }
+
+    /// Returns all native notes (when `include_notes` is true) and native
+    /// portable planning decisions (always) on this host for `work` that have
+    /// not yet been admitted into shared planning for `project`, bounded by the
+    /// local store's own records for that single task.
+    pub(crate) fn task_sync_local_unadmitted_native_members(
+        &self,
+        project: &crate::ProjectId,
+        work: crate::WorkId,
+        include_notes: bool,
     ) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
         #[cfg(test)]
         LOCAL_UNADMITTED_NOTE_SCANS.with(|count| count.set(count.get().saturating_add(1)));
         super::query::on_one_snapshot(&self.connection, |connection| {
             super::with_origin_scope(connection, || {
-                let mut native_stmt = connection.prepare_cached(&format!(
-                    "SELECT DISTINCT hash FROM ({}) notes",
-                    super::super::notes::NOTE_OBJECTS
-                ))?;
-                let work_str = work.0.to_string();
-                let native_hashes = native_stmt
-                    .query_map([work_str], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
                 let mut unadmitted = std::collections::BTreeSet::new();
-                for hash in native_hashes {
-                    let note = ObjectId::from_stored(hash)
-                        .ok_or_else(|| super::invalid("native note identity is invalid"))?;
-                    if !note_was_admitted_on(connection, project, work, &note)? {
-                        unadmitted.insert(note);
+                if include_notes {
+                    let mut native_stmt = connection.prepare_cached(&format!(
+                        "SELECT DISTINCT hash FROM ({}) notes",
+                        super::super::notes::NOTE_OBJECTS
+                    ))?;
+                    let work_str = work.0.to_string();
+                    let native_hashes = native_stmt
+                        .query_map([work_str], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for hash in native_hashes {
+                        let note = ObjectId::from_stored(hash)
+                            .ok_or_else(|| super::invalid("native note identity is invalid"))?;
+                        if !note_was_admitted_on(connection, project, work, &note)? {
+                            unadmitted.insert(note);
+                        }
+                    }
+                }
+                for decision_id in
+                    super::super::decision::native_decision_ids_for_item(connection, project, work)?
+                {
+                    if !decision_was_admitted_on(connection, project, work, &decision_id)? {
+                        unadmitted.insert(decision_id);
                     }
                 }
                 Ok(unadmitted)
             })
         })
     }
+
     #[cfg(test)]
     pub(crate) fn reset_local_unadmitted_note_scans() {
         LOCAL_UNADMITTED_NOTE_SCANS.with(|count| count.set(0));
@@ -128,14 +161,37 @@ pub(super) fn unadmitted_native_notes_on(
         let work_str = work.0.to_string();
         let mut unadmitted = Vec::new();
         for note in candidates {
-            let is_native: bool = native_stmt
+            let is_native_note: bool = native_stmt
                 .query_row(rusqlite::params![work_str, note.as_str()], |row| row.get(0))?;
-            if is_native && !note_was_admitted_on(connection, project, work, note)? {
+            if is_native_note && !note_was_admitted_on(connection, project, work, note)? {
                 unadmitted.push(note.clone());
             }
         }
         Ok(unadmitted)
     })
+}
+
+/// Keyed O(candidates) check for native portable planning decisions not yet
+/// admitted into shared planning for `(project, work)`, without probing
+/// ordinary `NOTE_OBJECTS` or remote verification associations.
+pub(super) fn unadmitted_native_decisions_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    work: crate::WorkId,
+    candidates: &std::collections::BTreeSet<ObjectId>,
+) -> Result<Vec<ObjectId>, StoreError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unadmitted = Vec::new();
+    for decision in candidates {
+        if super::super::decision::is_native_decision_for_item(connection, project, work, decision)?
+            && !decision_was_admitted_on(connection, project, work, decision)?
+        {
+            unadmitted.push(decision.clone());
+        }
+    }
+    Ok(unadmitted)
 }
 
 fn note_was_admitted_on(
@@ -144,19 +200,58 @@ fn note_was_admitted_on(
     work: crate::WorkId,
     note: &ObjectId,
 ) -> Result<bool, StoreError> {
-    Ok(connection
+    let work_id_str = work.0.to_string();
+    let admitted_note_work: Option<String> = connection
+        .prepare_cached(
+            "SELECT work_id
+             FROM work_task_sync_admitted_notes
+             INDEXED BY work_task_sync_admitted_notes_by_note
+             WHERE note_id = ?1
+               AND project_id = ?2
+             LIMIT 1",
+        )?
+        .query_row(rusqlite::params![note.as_str(), project.0], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(found_work) = admitted_note_work {
+        return Ok(found_work == work_id_str);
+    }
+    decision_was_admitted_on(connection, project, work, note)
+}
+
+fn decision_was_admitted_on(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    work: crate::WorkId,
+    id: &ObjectId,
+) -> Result<bool, StoreError> {
+    if baseline::admitted_decision(connection, project, work, id)?.is_some() {
+        return Ok(true);
+    }
+    let work_id_str = work.0.to_string();
+    let origin_is_decision: bool = connection
         .prepare_cached(
             "SELECT EXISTS(
-                 SELECT 1 FROM work_task_sync_admitted_notes
-                 WHERE project_id = ?1
-                   AND work_id = ?2
-                   AND note_id = ?3
+                 SELECT 1
+                 FROM work_task_sync_graph_nodes AS node
+                 JOIN work_task_sync_shared_identity_members AS identity
+                   ON identity.record_id = node.record_id
+                  AND identity.work_id = node.work_id
+                  AND identity.family = 'note'
+                  AND identity.machine = ''
+                  AND identity.value = ?3
+                  AND identity.member_path LIKE '/task/decisions/%'
+                 WHERE node.view_kind = 'origin'
+                   AND node.scope_id = ?1
+                   AND node.work_id = ?2
              )",
         )?
         .query_row(
-            rusqlite::params![project.0, work.0.to_string(), note.as_str()],
+            rusqlite::params![project.0, &work_id_str, id.as_str()],
             |row| row.get(0),
-        )?)
+        )?;
+    Ok(origin_is_decision)
 }
 
 /// The current shared completion text, when it corrects the same completion.
@@ -220,7 +315,7 @@ fn has_completion_basis(
 }
 
 /// Only exchange reads project the agent's choice.
-pub(super) fn completion_for_exchange(
+pub(in crate::storage::work) fn completion_for_exchange(
     connection: &Connection,
     item: &WorkItem,
     original: &crate::WorkGraphSnapshotCompletion,
@@ -3185,10 +3280,10 @@ pub(in crate::storage) fn superseded_completion_record_ids(
 /// Native checkpoint and evidence identities tied to a corrected native
 /// completion whose record ids intersect `candidate_ids`.
 ///
-/// Short-circuits in O(1) when `candidate_ids` is empty (avoiding lifecycle
-/// scans on zero-note tasks, restricted tasks, or notes-disabled
-/// postconditions) and skips planning-window checks for seals whose checkpoint
-/// and evidence do not intersect `candidate_ids`. Candidate ids are checked
+/// Short-circuits in O(1) when `candidate_ids` is empty and queries the keyed
+/// `work_completion_supersession_members` projection by
+/// `(project_id, work_id, member_id)` so non-completion candidate notes avoid
+/// replaying historical completion/reopen cycles. Candidate ids are checked
 /// against native seal checkpoints without requiring their canonical evidence
 /// object to remain present in `objects`, so a missing local original cannot
 /// bypass supersession suppression of a retained shared note.
@@ -3202,81 +3297,217 @@ pub(in crate::storage::work::task_sync) fn native_superseded_completion_record_i
     }
     #[cfg(test)]
     SUPERSESSION_READS.with(|count| count.set(count.get() + 1));
-    super::super::query::on_one_snapshot(connection, |connection| {
-        let lifecycle_events = super::super::query::completion_lifecycle_events_for_item(
-            connection,
-            &item.project_id,
-            item.work_id,
-        )?;
-        let mut reopen_positions = Vec::new();
-        let mut has_native_completed = false;
-        for (pos, _, event) in &lifecycle_events {
-            match event.transition {
-                crate::WorkTransition::Reopened { .. } => reopen_positions.push(*pos),
-                crate::WorkTransition::Completed { .. } => has_native_completed = true,
-                _ => {}
-            }
-        }
-        if !has_native_completed {
+    CompletionSupersessionCache::default().superseded_for_candidates(
+        connection,
+        item,
+        candidate_ids,
+        None,
+    )
+}
+
+enum ResolvedCompletionEpisode {
+    NotSuperseded,
+    Superseded {
+        summary: String,
+        members: std::collections::HashSet<ObjectId>,
+    },
+}
+
+/// Per-pass cache of completion-supersession resolution keyed by
+/// `completion_position`. Both positive and negative episode resolutions are
+/// cached so a multi-note checkpoint loads its seal, checkpoint, and latest
+/// planning document at most once across an entire budget or capture pass.
+#[derive(Default)]
+pub(in crate::storage::work::task_sync) struct CompletionSupersessionCache {
+    resolved_episodes: std::collections::HashMap<i64, ResolvedCompletionEpisode>,
+}
+
+impl CompletionSupersessionCache {
+    pub(in crate::storage::work::task_sync) fn superseded_for_candidates(
+        &mut self,
+        connection: &Connection,
+        item: &WorkItem,
+        candidate_ids: &std::collections::BTreeSet<ObjectId>,
+        prospective_completion: Option<&crate::task_sync::SharedCompletion>,
+    ) -> Result<BTreeMap<ObjectId, String>, StoreError> {
+        if candidate_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let next_reopen = |start: i64| -> Option<i64> {
-            let idx = reopen_positions.partition_point(|&pos| pos <= start);
-            reopen_positions.get(idx).copied()
-        };
-        let work_id_str = item.work_id.0.to_string();
-        let mut affected = BTreeMap::new();
-        for (pos, _, event) in &lifecycle_events {
-            let crate::WorkTransition::Completed { seal } = &event.transition else {
-                continue;
-            };
-            let seal_obj: crate::CompletionSeal =
-                super::super::load_typed_work_object(connection, seal, "completion_seal")?;
-            if seal_obj.work_id != item.work_id || seal_obj.completed_at != event.created_at {
-                return Err(StoreError::InvalidWorkProjection(
-                    "snapshot completion event disagrees with its seal".into(),
-                ));
+        super::super::query::on_one_snapshot(connection, |connection| {
+            let episodes =
+                super::super::sync_projections::lookup_completion_supersession_episodes_for_candidates(
+                    connection,
+                    &item.project_id,
+                    item.work_id,
+                    candidate_ids,
+                )?;
+            if episodes.is_empty() {
+                return Ok(BTreeMap::new());
             }
-            let Some(checkpoint_id) = &seal_obj.checkpoint else {
-                continue;
-            };
-            let checkpoint: crate::WorkCheckpoint =
-                super::super::load_typed_work_object(connection, checkpoint_id, "work_checkpoint")?;
-            if checkpoint.work_id != item.work_id {
-                return Err(StoreError::InvalidWorkProjection(
-                    "snapshot completion checkpoint crosses its work binding".into(),
-                ));
-            }
-            if !candidate_ids.contains(checkpoint_id)
-                && !checkpoint
-                    .evidence
-                    .iter()
-                    .any(|ev| candidate_ids.contains(ev))
-            {
-                continue;
-            }
-            let end_pos = next_reopen(*pos);
-            let latest_doc = latest_verified_planning_document_in_window(
-                connection,
-                item,
-                &work_id_str,
-                *pos,
-                end_pos,
-            )?;
-            let seal_actor = crate::task_sync::SharedActor::from_actor(&event.actor);
-            if let Some(comp) = latest_doc.and_then(|doc| doc.completion)
-                && comp.completed_at == seal_obj.completed_at
-                && comp.actor == seal_actor
-                && comp.summary != checkpoint.summary
-            {
-                affected.insert(checkpoint_id.clone(), checkpoint.summary.clone());
-                for evidence in checkpoint.evidence {
-                    affected.insert(evidence, checkpoint.summary.clone());
+            let work_id_str = item.work_id.0.to_string();
+            let mut affected = BTreeMap::new();
+            for matched in &episodes {
+                self.ensure_episode_resolved(
+                    connection,
+                    item,
+                    &work_id_str,
+                    &matched.episode,
+                    prospective_completion,
+                )?;
+                if let Some(ResolvedCompletionEpisode::Superseded { summary, members }) = self
+                    .resolved_episodes
+                    .get(&matched.episode.completion_position)
+                {
+                    for candidate_id in &matched.matched_candidates {
+                        #[cfg(test)]
+                        SUPERSESSION_MEMBERSHIP_CHECKS.with(|count| count.set(count.get() + 1));
+                        if members.contains(candidate_id) {
+                            affected.insert(candidate_id.clone(), summary.clone());
+                        }
+                    }
                 }
             }
+            Ok(affected)
+        })
+    }
+
+    pub(in crate::storage::work::task_sync) fn superseded_summary_for_member(
+        &mut self,
+        connection: &Connection,
+        item: &WorkItem,
+        member_id: &ObjectId,
+        prospective_completion: Option<&crate::task_sync::SharedCompletion>,
+    ) -> Result<Option<&str>, StoreError> {
+        let episodes =
+            super::super::sync_projections::lookup_completion_supersession_episodes_for_member(
+                connection,
+                &item.project_id,
+                item.work_id,
+                member_id,
+            )?;
+        if episodes.is_empty() {
+            return Ok(None);
         }
-        Ok(affected)
-    })
+        let work_id_str = item.work_id.0.to_string();
+        let mut latest_superseded_pos: Option<i64> = None;
+        super::super::query::on_one_snapshot(connection, |connection| {
+            for episode in &episodes {
+                self.ensure_episode_resolved(
+                    connection,
+                    item,
+                    &work_id_str,
+                    episode,
+                    prospective_completion,
+                )?;
+                if let Some(ResolvedCompletionEpisode::Superseded { members, .. }) =
+                    self.resolved_episodes.get(&episode.completion_position)
+                    && members.contains(member_id)
+                {
+                    latest_superseded_pos = Some(episode.completion_position);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(
+            latest_superseded_pos.and_then(|pos| match self.resolved_episodes.get(&pos) {
+                Some(ResolvedCompletionEpisode::Superseded { summary, .. }) => {
+                    Some(summary.as_str())
+                }
+                _ => None,
+            }),
+        )
+    }
+
+    fn ensure_episode_resolved(
+        &mut self,
+        connection: &Connection,
+        item: &WorkItem,
+        work_id_str: &str,
+        episode: &super::super::sync_projections::CompletionSupersessionEpisode,
+        prospective_completion: Option<&crate::task_sync::SharedCompletion>,
+    ) -> Result<(), StoreError> {
+        if self
+            .resolved_episodes
+            .contains_key(&episode.completion_position)
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        SUPERSESSION_EPISODE_LOADS.with(|count| count.set(count.get() + 1));
+        let event: crate::WorkEvent = super::super::load_typed_work_object(
+            connection,
+            &episode.completion_event_id,
+            "work_event",
+        )?;
+        let crate::WorkTransition::Completed { seal } = &event.transition else {
+            return Err(StoreError::InvalidWorkProjection(
+                "completion supersession projection references non-completion event".into(),
+            ));
+        };
+        if event.work_id != item.work_id
+            || event.project_id != item.project_id
+            || seal != &episode.seal_id
+        {
+            return Err(StoreError::InvalidWorkProjection(
+                "completion supersession event disagrees with work or seal binding".into(),
+            ));
+        }
+        let seal_obj: crate::CompletionSeal =
+            super::super::load_typed_work_object(connection, &episode.seal_id, "completion_seal")?;
+        if seal_obj.work_id != item.work_id
+            || seal_obj.completed_at != event.created_at
+            || seal_obj.checkpoint.as_ref() != Some(&episode.checkpoint_id)
+        {
+            return Err(StoreError::InvalidWorkProjection(
+                "snapshot completion event disagrees with its seal".into(),
+            ));
+        }
+        let checkpoint: crate::WorkCheckpoint = super::super::load_typed_work_object(
+            connection,
+            &episode.checkpoint_id,
+            "work_checkpoint",
+        )?;
+        if checkpoint.work_id != item.work_id {
+            return Err(StoreError::InvalidWorkProjection(
+                "snapshot completion checkpoint crosses its work binding".into(),
+            ));
+        }
+        let effective_completion = if episode.reopen_position.is_none()
+            && let Some(prospective) = prospective_completion
+        {
+            Some(prospective.clone())
+        } else {
+            latest_verified_planning_document_in_window(
+                connection,
+                item,
+                work_id_str,
+                episode.completion_position,
+                episode.reopen_position,
+            )?
+            .and_then(|doc| doc.completion)
+        };
+        let seal_actor = crate::task_sync::SharedActor::from_actor(&event.actor);
+        let resolved = if let Some(comp) = effective_completion
+            && comp.completed_at == seal_obj.completed_at
+            && comp.actor == seal_actor
+            && comp.summary != checkpoint.summary
+        {
+            let mut members = std::collections::HashSet::with_capacity(
+                checkpoint.evidence.len().saturating_add(1),
+            );
+            members.insert(episode.checkpoint_id.clone());
+            members.extend(checkpoint.evidence);
+            ResolvedCompletionEpisode::Superseded {
+                summary: checkpoint.summary,
+                members,
+            }
+        } else {
+            ResolvedCompletionEpisode::NotSuperseded
+        };
+        self.resolved_episodes
+            .insert(episode.completion_position, resolved);
+        Ok(())
+    }
 }
 
 fn latest_verified_planning_document_in_window(
@@ -5000,6 +5231,10 @@ thread_local! {
     pub(super) static NOTE_ENUMERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static WITHDRAWAL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SUPERSESSION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SUPERSESSION_EPISODE_LOADS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static SUPERSESSION_MEMBERSHIP_CHECKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     pub(crate) static SUPERSESSION_LOOKUP_WORK: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     pub(crate) static COMPLETION_EPISODES_CALLS: std::cell::Cell<usize> =
@@ -5008,9 +5243,11 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     pub(crate) static IDENTITY_WITNESS_DECODES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    pub(crate) static BUDGET_ACTIVITY_EVENT_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
-fn retained_with_notes(
+pub(super) fn retained_with_notes(
     connection: &Connection,
     item: &WorkItem,
     needs_notes: bool,
@@ -5066,6 +5303,13 @@ fn retained_with_notes_and_position(
                 let previous = last_noted_document(connection, item)?.unwrap_or(before.clone());
                 after.notes = previous.notes;
             }
+            if needs_notes {
+                merge_decisions(&mut after.decisions, before.decisions)?;
+                merge_decisions(
+                    &mut after.decisions,
+                    baseline::admitted_decisions(connection, &item.project_id, item.work_id)?,
+                )?;
+            }
             merge_activity(&mut after.activity, before.activity)?;
             Some((after, Some(pos)))
         }
@@ -5074,11 +5318,354 @@ fn retained_with_notes_and_position(
             if !include_notes && let Some(previous) = last_noted_document(connection, item)? {
                 after.notes = previous.notes;
             }
+            if needs_notes {
+                merge_decisions(
+                    &mut after.decisions,
+                    baseline::admitted_decisions(connection, &item.project_id, item.work_id)?,
+                )?;
+            }
             Some((after, Some(pos)))
         }
         (None, None) => None,
     };
     Ok(retained)
+}
+
+/// Keyed O(admitted decisions on this item) durable retention of all admitted
+/// shared planning decisions for one item, independent of note-export inclusion
+/// and surviving arbitrary repeated restriction, withdrawal, and peer
+/// unrestriction cycles without scanning `work_task_sync_planning_members`,
+/// `NOTE_OBJECTS`, or `origin::published_members`.
+pub(in crate::storage::work) fn capture_notes_for_budget(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+) -> Result<Vec<SharedNote>, StoreError> {
+    super::notes::capture_for_budget(connection, item, machine, None, None)
+}
+
+/// SQLite-only task-local capture of currently exportable activity episodes for
+/// decision authoring byte-budget checks. Reads retained SQLite activity and
+/// only this task's `run_execution` feed `work_event`s (zero planning revision
+/// or observation decodes, zero Git reads), matching `activity::capture`
+/// across handoffs and `machine == None`.
+#[cfg(test)]
+pub(in crate::storage::work) fn capture_activity_for_budget(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+) -> Result<ActivityMap, StoreError> {
+    capture_activity_for_budget_with_base(connection, item, machine, None)
+}
+
+fn distinct_max_budget_alias(activity: &ActivityMap) -> String {
+    if !activity.contains_key(MAX_BUDGET_MACHINE_ALIAS) {
+        return MAX_BUDGET_MACHINE_ALIAS.to_owned();
+    }
+    for byte in b'a'..=b'z' {
+        let candidate: String = std::iter::repeat_n(byte as char, 64).collect();
+        if !activity.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    let mut counter = 0usize;
+    loop {
+        let suffix = format!("-{counter}");
+        let prefix_len = 64usize.saturating_sub(suffix.len());
+        let candidate = format!("{}{suffix}", "m".repeat(prefix_len));
+        if !activity.contains_key(&candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+/// Conservative lower bound on pretty-printed JSON bytes contributed by one
+/// serialized `ActivityNotice` entry inside `TaskDocument.activity`.
+const MIN_ACTIVITY_NOTICE_PRETTY_BYTES: usize = 280;
+
+/// Result of bounded budget activity capture.
+pub(in crate::storage::work) enum BudgetActivity {
+    Activity(ActivityMap),
+    /// Distinct assembled shareable episodes alone already prove the
+    /// serialized `TaskDocument` exceeds `MAX_FILE_BYTES`.
+    ExceedsLimit,
+}
+
+/// Reserves the exact closing transition (`Started` -> `Abandoned`,
+/// `state_revision + 1`) for the single currently open local activity episode
+/// on `item.active_run_id` when `item.lifecycle == Open`. Earlier recovered
+/// `Started` episodes and foreign notices are left untouched because local
+/// transitions close only `NativeReplay::current`.
+pub(in crate::storage::work) fn reserve_current_local_activity_closure(
+    connection: &Connection,
+    item: &WorkItem,
+    activity: &mut ActivityMap,
+) -> Result<(), StoreError> {
+    if item.lifecycle != crate::WorkLifecycle::Open {
+        return Ok(());
+    }
+    let Some(active_run_id) = item.active_run_id else {
+        return Ok(());
+    };
+    let Some(current_episode_id) =
+        super::super::sync_projections::current_open_activity_episode_for_run(
+            connection,
+            item.work_id,
+            active_run_id,
+        )?
+    else {
+        return Ok(());
+    };
+    for entries in activity.values_mut() {
+        if let Some(notice) = entries.get_mut(&current_episode_id)
+            && notice.state == crate::task_sync::activity::ActivityState::Started
+        {
+            notice.state = crate::task_sync::activity::ActivityState::Abandoned;
+            notice.state_revision = notice.state_revision.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::storage::work) fn capture_activity_for_budget_bounded(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+) -> Result<BudgetActivity, StoreError> {
+    capture_activity_for_budget_with_base_bounded(connection, item, machine, None)
+}
+
+#[cfg(test)]
+fn capture_activity_for_budget_with_base(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    incoming_activity: Option<&ActivityMap>,
+) -> Result<ActivityMap, StoreError> {
+    let mut activity = retained_with_notes(connection, item, false)?
+        .map_or_else(ActivityMap::new, |task| task.activity);
+    if let Some(incoming) = incoming_activity {
+        merge_activity(&mut activity, incoming.clone())?;
+    }
+    let fallback_alias = machine
+        .is_none()
+        .then(|| distinct_max_budget_alias(&activity));
+    let effective_machine = machine.or(fallback_alias.as_deref());
+    let activity_events =
+        super::super::sync_projections::load_shareable_activity_events_for_item_labeled(
+            connection,
+            item.work_id,
+            "budget_activity_run_events",
+        )?;
+    #[cfg(test)]
+    BUDGET_ACTIVITY_EVENT_DECODES
+        .with(|count| count.set(count.get().saturating_add(activity_events.len())));
+    if !activity_events.is_empty() {
+        let mut published_alias_by_id = std::collections::HashMap::<ObjectId, String>::new();
+        for (alias, entries) in &activity {
+            for id in entries.keys() {
+                published_alias_by_id
+                    .entry(id.clone())
+                    .or_insert_with(|| alias.clone());
+            }
+        }
+        let local_episodes = super::activity::native(item, &activity_events, "")?;
+        for (id, base_notice) in local_episodes {
+            let published_alias = published_alias_by_id.get(&id);
+            let Some(alias) = published_alias.map(String::as_str).or(effective_machine) else {
+                continue;
+            };
+            let mut notice = base_notice;
+            alias.clone_into(&mut notice.origin_machine);
+            let entries = activity.entry(alias.to_owned()).or_default();
+            entries.insert(id, notice);
+        }
+    }
+    for entries in activity.values_mut() {
+        entries.retain(|_, notice| {
+            crate::task_sync::activity::exclusion(notice, &item.labels).is_none()
+        });
+    }
+    activity.retain(|_, entries| !entries.is_empty());
+    Ok(activity)
+}
+
+pub(super) enum CleanLocalActivity {
+    /// This task has zero shareable local activity events, so no local replay is needed.
+    NoLocalShareable,
+    /// A committed folder head for the active `origin_machine` already includes every
+    /// shareable local activity event in `last_admitted_document.activity`.
+    BaselineCovers(ActivityMap),
+    /// Local shareable activity exists and is not guaranteed to be covered by the
+    /// admitted baseline for the requested `machine`; callers must replay local activity.
+    NeedsReplay,
+}
+
+/// Classifies whether local shareable activity for `item` can be skipped or
+/// reused directly from the latest admitted baseline document without replaying
+/// local activity history or deserializing any `FolderHead` blob.
+///
+/// When `machine` is `None` and local shareable activity exists, this returns
+/// `NeedsReplay` so budget checks still reserve space for unaliased native
+/// episodes under `distinct_max_budget_alias`.
+pub(super) fn clean_baseline_activity_if_current(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+) -> Result<CleanLocalActivity, StoreError> {
+    let Some(max_pos) = super::super::sync_projections::max_shareable_activity_position_for_item(
+        connection,
+        item.work_id,
+    )?
+    else {
+        return Ok(CleanLocalActivity::NoLocalShareable);
+    };
+    let Some(alias) = machine else {
+        return Ok(CleanLocalActivity::NeedsReplay);
+    };
+    let Some((doc, _, admitted_position)) = last_admitted_document(connection, item)? else {
+        return Ok(CleanLocalActivity::NeedsReplay);
+    };
+    if crate::task_sync::notes::restricted(&doc.labels)
+        || doc.lifecycle != item.lifecycle
+        || max_pos > admitted_position
+        || !doc.activity.contains_key(alias)
+    {
+        return Ok(CleanLocalActivity::NeedsReplay);
+    }
+    if super::folder_head::has_clean_committed_head_covering_task(
+        connection,
+        &item.project_id,
+        alias,
+        item.work_id,
+        admitted_position,
+    )? {
+        Ok(CleanLocalActivity::BaselineCovers(doc.activity))
+    } else {
+        Ok(CleanLocalActivity::NeedsReplay)
+    }
+}
+
+fn capture_activity_for_budget_with_base_bounded(
+    connection: &Connection,
+    item: &WorkItem,
+    machine: Option<&str>,
+    incoming_activity: Option<&ActivityMap>,
+) -> Result<BudgetActivity, StoreError> {
+    let limit = usize::try_from(crate::task_sync::directory::MAX_FILE_BYTES).unwrap_or(1024 * 1024);
+    let max_fit_episodes = limit / MIN_ACTIVITY_NOTICE_PRETTY_BYTES;
+    let (mut activity, baseline_covers_local_activity) =
+        match clean_baseline_activity_if_current(connection, item, machine)? {
+            CleanLocalActivity::BaselineCovers(clean_activity) => (clean_activity, true),
+            CleanLocalActivity::NoLocalShareable => {
+                let activity = retained_with_notes(connection, item, false)?
+                    .map_or_else(ActivityMap::new, |task| task.activity);
+                (activity, true)
+            }
+            CleanLocalActivity::NeedsReplay => {
+                let activity = retained_with_notes(connection, item, false)?
+                    .map_or_else(ActivityMap::new, |task| task.activity);
+                (activity, false)
+            }
+        };
+    if let Some(incoming) = incoming_activity {
+        merge_activity(&mut activity, incoming.clone())?;
+    }
+    let fallback_alias = machine
+        .is_none()
+        .then(|| distinct_max_budget_alias(&activity));
+    let effective_machine = machine.or(fallback_alias.as_deref());
+    let local_episodes = if baseline_covers_local_activity {
+        std::collections::BTreeMap::new()
+    } else {
+        let mut replay = super::activity::NativeReplay::new(item, "", false);
+        let mut decoded_count = 0usize;
+        let stopped_early =
+            super::super::sync_projections::stream_shareable_activity_events_for_item_labeled(
+                connection,
+                item.work_id,
+                "budget_activity_run_events",
+                |id, event| {
+                    decoded_count = decoded_count.saturating_add(1);
+                    replay.step(&id, &event)?;
+                    if replay.shareable_entry_count() > max_fit_episodes {
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )?;
+        #[cfg(test)]
+        BUDGET_ACTIVITY_EVENT_DECODES
+            .with(|count| count.set(count.get().saturating_add(decoded_count)));
+        if stopped_early {
+            return Ok(BudgetActivity::ExceedsLimit);
+        }
+        replay.into_entries()
+    };
+    if !local_episodes.is_empty() {
+        let mut published_alias_by_id = std::collections::HashMap::<ObjectId, String>::new();
+        for (alias, entries) in &activity {
+            for id in entries.keys() {
+                published_alias_by_id
+                    .entry(id.clone())
+                    .or_insert_with(|| alias.clone());
+            }
+        }
+        for (id, base_notice) in local_episodes {
+            let published_alias = published_alias_by_id.get(&id);
+            let Some(alias) = published_alias.map(String::as_str).or(effective_machine) else {
+                continue;
+            };
+            let mut notice = base_notice;
+            alias.clone_into(&mut notice.origin_machine);
+            let entries = activity.entry(alias.to_owned()).or_default();
+            entries.insert(id, notice);
+        }
+    }
+    for entries in activity.values_mut() {
+        entries.retain(|_, notice| {
+            crate::task_sync::activity::exclusion(notice, &item.labels).is_none()
+        });
+    }
+    activity.retain(|_, entries| !entries.is_empty());
+    let total_entries: usize = activity.values().map(std::collections::BTreeMap::len).sum();
+    if total_entries > max_fit_episodes {
+        return Ok(BudgetActivity::ExceedsLimit);
+    }
+    Ok(BudgetActivity::Activity(activity))
+}
+
+pub(in crate::storage::work) fn has_retained_decisions(
+    connection: &Connection,
+    item: &WorkItem,
+) -> Result<bool, StoreError> {
+    if baseline::has_admitted_decisions(connection, &item.project_id, item.work_id)? {
+        return Ok(true);
+    }
+    let has_origin: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_task_sync_origin_decisions
+                 WHERE project_id = ?1 AND work_id = ?2
+             )",
+        )?
+        .query_row(
+            rusqlite::params![item.project_id.0, item.work_id.0.to_string()],
+            |row| row.get(0),
+        )?;
+    Ok(has_origin)
+}
+
+pub(in crate::storage::work) fn retained_decisions(
+    connection: &Connection,
+    item: &WorkItem,
+) -> Result<Vec<SharedDecision>, StoreError> {
+    let mut decisions = baseline::admitted_decisions(connection, &item.project_id, item.work_id)?;
+    if let Some(origin) = origin::for_item(connection, item)? {
+        merge_decisions(&mut decisions, origin.task.decisions)?;
+    }
+    Ok(decisions)
 }
 
 fn last_noted_document(
@@ -5122,19 +5709,28 @@ fn last_admitted_document(
     Ok(Some((document, include_notes != 0, pos)))
 }
 
+/// Retained shared disclosure members (notes, decisions, activity) assembled
+/// from admitted baselines, import origins, and sparse confirmed-publication
+/// witnesses without carrying full `TaskDocument` planning payloads.
+pub(super) struct RetainedSharedMembers {
+    pub notes: Vec<SharedNote>,
+    pub decisions: Vec<SharedDecision>,
+    pub activity: ActivityMap,
+}
+
 /// Explicit exchange capture may consult confirmed Git publication witnesses.
 /// Ordinary note/detail/history/graph reads use `retained` and stay in SQLite.
 pub(super) fn retained_for_capture(
     connection: &Connection,
     item: &WorkItem,
-) -> Result<Option<TaskDocument>, StoreError> {
+) -> Result<Option<RetainedSharedMembers>, StoreError> {
     retained_for_capture_with_notes(connection, item, true)
 }
 
 pub(super) fn retained_for_activity_capture(
     connection: &Connection,
     item: &WorkItem,
-) -> Result<Option<TaskDocument>, StoreError> {
+) -> Result<Option<RetainedSharedMembers>, StoreError> {
     retained_for_capture_with_notes(connection, item, false)
 }
 
@@ -5142,34 +5738,34 @@ fn retained_for_capture_with_notes(
     connection: &Connection,
     item: &WorkItem,
     needs_notes: bool,
-) -> Result<Option<TaskDocument>, StoreError> {
-    let mut retained = retained_with_notes(connection, item, needs_notes)?;
-    let events = super::query::canonical_work_event_records_for_item(connection, item.work_id)?;
+) -> Result<Option<RetainedSharedMembers>, StoreError> {
+    let mut retained =
+        retained_with_notes(connection, item, needs_notes)?.map(|doc| RetainedSharedMembers {
+            notes: doc.notes,
+            decisions: doc.decisions,
+            activity: doc.activity,
+        });
+    let work_id_str = item.work_id.0.to_string();
+    let has_claims: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE work_id = ?1 AND claim_fence_head > 0)",
+        )?
+        .query_row([work_id_str.as_str()], |row| row.get(0))?;
     let native_notes: bool = needs_notes
         && connection.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM ({}) notes)",
                 super::super::notes::NOTE_OBJECTS
             ),
-            [item.work_id.0.to_string()],
+            [work_id_str.as_str()],
             |row| row.get(0),
         )?;
-    if !native_notes
-        && !events.iter().any(|(_, event)| {
-            matches!(
-                event.transition,
-                crate::WorkTransition::Claimed { .. } | crate::WorkTransition::HandedOff { .. }
-            )
-        })
-    {
+    if !native_notes && !has_claims {
         return Ok(retained);
     }
-    let withdrawn = if native_notes {
-        withdrawn_note_ids(connection, item)?
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    for mut published in origin::published_members(connection, item)? {
+    let mut cached_shareable_events: Option<Vec<(ObjectId, crate::WorkEvent)>> = None;
+    let mut cached_all_events: Option<Vec<(ObjectId, crate::WorkEvent)>> = None;
+    for published in origin::published_members(connection, item)? {
         let mut retained_published_notes = Vec::new();
         if needs_notes && native_notes {
             for note in published.notes {
@@ -5178,27 +5774,89 @@ fn retained_for_capture_with_notes(
                         "SELECT EXISTS(SELECT 1 FROM ({}) notes WHERE notes.hash=?2)",
                         super::super::notes::NOTE_OBJECTS
                     ),
-                    rusqlite::params![item.work_id.0.to_string(), note.id.as_str()],
+                    rusqlite::params![work_id_str.as_str(), note.id.as_str()],
                     |row| row.get(0),
                 )?;
                 if !native {
                     continue;
                 }
-                if withdrawn.contains(&note.id) {
+                if baseline::is_note_withdrawn(
+                    connection,
+                    &item.project_id,
+                    item.work_id,
+                    &note.id,
+                )? {
                     continue;
                 }
                 super::notes::validate_native_echo(connection, item, &note)?;
                 retained_published_notes.push(note);
             }
         }
-        published.notes = retained_published_notes;
         let mut activity = ActivityMap::new();
-        let local_episodes = if published.activity.is_empty() {
+        let mut unresolved = ActivityMap::new();
+        if has_claims && !published.activity.is_empty() {
+            for (alias, entries) in published.activity {
+                let retained_entries = retained.as_ref().and_then(|doc| doc.activity.get(&alias));
+                for (id, notice) in entries {
+                    let already_admitted = retained_entries
+                        .and_then(|existing| existing.get(&id))
+                        .is_some_and(|existing| {
+                            existing == &notice
+                                || (existing.state_revision > notice.state_revision
+                                    && crate::task_sync::shared::advance(&notice, existing).is_ok())
+                        });
+                    if !already_admitted {
+                        unresolved
+                            .entry(alias.clone())
+                            .or_default()
+                            .insert(id, notice);
+                    }
+                }
+            }
+        }
+        let local_episodes = if unresolved.is_empty() {
             std::collections::BTreeMap::new()
         } else {
-            super::activity::native(item, &events, "")?
+            let probe = super::super::sync_projections::probe_activity_echoes_for_item(
+                connection,
+                item.work_id,
+                unresolved.values().flat_map(|entries| entries.keys()),
+            )?;
+            match probe {
+                super::super::sync_projections::ActivityEchoProbe::None => {
+                    std::collections::BTreeMap::new()
+                }
+                super::super::sync_projections::ActivityEchoProbe::ShareableOnly => {
+                    let events = match &cached_shareable_events {
+                        Some(events) => events,
+                        None => {
+                            let loaded = super::super::sync_projections::load_shareable_activity_events_for_item_labeled(
+                                connection,
+                                item.work_id,
+                                "retained_capture_activity",
+                            )?;
+                            cached_shareable_events.insert(loaded)
+                        }
+                    };
+                    super::activity::native(item, events, "")?
+                }
+                super::super::sync_projections::ActivityEchoProbe::IncludesNonShareable => {
+                    let events = match &cached_all_events {
+                        Some(events) => events,
+                        None => {
+                            let loaded =
+                                super::super::sync_projections::load_activity_events_for_item(
+                                    connection,
+                                    item.work_id,
+                                )?;
+                            cached_all_events.insert(loaded)
+                        }
+                    };
+                    super::activity::native(item, events, "")?
+                }
+            }
         };
-        for (alias, entries) in published.activity {
+        for (alias, entries) in unresolved {
             for (id, notice) in entries {
                 if let Some(base) = local_episodes.get(&id) {
                     let mut current = base.clone();
@@ -5211,35 +5869,18 @@ fn retained_for_capture_with_notes(
                 }
             }
         }
-        published.activity = activity;
         if let Some(retained) = &mut retained {
-            merge_notes(&mut retained.notes, published.notes)?;
-            merge_activity(&mut retained.activity, published.activity)?;
-        } else {
-            retained = Some(published);
+            merge_notes(&mut retained.notes, retained_published_notes)?;
+            merge_activity(&mut retained.activity, activity)?;
+        } else if !retained_published_notes.is_empty() || !activity.is_empty() {
+            retained = Some(RetainedSharedMembers {
+                notes: retained_published_notes,
+                decisions: Vec::new(),
+                activity,
+            });
         }
     }
     Ok(retained)
-}
-
-/// Shared members removed by a later admitted document remain in immutable
-/// history, but must not be recreated by a native or publication capture.
-pub(super) fn withdrawn_note_ids(
-    connection: &Connection,
-    item: &WorkItem,
-) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
-    origin::withdrawn_notes(connection, item.work_id, || {
-        read_withdrawn_note_ids(connection, item)
-    })
-}
-
-fn read_withdrawn_note_ids(
-    connection: &Connection,
-    item: &WorkItem,
-) -> Result<std::collections::BTreeSet<ObjectId>, StoreError> {
-    #[cfg(test)]
-    WITHDRAWAL_SCANS.with(|count| count.set(count.get() + 1));
-    baseline::withdrawn_note_ids(connection, &item.project_id, item.work_id)
 }
 
 pub(super) fn refusal(conflict: crate::task_sync::shared::Conflict) -> StoreError {
@@ -5267,6 +5908,28 @@ pub(super) fn merge_notes(
         }
     }
     *target = notes.into_values().collect();
+    Ok(())
+}
+
+pub(in crate::storage::work) fn merge_decisions(
+    target: &mut Vec<SharedDecision>,
+    incoming: impl IntoIterator<Item = SharedDecision>,
+) -> Result<(), StoreError> {
+    let mut decisions = target
+        .drain(..)
+        .map(|decision| (decision.id.clone(), decision))
+        .collect::<BTreeMap<_, _>>();
+    for decision in incoming {
+        if let Some(old) = decisions.get(&decision.id) {
+            if old != &decision {
+                return Err(TaskSyncRefusal::DivergentPlanning
+                    .invalid("shared_identity: shared decision content differs"));
+            }
+        } else {
+            decisions.insert(decision.id.clone(), decision);
+        }
+    }
+    *target = decisions.into_values().collect();
     Ok(())
 }
 
@@ -5300,6 +5963,7 @@ pub(super) fn validate_identities(
 ) -> Result<(), StoreError> {
     struct CachedWitness {
         notes: std::collections::HashMap<String, SharedNote>,
+        decisions: std::collections::HashMap<String, SharedDecision>,
         activity: ActivityMap,
     }
     let task_id_str = task.id.0.to_string();
@@ -5307,6 +5971,11 @@ pub(super) fn validate_identities(
         .notes
         .iter()
         .map(|note| (note.id.as_str(), note))
+        .collect();
+    let incoming_decisions: std::collections::HashMap<&str, &SharedDecision> = task
+        .decisions
+        .iter()
+        .map(|decision| (decision.id.as_str(), decision))
         .collect();
     let mut cached_witnesses: std::collections::HashMap<(String, String), CachedWitness> =
         std::collections::HashMap::new();
@@ -5326,7 +5995,293 @@ pub(super) fn validate_identities(
          FROM work_task_sync_admitted_notes INDEXED BY work_task_sync_admitted_notes_by_note
          WHERE note_id = ?1",
     )?;
+    let mut decision_witness_stmt = connection.prepare_cached(
+        "SELECT identity.record_id,
+                member.project_id,
+                member.work_id,
+                identity.member_path
+         FROM work_task_sync_shared_identity_members AS identity
+         INDEXED BY work_task_sync_shared_identity_lookup
+         JOIN work_task_sync_document_members AS member
+           ON member.record_id = identity.record_id
+          AND member.work_id = identity.work_id
+         WHERE identity.family = ?1
+           AND identity.machine = ?2
+           AND identity.value = ?3
+         ORDER BY identity.record_id
+         LIMIT 1",
+    )?;
+    let mut witness_doc_stmt = connection.prepare_cached(
+        "SELECT document_json
+         FROM work_task_sync_document_members
+         WHERE record_id = ?1
+           AND work_id = ?2",
+    )?;
+    let mut decoded_witnesses = std::collections::HashMap::<String, TaskDocument>::new();
+    // Load the single current retained baseline once (O(1) PK seek) so
+    // unchanged admitted activity notices skip historical witness enumeration.
+    let current_baseline = baseline::entries(connection, project, [task.id])?
+        .remove(&task.id)
+        .and_then(|entry| entry.document);
     for identity in super::closure::documents::document_identities(task) {
+        if identity.family == "note"
+            && let Some(&incoming_dec) = incoming_decisions.get(identity.value.as_str())
+        {
+            // Keyed O(1) fast path for already-admitted decisions on this task:
+            // skips witness enumeration and historical TaskDocument decoding.
+            if let Some(admitted) =
+                baseline::admitted_decision(connection, project, task.id, &incoming_dec.id)?
+            {
+                if &admitted != incoming_dec {
+                    return Err(TaskSyncRefusal::DivergentPlanning
+                        .invalid("shared_identity: known note or decision content differs"));
+                }
+                continue;
+            }
+            let durable_owners = admitted_note_stmt
+                .query_map(rusqlite::params![identity.value.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (owner_project, owner_work_str) in durable_owners {
+                if owner_project != project.0 || owner_work_str != task_id_str {
+                    return Err(TaskSyncRefusal::IdCollision.invalid(format!(
+                        "shared {} identity {}/{} is retained for project {} task {}, requested project {} task {}; restore its original owner and re-export any distinct member from its source",
+                        identity.family,
+                        identity.machine,
+                        identity.value,
+                        owner_project,
+                        owner_work_str,
+                        project.0,
+                        task.id.0,
+                    )));
+                }
+                return Err(TaskSyncRefusal::DivergentPlanning
+                    .invalid("shared_identity: known note or decision content differs"));
+            }
+            let witness: Option<(String, String, String, String)> = decision_witness_stmt
+                .query_row(
+                    rusqlite::params![identity.family, identity.machine, identity.value],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((record_id, owner_project, owner_work, member_path)) = witness {
+                if owner_project != project.0 || owner_work != task_id_str {
+                    return Err(TaskSyncRefusal::IdCollision.invalid(format!(
+                        "shared {} identity {}/{} is retained for project {} task {}, requested project {} task {}; restore its original owner and re-export any distinct member from its source",
+                        identity.family,
+                        identity.machine,
+                        identity.value,
+                        owner_project,
+                        owner_work,
+                        project.0,
+                        task.id.0,
+                    )));
+                }
+                let Some((_, idx_str)) = member_path.rsplit_once("/decisions/") else {
+                    return Err(TaskSyncRefusal::DivergentPlanning
+                        .invalid("shared_identity: known note or decision content differs"));
+                };
+                let dec_index: usize = idx_str.parse().map_err(|_| {
+                    StoreError::InvalidWorkProjection(
+                        "historical decision witness member path is invalid".into(),
+                    )
+                })?;
+                if !decoded_witnesses.contains_key(&record_id) {
+                    let bytes: Vec<u8> = witness_doc_stmt
+                        .query_row(rusqlite::params![&record_id, &task_id_str], |row| {
+                            row.get(0)
+                        })?;
+                    #[cfg(test)]
+                    IDENTITY_WITNESS_DECODES.with(|count| count.set(count.get() + 1));
+                    let doc: TaskDocument = serde_json::from_slice(&bytes)?;
+                    decoded_witnesses.insert(record_id.clone(), doc);
+                }
+                let old_decision = decoded_witnesses
+                    .get(&record_id)
+                    .and_then(|doc| doc.decisions.get(dec_index))
+                    .ok_or_else(|| {
+                        StoreError::InvalidWorkProjection(
+                            "historical decision witness member is missing from projection".into(),
+                        )
+                    })?;
+                if old_decision != incoming_dec {
+                    return Err(TaskSyncRefusal::DivergentPlanning
+                        .invalid("shared_identity: known note or decision content differs"));
+                }
+            }
+            continue;
+        }
+        if identity.family == "note"
+            && let Some(&incoming_note) = incoming_notes.get(identity.value.as_str())
+        {
+            // Keyed O(1) fast path for already-admitted notes: verify owner and
+            // exact payload from `work_task_sync_admitted_notes` so unchanged
+            // retained notes never re-read every prior planning baseline.
+            let admitted_rows = admitted_note_stmt
+                .query_map(rusqlite::params![identity.value.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !admitted_rows.is_empty() {
+                for (owner_project, owner_work_str, note_json) in admitted_rows {
+                    if owner_project != project.0 || owner_work_str != task_id_str {
+                        return Err(TaskSyncRefusal::IdCollision.invalid(format!(
+                            "shared {} identity {}/{} is retained for project {} task {}, requested project {} task {}; restore its original owner and re-export any distinct member from its source",
+                            identity.family,
+                            identity.machine,
+                            identity.value,
+                            owner_project,
+                            owner_work_str,
+                            project.0,
+                            task.id.0,
+                        )));
+                    }
+                    let admitted_note: SharedNote =
+                        serde_json::from_slice(&note_json).map_err(|_| {
+                            StoreError::InvalidWorkProjection(
+                                "work_task_sync_admitted_notes payload is invalid".into(),
+                            )
+                        })?;
+                    if &admitted_note != incoming_note {
+                        return Err(TaskSyncRefusal::DivergentPlanning
+                            .invalid("shared_identity: known note or decision content differs"));
+                    }
+                }
+                continue;
+            }
+        }
+        if identity.family == "activity" {
+            let id = ObjectId::from_stored(identity.value.clone())
+                .ok_or_else(|| super::invalid("invalid activity identity"))?;
+            let incoming_notice = task
+                .activity
+                .get(&identity.machine)
+                .and_then(|entries| entries.get(&id));
+            if let Some(baseline_notice) = current_baseline
+                .as_ref()
+                .and_then(|doc| doc.activity.get(&identity.machine))
+                .and_then(|entries| entries.get(&id))
+                && incoming_notice == Some(baseline_notice)
+            {
+                // Unchanged activity notice already admitted in the current
+                // baseline for `(project, task.id)` needs no witness lookup.
+                continue;
+            }
+            // O(1) keyed validation across ownership, immutable actor, exact
+            // state_revision, and exact event_id: mathematically equivalent to
+            // checking `advance` against every historical witness without
+            // scanning repeated closed revisions or decoding full TaskDocuments.
+            let mut owner_stmt = connection.prepare_cached(
+                "SELECT project_id, work_id, actor_json
+                 FROM work_task_sync_activity_owners
+                 WHERE machine = ?1 AND activity_id = ?2",
+            )?;
+            let owners = owner_stmt
+                .query_map(
+                    rusqlite::params![identity.machine.as_str(), identity.value.as_str()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            #[cfg(test)]
+            super::super::cost::sql("activity_witness_lookup", &owner_stmt);
+            for (owner_project, owner_work, actor_bytes) in owners {
+                if owner_project != project.0 || owner_work != task_id_str {
+                    return Err(TaskSyncRefusal::IdCollision.invalid(format!(
+                        "shared {} identity {}/{} is retained for project {} task {}, requested project {} task {}; restore its original owner and re-export any distinct member from its source",
+                        identity.family,
+                        identity.machine,
+                        identity.value,
+                        owner_project,
+                        owner_work,
+                        project.0,
+                        task.id.0,
+                    )));
+                }
+                if let Some(next) = incoming_notice {
+                    let old_actor: crate::task_sync::SharedActor =
+                        serde_json::from_slice(&actor_bytes).map_err(|_| {
+                            StoreError::InvalidWorkProjection(
+                                "work_task_sync_activity_owners projection is invalid".into(),
+                            )
+                        })?;
+                    if old_actor != next.actor {
+                        return Err(TaskSyncRefusal::DivergentPlanning
+                            .invalid("shared_identity: activity identity or attribution differs"));
+                    }
+                }
+            }
+            if let Some(next) = incoming_notice {
+                let next_rev = next.state_revision.to_string();
+                let mut rev_stmt = connection.prepare_cached(
+                    "SELECT notice_json
+                     FROM work_task_sync_activity_witnesses
+                     WHERE machine = ?1 AND activity_id = ?2 AND state_revision = ?3",
+                )?;
+                let rev_rows = rev_stmt
+                    .query_map(
+                        rusqlite::params![
+                            identity.machine.as_str(),
+                            identity.value.as_str(),
+                            next_rev.as_str()
+                        ],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                #[cfg(test)]
+                super::super::cost::sql("activity_witness_rev_lookup", &rev_stmt);
+                for notice_bytes in rev_rows {
+                    let old: crate::task_sync::activity::ActivityNotice =
+                        serde_json::from_slice(&notice_bytes).map_err(|_| {
+                            StoreError::InvalidWorkProjection(
+                                "work_task_sync_activity_witnesses projection is invalid".into(),
+                            )
+                        })?;
+                    crate::task_sync::shared::advance(&old, next).map_err(refusal)?;
+                }
+                let mut event_stmt = connection.prepare_cached(
+                    "SELECT notice_json
+                     FROM work_task_sync_activity_witnesses INDEXED BY work_task_sync_activity_witness_event
+                     WHERE machine = ?1 AND activity_id = ?2 AND event_id = ?3",
+                )?;
+                let event_rows = event_stmt
+                    .query_map(
+                        rusqlite::params![
+                            identity.machine.as_str(),
+                            identity.value.as_str(),
+                            next.event_id.as_str()
+                        ],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                #[cfg(test)]
+                super::super::cost::sql("activity_witness_event_lookup", &event_stmt);
+                for notice_bytes in event_rows {
+                    let old: crate::task_sync::activity::ActivityNotice =
+                        serde_json::from_slice(&notice_bytes).map_err(|_| {
+                            StoreError::InvalidWorkProjection(
+                                "work_task_sync_activity_witnesses projection is invalid".into(),
+                            )
+                        })?;
+                    if old.state_revision <= next.state_revision {
+                        crate::task_sync::shared::advance(&old, next).map_err(refusal)?;
+                    } else {
+                        crate::task_sync::shared::advance(next, &old).map_err(refusal)?;
+                    }
+                }
+            }
+            continue;
+        }
         let witnesses = lookup_stmt
             .query_map(
                 rusqlite::params![identity.family, identity.machine, identity.value],
@@ -5378,21 +6333,29 @@ pub(super) fn validate_identities(
                     .into_iter()
                     .map(|note| (note.id.as_str().to_owned(), note))
                     .collect();
+                let decisions = held
+                    .decisions
+                    .into_iter()
+                    .map(|decision| (decision.id.as_str().to_owned(), decision))
+                    .collect();
                 cached_witnesses.insert(
                     cache_key.clone(),
                     CachedWitness {
                         notes,
+                        decisions,
                         activity: held.activity,
                     },
                 );
             }
             let held = &cached_witnesses[&cache_key];
             if identity.family == "note" {
-                let old = held.notes.get(&identity.value);
-                let next = incoming_notes.get(identity.value.as_str()).copied();
-                if old != next {
+                let old_note = held.notes.get(&identity.value);
+                let next_note = incoming_notes.get(identity.value.as_str()).copied();
+                let old_decision = held.decisions.get(&identity.value);
+                let next_decision = incoming_decisions.get(identity.value.as_str()).copied();
+                if old_note != next_note || old_decision != next_decision {
                     return Err(TaskSyncRefusal::DivergentPlanning
-                        .invalid("shared_identity: known note content differs"));
+                        .invalid("shared_identity: known note or decision content differs"));
                 }
             } else {
                 let id = ObjectId::from_stored(identity.value.clone())
@@ -5459,20 +6422,74 @@ fn validate_native_echoes(
     witnessed: &mut super::evidence::WitnessedStarts,
 ) -> Result<(), StoreError> {
     if !incoming.activity.is_empty() {
-        let events = super::query::canonical_work_event_records_for_item(connection, item.work_id)?;
-        let known = retained_for_capture(connection, item)?;
-        let (local_episodes, historical_notices) =
-            super::activity::native_with_history(item, &events, "")?;
-        let mut known_alias_by_id = std::collections::HashMap::<&ObjectId, &str>::new();
-        if let Some(known) = &known {
-            for (alias, entries) in &known.activity {
-                for id in entries.keys() {
-                    known_alias_by_id.entry(id).or_insert(alias.as_str());
+        // Read only the admitted baseline document first (zero activity replay).
+        // Exact admitted echoes (same machine alias, episode id, and notice body)
+        // need neither local activity probing nor historical replay.
+        let baseline_retained = retained_with_notes(connection, item, false)?;
+        let changed_or_new: Vec<(
+            &String,
+            &ObjectId,
+            &crate::task_sync::activity::ActivityNotice,
+        )> = incoming
+            .activity
+            .iter()
+            .flat_map(|(machine, entries)| {
+                entries
+                    .iter()
+                    .map(move |(id, notice)| (machine, id, notice))
+            })
+            .filter(|(machine, id, notice)| {
+                baseline_retained
+                    .as_ref()
+                    .and_then(|retained| retained.activity.get(*machine))
+                    .and_then(|entries| entries.get(*id))
+                    != Some(*notice)
+            })
+            .collect();
+        if !changed_or_new.is_empty() {
+            let probe = super::super::sync_projections::probe_activity_echoes_for_item(
+                connection,
+                item.work_id,
+                changed_or_new.iter().map(|(_, id, _)| *id),
+            )?;
+            let (local_episodes, historical_notices, known) = match probe {
+                super::super::sync_projections::ActivityEchoProbe::None => (
+                    std::collections::BTreeMap::new(),
+                    std::collections::HashMap::new(),
+                    None,
+                ),
+                super::super::sync_projections::ActivityEchoProbe::ShareableOnly => {
+                    let events =
+                    super::super::sync_projections::load_shareable_activity_events_for_item_labeled(
+                        connection,
+                        item.work_id,
+                        "validate_native_echoes_activity",
+                    )?;
+                    let known = retained_for_capture(connection, item)?;
+                    let (local_episodes, historical_notices) =
+                        super::activity::native_with_history(item, &events, "")?;
+                    (local_episodes, historical_notices, known)
+                }
+                super::super::sync_projections::ActivityEchoProbe::IncludesNonShareable => {
+                    let events = super::super::sync_projections::load_activity_events_for_item(
+                        connection,
+                        item.work_id,
+                    )?;
+                    let known = retained_for_capture(connection, item)?;
+                    let (local_episodes, historical_notices) =
+                        super::activity::native_with_history(item, &events, "")?;
+                    (local_episodes, historical_notices, known)
+                }
+            };
+            let mut known_alias_by_id = std::collections::HashMap::<&ObjectId, &str>::new();
+            if let Some(known) = &known {
+                for (alias, entries) in &known.activity {
+                    for id in entries.keys() {
+                        known_alias_by_id.entry(id).or_insert(alias.as_str());
+                    }
                 }
             }
-        }
-        for (machine, entries) in &incoming.activity {
-            for (id, notice) in entries {
+            for (machine, id, notice) in changed_or_new {
                 if let Some(base) = local_episodes.get(id) {
                     let mut actual = base.clone();
                     actual.origin_machine.clone_from(machine);
@@ -5481,8 +6498,8 @@ fn validate_native_echoes(
                         .is_some_and(|&alias| alias != machine.as_str())
                     {
                         return Err(TaskSyncRefusal::DivergentPlanning.invalid(
-                            "shared_identity: incoming native episode changes its origin-machine alias",
-                        ));
+                        "shared_identity: incoming native episode changes its origin-machine alias",
+                    ));
                     }
                     if &actual != notice {
                         let historical = historical_notices
@@ -5496,9 +6513,9 @@ fn validate_native_echoes(
                             || crate::task_sync::shared::advance(notice, &actual).is_err()
                         {
                             return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
-                                "activity_conflict: incoming episode {id} revision {} does not match a canonical prefix of local revision {}; export with the original alias {machine}, merge the local notice, and retry the resolved folder",
-                                notice.state_revision, actual.state_revision,
-                            )));
+                            "activity_conflict: incoming episode {id} revision {} does not match a canonical prefix of local revision {}; export with the original alias {machine}, merge the local notice, and retry the resolved folder",
+                            notice.state_revision, actual.state_revision,
+                        )));
                         }
                     }
                 } else {
@@ -5554,6 +6571,9 @@ fn validate_native_echoes(
     for note in &incoming.notes {
         super::notes::validate_native_echo(connection, item, note)?;
     }
+    for decision in &incoming.decisions {
+        super::notes::validate_native_decision_echo(connection, item, decision)?;
+    }
     Ok(())
 }
 
@@ -5578,24 +6598,161 @@ pub(super) fn foreign_original(
     Ok(project.is_some())
 }
 
+/// Maximum valid machine alias length (64 ASCII bytes, matching
+/// `crate::task_sync::notes::validate_machine_alias`). Reserved whenever a
+/// host has not enrolled a concrete `origin_machine` alias yet (even with
+/// `notes_included: false`, because ordinary sync still accepts a first
+/// `--origin-machine` and then publishes local activity episodes), so 1 MiB
+/// file budgeting never underestimates a future aliased export.
+pub(in crate::storage::work) const MAX_BUDGET_MACHINE_ALIAS: &str =
+    "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
+
+pub(in crate::storage::work) fn budget_machine_alias(
+    profile: &crate::task_sync::progress::ExportProfile,
+) -> &str {
+    profile
+        .origin_machine
+        .as_deref()
+        .unwrap_or(MAX_BUDGET_MACHINE_ALIAS)
+}
+
 pub(in crate::storage::work) fn validate_update(
     connection: &Connection,
     item: &WorkItem,
     incoming: &TaskDocument,
+    governing: Option<&TaskDocument>,
+    profile: &crate::task_sync::progress::ExportProfile,
     witnessed: &mut super::evidence::WitnessedStarts,
 ) -> Result<(), StoreError> {
     if let Some(mut before) = retained_for_capture(connection, item)? {
         // The incoming folder is the resolved text. Preserve identity checks
-        // for members it carries while accepting explicit removals.
+        // for members it carries while accepting explicit removals of ordinary
+        // notes. Shared decisions are retained across round trips unless the
+        // task becomes restricted, or a peer unrestricts a task that was
+        // locally restricted (a peer that first saw the task while restricted
+        // cannot supply earlier decisions it never received; capture merges
+        // the union of newly disclosed and earlier admitted decisions).
         let incoming_note_ids: std::collections::HashSet<&ObjectId> =
             incoming.notes.iter().map(|next| &next.id).collect();
         before
             .notes
             .retain(|note| incoming_note_ids.contains(&note.id));
-        crate::task_sync::shared::retains(&before, incoming).map_err(refusal)?;
+        if crate::task_sync::notes::restricted(&incoming.labels) {
+            before.decisions.clear();
+        } else if crate::task_sync::notes::restricted(&item.labels) {
+            let incoming_decision_ids: std::collections::HashSet<&ObjectId> =
+                incoming.decisions.iter().map(|next| &next.id).collect();
+            before
+                .decisions
+                .retain(|decision| incoming_decision_ids.contains(&decision.id));
+        }
+        crate::task_sync::shared::retains_members(
+            &before.notes,
+            &before.decisions,
+            &before.activity,
+            incoming,
+        )
+        .map_err(refusal)?;
     }
     validate_identities(connection, incoming, &item.project_id)?;
-    validate_native_echoes(connection, item, incoming, witnessed)
+    validate_native_echoes(connection, item, incoming, witnessed)?;
+    validate_prospective_decision_budget(connection, item, incoming, governing, profile)
+}
+
+/// Verifies that admitting `incoming` (merged with retained admitted,
+/// import-origin, and local native decisions, plus any local notes and
+/// activity episodes the follow-up ordinary export will emit under the
+/// effective governing fields and caller's exchange `profile`) will remain
+/// within the per-file exchange byte limit (`directory::MAX_FILE_BYTES`, 1 MiB).
+/// When `governing` is `Some(local)` (`preserve_planning`), local governing
+/// fields stay intact while incoming shared members are merged. Refuses with a
+/// recoverable `decision_size_limit` hold before admission so both decision
+/// sets stay preserved instead of poisoning future exports.
+pub(in crate::storage::work) fn validate_prospective_decision_budget(
+    connection: &Connection,
+    item: &WorkItem,
+    incoming: &TaskDocument,
+    governing: Option<&TaskDocument>,
+    profile: &crate::task_sync::progress::ExportProfile,
+) -> Result<(), StoreError> {
+    let effective_labels = governing.map_or(&incoming.labels, |local| &local.labels);
+    if crate::task_sync::notes::restricted(effective_labels) {
+        return Ok(());
+    }
+    let has_local_native = super::super::decision::has_native_decisions(connection, item.work_id)?;
+    let has_admitted =
+        baseline::has_admitted_decisions(connection, &item.project_id, item.work_id)?;
+    let has_origin = item.created_by.source_tool.as_deref() == Some(super::IMPORT_TOOL);
+    if incoming.decisions.is_empty() && !has_local_native && !has_admitted && !has_origin {
+        return Ok(());
+    }
+    let mut prospective = match governing {
+        Some(local) => {
+            let mut doc = local.clone();
+            doc.notes = incoming.notes.clone();
+            doc.decisions = incoming.decisions.clone();
+            doc.activity = incoming.activity.clone();
+            doc
+        }
+        None => incoming.clone(),
+    };
+    if has_admitted || has_origin {
+        let retained = retained_decisions(connection, item)?;
+        merge_decisions(&mut prospective.decisions, retained)?;
+    }
+    if has_local_native {
+        let native = super::super::decision::native_shared_decisions(
+            connection,
+            &item.project_id,
+            item.work_id,
+        )?;
+        merge_decisions(&mut prospective.decisions, native)?;
+    }
+    if prospective.decisions.is_empty() {
+        return Ok(());
+    }
+    let mut prospective_item = item.clone();
+    prospective_item.labels = effective_labels.clone();
+    let notes_machine = Some(budget_machine_alias(profile));
+    if profile.include_notes {
+        prospective.notes = super::notes::capture_for_budget(
+            connection,
+            &prospective_item,
+            notes_machine,
+            Some(&incoming.notes),
+            prospective.completion.as_ref(),
+        )?;
+    } else {
+        prospective.notes.clear();
+    }
+    let limit = usize::try_from(crate::task_sync::directory::MAX_FILE_BYTES).unwrap_or(1024 * 1024);
+    prospective.activity = match capture_activity_for_budget_with_base_bounded(
+        connection,
+        &prospective_item,
+        profile.origin_machine.as_deref(),
+        Some(&incoming.activity),
+    )? {
+        BudgetActivity::Activity(mut activity) => {
+            reserve_current_local_activity_closure(connection, item, &mut activity)?;
+            activity
+        }
+        BudgetActivity::ExceedsLimit => {
+            return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+                "decision_size_limit: merged task file exceeds the {} byte sync limit; holding incoming update to preserve both local and incoming decisions (ask the publishing peer to keep the task restricted or split follow-up work onto a child task)",
+                limit,
+            )));
+        }
+    };
+    let encoded = crate::task_sync::pretty(&prospective)
+        .map_err(|error| TaskSyncRefusal::DivergentPlanning.invalid(error.to_string()))?;
+    if encoded.len() > limit {
+        return Err(TaskSyncRefusal::DivergentPlanning.invalid(format!(
+            "decision_size_limit: merged task file would reach {} bytes and exceed the {} byte sync limit; holding incoming update to preserve both local and incoming decisions (ask the publishing peer to keep the task restricted or split follow-up work onto a child task)",
+            encoded.len(),
+            limit,
+        )));
+    }
+    Ok(())
 }
 
 pub(in crate::storage) struct NoteMember {
@@ -5605,19 +6762,44 @@ pub(in crate::storage) struct NoteMember {
     pub note: SharedNote,
 }
 
-/// Only late admitted notes need virtual rows. Initial origin members already
-/// have inherited locators, and native echoes already have canonical rows.
-/// Anchor each row at its first admitted planning record, never a prepared or
-/// source-only copy. This reader does not participate in note-index derivation.
+pub(in crate::storage) struct SharedNoteIndex {
+    /// Immutable initial-import restored record ID and the exact original note
+    /// IDs that populated its `history.notes` in 1-based member order.
+    pub initial_origin: Option<(ObjectId, Vec<ObjectId>)>,
+    pub additional: Vec<NoteMember>,
+}
+
 pub(in crate::storage) fn additional_notes(
     connection: &Connection,
     item: &WorkItem,
 ) -> Result<Vec<NoteMember>, StoreError> {
+    Ok(shared_note_index(connection, item)?.additional)
+}
+
+/// Only late admitted notes need virtual rows. Initial origin members already
+/// have inherited locators, and native echoes already have canonical rows.
+/// Anchor each row at its first admitted planning record, never a prepared or
+/// source-only copy. This reader does not participate in note-index derivation.
+pub(in crate::storage) fn shared_note_index(
+    connection: &Connection,
+    item: &WorkItem,
+) -> Result<SharedNoteIndex, StoreError> {
     super::query::on_one_snapshot(connection, |connection| {
         super::with_origin_scope(connection, || {
             #[cfg(test)]
             NOTE_ENUMERATIONS.with(|count| count.set(count.get() + 1));
             let origin = origin::for_item(connection, item)?;
+            let initial_origin = origin.as_ref().map(|origin| {
+                (
+                    origin.record_id.clone(),
+                    origin
+                        .task
+                        .notes
+                        .iter()
+                        .map(|note| note.id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            });
             let origin_note_ids: std::collections::HashSet<ObjectId> =
                 origin.as_ref().map_or_default(|origin| {
                     origin
@@ -5687,7 +6869,110 @@ pub(in crate::storage) fn additional_notes(
                     note,
                 });
             }
-            Ok(output)
+            Ok(SharedNoteIndex {
+                initial_origin,
+                additional: output,
+            })
         })
     })
+}
+
+/// Keyed O(1) lookup of one admitted shared planning decision scoped strictly
+/// to `project` and `work_id`: checks the item's keyed first-admission table
+/// (`work_task_sync_note_first_admissions` under `"decision:<id>"`) and its
+/// linked `ImportOrigin` PK without walking planning revisions or touching
+/// sibling tasks or `work_task_sync_admitted_notes`.
+pub(in crate::storage::work) fn lookup_shared_decision(
+    connection: &Connection,
+    project: &crate::ProjectId,
+    work_id: crate::WorkId,
+    id: &ObjectId,
+) -> Result<Option<SharedDecision>, StoreError> {
+    if let Some(decision) = baseline::admitted_decision(connection, project, work_id, id)? {
+        return Ok(Some(decision));
+    }
+    let work_id_str = work_id.0.to_string();
+    let mut origin_stmt = connection.prepare_cached(
+        "SELECT decision_json
+         FROM work_task_sync_origin_decisions
+         WHERE project_id = ?1 AND work_id = ?2 AND decision_id = ?3",
+    )?;
+    let origin_hit: Option<Vec<u8>> = origin_stmt
+        .query_row(
+            rusqlite::params![project.0, &work_id_str, id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    #[cfg(test)]
+    super::super::cost::sql("lookup_shared_decision_origin_probe", &origin_stmt);
+    let Some(decision_bytes) = origin_hit else {
+        return Ok(None);
+    };
+    let decision: SharedDecision = serde_json::from_slice(&decision_bytes)?;
+    if decision.id != *id {
+        return Err(StoreError::InvalidWorkProjection(
+            "origin decision index disagrees with stored decision identity".into(),
+        ));
+    }
+    Ok(Some(decision))
+}
+
+/// Keyed O(1) PK probe for whether `id` matches a note from `item`'s linked
+/// `ImportOrigin` record (`work_task_sync_graph_nodes` PK ->
+/// `work_task_sync_shared_identity_members` PK) without walking planning
+/// revisions or decoding `origin::for_item` on misses, late notes, or
+/// decisions. Returns `Some((origin_record_id, zero_based_note_index, origin_note_count))`.
+pub(in crate::storage::work) fn lookup_initial_origin_note(
+    connection: &Connection,
+    item: &WorkItem,
+    id: &ObjectId,
+) -> Result<Option<(ObjectId, usize, usize)>, StoreError> {
+    if item.created_by.source_tool.as_deref() != Some(super::IMPORT_TOOL) {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT identity.member_path
+         FROM work_task_sync_graph_nodes AS node
+         JOIN work_task_sync_shared_identity_members AS identity
+           ON identity.record_id = node.record_id
+          AND identity.work_id = node.work_id
+          AND identity.family = 'note'
+          AND identity.machine = ''
+          AND identity.value = ?3
+         WHERE node.view_kind = 'origin'
+           AND node.scope_id = ?1
+           AND node.work_id = ?2",
+    )?;
+    let member_path: Option<String> = statement
+        .query_row(
+            rusqlite::params![item.project_id.0, item.work_id.0.to_string(), id.as_str(),],
+            |row| row.get(0),
+        )
+        .optional()?;
+    #[cfg(test)]
+    super::super::cost::sql("lookup_initial_origin_note_probe", &statement);
+    let Some(member_path) = member_path else {
+        return Ok(None);
+    };
+    let Some(index_str) = member_path.strip_prefix("/task/notes/") else {
+        return Ok(None);
+    };
+    let index: usize = index_str.parse().map_err(|_| {
+        StoreError::InvalidWorkProjection("invalid initial origin note member path".into())
+    })?;
+    let Some(origin) = super::origin::for_item(connection, item)? else {
+        return Ok(None);
+    };
+    if origin
+        .task
+        .notes
+        .get(index)
+        .is_some_and(|note| note.id == *id)
+    {
+        Ok(Some((origin.record_id, index, origin.task.notes.len())))
+    } else {
+        Err(StoreError::InvalidWorkProjection(
+            "initial origin note index disagrees with stored origin document".into(),
+        ))
+    }
 }

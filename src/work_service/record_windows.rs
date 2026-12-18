@@ -23,6 +23,13 @@ pub(crate) const ASSESSMENT_CONTINUATION_REFUSAL: crate::argument_names::Twin =
         mcp: "only a verification record's assessment continues; drop after",
     };
 
+/// Valid full record ID not present on an open unrestricted synced task on this host.
+pub(crate) const UNAVAILABLE_DECISION_OR_NOTE_REFUSAL: crate::argument_names::Twin =
+    crate::argument_names::Twin {
+        cli: "full record id is not available on this task on this host (it may not have synced yet, or may be a host-local note kept off sync while broad work-note export is off); sync if that shareable decision was added recently, or inspect it on the host where it was recorded (or ask the author to share a new decision with --decision and cite its new id)",
+        mcp: "full record id is not available on this task on this host (it may not have synced yet, or may be a host-local note kept off sync while broad work-note export is off); sync if that shareable decision was added recently, or inspect it on the host where it was recorded (or ask the author to share a new decision with decision and cite its new id)",
+    };
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RecordCursor {
@@ -54,6 +61,7 @@ pub(crate) struct WorkRecordRow {
     pub gate: Option<crate::GateEvidenceRecord>,
     pub family: WorkRecordFamily,
     pub locator: String,
+    pub original_id: Option<ObjectId>,
     pub kind: String,
     pub summary: String,
     pub body_bytes: usize,
@@ -255,6 +263,7 @@ impl LocalWorkService {
             return Err(reference_invalid(
                 "use at least eight hex digits; members use :INDEX for an inherited note, :shared-note-INDEX for an admitted shared note, :event-INDEX for an event, or :completion",
                 Vec::new(),
+                crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous,
             ));
         }
         let kind = if history_member {
@@ -265,36 +274,157 @@ impl LocalWorkService {
         let store = self.read_store_at(now)?;
         store.work_read_snapshot(|store| {
             let item = store.resolve_work_ref(&self.project_id, work_ref)?;
-            let index = store.work_record_index(&self.project_id, item.work_id, kind)?;
             let prefix = prefix.to_ascii_lowercase();
-            let matches = index
-                .iter()
-                .filter(|row| {
-                    row.address.hash.as_str().starts_with(&prefix)
-                        && member.is_none_or(|member| {
-                            row.locator
-                                .split_once(':')
-                                .is_some_and(|(_, suffix)| suffix == member)
+            let full_original_id = member
+                .is_none()
+                .then(|| ObjectId::from_stored(prefix.clone()))
+                .flatten();
+            let owned_index;
+            let (local_matches, alias_matches): (Vec<&WorkRecordIndex>, Vec<&WorkRecordIndex>) =
+                if let Some(original_id) = full_original_id.as_ref().filter(|_| !history_member) {
+                    owned_index =
+                        store.lookup_full_id_note_matches(&self.project_id, &item, original_id)?;
+                    (owned_index.0.iter().collect(), owned_index.1.iter().collect())
+                } else {
+                    let index = store.work_record_index(&self.project_id, item.work_id, kind)?;
+                    owned_index = (index, Vec::new());
+                    let local = owned_index
+                        .0
+                        .iter()
+                        .filter(|row| {
+                            row.address.hash.as_str().starts_with(&prefix)
+                                && member.is_none_or(|member| {
+                                    row.locator
+                                        .split_once(':')
+                                        .is_some_and(|(_, suffix)| suffix == member)
+                                })
                         })
-                })
-                .collect::<Vec<_>>();
-            if matches.len() != 1 || (member.is_none() && matches[0].address.member.is_some()) {
-                return Err(reference_invalid(
-                    if matches.is_empty() {
-                        "note locator does not belong to this item"
-                    } else {
-                        "note locator is ambiguous or needs its immutable member index"
+                        .collect::<Vec<_>>();
+                    (local, Vec::new())
+                };
+            let decision_match = if let Some(original_id) =
+                full_original_id.as_ref().filter(|_| !history_member)
+            {
+                store.lookup_planning_decision(&self.project_id, item.work_id, original_id)?
+            } else {
+                None
+            };
+            if let Some((decision, actor)) = decision_match {
+                if !local_matches.is_empty() || !alias_matches.is_empty() {
+                    let mut candidates = local_matches
+                        .iter()
+                        .chain(alias_matches.iter())
+                        .map(|row| row.locator.clone())
+                        .collect::<Vec<_>>();
+                    candidates.push(decision.id.to_string());
+                    candidates.sort();
+                    candidates.dedup();
+                    return Err(reference_invalid(
+                        "note locator is ambiguous or needs its immutable member index",
+                        candidates,
+                        crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous,
+                    ));
+                }
+                if cursor.is_some() {
+                    return Err(invalid(ASSESSMENT_CONTINUATION_REFUSAL.cli));
+                }
+                let body_bytes = decision.body.len();
+                let row = WorkRecordRow {
+                    gate: None,
+                    family: WorkRecordFamily::Notes,
+                    locator: decision.id.to_string(),
+                    original_id: Some(decision.id.clone()),
+                    kind: "decision".into(),
+                    summary: decision.body,
+                    body_bytes,
+                    refs: Vec::new(),
+                    actor,
+                    recorded_at: decision.recorded_at,
+                    body_omitted: false,
+                    summary_truncated: false,
+                    verification: None,
+                    member: None,
+                    address: WorkRecordAddress {
+                        hash: decision.id,
+                        member: None,
                     },
-                    matches.iter().map(|row| row.locator.clone()).collect(),
-                ));
+                    order: WorkRecordOrder::decision(),
+                };
+                return Ok((item.short_ref.clone(), row, None));
             }
+            let selected = if local_matches.is_empty() && alias_matches.len() == 1 {
+                alias_matches[0]
+            } else if alias_matches.is_empty()
+                && local_matches.len() == 1
+                && !(member.is_none() && local_matches[0].address.member.is_some())
+            {
+                local_matches[0]
+            } else {
+                let mut candidates = local_matches
+                    .iter()
+                    .chain(alias_matches.iter())
+                    .map(|row| row.locator.clone())
+                    .collect::<Vec<_>>();
+                candidates.sort();
+                candidates.dedup();
+                let (reason, kind) = if candidates.is_empty() {
+                    let local_history_match = if !history_member && member.is_none() {
+                        store.task_has_history_prefix(&self.project_id, item.work_id, &prefix)?
+                    } else {
+                        false
+                    };
+                    if local_history_match {
+                        (
+                            "locator matches a local-only history or execution record on this item, not a note or shareable decision; inspect its history window instead",
+                            crate::storage::WorkNoteReferenceFailureKind::LocalHistoryOnly,
+                        )
+                    } else if (full_original_id.is_some() || member.is_none())
+                        && store.task_has_sync_baseline(&self.project_id, item.work_id)?
+                    {
+                        if full_original_id.is_some() {
+                            if crate::task_sync::notes::restricted(&item.labels) {
+                                (
+                                    "full record id is not available on this restricted task on this host: task exchange withholds portable decisions and notes while the task is restricted; inspect the record on the host where it was recorded, or remove the restriction label before sharing a decision",
+                                    crate::storage::WorkNoteReferenceFailureKind::UnavailableRestrictedTask,
+                                )
+                            } else if item.lifecycle != crate::WorkLifecycle::Open {
+                                (
+                                    "full record id is not available on this non-open task on this host (it may not have synced yet, or may be a host-local note kept off sync while broad work-note export is off); sync if an earlier shareable decision has not arrived yet, or inspect the record on the host where it was recorded",
+                                    crate::storage::WorkNoteReferenceFailureKind::UnavailableRemoteRecord,
+                                )
+                            } else {
+                                (
+                                    UNAVAILABLE_DECISION_OR_NOTE_REFUSAL.cli,
+                                    crate::storage::WorkNoteReferenceFailureKind::UnavailableRemoteRecord,
+                                )
+                            }
+                        } else {
+                            (
+                                "note locator does not belong to this item; remote original note and decision ids require the full 32- or 64-character hex id",
+                                crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous,
+                            )
+                        }
+                    } else {
+                        (
+                            "note locator does not belong to this item",
+                            crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous,
+                        )
+                    }
+                } else {
+                    (
+                        "note locator is ambiguous or needs its immutable member index",
+                        crate::storage::WorkNoteReferenceFailureKind::InvalidOrAmbiguous,
+                    )
+                };
+                return Err(reference_invalid(reason, candidates, kind));
+            };
             let reader = store.work_record_reader();
             let row = project_record(
                 store,
                 &reader,
                 &self.project_id,
                 item.work_id,
-                matches[0],
+                selected,
                 WorkRecordKind::NotesWithGates,
                 true,
             )?;
@@ -681,6 +811,7 @@ fn project_record(
         gate,
         family: entry.record_family,
         locator: entry.locator.clone(),
+        original_id: entry.original_id.clone(),
         body_bytes: note_body_bytes.unwrap_or(summary.len()),
         summary,
         kind: label,
@@ -701,12 +832,17 @@ fn invalid(reason: &str) -> StoreError {
         reason: reason.into(),
     }
 }
-fn reference_invalid(reason: &str, mut candidates: Vec<String>) -> StoreError {
+fn reference_invalid(
+    reason: &str,
+    mut candidates: Vec<String>,
+    kind: crate::storage::WorkNoteReferenceFailureKind,
+) -> StoreError {
     let more = candidates.len().saturating_sub(16);
     candidates.truncate(16);
     StoreError::WorkNoteReferenceInvalid {
         reason: reason.into(),
         candidates,
         more,
+        kind,
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 use crate::domain::{RecordWorkNoteRequest, RecordWorkObservationRequest, SessionId};
 use crate::task_sync::notes::{SharedNote, SharedNoteKind};
 
+mod decisions;
 mod exclusions;
 mod historical;
 mod limits;

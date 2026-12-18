@@ -816,6 +816,7 @@ fn a_non_holder_note_leaves_focus_and_the_next_turn_on_the_focused_claim() {
     let worded = words
         .note(
             &crate::verbs::NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(other.short_ref.clone()),
                 text: "another comment, through the note word".into(),
@@ -944,6 +945,7 @@ fn a_holder_note_moves_focus_so_the_next_source_change_lands_on_that_claim() {
     let noted = words
         .note(
             &crate::verbs::NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(first.short_ref.clone()),
                 text: "a finding on the first claim".into(),

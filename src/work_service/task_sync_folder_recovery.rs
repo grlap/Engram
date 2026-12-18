@@ -6537,3 +6537,97 @@ fn committed_rebuild_basis_import_enforces_git_provenance_for_held_and_unborn_re
         assert_eq!(exchange.a.title(held), peer_b1_title);
     }
 }
+
+#[test]
+fn interrupted_notes_off_export_refuses_dropping_unadmitted_native_decision() {
+    let exchange = Exchange::new(1);
+    let service = &exchange.a.service;
+    let first = exchange.a.add("Task with native decision for recovery");
+    // Initial baseline export with notes OFF (`profile()` has include_notes = false).
+    service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap();
+    exchange.commit("Initial published export");
+
+    // Record a native portable planning decision, then run an interrupted notes-off export
+    // (written to the data checkout and journal, NOT committed yet).
+    let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+    let item = store.get_work_item(first).unwrap();
+    let dec_id = store
+        .record_work_planning_decision(
+            &crate::domain::RecordWorkPlanningDecisionRequest {
+                project_id: service.project_id.clone(),
+                work_id: first,
+                expected_work_revision: item.revision,
+                session_id: crate::SessionId("architect/main".into()),
+                body: "Decision written to interrupted notes-off export".into(),
+                actor: crate::ActorContext {
+                    actor_id: "architect/main".into(),
+                    actor_kind: "agent".into(),
+                    assurance: crate::domain::AssuranceLevel::Asserted,
+                    run_id: None,
+                    session_id: Some(crate::SessionId("architect/main".into())),
+                    source_tool: None,
+                    source_skill: None,
+                    provenance_chain: Vec::new(),
+                    reason: "test decision".into(),
+                },
+                idempotency_key: "dec-interrupted-notes-off".into(),
+                recorded_at: now(),
+            },
+            &crate::DevelopmentNoopRedactor,
+        )
+        .unwrap()
+        .evidence;
+    drop(store);
+
+    service
+        .export_task_sync_data_folder(&exchange.data(), &profile(), false, None, now())
+        .unwrap();
+    let basis = crate::task_sync::directory::DestinationBasis::Recorded(Box::new(
+        crate::task_sync::directory::read_folder_basis(
+            &exchange.checkout.join(".engram/project.json"),
+        )
+        .unwrap(),
+    ));
+    let write = owned_write(service, &exchange.data()).expect("retained export write");
+    assert!(
+        !super::task_sync_folder_export::unconfirmed_note_removal(
+            &exchange.data(),
+            &write,
+            |work, id| Ok(service.read_store_at(now())?.task_sync_note_was_admitted(
+                &service.project_id,
+                work,
+                id
+            )?),
+        )
+        .unwrap(),
+        "while the exported file retains the decision, no removal is detected"
+    );
+
+    // Drop the decision from the checkout file, commit that changed tree, and invoke
+    // the actual service-level recovery entry point (`import_task_sync_data_folder`)
+    // with `notes_included: false` — proving the service caller refuses dropping
+    // an unadmitted native decision!
+    let task_path = exchange
+        .data()
+        .checkout
+        .join(format!(".engram/tasks/{}.json", first.0));
+    let mut doc: crate::task_sync::TaskDocument =
+        crate::task_sync::parse(&fs::read(&task_path).unwrap()).unwrap();
+    assert_eq!(doc.decisions.len(), 1);
+    assert_eq!(doc.decisions[0].id, dec_id);
+    doc.decisions.clear();
+    fs::write(&task_path, crate::task_sync::pretty(&doc).unwrap()).unwrap();
+    exchange.commit("Commit folder with unadmitted native decision dropped");
+
+    let refused = service
+        .import_task_sync_data_folder(&exchange.data(), Some(&basis), false, false, None, now())
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("cannot verify whether removed notes were published by this host"),
+        "service-level notes-off recovery must refuse dropping an unadmitted native decision, got: {refused:#}"
+    );
+}

@@ -154,6 +154,7 @@ fn note(verbs: &AgentVerbs, work: &str, text: &str, now: i64) {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.into()),
                 text: text.into(),

@@ -199,5 +199,6 @@ pub(in crate::storage::work::task_sync::ledger) fn record(
     for row in proposed.operations.values() {
         super::put_operation(connection, binding, row)?;
     }
+    super::super::publication_members::sync_binding_on(connection, binding)?;
     Ok(())
 }

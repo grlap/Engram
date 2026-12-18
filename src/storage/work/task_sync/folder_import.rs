@@ -588,8 +588,12 @@ impl SqliteStore {
                     .get(task)
                     .and_then(|entry| entry.document.as_ref())
                     .is_some_and(|document| {
-                        let present_ids: std::collections::HashSet<&ObjectId> =
-                            document.notes.iter().map(|present| &present.id).collect();
+                        let present_ids: std::collections::HashSet<&ObjectId> = document
+                            .notes
+                            .iter()
+                            .map(|present| &present.id)
+                            .chain(document.decisions.iter().map(|present| &present.id))
+                            .collect();
                         notes.iter().all(|note| present_ids.contains(note))
                     })
             {
@@ -719,26 +723,35 @@ impl SqliteStore {
                         refusal: TaskSyncRefusal::IncrementalBasisUnavailable,
                         ..
                     }) => {
-                        if proof.head.profile.include_notes {
-                            for (task_id, document) in &proof.changes {
-                                let Some(document) = document else { continue };
-                                if document.notes.is_empty() {
-                                    continue;
-                                }
-                                let candidates: BTreeSet<ObjectId> =
-                                    document.notes.iter().map(|note| note.id.clone()).collect();
-                                let unadmitted = super::shared::unadmitted_native_notes_on(
+                        for (task_id, document) in &proof.changes {
+                            let Some(document) = document else { continue };
+                            let decision_ids: BTreeSet<ObjectId> = document
+                                .decisions
+                                .iter()
+                                .map(|decision| decision.id.clone())
+                                .collect();
+                            let note_ids: BTreeSet<ObjectId> = if proof.head.profile.include_notes {
+                                document.notes.iter().map(|note| note.id.clone()).collect()
+                            } else {
+                                BTreeSet::new()
+                            };
+                            let unadmitted_decisions =
+                                super::shared::unadmitted_native_decisions_on(
                                     &transaction,
                                     &project,
                                     *task_id,
-                                    &candidates,
+                                    &decision_ids,
                                 )?;
-                                if !unadmitted.is_empty() {
-                                    dropped_witness_notes
-                                        .entry(*task_id)
-                                        .or_default()
-                                        .extend(unadmitted);
-                                }
+                            let unadmitted_notes = super::shared::unadmitted_native_notes_on(
+                                &transaction,
+                                &project,
+                                *task_id,
+                                &note_ids,
+                            )?;
+                            if !unadmitted_decisions.is_empty() || !unadmitted_notes.is_empty() {
+                                let entry = dropped_witness_notes.entry(*task_id).or_default();
+                                entry.extend(unadmitted_decisions);
+                                entry.extend(unadmitted_notes);
                             }
                         }
                         None
@@ -928,8 +941,12 @@ impl SqliteStore {
                     .get(task)
                     .and_then(|entry| entry.document.as_ref())
                     .is_some_and(|document| {
-                        let present_ids: std::collections::HashSet<&ObjectId> =
-                            document.notes.iter().map(|present| &present.id).collect();
+                        let present_ids: std::collections::HashSet<&ObjectId> = document
+                            .notes
+                            .iter()
+                            .map(|present| &present.id)
+                            .chain(document.decisions.iter().map(|present| &present.id))
+                            .collect();
                         notes.iter().all(|note| present_ids.contains(note))
                     })
             {
@@ -1009,6 +1026,8 @@ impl SqliteStore {
         // Read inside this transaction: nothing committed after the import
         // can fall inside the cut the head records.
         let cut = producing_origin::cut_on(&transaction, &project)?;
+        let decision_pos =
+            super::super::decision::current_project_decision_position(&transaction, &project)?;
         let next = FolderHead {
             project_id: project,
             profile: ExportProfile {
@@ -1022,6 +1041,7 @@ impl SqliteStore {
                 FolderHeadReason::Import
             },
             cut,
+            decision_position: (decision_pos > 0).then_some(decision_pos),
             inventory_root: request.inventory_root,
             task_count: request.task_count,
             task_bytes: request.task_bytes,
@@ -1267,6 +1287,14 @@ fn apply_on(
         head.cut.position,
         cut.position,
     )?;
+    let decision_pos =
+        super::super::decision::current_project_decision_position(transaction, project)?;
+    local.extend(super::super::decision::changed_between(
+        transaction,
+        project,
+        head.decision_position.unwrap_or(0),
+        decision_pos,
+    )?);
     local.extend(head.unexported.iter().copied());
     if matches!(&head.disk, FolderDisk::Written { .. }) {
         local.extend(request.discarded.iter().copied());
@@ -1309,7 +1337,6 @@ fn apply_on(
         });
     }
     let mut comparison_budget = ComparisonBudget::default();
-    let inline_comparisons = comparisons.is_none();
     let comparison_basis = baseline::entries(
         transaction,
         project,
@@ -1456,10 +1483,8 @@ fn apply_on(
             task,
             comparison_basis.get(&task),
         )?;
-        if (selected || dependent)
-            && incoming.is_some()
-            && governing_equal(current.as_ref(), incoming)
-        {
+        let current_eq_incoming = governing_equal(current.as_ref(), incoming);
+        if (selected || dependent) && incoming.is_some() && current_eq_incoming {
             // Both hosts reached the same planning. Normal admission still
             // checks execution, shared history and the prospective graph.
             retry_roots.insert(task);
@@ -1470,6 +1495,9 @@ fn apply_on(
         } else {
             None
         };
+        let base_eq_incoming = governing_equal(base, incoming);
+        let is_real_overlap =
+            !current_eq_incoming && !base_eq_incoming && !governing_equal(base, current.as_ref());
         // A peer can retract a held change or catch up with our edit
         // before release. Recheck the actual incoming document under the
         // writer, keeping one-sided local planning owed to the next export.
@@ -1477,10 +1505,10 @@ fn apply_on(
             && decisions.is_none_or(|ids| !ids.contains(&task))
             && incoming.is_some()
             && current.is_some()
-            && !real_overlap(base, current.as_ref(), incoming)
+            && !is_real_overlap
             && active.is_none()
         {
-            if governing_equal(base, incoming) {
+            if base_eq_incoming {
                 preserve_planning.insert(task);
             }
             continue;
@@ -1504,36 +1532,45 @@ fn apply_on(
                 "this host changed the task's planning while another host's edit was held: apply the held edits to this host's planning first, because `engram task-sync export DIRECTORY --rebuild{rebuild_flags}` writes this host's version over the held one and any held edit not applied here is lost"
             )
         };
-        if real_overlap(base, current.as_ref(), incoming.as_ref()) {
-            let overlap = TaskTextOverlap {
-                task,
-                incoming_commit: request.incoming.commit.clone(),
-                base: base.cloned(),
-                local: current,
-                incoming,
-            };
-            match retain_comparison(&mut comparison_budget, &overlap, inline_comparisons)? {
-                Some(_) if active.is_some() => {
-                    detail.push_str(". The comparison exceeds its output limit")
+        if is_real_overlap {
+            let needs_released = matches!(
+                basis,
+                FolderDeltaBasis::Sync {
+                    decisions: None,
+                    ..
                 }
-                Some(limit) => detail.push_str(&limit),
-                None => {
-                    if matches!(
-                        basis,
-                        FolderDeltaBasis::Sync {
-                            decisions: None,
-                            ..
-                        }
-                    ) && overlap.local.is_some()
-                        && active.is_none()
-                    {
-                        released.push(released_task(transaction, &head, overlap.clone())?);
+            ) && current.is_some()
+                && active.is_none();
+            if comparisons.is_none() && !needs_released {
+                detail.push_str(&inline_overlap_detail(&[task], active.is_some())?);
+            } else {
+                let overlap = TaskTextOverlap {
+                    task,
+                    incoming_commit: request.incoming.commit.clone(),
+                    base: base.cloned(),
+                    local: current,
+                    incoming,
+                };
+                match retain_comparison(&mut comparison_budget, &overlap)? {
+                    Some(_) if active.is_some() => {
+                        detail.push_str(". The comparison exceeds its output limit")
                     }
-                    detail.push_str(&overlap_detail(
-                        vec![overlap],
-                        comparisons.as_deref_mut(),
-                        active.is_some(),
-                    )?);
+                    Some(limit) => {
+                        detail.push_str(&limit);
+                        if comparisons.is_none() {
+                            detail.push_str(&inline_overlap_metadata_suffix(&[overlap.task])?);
+                        }
+                    }
+                    None => {
+                        if needs_released {
+                            released.push(released_task(transaction, &head, overlap.clone())?);
+                        }
+                        detail.push_str(&overlap_detail(
+                            vec![overlap],
+                            comparisons.as_deref_mut(),
+                            active.is_some(),
+                        )?);
+                    }
                 }
             }
         }
@@ -1773,10 +1810,15 @@ fn apply_on(
         FolderDisk::Committed { .. } | FolderDisk::Unbound => None,
     };
     seed_empty_folder_baseline(transaction, &head, request.now)?;
+    let publication_profile = ExportProfile {
+        origin_machine: head.profile.origin_machine.clone(),
+        ..request.profile.clone()
+    };
     let (_, application) = selected::admit_on(
         transaction,
         project,
         request.profile,
+        &publication_profile,
         request.actor,
         &changes,
         seeds,
@@ -1806,6 +1848,7 @@ fn apply_on(
             }
             let agreed_entries = baseline::entries(transaction, project, compared.iter().copied())?;
             let mut touched = Vec::new();
+            let mut overlap_ids = BTreeSet::new();
             let mut overlaps = BTreeMap::new();
             let mut withheld_comparisons = BTreeMap::new();
             for id in compared {
@@ -1837,28 +1880,36 @@ fn apply_on(
                 let current = comparison_document(transaction, &head.profile, id, entry)?;
                 // Only governing changes conflict. Notes, activity and execution
                 // state do not replace shared planning.
-                if current.as_ref().is_some_and(|current| {
-                    before.into_iter().chain(incoming_doc).any(|document| {
-                        crate::task_sync::shared::governing_equal(document, current)
-                    })
-                }) {
+                let current_matches_before = governing_equal(before, current.as_ref());
+                if current.is_some() && current_matches_before {
                     continue;
                 }
-                if changes.contains_key(&id) && real_overlap(before, current.as_ref(), incoming_doc)
+                let current_matches_incoming = governing_equal(incoming_doc, current.as_ref());
+                if current.is_some() && current_matches_incoming {
+                    continue;
+                }
+                if changes.contains_key(&id)
+                    && !current_matches_before
+                    && !current_matches_incoming
+                    && !governing_equal(before, incoming_doc)
                 {
-                    let overlap = TaskTextOverlap {
-                        task: id,
-                        incoming_commit: incoming.commit.clone(),
-                        base: before.cloned(),
-                        local: current,
-                        incoming: incoming_doc.cloned(),
-                    };
-                    match retain_comparison(&mut comparison_budget, &overlap, inline_comparisons)? {
-                        Some(limit) => {
-                            withheld_comparisons.insert(id, limit);
-                        }
-                        None => {
-                            overlaps.insert(id, overlap);
+                    if comparisons.is_none() {
+                        overlap_ids.insert(id);
+                    } else {
+                        let overlap = TaskTextOverlap {
+                            task: id,
+                            incoming_commit: incoming.commit.clone(),
+                            base: before.cloned(),
+                            local: current,
+                            incoming: incoming_doc.cloned(),
+                        };
+                        match retain_comparison(&mut comparison_budget, &overlap)? {
+                            Some(limit) => {
+                                withheld_comparisons.insert(id, limit);
+                            }
+                            None => {
+                                overlaps.insert(id, overlap);
+                            }
                         }
                     }
                 }
@@ -1877,11 +1928,20 @@ fn apply_on(
                     "stale conflict resolution. Local planning changed for {names} while editing. The resolution has not been applied"
                 )));
             }
-            let overlaps = touched
-                .iter()
-                .filter_map(|id| overlaps.remove(id))
-                .collect::<Vec<_>>();
-            let mut comparison = overlap_detail(overlaps, comparisons, false)?;
+            let mut comparison = if comparisons.is_none() {
+                let ids: Vec<WorkId> = touched
+                    .iter()
+                    .copied()
+                    .filter(|id| overlap_ids.contains(id))
+                    .collect();
+                inline_overlap_detail(&ids, false)?
+            } else {
+                let overlaps = touched
+                    .iter()
+                    .filter_map(|id| overlaps.remove(id))
+                    .collect::<Vec<_>>();
+                overlap_detail(overlaps, comparisons, false)?
+            };
             if let Some(limit) = touched.iter().find_map(|id| withheld_comparisons.get(id)) {
                 comparison.insert_str(0, limit);
             }
@@ -2032,32 +2092,93 @@ fn apply_on(
     let mut present = BTreeSet::new();
     let mut claim_exists =
         transaction.prepare_cached("SELECT EXISTS(SELECT 1 FROM work_claims WHERE work_id=?1)")?;
-    let mut run_ev_exists = transaction
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM work_run_evidence WHERE work_id=?1)")?;
-    let mut obs_exists = transaction
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM work_observations WHERE work_id=?1)")?;
-    let mut restored_ev_exists = transaction.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM work_restored_evidence WHERE work_id=?1 AND gate_name IS NULL)",
+    let mut decision_exists = transaction.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM work_feed_heads
+             WHERE feed_kind = ?1
+               AND feed_id = ?2
+         )",
     )?;
     for (&id, document) in &applied {
-        if document.is_none() {
+        let Some(doc) = document else {
             continue;
-        }
+        };
         let id_str = id.0.to_string();
         let has_local_activity =
             claim_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?;
         let has_native_notes = request.profile.include_notes
-            && (run_ev_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?
-                || obs_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?
-                || restored_ev_exists.query_row([id_str.as_str()], |row| row.get::<_, bool>(0))?);
-        if has_local_activity || has_native_notes {
+            && super::super::sync_projections::has_shareable_native_notes_for_item(
+                transaction,
+                id,
+            )?;
+        let eligible_for_decisions = !crate::task_sync::notes::restricted(&doc.labels);
+        let has_native_decisions = eligible_for_decisions
+            && decision_exists.query_row(
+                rusqlite::params![crate::domain::WORK_PLANNING_DECISION_KIND, id_str.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+        let unrestricting_task = eligible_for_decisions
+            && previous
+                .get(&id)
+                .and_then(|entry| entry.document.as_ref())
+                .is_some_and(|before| crate::task_sync::notes::restricted(&before.labels));
+        if has_native_notes || (unrestricting_task && request.profile.include_notes) {
             present.insert(id);
+        } else if !local.contains(&id)
+            && (has_local_activity || has_native_decisions || unrestricting_task)
+        {
+            if preserve_planning.contains(&id) {
+                present.insert(id);
+                continue;
+            }
+            // Bounded post-apply recapture check for activity and/or decisions
+            // without running full `capture_on` or replaying non-boundary events.
+            let item = super::super::query::load_work_item(transaction, id)?;
+            let mut differs = false;
+            let activity_unchanged_from_clean_baseline = !unrestricting_task
+                && head.profile.origin_machine == request.profile.origin_machine
+                && previous
+                    .get(&id)
+                    .and_then(|entry| entry.document.as_ref())
+                    .is_some_and(|before| {
+                        before.activity == doc.activity && before.lifecycle == doc.lifecycle
+                    });
+            if has_local_activity && !activity_unchanged_from_clean_baseline {
+                let expected_activity = super::activity::capture_from_projection_uncached(
+                    transaction,
+                    &item,
+                    request.profile.origin_machine.as_deref(),
+                    false,
+                    None,
+                )?;
+                if expected_activity != doc.activity {
+                    differs = true;
+                }
+            }
+            if !differs && (has_native_decisions || unrestricting_task) {
+                let mut expected_decisions = super::shared::retained_decisions(transaction, &item)?;
+                let native =
+                    super::super::decision::native_shared_decisions(transaction, project, id)?;
+                super::shared::merge_decisions(&mut expected_decisions, native)?;
+                if expected_decisions != doc.decisions {
+                    differs = true;
+                }
+            }
+            if differs {
+                local.insert(id);
+            }
         }
     }
     if !present.is_empty() {
         #[cfg(test)]
         DELTA_IMPORT_RECAPTURES.with(|count| count.set(count.get().saturating_add(present.len())));
-        let outgoing = super::capture::capture_on(transaction, project, request.profile, present)?;
+        let outgoing = super::capture::capture_on_without_omissions(
+            transaction,
+            project,
+            request.profile,
+            present,
+        )?;
         for (id, captured) in outgoing.documents {
             if let crate::task_sync::CapturedTask::Present(document) = captured
                 && applied.get(&id).and_then(Option::as_ref) != Some(document.as_ref())
@@ -2067,6 +2188,8 @@ fn apply_on(
         }
     }
     let after = producing_origin::cut_on(transaction, project)?;
+    let after_decision_pos =
+        super::super::decision::current_project_decision_position(transaction, project)?;
     let next = FolderHead {
         project_id: project.clone(),
         // As in the complete import, the head keeps the alias this host last
@@ -2078,6 +2201,7 @@ fn apply_on(
         previous: Some(request.head.clone()),
         reason: FolderHeadReason::Import,
         cut: after,
+        decision_position: (after_decision_pos > 0).then_some(after_decision_pos),
         // The folder on disk is the incoming commit, held tasks included:
         // the next import reads them again at its own incoming commit.
         inventory_root: incoming.inventory_root,
@@ -2194,7 +2318,7 @@ pub(super) fn capture_released_planning(
         }
         if governing_equal(overlap.base.as_ref(), overlap.local.as_ref()) {
             conflicting.remove(&task);
-        } else if retain_comparison(&mut budget, &overlap, true)?.is_none() {
+        } else if retain_comparison(&mut budget, &overlap)?.is_none() {
             planning
                 .released
                 .push(released_task(connection, head, overlap)?);
@@ -2210,13 +2334,12 @@ fn released_task(
     comparison: TaskTextOverlap,
 ) -> Result<ReleasedTask, StoreError> {
     let item = super::super::query::load_work_item(connection, comparison.task)?;
-    let (publication, _) = super::capture::capture_document_on(
+    let (publication, _) = super::capture::capture_document_without_omissions_on(
         connection,
         item,
         head.profile.include_notes,
         head.profile.origin_machine.as_deref(),
         false,
-        &mut crate::task_sync::notes::NoteOmissions::default(),
         &mut crate::task_sync::notes::NoteOmissions::default(),
     )?;
     Ok(ReleasedTask {
@@ -2241,13 +2364,12 @@ fn comparison_document(
     };
     // Use the recorded local alias only. Without one, unshared native
     // notes stay local until the host exports them under its own alias.
-    let (document, _) = super::capture::capture_document_on(
+    let (document, _) = super::capture::capture_document_without_omissions_on(
         transaction,
         item,
         profile.include_notes,
         profile.origin_machine.as_deref(),
         true,
-        &mut crate::task_sync::notes::NoteOmissions::default(),
         &mut crate::task_sync::notes::NoteOmissions::default(),
     )?;
     Ok(Some(document))
@@ -2270,9 +2392,38 @@ fn real_overlap(
         && !governing_equal(current, incoming)
 }
 
+#[derive(serde::Serialize)]
+struct InlineTaskTextOverlap {
+    task: WorkId,
+    operands_omitted: &'static str,
+}
+
+fn inline_overlap_metadata_json(
+    tasks: impl IntoIterator<Item = WorkId>,
+) -> Result<String, anyhow::Error> {
+    use crate::task_sync::folder_resolution::terminal_json;
+
+    let metadata: Vec<InlineTaskTextOverlap> = tasks
+        .into_iter()
+        .map(|task| InlineTaskTextOverlap {
+            task,
+            operands_omitted: "metadata_only",
+        })
+        .collect();
+    terminal_json(&metadata)
+}
+
+fn inline_overlap_metadata_suffix(tasks: &[WorkId]) -> Result<String, StoreError> {
+    let escaped = inline_overlap_metadata_json(tasks.iter().copied())
+        .map_err(|e| crate::task_sync::invalid(e.to_string()))?;
+    Ok(format!(". task_text_overlaps={escaped}"))
+}
+
 impl TaskTextOverlap {
     /// A refused pre-merge export has no import result row. Give its
-    /// single held task the same comparison limits and output as a row.
+    /// single held task the same comparison output as a row, rendering default
+    /// inline metadata directly from the task ID without serializing operands
+    /// and enforcing operand limits only when writing `--comparison-dir`.
     pub(crate) fn active_run_detail(
         self,
         comparisons: Option<&mut TaskComparisonOutput>,
@@ -2284,16 +2435,24 @@ impl TaskTextOverlap {
         ) {
             return Ok(String::new());
         }
-        if retain_comparison(
-            &mut ComparisonBudget::default(),
-            &self,
-            comparisons.is_none(),
-        )?
-        .is_some()
-        {
-            return Ok(". The comparison exceeds its output limit".into());
-        }
         overlap_detail(vec![self], comparisons, true)
+    }
+}
+
+fn inline_overlap_detail(tasks: &[WorkId], active_run: bool) -> Result<String, StoreError> {
+    if tasks.is_empty() {
+        return Ok(String::new());
+    }
+    let escaped = inline_overlap_metadata_json(tasks.iter().copied())
+        .map_err(|error| crate::task_sync::invalid(error.to_string()))?;
+    if active_run {
+        Ok(format!(
+            ". Comparison documents are withheld from inline terminal output; rerun with --comparison-dir COMPARISONS to inspect the exact comparison. task_text_overlaps={escaped}"
+        ))
+    } else {
+        Ok(format!(
+            ". Comparison documents are withheld from inline terminal output; rerun with --comparison-dir COMPARISONS to write the exact comparison manifest, commit the selected final text, and import it with --task-resolution. task_text_overlaps={escaped}"
+        ))
     }
 }
 
@@ -2302,39 +2461,39 @@ fn overlap_detail(
     comparisons: Option<&mut TaskComparisonOutput>,
     active_run: bool,
 ) -> Result<String, StoreError> {
-    use crate::task_sync::folder_resolution::terminal_json;
-
     if overlaps.is_empty() {
         return Ok(String::new());
     }
-    let rendered = if let Some(output) = comparisons {
-        output.record(overlaps).map(|()| None)
-    } else {
-        terminal_json(&overlaps).map(Some)
+    let Some(output) = comparisons else {
+        let tasks: Vec<WorkId> = overlaps.into_iter().map(|overlap| overlap.task).collect();
+        return inline_overlap_detail(&tasks, active_run);
     };
-    match rendered {
-        Ok(Some(escaped)) if active_run => Ok(format!(". task_text_overlaps={escaped}")),
-        Ok(None) if active_run => Ok(String::new()),
+    match output.record(overlaps) {
+        Ok(()) if active_run => Ok(String::new()),
+        Ok(()) => Ok(
+            ". Resolve the compared files with Git, then give the generated comparison and exact resolved commit to --task-resolution".into()
+        ),
         Err(error) if active_run && error.is::<ComparisonLimit>() => {
             Ok(". The comparison exceeds its output limit".into())
         }
-        Ok(Some(escaped)) => Ok(format!(
-            ". To resolve the compared task text, commit the selected final text and import it with --task-resolution. task_text_overlaps={escaped}"
-        )),
-        Ok(None) => Ok(
-            ". Resolve the compared files with Git, then give the generated comparison and exact resolved commit to --task-resolution".into()
-        ),
         Err(error) if error.is::<ComparisonLimit>() => Ok(comparison_limit_detail(&error)),
         Err(error) => Err(crate::task_sync::invalid(error.to_string())),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMPARISON_BUDGET_CHARGES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn retain_comparison(
     budget: &mut ComparisonBudget,
     overlap: &TaskTextOverlap,
-    inline: bool,
 ) -> Result<Option<String>, StoreError> {
-    match budget.charge(overlap, inline) {
+    #[cfg(test)]
+    COMPARISON_BUDGET_CHARGES.with(|count| count.set(count.get().saturating_add(1)));
+    match budget.charge(overlap) {
         Ok(()) => Ok(None),
         Err(error) if error.is::<ComparisonLimit>() => Ok(Some(comparison_limit_detail(&error))),
         Err(error) => Err(crate::task_sync::invalid(error.to_string())),

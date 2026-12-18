@@ -26,6 +26,17 @@ pub struct SharedNote {
     pub origin_machine: String,
 }
 
+/// Explicit portable planning decision shared across hosts even when broad
+/// work-note export is off. Carries no machine alias or execution authority.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedDecision {
+    pub id: ObjectId,
+    pub body: String,
+    pub author: SharedActor,
+    pub recorded_at: DateTime<Utc>,
+}
+
 /// Local disclosure accounting, never part of the deterministic shared files.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +47,12 @@ pub struct NoteOmissions {
 impl NoteOmissions {
     pub(crate) fn omit(&mut self, reason: &str) {
         *self.counts.entry(reason.into()).or_default() += 1;
+    }
+
+    pub(crate) fn omit_many(&mut self, reason: &str, count: usize) {
+        if count > 0 {
+            *self.counts.entry(reason.into()).or_default() += count;
+        }
     }
 }
 
@@ -105,6 +122,55 @@ pub(crate) fn validate_note_structure(notes: &[SharedNote]) -> Result<(), StoreE
         {
             return Err(invalid(
                 "shared note requires an original id and nonblank body",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Portable planning decisions enforce task restrictions and shareable
+/// attribution, but deliberately do not run ordinary-note `prose_exclusion`
+/// because repository paths and commit IDs in explicit planning prose are inert.
+pub(crate) fn validate_decisions(
+    decisions: &[SharedDecision],
+    labels: &[String],
+) -> Result<(), StoreError> {
+    validate_decision_structure(decisions)?;
+    for decision in decisions {
+        if restricted(labels) {
+            return Err(invalid(
+                "shared decisions on restricted or secret tasks are refused",
+            ));
+        }
+        if let Some(reason) = author_exclusion(&decision.author.actor_id)
+            .or_else(|| author_exclusion(&decision.author.actor_kind))
+        {
+            return Err(invalid(format!("shared decision refused: {reason}")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_decision_structure(decisions: &[SharedDecision]) -> Result<(), StoreError> {
+    if decisions
+        .windows(2)
+        .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
+    {
+        return Err(invalid("shared decisions must be id ordered and unique"));
+    }
+    for decision in decisions {
+        validate_shared_actor(&decision.author)?;
+        if decision.body.len() > crate::domain::MAX_WORK_NOTE_BYTES {
+            return Err(StoreError::WorkNoteTooLarge {
+                bytes: decision.body.len(),
+                limit: crate::domain::MAX_WORK_NOTE_BYTES,
+            });
+        }
+        if ObjectId::from_stored(decision.id.as_str().to_owned()).is_none()
+            || decision.body.trim().is_empty()
+        {
+            return Err(invalid(
+                "shared decision requires an original id and nonblank body",
             ));
         }
     }

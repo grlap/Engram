@@ -68,6 +68,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
     transaction: &Transaction<'_>,
     project: &ProjectId,
     profile: &ExportProfile,
+    publication_profile: &ExportProfile,
     actor: &ActorContext,
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     seeds: BTreeSet<WorkId>,
@@ -95,6 +96,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
         transaction,
         project,
         profile,
+        publication_profile,
         actor,
         changes,
         seeds,
@@ -185,7 +187,10 @@ pub(super) fn admit_import_on(
             continue;
         }
         if let Some(base) = base.filter(|base| governing_equal(incoming, base)) {
-            if base.notes != incoming.notes || base.activity != incoming.activity {
+            if base.notes != incoming.notes
+                || base.decisions != incoming.decisions
+                || base.activity != incoming.activity
+            {
                 return Err(shared_update_refusal(id));
             }
             keep_local.push(id);
@@ -235,10 +240,15 @@ pub(super) fn admit_import_on(
     }
     let native_snapshots = snapshots(project, &durable)?;
     let native_overlay = overlay::overlay(project, durable, &changes)?;
+    let publication_profile = ExportProfile {
+        origin_machine: head.profile.origin_machine.clone(),
+        ..profile.clone()
+    };
     let (_, mut application) = admit_captured_on(
         transaction,
         project,
         profile,
+        &publication_profile,
         actor,
         &changes,
         seeds,
@@ -280,7 +290,7 @@ struct CapturedComponent {
 
 fn shared_update_refusal(id: WorkId) -> StoreError {
     TaskSyncRefusal::ImportConflict.invalid(format!(
-        "selected task {} differs in shared notes, activity or completion text; use ordinary import to reconcile shared history",
+        "selected task {} differs in shared notes, portable planning decisions, activity or completion text; use ordinary import to reconcile shared history",
         id.0
     ))
 }
@@ -300,6 +310,7 @@ fn admit_captured_on(
     transaction: &Transaction<'_>,
     project: &ProjectId,
     profile: &ExportProfile,
+    publication_profile: &ExportProfile,
     actor: &ActorContext,
     changes: &BTreeMap<WorkId, Option<TaskDocument>>,
     seeds: BTreeSet<WorkId>,
@@ -425,6 +436,7 @@ fn admit_captured_on(
         durable.expected_roots.clone().into_iter().collect(),
         native_snapshots,
     );
+    prospective.profile = publication_profile.clone();
     prospective.preserve_planning = preserve_planning;
     let original = OriginGraph {
         documents: origins.documents.into_values().collect(),

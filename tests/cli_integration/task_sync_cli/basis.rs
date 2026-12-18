@@ -131,6 +131,7 @@ fn task_sync_basis_reports_both_receiver_heads_without_exchange() {
             position: 0,
             anchor: None,
         },
+        decision_position: None,
         inventory_root: InventoryRoot::ZERO,
         task_count: 2,
         task_bytes: 512,

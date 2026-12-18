@@ -9,6 +9,7 @@ use std::time::Duration as WallDuration;
 
 fn input(target: &str, text: &str) -> NoteInput {
     NoteInput {
+        decision: false,
         work_ref: Some(target.into()),
         text: text.into(),
         status: false,
@@ -583,4 +584,67 @@ fn note_writer_admission_nested_word_reuses_exhausted_window() {
     );
     assert_eq!(count_notes(&verbs, &target, "First nested note"), 1);
     assert_eq!(count_notes(&verbs, &target, "Second nested note"), 0);
+}
+
+#[test]
+fn decision_writer_admission_failure_after_capture_retains_authoring_disclosure() {
+    let (_directory, verbs, path, _project) = fixture();
+    let target = add(&verbs, "Post-capture decision contention", None, false, 0);
+    let blocker = rusqlite::Connection::open(&path).unwrap();
+    let release = rusqlite::Connection::open(&path).unwrap();
+    let mut acquisition = 0;
+    let mut decision_input = input(&target, "Committed decision survives fallback");
+    decision_input.decision = true;
+    let receipt = with_writer_admission_test_policy(
+        Some(WallDuration::from_millis(30)),
+        move || {
+            acquisition += 1;
+            // Non-holder: attempt, capture, then result recording.
+            if acquisition == 3 {
+                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            }
+        },
+        || verbs.note(&decision_input, at(1)),
+    )
+    .unwrap();
+    assert_eq!(receipt.value["outcome"], "committed");
+    assert_eq!(receipt.value["decision"], true);
+    assert_eq!(receipt.value["shareable"], true);
+    assert_eq!(
+        receipt.value["response_unavailable"]["phase"],
+        "protocol_result_recording"
+    );
+    assert!(
+        receipt
+            .lines
+            .iter()
+            .any(|line| line.contains("shareable planning decision")),
+        "fallback decision receipt lines must retain authoring disclosure: {:?}",
+        receipt.lines
+    );
+    assert!(
+        receipt
+            .reminders
+            .iter()
+            .any(|line| line.contains("shareable planning decision")),
+        "fallback decision receipt reminders must retain authoring disclosure: {:?}",
+        receipt.reminders
+    );
+    let decision_id = receipt.value["evidence"].as_str().unwrap().to_owned();
+    release.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    let recorded = verbs
+        .show_records(
+            &target,
+            &ShowInput {
+                note: Some(decision_id.clone()),
+                ..ShowInput::default()
+            },
+            at(2),
+        )
+        .unwrap();
+    assert_eq!(recorded.value["note"]["locator"], decision_id);
+    assert_eq!(
+        recorded.value["note"]["summary"],
+        "Committed decision survives fallback"
+    );
 }

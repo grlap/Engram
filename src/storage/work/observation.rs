@@ -192,8 +192,18 @@ fn persist_work_observation_on(
         object.key(),
         &super::note_index::NativeNote::Observation(observation),
     )?;
+    let added_shareable_note = super::sync_projections::record_work_observation_on(
+        transaction,
+        object.key(),
+        observation,
+    )?;
+    if added_shareable_note {
+        let item = load_work_item(transaction, observation.work_id)?;
+        super::decision::validate_decision_bearing_note_growth_on(transaction, &item)?;
+    }
     Ok(WorkNoteCapture {
         non_holder: true,
+        decision: false,
         evidence: object.key().clone(),
         checkpoint: None,
     })

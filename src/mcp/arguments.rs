@@ -64,8 +64,10 @@ pub(super) struct ShowArgs {
     /// Item/kind-bound continuation; readable query context, not confidential.
     /// With note, continues a verification record's obligation assessment.
     pub(super) after: Option<String>,
-    /// Complete note body beyond the window ceiling: record id or `RECORD_ID:INDEX`.
-    /// An admitted shared note uses `RECORD_ID:shared-note-INDEX`.
+    /// Complete note or portable planning decision body beyond the window ceiling:
+    /// record id (or 8+ hex prefix), full 32- or 64-hex original id for an admitted
+    /// shared note or portable planning decision, or `RECORD_ID:INDEX`.
+    /// An admitted shared note also accepts `RECORD_ID:shared-note-INDEX`.
     /// An inherited event or completion: `RECORD_ID:event-INDEX` or `RECORD_ID:completion`,
     /// returning the complete member. A verification record also shows its
     /// reconstructed obligation assessment.
@@ -318,6 +320,8 @@ pub(super) struct ForgetArgs {
 pub(super) struct NoteArgs {
     /// Record current coordination status; storage determines owner/peer qualification.
     pub(super) status: Option<bool>,
+    /// Record an explicit portable planning decision on open work. This text syncs with the task even when work-note export is off and may become public; it grants no run, gate, or acceptance credit and cannot combine with status or refs.
+    pub(super) decision: Option<bool>,
     /// Item to note on; defaults to the focus.
     pub(super) work_ref: Option<String>,
     /// What you found or decided.

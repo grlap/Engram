@@ -107,6 +107,27 @@ fn omit_native_restore_defaults(store: &SqliteStore, work: WorkId) {
             .expect("bind native completion count lifecycle event");
         store
             .connection
+            .execute(
+                "UPDATE work_activity_events SET event_id = ?1 WHERE event_id = ?2",
+                params![new.as_str(), old],
+            )
+            .expect("bind activity event projection");
+        store
+            .connection
+            .execute(
+                "UPDATE work_completion_supersession_members SET seal_id = ?1 WHERE seal_id = ?2",
+                params![new.as_str(), old],
+            )
+            .expect("bind completion supersession seal projection");
+        store
+            .connection
+            .execute(
+                "UPDATE work_completion_supersession_members SET completion_event_id = ?1 WHERE completion_event_id = ?2",
+                params![new.as_str(), old],
+            )
+            .expect("bind completion supersession event projection");
+        store
+            .connection
             .execute("DELETE FROM objects WHERE object_id = ?1", [old])
             .expect("discard replaced synthetic object");
     }

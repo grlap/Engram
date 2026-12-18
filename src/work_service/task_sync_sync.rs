@@ -951,16 +951,24 @@ impl FolderGitConflict {
         }
     }
 
-    /// Stream unmerged stages or validation inputs as a single JSON array.
+    /// Stream unmerged stages or validation inputs as a single metadata-only
+    /// JSON array for inline terminal output (`task` +
+    /// `operands_omitted: "metadata_only"` recursively across nested `held`),
+    /// with zero task document content; exact operands remain in isolated
+    /// conflict files and explicit `--comparison-dir` output.
     ///
     /// # Errors
     /// Returns serialization or output errors.
     pub fn write_json(&self, output: impl io::Write) -> serde_json::Result<()> {
-        self.tasks
-            .serialize(&mut serde_json::Serializer::with_formatter(
-                output,
-                TerminalConflictJson,
-            ))
+        let terminal: Vec<_> = self
+            .tasks
+            .iter()
+            .map(git::GitTaskConflict::for_terminal_json)
+            .collect();
+        terminal.serialize(&mut serde_json::Serializer::with_formatter(
+            output,
+            TerminalConflictJson,
+        ))
     }
 }
 
@@ -10102,10 +10110,10 @@ mod tests {
         };
         let mut options = sync_options();
         options.no_push = false;
-        let error = run(&options).unwrap_err();
+        let mut error = run(&options).unwrap_err();
         let conflict = error
-            .downcast_ref::<FolderGitConflict>()
-            .unwrap_or_else(|| panic!("{error:#}"));
+            .downcast_mut::<FolderGitConflict>()
+            .expect("expected FolderGitConflict");
         assert!(
             conflict
                 .validation_detail
@@ -10117,11 +10125,28 @@ mod tests {
         let mut json = Vec::new();
         conflict.write_json(&mut json).unwrap();
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["task"], base.id.0.to_string());
+        assert_eq!(
+            rows,
+            vec![serde_json::json!({
+                "task": base.id.0.to_string(),
+                "operands_omitted": "metadata_only",
+            })]
+        );
+        let cmp_dir = tempfile::tempdir().unwrap();
+        let cmp_path = cmp_dir.path().join("invalid-binding-cmp");
+        let mut cmp_out =
+            crate::task_sync::folder_resolution::TaskComparisonOutput::new(cmp_path.clone());
+        conflict.move_comparisons_to(&mut cmp_out);
+        assert!(cmp_out.write().unwrap());
+        let private_rows: Vec<serde_json::Value> = serde_json::from_slice(
+            &std::fs::read(cmp_path.join("git_task_conflicts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(private_rows.len(), 1);
+        assert_eq!(private_rows[0]["task"], base.id.0.to_string());
         for (name, expected) in [("base", &base), ("local", &local), ("incoming", &incoming)] {
             let actual: crate::task_sync::TaskDocument =
-                serde_json::from_str(rows[0][name].as_str().unwrap()).unwrap();
+                serde_json::from_str(private_rows[0][name].as_str().unwrap()).unwrap();
             assert_eq!(&actual, expected);
         }
         let file = conflict.conflict_worktree().join(".engram").join(&path);
@@ -10225,7 +10250,7 @@ mod tests {
             )
             .unwrap();
 
-        let err = sync_runtime()
+        let mut err = sync_runtime()
             .block_on(
                 exchange
                     .a
@@ -10233,9 +10258,9 @@ mod tests {
                     .sync_task_folder(&marker, &sync_options(), |_| {}),
             )
             .unwrap_err();
-        let conflict = err.downcast_ref::<FolderGitConflict>().unwrap_or_else(|| {
-            panic!("expected FolderGitConflict for post-merge graph cycle, got: {err:#}")
-        });
+        let conflict = err
+            .downcast_mut::<FolderGitConflict>()
+            .expect("expected FolderGitConflict for post-merge graph cycle");
         let conflict_id = conflict.conflict_id().to_owned();
         let conflict_wt = conflict.conflict_worktree().to_path_buf();
         let local_parent = conflict.local_parent().to_owned();
@@ -10246,13 +10271,32 @@ mod tests {
         );
         assert!(conflict_wt.is_dir());
 
-        // Neither file has unmerged Git stages. Both sides of the cycle
-        // still need readable operands and a durable decision ID.
+        // Neither file has unmerged Git stages. Inline JSON stays metadata-only,
+        // while private comparison files carry readable operands and a durable decision ID.
         let mut json = Vec::new();
         conflict.write_json(&mut json).unwrap();
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
-        assert_eq!(rows.len(), 2);
-        for (row, id) in rows.iter().zip(&ids) {
+        assert_eq!(
+            rows,
+            ids.iter()
+                .map(|id| serde_json::json!({
+                    "task": id.0.to_string(),
+                    "operands_omitted": "metadata_only",
+                }))
+                .collect::<Vec<_>>()
+        );
+        let cmp_dir = tempfile::tempdir().unwrap();
+        let cmp_path = cmp_dir.path().join("cycle-cmp");
+        let mut cmp_out =
+            crate::task_sync::folder_resolution::TaskComparisonOutput::new(cmp_path.clone());
+        conflict.move_comparisons_to(&mut cmp_out);
+        assert!(cmp_out.write().unwrap());
+        let private_rows: Vec<serde_json::Value> = serde_json::from_slice(
+            &std::fs::read(cmp_path.join("git_task_conflicts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(private_rows.len(), 2);
+        for (row, id) in private_rows.iter().zip(&ids) {
             assert_eq!(row["task"], id.0.to_string());
             for (side, commit) in [
                 ("base", &seed),
@@ -11197,26 +11241,38 @@ mod tests {
         let shallow = common.join("shallow");
         std::fs::write(&shallow, format!("{boundary}\n")).unwrap();
         assert_eq!(git_text(code, &["merge-base", &shared, &incoming]), base);
-        let comparison = || {
-            let error = sync().unwrap_err();
+        let comparison = |label: &str| {
+            let mut error = sync().unwrap_err();
             let conflict = error
-                .downcast_ref::<FolderGitConflict>()
-                .unwrap_or_else(|| panic!("{error:#}"));
-            let mut stages = Vec::new();
-            conflict.write_json(&mut stages).unwrap();
-            (
-                conflict.conflict_id().to_owned(),
-                String::from_utf8(stages).unwrap(),
-            )
+                .downcast_mut::<FolderGitConflict>()
+                .expect("expected FolderGitConflict");
+            let mut inline_stages = Vec::new();
+            conflict.write_json(&mut inline_stages).unwrap();
+            let inline_text = String::from_utf8(inline_stages).unwrap();
+            assert!(
+                inline_text.contains("\"operands_omitted\":\"metadata_only\"")
+                    && !inline_text.contains("Shared revision")
+                    && !inline_text.contains("Peer revision"),
+                "{inline_text}"
+            );
+            let cmp_dir = tempfile::tempdir().unwrap();
+            let cmp_path = cmp_dir.path().join(label);
+            let mut cmp_out =
+                crate::task_sync::folder_resolution::TaskComparisonOutput::new(cmp_path.clone());
+            conflict.move_comparisons_to(&mut cmp_out);
+            assert!(cmp_out.write().unwrap());
+            let private_stages =
+                std::fs::read_to_string(cmp_path.join("git_task_conflicts.json")).unwrap();
+            (conflict.conflict_id().to_owned(), private_stages)
         };
-        let first = comparison();
+        let first = comparison("before-deepen");
         assert!(
             first.1.contains("Shared revision") && first.1.contains("Peer revision"),
             "{first:?}"
         );
         std::fs::remove_file(shallow).unwrap();
         assert_eq!(git_text(code, &["merge-base", &shared, &incoming]), shared);
-        assert_eq!(comparison(), first);
+        assert_eq!(comparison("after-deepen"), first);
 
         // The same parent topology can back a completion refusal. A
         // pinned opening retains the old base, but a legacy validation
@@ -12712,15 +12768,43 @@ mod tests {
                 )]
                 .into(),
             );
-            let error = sync().unwrap_err();
+            let mut error = sync().unwrap_err();
             let conflict = error
-                .downcast_ref::<FolderGitConflict>()
-                .unwrap_or_else(|| panic!("{error:#}"));
+                .downcast_mut::<FolderGitConflict>()
+                .expect("expected FolderGitConflict");
             assert_eq!(conflict.local_parent(), published);
             assert_eq!(conflict.incoming_parent(), advanced);
             let mut original = Vec::new();
             conflict.write_json(&mut original).unwrap();
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&original).unwrap();
+            let inline_rows: Vec<serde_json::Value> = serde_json::from_slice(&original).unwrap();
+            assert_eq!(
+                inline_rows,
+                vec![serde_json::json!({
+                    "task": id.0.to_string(),
+                    "operands_omitted": "metadata_only",
+                    "held": {
+                        "task": id.0.to_string(),
+                        "operands_omitted": "metadata_only",
+                    },
+                })]
+            );
+            let inline_text = String::from_utf8_lossy(&original);
+            assert!(
+                !inline_text.contains(&peer.title)
+                    && !inline_text.contains(&title)
+                    && !inline_text.contains(&merged.title),
+                "{inline_text}"
+            );
+            let cmp_dir = tempfile::tempdir().unwrap();
+            let cmp_path = cmp_dir.path().join("released-merge-cmp");
+            let mut cmp_out =
+                crate::task_sync::folder_resolution::TaskComparisonOutput::new(cmp_path.clone());
+            conflict.move_comparisons_to(&mut cmp_out);
+            assert!(cmp_out.write().unwrap());
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(
+                &std::fs::read(cmp_path.join("git_task_conflicts.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert_eq!(row["task"], id.0.to_string());
@@ -21416,6 +21500,914 @@ mod tests {
                 .block_on(resolve_ref_oid(&remote2, "refs/heads/only-in-remote1"))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    fn decision_test_actor() -> crate::ActorContext {
+        crate::ActorContext {
+            actor_id: "architect/main".into(),
+            actor_kind: "agent".into(),
+            assurance: crate::domain::AssuranceLevel::Asserted,
+            run_id: None,
+            session_id: Some(crate::SessionId("architect/main".into())),
+            source_tool: None,
+            source_skill: None,
+            provenance_chain: Vec::new(),
+            reason: "test decision".into(),
+        }
+    }
+
+    #[test]
+    fn strict_delta_peer_unrestriction_requeues_local_portable_decision_with_notes_off() {
+        let (exchange, marker, remote, _seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let decision_body =
+            "Local decision withheld while restricted, must publish on peer unrestrict";
+
+        // Host A records a portable planning decision, then labels the task restricted before syncing.
+        let stamp = chrono::Utc::now();
+        let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        let item = store.get_work_item(task_id).unwrap();
+        let dec_id = store
+            .record_work_planning_decision(
+                &crate::domain::RecordWorkPlanningDecisionRequest {
+                    project_id: exchange.a.service.project_id.clone(),
+                    work_id: task_id,
+                    expected_work_revision: item.revision,
+                    session_id: crate::SessionId("architect/main".into()),
+                    body: decision_body.into(),
+                    actor: decision_test_actor(),
+                    idempotency_key: "dec-before-restrict".into(),
+                    recorded_at: stamp,
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap()
+            .evidence;
+        let item = store.get_work_item(task_id).unwrap();
+        store
+            .revise_work(
+                &crate::domain::ReviseWorkRequest {
+                    work_id: task_id,
+                    expected_revision: item.revision,
+                    authority: crate::domain::WorkPlanningAuthority::Project,
+                    patch: crate::domain::WorkRevisionPatch {
+                        labels: Some(vec!["restricted".into()]),
+                        ..Default::default()
+                    },
+                    actor: decision_test_actor(),
+                    idempotency_key: "restrict-before-sync".into(),
+                    updated_at: stamp,
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        drop(store);
+
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+        let restricted_sync = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let restricted_doc = read_task_doc(&remote, &restricted_sync.local_head, task_id);
+        assert!(restricted_doc.labels.iter().any(|l| l == "restricted"));
+        assert!(
+            restricted_doc.decisions.is_empty(),
+            "restricted task sync must not publish decision"
+        );
+
+        // Peer removes the `restricted` label on remote (with zero decisions in peer's doc).
+        let mut peer_unrestricted = restricted_doc;
+        peer_unrestricted.labels.retain(|l| l != "restricted");
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&peer_unrestricted).unwrap()),
+        );
+        commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &restricted_sync.local_head,
+            &[&restricted_sync.local_head],
+            "Peer removes restricted label",
+            &paths,
+        );
+
+        // Ordinary sync on Host A (strict delta, notes_included=false) must detect the
+        // newly eligible local decision, recapture it into `unexported`, and publish it.
+        let after = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let published_doc = read_task_doc(&remote, &after.local_head, task_id);
+        assert!(
+            !published_doc.labels.iter().any(|l| l == "restricted"),
+            "task must be unrestricted after sync"
+        );
+        assert_eq!(
+            published_doc.decisions.len(),
+            1,
+            "strict-delta peer unrestriction must requeue and publish the local portable decision"
+        );
+        assert_eq!(published_doc.decisions[0].id, dec_id);
+        assert_eq!(published_doc.decisions[0].body, decision_body);
+    }
+
+    #[test]
+    fn strict_delta_peer_unrestriction_preserves_late_admitted_shared_decision() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        // 1. Peer 1 adds a late portable planning decision on remote; Host A admits it via strict delta.
+        let late_id = crate::ObjectId::mint();
+        let late_body =
+            "Peer-authored late decision that must survive restricted peer unrestriction";
+        let mut doc_with_decision = read_task_doc(&remote, &seed, task_id);
+        doc_with_decision
+            .decisions
+            .push(crate::task_sync::notes::SharedDecision {
+                id: late_id.clone(),
+                body: late_body.into(),
+                author: crate::task_sync::SharedActor {
+                    actor_id: "architect/peer1".into(),
+                    actor_kind: "agent".into(),
+                },
+                recorded_at: chrono::Utc::now(),
+            });
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_with_decision).unwrap()),
+        );
+        let tip_with_decision = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Peer 1 adds late decision",
+            &paths,
+        );
+        let sync1 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync1.local_head, tip_with_decision);
+
+        // 2. Peer 1 restricts the task (also adding literal `"decisions"` label) and omits decisions; Host A admits it.
+        let mut doc_restricted = doc_with_decision;
+        doc_restricted.labels.push("restricted".into());
+        doc_restricted.labels.push("decisions".into());
+        doc_restricted.labels.sort();
+        doc_restricted.labels.dedup();
+        doc_restricted.decisions.clear();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_restricted).unwrap()),
+        );
+        let tip_restricted = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_with_decision,
+            &[&tip_with_decision],
+            "Peer 1 restricts task",
+            &paths,
+        );
+        let sync2 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync2.local_head, tip_restricted);
+
+        // 3. Peer 2 (which first saw the task while restricted and has no knowledge of `late_id`)
+        //    removes `"restricted"` with empty `decisions: []`.
+        let mut doc_peer_unrestricted = doc_restricted;
+        doc_peer_unrestricted.labels.retain(|l| l != "restricted");
+        assert!(doc_peer_unrestricted.decisions.is_empty());
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_peer_unrestricted).unwrap()),
+        );
+        commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_restricted,
+            &[&tip_restricted],
+            "Peer 2 unrestricts without knowing earlier decision",
+            &paths,
+        );
+
+        // 4. Host A runs ordinary strict-delta sync (`notes_included: false`):
+        //    Host A MUST preserve `late_id`, queue recapture into `unexported`, and republish `late_id`!
+        let sync3 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let republished = read_task_doc(&remote, &sync3.local_head, task_id);
+        assert!(
+            !republished.labels.iter().any(|l| l == "restricted"),
+            "task must be unrestricted after sync"
+        );
+        assert_eq!(
+            republished.decisions.len(),
+            1,
+            "strict-delta peer unrestriction must preserve and republish previously admitted late decision"
+        );
+        assert_eq!(republished.decisions[0].id, late_id);
+        assert_eq!(republished.decisions[0].body, late_body);
+    }
+
+    #[test]
+    fn strict_delta_peer_unrestriction_with_new_decision_merges_and_republishes_union() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        // 1. Peer 1 adds late decision D1; Host A admits it via strict delta (`notes_included: false`).
+        let d1_id = crate::ObjectId::mint();
+        let d1_body = "Peer 1 earlier late decision D1 before restriction";
+        let mut doc_with_d1 = read_task_doc(&remote, &seed, task_id);
+        doc_with_d1
+            .decisions
+            .push(crate::task_sync::notes::SharedDecision {
+                id: d1_id.clone(),
+                body: d1_body.into(),
+                author: crate::task_sync::SharedActor {
+                    actor_id: "architect/peer1".into(),
+                    actor_kind: "agent".into(),
+                },
+                recorded_at: chrono::Utc::now(),
+            });
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_with_d1).unwrap()),
+        );
+        let tip_d1 = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Peer 1 adds late decision D1",
+            &paths,
+        );
+        let sync1 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync1.local_head, tip_d1);
+
+        // 2. Peer 1 restricts the task and omits decisions; Host A admits it.
+        let mut doc_restricted = doc_with_d1;
+        doc_restricted.labels.push("restricted".into());
+        doc_restricted.labels.sort();
+        doc_restricted.labels.dedup();
+        doc_restricted.decisions.clear();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_restricted).unwrap()),
+        );
+        let tip_restricted = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_d1,
+            &[&tip_d1],
+            "Peer 1 restricts task",
+            &paths,
+        );
+        let sync2 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync2.local_head, tip_restricted);
+
+        // 3. Peer 2 (which first saw the task while restricted) unrestricts AND authors brand-new D2.
+        let d2_id = crate::ObjectId::mint();
+        let d2_body = "Peer 2 new decision D2 authored during unrestriction";
+        let mut doc_peer_unrestricted_with_d2 = doc_restricted;
+        doc_peer_unrestricted_with_d2
+            .labels
+            .retain(|l| l != "restricted");
+        doc_peer_unrestricted_with_d2
+            .decisions
+            .push(crate::task_sync::notes::SharedDecision {
+                id: d2_id.clone(),
+                body: d2_body.into(),
+                author: crate::task_sync::SharedActor {
+                    actor_id: "architect/peer2".into(),
+                    actor_kind: "agent".into(),
+                },
+                recorded_at: chrono::Utc::now(),
+            });
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_peer_unrestricted_with_d2).unwrap()),
+        );
+        commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_restricted,
+            &[&tip_restricted],
+            "Peer 2 unrestricts and adds D2",
+            &paths,
+        );
+
+        // 4. Host A runs ordinary strict-delta sync (`notes_included: false`):
+        //    MUST admit cleanly without decision_removal, merge [D1, D2], and republish both!
+        let sync3 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let republished = read_task_doc(&remote, &sync3.local_head, task_id);
+        assert!(
+            !republished.labels.iter().any(|l| l == "restricted"),
+            "task must be unrestricted after sync"
+        );
+        let by_id: std::collections::BTreeMap<crate::ObjectId, String> = republished
+            .decisions
+            .iter()
+            .map(|dec| (dec.id.clone(), dec.body.clone()))
+            .collect();
+        assert_eq!(
+            by_id.len(),
+            2,
+            "strict-delta peer unrestriction with new decision must merge and republish [D1, D2]: {by_id:?}"
+        );
+        assert_eq!(by_id.get(&d1_id).map(String::as_str), Some(d1_body));
+        assert_eq!(by_id.get(&d2_id).map(String::as_str), Some(d2_body));
+    }
+
+    #[test]
+    fn strict_delta_native_decision_only_triggers_incremental_export_via_decision_feed() {
+        let (exchange, marker, remote, _seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        // Record ONLY a native portable planning decision (no title/label/status edit,
+        // so the project evidence feed position stays untouched).
+        let stamp = chrono::Utc::now();
+        let project_feed_pos = || -> i64 {
+            let conn = rusqlite::Connection::open(exchange.a.database()).unwrap();
+            conn.query_row(
+                "SELECT position FROM work_feed_heads WHERE feed_kind = 'project' AND feed_id = ?1",
+                [exchange.a.service.project_id.0.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let project_feed_before = project_feed_pos();
+        let mut store = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        let item = store.get_work_item(task_id).unwrap();
+        let dec_body =
+            "Standalone native decision published via dedicated project_planning_decisions feed";
+        let dec_id = store
+            .record_work_planning_decision(
+                &crate::domain::RecordWorkPlanningDecisionRequest {
+                    project_id: exchange.a.service.project_id.clone(),
+                    work_id: task_id,
+                    expected_work_revision: item.revision,
+                    session_id: crate::SessionId("architect/main".into()),
+                    body: dec_body.into(),
+                    actor: decision_test_actor(),
+                    idempotency_key: "standalone-dec-1".into(),
+                    recorded_at: stamp,
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap()
+            .evidence;
+        assert!(store.verify_all().unwrap().is_healthy());
+        drop(store);
+        let project_feed_after = project_feed_pos();
+        assert_eq!(
+            project_feed_before, project_feed_after,
+            "recording a planning decision must not advance the project evidence feed"
+        );
+
+        // Ordinary strict-delta sync (`notes_included: false`) MUST still detect the
+        // new decision via `FolderHead.decision_position` and publish it to remote!
+        let synced = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        let published = read_task_doc(&remote, &synced.local_head, task_id);
+        assert_eq!(published.decisions.len(), 1);
+        assert_eq!(published.decisions[0].id, dec_id);
+        assert_eq!(published.decisions[0].body, dec_body);
+    }
+
+    #[test]
+    fn strict_delta_peer_unrestriction_holds_when_decision_union_exceeds_file_limit() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        // 1. Peer 1 adds nine 60 KiB decisions (~540 KiB, fits within 1 MiB); Host A admits them.
+        let chunk = "a".repeat(60 * 1024);
+        let mut peer1_ids = Vec::new();
+        let mut doc_peer1 = read_task_doc(&remote, &seed, task_id);
+        for idx in 0..9 {
+            let id = crate::ObjectId::mint();
+            peer1_ids.push(id.clone());
+            doc_peer1
+                .decisions
+                .push(crate::task_sync::notes::SharedDecision {
+                    id,
+                    body: format!("PEER1_DEC_{idx}:{chunk}"),
+                    author: crate::task_sync::SharedActor {
+                        actor_id: "architect/peer1".into(),
+                        actor_kind: "agent".into(),
+                    },
+                    recorded_at: chrono::Utc::now(),
+                });
+        }
+        doc_peer1.decisions.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_peer1).unwrap()),
+        );
+        let tip_p1 = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Peer 1 adds nine 60 KiB decisions",
+            &paths,
+        );
+        let sync1 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync1.local_head, tip_p1);
+
+        // 2. Peer 1 restricts the task (omitting decisions); Host A admits the restriction.
+        let mut doc_restricted = doc_peer1.clone();
+        doc_restricted.labels.push("restricted".into());
+        doc_restricted.labels.sort();
+        doc_restricted.labels.dedup();
+        doc_restricted.decisions.clear();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_restricted).unwrap()),
+        );
+        let tip_restricted = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_p1,
+            &[&tip_p1],
+            "Peer 1 restricts task",
+            &paths,
+        );
+        let sync2 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync2.local_head, tip_restricted);
+
+        // 3. Peer 2 (which only saw the restricted task) unrestricts it and publishes nine
+        //    different 60 KiB decisions (~540 KiB, fits on its own, but union exceeds 1 MiB).
+        let chunk2 = "b".repeat(60 * 1024);
+        let mut peer2_ids = Vec::new();
+        let mut doc_peer2 = doc_restricted.clone();
+        doc_peer2.labels.retain(|l| l != "restricted");
+        for idx in 0..9 {
+            let id = crate::ObjectId::mint();
+            peer2_ids.push(id.clone());
+            doc_peer2
+                .decisions
+                .push(crate::task_sync::notes::SharedDecision {
+                    id,
+                    body: format!("PEER2_DEC_{idx}:{chunk2}"),
+                    author: crate::task_sync::SharedActor {
+                        actor_id: "architect/peer2".into(),
+                        actor_kind: "agent".into(),
+                    },
+                    recorded_at: chrono::Utc::now(),
+                });
+        }
+        doc_peer2.decisions.sort_by(|a, b| a.id.cmp(&b.id));
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_peer2).unwrap()),
+        );
+        let tip_p2 = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &tip_restricted,
+            &[&tip_restricted],
+            "Peer 2 unrestricts with nine 60 KiB decisions",
+            &paths,
+        );
+
+        // 4. Host A syncs: pre-CAS admission MUST hold the overflowing union as
+        //    `decision_size_limit` and refuse to admit it, preserving both Host A's 9
+        //    retained decisions and Peer 2's 9 decisions on remote without leaking prose!
+        let sync3_err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sync3_err.contains("decision_size_limit") && sync3_err.contains("1048576"),
+            "overflowing unrestriction sync must surface decision_size_limit with byte limit: {sync3_err}"
+        );
+        assert!(
+            !sync3_err.contains("PEER1_DEC_"),
+            "error must not leak Peer 1 decision prose"
+        );
+        assert!(
+            !sync3_err.contains("PEER2_DEC_"),
+            "error must not leak Peer 2 decision prose"
+        );
+
+        // Direct folder import surfaces the exact per-task Held status and reason without admitting.
+        let mut store_a = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        let profile = crate::task_sync::progress::ExportProfile {
+            include_notes: false,
+            origin_machine: None,
+        };
+        let exported_before = store_a
+            .export_task_sync_folder(&exchange.a.service.project_id, &profile)
+            .unwrap();
+        let mut incoming_tree = exported_before.tree.clone();
+        for task in &mut incoming_tree.tasks {
+            if task.id == task_id {
+                *task = doc_peer2.clone();
+            }
+        }
+        let apply_res = store_a
+            .apply_task_sync_folder(
+                crate::storage::TaskSyncFolderApply {
+                    project: &exchange.a.service.project_id,
+                    actor: &decision_test_actor(),
+                    tree: &incoming_tree,
+                    export_basis: &exported_before.export_basis,
+                    profile: &profile,
+                    complete: true,
+                    now: chrono::Utc::now(),
+                },
+                "direct-size-hold-check",
+            )
+            .unwrap();
+        let held = apply_res
+            .tasks
+            .iter()
+            .find(|task| task.task == task_id)
+            .expect("overflowing task must be reported as refused");
+        assert_eq!(held.status, crate::storage::TaskSyncTaskStatus::Refused);
+        assert_eq!(held.reason.as_deref(), Some("decision_size_limit"));
+        let detail = held.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("1048576"),
+            "detail should cite limit: {detail}"
+        );
+        assert!(
+            !detail.contains("PEER1_DEC_"),
+            "detail must not leak Peer 1 prose"
+        );
+        assert!(
+            !detail.contains("PEER2_DEC_"),
+            "detail must not leak Peer 2 prose"
+        );
+
+        // Subsequent export on Host A stays completely unblocked!
+        store_a
+            .export_task_sync_folder(&exchange.a.service.project_id, &profile)
+            .unwrap();
+
+        // Host A still keeps the task restricted and preserves all 9 of Peer 1's decisions locally!
+        let item_a = store_a.get_work_item(task_id).unwrap();
+        assert!(
+            crate::task_sync::notes::restricted(&item_a.labels),
+            "held unrestriction must not overwrite local restricted label"
+        );
+        for (idx, id) in peer1_ids.iter().enumerate() {
+            let (dec, _) = store_a
+                .lookup_planning_decision(&exchange.a.service.project_id, task_id, id)
+                .unwrap()
+                .expect("retained local decision must survive size hold");
+            assert!(dec.body.starts_with(&format!("PEER1_DEC_{idx}:")));
+        }
+        // Remote commit still preserves all 9 of Peer 2's decisions intact!
+        let remote_doc = read_task_doc(&remote, &tip_p2, task_id);
+        assert_eq!(remote_doc.decisions.len(), 9);
+        assert!(store_a.verify_all().unwrap().is_healthy());
+    }
+
+    #[test]
+    fn strict_delta_decision_bearing_overlap_withholds_inline_and_writes_exact_comparison_dir() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        // 1. Admit a portable planning decision on `task_id` via ordinary notes-off sync.
+        let dec_id = crate::ObjectId::mint();
+        let dec_body = "DECISION_OVERLAP_SENTINEL_NEVER_INLINE";
+        let mut doc_with_dec = read_task_doc(&remote, &seed, task_id);
+        doc_with_dec
+            .decisions
+            .push(crate::task_sync::notes::SharedDecision {
+                id: dec_id.clone(),
+                body: dec_body.into(),
+                author: crate::task_sync::SharedActor {
+                    actor_id: "architect/peer1".into(),
+                    actor_kind: "agent".into(),
+                },
+                recorded_at: chrono::Utc::now(),
+            });
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_with_dec).unwrap()),
+        );
+        let tip_with_dec = commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Add decision before competing edits",
+            &paths,
+        );
+        let sync1 = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap();
+        assert_eq!(sync1.local_head, tip_with_dec);
+
+        // 2. Make competing title edits in local SQLite (Host A) and on remote `engram-data`.
+        let mut store_a = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        let item_a = store_a.get_work_item(task_id).unwrap();
+        store_a
+            .revise_work(
+                &crate::domain::ReviseWorkRequest {
+                    work_id: task_id,
+                    expected_revision: item_a.revision,
+                    authority: crate::domain::WorkPlanningAuthority::Project,
+                    patch: crate::domain::WorkRevisionPatch {
+                        title: Some("Local competing title edit".into()),
+                        ..Default::default()
+                    },
+                    actor: decision_test_actor(),
+                    idempotency_key: "local-title-conflict".into(),
+                    updated_at: chrono::Utc::now(),
+                },
+                &crate::DevelopmentNoopRedactor,
+            )
+            .unwrap();
+        drop(store_a);
+
+        let mut doc_remote_edit = doc_with_dec.clone();
+        doc_remote_edit.title = "Remote competing title edit".into();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_remote_edit).unwrap()),
+        );
+        let tip_remote_edit = commit_fixture_paths_at_ref(
+            &exchange.checkout,
+            "refs/heads/engram-data",
+            &tip_with_dec,
+            &[&tip_with_dec],
+            "Remote competing title edit",
+            &paths,
+        );
+
+        // Advance Host A's data worktree directly to `tip_remote_edit` (simulating an incoming
+        // committed branch imported while Host A still has an unexported competing title edit).
+        let data = exchange.data();
+        run(&exchange.checkout, &["reset", "--hard", &tip_remote_edit]);
+
+        // 3. Default import (without `--comparison-dir`) MUST NOT emit stripped/broken
+        //    `task_text_overlaps=` inline or leak decision prose, and MUST direct to
+        //    `--comparison-dir`!
+        let inline_err = exchange
+            .a
+            .service
+            .import_task_sync_data_folder_observed(
+                &data,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap_err();
+        let inline_report = format!("{inline_err:#}");
+        assert!(
+            inline_report.contains("task_text_overlaps=")
+                && inline_report.contains("\"operands_omitted\":\"metadata_only\""),
+            "default overlap diagnostic must emit metadata-only task_text_overlaps inline: {inline_report}"
+        );
+        assert!(
+            !inline_report.contains(dec_body),
+            "default overlap diagnostic must never expand decision prose: {inline_report}"
+        );
+        assert!(
+            inline_report.contains("--comparison-dir"),
+            "default overlap diagnostic must direct caller to --comparison-dir: {inline_report}"
+        );
+
+        // 4. Rerunning with `--comparison-dir` writes exact unmodified operands (including
+        //    the exact `decisions` array!) into the isolated comparison directory.
+        let comp_dir = exchange.code().join("decision-overlap-comparisons");
+        let mut output = TaskComparisonOutput::new(comp_dir.clone());
+        let dir_err = exchange
+            .a
+            .service
+            .import_task_sync_data_folder_observed(
+                &data,
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some(&mut output),
+                chrono::Utc::now(),
+            )
+            .unwrap_err();
+        let dir_report = format!("{dir_err:#}");
+        assert!(
+            !dir_report.contains(dec_body),
+            "comparison-dir diagnostic itself must never leak decision prose: {dir_report}"
+        );
+        assert!(output.write().unwrap());
+        let resolution_path = comp_dir.join(&tip_remote_edit).join("resolution.json");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&resolution_path).unwrap()).unwrap();
+        let row = &manifest["overlaps"][0];
+        assert_eq!(row["base"]["decisions"][0]["id"], dec_id.as_str());
+        assert_eq!(row["base"]["decisions"][0]["body"], dec_body);
+        assert_eq!(row["local"]["decisions"][0]["id"], dec_id.as_str());
+        assert_eq!(row["incoming"]["decisions"][0]["id"], dec_id.as_str());
+
+        // 5. Commit the resolved title directly on `tip_remote_edit` and apply via
+        //    `--task-resolution` using the exact comparison manifest written above!
+        let mut doc_resolved = doc_with_dec.clone();
+        doc_resolved.title = "Merged title preserving decision".into();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(crate::task_sync::pretty(&doc_resolved).unwrap()),
+        );
+        let tip_resolved = commit_fixture_paths_at_ref(
+            &exchange.checkout,
+            "refs/heads/engram-data",
+            &tip_remote_edit,
+            &[&tip_remote_edit],
+            "Resolve competing title edit while preserving decision",
+            &paths,
+        );
+        run(&exchange.checkout, &["reset", "--hard", &tip_resolved]);
+        let data_resolved = exchange.data();
+        let mut resolution_json = manifest;
+        resolution_json["resolved_commit"] = serde_json::json!(tip_resolved);
+        let resolution: crate::task_sync::folder_resolution::TaskTextResolution =
+            serde_json::from_value(resolution_json).unwrap();
+        exchange
+            .a
+            .service
+            .import_task_sync_data_folder_observed(
+                &data_resolved,
+                None,
+                false,
+                false,
+                None,
+                Some(&resolution),
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let store_after = crate::SqliteStore::open(exchange.a.database()).unwrap();
+        let item_after = store_after.get_work_item(task_id).unwrap();
+        assert_eq!(item_after.title, "Merged title preserving decision");
+        let (dec_after, _) = store_after
+            .lookup_planning_decision(&exchange.a.service.project_id, task_id, &dec_id)
+            .unwrap()
+            .expect("decision must remain retrievable after --task-resolution");
+        assert_eq!(dec_after.body, dec_body);
+    }
+
+    #[test]
+    fn strict_delta_malformed_decision_operand_refusal_never_echoes_prose() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let ids = exchange.ids();
+        let task_id = ids[0];
+        let push_opts = FolderSyncOptions {
+            no_push: false,
+            ..sync_options()
+        };
+
+        let sentinel = "DECISION_MALFORMED_SENTINEL_NEVER_ECHO";
+        let mut raw_json: serde_json::Value =
+            serde_json::to_value(read_task_doc(&remote, &seed, task_id)).unwrap();
+        raw_json["decisions"] = serde_json::json!([sentinel]);
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(
+            format!("tasks/{}.json", task_id.0),
+            Some(serde_json::to_vec_pretty(&raw_json).unwrap()),
+        );
+        commit_fixture_paths_at_ref(
+            &remote,
+            "refs/heads/engram-data",
+            &seed,
+            &[&seed],
+            "Commit malformed decision operand",
+            &paths,
+        );
+
+        let err = sync_runtime()
+            .block_on(
+                exchange
+                    .a
+                    .service
+                    .sync_task_folder(&marker, &push_opts, |_| {}),
+            )
+            .unwrap_err();
+        let report = format!("{err:#}");
+        assert!(
+            !report.contains(sentinel),
+            "ordinary sync refusal for malformed decisions must never echo decision prose: {report}"
+        );
+        assert!(
+            report.contains("malformed decisions"),
+            "refusal should name the malformed decisions field: {report}"
         );
     }
 }

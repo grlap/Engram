@@ -387,12 +387,13 @@ impl McpServer {
     /// Record one finding once.
     #[tool(
         name = "note",
-        description = "Record an attributed note on open or blocked work without claiming, including children of a completed parent; work_ref selects the target. Only a live holder checkpoints; completed notes never change a frozen seal"
+        description = "Record an attributed note on open or blocked work without claiming, including children of a completed parent; work_ref selects the target. Only a live holder checkpoints; completed notes never change a frozen seal. Set decision true on open work for a portable planning decision that syncs even when work-note export is off and may become public (grants no run, gate, or acceptance credit)"
     )]
     pub(super) fn note(&self, Parameters(args): Parameters<NoteArgs>) -> CallToolResult {
         self.verb(self.verbs().note(
             &NoteInput {
                 status: args.status.unwrap_or(false),
+                decision: args.decision.unwrap_or(false),
                 work_ref: args.work_ref,
                 text: args.text,
                 refs: args.refs.unwrap_or_default(),

@@ -982,6 +982,9 @@ pub(super) fn work_feed_required_object_kind(kind: &str) -> Option<&'static str>
         "work_evidence" => Some("work_evidence"),
         "work_restored_evidence" => Some("work_restored_evidence"),
         "work_observation" => Some("work_observation"),
+        crate::domain::WORK_PLANNING_DECISION_KIND => {
+            Some(crate::domain::WORK_PLANNING_DECISION_KIND)
+        }
         "work_source_proposal" => Some("work_source_proposal"),
         "verification_evidence" => Some("verification_evidence"),
         "environment_evidence" => Some("environment_evidence"),

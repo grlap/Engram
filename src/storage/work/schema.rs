@@ -35,6 +35,8 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("table", "work_task_sync_producing_origin_members"),
     ("index", "objects_task_sync_producing_origin_project"),
     ("index", "objects_task_sync_producing_origin_operation"),
+    ("table", "work_task_sync_confirmed_task_publications"),
+    ("table", "work_task_sync_confirmed_publication_heads"),
     ("table", "work_task_sync_exchange_operations"),
     ("table", "work_task_sync_exchange_heads"),
     ("index", "objects_task_sync_exchange_sequence"),
@@ -106,6 +108,13 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_restored_records_with_notes"),
     ("table", "work_restored_records"),
     ("table", "work_native_completion_counts"),
+    ("index", "work_activity_events_shareable"),
+    ("table", "work_activity_events"),
+    ("table", "work_activity_excluded_counts"),
+    ("table", "work_shareable_native_notes"),
+    ("table", "work_note_excluded_counts"),
+    ("index", "work_completion_supersession_members_open"),
+    ("table", "work_completion_supersession_members"),
     ("table", "work_observations"),
     ("table", "work_restored_evidence"),
     ("index", "work_restored_evidence_work"),
@@ -122,6 +131,8 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_open_participation_actor"),
     ("index", "work_open_participation_session"),
     ("table", "work_open_participation"),
+    ("table", "work_task_sync_folder_head_dirty_tasks"),
+    ("table", "work_task_sync_folder_head_profiles"),
     ("table", "work_task_sync_folder_heads"),
     ("table", "work_task_sync_baseline"),
     ("index", "work_task_sync_baseline_retired"),
@@ -142,6 +153,10 @@ const REBUILDABLE_WORK_SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("index", "work_task_sync_graph_identity_original"),
     ("table", "work_task_sync_graph_heads"),
     ("table", "work_task_sync_source_heads"),
+    ("index", "work_task_sync_activity_witness_event"),
+    ("table", "work_task_sync_activity_witnesses"),
+    ("table", "work_task_sync_activity_owners"),
+    ("table", "work_task_sync_origin_decisions"),
     ("table", "work_task_sync_shared_identity_members"),
     ("index", "work_task_sync_shared_identity_lookup"),
     ("table", "work_task_sync_document_members"),
@@ -910,6 +925,7 @@ pub(in crate::storage) fn create_schema_on(connection: &Connection) -> Result<()
     super::note_index::create_schema(connection)?;
     super::feed_tasks::create_schema(connection)?;
     super::open_participation::create_schema(connection)?;
+    super::sync_projections::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
     super::task_sync::shared_disposal::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
@@ -1190,6 +1206,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     super::note_index::create_schema(connection)?;
     super::feed_tasks::create_schema(connection)?;
     super::open_participation::create_schema(connection)?;
+    super::sync_projections::create_schema(connection)?;
     super::task_sync::baseline::create_schema(connection)?;
     super::task_sync::shared_disposal::create_schema(connection)?;
     super::task_sync::folder_head::create_schema(connection)?;
@@ -1213,6 +1230,7 @@ pub(in crate::storage) fn repair_rebuildable_schema_on(
     restored_findings.extend(super::feed_tasks::rebuild(connection)?);
     restored_findings.extend(super::open_participation::rebuild(connection)?);
     restored_findings.extend(super::task_sync::baseline::rebuild(connection)?);
+    restored_findings.extend(super::sync_projections::rebuild(connection)?);
     restored_findings.extend(super::task_sync::shared_disposal::rebuild(connection)?);
     restored_findings.extend(super::task_sync::folder_head::rebuild(connection)?);
     restored_findings.extend(super::task_sync::closure::documents::rebuild(connection)?);

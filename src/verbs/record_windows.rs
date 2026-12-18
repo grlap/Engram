@@ -167,15 +167,20 @@ impl AgentVerbs {
                 .as_ref()
                 .map(|page| super::verification_assessment::render(page, &work_ref, &row.locator))
                 .transpose()?;
-            // An inherited event or completion came from the history window.
-            let next = vec![format!(
-                "engram work show {work_ref} {}",
-                if row.member.is_some() {
-                    "--history"
-                } else {
-                    "--notes"
-                }
-            )];
+            // An inherited event or completion came from the history window;
+            // a portable planning decision does not live in the notes window.
+            let next = vec![if row.kind == "decision" {
+                format!("engram work show {work_ref}")
+            } else {
+                format!(
+                    "engram work show {work_ref} {}",
+                    if row.member.is_some() {
+                        "--history"
+                    } else {
+                        "--notes"
+                    }
+                )
+            }];
             // A continuation page carries the assessment alone; the note itself
             // was on the first page. The service refuses `after` on any other
             // note, so a continued note always has its assessment.
@@ -194,6 +199,17 @@ impl AgentVerbs {
                 ));
             }
             let mut value = row_value(&row, false, &work_ref, self.service.display_identity());
+            if let Some(original_id) = &row.original_id {
+                value["original_id"] = json!(original_id.as_str());
+            }
+            let decision_author = if row.kind == "decision" {
+                let recorded_author = crate::task_sync::SharedActor::from_actor(&row.actor);
+                value["author"] = serde_json::to_value(&recorded_author)
+                    .map_err(|error| VerbError::at(StoreError::Json(error), &work_ref))?;
+                Some(recorded_author)
+            } else {
+                None
+            };
             // An inherited event or completion also carries the complete
             // member, every field as its record stores it, framed as data,
             // except its actor, which reads as the row's display label like
@@ -221,11 +237,22 @@ impl AgentVerbs {
                     row.locator,
                     super::terminal_safe_line(&row.kind)
                 ),
+                None if row.kind == "decision" => format!(
+                    "decision {}: {} UTF-8 body bytes (complete detail)",
+                    row.locator, row.body_bytes
+                ),
                 None => format!(
                     "note {}: {} UTF-8 body bytes (complete detail)",
                     row.locator, row.body_bytes
                 ),
             }];
+            if let Some(author) = &decision_author {
+                lines.push(format!(
+                    "  author: {} ({})",
+                    super::terminal_safe_line(&author.actor_id),
+                    super::terminal_safe_line(&author.actor_kind),
+                ));
+            }
             append_row_lines(&mut lines, &value, row.family);
             if let (Some(record), Some((bytes, pretty))) = (&displayed_member, &member) {
                 lines.push("    member:".into());

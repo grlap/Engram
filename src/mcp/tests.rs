@@ -1310,6 +1310,7 @@ fn bare_done_and_evaluate_refuse_over_mcp_while_several_claims_are_live() {
 
     let noted = acted(
         server.note(Parameters(NoteArgs {
+            decision: None,
             status: None,
             work_ref: None,
             text: "a finding on the held focus".into(),
@@ -1469,4 +1470,399 @@ fn mcp_ls_does_not_accept_the_cli_page_byte_budget() {
     assert!(refused.contains("page_bytes"), "{refused}");
     let schema = serde_json::to_value(schemars::schema_for!(super::arguments::LsArgs)).unwrap();
     assert!(schema["properties"].get("page_bytes").is_none(), "{schema}");
+}
+
+#[test]
+fn mcp_note_decision_schema_and_round_trip_work_without_entering_notes_window() {
+    let schema = serde_json::to_value(schemars::schema_for!(super::arguments::NoteArgs)).unwrap();
+    assert!(
+        schema["properties"]["decision"]["description"]
+            .as_str()
+            .is_some_and(|desc| !desc.trim().is_empty()),
+        "MCP note.decision schema must have a non-empty description: {schema}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("mcp-decision.db");
+    let project = crate::ProjectId("mcp-decision-test".into());
+    let server = McpServer::new_with_actor_context(
+        database,
+        project,
+        "architect/mcp".into(),
+        crate::SessionId("arch-mcp-1".into()),
+        None,
+        None,
+    );
+    let added = acted(
+        server.add(Parameters(AddArgs {
+            title: "MCP decision target".into(),
+            outcome: None,
+            acceptance: None,
+            bindings: None,
+            evaluation_mode: None,
+            under: None,
+            optional: None,
+            priority: None,
+            kind: None,
+            labels: None,
+            assignee: None,
+            external: None,
+            notes: None,
+        })),
+        "add",
+    );
+    let work_ref = added["work"]["short_ref"].as_str().unwrap().to_owned();
+    let body = "Use src/storage/work/decision.rs on f46b036f12345678";
+    let recorded = acted(
+        server.note(Parameters(NoteArgs {
+            status: None,
+            decision: Some(true),
+            work_ref: Some(work_ref.clone()),
+            text: body.into(),
+            refs: None,
+        })),
+        "note decision",
+    );
+    let decision_id = recorded["evidence"].as_str().unwrap().to_owned();
+    assert_eq!(recorded["decision"], json!(true));
+    assert_eq!(recorded["shareable"], json!(true));
+    assert!(
+        recorded["reminders"]
+            .as_array()
+            .is_some_and(|reminders| reminders.iter().any(|r| {
+                r.as_str().is_some_and(|s| {
+                    s.contains("syncs with the task") && s.contains("may become public")
+                })
+            })),
+        "MCP decision receipt must disclose public sharing in structured reminders: {recorded}"
+    );
+
+    // Must not appear in `show(notes: true, gates: true)` notes[] catalog.
+    let notes_view = acted(
+        server.show(Parameters(ShowArgs {
+            work_ref: work_ref.clone(),
+            notes: Some(true),
+            gates: Some(true),
+            history: None,
+            note: None,
+            after: None,
+            full: None,
+            evaluations: None,
+            evaluation: None,
+            observations: None,
+            criterion_links: None,
+        })),
+        "show notes",
+    );
+    assert_eq!(notes_view["notes"].as_array().unwrap().len(), 0);
+    assert_eq!(notes_view["notes_window"]["total"], json!(0));
+
+    // Must resolve by full original ID through MCP `show(note: decision_id)`.
+    let detail = acted(
+        server.show(Parameters(ShowArgs {
+            work_ref: work_ref.clone(),
+            notes: None,
+            gates: None,
+            history: None,
+            note: Some(decision_id.clone()),
+            after: None,
+            full: None,
+            evaluations: None,
+            evaluation: None,
+            observations: None,
+            criterion_links: None,
+        })),
+        "show note decision",
+    );
+    assert_eq!(detail["note"]["kind"], json!("decision"));
+    assert_eq!(detail["note"]["original_id"], json!(decision_id));
+    assert_eq!(detail["note"]["summary"], json!(body));
+
+    // Incompatible combination via MCP uses MCP field names.
+    let bad = server.note(Parameters(NoteArgs {
+        status: Some(true),
+        decision: Some(true),
+        work_ref: Some(work_ref),
+        text: "bad combo".into(),
+        refs: None,
+    }));
+    assert_eq!(bad.is_error, Some(true));
+    let msg = serde_json::to_string(&bad).unwrap();
+    assert!(
+        msg.contains("decision cannot be combined with status"),
+        "MCP refusal must use MCP field names: {msg}"
+    );
+}
+
+#[test]
+fn mcp_receiver_retrieves_late_imported_decision_by_original_id_with_notes_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let producer_db = dir.path().join("producer.db");
+    let receiver_db = dir.path().join("receiver.db");
+    let project = crate::ProjectId("mcp-receiver-late-decision".into());
+
+    let producer_mcp = McpServer::new_with_actor_context(
+        producer_db.clone(),
+        project.clone(),
+        "architect/mcp".into(),
+        crate::SessionId("arch-mcp-1".into()),
+        None,
+        None,
+    );
+    let added = acted(
+        producer_mcp.add(Parameters(AddArgs {
+            title: "Task synced before late MCP decision".into(),
+            outcome: None,
+            acceptance: None,
+            bindings: None,
+            evaluation_mode: None,
+            under: None,
+            optional: None,
+            priority: None,
+            kind: None,
+            labels: None,
+            assignee: None,
+            external: None,
+            notes: None,
+        })),
+        "add",
+    );
+    let work_ref = added["work"]["short_ref"].as_str().unwrap().to_owned();
+
+    let sync_profile = crate::task_sync::progress::ExportProfile {
+        include_notes: false,
+        origin_machine: None,
+    };
+    let sync_actor = crate::ActorContext {
+        actor_id: "sync/mcp".into(),
+        actor_kind: "agent".into(),
+        assurance: crate::domain::AssuranceLevel::Asserted,
+        run_id: None,
+        session_id: Some(crate::SessionId("sync-session".into())),
+        source_tool: Some("test".into()),
+        source_skill: None,
+        provenance_chain: Vec::new(),
+        reason: "sync".into(),
+    };
+
+    // Sync initial task (notes_included: false) to independent receiving store.
+    let producer_store = crate::SqliteStore::open(&producer_db).unwrap();
+    let initial_tree = producer_store.export_task_tree(&project).unwrap();
+    drop(producer_store);
+    let mut receiver_store = crate::SqliteStore::open(&receiver_db).unwrap();
+    let basis1 = receiver_store
+        .export_task_sync_folder(&project, &sync_profile)
+        .unwrap()
+        .export_basis;
+    receiver_store
+        .apply_task_sync_folder(
+            crate::storage::TaskSyncFolderApply {
+                project: &project,
+                actor: &sync_actor,
+                tree: &initial_tree,
+                export_basis: &basis1,
+                profile: &sync_profile,
+                complete: true,
+                now: chrono::Utc::now(),
+            },
+            "mcp-sync-1",
+        )
+        .unwrap();
+    drop(receiver_store);
+
+    // Non-holder Architect records a late decision through real MCP `note(decision: true)`.
+    let late_body = "Late architectural ruling delivered with notes_included=false";
+    let noted = acted(
+        producer_mcp.note(Parameters(NoteArgs {
+            status: None,
+            decision: Some(true),
+            work_ref: Some(work_ref.clone()),
+            text: late_body.into(),
+            refs: None,
+        })),
+        "note late decision",
+    );
+    let late_id = noted["evidence"].as_str().unwrap().to_owned();
+    assert_eq!(noted["decision"], json!(true));
+    assert_eq!(noted["shareable"], json!(true));
+
+    // Sync updated tree (still notes_included: false) to receiver.
+    let producer_store = crate::SqliteStore::open(&producer_db).unwrap();
+    let updated_tree = producer_store.export_task_tree(&project).unwrap();
+    drop(producer_store);
+    let mut receiver_store = crate::SqliteStore::open(&receiver_db).unwrap();
+    let basis2 = receiver_store
+        .export_task_sync_folder(&project, &sync_profile)
+        .unwrap()
+        .export_basis;
+    receiver_store
+        .apply_task_sync_folder(
+            crate::storage::TaskSyncFolderApply {
+                project: &project,
+                actor: &sync_actor,
+                tree: &updated_tree,
+                export_basis: &basis2,
+                profile: &sync_profile,
+                complete: true,
+                now: chrono::Utc::now(),
+            },
+            "mcp-sync-2",
+        )
+        .unwrap();
+    drop(receiver_store);
+
+    // Receiving Coder opens the late decision through real MCP `show(note: late_id)`.
+    let receiver_mcp = McpServer::new_with_actor_context(
+        receiver_db.clone(),
+        project.clone(),
+        "coder/mcp".into(),
+        crate::SessionId("coder-mcp-1".into()),
+        None,
+        None,
+    );
+    let detail = acted(
+        receiver_mcp.show(Parameters(ShowArgs {
+            work_ref: work_ref.clone(),
+            notes: None,
+            gates: None,
+            history: None,
+            note: Some(late_id.clone()),
+            after: None,
+            full: None,
+            evaluations: None,
+            evaluation: None,
+            observations: None,
+            criterion_links: None,
+        })),
+        "receiver mcp show decision",
+    );
+    assert_eq!(detail["note"]["kind"], json!("decision"));
+    assert_eq!(detail["note"]["original_id"], json!(late_id));
+    assert_eq!(detail["note"]["summary"], json!(late_body));
+    assert_eq!(detail["note"]["author"]["actor_id"], json!("architect/mcp"));
+    assert_eq!(detail["note"]["author"]["actor_kind"], json!("agent"));
+    assert!(
+        detail["note"]["by"]
+            .as_str()
+            .is_some_and(|by| !by.is_empty() && by != "you"),
+        "receiver detail must preserve peer attribution: {detail}"
+    );
+    let stored_store = crate::SqliteStore::open(&receiver_db).unwrap();
+    let task_uuid = initial_tree.tasks[0].id;
+    let (stored_dec, _) = stored_store
+        .lookup_planning_decision(
+            &project,
+            task_uuid,
+            &crate::ObjectId::from_stored(late_id.clone()).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_dec.author.actor_id, "architect/mcp");
+    drop(stored_store);
+
+    // Ordinary `show(notes: true, gates: true)` on receiver stays empty.
+    let notes_view = acted(
+        receiver_mcp.show(Parameters(ShowArgs {
+            work_ref,
+            notes: Some(true),
+            gates: Some(true),
+            history: None,
+            note: None,
+            after: None,
+            full: None,
+            evaluations: None,
+            evaluation: None,
+            observations: None,
+            criterion_links: None,
+        })),
+        "receiver mcp show notes",
+    );
+    assert_eq!(notes_view["notes"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn mcp_and_verbs_note_decision_reject_whitespace_only_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("blank-refs.db");
+    let project = crate::ProjectId("mcp-decision-blank-refs".into());
+    let server = McpServer::new_with_actor_context(
+        db.clone(),
+        project.clone(),
+        "architect/mcp".into(),
+        crate::SessionId("arch-blank-ref".into()),
+        None,
+        None,
+    );
+    let created = acted(
+        server.add(Parameters(AddArgs {
+            title: "Task refusing blank refs with decision".into(),
+            outcome: None,
+            acceptance: None,
+            bindings: None,
+            evaluation_mode: None,
+            under: None,
+            optional: None,
+            priority: None,
+            kind: None,
+            labels: None,
+            assignee: None,
+            external: None,
+            notes: None,
+        })),
+        "add task",
+    );
+    let work_ref = created["work"]["short_ref"].as_str().unwrap().to_owned();
+
+    // MCP `note(decision: true, refs: [" "])` must refuse before trimming/dropping blank refs.
+    let mcp_bad = server.note(Parameters(NoteArgs {
+        status: None,
+        decision: Some(true),
+        work_ref: Some(work_ref.clone()),
+        text: "Should be refused due to blank ref".into(),
+        refs: Some(vec![" ".into()]),
+    }));
+    assert_eq!(mcp_bad.is_error, Some(true));
+    let mcp_msg = serde_json::to_string(&mcp_bad).unwrap();
+    assert!(
+        mcp_msg.contains("refs"),
+        "MCP blank-ref decision refusal should cite refs: {mcp_msg}"
+    );
+
+    // CLI / AgentVerbs `note(..., decision: true, refs: vec![" ".into()])` must also refuse.
+    let verbs = crate::verbs::AgentVerbs::new(
+        db.clone(),
+        project.clone(),
+        "architect/cli".into(),
+        crate::SessionId("arch-blank-cli".into()),
+        None,
+    );
+    let cli_err = verbs
+        .note(
+            &crate::verbs::NoteInput {
+                work_ref: Some(work_ref),
+                text: "Should be refused on CLI too".into(),
+                status: false,
+                decision: true,
+                refs: vec![" ".into()],
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap_err()
+        .error
+        .to_string();
+    assert!(
+        cli_err.contains("--ref"),
+        "CLI blank-ref decision refusal should cite --ref: {cli_err}"
+    );
+
+    // Zero planning decisions should have been recorded!
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work_feed_entries WHERE feed_kind = 'project_planning_decisions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
 }

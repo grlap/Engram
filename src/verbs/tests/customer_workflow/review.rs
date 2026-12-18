@@ -120,6 +120,7 @@ fn phoenix_full_note_references_cannot_escape_their_terminal_data_block() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work.clone()),
                 text: "Peer data".into(),

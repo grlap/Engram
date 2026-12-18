@@ -665,6 +665,7 @@ fn pending_note_attempt_recovers_the_atomic_evidence_checkpoint_pair() {
             .protocol_basis(&store, true, false, Some(work.work_id), at(2))
             .expect("note basis");
         let note = WorkNoteIntent {
+            decision: false,
             status: false,
             summary,
             refs: &refs,

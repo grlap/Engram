@@ -22387,14 +22387,25 @@ fn retired_reopen_validation_avoids_quadratic_run_history_scans() {
         "operational completion_lifecycle_events_for_item skips retired-reopen audit cross-checks, got {lifecycle_steps}"
     );
 
-    // The explicit durable-vs-lifecycle audit path still checks all cycles in O(K log R).
+    // Doctor's durable-vs-lifecycle audit path (`validate_lifecycle_boundary_entries`)
+    // still checks all cycles in O(K log R).
     let step_budget = cycle_count..=5 * cycle_count;
+    let durable_bounds =
+        crate::storage::work::query::durable_episode_bounds(&store.connection, item.work_id)
+            .unwrap();
+    let boundary_entries: Vec<query::LifecycleBoundaryEntry> = events
+        .iter()
+        .map(|(_, _, event)| {
+            query::LifecycleBoundaryEntry::from_work_event(event)
+                .expect("completion lifecycle event produces boundary entry")
+        })
+        .collect();
     query::LIFECYCLE_RETIRED_CHECK_STEPS.with(|c| c.set(0));
-    query::verify_completion_lifecycle_events_against_durable(
+    query::validate_lifecycle_boundary_entries(
         &store.connection,
-        &project(),
         item.work_id,
-        &events,
+        durable_bounds.as_ref(),
+        &boundary_entries,
     )
     .unwrap();
     let audit_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
@@ -22403,12 +22414,25 @@ fn retired_reopen_validation_avoids_quadratic_run_history_scans() {
         "retired-reopen audit must run on all {cycle_count} cycles and stay O(K log R), got {audit_steps} steps"
     );
 
+    // Ordinary planning export uses the keyed O(1) latest-completion path without
+    // replaying retired reopen cycles; full multi-cycle verification stays in
+    // doctor's `validate_lifecycle_boundary_entries` audit above.
     query::LIFECYCLE_RETIRED_CHECK_STEPS.with(|c| c.set(0));
-    store.export_task_sync_folder(&project(), &profile).unwrap();
+    query::COMPLETION_LIFECYCLE_ROW_READS.with(|c| c.set(0));
+    let exported = store.export_task_sync_folder(&project(), &profile).unwrap();
     let export_steps = query::LIFECYCLE_RETIRED_CHECK_STEPS.with(std::cell::Cell::get);
+    let export_row_reads = query::COMPLETION_LIFECYCLE_ROW_READS.with(std::cell::Cell::get);
+    assert_eq!(
+        export_steps, 0,
+        "ordinary planning export must not replay retired reopen cycles, got {export_steps} steps"
+    );
+    assert_eq!(
+        export_row_reads, 1,
+        "ordinary planning export must read only the single latest completion lifecycle event, got {export_row_reads}"
+    );
     assert!(
-        step_budget.contains(&export_steps),
-        "planning-only export retired-reopen check must run on all {cycle_count} cycles and stay O(K log R), got {export_steps} steps"
+        exported.tree.tasks[0].completion.is_some(),
+        "exported completed task must retain its latest completion summary"
     );
 }
 
@@ -23610,6 +23634,7 @@ fn single_task_incremental_export_does_not_decode_prior_large_enrollment_batch()
             previous: None,
             reason: crate::storage::FolderHeadReason::Bootstrap,
             cut: bootstrap.cut,
+            decision_position: bootstrap.decision_position,
             inventory_root,
             task_count: u64::try_from(bootstrap.changes.len()).unwrap(),
             task_bytes: 0,

@@ -44,6 +44,7 @@ fn candidate() -> TaskTree {
             disposal_reason: None,
             completion: None,
             notes: Vec::new(),
+            decisions: Vec::new(),
             activity: std::collections::BTreeMap::default(),
         }],
     }

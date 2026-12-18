@@ -464,6 +464,8 @@ pub(super) fn confirm_folder_export_on(
 
     folder_head::require_current_baseline_cut(transaction, &proof.head, include_memories)?;
     let cut = producing_origin::cut_on(transaction, project)?;
+    let decision_pos =
+        super::super::decision::current_project_decision_position(transaction, project)?;
     require_continuous(
         transaction,
         project,
@@ -477,6 +479,13 @@ pub(super) fn confirm_folder_export_on(
             project,
             head.cut.position,
             cut.position,
+        )?);
+    head.unexported
+        .extend(super::super::decision::changed_between(
+            transaction,
+            project,
+            head.decision_position.unwrap_or(0),
+            decision_pos,
         )?);
 
     let eligible = proof
@@ -506,6 +515,9 @@ pub(super) fn confirm_folder_export_on(
     }
 
     head.cut = producing_origin::cut_on(transaction, project)?;
+    let after_decision_pos =
+        super::super::decision::current_project_decision_position(transaction, project)?;
+    head.decision_position = (after_decision_pos > 0).then_some(after_decision_pos);
     head.previous = Some(proof.expected.clone());
     head.reason = folder_head::FolderHeadReason::Export;
     folder_head::append_on(transaction, &head)
@@ -550,6 +562,9 @@ fn plan_folder_export(
     let connection = &store.connection;
     let feed = FeedId::Project(project.clone());
     let cut = current_cut(store, &feed)?;
+    let decision_pos =
+        super::super::decision::current_project_decision_position(connection, project)?;
+    let decision_position = (decision_pos > 0).then_some(decision_pos);
     let mut recorded = super::folder_head::head_on(connection, project, profile)?;
     if let Some(proof) = confirmation {
         if !recorded
@@ -589,6 +604,7 @@ fn plan_folder_export(
             conflicted,
             head: recorded,
             cut,
+            decision_position,
             project: full.tree.project.clone(),
             changes: full
                 .tree
@@ -647,6 +663,12 @@ fn plan_folder_export(
         head.cut.position,
         cut.position,
     )?;
+    changed.extend(super::super::decision::changed_between(
+        connection,
+        project,
+        head.decision_position.unwrap_or(0),
+        decision_pos,
+    )?);
     changed.extend(head.unexported.iter().copied());
     // A held task keeps the other host's bytes. One whose local planning
     // changed since it was held conflicts with them; a claim or its release
@@ -740,15 +762,27 @@ fn plan_folder_export(
         }
         let item = super::super::query::load_work_item(connection, work)
             .map_err(super::origin::classify_binding)?;
-        let (document, stored_inclusion) = super::capture::capture_document_on(
-            connection,
-            item,
-            profile.include_notes,
-            profile.origin_machine.as_deref(),
-            false,
-            &mut omissions,
-            &mut activity_omissions,
-        )?;
+        let (document, stored_inclusion) = match target {
+            FolderExportTarget::SyncRef(_) => {
+                super::capture::capture_document_without_omissions_on(
+                    connection,
+                    item,
+                    profile.include_notes,
+                    profile.origin_machine.as_deref(),
+                    false,
+                    &mut activity_omissions,
+                )?
+            }
+            FolderExportTarget::Checkout(_) => super::capture::capture_document_on(
+                connection,
+                item,
+                profile.include_notes,
+                profile.origin_machine.as_deref(),
+                false,
+                &mut omissions,
+                &mut activity_omissions,
+            )?,
+        };
         if stored_inclusion && !profile.include_notes {
             return Err(TaskSyncRefusal::DivergentPlanning.invalid(
                 "a changed task retains shared notes this export profile omits; rebuild the folder explicitly",
@@ -787,6 +821,7 @@ fn plan_folder_export(
     Ok(super::folder_head::FolderExportPlan {
         head: Some((id, head)),
         cut,
+        decision_position,
         project: crate::task_sync::ProjectDocument {
             format: crate::task_sync::FORMAT.into(),
             project_id: project.clone(),
@@ -843,13 +878,12 @@ pub(super) fn planning_fingerprints(
         // host's planning only with itself, so one fixed alias, independent
         // of any export profile, keeps every fingerprint comparable; a note
         // already retained keeps its own alias in this comparison capture.
-        let (document, _) = super::capture::capture_document_on(
+        let (document, _) = super::capture::capture_document_without_omissions_on(
             connection,
             item,
             include_notes,
             Some(FINGERPRINT_ALIAS),
             true,
-            &mut NoteOmissions::default(),
             &mut NoteOmissions::default(),
         )?;
         fingerprints.insert(id, Some(planning_fingerprint(document)?));
@@ -861,6 +895,7 @@ pub(super) fn planning_fingerprint(
     mut document: crate::task_sync::TaskDocument,
 ) -> Result<String, StoreError> {
     document.notes.clear();
+    document.decisions.clear();
     document.activity.clear();
     let bytes = serde_json::to_vec(&document)
         .map_err(|error| StoreError::InvalidWorkProjection(error.to_string()))?;

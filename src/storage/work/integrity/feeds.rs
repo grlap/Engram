@@ -354,7 +354,7 @@ pub(in crate::storage::work) fn verify_work_feed_integrity(
              LEFT JOIN work_feed_entries entry
                ON entry.object_id = object.object_id
              WHERE object.object_kind IN (
-                 'work_event', 'work_checkpoint', 'work_evidence', 'work_restored_evidence', 'work_observation', 'work_source_proposal',
+                 'work_event', 'work_checkpoint', 'work_evidence', 'work_restored_evidence', 'work_observation', 'work_planning_decision', 'work_source_proposal',
                   'verification_evidence', 'environment_evidence', 'imported_evidence_consumption', 'named_root_binding', 'registered_host_run',
                  'remote_terminal_origin', 'remote_verification_association',
                  'work_obligation', 'work_obligation_resolution', 'unadmitted_execution_observation',
@@ -400,6 +400,7 @@ fn validate_feed_object_base(
 fn allows_projected_work_id(entry_kind: &str) -> bool {
     entry_kind == "work_event"
         || entry_kind == super::super::task_sync::shared_disposal::SHARED_DISPOSAL_ADMISSION_KIND
+        || entry_kind == crate::domain::WORK_PLANNING_DECISION_KIND
 }
 
 #[allow(
@@ -612,6 +613,48 @@ fn validate_feed_object_once(
                 .and_then(|observation| {
                     expected_feeds_for_work(work_items, observation.work_id, None)
                 })
+        }
+        crate::domain::WORK_PLANNING_DECISION_KIND => {
+            let Ok(decision) =
+                CanonicalObject::decode_bytes::<crate::domain::WorkPlanningDecision>(&bytes)
+            else {
+                return Ok(if CanonicalObject::stored(&hash, bytes).is_err() {
+                    CachedFeedObject::InvalidBase
+                } else {
+                    CachedFeedObject::UnsupportedOrUnbound {
+                        work_event_work_id: None,
+                    }
+                });
+            };
+            let work_id = Some(decision.work_id.0.to_string());
+            let valid = super::super::decision::validate_decision_shape(&decision).is_ok()
+                && expected_feeds_for_work(work_items, decision.work_id, None).is_some_and(
+                    |feeds| {
+                        feeds.contains(&format!("project:{}", decision.project_id.0))
+                            && feeds.contains(&format!("root_work:{}", decision.root_id.0))
+                    },
+                );
+            return Ok(if valid {
+                CachedFeedObject::Valid {
+                    work_event_work_id: work_id,
+                    expected: HashSet::from([
+                        format!(
+                            "{}:{}",
+                            super::super::decision::PROJECT_PLANNING_DECISIONS_FEED_KIND,
+                            decision.project_id.0
+                        ),
+                        format!(
+                            "{}:{}",
+                            crate::domain::WORK_PLANNING_DECISION_KIND,
+                            decision.work_id.0
+                        ),
+                    ]),
+                }
+            } else {
+                CachedFeedObject::UnsupportedOrUnbound {
+                    work_event_work_id: work_id,
+                }
+            });
         }
         "acceptance_evaluation" => {
             CanonicalObject::decode_bytes::<crate::domain::AcceptanceEvaluation>(&bytes)

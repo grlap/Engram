@@ -446,6 +446,7 @@ fn evaluate_word_records_verdicts_and_the_other_words_disclose_them() {
     verbs
         .note(
             &NoteInput {
+                decision: false,
                 status: false,
                 work_ref: Some(work_ref.clone()),
                 text: "correction: the failing criterion is fixed".into(),

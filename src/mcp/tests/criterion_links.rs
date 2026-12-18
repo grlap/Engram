@@ -37,6 +37,7 @@ fn criterion_links_mcp_matches_the_word_and_refuses_other_modes() {
     verbs
         .note(
             &crate::NoteInput {
+                decision: false,
                 work_ref: Some(work.into()),
                 text: "Unlinked completion evidence".into(),
                 refs: Vec::new(),

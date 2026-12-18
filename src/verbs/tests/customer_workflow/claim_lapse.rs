@@ -350,6 +350,7 @@ fn focused_lapses_repeat_but_routine_reads_only_announce_a_new_background_expiry
                 &NoteInput {
                     work_ref: Some(live.clone()),
                     status: false,
+                    decision: false,
                     text: "Progress on live work".into(),
                     refs: vec![],
                 },

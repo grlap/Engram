@@ -594,7 +594,7 @@ enum WorkCommand {
         /// Item-bound continuation from the same note, history, evaluations, observations or criterion-links window, or of a verification record's assessment with --note.
         #[arg(long)]
         after: Option<String>,
-        /// Complete note body: record-id prefix (8+ hex), `RECORD_ID:INDEX` for an inherited note, or `RECORD_ID:shared-note-INDEX` for an admitted shared note; an inherited event or completion: `RECORD_ID:event-INDEX` or `RECORD_ID:completion`.
+        /// Complete note or portable planning decision detail: record-id prefix (8+ hex), full 32- or 64-hex original id for an admitted shared note or portable planning decision, `RECORD_ID:INDEX` for an inherited note, or `RECORD_ID:shared-note-INDEX` for an admitted shared note; an inherited event or completion: `RECORD_ID:event-INDEX` or `RECORD_ID:completion`.
         #[arg(long)]
         note: Option<String>,
         /// Complete stored title, outcome, and acceptance; reading changes neither focus nor claims.
@@ -830,6 +830,9 @@ enum WorkCommand {
         /// Capture your current duty/wait; peers remain observations.
         #[arg(long)]
         status: bool,
+        /// Record an explicit portable planning decision on open work. This text syncs with the task even when work-note export is off and may become public; it grants no run, gate, or acceptance credit and cannot combine with --status or --ref.
+        #[arg(long)]
+        decision: bool,
         /// An optional item ref, then the note text.
         #[arg(required = true, num_args = 1..=2, value_name = "[REF] TEXT")]
         args: Vec<String>,
@@ -2131,6 +2134,7 @@ fn run_work(context: WorkContext, json: bool, operation: WorkCommand) -> Result<
             mut args,
             refs,
             status,
+            decision,
         } => {
             let (work_ref, text) = if args.len() >= 2 {
                 let text = args.remove(1);
@@ -2145,6 +2149,7 @@ fn run_work(context: WorkContext, json: bool, operation: WorkCommand) -> Result<
             verbs.note(
                 &NoteInput {
                     status,
+                    decision,
                     work_ref,
                     text,
                     refs,

@@ -207,6 +207,7 @@ async fn idle_read_cache_sees_external_commits_and_never_pins_wal_checkpoint() {
                 text: marker.into(),
                 refs: Vec::new(),
                 status: false,
+                decision: false,
             },
             chrono::Utc::now(),
         )
