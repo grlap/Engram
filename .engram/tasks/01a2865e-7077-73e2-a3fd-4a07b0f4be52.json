@@ -26,10 +26,10 @@
   "superseded_by": null,
   "disposal_reason": null,
   "completion": {
-    "summary": "Ordinary sync now opens an isolated editor for the refused task on a first fast-forward with competing completions. An explicit choice of either parent reaches the peer without another decision. Strict retries, independent edits and native seals are preserved.",
-    "completed_at": "2026-12-18T03:30:00.784394211Z",
+    "summary": "Landed First FF exact feab2628 with explicit completion resolution scoped to the refused UUID. Independent Central evaluation passed all three criteria on the clean named source. Exact WinB FULL, Central release and seven readiness receipts were recorded, and normal post-push exchange was already settled. Retain original WinB Clippy evidence for the open advisory.",
+    "completed_at": "2026-12-18T03:37:35.791026700Z",
     "actor": {
-      "actor_id": "dev/codex",
+      "actor_id": "greg/codex",
       "actor_kind": "agent"
     }
   }
