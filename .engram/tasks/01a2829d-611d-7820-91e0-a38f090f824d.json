@@ -17,12 +17,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Both in-scope idle-slot assertions in src/mcp/tests/idle_read_cache.rs (paused-search cancellation and advisory-taint checks) use non-blocking assert_eq!(server.work_service.try_has_idle_read_store(), Ok(false)) in published commit 90e4b14f317e08f948a66151de0d57b825c774ab (origin/master, WinB FULL test-0eeb564a PASS 10/10 + 3/3, DL560 focused test-792c7bf3 PASS 7/7, R6 Codex 0 findings / Claude 0 Critical-Low).",
+    "completed_at": "2026-12-18T04:46:04.944004724Z",
+    "actor": {
+      "actor_id": "dev/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

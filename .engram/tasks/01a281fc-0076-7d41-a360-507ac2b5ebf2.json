@@ -22,12 +22,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Delivered portable task planning decisions with exact original-ID lookup across CLI, MCP, and Git/folder task sync (including when broad work-note export is off), strict TermAl acceptance-evidence isolation, sparse rebuildable SQLite projections (cutover_class: projection_repair), and unconditional metadata-only inline conflict diagnostics with exact private --comparison-dir operands; landed on origin/master at d66ecdec2cbfaf26144306421ac86efbee516150 and upgraded on Central (6e4e8a2edc0d69969a23ff64a72ccdd43f30f7cad15ca6ffb545926b7900dce9).",
+    "completed_at": "2026-12-18T16:58:14.675386060Z",
+    "actor": {
+      "actor_id": "dev/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
