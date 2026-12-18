@@ -857,7 +857,7 @@ impl fmt::Display for FolderGitConflict {
         if let Some(refusal) = self.completion_refusal() {
             return write!(
                 formatter,
-                "sync refused task={} stage={} code=unsupported_fields field=completion. Follow the removal-authorization rule. If it permits resuming, edit that task under {dir} and resume with `{resolve_cmd}`. If it permits cancellation, use `{abort_keep_cmd}` or `{abort_discard_cmd}`. Otherwise preserve the open conflict.",
+                "sync refused task={} stage={} code=unsupported_fields field=completion. Edit that task under {dir} and resume with `{resolve_cmd}`. To cancel, keep your edits with `{abort_keep_cmd}` or discard them with `{abort_discard_cmd}`.",
                 refusal.task.0, refusal.stage,
             );
         }

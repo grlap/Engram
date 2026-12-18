@@ -2990,10 +2990,10 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
     );
     assert!(!detail_err.contains(" edit="), "{detail_err}");
     assert!(
-        detail_err.contains("Follow the removal-authorization rule")
-            && detail_err.contains("If it permits resuming")
-            && detail_err.contains("If it permits cancellation")
-            && detail_err.contains("Otherwise preserve the open conflict"),
+        !detail_err.contains("removal-authorization")
+            && detail_err.contains("--abort-conflict")
+            && detail_err.contains("--keep-files")
+            && detail_err.contains("--discard-edits"),
         "{detail_err}"
     );
     let continuation = printed_sync_args(&detail_err);
@@ -3106,8 +3106,10 @@ fn ordinary_sync_reports_only_the_task_refused_for_completion_admission() {
         assert!(stderr.contains("next=--resolve-conflict"), "{stderr}");
         assert!(!stderr.contains("blocking claim"), "{stderr}");
         assert!(
-            stderr.contains("Follow the removal-authorization rule")
-                && stderr.contains("original branch"),
+            !stderr.contains("removal-authorization")
+                && stderr.contains("original branch")
+                && stderr.contains("original options")
+                && stderr.contains("fresh --comparison-dir"),
             "{stderr}"
         );
         assert!(!stderr.contains("Synthetic"), "{stderr}");
@@ -3290,7 +3292,9 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
     let id = conflict_id_from_stderr(&initial);
     assert_ne!(id, task_id);
     assert!(
-        initial.contains(&format!("--resolve-conflict {id}")),
+        initial.contains(&format!("--resolve-conflict {id}"))
+            && !initial.contains("If authorized")
+            && !initial.contains("removal-authorization"),
         "{initial}"
     );
     print_synthetic_completion_refusal(&initial);

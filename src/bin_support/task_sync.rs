@@ -940,7 +940,7 @@ fn write_completion_refusal(
         {
             writeln!(
                 output,
-                "If authorized, edit the reported task under {} and resume with `{}`.",
+                "Edit the reported task under {} and resume with `{}`.",
                 engram::terminal_error_command(
                     &conflict
                         .conflict_worktree()
@@ -953,7 +953,7 @@ fn write_completion_refusal(
         }
         writeln!(
             output,
-            "Follow the removal-authorization rule. If resume is authorized, correct the isolated task and use the conflict ID and original options. If cancellation is authorized, use the original branch and the conflict ID with --keep-files or --discard-edits. For an authorized comparison retry use the original options and a fresh --comparison-dir. Otherwise preserve the open conflict."
+            "Correct the isolated task and resume with --resolve-conflict, the conflict ID, and the original options. To cancel, use --abort-conflict with the conflict ID and original branch. Use --keep-files to preserve your edits or --discard-edits to discard them. To retry the comparison, use the original options and a fresh --comparison-dir."
         )?;
     }
     Ok(())

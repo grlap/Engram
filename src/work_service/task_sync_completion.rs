@@ -77,7 +77,7 @@ impl InvalidChoice {
             reason,
             conflict_id: state.conflict_id.clone(),
             recovery: format!(
-                "Preserve the open conflict. Only if removal authorization permits cancellation and reopening, keep the files with `{}` and rerun sync on fresh inputs",
+                "Keep your edits with `{}`, then rerun the original sync command with all its options on fresh inputs. If you used --comparison-dir, choose a fresh comparison directory",
                 state.abort_command(false)
             ),
         }
@@ -380,12 +380,12 @@ pub(super) async fn message(
         if state.initial_task_changes.is_none()
             && completion(&local, id).is_some_and(|left| !same_identity(left, right))
         {
-            return Err(InvalidChoice {
-                task: id.0,
-                conflict_id: state.conflict_id.clone(),
-                reason: "Saved comparison lacks the original conflict paths",
-                recovery: format!("Leave the conflict open unless removal authorization permits cancellation and reopening. Only if permitted, preserve files with `{}` and rerun sync on fresh inputs", state.abort_command(false)),
-            }.into());
+            return Err(InvalidChoice::history(
+                state,
+                id,
+                "Saved comparison lacks the original conflict paths",
+            )
+            .into());
         }
         let unmerged = super::task_sync_sync::is_git_conflict(state, id);
         let Some(bytes) = files

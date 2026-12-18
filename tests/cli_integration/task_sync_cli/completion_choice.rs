@@ -1015,13 +1015,22 @@ fn refuse_hidden_ancestry(local: &Host, peer: &Host, remote: &Path, task: engram
     let shallow = local.checkout().join(".git/shallow");
     fs::write(&shallow, format!("{boundary}\n")).unwrap();
     assert_ne!(git_text(&["merge-base", &left, &incoming]), left);
-    let opened = plain_sync(local, &[]);
+    let comparison = local.checkout().join("hidden-ancestry-comparison");
+    let options = ["--comparison-dir", comparison.to_str().unwrap()];
+    let opened = plain_sync(local, &options);
     let reason = String::from_utf8(opened.stderr).unwrap();
     assert!(
         reason.contains("code=unsupported_fields field=completion"),
         "{reason}"
     );
     let conflict = conflict_id_from_stderr(&reason);
+    assert!(comparison.join("git_task_conflicts.json").is_file());
+    let reused = plain_sync(local, &options);
+    assert!(!reused.status.success());
+    assert!(
+        String::from_utf8_lossy(&reused.stderr)
+            .contains("comparison output directory already exists")
+    );
     let path = format!(".engram/tasks/{}.json", task.0);
     let file = local
         .checkout()
@@ -1043,7 +1052,15 @@ fn refuse_hidden_ancestry(local: &Host, peer: &Host, remote: &Path, task: engram
             "{reason}"
         );
         assert!(reason.contains(&conflict) && reason.contains(&task.0.to_string()));
-        assert!(reason.contains("--keep-files"));
+        assert!(
+            !reason.contains("removal authorization")
+                && reason.contains("--abort-conflict")
+                && reason.contains("--keep-files")
+                && reason.contains("rerun the original sync command with all its options")
+                && reason
+                    .contains("If you used --comparison-dir, choose a fresh comparison directory"),
+            "{reason}"
+        );
         assert_eq!(fs::read(&file).unwrap(), bytes);
         assert_eq!(sync_head(local), left);
         assert_eq!(remote_tip(remote), incoming);
