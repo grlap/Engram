@@ -238,24 +238,48 @@ decision for that task. If sync offers a comparison retry, a fresh
 reports `edit=.engram/project.json`, restore the original local envelope or
 the incoming one if only that version carries the memory profile.
 
+On a first ordinary fast-forward, the incoming task can have a different
+completion identity without a verified decision. Sync leaves that
+change unapplied. With Git 2.43 or newer, sync opens the same editor
+for the reported task. On older versions, sync reports the task UUID
+and admission stage with an upgrade hint. Upgrade Git and rerun sync
+with the original options to open the editor.
+
+Once the editor opens, retrying with the original options shows the
+same comparison. Check the work and evidence, keep one actor and time
+pair, then confirm it with the printed `--resolve-conflict` command.
+Even when the result matches the incoming tree, sync records the
+decision in a merge with the local ancestor first and its incoming
+descendant second. The peer can fast-forward to that merge and apply
+the verified choice automatically.
+Both hosts must recognize fast-forward choices.
+
+Strict sync refuses an undecided fast-forward without opening an editor.
+This also applies when a saved `--require-full-apply` requirement remains
+active and the retry omits the flag.
+
 Before publishing either choice, sync replays the merge of the two actual
-parents without the checkout's shallow boundary. If it cannot reproduce the
-original merge bases and a clean task merge between divergent parents, it
-leaves the editor open. Preserve the files with the printed branch-qualified
-`--abort-conflict` command and `--keep-files`, then rerun sync with the original
-options and any required strict mode to reopen against fresh inputs.
+parents without the checkout's shallow boundary. For divergent parents,
+sync must reproduce the original merge bases and a clean task merge.
+For a fast-forward, it must verify that the local parent is the sole
+merge base and the incoming parent is a distinct descendant. If the replay
+fails, sync leaves the editor open. Preserve the files with the printed
+branch-qualified `--abort-conflict` command and `--keep-files`, then rerun
+sync with the original options and any required strict mode to reopen
+against fresh inputs.
 
 The same editor can show a released hold on another task. Resolve each
 file separately. If the peer completed a held task, keep its completed
 state and identity. Restoring the open copy or deleting the file cannot
 reopen it. A row shown for graph validation alone cannot replace the
 incoming completion identity. For an ordinary Git content conflict, each
-merge base must show the task open for a new choice. For a clean merge,
-the parents must diverge, only the refused task qualifies, and each base
-must agree with the local completion identity. A title conflict cannot authorize a
-change to an agreed completion. If you already reopened the task locally
-and the peer kept the prior completion, retaining the exported open version
-goes through ordinary lifecycle checks and records no completion choice.
+merge base must show the task open for a new choice. For a clean merge
+or an ordinary fast-forward, only the refused task qualifies and each
+base must agree with the local completion identity. A title conflict
+cannot authorize a change to an agreed completion. If you already reopened
+the task locally and the peer kept the prior completion, retaining the
+exported open version goes through ordinary lifecycle checks and records
+no completion choice.
 If a later text conflict overlaps a previously resolved completion,
 keep the verified completion while resolving the text. Sync checks the
 earlier decision in Git history and records no second choice.
@@ -2087,9 +2111,9 @@ the admission stage, and `code=unsupported_fields field=completion`.
 For an initial merge, the short diagnostic replaces the
 `git_task_conflicts=` array. An explicit `--comparison-dir` selects the
 comparison files and the conditional recovery commands. Stderr still names
-the refused task UUID. A clean merge refusal for distinct completions
-includes that task's original versions in the private comparison even
-when only the incoming side changed it. The short
+the refused task UUID. When a clean merge or ordinary fast-forward opens
+a completion conflict, the private comparison includes that task's
+original versions even when only the incoming side changed it. The short
 diagnostic reports earlier committed imports separately from
 the rejected candidate. Respect active holds and keep required strict publication
 in strict sync when following the reported continuation.

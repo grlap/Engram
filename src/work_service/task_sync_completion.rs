@@ -22,6 +22,32 @@ const MARKER: &str = "Engram-Completion-Choices-v1:";
 // Unlike a Git content conflict, admission refuses one exact task after
 // Git merges it cleanly. Never reinterpret an old choices list this way.
 const REFUSAL: &str = "Engram-Completion-Refusal-v1:";
+const FAST_FORWARD: &str = "Engram-Completion-Fast-Forward-v1:";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChoiceKind {
+    Content,
+    Divergent,
+    FastForward,
+}
+
+impl ChoiceKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Content => MARKER,
+            Self::Divergent => REFUSAL,
+            Self::FastForward => FAST_FORWARD,
+        }
+    }
+
+    fn admission(state: &SyncConflictState) -> Self {
+        if state.fast_forward_refusal() {
+            Self::FastForward
+        } else {
+            Self::Divergent
+        }
+    }
+}
 
 /// Only these typed fields can reach stderr in private comparison mode.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -105,6 +131,19 @@ fn read(
 
 fn open(task: &TaskDocument) -> bool {
     task.lifecycle == crate::WorkLifecycle::Open && task.completion.is_none()
+}
+
+// An import can refuse a transition against local store state even when
+// the two Git inputs do not themselves offer a pair to choose from.
+pub(super) fn competing_completions((local, incoming): (&str, &str)) -> Result<bool> {
+    let left: TaskDocument = serde_json::from_str(local)?;
+    let right: TaskDocument = serde_json::from_str(incoming)?;
+    Ok(left.lifecycle == crate::WorkLifecycle::Completed
+        && right.lifecycle == crate::WorkLifecycle::Completed
+        && left
+            .completion
+            .zip(right.completion)
+            .is_some_and(|(a, b)| !same_identity(&a, &b)))
 }
 
 // Make a fresh clean-merge refusal require an edit. Both alternatives
@@ -278,11 +317,16 @@ async fn resolutions(
     if let Some(id) = state.refused_completion()
         && matches!(decisions.get(&id), Some(Resolution::ChooseRefused))
     {
+        let kind = ChoiceKind::admission(state);
         let gap = || {
             InvalidChoice::history(
                 state,
                 id,
-                "Cannot reproduce the original clean divergent merge from the full history of both parents",
+                if kind == ChoiceKind::FastForward {
+                    "Cannot reproduce the original fast-forward from the full history of both parents"
+                } else {
+                    "Cannot reproduce the original clean divergent merge from the full history of both parents"
+                },
             )
         };
         let replay = super::task_sync_sync::replay_completion_merge(
@@ -291,7 +335,7 @@ async fn resolutions(
             &state.sync_ref,
             a,
             b,
-            true,
+            kind,
         )
         .await
         .with_context(gap)?
@@ -444,7 +488,7 @@ pub(super) async fn message(
         }
         if message == SUBJECT {
             let marker = if matches!(decisions.get(&id), Some(Resolution::ChooseRefused)) {
-                REFUSAL
+                ChoiceKind::admission(state).marker()
             } else {
                 MARKER
             };
@@ -566,6 +610,7 @@ fn find_choices(
             "--fixed-strings",
             &format!("--grep={MARKER}"),
             &format!("--grep={REFUSAL}"),
+            &format!("--grep={FAST_FORWARD}"),
             &range,
             "--",
         ],
@@ -587,16 +632,23 @@ fn find_choices(
         else {
             continue;
         };
-        let Some((marker, list)) = [MARKER, REFUSAL].into_iter().find_map(|marker| {
+        let Some((kind, list)) = [
+            ChoiceKind::Content,
+            ChoiceKind::Divergent,
+            ChoiceKind::FastForward,
+        ]
+        .into_iter()
+        .find_map(|kind| {
+            let marker = kind.marker();
             body.strip_prefix(&format!(
                 "{SUBJECT}\n\n{marker} {left} {right} {} ",
                 commit.tree
             ))
-            .map(|list| (marker, list))
+            .map(|list| (kind, list))
         }) else {
             continue;
         };
-        let refused = marker == REFUSAL;
+        let refused = kind != ChoiceKind::Content;
         if refused && list.split_whitespace().count() != 1 {
             continue;
         }
@@ -643,7 +695,7 @@ fn find_choices(
         // admission marker instead requires a clean task merge and an
         // agreed completed identity on the first parent.
         let Some(replay) = super::task_sync_sync::completion_conflicts(
-            repo, project, sync_ref, left, right, refused,
+            repo, project, sync_ref, left, right, kind,
         )?
         else {
             continue;

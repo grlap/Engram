@@ -540,7 +540,7 @@ fn explicit_completion_choice_distinguishes_reopen_from_one_sided_rewrite() {
     // Replay from the same agreed completion. Both siblings edit the
     // title, but only the second changes the completion time.
     let other = test_support::temp_home().unwrap();
-    let (receiver, author, _) = restore_hosts(other.path(), &snapshot);
+    let (receiver, author, remote) = restore_hosts(other.path(), &snapshot);
     let original = seal(&receiver, task);
     let left = author.head();
     edit.title = "Conflicting title".into();
@@ -581,7 +581,9 @@ fn explicit_completion_choice_distinguishes_reopen_from_one_sided_rewrite() {
         "origin",
         &format!("{marked}:refs/heads/engram-data"),
     ]);
-    let refused = ordinary_sync_output(&receiver, &[]);
+    // Keep the receiver free of an open editor so the next attempt
+    // independently evaluates the second, ancestor-only wrapper.
+    let refused = ordinary_sync_output(&receiver, &["--require-full-apply", "--no-push"]);
     assert!(!refused.status.success());
     let reason = String::from_utf8_lossy(&refused.stderr);
     assert!(reason.contains("unsupported_fields"), "{reason}");
@@ -610,10 +612,42 @@ fn explicit_completion_choice_distinguishes_reopen_from_one_sided_rewrite() {
         "origin",
         &format!("{wrapper}:refs/heads/engram-data"),
     ]);
+    let refused = ordinary_sync_output(&receiver, &["--require-full-apply", "--no-push"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unsupported_fields"));
+    assert_eq!(sync_head(&receiver), base);
+
+    // The fast-forward marker requires the ancestor first. A marker
+    // describing the reversed parents exactly still fails that check.
+    let message = format!(
+        "Merge shared project task data\n\nEngram-Completion-Fast-Forward-v1: {wrapper} {base} {tree} {}",
+        task.0
+    );
+    let reversed = git_text(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &wrapper,
+        "-p",
+        &base,
+        "-m",
+        &message,
+    ]);
+    author.git(&[
+        "push",
+        "origin",
+        &format!("{reversed}:refs/heads/engram-data"),
+    ]);
+    // Use the original receiver snapshot without a strict publication
+    // obligation and fetch the complete chain of invalid markers.
+    let fresh = test_support::temp_home().unwrap();
+    let (receiver, _, _) = restore_hosts(fresh.path(), &snapshot);
+    receiver.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
     let refused = ordinary_sync_output(&receiver, &[]);
     assert!(!refused.status.success());
     let reason = String::from_utf8_lossy(&refused.stderr);
     assert!(reason.contains("unsupported_fields"), "{reason}");
+    assert!(reason.contains("conflict_id="), "{reason}");
     assert_eq!(sync_head(&receiver), base);
     assert_eq!(completion(&receiver, task), agreed["completion"]);
     assert_eq!(seal(&receiver, task), original);
@@ -626,6 +660,15 @@ fn explicit_completion_choice_accepts_incoming_and_preserves_seals() {
 
 #[test]
 fn explicit_completion_choice_after_clean_merge_on_completed_base() {
+    completed_base_choice(false);
+}
+
+#[test]
+fn explicit_completion_choice_on_first_fast_forward() {
+    completed_base_choice(true);
+}
+
+fn completed_base_choice(fast_forward: bool) {
     let fixture = test_support::temp_home().unwrap();
     let (local, peer, upstream) = new_hosts(fixture.path());
     let reference = local.add_ref("Agreed");
@@ -677,8 +720,10 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
             now + chrono::Duration::seconds(1),
         )
         .unwrap();
-    local.work(&["update", &first, "--title", "Local edit"]);
-    run_sync(&local, &["--no-push"]);
+    if !fast_forward {
+        local.work(&["update", &first, "--title", "Local edit"]);
+        run_sync(&local, &["--no-push"]);
+    }
     peer.work(&["update", &second, "--title", "Peer edit"]);
     run_sync(&peer, &[]);
     let right = sync_file(&peer, &path);
@@ -687,11 +732,18 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
 
     // Exercise both exact parent files and keeping the marked local
     // identity together with the independently merged summary.
-    for (incoming, keep_merged) in [(false, false), (true, false), (false, true)] {
+    let cases = if fast_forward {
+        &[(false, false), (true, false)][..]
+    } else {
+        &[(false, false), (true, false), (false, true)][..]
+    };
+    for &(incoming, keep_merged) in cases {
         let root = test_support::temp_home().unwrap();
         let (resolver, receiver, remote) = restore_hosts(root.path(), &snapshot);
         let before = remote_tip(&remote);
-        let refused = plain_sync(&resolver, &[]);
+        let prepare = fast_forward && !incoming;
+        let options = if prepare { &["--no-push"][..] } else { &[] };
+        let refused = plain_sync(&resolver, options);
         assert!(!refused.status.success());
         let stderr = String::from_utf8(refused.stderr).unwrap();
         assert!(
@@ -700,13 +752,24 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
         );
         assert!(stderr.contains(&task.0.to_string()));
         let conflict = conflict_id_from_stderr(&stderr);
+        if fast_forward {
+            assert!(
+                stderr.contains("stage=fast_forward_import_admission"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Second completion"));
+            assert!(!stderr.contains("First completion"));
+            assert_eq!(stderr.contains("--no-push"), prepare);
+            assert_eq!(resolver.title(b), "Second");
+        }
         let local_tip = sync_head(&resolver);
         let dir = resolver
             .checkout()
             .join(".engram-conflicts")
             .join(&conflict);
         let file = dir.join(&path);
-        let resume = ["--resolve-conflict", &conflict];
+        let mut resume = vec!["--resolve-conflict", &conflict];
+        resume.extend_from_slice(options);
         let envelope = dir.join(".engram/project.json");
         let selected = fs::read(&envelope).unwrap();
         serde_json::from_slice::<Value>(&selected).unwrap();
@@ -719,7 +782,7 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
         } else {
             left.clone()
         };
-        if incoming {
+        if incoming && !fast_forward {
             // Reproduce the previous saved comparison. The refusal UUID
             // survived, but neither the validation paths nor the clean
             // worktree file indicated a text conflict for this task.
@@ -770,10 +833,9 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
             assert!(String::from_utf8_lossy(&unresolved.stderr).contains("Git conflict markers"));
         }
         let comparison = root.path().join("comparison");
-        let retry = plain_sync(
-            &resolver,
-            &["--comparison-dir", comparison.to_str().unwrap()],
-        );
+        let mut retry_options = vec!["--comparison-dir", comparison.to_str().unwrap()];
+        retry_options.extend_from_slice(options);
+        let retry = plain_sync(&resolver, &retry_options);
         assert!(!retry.status.success());
         assert_eq!(
             conflict_id_from_stderr(&String::from_utf8_lossy(&retry.stderr)),
@@ -782,6 +844,9 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
         let rows: Vec<Value> =
             serde_json::from_slice(&fs::read(comparison.join("git_task_conflicts.json")).unwrap())
                 .unwrap();
+        if fast_forward {
+            assert_eq!(rows.len(), 1);
+        }
         let row = rows
             .iter()
             .find(|row| row["task"] == task.0.to_string())
@@ -827,13 +892,44 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
             "{}",
             String::from_utf8_lossy(&publication.stderr)
         );
+        if prepare {
+            assert_eq!(remote_tip(&remote), before);
+            assert_ne!(sync_head(&resolver), local_tip);
+            run_sync(&resolver, &[]);
+        }
         let merged = remote_tip(&remote);
         assert_ne!(merged, before);
+        if fast_forward {
+            let show = |format: &str, commit: &str| {
+                String::from_utf8(data_worktree::git(
+                    resolver.checkout(),
+                    &identity(&["show", "-s", format, commit]),
+                ))
+                .unwrap()
+                .trim()
+                .to_owned()
+            };
+            assert_eq!(
+                show("--format=%P", &merged),
+                format!("{local_tip} {before}")
+            );
+            let tree = show("--format=%T", &merged);
+            assert!(show("--format=%B", &merged).ends_with(&format!(
+                "Engram-Completion-Fast-Forward-v1: {local_tip} {before} {tree} {}",
+                task.0
+            )));
+            if incoming {
+                assert_eq!(tree, show("--format=%T", &before));
+            }
+        }
         assert_eq!(sync_head(&receiver), before);
         run_sync(&receiver, &[]);
         for (host, seal_before) in [(&resolver, &seals[0]), (&receiver, &seals[1])] {
             assert_eq!(sync_head(host), merged);
-            assert_eq!(host.title(a), "Local edit");
+            assert_eq!(
+                host.title(a),
+                if fast_forward { "First" } else { "Local edit" }
+            );
             assert_eq!(host.title(b), "Peer edit");
             assert_eq!(sync_file(host, &path), winner);
             assert_eq!(
@@ -846,7 +942,45 @@ fn explicit_completion_choice_after_clean_merge_on_completed_base() {
             assert_eq!(&seal(host, task), seal_before);
         }
     }
-    refuse_hidden_ancestry(&local, &peer, &upstream, task);
+    if fast_forward {
+        // Even a choice matching the incoming bytes is fenced if that
+        // same task changes again before confirmation.
+        let before = sync_head(&local);
+        let refused = plain_sync(&local, &[]);
+        let conflict = conflict_id_from_stderr(&String::from_utf8_lossy(&refused.stderr));
+        let file = local
+            .checkout()
+            .join(".engram-conflicts")
+            .join(&conflict)
+            .join(&path);
+        fs::write(&file, &right).unwrap();
+        // Advance the synthetic data branch with a planning edit. Native
+        // work update rejects a title change after completion.
+        let incoming = sync_head(&peer);
+        peer.git(&["merge", "--ff-only", &incoming]);
+        let mut edited: engram::task_sync::TaskDocument = serde_json::from_slice(&right).unwrap();
+        edited.title = "Later edit".into();
+        let mut bytes = serde_json::to_vec_pretty(&edited).unwrap();
+        bytes.push(b'\n');
+        fs::write(peer.data().join(&path), bytes).unwrap();
+        peer.commit("Edit the chosen task while the comparison is open");
+        push(&peer);
+        let advanced = remote_tip(&upstream);
+        assert_ne!(advanced, incoming);
+        let stale = plain_sync(&local, &["--resolve-conflict", &conflict]);
+        assert!(!stale.status.success());
+        assert!(
+            String::from_utf8_lossy(&stale.stderr).contains("stale conflict resolution")
+                && String::from_utf8_lossy(&stale.stderr).contains(&path),
+            "{stale:?}"
+        );
+        assert_eq!(sync_head(&local), before);
+        assert_eq!(remote_tip(&upstream), advanced);
+        assert_eq!(fs::read(file).unwrap(), right);
+        assert_eq!(seal(&local, task), seals[0]);
+    } else {
+        refuse_hidden_ancestry(&local, &peer, &upstream, task);
+    }
 }
 
 fn refuse_hidden_ancestry(local: &Host, peer: &Host, remote: &Path, task: engram::WorkId) {

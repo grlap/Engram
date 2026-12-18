@@ -2980,8 +2980,8 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
     let before = sync_head(&receiver);
 
     // Present a competing completion in a fast-forward without a
-    // resolution decision. A future supported resolution can converge
-    // without changing how this unsigned choice is refused.
+    // resolution decision. Strict mode must still refuse without opening
+    // an editor. Ordinary retry must preserve the original comparison.
     sender.git(&["fetch", "origin", "engram-data"]);
     sender.git(&["merge", "--ff-only", "FETCH_HEAD"]);
     fs::write(sender.data().join(&filepath), incoming_completion).unwrap();
@@ -2991,9 +2991,14 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
     let incoming = remote_tip(&remote);
     assert_ne!(incoming, before);
     let task_id = task.0.to_string();
-    let mut initial = None;
-    for options in [&[][..], &[], &["--require-full-apply", "--no-push"]] {
-        let result = plain_sync(&receiver, options);
+    // Separate the persisted strict intent from the ordinary attempts.
+    let strict_root = test_support::temp_home().unwrap();
+    let (strict, _, strict_remote) = restore_hosts(
+        strict_root.path(),
+        &test_support::DirSnapshot::capture(fixture.path()),
+    );
+    let attempt = |receiver: &Host, remote: &Path, options: &[&str]| {
+        let result = plain_sync(receiver, options);
         let stderr = String::from_utf8(result.stderr).unwrap();
         assert_eq!(result.status.code(), Some(1), "{stderr}");
         assert_eq!(result.stdout.as_slice(), b"");
@@ -3018,7 +3023,6 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
         assert!(stderr.contains("other_unapplied_tasks=1"), "{stderr}");
         assert!(!stderr.contains(&held.0.to_string()), "{stderr}");
         assert!(!stderr.contains("Synthetic held change"), "{stderr}");
-        assert!(!stderr.contains("conflict_id="), "{stderr}");
         assert!(
             !stderr.contains("Synthetic sender completion summary"),
             "{stderr}"
@@ -3027,24 +3031,31 @@ fn ordinary_sync_reports_completion_refusal_on_the_receiving_store() {
             !stderr.contains("Synthetic receiver completion summary"),
             "{stderr}"
         );
-        if !options.is_empty() {
-            assert!(
-                stderr.lines().any(|line| line.starts_with("application=")
-                    && line.contains("publication=")
-                    && line.contains("push_attempts=0")),
-                "{stderr}"
-            );
-        } else if let Some(first) = &initial {
-            assert_eq!(first, &stderr);
-        } else {
-            print_synthetic_completion_refusal(&stderr);
-            initial = Some(stderr);
-        }
-        assert_eq!(sync_head(&receiver), before);
-        assert_eq!(remote_tip(&remote), incoming);
-        assert_eq!(seal_ids(&receiver, task), receiver_seals);
+        assert_eq!(sync_head(receiver), before);
+        assert_eq!(remote_tip(remote), incoming);
+        assert_eq!(seal_ids(receiver, task), receiver_seals);
         assert_eq!(receiver.title(held), "Synthetic running task");
+        stderr
+    };
+    for options in [&["--require-full-apply", "--no-push"][..], &[]] {
+        let stderr = attempt(&strict, &strict_remote, options);
+        assert!(!stderr.contains("conflict_id="), "{stderr}");
+        assert!(
+            stderr.lines().any(|line| line.starts_with("application=")
+                && line.contains("publication=")
+                && line.contains("push_attempts=0")),
+            "{stderr}"
+        );
     }
+    let initial = attempt(&receiver, &remote, &[]);
+    let id = conflict_id_from_stderr(&initial);
+    assert_ne!(id, task_id);
+    assert!(
+        initial.contains(&format!("--resolve-conflict {id}")),
+        "{initial}"
+    );
+    print_synthetic_completion_refusal(&initial);
+    assert_eq!(initial, attempt(&receiver, &remote, &[]));
 }
 
 #[test]

@@ -928,7 +928,29 @@ fn write_completion_refusal(
         output,
         ": the importer cannot apply the incoming change to completion metadata"
     )?;
+    if let Some(advice) = CompletionImportRefusal::git_upgrade_hint(error) {
+        writeln!(output, "{advice}")?;
+        if args.comparison_dir.is_some() {
+            writeln!(output, "Use a fresh --comparison-dir.")?;
+        }
+    }
     if conflict_id.is_some() {
+        if let Some(conflict) = conflict
+            && matches!(refusal.stage, CompletionImportStage::FastForward)
+        {
+            writeln!(
+                output,
+                "If authorized, edit the reported task under {} and resume with `{}`.",
+                engram::terminal_error_command(
+                    &conflict
+                        .conflict_worktree()
+                        .join(".engram")
+                        .display()
+                        .to_string()
+                ),
+                conflict.resolution_command(),
+            )?;
+        }
         writeln!(
             output,
             "Follow the removal-authorization rule. If resume is authorized, correct the isolated task and use the conflict ID and original options. If cancellation is authorized, use the original branch and the conflict ID with --keep-files or --discard-edits. For an authorized comparison retry use the original options and a fresh --comparison-dir. Otherwise preserve the open conflict."

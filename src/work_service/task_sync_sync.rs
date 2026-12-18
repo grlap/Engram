@@ -13,6 +13,7 @@ pub use publication::{PublicationStatus, SyncApplication, SyncPublication};
 
 use super::{
     LocalWorkService, SyncConflictAction,
+    task_sync_completion::ChoiceKind,
     task_sync_conflict::{
         CONFLICTS_DIR_NAME, ConflictPhase, ConflictValidation, ImportJournal, ResolutionCheckout,
         SyncConflictState, SyncExportIntent, SyncLegacyJournalMarker, abort_isolated_conflict,
@@ -149,6 +150,9 @@ fn private_sync_error(
     // Keep the machine-readable family, but never attach the original
     // cause chain to an error that will be rendered on the terminal.
     if let Some(refusal) = error.downcast_ref::<CompletionImportRefusal>() {
+        if error.is::<ChoiceGitVersion>() {
+            return anyhow::Error::new(*refusal).context(ChoiceGitVersion);
+        }
         anyhow::Error::msg(message).context(*refusal)
     } else if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) =
         error.downcast_ref()
@@ -899,7 +903,11 @@ impl FolderGitConflict {
                 .unsupported_completion_task
                 .map(|task| CompletionImportRefusal {
                     task,
-                    stage: CompletionImportStage::Merge,
+                    stage: if self.state.fast_forward_refusal() {
+                        CompletionImportStage::FastForward
+                    } else {
+                        CompletionImportStage::Merge
+                    },
                     other_unapplied_tasks: comparison.other_unapplied_tasks.unwrap_or_default(),
                 })
         })
@@ -908,6 +916,11 @@ impl FolderGitConflict {
     #[must_use]
     pub fn conflict_id(&self) -> &str {
         &self.state.conflict_id
+    }
+
+    #[must_use]
+    pub fn resolution_command(&self) -> String {
+        self.state.resolve_command(false)
     }
 
     #[must_use]
@@ -4794,7 +4807,7 @@ impl LocalWorkService {
         if base == *sync_tip {
             let unchanged =
                 merge_basis.unchanged_holds(code_checkout, sync_tip.as_str(), incoming)?;
-            let imported_held = self.admit_and_publish_fast_forward_commit(
+            let admission = self.admit_and_publish_fast_forward_commit(
                 code_checkout,
                 sync_ref,
                 sync_tip.as_str(),
@@ -4806,7 +4819,76 @@ impl LocalWorkService {
                 unchanged.as_ref(),
                 comparisons,
                 verified_memory_tree,
-            )?;
+            );
+            let imported_held = match admission {
+                Ok(held) => held,
+                Err(error) => {
+                    // A saved publication intent keeps strict mode active
+                    // even when the retry omits --require-full-apply.
+                    let Some(refusal) =
+                        error.downcast_ref::<CompletionImportRefusal>().filter(|_| {
+                            progress.guard.is_none()
+                                && matches!(merge_basis, MergeBasis::Ordinary(_))
+                        })
+                    else {
+                        return Err(error);
+                    };
+                    // The import rolled back. Keep the actual ancestor and
+                    // descendant as operands, including when the user later
+                    // selects an exact copy of the incoming tree.
+                    let id = refusal.task;
+                    let tasks = fast_forward_inputs(
+                        code_checkout,
+                        &self.project_id,
+                        sync_tip,
+                        incoming,
+                        id,
+                    )?;
+                    let Some(pair) = tasks.first().and_then(|row| row.parent_text(id)) else {
+                        return Err(error);
+                    };
+                    if !super::task_sync_completion::competing_completions(pair)? {
+                        return Err(error);
+                    }
+                    if let Err(version) = require_sync_git_version(code_checkout).await {
+                        if version.is::<OldSyncGit>() {
+                            return Err(error.context(ChoiceGitVersion));
+                        }
+                        return Err(version);
+                    }
+                    let shallow = read_repo_shallow_bytes(common_git_dir)?;
+                    let opened = Box::pin(open_isolated_conflict(
+                        code_checkout,
+                        common_git_dir,
+                        &self.project_id,
+                        options,
+                        sync_ref,
+                        sync_tip,
+                        sync_tip,
+                        None,
+                        incoming,
+                        local_basis.profile.include_notes,
+                        local_memories || incoming_memories,
+                        tasks.iter().map(git::GitTaskConflict::path).collect(),
+                        Some(sync_tip),
+                        Some(ConflictValidation {
+                            error: &error,
+                            tasks: &tasks,
+                            resolved_envelope_tree: None,
+                        }),
+                        &progress.opening,
+                        shallow.as_deref(),
+                    ))
+                    .await?;
+                    return Err(FolderGitConflict {
+                        state: opened.state,
+                        prior_imports: CommittedSyncImports::default(),
+                        tasks,
+                        validation_detail: Some(format!("{error:#}")),
+                    }
+                    .into());
+                }
+            };
             incoming.clone_into(sync_tip);
             return Ok(Some((incoming_memories, imported_held)));
         }
@@ -5169,6 +5251,16 @@ pub struct CompletionImportRefusal {
     pub other_unapplied_tasks: usize,
 }
 
+impl CompletionImportRefusal {
+    /// Only the typed upgrade advice is safe to append to a short refusal.
+    #[must_use]
+    pub fn git_upgrade_hint(error: &anyhow::Error) -> Option<String> {
+        error
+            .downcast_ref::<ChoiceGitVersion>()
+            .map(ToString::to_string)
+    }
+}
+
 fn completion_admission_error(
     stage: CompletionImportStage,
     rejected: &[&TaskSyncTaskResult],
@@ -5224,6 +5316,15 @@ fn first_outcome_unapplied_reason<'a>(
 }
 
 impl SyncConflictState {
+    // A fast-forward is the only real-parent comparison whose recorded
+    // validation base is the local parent itself. Exclude scratch operands.
+    pub(super) fn fast_forward_refusal(&self) -> bool {
+        self.refused_completion().is_some()
+            && self.comparison.as_ref().is_some_and(|c| {
+                c.omitted.is_empty() && c.validation_base.as_ref() == Some(&self.local_parent)
+            })
+    }
+
     // A clean merge has no Git stages for a one-sided completion change.
     // Only the task identified by the import refusal is a decision. Never
     // promote graph neighbours, omitted restorations or synthetic holds.
@@ -6093,15 +6194,16 @@ pub(super) struct CompletionReplay {
 }
 
 // Replay the real parents, even when opening used a scratch operand.
-// A refusal marker can only describe a divergent, clean task merge.
+// Each marker must reproduce its own opening topology.
 pub(super) async fn replay_completion_merge(
     repo: &Path,
     project: &crate::ProjectId,
     sync_ref: &str,
     left: &str,
     right: &str,
-    refused: bool,
+    kind: ChoiceKind,
 ) -> Result<Option<CompletionReplay>> {
+    let refused = kind != ChoiceKind::Content;
     let common = data_worktree::sync_common_dir(repo)?;
     let branch = sync_ref
         .strip_prefix("refs/engram/data/")
@@ -6118,6 +6220,7 @@ pub(super) async fn replay_completion_merge(
     .await?;
     let conflicts = match merge.tree_result.status.code() {
         Some(0) => Vec::new(),
+        Some(1) if kind == ChoiceKind::FastForward => return Ok(None),
         Some(1) if refused => {
             let mut parts = merge.tree_result.stdout.split(|byte| *byte == 0).skip(1);
             let paths = parts
@@ -6132,7 +6235,11 @@ pub(super) async fn replay_completion_merge(
         Some(1) => parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
         _ => bail!("Git could not verify completion conflict paths"),
     };
-    if refused && merge.bases.iter().any(|base| base == left || base == right) {
+    if kind == ChoiceKind::FastForward && (left == right || merge.bases.as_slice() != [left]) {
+        return Ok(None);
+    }
+    if kind == ChoiceKind::Divergent && merge.bases.iter().any(|base| base == left || base == right)
+    {
         return Ok(None);
     }
     Ok(Some(CompletionReplay {
@@ -6150,7 +6257,7 @@ pub(super) fn completion_conflicts(
     sync_ref: &str,
     left: &str,
     right: &str,
-    refused: bool,
+    kind: ChoiceKind,
 ) -> Result<Option<CompletionReplay>> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -6159,7 +6266,7 @@ pub(super) fn completion_conflicts(
                     .enable_all()
                     .build()?;
                 runtime.block_on(replay_completion_merge(
-                    repo, project, sync_ref, left, right, refused,
+                    repo, project, sync_ref, left, right, kind,
                 ))
             })?
             .join()
@@ -6699,6 +6806,24 @@ async fn reconcile_released_planning(
     .into())
 }
 
+fn fast_forward_inputs(
+    repo: &Path,
+    project: &crate::ProjectId,
+    local: &str,
+    incoming: &str,
+    id: WorkId,
+) -> Result<Vec<git::GitTaskConflict>> {
+    git::GitTaskConflict::validation_inputs(
+        repo,
+        project,
+        local,
+        local,
+        incoming,
+        &BTreeSet::from([format!(".engram/tasks/{}.json", id.0)]),
+        Some(id),
+    )
+}
+
 async fn retry_comparison(
     repo: &Path,
     common: &Path,
@@ -6710,6 +6835,14 @@ async fn retry_comparison(
     check_commit_in(repo, local)?;
     check_commit_in(repo, incoming)?;
     let reason = comparison.constraint.map(|issue| issue.reason().to_owned());
+    if state.fast_forward_refusal()
+        && let Some(id) = state.refused_completion()
+    {
+        return Ok((
+            fast_forward_inputs(repo, &state.project_id, local, incoming, id)?,
+            reason,
+        ));
+    }
     if let Some(held) = &state.opening.held {
         let base = comparison
             .validation_base
@@ -7302,6 +7435,66 @@ mod tests {
         );
         assert!(error.downcast_ref::<CompletionImportRefusal>().is_none());
         assert_eq!(error.to_string(), generic_reason);
+    }
+
+    #[test]
+    fn explicit_completion_choice_old_git_keeps_fast_forward_refusal() {
+        let (exchange, marker, remote, seed) = setup_migrated_sync_exchange();
+        let mut task = exchange.tree.tasks[0].clone();
+        task.lifecycle = crate::WorkLifecycle::Completed;
+        let at = Utc::now();
+        let publish = |base: &str, actor: &str| {
+            let mut doc = task.clone();
+            doc.completion = Some(crate::task_sync::SharedCompletion {
+                actor: crate::task_sync::SharedActor {
+                    actor_id: actor.into(),
+                    actor_kind: "test_agent".into(),
+                },
+                completed_at: at,
+                summary: "Private summary".into(),
+            });
+            let path = format!("tasks/{}.json", doc.id.0);
+            commit_fixture_paths_at_ref(
+                &remote,
+                "refs/heads/engram-data",
+                base,
+                &[base],
+                "Publish completion",
+                &[(path, Some(crate::task_sync::pretty(&doc).unwrap()))].into(),
+            )
+        };
+        let local = publish(&seed, "first");
+        let sync = |output| {
+            sync_runtime().block_on(exchange.a.service.sync_task_folder_with_comparisons(
+                &marker,
+                &sync_options(),
+                |_| {},
+                output,
+            ))
+        };
+        assert_eq!(sync(None).unwrap().local_head, local);
+        publish(&local, "second");
+        let mut private = TaskComparisonOutput::new(exchange.code().join("private-completion"));
+        for output in [None, Some(&mut private)] {
+            NEXT_SYNC_GIT_VERSION.set(Some(b"git version 2.42.9\n"));
+            let error = sync(output).unwrap_err();
+            let refusal = error
+                .downcast_ref::<CompletionImportRefusal>()
+                .unwrap_or_else(|| panic!("{error:#}"));
+            assert_eq!(refusal.task, task.id);
+            assert!(matches!(refusal.stage, CompletionImportStage::FastForward));
+            assert_eq!(refusal.other_unapplied_tasks, 0);
+            let hint = CompletionImportRefusal::git_upgrade_hint(&error).unwrap();
+            assert!(hint.contains("Git 2.43"));
+            assert!(!hint.contains("Private summary"));
+            assert_eq!(
+                git_text(
+                    exchange.code(),
+                    &["rev-parse", "refs/engram/data/engram-data"]
+                ),
+                local
+            );
+        }
     }
 
     async fn build_tree_from_admitted_paths(
