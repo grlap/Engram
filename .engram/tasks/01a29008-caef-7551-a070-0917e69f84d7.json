@@ -1,0 +1,29 @@
+{
+  "id": "01a29008-caef-7551-a070-0917e69f84d7",
+  "external_ref": null,
+  "title": "Give deferred active-task merges one owner across admission and retry",
+  "outcome": "Ordinary sync can deliver an independent change B while an active edit on A waits. Keep the decisions about which tasks remain deferred together from fresh merge through confirmation and retry. Leave sync progress responsible for ordering the work and recording what happened.",
+  "acceptance": [
+    "Move the existing deferred merge logic into one private task_sync_sync module. Keep held IDs, claims and link data encapsulated. Progress delegates the import check and the update after commit rather than mutating the graph. Remove duplicate active-hold tests where equivalent and the redundant endpoint set copies in LinkSearch while keeping independent visited sets. Do not add another policy, state machine, traversal or store read.",
+    "Reuse existing focused cases showing that A can wait while unrelated B gets through, a linked or overlapping change still identifies the blocking edge, and a rejected push rechecks local release or reclaim even at the same tip. Preserve retry reporting, strict and no-push behavior. Record results for the affected paths and the removed copies. No new CLI fixture."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "pre-coordination",
+    "refactor",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

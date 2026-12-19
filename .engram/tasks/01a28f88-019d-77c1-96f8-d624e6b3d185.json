@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified w-d624e6b3d185 at b41b11f9dd1ce4a46d6082002867487b12e50e93 on origin/master strictly in src/work_service/task_sync_sync.rs. Added single-pass storage-order selector select_pre_ref_rejected_tasks (PreRefTaskAdmission::{RequireAllApplied, FastForward, Merge { confirming_holds }}, SelectedTaskRefusals { rejected, has_unapplied }, is_active_run_hold) shared across the resolution, fast-forward, and divergent-merge pre-ref closures, removing the duplicate unapplied_tasks vector in fast-forward while preserving has_unapplied for in_tx_diverged, merge deferral, resolution require-all-applied, memory_partial vs memory_refused, and exact diagnostics. Passed focused checks (cargo check, 4/4 lib, 22/22 CLI), WinB FULL #300 test-496639e7-a779-4816-a02e-6909734cab4d (10/10, 0 changed-line Clippy spans), Central release 2ffa8c9eceaddf8a88cce3655baa0ac470dd57b9258ffb18794927bd8efebdce (7/7 ready), and independent acceptance evaluation 5d23c46adfa14ee0967d643628c1401f (2/2 PASS).",
+    "completed_at": "2026-12-19T20:39:11.174246700Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
