@@ -7,7 +7,9 @@
 //! detached worktree under `MAIN/.engram-conflicts/<conflict_id>/`, validated
 //! by Engram, and published with write-ahead intent before CAS.
 
+mod deferred_merge;
 mod publication;
+use deferred_merge::{DeferredMerge, FreshMerge};
 use publication::{Guard, Route};
 pub use publication::{PublicationStatus, SyncApplication, SyncPublication};
 
@@ -417,39 +419,8 @@ impl<F> SyncProgress<F> {
         commit: &str,
         outcome: &crate::storage::FolderDeltaOutcome,
     ) -> Result<()> {
-        // A competing local edit can leave the Git path, task UUID and
-        // active_run reason unchanged. Recheck the hold at the import cut.
         if let Some(merge) = &self.deferred_merge {
-            for row in &outcome.result.tasks {
-                if !merge.held.contains(&row.task) {
-                    continue;
-                }
-                if changed_held_planning(row) {
-                    return Err(anyhow::Error::new(
-                        TaskSyncRefusal::DivergentPlanning
-                            .invalid("competing planning on a deferred task"),
-                    )
-                    .context(ActiveRunHold::Changed(row.task.0)));
-                }
-                if row.status == TaskSyncTaskStatus::Applied {
-                    continue;
-                }
-                if let Some(path) = outcome.unpublished_paths.get(&row.task) {
-                    return Err(anyhow::Error::new(
-                        TaskSyncRefusal::ActiveRun.invalid("merge blocked before publication"),
-                    )
-                    .context(ActiveRunHold::Unpublished(path.clone())));
-                }
-                if row.status != TaskSyncTaskStatus::Held
-                    || row.reason.as_deref() != Some("active_run")
-                {
-                    return Err(blocked_by_active_run(
-                        row.task,
-                        "The original direct hold no longer applies",
-                    ));
-                }
-                check_direct_hold(outcome, row.task, merge.claims.get(&row.task))?;
-            }
+            merge.check_import(outcome)?;
         }
         if let Some(journal) = &self.journal {
             let mut summary = ImportSummary::from_outcome(outcome);
@@ -475,17 +446,10 @@ impl<F> SyncProgress<F> {
         if let Some(report) = self.applied.deferred.last_mut() {
             report.pending_candidate = Some(commit.to_owned());
         }
-        if let Some(merge) = &mut self.deferred_merge {
-            merge
-                .held
-                .retain(|id| outcome.head.pending.contains_key(id));
-            if merge.held.is_empty() {
-                self.deferred_merge = None;
-            } else {
-                merge
-                    .required_children
-                    .clone_from(&outcome.required_children);
-            }
+        if let Some(merge) = &mut self.deferred_merge
+            && !merge.record_committed(outcome)
+        {
+            self.deferred_merge = None;
         }
         self.confirmed(
             commit,
@@ -2639,7 +2603,7 @@ impl LocalWorkService {
             {
                 // A rejected push can leave the peer tip unchanged. The holder
                 // may still have edited or released a pending task since admission.
-                let confirming = merge.held.clone();
+                let confirming = merge.held().clone();
                 if let Some(report) = progress.applied.deferred.last_mut() {
                     report.pending_candidate = Some(sync_tip.clone());
                 }
@@ -4527,7 +4491,7 @@ impl LocalWorkService {
             if let ExportImport::RetryHolds(tasks) = import
                 && let Some(merge) = &progress.deferred_merge
             {
-                let confirming = merge.held.clone();
+                let confirming = merge.held().clone();
                 *tasks = self.import_sync_commit(
                     repo,
                     sync_ref,
@@ -4975,8 +4939,10 @@ impl LocalWorkService {
                         && rejected_tasks
                             .iter()
                             .all(|task| task.status == TaskSyncTaskStatus::Held);
-                    let active = rejected_tasks.iter()
-                        .find(|task| task.reason.as_deref() == Some("active_run"))
+                    let active = rejected_tasks
+                        .iter()
+                        .copied()
+                        .find(|task| is_active_run_hold(task))
                         .map(|task| task.task.0);
                     let reason = first_outcome_unapplied_reason(&outcome.memories, rejected_tasks.iter().copied());
                     let message = format!("merge candidate commit {candidate} failed pre-CAS importer admission: {reason}");
@@ -5018,7 +4984,7 @@ impl LocalWorkService {
                     }
                     progress.applied.deferred.push(DeferredReport {
                         hold_commit: candidate.to_owned(),
-                        held: merge.held.iter().copied().collect(),
+                        held: merge.held().iter().copied().collect(),
                         pending_candidate: Some(candidate.to_owned()),
                         attempts: Vec::new(),
                     });
@@ -5326,10 +5292,7 @@ impl LocalWorkService {
                         merge_basis.expected_head(),
                     )
                 };
-                let fresh = can_defer.then_some(FreshMerge {
-                    incoming,
-                    local: expected_tip,
-                });
+                let fresh = can_defer.then(|| FreshMerge::new(incoming, expected_tip));
                 self.admit_and_publish_merge_commit(
                     code_checkout,
                     sync_ref,
@@ -5596,152 +5559,6 @@ enum MergeDryRunFailure {
     Other(anyhow::Error),
 }
 
-/// The same validated merge tree must serve both decisions. A path absent
-/// from the delta against the peer will publish exactly the peer's bytes.
-struct FreshMerge<'a> {
-    incoming: &'a str,
-    local: &'a str,
-}
-
-impl FreshMerge<'_> {
-    fn admit(
-        &self,
-        repo: &Path,
-        candidate: &str,
-        rejected: &[&TaskSyncTaskResult],
-        outcome: &crate::storage::FolderDeltaOutcome,
-    ) -> Result<Option<DeferredMerge>> {
-        if rejected
-            .iter()
-            .any(|row| row.status != TaskSyncTaskStatus::Held)
-        {
-            return Ok(None);
-        }
-        let imported = &outcome.head;
-        let mut held = BTreeSet::new();
-        for row in rejected {
-            if row.reason.as_deref() == Some("active_run") {
-                check_direct_hold(outcome, row.task, None)?;
-                held.insert(row.task);
-            }
-        }
-        if held.is_empty() {
-            return Ok(None);
-        }
-        let outgoing = task_changes(repo, self.incoming, candidate)?;
-        check_held_overlap(&held, &outgoing)?;
-        let merge = DeferredMerge {
-            candidate: candidate.to_owned(),
-            incoming: self.incoming.to_owned(),
-            required_children: outcome.required_children.clone(),
-            retained_links: task_links_at(
-                repo,
-                &imported.project_id,
-                self.local,
-                held.iter().copied(),
-            )?,
-            claims: outcome
-                .direct_run_holds
-                .iter()
-                .filter_map(|(&id, claim)| claim.clone().map(|claim| (id, claim)))
-                .collect(),
-            held,
-        };
-        // An outgoing child can itself be held by its ancestor. Diagnose
-        // that link before refusing mixed holds, regardless of row order.
-        merge.check_links(repo, &imported.project_id, &outgoing)?;
-        Ok((merge.held.len() == rejected.len()).then_some(merge))
-    }
-}
-
-fn check_direct_hold(
-    outcome: &crate::storage::FolderDeltaOutcome,
-    id: WorkId,
-    previous: Option<&crate::storage::HeldClaim>,
-) -> Result<()> {
-    // The project feed includes renewals. Only a confirmation has a
-    // previously admitted claim to compare against. Leave export debt intact.
-    let direct = outcome.direct_run_holds.get(&id);
-    if outcome.head.unexported.contains(&id)
-        && !direct
-            .and_then(Option::as_ref)
-            .zip(previous)
-            .is_some_and(|(current, original)| current.renews(original))
-    {
-        return Err(blocked_by_active_run(
-            id,
-            "Unexported local activity overlaps the peer edit",
-        ));
-    }
-    if direct.is_none() {
-        return Err(blocked_by_active_run(
-            id,
-            "Only unchanged holds by the edited task's own run can be deferred",
-        ));
-    }
-    if !matches!(outcome.head.pending.get(&id), Some(Some(_))) {
-        return Err(blocked_by_active_run(
-            id,
-            "No pending peer document to retain",
-        ));
-    }
-    Ok(())
-}
-
-fn check_held_overlap(held: &BTreeSet<WorkId>, outgoing: &BTreeSet<WorkId>) -> Result<()> {
-    if let Some(id) = held.intersection(outgoing).next() {
-        return Err(blocked_by_active_run(
-            *id,
-            "Outgoing changes overlap the peer edit on this task",
-        ));
-    }
-    Ok(())
-}
-
-fn task_changes(repo: &Path, before: &str, after: &str) -> Result<BTreeSet<WorkId>> {
-    changed_task_paths(repo, before, after)?
-        .iter()
-        .map(|path| git::task_path(path))
-        .collect()
-}
-
-#[derive(Default)]
-struct EndpointLinks {
-    forward: TaskLinks,
-    required_children: Vec<(WorkId, WorkId)>,
-}
-
-fn task_links_at(
-    repo: &Path,
-    project: &crate::ProjectId,
-    commit: &str,
-    ids: impl IntoIterator<Item = WorkId>,
-) -> Result<EndpointLinks> {
-    let documents = git::read_tasks_at(repo, project, commit, ids, crate::operation_time::MINIMUM)?;
-    let mut links = EndpointLinks::default();
-    for (id, document) in documents {
-        let Some(task) = document else { continue };
-        if task.child_requirement == crate::ChildRequirement::Required
-            && let Some(parent) = task.parent_id
-        {
-            links.required_children.push((parent, id));
-        }
-        links.forward.insert(id, git::task_links(&task));
-    }
-    Ok(links)
-}
-
-// Keep only the admitted graph, never task text. A follow-up export or a
-// retry can change the commit that will actually be sent to the peer.
-struct DeferredMerge {
-    candidate: String,
-    incoming: String,
-    held: BTreeSet<WorkId>,
-    claims: std::collections::BTreeMap<WorkId, crate::storage::HeldClaim>,
-    retained_links: EndpointLinks,
-    required_children: Vec<(WorkId, WorkId)>,
-}
-
 // A retry can apply some or all pending tasks. Keep the original receipt
 // and push attempts even when the admission graph is no longer needed.
 #[derive(Debug)]
@@ -5778,161 +5595,6 @@ impl fmt::Display for DeferredReport {
         }
         if let Some(commit) = &self.pending_candidate {
             write!(formatter, " candidate_commit={commit} publication=blocked")?;
-        }
-        Ok(())
-    }
-}
-
-impl DeferredMerge {
-    fn recheck(
-        &mut self,
-        repo: &Path,
-        project: &crate::ProjectId,
-        incoming: Option<&str>,
-        tip: &str,
-    ) -> Result<()> {
-        let peer = incoming.context("peer branch disappeared while a task edit was pending")?;
-        if self.candidate == tip && self.incoming == peer {
-            return Ok(());
-        }
-        let outgoing = task_changes(repo, peer, tip)?;
-        check_held_overlap(&self.held, &outgoing)?;
-        tip.clone_into(&mut self.candidate);
-        peer.clone_into(&mut self.incoming);
-        self.check_links(repo, project, &outgoing)
-    }
-
-    fn check_links(
-        &self,
-        repo: &Path,
-        project: &crate::ProjectId,
-        outgoing: &BTreeSet<WorkId>,
-    ) -> Result<()> {
-        // Incremental admission has no decoded snapshot. Read both sets
-        // of endpoints, including any outgoing removals.
-        let roots = self.held.union(outgoing).copied();
-        let links = task_links_at(repo, project, &self.candidate, roots)?;
-        // A held removal has no peer document to retain.
-        if let Some(id) = self.held.iter().find(|id| !links.forward.contains_key(id)) {
-            return Err(blocked_by_active_run(
-                *id,
-                "No pending peer document to retain",
-            ));
-        }
-        if outgoing.is_empty() {
-            return Ok(());
-        }
-        // A removed link is itself a graph change. Check the peer's old
-        // outgoing rows and the local rows the importer leaves in place.
-        let previous = task_links_at(repo, project, &self.incoming, outgoing.iter().copied())?;
-        // Completion edges run from parent to child. For an unchanged
-        // child use the importer's validated overlay. For an endpoint use
-        // the exact Git documents, including any removed requirement.
-        let mut search = LinkSearch::new(&self.held, outgoing);
-        for &(parent, child) in self
-            .required_children
-            .iter()
-            .filter(|(_, child)| !self.held.contains(child) && !outgoing.contains(child))
-            .chain(&links.required_children)
-            .chain(&previous.required_children)
-            .chain(
-                self.retained_links
-                    .required_children
-                    .iter()
-                    .filter(|(_, child)| self.held.contains(child)),
-            )
-        {
-            search
-                .completion
-                .entry(parent)
-                .or_default()
-                .push(("required child", child));
-        }
-        // Check both sets of endpoints before opening the intermediate
-        // reader. A direct refusal must not depend on unrelated branches.
-        for (starts, before) in [(outgoing, &previous), (&self.held, &self.retained_links)] {
-            for &id in starts {
-                let edges = links
-                    .forward
-                    .get(&id)
-                    .into_iter()
-                    .chain(before.forward.get(&id))
-                    .flatten();
-                search.follow(id, id, edges)?;
-            }
-        }
-        if search.queue.is_empty() {
-            return Ok(());
-        }
-        git::with_task_links(repo, project, &self.candidate, move |read| {
-            search.finish(read)
-        })
-    }
-}
-
-// Search from both sets of endpoints in breadth-first order. Reaching a
-// common ancestor alone proves no dependency, so keep visited sets separate.
-struct LinkSearch {
-    completion: TaskLinks,
-    held: BTreeSet<WorkId>,
-    outgoing: BTreeSet<WorkId>,
-    from_held: BTreeSet<WorkId>,
-    from_outgoing: BTreeSet<WorkId>,
-    queue: std::collections::VecDeque<(WorkId, WorkId)>,
-}
-
-impl LinkSearch {
-    fn new(held: &BTreeSet<WorkId>, outgoing: &BTreeSet<WorkId>) -> Self {
-        Self {
-            completion: TaskLinks::new(),
-            held: held.clone(),
-            outgoing: outgoing.clone(),
-            from_held: held.clone(),
-            from_outgoing: outgoing.clone(),
-            queue: std::collections::VecDeque::new(),
-        }
-    }
-
-    fn follow<'a>(
-        &mut self,
-        start: WorkId,
-        owner: WorkId,
-        edges: impl IntoIterator<Item = &'a TaskLink>,
-    ) -> Result<()> {
-        let (ends, visited) = if self.held.contains(&start) {
-            (&self.outgoing, &mut self.from_held)
-        } else {
-            (&self.held, &mut self.from_outgoing)
-        };
-        let children = self.completion.get(&owner).into_iter().flatten();
-        for (relation, target) in edges.into_iter().copied().chain(children.copied()) {
-            if ends.contains(&target) {
-                let link = LinkedHold {
-                    start: start.0,
-                    owner: owner.0,
-                    relation,
-                    target: target.0,
-                };
-                return Err(anyhow::Error::new(
-                    TaskSyncRefusal::ActiveRun.invalid("merge blocked before publication"),
-                )
-                .context(link));
-            }
-            if visited.insert(target) {
-                self.queue.push_back((start, target));
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self, read: &mut dyn FnMut(WorkId) -> Result<Vec<TaskLink>>) -> Result<()> {
-        let mut links = TaskLinks::new();
-        while let Some((start, owner)) = self.queue.pop_front() {
-            let edges = match links.entry(owner) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(read(owner)?),
-            };
-            self.follow(start, owner, edges.iter())?;
         }
         Ok(())
     }
@@ -18716,31 +18378,6 @@ mod tests {
                 assert!(!message.contains("attempted_commit="), "{message}");
             }
             assert_eq!(git_text(&remote, &["rev-parse", branch]), incoming);
-        }
-    }
-
-    #[test]
-    fn deferred_link_search_stops_at_the_first_blocking_edge() {
-        let [held, outgoing, bridge, unrelated] =
-            [1, 2, 3, 4].map(|n| WorkId(uuid::Uuid::from_u128(n)));
-        for direct in [true, false] {
-            let mut search = LinkSearch::new(&[held].into(), &[outgoing].into());
-            let target = if direct { held } else { bridge };
-            let mut reads = Vec::new();
-            let result = (|| {
-                search.follow(outgoing, outgoing, &[("prerequisite", target)])?;
-                search.follow(held, held, &[("parent", unrelated)])?;
-                search.finish(&mut |id| {
-                    reads.push(id);
-                    Ok(vec![("prerequisite", held)])
-                })
-            })();
-            let error = result.unwrap_err();
-            let link = error.downcast_ref::<LinkedHold>().unwrap();
-            assert_eq!(link.start, outgoing.0);
-            assert_eq!(link.owner, if direct { outgoing.0 } else { bridge.0 });
-            assert_eq!(link.target, held.0);
-            assert_eq!(reads, if direct { vec![] } else { vec![bridge] });
         }
     }
 
