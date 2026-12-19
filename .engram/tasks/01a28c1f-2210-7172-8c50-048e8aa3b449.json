@@ -19,7 +19,7 @@
   ],
   "assigned_to": "session-28854",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
   "child_requirement": "required",
   "prerequisites": [
@@ -28,5 +28,12 @@
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified both commits for w-048e8aa3b449 (4622a00d + R3 follow-on fa4f25fe9e6cb59684a90f8707b4c7f2311b9eec on origin/master). Behavior-named completion_choice cases preserve real CLI conflict identification, resolve/resume, offline catch-up, unchanged repeat-sync checks, and immediate post-resolve/post-catch-up SQLite acceptance verification; store opens reduced from 88 to 39 static sites (182 to 83 dynamic opens) with zero elapsed-time assertions. Passed WinB FULL test-27ca68b0-8978-4683-b586-a94de785dbbb (10/10), Central release build 8c94b3602be318fdadae71f97b9b5e4ed5880939653c1b03f257e06b061114b5 (7/7 ready), and fresh independent acceptance evaluation 654b371aeaf744259a8596066f2f1e7d (2/2 PASS).",
+    "completed_at": "2026-12-19T17:10:05.188547900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

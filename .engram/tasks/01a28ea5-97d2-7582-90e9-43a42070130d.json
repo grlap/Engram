@@ -16,12 +16,12 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "superseded",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
-  "superseded_by": null,
-  "disposal_reason": null,
+  "superseded_by": "01a28c1f-2210-7172-8c50-048e8aa3b449",
+  "disposal_reason": "Directly fixed, verified, and landed as part of w-048e8aa3b449 Round 3 follow-on commit fa4f25fe9e6cb59684a90f8707b4c7f2311b9eec (sealed 997690e704fe413ebc277dff2d88d0ad, independent evaluation 654b371aeaf744259a8596066f2f1e7d 2/2 PASS).",
   "completion": null
 }
