@@ -3099,6 +3099,16 @@ fn coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve() 
         "single resolve must settle both local X and peer-facing Y: {}",
         String::from_utf8_lossy(&resolved.stderr)
     );
+    with_store(&local, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(x_id).0,
+            vec!["X criteria B peer"]
+        );
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Y criteria B local"]
+        );
+    });
     let tip = remote_tip(&remote);
     let msg = String::from_utf8(data_worktree::git(
         local.checkout(),
@@ -3114,20 +3124,20 @@ fn coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve() 
 
     // Peer catches up from base_tip without another prompt and receives both.
     run_sync(&peer, &["--require-full-apply"]);
+    with_store(&peer, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(x_id).0,
+            vec!["X criteria B peer"]
+        );
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Y criteria B local"]
+        );
+    });
     assert_repeat_sync_is_noop(&local, &[]);
     assert_repeat_sync_is_noop(&peer, &["--require-full-apply"]);
     for host in [&local, &peer] {
-        with_store(host, |read| {
-            assert_eq!(
-                read.completed_acceptance_and_bindings(x_id).0,
-                vec!["X criteria B peer"]
-            );
-            assert_eq!(
-                read.completed_acceptance_and_bindings(y_id).0,
-                vec!["Y criteria B local"]
-            );
-            read.assert_healthy();
-        });
+        with_store(host, StoreRead::assert_healthy);
     }
 }
 
