@@ -92,10 +92,20 @@ or Kimi reviewer lists them with the Glob tool; a Codex reviewer runs
 `rg --files .claude/reviewers -g '*.md'`, which works in any shell. Apply each
 lens inline in this session. Do not create one child per lens.
 
+**Trust existing systems. Solve observed problems.** Ask “What breaks if we
+leave this unchanged?” Identify the requirement or invariant, show the
+supported input or code path that violates it, and explain the impact.
+A clear code path is enough even if nobody has reported an incident.
+
+Look for code we can remove. Check what existing tools and libraries already
+guarantee. Prefer the simplest fix that preserves the required behavior.
+If you suggest another check, explain what the existing mechanism misses
+and weigh the added complexity against the failure it prevents. Keep optional
+simplifications and hypothetical improvements in **Informational**. They
+do not block the change.
+
 Apply [test discipline](../../.agents/skills/test-discipline/SKILL.md) across all lenses.
-Before rating a finding, trace a supported operation to the observed or
-demonstrable failure and expected behavior, or name the specific guarantee
-and where it fails. Respect the [local database trust boundary](../../docs/features/security-and-trust.md#local-database-trust-boundary).
+Respect the [local database trust boundary](../../docs/features/security-and-trust.md#local-database-trust-boundary).
 Reopen an excluded premise only with a new path or requirement.
 
 From [round four](../../.agents/skills/engram-integration/references/landing-authority.md#limited-impact-medium-findings),

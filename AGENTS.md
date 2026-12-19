@@ -1,5 +1,9 @@
 # Engram agent instructions
 
+**Trust existing systems. Solve observed problems.**
+
+Reviewers identify a concrete failure and its impact. Architects weigh the benefit of a fix against the complexity it adds. Before adding a check, explain why the existing mechanism falls short and consider whether removing code would solve the problem.
+
 Keep `AGENTS.md` and `CLAUDE.md` identical. Read the applicable skill before acting. Follow the current session's write policy, task restrictions, and host-injected coordination protocol.
 
 At session start and after context compaction or replacement, confirm Engram access, call `next` with `peek: true`, run the unfiltered `memories` command it prints with any printed context generation when the route admits that recording (omit it through a read-only route), follow its continuation commands, read relevant current entries in full before acting, and report failed reads as a recovery gap; see [engram-use](docs/skills/engram-use/SKILL.md#recover-at-session-start-and-after-compaction). Authority to commit, push, install, or restart comes only from this repository's own rules below.
