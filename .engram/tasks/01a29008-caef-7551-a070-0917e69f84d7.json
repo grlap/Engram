@@ -18,12 +18,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified w-0917e69f84d7 at 3034382ac798708a55551ae30e0b8382d5aebeb9 on origin/master strictly in src/work_service/task_sync_sync.rs and new private child module src/work_service/task_sync_sync/deferred_merge.rs. Encapsulated deferred active-task merge ownership (FreshMerge, DeferredMerge, check_direct_hold, check_held_overlap, task_changes, EndpointLinks, task_links_at, LinkSearch, and inline tests), delegated SyncProgress::prepare_import -> check_import and SyncProgress::committed -> record_committed, reused is_active_run_hold, and eliminated redundant endpoint set clones in LinkSearch (4->0 on direct-edge/empty-queue, 4->1 across with_task_links 'static boundary) while keeping independent visited sets. Passed all 4 focused committed-input gates (cargo check, 6/6 + 4/4 lib, 5/5 CLI read-only), WinB FULL #305 test-1b5a874a-753f-48ff-8ce6-f704e1fc1e94 (10/10, 0 changed-line Clippy warnings), Central release e065c3640f4d9f68043e1b90e29ad6a4f55d8acefc8cdc0e69fe37ac163d0903 (7/7 ready), and independent acceptance evaluation 6d9b20223fa2418c9864d7f1d6989e55 (2/2 PASS).",
+    "completed_at": "2026-12-19T21:58:22.583894900Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }
